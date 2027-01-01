@@ -528,6 +528,8 @@ export class RestoreOrchestrator {
     leasesTaken?: boolean;
     /** Seats that took their lease inside the leased restore (added while the leases were taken), each once. */
     lateLeased?: string[];
+    /** The last lease choice, after its move budget: nothing asks for another choice, and a late seat takes only custody. */
+    leaseFinal?: boolean;
     /** Internal: a later lease choice is still possible, so a re-check that disagrees with this one asks for it (LeaseChoiceChanged). */
     leaseChoiceRetry?: boolean;
     /** Internal: seats the guard refused to write to (input present or unreadable); a failed re-check probe doesn't ask to
@@ -598,12 +600,13 @@ export class RestoreOrchestrator {
     const guardedIds = rig.nodes.filter(node => !replacements.length || selectedIds.has(node.id)).map(node => node.id);
     // Inside the leased restore, a seat added while the leases were taken (a member added, or a seat recreated under its
     // logical id) holds none. It takes its own here, as the choice below would have given it, before anything writes to it;
-    // the guard's lifecycle() leaves the leases already held alone.
-    const unleased = guard && opts?.leasesTaken && !replacements.length
-      ? guardedIds.filter(id => !guard.ownsLifecycle(id) && !guard.ownsCustody(id) && !(opts?.lateLeased ?? []).includes(id)) : [];
+    // the guard's lifecycle() leaves the leases already held alone. It runs once per lease choice: a seat that appears again after
+    // it (something recreating it during every lease call brings a new id each time) holds no lease and isn't launched (below).
+    const unleased = guard && opts?.leasesTaken && !replacements.length && !opts?.lateLeased
+      ? guardedIds.filter(id => !guard.ownsLifecycle(id) && !guard.ownsCustody(id)) : [];
     if (guard && unleased.length) {
       const look = await this.liveNodeIds(rigId);
-      const custodyOnly = unleased.filter(id => look.live.has(id) || (opts?.leaseGuardRefused ?? []).includes(id));
+      const custodyOnly = unleased.filter(id => opts?.leaseFinal || look.live.has(id) || (opts?.leaseGuardRefused ?? []).includes(id));
       return guard.lifecycle(unleased.filter(id => !custodyOnly.includes(id)),
         () => this.restore(snapshotId, { ...opts, lateLeased: [...(opts?.lateLeased ?? []), ...unleased] }), custodyOnly);
     }
@@ -619,11 +622,17 @@ export class RestoreOrchestrator {
       // unrestored: the next choice gives it a writing lease whatever the look says (`writeUnknown`), and it goes through the
       // ordinary restore with the probe warning. Only the guard refusing to write to that seat (draft-aware, its input present
       // or unreadable) keeps it out: that seat alone goes back to custody (`guardRefused`) and is named. Each seat moves each
-      // way at most once, so the choice always ends.
+      // way at most once.
       // Each choice reads the rig's seats again, so a seat added while an earlier choice's leases were taken joins this one with
       // the same state (writeUnknown, guardRefused) as any other seat.
+      // Those moves are bounded by a fixed budget set here, two for each seat the restore started with (the most its own seats
+      // can use), since a seat recreated during every lease call brings a new id each time. When it's spent, one last choice
+      // (`final`) gives every seat that wasn't there at the start, or is live, or was refused, a custody lease, and asks for no
+      // further choice: an unknown seat is named as not started and its peers restore. In that choice only the starting seats
+      // hold writing leases, so a refusal there moves one of them to custody, at most once each.
       const writeUnknown = new Set<string>(), guardRefused = new Set<string>();
-      let tries = LEASE_CHOICE_TRIES;
+      const startingIds = new Set(guardedIds);
+      let tries = LEASE_CHOICE_TRIES, moves = 2 * startingIds.size, final = false;
       for (let first = true; ; first = false) {
         if (!first && !replacements.length) {
           const current = this.rigRepo.getRig(rigId);
@@ -631,25 +640,33 @@ export class RestoreOrchestrator {
         }
         const look = replacements.length ? { live: new Set<string>(), unknown: new Set<string>() } : await this.liveNodeIds(rigId);
         const liveNow = new Set([...look.live].filter(id => !writeUnknown.has(id)).concat([...guardRefused]));
+        const custody = (id: string) => liveNow.has(id) || (final && !startingIds.has(id));
         try {
-          return await guard.lifecycle(guardedIds.filter(id => !liveNow.has(id)),
+          return await guard.lifecycle(guardedIds.filter(id => !custody(id)),
             () => this.restore(snapshotId, { ...opts, leasesTaken: true, ...(replacements.length ? {} : {
-              ...(tries > 1 ? { leaseChoiceRetry: true } : {}), leaseGuardRefused: [...guardRefused] }) }),
-            guardedIds.filter(id => liveNow.has(id)));
+              ...(final ? { leaseFinal: true } : tries > 1 ? { leaseChoiceRetry: true } : {}), leaseGuardRefused: [...guardRefused] }) }),
+            guardedIds.filter(custody));
         } catch (error) {
-          if (replacements.length) throw error;
+          if (replacements.length || (final && error instanceof LeaseChoiceChanged)) throw error;
           // A seat moves to a writing lease once; a retry that names only seats already moved counts as an ordinary try.
           if (error instanceof LeaseChoiceChanged && error.unknownNodeIds.some(id => !writeUnknown.has(id) && !guardRefused.has(id))) {
             for (const id of error.unknownNodeIds) if (!guardRefused.has(id)) writeUnknown.add(id);
+            if (--moves <= 0) final = true;
             continue;
           }
           if (error instanceof LeaseChoiceChanged && tries > 1) { tries--; continue; }
+          // The last ordinary try still found an unknown seat under custody: one last choice, which asks for no other.
+          if (error instanceof LeaseChoiceChanged) { final = true; continue; }
           if (error instanceof DeliveryGuardError && error.code === "draft_aware_lifecycle") {
             // The refusal names its seat: only that one goes to custody, and the rest keep their writing leases. A refusal
             // that names none (an older guard) can be about any seat whose liveness couldn't be read, so those go instead.
             const refused = error.nodeId ? (guardRefused.has(error.nodeId) ? [] : [error.nodeId])
               : [...new Set([...writeUnknown, ...look.unknown])].filter(id => !guardRefused.has(id));
-            if (refused.length) { for (const id of refused) { guardRefused.add(id); writeUnknown.delete(id); } continue; }
+            if (refused.length) {
+              for (const id of refused) { guardRefused.add(id); writeUnknown.delete(id); }
+              if (!final && --moves <= 0) final = true;
+              continue;
+            }
             if (tries > 1) { tries--; continue; }
           }
           throw error;
@@ -688,15 +705,16 @@ export class RestoreOrchestrator {
     // restore asks for a new lease choice before any change while one is left (above). After the last, it doesn't launch the
     // seat on that lease: a confirmed-absent session is marked detached, as a subset launch marks a dead non-target, and a
     // failed probe leaves it as it is. Either way the seat is named, and the rig isn't read as fully restored.
+    // A seat with no lease at all (it appeared after this choice's late-lease step) is handled the same way: it isn't written to.
     const endedBeforeLease = guard && !replacements.length
-      ? rig.nodes.filter(node => !guard.ownsLifecycle(node.id) && guard.ownsCustody(node.id) && !leftInPlaceIds.has(node.id)) : [];
+      ? rig.nodes.filter(node => !guard.ownsLifecycle(node.id) && !leftInPlaceIds.has(node.id)) : [];
     const unknownNodeIds = new Set(classification.unknown.flatMap(sessionId => rigSessions.get(sessionId)?.nodeId ?? []));
     if (endedBeforeLease.length && opts?.leaseChoiceRetry) throw new LeaseChoiceChanged();
     // After the last ordinary choice, a custody seat whose re-check probe failed asks for one more choice with a writing lease,
     // unless the guard has already refused to write to it.
     const guardRefusedIds = new Set(opts?.leaseGuardRefused ?? []);
     const unknownUnderCustody = endedBeforeLease.filter(node => unknownNodeIds.has(node.id) && !guardRefusedIds.has(node.id));
-    if (unknownUnderCustody.length) throw new LeaseChoiceChanged(unknownUnderCustody.map(node => node.id));
+    if (unknownUnderCustody.length && !opts?.leaseFinal) throw new LeaseChoiceChanged(unknownUnderCustody.map(node => node.id));
     const endedBeforeLeaseIds = new Set(endedBeforeLease.map(node => node.id));
     // Restore plans from the snapshot's node ids and launches by logical id, so the seats it leaves alone are matched by logical
     // id too: a seat recreated after the snapshot, under a new node id, is still the same seat.

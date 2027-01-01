@@ -2454,6 +2454,43 @@ describe("RestoreOrchestrator", () => {
     }
   });
 
+  // A seat that something recreates during every lease call brings a new node id each time, so the seats the choice has seen never
+  // run out. The choice is bounded by a fixed budget of moves, set from the seats the restore started with; after it, one last
+  // choice holds every seat that wasn't there at the start on a custody lease, the unknown seat is named as not started (never as
+  // ended), and its peer restores.
+  it.each([false, true])("a seat recreated on every lease call ends within the fixed budget, and its peer restores (guard refuses: %s)", async (refuses) => {
+    const snap = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }, { logicalId: "peer", role: "worker", runtime: "claude-code" }], edges: [] });
+    let current = snap.data.nodes.find((node) => node.logicalId === "peer")!.id;
+    const draftAware = new Set<string>();
+    const sessionNode = new Map<string, string>();
+    const guard = leaseGuard(draftAware, { strict: true, onLease: (call) => {
+      db.prepare("DELETE FROM nodes WHERE id = ?").run(current);
+      current = rigRepo.addNode(snap.rigId, "peer", { role: "worker", runtime: "claude-code" }).id;
+      const name = `peer-late${call}@r99`;
+      sessionRegistry.updateStatus(sessionRegistry.registerSession(current, name).id, "running");
+      sessionNode.set(name, current);
+      if (refuses) draftAware.add(current);
+    } });
+    // tmux can't be reached for the recreated seat's session unless it holds a writing lease, so each recreation reads unknown and
+    // asks for another choice.
+    const state = (name: string) => {
+      const node = sessionNode.get(name);
+      return !node ? "absent" : guard.ownsLifecycle(node) ? "present" : "unavailable";
+    };
+    const tmux = { ...mockTmux(), probeSession: vi.fn(async (name: string) => ({ state: state(name) })),
+      hasSession: vi.fn(async (name: string) => state(name) === "present"), deliveryGuard: guard } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    expect(guard.calls.length).toBeLessThan(15);
+    expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["worker"]);
+    expect(result.result.nodes[0]!.status).not.toBe("failed");
+    expect(result.result.notStarted).toEqual([{ nodeId: current, logicalId: "peer", reason: "probe_failed" }]);
+    expect(result.result.warnings.join("\n")).not.toContain("peer's session ended");
+  });
+
   // Live when the leases were chosen, gone by the re-check under them: the seat holds only a custody lease, so restore drops its
   // leases before any change and chooses them again. On the next pass it's down, gets a writing lease and restores.
   it("a seat whose live session ends between the lease choice and the re-check is restored on a second lease choice", async () => {
