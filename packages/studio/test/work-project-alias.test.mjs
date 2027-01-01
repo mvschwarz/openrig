@@ -27,6 +27,8 @@ function setup({ projects, rows }) {
     asked.push(u);
     const url = new URL(u, "http://core");
     if (url.pathname === "/api/scopes/projects") return { status: 200, body: { projects: projects ?? [{ id: "site", root: dir, aliases: ["example.com"] }] } };
+    const one = rows.find((r) => url.pathname === `/api/queue/${r.qitemId}`);
+    if (one) return { status: 200, body: structuredClone(one) };
     if (url.pathname !== "/api/queue/list") return { status: 200, body: [] };
     const tags = url.searchParams.getAll("tag");   // Core: every tag must be on the row
     return { status: 200, body: structuredClone(rows.filter((r) => tags.every((t) => r.tags.includes(t))))
@@ -178,4 +180,16 @@ test("a queue view doesn't wait on a slow first look at the folders' ids: rows s
   release();
   await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual((await get("/tree")).tree.projects.map((p) => p.id), ["other", "site"]);
+});
+
+test("a queue view waits for the folders' ids once, however many queue reads it makes", async (t) => {
+  const { get } = setup({ rows: ROWS() });
+  const read = fs.promises.readFile;
+  // Slow rather than held: an item's own view reads project records too.
+  t.mock.method(fs.promises, "readFile", async (file, ...rest) => { if (String(file).endsWith("project.yaml")) await new Promise((r) => setTimeout(r, 400)); return read(file, ...rest); });
+  setFolderIdsWait(23);
+  t.after(() => setFolderIdsWait(2_000));
+  const timers = t.mock.method(globalThis, "setTimeout");
+  assert.equal((await get("/item/qitem-1", "timeline=0")).ok, true);
+  assert.equal(timers.mock.calls.filter((c) => c.arguments[1] === 23).length, 1);
 });

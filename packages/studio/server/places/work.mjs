@@ -1634,11 +1634,12 @@ export async function handle(req, res, args) {
   let recorded = null;
   const recordedIds = () => (recorded ??= sharedFolderIds(roots));
   const readIds = new Set();   // ids a plan read from its own project record during this request
+  let waited = null;   // a queue-only view's one capped wait, shared by every queue read it makes
   const daemon = foldingAliases(core, async () => {
     await readCatalog(core);
     const map = aliasMap(catalogEntries());
     if (!map.size) return map;
-    const ids = /^\/(tree|latest|item\/)/.test(path) ? await within(recordedIds(), FOLDER_IDS_WAIT_MS) : await recordedIds();
+    const ids = /^\/(tree|latest|item\/)/.test(path) ? await (waited ??= within(recordedIds(), FOLDER_IDS_WAIT_MS)) : await recordedIds();
     // Not in yet: no row is moved on a guess. The look goes on, and a later read has it.
     if (!ids) return new Map();
     return new Map([...map].filter(([alias]) => !ids.has(alias) && !readIds.has(alias)));
