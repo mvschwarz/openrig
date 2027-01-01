@@ -1,10 +1,9 @@
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { Command } from "commander";
 import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
-import { getOpenRigHome, isFixtureScopedHome, readOpenRigEnv } from "../openrig-compat.js";
+import { getOpenRigHome, isFixtureScopedHome, readOpenRigEnv, userHome } from "../openrig-compat.js";
 import { ConfigStore } from "../config-store.js";
 import { realDeps } from "./daemon.js";
 
@@ -58,7 +57,7 @@ function detectFixtureLeak(): FixtureLeak | null {
  * default home (+ default port), with a non-mutating remediation.
  */
 function fixtureLeakResult(leak: FixtureLeak): RestoreCheckResult {
-  const realHome = join(homedir(), ".openrig");
+  const realHome = join(userHome(), ".openrig");
   const evidence =
     `restore-check ran under a fixture-scoped OPENRIG_HOME (${leak.fixtureHome}) whose daemon ` +
     `target diverges (${leak.source} = ${leak.target}). The real default home is ${realHome} ` +

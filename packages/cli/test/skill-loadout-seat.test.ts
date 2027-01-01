@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DaemonClient } from "../src/client.js";
 import { skillCommand } from "../src/commands/skill.js";
+import { seatSkillStatesLines, seatSkillStatesSummary, type SeatSkillStatesView } from "../src/seat-skill-states-lines.js";
 
 function makeDeps(get: { status: number; data: unknown }, post: { status: number; data: unknown } = { status: 200, data: {} }) {
   const client = { get: vi.fn(async () => get), post: vi.fn(async () => post) };
@@ -195,6 +196,137 @@ describe("rig skill loadout --seat", () => {
       expect(logs.some((l) => l.includes(expected)), expected).toBe(true);
       expect(process.exitCode).toBe(exit);
     }
+  });
+
+  it("#5420: --apply names the declared skills added, refreshed or kept, and says when the seat's spec couldn't be read today", async () => {
+    process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+    const kept = "Apply: kept /s/skills/notes: /s/skills/notes/SKILL.md was edited; it is declared today, but an edit is never overwritten";
+    const delivery = { state: "not-sent", reason: "the seat has no running occupant to send to" };
+    const today = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection, delivery,
+      disk: { ok: true, selection: "reconciled", receipts: [], removed: [], errors: [], declared: { added: ["aws"], refreshed: ["tdd"], kept: [kept] } } } });
+    await skillCommand(today.deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
+    expect(logs).toContain("added       aws (declared in the seat's spec today)");
+    expect(logs).toContain("refreshed   tdd (brought up to its source; it was as OpenRig wrote it)");
+    expect(logs).toContain(kept);
+    expect(logs).toContain("on disk     reconciled");
+    expect(logs.some((l) => l.startsWith("spec "))).toBe(false);
+    logs.length = 0;
+    const stored = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection, delivery, todayUnavailable: "dev.impl has no launch recipe",
+      disk: { ok: true, selection: "none", receipts: [], removed: [], errors: [] } } });
+    await skillCommand(stored.deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
+    expect(logs).toContain("spec        couldn't be read today (dev.impl has no launch recipe); the stored selection was applied");
+    expect(logs).toContain("on disk     no stored selection");
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  describe("discussion #5420: each skill's declared, resolved, projected and loaded states, apart", () => {
+    const row = (id: string, rest: Record<string, unknown>) => ({ id, folder: `/s/skills/${id}`, notes: [], loaded: "unknown", ...rest });
+    const comparison = {
+      spec: { read: true },
+      skills: [
+        row("tdd", { declared: "declared", declaredBy: "agent_spec", resolved: "resolved", projected: "current" }),
+        row("aws", { declared: "declared", declaredBy: "agent_spec", resolved: "resolved", projected: "absent" }),
+        row("queue-handoff", { declared: "declared", declaredBy: "loadout", resolved: "resolved", projected: "behind_source" }),
+        row("old", { declared: "not_declared", resolved: "not_declared", projected: "current" }),
+        row("mine", { declared: "not_declared", resolved: "not_declared", projected: "not_openrigs", notes: ["/s/skills/mine/SKILL.md is not a file OpenRig wrote"] }),
+      ],
+      declaredNotProjected: ["aws"],
+      noLongerDeclared: { openrigs: ["old"], kept: [{ id: "mine", why: "/s/skills/mine/SKILL.md is not a file OpenRig wrote" }] },
+      loadedNote: "a Codex agent reads its skills from the list it's sent; OpenRig sees only the transport's delivery, not what the agent read",
+    };
+
+    it("the read-only form prints each state per skill, names a declared skill that isn't projected and what an apply would remove, and never says loaded", async () => {
+      process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+      const { deps, client } = makeDeps({ status: 200, data: { ...inspection, comparison } });
+      await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+      expect(client.post).not.toHaveBeenCalled();
+      expect(logs).toContain("  tdd: declared (agent spec), resolved, projected current (OpenRig's copy, as its source is now), loaded unknown");
+      expect(logs).toContain("  queue-handoff: declared (loadout), resolved, projected behind its source (OpenRig's copy), loaded unknown");
+      expect(logs).toContain("  old: not declared, projected current (OpenRig's copy, as its source is now), loaded unknown");
+      expect(logs).toContain("    /s/skills/mine/SKILL.md is not a file OpenRig wrote");
+      expect(logs).toContain("not projected aws: declared today, but not in this seat's storage; rig skill loadout --seat dev-impl@team --apply copies it in when its source is a skill folder, not a single file");
+      expect(logs).toContain("would remove old (no longer declared; OpenRig's copy, unchanged): rig skill loadout --seat dev-impl@team --apply removes it");
+      expect(logs).toContain("kept        mine (no longer declared): /s/skills/mine/SKILL.md is not a file OpenRig wrote");
+      expect(logs).toContain(`loaded      ${comparison.loadedNote}`);
+      expect(logs.some((l) => /loaded (yes|true)\b/.test(l))).toBe(false);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("a skill installed from a single file, declared and absent or behind: no line promises the apply copies or refreshes it, and the apply's own warning for it is printed", async () => {
+      process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+      const single = { ...comparison, declaredNotProjected: ["one-file"], noLongerDeclared: { openrigs: [], kept: [] },
+        skills: [row("one-file", { declared: "declared", declaredBy: "agent_spec", resolved: "resolved", projected: "absent" }),
+          row("onboard", { declared: "declared", declaredBy: "startup_file", resolved: "resolved", projected: "behind_source" })] } as unknown as SeatSkillStatesView;
+      const lines = [...seatSkillStatesLines(single, "dev-impl@team"), ...seatSkillStatesSummary("dev-impl@team", "codex", single)];
+      expect(lines).toContain("not projected one-file: declared today, but not in this seat's storage; rig skill loadout --seat dev-impl@team --apply copies it in when its source is a skill folder, not a single file");
+      expect(lines).toContain("    behind their source: onboard (rig skill loadout --seat dev-impl@team --apply takes today's copy of each skill folder; a skill installed as a single file isn't brought up that way)");
+      expect(lines.filter((line) => /--apply (copies it in|brings OpenRig's copies up)\)?$/.test(line))).toEqual([]);
+      // The apply itself names a single-file source it didn't copy, and that line is printed as the daemon wrote it.
+      const warning = "Apply: one-file is declared today, but its source /a/one-file.md is a single file, and this step brings up only skill folders; its saved copy is kept";
+      const { deps } = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection: { ...inspection, comparison: single },
+        delivery: { state: "not-sent", reason: "the seat has no running occupant to send to" },
+        disk: { ok: true, selection: "reconciled", receipts: [], removed: [], errors: [], declared: { added: [], refreshed: [], kept: [warning], noLongerDeclared: { removed: [], kept: [] } } } } });
+      await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
+      expect(logs).toContain(warning);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("says when a record it compares with can't be used, prints a copy it can't vouch for as projected unknown, and names a skill only the stored selection still selects", async () => {
+      process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+      const stored = "the seat's stored selection (skill-loadout.json) still selects it; today's spec doesn't declare it";
+      const unsure = { ...comparison,
+        projections: { read: false, reason: "/s/skill-projections.json is missing" },
+        storedSelection: { state: "read", selected: ["queue-handoff", "retro"], notDeclared: ["retro"] },
+        skills: [row("tdd", { declared: "declared", declaredBy: "agent_spec", resolved: "resolved", projected: "unknown",
+          notes: ["whether /s/skills/tdd is OpenRig's copy can't be told: a record of the files OpenRig wrote there can't be used (/s/skill-projections.json is missing)"] }),
+        row("retro", { declared: "not_declared", resolved: "not_declared", projected: "absent", notes: [stored] })] };
+      const { deps } = makeDeps({ status: 200, data: { ...inspection, comparison: unsure } });
+      await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+      expect(logs).toContain("record      OpenRig's record of the skill files it wrote here can't be used (/s/skill-projections.json is missing); a copy only it could vouch for reads projected unknown");
+      expect(logs).toContain("  tdd: declared (agent spec), resolved, projected unknown (OpenRig's record of it can't be used), loaded unknown");
+      expect(logs).toContain("  retro: not declared, projected absent, loaded unknown");
+      expect(logs).toContain(`    ${stored}`);
+      expect(logs).toContain("stored      retro: the seat's stored selection still selects it, but today's spec doesn't declare it");
+      // A stored selection that is missing or can't be read is said, never compared as if it were empty.
+      for (const [state, said] of [["none", "the seat has no stored selection"], ["unreadable", "the seat's stored selection can't be read"]] as const) {
+        logs.length = 0;
+        const reason = state === "none" ? "/s/skill-loadout.json is missing" : "/s/skill-loadout.json: not a selection record";
+        const { deps: d } = makeDeps({ status: 200, data: { ...inspection, comparison: { ...comparison, storedSelection: { state, reason } } } });
+        await skillCommand(d).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+        expect(logs).toContain(`stored      ${said} (${reason}), so it isn't compared with today's spec`);
+      }
+      // Both records read: no line about them.
+      logs.length = 0;
+      const { deps: read } = makeDeps({ status: 200, data: { ...inspection, comparison: { ...comparison, projections: { read: true },
+        storedSelection: { state: "read", selected: ["queue-handoff"], notDeclared: [] } } } });
+      await skillCommand(read).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+      expect(logs.some((l) => l.startsWith("record ") || l.startsWith("stored "))).toBe(false);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("says when the seat's spec couldn't be read, and that declared and resolved are then unknown", async () => {
+      process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+      const unread = { ...comparison, spec: { read: false, reason: "dev.impl has no launch recipe" }, declaredNotProjected: [], noLongerDeclared: { openrigs: [], kept: [] },
+        skills: [row("tdd", { declared: "unknown", resolved: "unknown", projected: "current" })] };
+      const { deps } = makeDeps({ status: 200, data: { ...inspection, comparison: unread } });
+      await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+      expect(logs).toContain("spec        couldn't be read today (dev.impl has no launch recipe); declared and resolved are unknown");
+      expect(logs).toContain("  tdd: declared unknown, resolved unknown, projected current (OpenRig's copy, as its source is now), loaded unknown");
+    });
+
+    it("--apply prints a skill no longer declared that it removed as it prints a deselected one, and a copy it kept, once each", async () => {
+      process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+      const delivery = { state: "not-sent", reason: "a Claude seat reads its skills from its own plugin; nothing is sent to the running session" };
+      const after = { ...comparison, skills: comparison.skills.filter((s) => s.id !== "old"), noLongerDeclared: { openrigs: [], kept: comparison.noLongerDeclared.kept } };
+      const { deps } = makeDeps({ status: 200, data: inspection }, { status: 200, data: { inspection: { ...inspection, comparison: after }, delivery,
+        disk: { ok: true, selection: "reconciled", receipts: [], removed: ["old"], errors: [],
+          declared: { added: ["aws"], refreshed: [], kept: [], noLongerDeclared: { removed: ["old"], kept: [{ id: "mine", why: "/s/skills/mine/SKILL.md is not a file OpenRig wrote" }] } } } } });
+      await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self", "--apply"]);
+      expect(logs.filter((l) => l === "removed     old (deselected, owned, unchanged)")).toHaveLength(1);
+      expect(logs.filter((l) => l === "kept        mine (no longer declared): /s/skills/mine/SKILL.md is not a file OpenRig wrote")).toHaveLength(1);
+      expect(logs.some((l) => l.startsWith("would remove"))).toBe(false);
+      expect(process.exitCode).toBeUndefined();
+    });
   });
 
   it.each([60000, 600000])("waits past five seconds through the real client, in one %ims request", async (waitMs) => {

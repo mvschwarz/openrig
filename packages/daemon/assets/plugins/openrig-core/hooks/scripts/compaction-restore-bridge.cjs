@@ -13,7 +13,6 @@
 // another seat's restore state) and surfaces the per-seat restore-map pointer.
 
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { boundForClaude, launchProject } = require("./context-output.cjs");
 
@@ -54,9 +53,8 @@ function nowIso(env = process.env) {
   return typeof injected === "string" && injected.trim().length > 0 ? injected : new Date().toISOString();
 }
 
-function openrigHome(env = process.env) {
-  return firstString(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
-}
+// The shared home rule: an empty HOME counts as unset, and nothing falls back to /tmp.
+const { openrigHome } = require("./openrig-home.cjs");
 
 function sanitizeKey(value) {
   return value.replace(/[^a-zA-Z0-9_.@-]/g, "_");
@@ -324,6 +322,10 @@ async function main() {
   // A Claude started elsewhere inside this seat is not the seat: leave its markers alone.
   if (!runsForThisSeatsProject()) return;
   const payload = parseJson(await readStdin());
+  // A sub-agent's compaction runs this seat's hooks with the seat's own session id and names its agent (agent_id; the seat's own
+  // conversation names none). It isn't the seat's compaction: it neither takes the seat's restore nor stamps its marker
+  // (#5694 skips it in PreCompact the same way).
+  if (typeof payload.agent_id === "string" && payload.agent_id) return;
   const eventName = hookEventName(payload);
   const found = findSentinel(payload);
   const sentinel = found && premiseMatches(found.data, payload) ? found : null;

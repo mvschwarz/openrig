@@ -26,7 +26,8 @@ test.afterEach(() => { _closeStores(); _resetAgents(); _resetPressCache(); _rese
 test.after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 // ---- the words ----
-test("the words: tonight / today / tomorrow / a later day, in the owner's zone, the time as Made by says it without :00 on the hour", () => {
+test("the words: tonight / today / tomorrow / a later day, in the owner's zone, the time as Made by says it without :00 on the hour", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 }); // Keep the rendering clock in the fixture year.
   const w = (/** @type {string} */ at, now = T0) => sp(dueWords(at, PT, { now, ...en }));
   assert.equal(w(POST_AT), "tonight at 10 PM");
   assert.equal(w(FRONT_AT), "tomorrow at 6:30 AM");

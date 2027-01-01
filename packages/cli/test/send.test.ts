@@ -2227,7 +2227,8 @@ describe("Send CLI", () => {
     cmd.exitOverride();
     try { cmd.parse(["node", "send", "--help"]); } catch { /* exitOverride throws on --help */ }
     const text = helpText.replace(/\s+/g, " ");
-    expect(text).toContain("Exit status: 0 The message was typed into the seat, including \"Typed into <seat>, unconfirmed\". 1 It was refused.");
+    expect(text).toContain("Exit status: 0 The message was typed into the seat, including \"Typed into <seat>, unconfirmed\". Or it was kept as a queue row, not typed: exit 0, including with --verify, which has nothing typed to check. 1 It was refused.");
+    expect(text).toContain("An exit status never means the agent read the message.");
     expect(text).toContain("1 It was refused. Or it reached no seat's terminal and was kept only in the outbox (\"Recorded, not delivered\"; the Destination status line says why: no seat or rig by that name, an archived rig, a hosted member, a conversation that reads the queue, or a status that couldn't be read).");
     expect(text).toContain("Or the seat's own typing setting held it (\"Retained, not delivered\"): it's saved with its reason and outbox ids, and rig seat held-messages lists it.");
     expect(text).toContain("With --to, --pod or --rig, one held or failed recipient makes the command exit 1; the summary counts held ones apart (\"1/2 delivered, 1 held\"), and the other recipients' sends stand.");
@@ -2237,6 +2238,9 @@ describe("Send CLI", () => {
     expect(text).toContain("Exit 0 alone doesn't prove the agent took the message: it doesn't tell \"Sent to <seat>\" from \"Typed into <seat>, unconfirmed\". Read the printed result, or the JSON outcome.");
     expect(text).toContain("A nonzero exit is not blanket permission to resend: a lost response may have delivered, and a retained draft-only attempt may still have recovery pending. Inspect the recorded outcome before deciding what to do.");
     expect(text).toContain("a typing_off list this machine keeps for that host (rig host edit --typing-off) doesn't apply to it");
+    // A send kept while its seat wakes, or after its wake fails, exits 1 like any retained send, and says it isn't delivered.
+    expect(text).toContain("A message kept while the seat wakes, or after its wake fails, also exits 1. It is saved for later delivery, but this attempt has not delivered it. A failed wake may need recovery.");
+    expect(text).toContain("Do not resend just because of the exit status: read the returned reason and inspect the original held message (rig seat held-messages <seat>). In --json, ok: true means the request was accepted; outcome: retained and sent: false mean it has not been delivered.");
   });
 
   // -------------------------------------------------------------------------

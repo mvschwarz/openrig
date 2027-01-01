@@ -22,6 +22,7 @@ const ctxOf = (list, kept = {}, lead = null) => ({
   api: async (p, o = {}) => {
     if (o.method === "POST" && p === "/api/studio/apps/turn-on") { H.posts.push(p); H.bodies.push(o.body); if (H.turnGate) await H.turnGate; return H.turnOn; }
     if (o.method === "POST") { H.posts.push(p); return { ok: true, archived: /\/archive$/.test(p) }; }
+    if (p === "/api/studio/previews") return { previews: [] };   // the Previews group's own read: not the apps list
     if (p === "/api/studio/apps/shipped") { H.shippedReads++; return H.shipped; }
     H.reads++; if (H.gate) await H.gate;
     return typeof list === "function" ? list(H.reads) : list;
@@ -137,10 +138,10 @@ window.harness.run = async () => {
   check("place: a large set is a grid per group, headed with its count", [...main.querySelectorAll(".ap-section")].map((x) => `${x.querySelector(".v2-sech").textContent}:${x.querySelector(".v2-secmeta").textContent}:${x.querySelectorAll(".ap-card").length}`).join() === "desk:8 apps:8,field:4 apps:4"
     && main.querySelector(".v2-head .v2-sub")?.textContent.endsWith("· 12 apps in 2 groups"), [...main.querySelectorAll(".ap-section")].map((x) => x.textContent.slice(0, 30)).join(" | "));
   main = fresh("main"); await apps.main(main, { app: "kept" }, ctxOf(placeList), sig());
-  check("an app open: Apps › its group, its name, Kept by and Talk to <keeper> (its conversation beside the app)", [...main.querySelectorAll(".or-crumbs li")].map((l) => l.textContent).join(" > ") === "Apps > web" && main.querySelector(".or-crumbs a")?.getAttribute("href") === "/apps/"
-    && main.querySelector("#apptitle")?.textContent === "Kept one" && main.querySelector(".ap-sub")?.textContent === "Kept by its agent.Kept by rosa" && main.querySelector("button[data-app-talk]")?.getAttribute("aria-pressed") === "false"
+  check("an app open: Apps › its group, its name, Agent: <its agent> · Change and Talk to <agent> (its conversation beside the app)", [...main.querySelectorAll(".or-crumbs li")].map((l) => l.textContent).join(" > ") === "Apps > web" && main.querySelector(".or-crumbs a")?.getAttribute("href") === "/apps/"
+    && main.querySelector("#apptitle")?.textContent === "Kept one" && main.querySelector(".ap-sub")?.textContent === "Kept by its agent." && main.querySelector("#appagent")?.textContent === "Agent: rosa · Change" && main.querySelector("button[data-app-talk]")?.getAttribute("aria-pressed") === "false"
     && main.querySelector("a[data-app-talk-menu]")?.getAttribute("href") === "/apps/kept?peek=app-agent:rosa@team"
-    && main.querySelector("button[data-app-talk]")?.textContent === "Talk to rosa" && !main.querySelector("a[data-app-newtab]"), clean(main).slice(0, 500));
+    && main.querySelector("button[data-app-talk]")?.textContent === "Talk to" && main.querySelector("button[data-app-talk]")?.getAttribute("aria-label") === "Talk to rosa" && !main.querySelector("a[data-app-newtab]"), clean(main).slice(0, 500));
   // Talk to is pressed while its conversation is open in the drawer (the kit's pressed button), and pressing it again closes it.
   {
     const talk = main.querySelector("button[data-app-talk]"), viewer = document.createElement("div"); viewer.id = "viewer"; document.body.append(viewer);
@@ -214,6 +215,31 @@ window.harness.run = async () => {
   check("Archive: posted, the bar says archived, Restore offered, the rail refreshed", H.posts.join() === "/api/studio/apps/tool/archive" && main.querySelector("#archstate").textContent === "archived"
     && ab.textContent === "Restore" && /Moved to Archived\. The app is still open\./.test(main.querySelector("#archmsg").textContent) && H.refreshed === 1, `${H.posts} ${ab.textContent} ${H.refreshed}`);
 
+  // 11. A running preview that listens on every address isn't opened until the person chooses Preview anyway (kept for this tab);
+  // one on this machine's own address, or a stopped one, is drawn as before.
+  const held = { id: "shed-site/main", project: "shed-site", branch: "main", label: "shed-site · main", state: "running", folder: "shed", open: true };
+  const pctx = (pv) => ({ ...ctxOf({}), api: async (p) => (p.endsWith("/open") ? { preview: pv, to: "https://shed.fixture.test/?t=1" } : { previews: [] }) });
+  try { sessionStorage.removeItem("openrig.preview.anyway.shed-site/main"); } catch { /* storage off */ }
+  main = fresh("main"); H.went = [];
+  await apps.main(main, { app: "", preview: held.id }, pctx(held), sig());
+  const hn = main.querySelector("[data-preview-held]");
+  check("held: no frame and no new tab; the line, the fix and Preview anyway", !main.querySelector("iframe") && !main.querySelector("[data-preview-newtab]")
+    && /Not opened yet\. It listens on every address/.test(hn?.textContent ?? "") && /restart it for this machine only/.test(hn?.textContent ?? "")
+    && main.querySelector("[data-preview-anyway]")?.textContent === "Preview anyway" && !main.querySelector("[data-preview-line]"), clean(main).slice(0, 300));
+  main.querySelector("[data-preview-anyway]")?.click();
+  check("Preview anyway: the page draws again in place", H.went.length === 1 && H.went[0][1] === true, JSON.stringify(H.went));
+  main = fresh("main");
+  await apps.main(main, { app: "", preview: held.id }, pctx(held), sig());
+  check("chosen for this tab: framed, the new tab offered, and the open note kept", main.querySelector("iframe")?.getAttribute("src") === "https://shed.fixture.test/?t=1"
+    && main.querySelector("[data-preview-newtab]") && main.querySelector("[data-preview-public]") && !main.querySelector("[data-preview-held]"));
+  try { sessionStorage.removeItem("openrig.preview.anyway.shed-site/main"); } catch { /* storage off */ }
+  main = fresh("main");
+  await apps.main(main, { app: "", preview: "shed-site/own" }, pctx({ ...held, id: "shed-site/own", open: false }), sig());
+  check("this machine only: framed straight away, no note", main.querySelector("iframe") && !main.querySelector("[data-preview-held]") && !main.querySelector("[data-preview-public]"));
+  main = fresh("main");
+  await apps.main(main, { app: "", preview: "shed-site/stopped" }, pctx({ ...held, id: "shed-site/stopped", state: "stopped" }), sig());
+  check("stopped: its own line, never held", !main.querySelector("[data-preview-held]") && main.querySelector("[data-preview-line]"));
+
   // 10. Leaving: an aborted draw draws nothing; the frame bridge is removed.
   main = fresh("main"); const lc = new AbortController();
   let rel; H.gate = new Promise((r) => { rel = r; });
@@ -233,6 +259,14 @@ window.harness.run = async () => {
   check("off apps: each shipped app that's off, by name, with Turn on; an app that's on isn't listed", offRows() === "observatory:Observatory:Turn on,notes:Notes:Turn on"
     && main.querySelector(".ap-card[data-app=\"files\"]") && /Ready to turn on/.test(main.querySelector("[data-apps-off]")?.textContent ?? ""), offRows());
   check("off apps: there's no Turn off anywhere", !/Turn off/i.test(main.textContent));
+  // Each row says what the app is, in the app's own one line (its manifest's summary); none, no line.
+  H.shipped = { apps: SHIP.apps.map((x) => (x.id === "observatory" ? { ...x, summary: "Watch a team of agents work, live." } : x)) };
+  main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  const sumOf = (/** @type {string} */ id) => main.querySelector(`[data-app-off="${id}"] .ap-offsum`)?.textContent ?? null;
+  check("off apps: each row's one line, under its name; an app with no summary has no line", sumOf("observatory") === "Watch a team of agents work, live." && sumOf("notes") === null
+    && offRows() === "observatory:Observatory:Turn on,notes:Notes:Turn on", `${sumOf("observatory")}|${sumOf("notes")}|${offRows()}`);
+  H.shipped = { apps: [{ id: "x", name: "X", summary: XSS, on: false }] }; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  check("off apps: markup in a summary is text", !main.querySelector("img") && main.querySelector("[data-app-off] .ap-offsum")?.textContent === XSS);
   H.shipped = { ok: false, status: 409, why: "This Studio has no installed release, so it ships no apps to turn on." }; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
   check("off apps: nothing shipped to read, no section and no error on the page", !main.querySelector("[data-apps-off]") && main.querySelectorAll(".ap-card").length === 1);
   H.shipped = SHIP; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf({ apps: [], archive: { state: "available" } }), sig());

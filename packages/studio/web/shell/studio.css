@@ -620,7 +620,15 @@ openrig-shell[narrow] .v2-page{padding:var(--or-space-4)}
 .v2-state.working{color:var(--or-ok)} .v2-state.waiting{color:var(--or-wait)} .v2-state.stuck{color:var(--or-danger)} .v2-state.idle,.v2-state.offline{color:var(--or-muted)}
 .v2-section{display:flex;flex-direction:column;gap:var(--or-space-3)}
 .v2-section + .v2-section{margin-top:var(--or-space-4)}
-/* The quiet Offline group at the end: a closed disclosure with a section head; open, its sub then the cards. */
+/* A seat that stopped unexpectedly: the kit's icon in the dot's place, in the warning colour. A state's muted line under it. */
+.v2-lost{display:inline-flex;align-items:center;flex:none;color:var(--or-wait)}
+.v2-lost::before{content:"\200b"}   /* a text baseline, so what follows the words lines up with them */
+:is(.v2a-head,[data-machine-chip]) .v2a-chip.v2a-chip:has(.v2-lost){color:var(--or-wait)}   /* a header's other states keep neutral words */
+.v2-treelost{display:flex;align-items:baseline;gap:6px;white-space:normal;color:var(--or-wait);font-size:var(--or-tag-size);line-height:var(--or-tag-lh)}
+.or-tree-row:has(.v2-treelost){height:auto;padding-block:4px}
+.or-agent-cards.small .or-agent-card:has([data-restart]) .or-agent-card-links{display:flex}   /* a Restart shows at every size */
+.v2-statenote{display:block;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);white-space:normal}
+/* The quiet groups at the end, Stopped (open) and Offline (closed): a disclosure with a section head; open, its sub then the cards. */
 .v2-quiet > details > summary{display:flex;align-items:baseline;gap:var(--or-space-2);list-style:none;cursor:pointer;border-radius:var(--or-radius-control)}
 .v2-quiet > details > summary::-webkit-details-marker{display:none}
 .v2-quiet > details > summary::before{content:"";flex:none;align-self:center;width:6px;height:6px;margin-right:var(--or-space-1);border-right:1.5px solid var(--or-muted);border-bottom:1.5px solid var(--or-muted);transform:rotate(-45deg);transition:transform .15s}
@@ -628,6 +636,7 @@ openrig-shell[narrow] .v2-page{padding:var(--or-space-4)}
 .v2-quiet > details > summary .v2-sech{color:var(--or-text-2)}
 .v2-quiet > details > summary:hover .v2-sech{color:var(--or-text)}
 .v2-quiet > details > summary:focus-visible{outline:var(--or-focus);outline-offset:2px}
+.v2-quiet > details > .or-agent-cards{margin-top:var(--or-space-3)}
 .v2-quiet > details > .v2-sub{margin:var(--or-space-2) 0 var(--or-space-3);color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
 @media (prefers-reduced-motion: reduce){ .v2-quiet > details > summary::before{transition:none} }   /* sections 32 apart (the page's 16 gap + 16) */
 .v2-sec{display:flex;align-items:baseline;gap:var(--or-space-2);min-width:0}
@@ -675,6 +684,8 @@ openrig-shell[narrow] .v2-table :is(.v2-where,.v2-doing,.v2-pod){display:none}
 openrig-shell[narrow] .v2-table{table-layout:fixed;width:100%}
 openrig-shell[narrow] .v2-table :is(td,th){overflow-wrap:anywhere}
 openrig-shell[narrow] .v2-table .v2-state{white-space:normal}
+openrig-shell[narrow] .v2-table td:has([data-restart]){white-space:normal}   /* Restart wraps under a long state */
+.v2-table [data-restart]{white-space:nowrap}
 /* ---- An agent's page (web/places/agents/index.mjs, agent-page.mjs, agent-work.mjs, knows.mjs).
    The parts are the kit's (.or-crumbs, .or-chip.mono, .or-dot, .or-tabs and .segmented, .or-table, .or-split, .or-kv, .or-notice.band,
    .or-card.urgent, .or-ref, .or-search, .or-btn); this is the page's own layout, and the messages and composer the kit doesn't have yet. ---- */
@@ -870,6 +881,9 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
 .st-mmode{padding:2px 8px 8px}
 .st-mmode small{font-size:var(--or-tag-size)}
 .st-mnote{margin:0;padding:4px 8px 8px;color:var(--or-muted);font:400 var(--or-micro-size)/var(--or-micro-lh) var(--or-sans)}
+.st-mswitch{display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer}
+.st-mswitch:focus-within{background:var(--or-panel)}
+.st-mswitch span{font:400 var(--or-label-size)/var(--or-label-lh) var(--or-sans)}
 /* Files: one browser. The kit's crumbs, table and tree; only the row's name link and the file view are laid out here. */
 .fl-page{max-width:1040px}
 .fl-crumbs{margin-bottom:-6px}
@@ -907,7 +921,9 @@ openrig-shell[narrow] .fl-table .fl-changed{display:none}
 .ap-offsec{margin-top:24px}
 .ap-offlist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
 .ap-offrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--or-line);border-radius:var(--or-radius-card)}
-.ap-offname{flex:1 1 12ch;min-width:0;font-weight:600}
+.ap-offtext{flex:1 1 24ch;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ap-offname{min-width:0;font-weight:600}
+.ap-offsum{color:var(--or-text-2);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
 .ap-offrow > .ap-msg{flex-basis:100%}
 .ap-offrow .or-btn[aria-disabled="true"]{opacity:.6;cursor:progress}
 .ap-cardhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
@@ -956,9 +972,26 @@ openrig-shell[narrow] .ap-sub,openrig-shell[narrow] .ap-head .or-crumbs{display:
 .ap-more{display:inline-block}   /* "…": Archive lives here at every width, so it isn't one stray click away in the row */
 .ap-actions #archbtn{display:none}   /* the menu item runs it */
 .ap-more [data-app-talk-menu]{display:none}   /* Talk to is in the row on a wider screen */
+/* An app's agent (agent-pick.mjs): beside the line, whole; on a phone it's in the … menu */
+.ap-agentwrap{white-space:nowrap;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-agent .ap-agent-btn{padding:0;border:0;background:none;color:var(--or-link,var(--or-text));font:inherit;text-decoration:underline;cursor:pointer}
+.ap-more [data-app-agent-menu]{display:none}
+openrig-shell[narrow] .ap-agentwrap{display:none}
+openrig-shell[narrow] .ap-more [data-app-agent-menu]{display:block}
+.ap-pick{display:flex;flex-direction:column;gap:8px;padding:12px 16px;box-shadow:inset 0 -1px 0 var(--or-line)}
+.ap-pick-title{margin:0;color:var(--or-text);font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.ap-pick-sub{margin:0;max-width:72ch;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-pick-list{display:flex;flex-direction:column;gap:4px;margin:0;padding:0;list-style:none}
+.ap-pick-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;min-height:44px;padding:4px 12px;border:1px solid var(--or-line);border-radius:6px;background:none;color:var(--or-text);text-align:left;cursor:pointer;font:inherit}
+.ap-pick-row[aria-current="true"]{border-color:var(--or-text)}
+.ap-pick-row:disabled{opacity:.6;cursor:default}
+.ap-pick-name{font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.ap-pick-kind,.ap-pick-now{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-pick-close{align-self:flex-start}
+.ap-open > .ap-agentmsg:not(:empty){padding:4px 16px}
 openrig-shell[narrow] .ap-more [data-app-talk-menu]{display:block}
 .ap-more > .or-menu > summary{min-width:32px;height:32px}
-openrig-shell[narrow] .ap-actions .or-btn:not([data-app-newtab]){display:none}   /* on a phone: the name, Open in a new tab and "…" */
+openrig-shell[narrow] .ap-actions .or-btn:not([data-app-newtab]){display:none}   /* on a phone: the name and "…" (Open in a new tab is in the menu, below) */
 openrig-shell[narrow] .ap-more{display:inline-block}
 /* On a phone the app takes the screen between the top bar and the tool bar: an explicit height, so it never depends on the narrow grid's rows. */
 #studio > openrig-shell[narrow]:has(.ap-open)::part(frame){padding-top:0}
@@ -1164,3 +1197,22 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 openrig-shell[narrow] .v2a-chint{display:none}
 .v2a-cbar > .or-btn{flex:none}   /* the request's words keep one line; the line beside them wraps */
 @media (prefers-reduced-motion: reduce){ .v2a-composer .box.v2a-cbox{transition:none} }
+/* "Agent: <name> · Change": the part gives way before the app's title does; a long name is cut with "…"; Change never is */
+.ap-agentwrap{flex:0 1 auto;min-width:0}
+.ap-agent{display:inline-flex;gap:4px;min-width:0;max-width:100%}
+.ap-agent .ap-agent-name{min-width:0;max-width:22ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ap-agent .ap-agent-btn{flex:none}
+.ap-head .ap-title{min-width:12ch;flex:0 1 auto}
+/* On a phone, Open in a new tab is in the "…" menu too, so the row keeps the app's name */
+.ap-more [data-app-newtab-menu]{display:none}
+openrig-shell[narrow] .ap-more [data-app-newtab-menu]{display:block}
+openrig-shell[narrow] .ap-actions [data-app-newtab]{display:none}
+
+/* Pictures with a message (agents/pictures.mjs): waiting above the box, and shown in the thread. */
+.v2a-pics{display:flex;flex-wrap:wrap;gap:8px;padding:8px 8px 0}
+.v2a-pic{position:relative;width:64px;height:64px;border-radius:6px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--or-line)}
+.v2a-pic img{width:100%;height:100%;object-fit:cover;display:block}
+.v2a-pic-x{position:absolute;top:2px;right:2px;width:20px;height:20px;border-radius:50%;border:0;background:var(--or-panel);color:var(--or-text);font-size:var(--or-meta-size);line-height:1;cursor:pointer}
+.v2a-cbox.dropping{box-shadow:0 0 0 2px var(--or-signal)}
+.v2a-shown{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 6px}
+.v2a-shown img{max-width:240px;max-height:240px;border-radius:6px;display:block}

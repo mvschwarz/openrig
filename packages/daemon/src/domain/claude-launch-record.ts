@@ -46,7 +46,8 @@ export interface ClaudeLaunchRecord {
   /** How `rigCli` was found: through the seat link the launch put first on its PATH, or as the first `rig` on its PATH (a
    *  managed launch's PATH has no seat link). Absent on a record with `rigCli` from before this was kept: a seat link. */
   rigVia?: LaunchRigVia;
-  /** For `rigVia: "path"`: the `rig` the PATH lookup found, which the seat's shell looks up again each time it runs rig. */
+  /** The `rig` the lookup found: for `rigVia: "path"`, the one the seat's shell looks up again each time it runs rig; for a
+   *  seat link read live, the link itself (absent: the link in the folder named for `rigCli`). */
   rigPath?: string;
 }
 

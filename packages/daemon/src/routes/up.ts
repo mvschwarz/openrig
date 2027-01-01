@@ -14,7 +14,7 @@ import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import { chooseRestoreSnapshot, joinAutomaticRestore, JOINED_AUTOMATIC_RESTORE_WARNING, runExistingRigRestore, type ExistingRigRestoreOutcome } from "../domain/existing-rig-restore.js";
 import { normalizeCwdOverride } from "../domain/cwd-resolution.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows, type RestorePermissionSeat } from "../domain/restore-plan-preview.js";
-import { piWrittenConversationForecast } from "../domain/pi-written-conversation.js";
+import { piRestoreForecast } from "../domain/pi-conversation-record.js";
 import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { planRestorePermission } from "../domain/permission-account.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
@@ -27,6 +27,7 @@ import { tmuxAttachCommand } from "../adapters/tmux-server.js";
 import { bundleInstallChecks, writeInstallAudit } from "./bundles.js";
 import { routingFailureWarnings } from "../domain/bundle-content-routing.js";
 import type { SpecLibraryEntry, SpecLibraryService } from "../domain/spec-library-service.js";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 
 /** The library rig spec a bare name names, as `rig up <name>` resolves it: one entry of that name (a user's spec ahead of a
  *  built-in of the same name), and `first-project`, the built-in starter's alias. None when the name is ambiguous. */
@@ -151,7 +152,7 @@ async function restoreByRigId(rigId: string, rigName: string | null, deps: Retur
     const permissionOf = restorer ? (seat: RestorePermissionSeat) =>
       planRestorePermission(snapshotRepo.db, { ...seat, restorePosture: () => restorer.resolveRestorePosture(seat.nodeId, rig.rig.id) }) : undefined;
     // #5224: a tokenless Pi occupant whose own launch named a session file Pi has written, which restore resumes.
-    const writtenConversation = piWrittenConversationForecast(snapshotRepo.db, deps.runtimeAdapters);
+    const writtenConversation = piRestoreForecast(snapshotRepo.db, deps.runtimeAdapters);
     return c.json(buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf, readRestorePoolState(snapshotRepo.db, rig.nodes), seatsStoppedBeforeStart(snapshotRepo.db, rig.nodes.map((node) => node.id)), writtenConversation), 200);
   }
 
@@ -300,6 +301,8 @@ upRoutes.post("/", async (c) => {
       // #513: with no active rig of that name, a sole archived one is restored. It is unarchived as it is restored, so the
       // rig that is running again shows in rig ps, and the answer says so (a plan says it would). Every door gets this here.
       const sole = rigs[0]!;
+      const policy = !plan && teamLifecyclePolicyResponse(c, "start", sole.id);
+      if (policy) return policy;
       let answer: { json: (data: unknown, status?: number) => Response } = c;
       if (activeRigs.length === 0) {
         const note = plan
@@ -327,6 +330,10 @@ upRoutes.post("/", async (c) => {
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
+
+  // All remaining sources create a fresh generation. A matching name is not an existing rig ID.
+  const policy = !plan && teamLifecyclePolicyResponse(c, "start", null);
+  if (policy) return policy;
 
   // ── OPR.0.4.4.11 — topology branch (FR-2..FR-5) ──────────────────────────
   if (sourceKind === "topology") {

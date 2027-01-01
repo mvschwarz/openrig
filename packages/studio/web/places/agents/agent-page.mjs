@@ -9,15 +9,16 @@
 import { html, render, nothing, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 import { icon } from "../../kit/icons.mjs";
+import { installConfirm } from "../../kit/confirm.mjs";
 import { kindOf } from "../../kit/agent-view.mjs";   // About's Kind: the kit's one word per app, as on the network
 import { rowOf, sayOf } from "./everything.mjs";
-import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, saysOf, isUpkeepLine, LWORDS } from "./locations.mjs";
+import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, saysOf, isUpkeepLine, KERNEL_RIG, LWORDS } from "./locations.mjs";
 import { hereName } from "./machines.mjs";
 import { dayClock } from "../../shell/times.mjs";
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";
 import { recoveryOf, checkingLine } from "./recovery.mjs";
 import { notesTpl } from "./setup-notes.mjs";   // an agent that started without its setup notes: the line and its action
-import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boards' mono chip   // a lead that needs a sign-in: the page's one orange is Sign in
+import { stateChipTpl, aboutState } from "./state-chip.mjs";   // a header's state: the boards' mono chip   // a lead that needs a sign-in: the page's one orange is Sign in
 
 /** An agent's one "Open in" menu: where this agent's terminal opens. "Herdr" names only the real Herdr app. */
 export const OWORDS = Object.freeze({
@@ -153,8 +154,11 @@ export function subline(a, { APP, machine = "" }) {
   const rig = rigOf(a), app = a?.about?.runtime || a?.app || "";
   // A machine's name as the Agents tree says it, its host in brackets kept: two machines can share a name (two "Computer 1").
   // The team by its name ("Kernel (Manager)", "Starter team"), never the rig id.
-  return [APP[app] ?? app, rig && rig !== HOSTED_RIG ? LWORDS.team(rig) : "", machine].filter(Boolean).join(" · ");
+  return [APP[app] ?? app, rig && rig !== HOSTED_RIG ? teamWords(a) : "", machine].filter(Boolean).join(" · ");
 }
+/** An agent's team as a person reads it, as Agents' tree says it: the kernel team by its one name, any other by its spec's own name where
+ *  Core reports one (rigLabel, "Build and check"), else its team's name (LWORDS.team). @param {any} a */
+const teamWords = (a) => { const rig = rigOf(a); return (rig !== KERNEL_RIG && typeof a?.rigLabel === "string" && a.rigLabel) || LWORDS.team(rig); };
 /** The rig name a Hosted box gives its team: generic, never the team's own name. */
 export const HOSTED_RIG = "hosted";
 
@@ -165,7 +169,7 @@ export function promptRef(d, a) {
   return open.length === 1 ? String(open[0].reference?.ref ?? "") : "";
 }
 /** The agent's state in THE one set of words (locations.mjs stateOf, the cards' own): Working · t, Waiting at a prompt · t, Needs you · t,
- *  Idle for / Idle since, On, Offline, Stopped (a shell in front of the agent). @param {any} a @param {Map<string, { at: string | null }> | null} [asks] */
+ *  Idle for / Idle since, On, Stopped, Stopped unexpectedly, Status unknown, Stopped (a shell in front of the agent). @param {any} a @param {Map<string, { at: string | null }> | null} [asks] */
 export function headState(a, asks = null, now = Date.now()) {
   const at = new Map([...(asks ?? new Map())].map(([k, v]) => [k, v?.at ?? ""]));
   const r = rowOf(a, { machine: "", machineId: null, asks: at });
@@ -195,9 +199,10 @@ export function crumbsOf(a, ctx) {
     // "General team · OpenRig hosts › hosted › workshop"). Its pod keeps its link, scoped under that rig.
     // Once the location is "Hosted machine <n>", its generic rig reads as its team, as in the tree: "Hosted machine 1 › General team".
     // A team by its name ("Kernel (Manager)", "Starter team"), never the rig id.
-    ...(rig && rig !== HOSTED_RIG ? [{ label: LWORDS.team(rig), href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }]
+    ...(rig && rig !== HOSTED_RIG ? [{ label: teamWords(a), href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }]
       : rig === HOSTED_RIG && place !== name ? [{ label: name, href: agentsLink({ scope: scopeKey.rig("here", rig) }), cls: "" }] : []),
-    ...(rig && pod ? [{ label: pod, href: agentsLink({ scope: scopeKey.pod("here", rig, pod) }), cls: "" }] : [])];
+    // The kernel's pods each hold one agent, whom the page's title already names ("Advisor"): no pod crumb repeating it as "advisor".
+    ...(rig && pod && rig !== KERNEL_RIG ? [{ label: pod, href: agentsLink({ scope: scopeKey.pod("here", rig, pod) }), cls: "" }] : [])];
   return html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol>${items.map((c) => html`<li class=${c.cls || nothing}><a href=${c.href}>${c.label}</a></li>`)}</ol></nav>`;
 }
 
@@ -442,7 +447,7 @@ export function aboutRows(a, ctx, o) {
   ];
   const started = dayClock(ab.startedAt);   // Core's startupCompletedAt: "Today, 8:58 AM", "26 Nov, 4:20 PM"
   /** @type {[string, unknown][]} */
-  const state = [[AWORDS.state, html`<span class=${`or-status v2-state ${s.cls}`}><span class=${`or-dot ${s.cls}`} aria-hidden="true"></span>${s.detail || s.words}</span>`], [AWORDS.network, net],
+  const state = [[AWORDS.state, aboutState(s)], [AWORDS.network, net],
     ...(started ? /** @type {[string, unknown][]} */ ([[AWORDS.started, started]]) : [])];
   return { who, state };
 }
@@ -504,6 +509,9 @@ export const RWORDS = {
   restarting: "Restarting…",
   sameConversation: (/** @type {string} */ a) => `${a} is back in the same conversation.`,
   newSession: (/** @type {string} */ a) => `${a} started a new session.`,
+  // Core couldn't check everything a fresh start needs (a startup file it couldn't read, say) and started it anyway, as the CLI does:
+  // said plainly, with Core's own warnings, so the person knows what to look at if it misbehaves.
+  unchecked: (/** @type {string[]} */ w) => `Some of what it needs couldn't be checked first: ${w.join(" ")}`,
   // Core called it resumed, but it came back in a different conversation than the one it was in (no button:
   // none would bring the newer one back).
   otherConversation: (/** @type {string} */ a) => `${a} restarted in an older conversation, not the one it was just in.`,
@@ -544,7 +552,11 @@ export function readBackSaid(name, cur, before) {
 }
 export const noAnswerTo = (r) => !r || r.unreached === true || r.status === 0 || r.status === 502 || r.status === 504;
 export function restartSaid(name, r) {
-  if (r?.ok === true) return r.resumed === true ? RWORDS.sameConversation(name) : r.resumedOther === true ? RWORDS.otherConversation(name) : RWORDS.newSession(name);
+  if (r?.ok === true) {
+    const base = r.resumed === true ? RWORDS.sameConversation(name) : r.resumedOther === true ? RWORDS.otherConversation(name) : RWORDS.newSession(name);
+    const w = Array.isArray(r.warnings) ? r.warnings.filter((/** @type {unknown} */ x) => typeof x === "string" && x) : [];
+    return w.length ? `${base} ${RWORDS.unchecked(w)}` : base;
+  }
   if (noAnswerTo(r)) return RWORDS.noAnswer(name);
   if (r.stopped) return /unresumable/i.test(String(r.why ?? "")) ? RWORDS.unresumable(name) : RWORDS.stoppedOnly(name);
   if (r.kind === "busy") return RWORDS.busyElsewhere(name);
@@ -611,6 +623,7 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
   const rig = rigOf(a) || "its rig";
   // This Studio's own lead isn't removed from here (the host refuses it too); Restart stays.
   const isLead = !!ctx.lead && a?.id === ctx.lead, leadName = ctx.lead ? String(ctx.lead).split("@")[0] : "";
+  signal.addEventListener("abort", installConfirm(el, "button:not([data-confirm-go])"), { once: true });   // the safe button: Cancel or Keep
   let ask = /** @type {null | "restart" | "fresh" | "remove" | "work"} */ (null), busy = false, said = "", lead = "";
   /** Core's forecast for a Restart, read before the confirm (its rig launch plan): only awaiting-decision or fresh-primed say it won't resume.
    *  The plan and Restart's own node launch read the same latest restore snapshot, so this forecasts what a plain Restart would do (a plain
@@ -645,12 +658,13 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
     if (p) { p.textContent = text; p.hidden = !text; }
   };
   const btn = (/** @type {string} */ cls, /** @type {unknown} */ words, /** @type {() => void} */ go, attr = "") => html`<button class=${`or-btn small${cls ? ` ${cls}` : ""}`} type="button" ?data-confirm-go=${attr === "go"} ?disabled=${busy} @click=${go}>${words}</button>`;
+  // Restart's forecast can answer after the person has opened another confirm (Remove): that confirm stays, and the forecast is dropped.
   const drawRow = () => { const running = !!kept()?.running; render(ask === null
-    ? html`<button class="or-btn small" type="button" data-restart ?disabled=${running} aria-busy=${running ? "true" : "false"} @click=${async () => { said = ""; forget(); ask = (await forecast()) ? "fresh" : "restart"; draw(); }}>${running ? RWORDS.restarting : RWORDS.restart}</button>${
+    ? html`<button class="or-btn small" type="button" data-restart ?disabled=${running} aria-busy=${running ? "true" : "false"} @click=${async () => { said = ""; forget(); const f = await forecast(); if (ask !== null) return; ask = f ? "fresh" : "restart"; draw(); }}>${running ? RWORDS.restarting : RWORDS.restart}</button>${
       !running && kept()?.offerFresh ? html`<button class="or-btn small" type="button" data-start-new @click=${() => act("fresh")}>${RWORDS.startNew}</button>` : nothing}${restartOnly ? nothing : folder}${
       isLead || restartOnly ? nothing : html`<button class="or-btn small danger v2a-remove" type="button" data-remove ?disabled=${running} @click=${() => { ask = "remove"; said = ""; forget(); draw(); }}>${RWORDS.remove}</button>`}`
     : html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="awq" data-confirm=${ask}><b id="awq">${ask === "restart" || ask === "fresh" ? RWORDS.restartTitle(a.name) : ask === "remove" ? RWORDS.removeTitle(a.name, rig) : RWORDS.hasWork(a.name, lead)}</b>${
-      ask === "work" ? nothing : html`<p>${ask === "restart" ? RWORDS.restartBody : ask === "fresh" ? RWORDS.cantResume(a.name) : RWORDS.removeBody}</p>`}<div class="v2a-row">${
+      ask === "work" ? nothing : html`<p>${ask === "restart" ? RWORDS.restartBody : ask === "fresh" ? RWORDS.cantResume(a.name) : RWORDS.removeBody}</p>`}<div class="or-actions">${
       ask === "restart" ? html`${btn("", RWORDS.restart, () => act("restart"), "go")}${btn("", RWORDS.cancel, () => { ask = null; draw(); })}`
       : ask === "fresh" ? html`${btn("", OFFLINE.has(a?.state) ? RWORDS.cancel : RWORDS.keepRunning, () => { ask = null; draw(); })}${btn("", RWORDS.startNew, () => act("fresh"), "go")}`
       : ask === "remove" ? html`${btn("danger", RWORDS.remove, () => act("remove"), "go")}${btn("", RWORDS.keep, () => { ask = null; draw(); })}`

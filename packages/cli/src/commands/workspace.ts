@@ -9,7 +9,7 @@
 //     resolved workspace (or a --workspace override). Reports state + fix-hints.
 
 import { Command } from "commander";
-import { DaemonClient } from "../client.js";
+import { DaemonClient, operatorAuthHeaders } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard } from "../daemon-lifecycle.js";
 import * as path from "node:path";
 import { realDeps } from "./daemon.js";
@@ -205,7 +205,71 @@ export function workspaceCommand(depsOverride?: WorkspaceDeps): Command {
       });
     });
 
+  // openrig#5910 — `rig workspace register`. Registers an existing project
+  // folder in the catalog; never copies, moves or installs anything.
+  cmd
+    .command("register <dir>")
+    .description(
+      "Register an existing project folder in the workspace catalog. Edits only the configured " +
+      "catalog - never copies, moves or installs the project. Without --rig, no rig " +
+      "association is added.",
+    )
+    .option("--rig <name>", "Associate this rig with the project")
+    .option("--plan", "Show what would change and write nothing")
+    .option("--json", "JSON output for agents")
+    .action(async (dirArg: string, opts: { rig?: string; plan?: boolean; json?: boolean }) => {
+      const dir = path.resolve(dirArg);
+      const deps = getDeps();
+      await withClient(deps, opts.json, async (client) => {
+        const res = await client.post<RegisterResult>("/api/workspace/register", {
+          dir, rigName: opts.rig, plan: opts.plan ?? false,
+        }, { headers: operatorAuthHeaders() });
+        if (res.status >= 400) {
+          if (opts.json) {
+            console.log(JSON.stringify(res.data));
+          } else {
+            const data = res.data as { detail?: string; message?: string } | null | undefined;
+            console.error(data?.detail ?? data?.message ?? `Register failed (HTTP ${res.status})`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+        const result = res.data;
+        if (opts.json) {
+          console.log(JSON.stringify(result));
+          return;
+        }
+        renderHumanRegisterResult(result);
+      });
+    });
+
   return cmd;
+}
+
+interface RegisterResult {
+  status: "registered" | "associated" | "already_registered" | "conflict";
+  projectId: string;
+  projectRoot: string;
+  catalogPath: string;
+  rigName?: string;
+  projectFolderKept?: boolean;
+  detail?: string;
+  planned?: true;
+}
+
+function renderHumanRegisterResult(r: RegisterResult): void {
+  const planTag = r.planned ? " (plan — nothing was written)" : "";
+  switch (r.status) {
+    case "registered":
+      console.log(`Registered '${r.projectId}' at ${r.projectRoot} in ${r.catalogPath}${planTag}.`);
+      break;
+    case "associated":
+      console.log(`Associated rig '${r.rigName}' with '${r.projectId}' in ${r.catalogPath}${planTag}.`);
+      break;
+    case "already_registered":
+      console.log(`'${r.projectId}' is already registered in ${r.catalogPath}; nothing to change.`);
+      break;
+  }
 }
 
 function renderHumanReport(r: ValidationReport): void {

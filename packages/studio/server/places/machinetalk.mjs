@@ -84,6 +84,10 @@ export function talkOutcome(r) {
   const b = r?.body;
   if (!r || !r.status || r.status >= 500 && b?.outcome === undefined) return "unknown";
   if (r.status === 202 || b?.outcome === "unconfirmed") return "unknown";
+  // Held by the agent's typing guard on its machine (Core's 200, ok, outcome retained, sent false): not typed, so never "delivered".
+  if (r.status === 200 && (b?.outcome === "retained" || b?.remote?.outcome === "retained")) return "held";
+  // Refused at a prompt with nothing typed, and kept as a queue row there for the seat's next turn (#5108): not delivered.
+  if (r.status === 200 && b?.outcome === "queued") return "queued";
   if (r.status === 200 && b?.ok === true) return "delivered";
   if (b?.outcome === "auth-failed") return "auth";
   if (b?.outcome === "unavailable") return "unavailable";
@@ -97,6 +101,13 @@ export function talkOutcome(r) {
   if (r.status === 409 && b?.error === "unsupported_transport") return "ssh";
   return "refused";
 }
+
+/** The guard's reasons under which Core types a held message by itself once the agent's own input clears (its draft-aware delivery). */
+const HELD_WAITS = new Set(["draft_input_busy", "draft_input_changed", "draft_input_unknown", "draft_held_behind_earlier"]);
+/** A held send's one fact the page needs: whether it goes by itself there. @param {{ body?: any } | null} r */
+export const heldWaits = (r) => HELD_WAITS.has(String(r?.body?.reason ?? r?.body?.remote?.reason ?? ""));
+/** Why it's held there (Core's reason code), so the page can say which; null when Core named none. @param {{ body?: any } | null} r */
+export const heldCode = (r) => { const c = String(r?.body?.reason ?? r?.body?.remote?.reason ?? ""); return /^[a-z_]{1,60}$/.test(c) ? c : null; };
 
 const promptLine = (/** @type {string} */ l) => /^(?:[❯›]|>)\s+\S/.test(l);
 const bare = (/** @type {string} */ l) => l.replace(/^\s*(?:[❯›>]\s*)?/, "").replace(/\s+$/, "");
@@ -236,7 +247,7 @@ export function createMachineTalk({ machines = machinesDefault, now = Date.now, 
       const agents = await machines.agents(get, mach.id).catch(() => null);
       if (!current(agents)) return false;
       const st = (agents.body?.agents ?? []).find((a) => a?.seat === seat)?.state;
-      return st === "detached" || st === "exited" || st === "stopped";
+      return st === "detached" || st === "exited" || st === "stopped" || st === "released";
     };
     /** Whether this Studio may type into the seat: "on", "off" (on its machine's protected list) or "unknown" (that list can't be read). */
     const typing = async () => { const g = protect ? await protect.state(mach.id, seat) : "open"; return g === "protected" ? "off" : g === "unknown" ? "unknown" : "on"; };
@@ -288,8 +299,8 @@ export function createMachineTalk({ machines = machinesDefault, now = Date.now, 
     const before = sentLine && typeof probe?.body?.content === "string" ? echoesIn(linesOf(probe.body.content), { sentLine, actor, match }).length : 0;
     const facts = { ...(sentLine ? { sentLine, match, before } : {}), ...(typeof r?.body?.stamp === "string" ? { stamp: r.body.stamp } : {}) };
     // The message carries who it went as, and who typed it when that's someone else (its first line); this host's log keeps it too.
-    if (actedBy && (outcome === "delivered" || outcome === "unknown")) log(`studio-ui talk: to ${seat} on ${mach.id} sent as ${actor}, typed by ${actedBy}`);
-    return json(200, { ok: outcome === "delivered", outcome, ...facts }), true;
+    if (actedBy && (outcome === "delivered" || outcome === "unknown" || (outcome === "held" && heldWaits(r)))) log(`studio-ui talk: to ${seat} on ${mach.id} sent as ${actor}, typed by ${actedBy}`);
+    return json(200, { ok: outcome === "delivered", outcome, ...facts, ...(outcome === "held" ? { waits: heldWaits(r), ...(heldCode(r) ? { code: heldCode(r) } : {}) } : {}) }), true;
   };
 }
 

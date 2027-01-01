@@ -280,6 +280,26 @@ test("annotation-context picks the board: a new key and a reload; the same conte
   assert.equal(s.layer.seen.shell.scope(), "board", "only the open app declares");
 });
 
+// KpHtl: a new target keeps the same board, so it's the guarded reload a new document is: never while the person is drawing (it waits for
+// a quiet poll), and over a board whose save failed only a re-measure, so the unsaved mark stays.
+test("a same-board target change waits while the person draws, and over an unsaved board only re-measures", async () => {
+  const inner = { getElementById: (id) => (id === "artifactFrame" ? { tagName: "IFRAME", contentDocument: { id: "in" }, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }) } : null) };
+  const s = await setup({ inner, api: { saveOk: false } }), src = s.frames.board.contentWindow;
+  await s.advance(0);
+  s.stage.children[0].fire("pointerdown", {});                                  // the person is drawing
+  s.handle.message({ t: "annotation-target", frame: "artifactFrame" }, src);
+  assert.deepEqual(s.layer.seen.surfaces, [], "not while they draw");
+  s.win.fire("pointerup", {});
+  await s.advance(2000); await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "once they've stopped, at a quiet poll");
+  // A board whose latest save failed: a target change re-measures and keeps the unsaved mark.
+  await assert.rejects(s.layer.seen.opts.store.save("board", [{ id: "mine" }]));
+  const refreshes = s.layer.seen.refreshes;
+  s.handle.message({ t: "annotation-target", frame: null }, src);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "no reload over the unsaved mark");
+  assert.equal(s.layer.seen.refreshes, refreshes + 1, "only a re-measure");
+});
+
 test("annotation-target: the layer looks inside the named same-origin frame, offsets added; cross-origin is spatial only; null goes back", async () => {
   const innerDoc = { id: "inner" }, nested = { tagName: "IFRAME", contentDocument: innerDoc, getBoundingClientRect: () => ({ left: 10, top: 20, width: 300, height: 200 }) };
   const outerDoc = { getElementById: (id) => (id === "artifactFrame" ? nested : null) };
@@ -719,4 +739,198 @@ test("a new document loaded while the person is drawing tells the layer only onc
   await s.advance(2000);
   assert.deepEqual(s.layer.seen.surfaces, ["board"], "once");
   s.handle.destroy();
+});
+
+// A store whose board reads wait until the test answers them (each read is a deferred, answered in order), and whose saves answer as `saves`
+// says. For the load/save races: a read begun before a save, answered after it.
+function heldApi({ boards = {}, saveOk = true, holdWrites = false } = {}) {
+  const held = new Map(Object.entries(boards)), pending = [], writes = [];
+  let release = () => {}, gate = holdWrites ? new Promise((r) => { release = r; }) : null;
+  const copy = (v) => JSON.parse(JSON.stringify(v));
+  const fn = async (p, init = {}) => {
+    if (p.startsWith("/api/annotations?scope=")) {
+      const scope = decodeURIComponent(p.split("=")[1]);
+      let answer; const gate = new Promise((r) => { answer = r; });
+      pending.push({ scope, answer: (records = held.get(scope) ?? []) => answer({ ok: true, scope, records: copy(records) }), fail: () => answer({ ok: false, status: 502 }) });
+      return gate;
+    }
+    if (p === "/api/annotations") {
+      writes.push(copy(init.body));
+      if (gate) await gate;
+      if (!saveOk) return { ok: false, status: 502, why: "The apps runtime isn't answering." };
+      const { mergeBoard } = await host();
+      held.set(init.body.scope, copy(mergeBoard(held.get(init.body.scope) ?? [], init.body.base, init.body.records)));
+      return { ok: true };
+    }
+    return { ok: false, status: 404 };
+  };
+  return { fn, pending, writes, board: (scope) => held.get(scope), next: () => pending.shift(), setSaveOk: (v) => { saveOk = v; }, release: () => release() };
+}
+
+// KpHtY: a load begun before the person drew, answered after that mark's save failed, must not hand back the older board: the layer would
+// replace its list with it and the unsaved mark would be gone from the page (the board never had it).
+test("a load begun before a failed save, answered after it, keeps the page's newer unsaved marks and their unsaved state", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "kept" }, drawn = { id: "new", note: "drawn meanwhile" };
+  const a = heldApi({ boards: { board: [old] }, saveOk: false }), store = annotationStore(/** @type {any} */ ({ api: a.fn }));
+  const first = store.load("board"); await flush(); a.next().answer(); assert.deepEqual(await first, [old]);
+  const reload = store.load("board"); await flush();                       // a poll's reload, still being read
+  await assert.rejects(store.save("board", [old, drawn]));                   // the person draws; the save fails
+  assert.equal(store.unsaved("board"), true);
+  a.next().answer();                                                           // the older read answers now
+  assert.deepEqual(await reload, [old, drawn], "the page's newer marks, not the older board");
+  assert.equal(store.unsaved("board"), true, "still unsaved: the board doesn't have the new mark");
+  assert.deepEqual(store.held("board"), [old], "the board as read stays the base for the next save");
+  // A save that worked after the read began: the load answers the saved list, the newer one.
+  a.setSaveOk(true);
+  const again = store.load("board"); await flush();
+  await store.save("board", [old, drawn]);
+  a.next().answer([old]);
+  assert.deepEqual(await again, [old, drawn], "the saved list, newer than the read");
+  assert.equal(store.unsaved("board"), false);
+});
+
+// KpHtY: the older read answers while the save is still on its way (its POST not yet back). The page's list is the one
+// being saved, not the board as read: handing back the older board drops the new mark, and the next save would then remove it from the
+// board too (the base would carry it). Whether that save then works or fails, the mark stays.
+for (const outcome of ["works", "fails"]) test(`an older load answered while a save is still on its way keeps the mark being saved (the save ${outcome})`, async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "kept" }, drawn = { id: "new", note: "drawn meanwhile" };
+  const a = heldApi({ boards: { board: [old] }, holdWrites: true, saveOk: outcome === "works" }), store = annotationStore(/** @type {any} */ ({ api: a.fn }));
+  const first = store.load("board"); await flush(); a.next().answer(); assert.deepEqual(await first, [old]);
+  const reload = store.load("board"); await flush();                       // a poll's reload, still being read
+  const saving = store.save("board", [old, drawn]); await flush();            // the person draws; the save's POST is on its way
+  a.next().answer();                                                           // the older read answers first
+  assert.deepEqual(await reload, [old, drawn], "the list being saved, not the older board");
+  a.release();
+  if (outcome === "works") {
+    await saving;
+    assert.deepEqual(a.board("board"), [old, drawn]);
+    assert.deepEqual(store.held("board"), [old, drawn], "the saved list is the base now");
+  } else {
+    await assert.rejects(saving);
+    assert.equal(store.unsaved("board"), true, "the board doesn't have the mark, and the page still shows it");
+    assert.deepEqual(store.held("board"), [old], "the board as read stays the base");
+  }
+});
+
+// The SDK layer's own board handling (@openrig/studio 0.9.0-pre.6, app/annotations.js: loadSurface, add and write), over the real store:
+// loadSurface moves state.scope to the new board BEFORE its read replaces state.records, and a mark added meanwhile is written with
+// save(state.scope, state.records), so the new board's name with the old board's list. This drives that exact order.
+function sdkLayer(store) {
+  const state = { scope: null, records: [], loading: 0 };
+  return {
+    state,
+    async loadSurface(scope) { const token = ++state.loading; state.scope = scope; state.records = JSON.parse(JSON.stringify(await store.load(scope))); return token === state.loading; },
+    add(mark) { state.records.push(mark); return store.save(state.scope, JSON.parse(JSON.stringify(state.records))); },
+    remove(id) { state.records = state.records.filter((r) => r.id !== id); return store.save(state.scope, JSON.parse(JSON.stringify(state.records))); },
+  };
+}
+
+// KpHtb (Major): a mark drawn while the layer moves to another board is kept for the board it was drawn on, shown there once
+// that board's read answers, and saved there; the old board's marks never move. No second draw.
+test("a mark drawn during a switch to a new board lands on that board, shown without a redraw; the old board's marks never move", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "on the first page" }, drawn = { id: "new", note: "drawn during the switch" };
+  const a = heldApi({ boards: { board: [old], "board\u0000page-2": [] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+  const first = layer.loadSurface("board"); await flush(); a.next().answer(); await first;
+  const switching = layer.loadSurface("board\u0000page-2"); await flush();   // its read is on its way
+  let settled = false;
+  const saved = layer.add(drawn).then(() => { settled = true; });           // the person draws: save(new board, [old, new])
+  await flush();
+  assert.equal(a.writes.length, 0, "nothing written yet: that list is the old board's");
+  assert.equal(store.unsaved("board\u0000page-2"), true, "truthfully not saved yet");
+  assert.deepEqual(store.pending("board\u0000page-2"), [drawn], "kept for its own board");
+  assert.equal(settled, false);
+  a.next().answer();                                                          // the new board's read answers
+  assert.equal(await switching, true);
+  assert.deepEqual(layer.state.records, [drawn], "the layer shows the new board with the mark, no redraw");
+  await saved;
+  assert.equal(settled, true, "the person's save settles once it's on its board");
+  assert.deepEqual(a.board("board\u0000page-2"), [drawn], "saved to the board it was drawn on");
+  assert.deepEqual(a.board("board"), [old], "the first board keeps its own marks");
+  assert.ok(a.writes.every((w) => !w.records.some((r) => r.id === "old") || w.scope === "board"), "no write ever carried the old board's mark to another board");
+  assert.equal(store.unsaved("board\u0000page-2"), false);
+});
+
+test("a mark drawn while going back to a board read before lands there with that board's own marks; neither board takes the other's", async () => {
+  const { annotationStore } = await host();
+  const a1 = { id: "a1", note: "board A" }, b1 = { id: "b1", note: "board B" }, drawn = { id: "x", note: "drawn going back" };
+  const a = heldApi({ boards: { A: [a1], B: [b1] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+  let l = layer.loadSurface("A"); await flush(); a.next().answer(); await l;
+  l = layer.loadSurface("B"); await flush(); a.next().answer(); await l;
+  const back = layer.loadSurface("A"); await flush();
+  const saved = layer.add(drawn); await flush();                              // save(A, [b1, x])
+  a.next().answer(); await back;
+  assert.deepEqual(layer.state.records, [a1, drawn], "A's own mark and the new one");
+  await saved;
+  assert.deepEqual(a.board("A"), [a1, drawn]);
+  assert.deepEqual(a.board("B"), [b1], "B keeps its own marks");
+});
+
+test("a mark drawn during a switch whose read fails is still saved to its board, adding only it; if that save fails it stays shown and unsaved", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "first page" }, there = { id: "there", note: "already on page 2" }, drawn = { id: "new", note: "drawn during the switch" };
+  for (const saveOk of [true, false]) {
+    const a = heldApi({ boards: { board: [old], "board\u0000page-2": [there] }, saveOk }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+    const first = layer.loadSurface("board"); await flush(); a.next().answer(); await first;
+    const switching = layer.loadSurface("board\u0000page-2"); await flush();
+    const saved = layer.add(drawn); await flush();
+    a.next().fail();                                                          // the new board can't be read
+    await switching;
+    assert.deepEqual(layer.state.records, [drawn], "the page keeps showing the mark");
+    if (saveOk) {
+      await saved;
+      assert.deepEqual(a.board("board\u0000page-2"), [there, drawn], "added to its board; the board's own mark stays (a base of none removes nothing)");
+      assert.equal(store.unsaved("board\u0000page-2"), false);
+    } else {
+      await assert.rejects(saved);
+      assert.equal(store.unsaved("board\u0000page-2"), true, "truthfully unsaved, and no poll reloads over it");
+      assert.deepEqual(a.board("board\u0000page-2"), [there], "nothing written");
+    }
+    assert.deepEqual(a.board("board"), [old], "the first board keeps its own marks");
+  }
+});
+
+test("a switch with nothing new drawn writes nothing anywhere; a same-board refresh saves as before", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "first page" };
+  const a = heldApi({ boards: { board: [old], "board\u0000page-2": [] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+  const first = layer.loadSurface("board"); await flush(); a.next().answer(); await first;
+  const switching = layer.loadSurface("board\u0000page-2"); await flush();
+  await store.save("board\u0000page-2", [old]);                                  // the old list again, nothing new
+  a.next().answer(); await switching;
+  assert.equal(a.writes.length, 0, "nothing written: no mark of the old board moves");
+  assert.deepEqual(layer.state.records, []);
+  // A refresh of the board the layer shows: the normal save.
+  const drawn = { id: "n", note: "on page 2" };
+  await layer.add(drawn);
+  assert.deepEqual(a.board("board\u0000page-2"), [drawn]);
+});
+
+// A mark drawn during the switch and then undone (or deleted) before the new board's read answers is gone: the layer's list is the
+// truth, so nothing of it is kept, shown or saved, and the person's saves settle.
+test("a mark drawn and then undone during a switch is neither shown nor saved once the new board's read answers", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "first page" }, drawn = { id: "new", note: "drawn, then undone" }, kept = { id: "kept", note: "drawn and kept" };
+  const a = heldApi({ boards: { board: [old], "board\u0000page-2": [] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+  const first = layer.loadSurface("board"); await flush(); a.next().answer(); await first;
+  const switching = layer.loadSurface("board\u0000page-2"); await flush();
+  const drew = layer.add(drawn); await flush();
+  const undid = layer.remove("new"); await flush();                           // undone before the read answers
+  assert.deepEqual(store.pending("board\u0000page-2"), [], "nothing is waiting any more");
+  await drew; await undid;                                                     // both of the person's saves settle
+  a.next().answer(); await switching;
+  assert.deepEqual(layer.state.records, [], "the undone mark doesn't come back");
+  assert.equal(a.writes.length, 0, "and nothing is written");
+  assert.equal(store.unsaved("board\u0000page-2"), false);
+  // Two drawn, one removed: only the one still in the layer's list lands.
+  const back = layer.loadSurface("board"); await flush(); a.next().answer(); await back;
+  const again = layer.loadSurface("board\u0000page-2"); await flush();
+  const one = layer.add(drawn), two = layer.add(kept); await flush();
+  const three = layer.remove("new"); await flush();
+  a.next().answer(); await again; await Promise.all([one, two, three]);
+  assert.deepEqual(layer.state.records, [kept]);
+  assert.deepEqual(a.board("board\u0000page-2"), [kept], "only the mark still drawn is saved");
+  assert.deepEqual(a.board("board"), [old]);
 });

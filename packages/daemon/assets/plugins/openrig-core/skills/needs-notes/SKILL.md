@@ -7,7 +7,7 @@ description: Use when your daily reminder says to update people's Needs you note
 
 Every person has notes beside their own policy: what to bring them, how, and what not to. Agents read them before raising a card
 (the messaging-the-human skill). You keep them current from what the person actually did with their cards. The person can read,
-edit and undo every change in Studio (Settings › What I bring you).
+edit and undo every change in Studio (People › What I bring you).
 
 **Run each command as one plain command,** with the skill's folder by its absolute path. Never `cd` first, and never a pipe or a shell
 redirect.
