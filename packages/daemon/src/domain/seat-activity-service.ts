@@ -85,6 +85,8 @@ export function startSeatPollers(
 }
 /** Allow automatic review to settle before checking the visible human prompt. */
 export const PERMISSION_REQUEST_GRACE_MS = 3_000;
+/** How often a pending Codex request may have its pane enlarged to be read: each time resizes the seat's window. */
+export const PERMISSION_ENLARGE_INTERVAL_MS = 60_000;
 
 /**
  * Slice 15 — daemon owner of the `terminal-active` primitive.
@@ -109,7 +111,7 @@ export interface SeatActivityServiceDeps {
   eventBus?: EventBus;
   now?: () => Date;
   /** Visible prompt observation: null means capture could not establish a state. */
-  permissionPromptReader?: (sessionName: string, runtime: string) => Promise<boolean | null>;
+  permissionPromptReader?: (sessionName: string, runtime: string, opts?: { enlarge: boolean }) => Promise<boolean | null>;
   /** `verified`: a confirmed prompt was seen on the pane, or the runtime's own request is its prompt (Claude). A Codex request
    *  confirmed only because its pane couldn't be read (permission_request_unverified) is unverified. */
   permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean) => void;
@@ -360,10 +362,12 @@ export class SeatActivityService {
     const permissionRevision = seat.permissionRevision;
     const occupant = seat.arbitrated.lastSwap;
     const readStartedAt = this.now().toISOString();
+    // A Codex pane too small to read may be enlarged for a new request, then at most once a minute.
+    const enlarge = !claude && snapshot.some(([, request]) => nowMs >= request.enlargeAfterMs);
     seat.permissionPolling = true;
     try {
       const visible = canCapture && this.permissionPromptReader
-        ? await this.permissionPromptReader(sessionName, runtime).catch(() => null)
+        ? await this.permissionPromptReader(sessionName, runtime, ...(claude ? [] : [{ enlarge }])).catch(() => null)
         : null;
       if (seat.retired || seat.sessionName !== sessionName || seat.arbitrated.lastSwap !== occupant) return;
       if (visible === false && seat.permissionRevision !== permissionRevision) return;
@@ -374,11 +378,16 @@ export class SeatActivityService {
         // scoped batch or turn boundary can settle their unseen notifications.
         request.seen ||= visible === true && (!claude || seat.permissions.size === 1);
         request.showing = visible === true;
-        request.confirmed = visible !== false || (claude && !request.seen);
+        // A Codex hook fires whether or not a person is asked. When this request's pane never showed a prompt and the last
+        // readable look found none, an unreadable read says nothing new: it neither raises the request nor counts as a look.
+        const sawNothing = !claude && visible === null && request.readAbsent && !request.seen;
+        if (!claude && visible !== null) request.readAbsent = !visible;
+        request.confirmed = !sawNothing && (visible !== false || (claude && !request.seen));
         request.nextCheckMs = this.now().getTime()
-          + (visible === false && this.now().getTime() - request.sinceMs >= 10_000 ? 5_000 : DEFAULT_POLL_INTERVAL_MS);
+          + ((visible === false || sawNothing) && this.now().getTime() - request.sinceMs >= 10_000 ? 5_000 : DEFAULT_POLL_INTERVAL_MS);
+        if (enlarge) request.enlargeAfterMs = nowMs + PERMISSION_ENLARGE_INTERVAL_MS;
         if (claude && !request.confirmed) seat.permissions.delete(id);
-        updated = true;
+        updated ||= !sawNothing;
       }
       if (!updated) return;
       seat.permissionReadStartedAt = readStartedAt;
@@ -678,9 +687,11 @@ export class SeatActivityService {
       // Relay posts can arrive out of order. Keep the newer actor request so an older batch cannot settle it.
       if (claude && previousRequest && Date.parse(evidence.observedAt) < Date.parse(previousRequest.observedAt)) return;
       seat.permissionRevision++;
-      if (claude || !seat.permissions.has(request.id)) {
+      // Codex names requests by turn. A later one after a clear read is a new question, so it starts over.
+      if (claude || !seat.permissions.has(request.id) || previousRequest?.readAbsent) {
         seat.permissions.set(request.id, { sinceMs: this.now().getTime(), observedAt: evidence.observedAt,
-          hookAgentId: request.hookAgentId, confirmed: claude, seen: false, showing: false, nextCheckMs: 0 });
+          hookAgentId: request.hookAgentId, confirmed: claude, seen: false, showing: false,
+          readAbsent: false, enlargeAfterMs: 0, nextCheckMs: 0 });
       }
     } else if ((evidence.rung === "lifecycle-hooks" && (evidence.activity === "idle-at-prompt" || evidence.permissionResolved
         || (claude && evidence.needsInput?.count && evidence.needsInput.reason !== "permission_prompt")))
@@ -794,6 +805,31 @@ export class SeatActivityService {
     if (!seat) return null;
     this.arbitrate(seat); // lazy re-evaluation picks up time-based expiry/caps
     return seat.arbitrated;
+  }
+
+  /** Whether a Claude dialog owns this seat's input now (a settings panel, a picker), by the seat's own current-process
+   *  report (Claude's `waiting`), read afresh through the self-report rung's reader, for the send gate. Only positive
+   *  evidence holds: the report is bound to the current process (readClaudeSelfReportEvidence), its rung is trusted, it is
+   *  newer than the seat's latest hook, and no usage limit is held (Claude's status also reads `waiting` at the limit's
+   *  own menu). Anything unread, older or untrusted is false, so an unknown seat still takes the delivery. */
+  claudeDialogOwnsInput(seatNodeId: string, sessionName: string): boolean {
+    try {
+      const seat = this.ladder.get(seatNodeId);
+      if (!seat || seat.retired || seat.inventory?.runtime !== "claude-code" || !this.selfReportReader) return false;
+      if (!seat.inventory.rungs.some((r) => r.rung === "self-report") || this.rungTrust(seat, "self-report") !== "authoritative") return false;
+      const report = this.selfReportReader(sessionName, seatNodeId);
+      if (!report || (report.needsInput?.count ?? 0) <= 0) return false;
+      this.arbitrate(seat);
+      if (seat.arbitrated.usageLimit) return false;
+      const reported = Date.parse(report.observedAt);
+      const hook = this.latestByRung(seat, "lifecycle-hooks");
+      if (hook && !(reported > Date.parse(hook.observedAt ?? ""))) return false;
+      // A newer screen read that finds nothing asked (a permission prompt seen to clear, say) outranks it, as it does in the
+      // arbiter. A dialog reported after that read still holds.
+      const chrome = this.latestByRung(seat, "needs-input-chrome");
+      if (chrome?.needsInput && (chrome.needsInput.count ?? 0) === 0 && !(reported > Date.parse(chrome.observedAt ?? ""))) return false;
+      return true;
+    } catch { return false; }
   }
 
   /** This oracle's pane check of a Codex seat's hook-raised permission requests, for the readers that would otherwise
@@ -1215,13 +1251,23 @@ export class SeatActivityService {
     // reads "waiting" at the limit's own menu, which isn't a person's question. After a restart the limit is held with no
     // hook evidence yet, so without this the menu read as needs-input. A limit that couldn't be read back (unread) leaves
     // the status in charge, so a real question isn't hidden.
+    const chromeOk = !!chrome?.needsInput && this.rungTrust(seat, "needs-input-chrome") === "authoritative";
+    const hooksOk = !!hooksEv?.needsInput && this.rungTrust(seat, "lifecycle-hooks") === "authoritative";
+    const selfOk = !!selfEv?.needsInput && this.rungTrust(seat, "self-report") === "authoritative" && !usageLimit;
+    // A Claude hook's idle or running report carries an explicit zero ("nothing asked"), and a dialog opened after it (/config,
+    // say) fires no hook. The seat's own current-process report of a dialog (readClaudeSelfReportEvidence binds it) that is
+    // newer than that zero therefore decides; every other case keeps the rungs' order.
+    const positive = (ev: typeof chrome) => (ev?.needsInput?.count ?? 0) > 0;
+    const selfDialogAfterHook = selfOk && positive(selfEv) && !!hooksEv && !positive(hooksEv)
+      && Date.parse(selfEv!.observedAt) > Date.parse(hooksEv.observedAt ?? "");
+    // The same for a screen read that found nothing asked: a dialog reported after it decides, as the send gate's question
+    // (claudeDialogOwnsInput) already holds. A positive read, or a clear one newer than the report, still decides.
+    const selfDialogAfterChrome = selfOk && positive(selfEv) && chromeOk && !positive(chrome)
+      && Date.parse(selfEv!.observedAt) > Date.parse(chrome!.observedAt ?? "");
     const decider =
-      chrome?.needsInput && this.rungTrust(seat, "needs-input-chrome") === "authoritative"
-        ? chrome
-        : hooksEv?.needsInput && this.rungTrust(seat, "lifecycle-hooks") === "authoritative"
-          ? hooksEv
-          : selfEv?.needsInput && this.rungTrust(seat, "self-report") === "authoritative" && !usageLimit
-            ? selfEv
+      chromeOk && !selfDialogAfterChrome ? chrome
+        : hooksOk && !selfDialogAfterHook ? hooksEv
+          : selfOk ? selfEv
             : null;
     const confirmedCount = [...seat.permissions.values()].filter(p => p.confirmed).length;
     const permissionTracked = (seat.inventory?.runtime === "codex" || seat.inventory?.runtime === "claude-code")
@@ -1346,7 +1392,7 @@ interface SeatLadderState {
   /** `seen`: the pane has shown this request's prompt at some read (the tracker's latch). `showing`: the latest read showed it,
    *  which is what makes a confirmation verified now (permissionVerified). */
   permissions: Map<string, { sinceMs: number; observedAt: string; hookAgentId?: string | null;
-    confirmed: boolean; seen: boolean; showing: boolean; nextCheckMs: number }>;
+    confirmed: boolean; seen: boolean; showing: boolean; readAbsent: boolean; enlargeAfterMs: number; nextCheckMs: number }>;
   /** The `verified` last recorded with a held prompt (permissionPromptChanged); undefined while none is held. */
   permissionVerifiedRecorded?: boolean;
   claudeToolBatches: Map<string | null, number>;

@@ -28,6 +28,8 @@ export const COMMANDS: readonly string[] = [
   "mkdir -p a/b", "cat x | tee out.txt", "cat x | grep y", "printf '%s' x > \"$BODY\"", "cat > /tmp/msg.md <<'EOF'\nhello\nEOF",
   "python3 - <<'PY'\nopen('f.txt','w').write('x')\nPY", "python3 - <<PY\nimport subprocess; subprocess.run(['rig','send','peer@team','x'])\nPY",
   "python3 - <<PY\nprint(open('x').read())\nPY", "cat <<E > reply-1.md\nx\nE", "du -sh * | sort -h", "awk '{print $1}' f", "true",
+  // Rules v2: git's global options come before the subcommand.
+  "git -C /w/repo commit -m change", "git -c user.name=x commit -m y", "git --no-pager log -1", "git -C repo status", "git -C repo push",
 ];
 
 export const TOOLS: ReadonlyArray<[string, Record<string, unknown>]> = [
@@ -35,6 +37,9 @@ export const TOOLS: ReadonlyArray<[string, Record<string, unknown>]> = [
   ["Read", { file_path: "/w/src/app.ts" }], ["Grep", { pattern: "x" }], ["Skill", { skill: "s" }], ["Agent", { prompt: "p" }],
   ["SendMessage", { to: "x" }], ["ListAgents", {}], ["ScheduleWakeup", {}], ["mcp__srv__create_item", {}], ["mcp__srv__list_items", {}],
   ["Artifact", {}], ["UnknownTool", {}],
+  // Rules v2: a source file is work whatever its name; orientation is a restore, recap, memory or handover document.
+  ["Write", { file_path: "/w/src/memory/store.ts" }], ["Edit", { file_path: "/w/packages/core/compaction-service.ts" }],
+  ["Write", { file_path: "/w/src/handoff.json" }], ["Write", { file_path: "/w/notes/RESTORE-MAP.md" }], ["Edit", { file_path: "/w/slices/compaction-tune/PLAN.md" }],
 ];
 
 const OPENERS: readonly string[] = [
@@ -91,7 +96,11 @@ export function codexRollout(seed: number, opts: { turns?: number; start?: strin
       const nTools = Math.floor(r() * 3);
       for (let k = 0; k < nTools; k++) {
         const roll = r();
-        if (roll < 0.6) lines.push(JSON.stringify({ type: "response_item", timestamp: ts(), payload: { type: "custom_tool_call", name: "exec", input: `const r = await tools.exec({ cmd: ${JSON.stringify(pick(r, CODEX_EXEC))} });` } }));
+        if (roll < 0.35) lines.push(JSON.stringify({ type: "response_item", timestamp: ts(), payload: { type: "custom_tool_call", name: "exec", input: `const r = await tools.exec({ cmd: ${JSON.stringify(pick(r, CODEX_EXEC))} });` } }));
+        // Rules v2.1: shell calls are read by their command, in each shape Codex writes them.
+        else if (roll < 0.45) lines.push(JSON.stringify({ type: "response_item", timestamp: ts(), payload: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: pick(r, CODEX_EXEC) }) } }));
+        else if (roll < 0.52) lines.push(JSON.stringify({ type: "response_item", timestamp: ts(), payload: { type: "function_call", name: "shell", arguments: JSON.stringify({ command: ["bash", "-lc", pick(r, CODEX_EXEC)] }) } }));
+        else if (roll < 0.6) lines.push(JSON.stringify({ type: "response_item", timestamp: ts(), payload: { type: "local_shell_call", action: { type: "exec", command: pick(r, [["git", "commit", "-m", "two words"], ["rig", "send", "a@b", "hi there"], ["ls", "-la"], ["git", "-C", "repo", "push"]]) } } }));
         else if (roll < 0.75) lines.push(JSON.stringify({ type: "response_item", timestamp: ts(), payload: { type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch" } }));
         else lines.push(JSON.stringify({ type: "response_item", timestamp: ts(), payload: { type: "function_call", name: pick(r, ["send_message", "list_agents", "wait", "spawn_agent", "other"]), arguments: "{}" } }));
       }

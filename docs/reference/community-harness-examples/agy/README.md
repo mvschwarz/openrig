@@ -29,8 +29,9 @@ leaves a server out.
 ```
 
 The root must contain only `mcpServers`. Stdio accepts `command`, `args` and
-`env`; relative commands resolve beside the selected file, and bare commands
-resolve on the runner's PATH to an absolute executable. Remote entries accept
+`env`; an absolute command is used as is, any other command with `/` or `\`
+resolves beside the selected file, and the rest are bare names, resolved on the
+runner's PATH to an absolute executable. Remote entries accept
 `type: http` or `type: sse`, an HTTP(S) `url`, `headers`, and an optional
 `headersHelper`. The runner expands `${VAR}` and `${VAR:-fallback}` only in
 `command`, `args`, `env` values, `url`, and `headers` values, using its own
@@ -39,7 +40,11 @@ unset so the runner's reporting credential cannot enter the map. `headersHelper`
 uses the limited helper environment described below. The fallback applies when
 the variable is unset or empty; plain `${VAR}` preserves a defined empty string. Missing variables
 without a fallback leave that entry out. Empty PATH segments are ignored, and
-stdio commands must resolve to executable regular files. An absent type
+stdio commands must resolve to executable regular files. On Windows a bare command
+is looked up with the extension rules of OpenRig's own `findWindowsExecutable`:
+quoted PATH folders are unquoted, and a name without a known extension takes each PATHEXT extension,
+folder by folder, never bare (`npx` to `npx.cmd`). An absolute path, or a command
+with `/` or `\`, is used as written. An absent type
 means stdio. These fields plus `disabled` are the supported input contract.
 
 The runner validates the whole selection after the ACP handshake, before any

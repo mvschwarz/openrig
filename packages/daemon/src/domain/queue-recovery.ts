@@ -107,13 +107,38 @@ export function withRecoveryIndex<T>(db: Database.Database, fn: () => T): T {
   scope = { db, byTag: null };
   try { return fn(); } finally { scope = previous; }
 }
+/** Databases known to hold queue_item_tags (migration 231). Only a positive answer is kept: a database migrated short of
+ *  it is asked again, so it reads the tag table once it has one. */
+const withTagTable = new WeakSet<Database.Database>();
+function hasTagTable(db: Database.Database): boolean {
+  if (withTagTable.has(db)) return true;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_item_tags'").get()) return false;
+  withTagTable.add(db);
+  return true;
+}
+/** #4489: one row's recovery read from queue_item_tags. The table holds every text value of each row's valid tags (array
+ *  items and object members alike, kept in step by its triggers), under (tag, qitem_id), so the rows carrying the tag and
+ *  each exclusion are key lookups. The json_each query below decoded the tags of every recovery-tagged row on each call
+ *  instead, and the wake ladder makes one call per row it walks: with thousands of each, a tick held the daemon for
+ *  minutes. It chooses the same row: a recovery tag and the folded tag are plain strings, which only a text value can
+ *  equal, and a row whose tags aren't valid JSON has none in the table, as json_valid excluded it. A caller's excludeTag
+ *  is still tested with json_each, where value = ? also compares a nested array or object as its JSON text, but only on
+ *  the few rows that carry the recovery tag. */
+const TAG_TABLE_RECOVERY_SQL = (excludeTag: boolean) => `SELECT qitem_id, state, ts_updated FROM queue_items
+    WHERE qitem_id IN (SELECT qitem_id FROM queue_item_tags WHERE tag = ?)
+    AND NOT EXISTS (SELECT 1 FROM queue_item_tags WHERE tag = '${BACKLOG_FOLDED_TAG}' AND qitem_id = queue_items.qitem_id)
+    ${excludeTag ? "AND json_valid(tags) AND NOT EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)" : ""}
+    ${RECOVERY_ORDER}`;
 export function findQueueRecovery(db: Database.Database, qitemId: string, excludeTag?: string): { qitemId: string; state: string } | null {
   const tag = recoveryTag(qitemId);
   let row: { qitem_id: string; state: string; ts_updated: string } | undefined;
   if (scope?.db === db) {
     const byTag = scope.byTag ??= buildRecoveryIndex(db);
     row = pickFromIndex(byTag, qitemId, excludeTag);
+  } else if (hasTagTable(db)) {
+    row = keyedRecoveryRow(db, qitemId, excludeTag);
   } else {
+    // A database migrated short of queue_item_tags matches as before.
     row = db.prepare(`SELECT qitem_id, state, ts_updated FROM queue_items
     WHERE ${RECOVERY_TAG_ROWS} AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
     AND NOT EXISTS (SELECT 1 FROM json_each(tags) WHERE value = '${BACKLOG_FOLDED_TAG}')
@@ -122,6 +147,10 @@ export function findQueueRecovery(db: Database.Database, qitemId: string, exclud
       .get(...(excludeTag ? [tag, excludeTag] : [tag])) as { qitem_id: string; state: string; ts_updated: string } | undefined;
   }
   return settleRecovery(db, qitemId, row);
+}
+function keyedRecoveryRow(db: Database.Database, qitemId: string, excludeTag?: string): { qitem_id: string; state: string; ts_updated: string } | undefined {
+  return db.prepare(TAG_TABLE_RECOVERY_SQL(!!excludeTag))
+    .get(...(excludeTag ? [recoveryTag(qitemId), excludeTag] : [recoveryTag(qitemId)])) as { qitem_id: string; state: string; ts_updated: string } | undefined;
 }
 function pickFromIndex(byTag: Map<string, RecoveryRow[]>, qitemId: string, excludeTag?: string): RecoveryRow | undefined {
   return (byTag.get(recoveryTag(qitemId)) ?? []).find((r) => !r.values.has(BACKLOG_FOLDED_TAG) && (!excludeTag || !r.values.has(excludeTag)));
@@ -141,12 +170,24 @@ function settleRecovery(db: Database.Database, qitemId: string, row: { qitem_id:
  * first lookup until invalidate(); the caller invalidates it whenever other code could have run (after an await or a
  * yield) or it wrote recovery tags, state or ts_updated itself, and the next lookup rebuilds it. run(fn) lends it, for
  * the synchronous fn only, to the findQueueRecovery calls made deep inside fn (a getById's waiting view), as
- * withRecoveryIndex does. The final custody check (settleRecovery) always reads live, as findQueueRecovery's does. */
+ * withRecoveryIndex does. The final custody check (settleRecovery) always reads live, as findQueueRecovery's does.
+ *
+ * #4489: with queue_item_tags (migration 231) each lookup is a key read of the rows carrying the tag, so there's no index
+ * to hold: find reads live, and run and invalidate have nothing to lend or drop. The snapshot was rebuilt after every
+ * awaited write, which in the stuck sweep is once per candidate it reports: at a few thousand recovery-tagged rows, a
+ * pass capped at 200 candidates spent about half its time rebuilding it. */
 export function createRecoveryLookup(db: Database.Database): {
   find: (qitemId: string, excludeTag?: string) => { qitemId: string; state: string } | null;
   run: <T>(fn: () => T) => T;
   invalidate: () => void;
 } {
+  if (hasTagTable(db)) {
+    return {
+      find: (qitemId, excludeTag) => settleRecovery(db, qitemId, keyedRecoveryRow(db, qitemId, excludeTag)),
+      run: (fn) => fn(),
+      invalidate: () => {},
+    };
+  }
   const own: RecoveryScope = { db, byTag: null };
   return {
     find: (qitemId, excludeTag) => settleRecovery(db, qitemId, pickFromIndex(own.byTag ??= buildRecoveryIndex(db), qitemId, excludeTag)),

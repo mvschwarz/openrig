@@ -292,6 +292,112 @@ describe("InstallEngine", () => {
     expect(fs.readFileSync(result.applied[0]!.backupPath!, "utf-8")).toBe("Original content");
   });
 
+  it.each(["new guidance", "merged guidance", "missing backup", "edited skill"])(
+    "leaves the install intact when rollback would lose data: %s",
+    (scenario) => {
+      const pkg = seedPackage();
+      const skill = scenario === "edited skill";
+      const targetPath = path.join(repoRoot, skill ? "SKILL.md" : "AGENTS.md");
+      const sourcePath = writeSource("input.md", "Package notes");
+      if (scenario === "merged guidance" || scenario === "missing backup") fs.writeFileSync(targetPath, "Original");
+      const entry = makeEntry({ exportType: skill ? "skill" : "guidance", targetPath, sourcePath });
+      const other = makeEntry({ targetPath: path.join(repoRoot, "other.md"), sourcePath });
+      const entries = [entry, other];
+      const engine = new InstallEngine(installRepo, realFs(tmpDir));
+      const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+      if (scenario === "missing backup") fs.unlinkSync(install.applied[0]!.backupPath!);
+      else fs.appendFileSync(targetPath, "\nMy notes");
+      const before = fs.readFileSync(targetPath, "utf-8");
+
+      expect(() => engine.rollback(install.installId)).toThrow(targetPath);
+      expect(fs.readFileSync(targetPath, "utf-8")).toBe(before);
+      expect(fs.existsSync(other.targetPath)).toBe(true);
+      expect(installRepo.getInstall(install.installId)?.status).toBe("applied");
+    },
+  );
+
+  it("discards edits only when asked, and names the files", () => {
+    const pkg = seedPackage();
+    const sourcePath = writeSource("input.md", "Package notes");
+    const paths = ["AGENTS.md", "SKILL.md", "untouched.md"].map((name) => path.join(repoRoot, name));
+    fs.writeFileSync(paths[0]!, "Original");
+    const entries = paths.map((targetPath, i) => makeEntry({ exportType: i === 0 ? "guidance" : "skill", targetPath, sourcePath }));
+    const engine = new InstallEngine(installRepo, realFs(tmpDir));
+    const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+    const edited = paths.slice(0, 2);
+    for (const file of edited) fs.appendFileSync(file, "\nMy notes");
+
+    expect(() => engine.rollback(install.installId)).toThrow(expect.objectContaining({ editedFiles: edited, message: expect.stringContaining(edited.join(", ")) }));
+    expect(fs.readFileSync(edited[1]!, "utf-8")).toContain("My notes");
+
+    expect(engine.rollback(install.installId, { discardEdits: true }).discardedEdits).toEqual(edited);
+    expect(fs.readFileSync(paths[0]!, "utf-8")).toBe("Original");
+    expect(paths.slice(1).some((file) => fs.existsSync(file))).toBe(false);
+    expect(installRepo.getInstall(install.installId)?.status).toBe("rolled_back");
+  });
+
+  it("names every missing backup and every edited file at once", () => {
+    const pkg = seedPackage();
+    const sourcePath = writeSource("input.md", "Package notes");
+    const paths = ["a.md", "b.md", "c.md"].map((name) => path.join(repoRoot, name));
+    for (const file of paths) fs.writeFileSync(file, "Original");
+    const entries = paths.map((targetPath) => makeEntry({ targetPath, sourcePath }));
+    const engine = new InstallEngine(installRepo, realFs(tmpDir));
+    const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+    const backups = install.applied.slice(0, 2).map((entry) => entry.backupPath!);
+    for (const backup of backups) fs.unlinkSync(backup);
+    fs.appendFileSync(paths[2]!, "\nMy notes");
+
+    const missing = `missing backup: ${paths[0]} (${backups[0]}), ${paths[1]} (${backups[1]}).`;
+    const conflict = (opts?: { discardEdits: boolean }) => {
+      try { engine.rollback(install.installId, opts); } catch (error) { return error as { message: string; editedFiles: string[] }; }
+      throw new Error("the rollback went on");
+    };
+    expect(conflict().message).toContain(missing);
+    expect(conflict().message.endsWith(`Also changed since install: ${paths[2]}`)).toBe(true);
+    expect(conflict().editedFiles).toEqual([]);
+    expect(conflict({ discardEdits: true }).message).toContain(missing);
+    expect(conflict({ discardEdits: true }).message).not.toContain(paths[2]);
+    expect(fs.readFileSync(paths[2]!, "utf-8")).toContain("My notes");
+
+    // A target that can't be read as a file doesn't hide the missing backups.
+    fs.unlinkSync(paths[0]!);
+    fs.mkdirSync(paths[0]!);
+    expect(conflict().message).toContain(missing);
+  });
+
+  it.each(["Original", null])("rolls back an install that wrote one file twice (before: %s)", (original) => {
+    const pkg = seedPackage();
+    const targetPath = path.join(repoRoot, "AGENTS.md");
+    if (original !== null) fs.writeFileSync(targetPath, original);
+    const entries = ["First notes", "Second notes"].map((text, i) =>
+      makeEntry({ exportType: "guidance", targetPath, sourcePath: writeSource(`input-${i}.md`, text) }));
+    const engine = new InstallEngine(installRepo, realFs(tmpDir));
+    const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+
+    engine.rollback(install.installId);
+
+    expect(fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf-8") : null).toBe(original);
+    expect(installRepo.getInstall(install.installId)?.status).toBe("rolled_back");
+  });
+
+  it("refuses a rollback when the first of two backups is missing", () => {
+    const pkg = seedPackage();
+    const targetPath = path.join(repoRoot, "AGENTS.md");
+    fs.writeFileSync(targetPath, "Original");
+    const entries = ["First notes", "Second notes"].map((text, i) =>
+      makeEntry({ exportType: "guidance", targetPath, sourcePath: writeSource(`input-${i}.md`, text) }));
+    const engine = new InstallEngine(installRepo, realFs(tmpDir));
+    const install = engine.apply(makePolicy(entries), makePlan(entries), pkg.id, repoRoot);
+    fs.unlinkSync(install.applied[0]!.backupPath!);
+    const before = fs.readFileSync(targetPath, "utf-8");
+
+    expect(() => engine.rollback(install.installId)).toThrow("missing backup");
+    expect(() => engine.rollback(install.installId, { discardEdits: true }))
+      .toThrow(expect.objectContaining({ editedFiles: [], message: expect.stringContaining("The original can't be restored without it, even when edits are discarded.") }));
+    expect(fs.readFileSync(targetPath, "utf-8")).toBe(before);
+  });
+
   // Test 8: Rollback restores from backup
   it("rollback restores original files from backup", () => {
     const pkg = seedPackage();

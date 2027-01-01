@@ -437,6 +437,18 @@ describe("routing dependencies (#5017): report-only", () => {
       expect(report.findings.some((f) => f.code === "top-level")).toBe(false);
     });
 
+    // A lead on another host is what the idle lead notice routes to; doctor and down don't call it a broken edge to fix.
+    it("an escalates_to lead on another host: said as on another host, not unavailable, with nothing to fix", () => {
+      const { s, lead } = team();
+      s.edgeTo("rig-team", lead, "advisor-lead@coord@host-elsewhere");
+      const report = routingDependencies(s.db, { rigId: "rig-team", configuredReceiver: unset, now: NOW });
+      const line = report.findings.find((f) => f.code === "escalation-outcome")!;
+      expect(line).toMatchObject({ kind: "dependency", seat: "orch-lead@team" });
+      expect(line.message).toContain("lead is on another host");
+      expect(line.message).not.toContain("unavailable");
+      expect(line.action).not.toMatch(/fixing or replacing/);
+    });
+
     it("two parents and no edge: ambiguous with the rig edge add action, gone once the edge is added", () => {
       const { s, lead } = team();
       const second = s.seat("rig-team", "orch.second", "running");

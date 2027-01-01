@@ -63,9 +63,12 @@ export interface ActivityStateResult {
   source: ActivitySource;
 }
 
+/** A usage limit the seat is held at now (#99): Codex's at_limit hook, Claude's rate-limit stop, or the limit the daemon's
+ *  activity oracle holds and serves on the row (from a hook or Codex's banner). A stale or fallback reading isn't one. */
 export function isCurrentUsageLimit(activity: AgentActivitySummary | null | undefined): boolean {
-  return activity?.state === "unknown" && activity.reason === "usage_limit"
-    && activity.rawEvent === "at_limit" && activity.evidenceSource === "runtime_hook"
+  const typed = activity?.rawEvent === "at_limit" || (activity?.rawEvent === "StopFailure" && activity.rawSubtype === "rate_limit");
+  return activity?.state === "unknown" && activity.reason === "usage_limit" && typed
+    && (activity.evidenceSource === "runtime_hook" || activity.evidenceSource === "pane_heuristic")
     && activity.stale === false && !activity.fallback;
 }
 
@@ -99,6 +102,8 @@ export function getActivityStateWithSource(
   if (isFreshHook) {
     return { state: activity!.state, source: "hook" };
   }
+  // A held usage limit read from the pane (Codex's banner) outranks terminal output too: a redraw at the limit isn't work.
+  if (isCurrentUsageLimit(activity)) return { state: "unknown", source: "pane_heuristic" };
   if (activity?.state === "needs_input" && activity.evidenceSource === "pane_heuristic") {
     return { state: "needs_input", source: "pane_heuristic" };
   }
@@ -113,9 +118,45 @@ export function getActivityStateWithSource(
   return { state: "unknown", source: "none" };
 }
 
-export function getActivityLabel(state: ActivityState, activity?: AgentActivitySummary | null): string {
-  if (state === "unknown" && isCurrentUsageLimit(activity)) return "usage limit";
-  return ACTIVITY_LABELS[state];
+/** The held usage limit the daemon serves on a seat (activityState.usageLimit): when it was seen, its stated reset and where
+ *  that reset stands (absent from an older daemon). */
+export interface UsageLimitSummary {
+  observedAt: string;
+  resetsAt: string | null;
+  reset?: "pending" | "passed" | "unknown";
+}
+
+const minuteUtc = (iso: string): string => {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z" : iso;
+};
+
+/** Where a held limit's reset stands, in the CLI's words: the daemon's own reading, else the stated time against the
+ *  clock. A passed reset is recovery unconfirmed, never working. */
+export function usageLimitResetLabel(limit: UsageLimitSummary, now: Date = new Date()): string {
+  const at = limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN;
+  const reset = limit.reset ?? (!Number.isFinite(at) ? "unknown" : at > now.getTime() ? "pending" : "passed");
+  if (reset === "unknown" || !limit.resetsAt) return "reset not stated";
+  return reset === "passed" ? `reset ${minuteUtc(limit.resetsAt)} passed; not seen working since` : `resets ${minuteUtc(limit.resetsAt)}`;
+}
+
+/** A current sign-in or billing failure the hooks reported (a fresh StopFailure), in plain words; null for anything else. */
+export function currentProviderFailureLabel(activity?: AgentActivitySummary | null): string | null {
+  if (!activity || activity.state !== "unknown" || activity.stale || activity.fallback || activity.evidenceSource !== "runtime_hook") return null;
+  return activity.reason === "provider_auth_error" ? "sign-in failed" : activity.reason === "provider_billing_error" ? "billing failed" : null;
+}
+
+export function getActivityLabel(state: ActivityState, activity?: AgentActivitySummary | null, usageLimit?: UsageLimitSummary | null): string {
+  if (state === "unknown" && isCurrentUsageLimit(activity)) return usageLimit ? `usage limit · ${usageLimitResetLabel(usageLimit)}` : "usage limit";
+  return withHeldUsageLimit(ACTIVITY_LABELS[state], usageLimit);
+}
+
+/** A label with the daemon's served hold beside it (activityState.usageLimit): whichever label won (a counted question, a
+ *  sign-in or billing failure, a recent visual), the held limit's reset is added, since the question or failure doesn't
+ *  clear it. Only the served hold adds it: a cached legacy limit alone doesn't. */
+export function withHeldUsageLimit(label: string, usageLimit?: UsageLimitSummary | null): string {
+  if (!usageLimit || label.startsWith("usage limit")) return label;
+  return `${label} · usage limit, ${usageLimitResetLabel(usageLimit)}`;
 }
 
 export function getActivityBgClass(state: ActivityState): string {

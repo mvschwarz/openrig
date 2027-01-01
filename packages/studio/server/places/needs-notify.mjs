@@ -425,7 +425,9 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
   const log = /** @type {string[]} */ ([]);
   const once = (/** @type {string} */ key, /** @type {string} */ line) => { if (!saidOnce.has(key)) { saidOnce.add(key); log.push(line); } };
   for (const id of open.keys()) cards[id] ??= { person, seen: iso };
-  const again = (/** @type {any} */ c) => ({ ...c, sent: null, failed: c.sent?.attempt ?? (c.failed ?? 0) + 1, retryAt: iso });
+  // A copy that failed: one more failure toward the card's budget (failed), and its request id's place in the sequence kept (seq), so the
+  // next copy takes a new id. A changed question (below) isn't a failure: it keeps its budget and only moves the sequence on.
+  const again = (/** @type {any} */ c) => ({ ...c, sent: null, failed: (c.failed ?? 0) + 1, seq: c.sent?.attempt ?? c.seq, retryAt: iso });
   const closedHow = (/** @type {any} */ row) => (typeof row?.closureReason === "string" && /^[a-z_-]{1,40}$/.test(row.closureReason) ? { closed: row.closureReason } : {});
   let checked = 0, actor = /** @type {string | null | undefined} */ (undefined), people = /** @type {any} */ (undefined);
   // Least recently checked first (never checked before all), so a copy behind CHECKS_MAX newer ones is still read within a few passes.
@@ -509,18 +511,33 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
     // What the copy asked must still be what the card asks: a pending card updated to a new question since keeps its id and state, and the
     // answer given on the network answered the old one. So it isn't applied; the new question goes to the network again, as a new copy, in
     // this pass. A copy recorded before this check has no subject: relayed as before. A card whose question can't be read now waits.
+    let seen = /** @type {{ summary: string, humanQuestions: any[] } | null} */ (null);
     if (c.sent.subject) {
-      const summaryNow = typeof card.body?.summary === "string" ? card.body.summary : open.get(id)?.summary;
+      // The card's own summary as Core stores it; a blank one is listed under the body's first line, which the copy was hashed from, so the
+      // list's is the same subject then.
+      const stored = typeof card.body?.summary === "string" ? card.body.summary : "";
+      const summaryNow = stored.trim() ? stored : open.get(id)?.summary;
       if (typeof summaryNow !== "string") continue;
       if (subjectOf(summaryNow, questionsOf(card.body)) !== c.sent.subject) {
-        cards[id] = { ...c, sent: null, failed: c.sent.attempt ?? 1, retryAt: null, resent: { at: iso, why: "changed" } };
+        cards[id] = { ...c, sent: null, seq: c.sent.attempt ?? c.seq, relayTries: 0, retryAt: null, resent: { at: iso, why: "changed" } };
         once(`changed-${id}`, "studio-ui: a question changed after it went to the network's Needs you, so the answer given there wasn't applied here; the new question goes to the network again");
         continue;
       }
+      // What this pass saw, for Core to compare inside its write: a card reworded between this check and the write is refused there.
+      // Core compares what it stores, so the summary it's sent is the stored one ("" for a blank one), never the list's stand-in.
+      seen = { summary: stored, humanQuestions: questionsOf(card.body) };
     }
     const relay = relayOf(words, questionsOf(card.body));
     const w = await post(`/api/queue/${encodeURIComponent(id)}/relayed-answer`, { attributedTo: `${person}@external`, channel: "network-request", ...relay,
-      ...(typeof row.tsUpdated === "string" && Number.isFinite(Date.parse(row.tsUpdated)) ? { answeredAt: row.tsUpdated } : {}), actor }).catch(() => null);
+      ...(typeof row.tsUpdated === "string" && Number.isFinite(Date.parse(row.tsUpdated)) ? { answeredAt: row.tsUpdated } : {}), actor,
+      ...(seen ? { expect: seen } : {}) }).catch(() => null);
+    // Reworded between the check above and Core's write: nothing was written, and the answer stays on the network. The new question goes again
+    // at the next pass, from a fresh read (this pass's list is from before the change).
+    if (w?.status === 409 && w.body?.error === "subject_changed") {
+      cards[id] = { ...c, sent: null, seq: c.sent.attempt ?? c.seq, relayTries: 0, retryAt: null, resent: { at: iso, why: "changed at write" } };
+      once(`changed-${id}`, "studio-ui: a question changed after it went to the network's Needs you, so the answer given there wasn't applied here; the new question goes to the network again");
+      continue;
+    }
     // The question moved on (handed to another seat) before the answer came back: Core keeps it in the moved card's history only, with no
     // reply to the asker. That isn't a delivered answer: said once, and the answer stays in the network's Work.
     if ((w?.status === 200 || w?.status === 201) && w.body?.historyOnly === true) {
@@ -551,6 +568,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
   const due = /** @type {string[]} */ ([]);
   for (const id of open.keys()) { const c = cards[id];
     if (c.sent || c.done || ["later", "withdrawn"].includes(layers[id]?.layer)) continue;
+    if (c.resent?.why === "changed at write" && c.resent.at === iso) continue;   // its new words are read at the next pass
     if ((c.failed ?? 0) >= MIRROR_MAX_ATTEMPTS) continue;
     if (c.retryAt && t - Date.parse(c.retryAt) < MIRROR_RETRY_MS) continue;
     if (t - Date.parse(c.seen) >= MIRROR_SETTLE_MS) due.push(id); }
@@ -574,10 +592,12 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         once("not-relayable", "studio-ui: a question stays in this computer's Needs you only: its answer couldn't come back from the network (it isn't an ordinary question from an agent to this machine's person)");
         continue;
       }
-      const qs = questionsOf(row), o = open.get(id), attempt = (cards[id].failed ?? 0) + 1, req = mirrorIdOf(id, attempt);
+      // The next request id after every one this card used (seq), whatever its failures (failed, the budget) count.
+      const qs = questionsOf(row), o = open.get(id), attempt = Math.max(cards[id].failed ?? 0, cards[id].seq ?? 0) + 1, req = mirrorIdOf(id, attempt);
       // Recorded BEFORE Core is asked: a crash between the two leaves it "sent"; the check above finds Core's row, or past LOST_MS none.
       const record = async (/** @type {any} */ sent) => {
-        cards[id] = { ...cards[id], sent, reqs: [...new Set([...(cards[id].reqs ?? []), req])] }; noteMirrored(req);
+        // A new copy starts its own relay tries (an old copy's refusals never count against its answer).
+        cards[id] = { ...cards[id], sent, relayTries: 0, reqs: [...new Set([...(cards[id].reqs ?? []), req])] }; noteMirrored(req);
         const w = await store.update("mirror", (d) => ({ data: keptMirror(d, { ...(d.cards ?? {}), [id]: cards[id] }, new Set(open.keys())), result: null }));
         return w?.ok !== false;
       };
@@ -591,6 +611,13 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         if (r?.code === "mirror_taken" && r.taken) {
           cards[id] = { ...cards[id], sent: { ...cards[id].sent, req: r.taken, adopted: true }, reqs: [...new Set([...(cards[id].reqs ?? []), r.taken])] };
           noteMirrored(r.taken); r = { ok: true, id: r.taken };
+        }
+        // No request was made at all (this team has no active network binding: none yet, or one that ended): nothing is spent, as the
+        // seat way's "no person seat", and the card goes once the team is on the network again. A notYet is handled below.
+        if (r?.ok === false && !r.refused && !r.unknown && !r.unsupported && !r.notYet) {
+          cards[id] = { ...cards[id], sent: null };
+          if (!noSeat) log.push(`studio-ui: the box's questions weren't put on the network's Needs you: ${String(r.why ?? "no network binding").slice(0, 160)}`);
+          noSeat = true; continue;
         }
         if (r?.unsupported) {
           once("ask-unsupported", `studio-ui: the box's questions go to the network as plain requests: this machine's OpenRig can't ask the person there with buttons (${String(r.why ?? "an older version").slice(0, 120)})`);

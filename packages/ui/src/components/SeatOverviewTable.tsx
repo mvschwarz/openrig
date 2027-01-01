@@ -39,10 +39,13 @@ import {
 } from "../lib/token-format.js";
 import {
   getActivityLabel,
+  withHeldUsageLimit,
   isCurrentUsageLimit,
   getActivityStateWithSource,
   getTimeInState,
   type ActivityState,
+  type UsageLimitSummary,
+  currentProviderFailureLabel,
 } from "../lib/activity-visuals.js";
 import type { TopologyActivityVisual } from "../lib/topology-activity.js";
 import "./topology/topology-table-shimmer.css";
@@ -65,9 +68,9 @@ function placeholderOrValue(value: ReactNode | null | undefined): ReactNode {
   return value;
 }
 
-function activityLabelFromState(state: ActivityState, activity: NodeDetailData["agentActivity"]): string {
-  if (state === "running") return "active";
-  return getActivityLabel(state, activity);
+function activityLabelFromState(state: ActivityState, activity: NodeDetailData["agentActivity"], usageLimit?: UsageLimitSummary | null): string {
+  if (state === "running") return withHeldUsageLimit("active", usageLimit);
+  return getActivityLabel(state, activity, usageLimit);
 }
 
 function activityLabelFromVisualState(state: TopologyActivityVisual["state"]): string {
@@ -77,16 +80,21 @@ function activityLabelFromVisualState(state: TopologyActivityVisual["state"]): s
 }
 
 export function SeatOverviewTable({ data, activityVisual: recentVisual }: SeatOverviewTableProps) {
-  const activityVisual = isCurrentUsageLimit(data.agentActivity)
+  const heldLimit = data.activityState?.usageLimit ?? null;
+  // A served hold beside a current sign-in or billing failure: the failure is the seat's state (the limit's reset won't fix
+  // it), so terminal output or a recent active visual doesn't read as active or idle. A question or a block still wins.
+  const heldFailure = heldLimit ? currentProviderFailureLabel(data.agentActivity) : null;
+  const activityVisual = (isCurrentUsageLimit(data.agentActivity) || heldFailure)
     && recentVisual?.state !== "needs_input" && recentVisual?.state !== "blocked" ? null : recentVisual;
   const { state: fallbackActivityState, source: fallbackActivitySource } = getActivityStateWithSource(data.agentActivity, data.terminalActive);
-  const activityState = activityVisual?.state ?? fallbackActivityState;
+  const activityState = activityVisual?.state ?? (heldFailure ? "unknown" : fallbackActivityState);
   const activityLabel = activityVisual
-    ? activityLabelFromVisualState(activityVisual.state)
-    : activityLabelFromState(fallbackActivityState, data.agentActivity);
+    ? withHeldUsageLimit(activityLabelFromVisualState(activityVisual.state), heldLimit)
+    : heldFailure ? withHeldUsageLimit(heldFailure, heldLimit)
+    : activityLabelFromState(fallbackActivityState, data.agentActivity, heldLimit);
   const activityIsActive = activityVisual
     ? activityVisual.state === "active"
-    : fallbackActivityState === "running";
+    : !heldFailure && fallbackActivityState === "running";
   const usingRecentActivityVisual = Boolean(activityVisual?.recent);
   const timeInState = usingRecentActivityVisual ? null : getTimeInState(data.agentActivity);
   const gradeLabel = !usingRecentActivityVisual && fallbackActivitySource !== "hook" && fallbackActivitySource !== "none" ? " (activity-grade)" : "";
@@ -94,7 +102,7 @@ export function SeatOverviewTable({ data, activityVisual: recentVisual }: SeatOv
   const contextPercentage =
     data.contextUsage?.availability === "known" &&
     typeof data.contextUsage.usedPercentage === "number"
-      ? `${data.contextUsage.usedPercentage}%${data.contextUsage.source === "runner_reported" ? " (runner-reported)" : ""}`
+      ? `${data.contextUsage.usedPercentage}%${data.contextUsage.source === "runner_reported" ? ` (${data.contextUsage.reporter === "harness" ? "harness-reported" : "runner-reported"})` : ""}`
       : null;
   const tokenTotal = sumTokenCounts(
     data.contextUsage?.totalInputTokens,
@@ -142,7 +150,7 @@ export function SeatOverviewTable({ data, activityVisual: recentVisual }: SeatOv
     { key: "activity", label: "activity", value: activityValue },
     { key: "context-percent", label: "context %", value: contextPercentage, mono: true },
     { key: "total-tokens", label: "tokens", value: tokenLabel && data.contextUsage?.source === "runner_reported"
-      ? `${tokenLabel} (runner-reported)` : tokenLabel, mono: true },
+      ? `${tokenLabel} (${data.contextUsage.reporter === "harness" ? "harness-reported" : "runner-reported"})` : tokenLabel, mono: true },
   ];
 
   const lastIdx = columnFields.length - 1;

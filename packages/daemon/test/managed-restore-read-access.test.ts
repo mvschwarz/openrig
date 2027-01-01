@@ -32,6 +32,7 @@ function fixture(managed = false) {
     command: (args: string[], env: Record<string, string> = {}) =>
       `${Object.entries(env).map(([key, value]) => `${key}=${shellQuote(value)} `).join("")}claude ${args.map(shellQuote).join(" ")}`,
     assertCurrent: () => {},
+    warnings: [],
   })) } as unknown as ClaudeManagedLaunch;
   const adapter = new ClaudeCodeAdapter({ tmux, stateDir: home, sessionIdFactory: () => CHILD,
     ...(managed ? { claudeManagedLaunch } : {}),
@@ -55,12 +56,60 @@ const shippedPacks = path.resolve(fileURLToPath(new URL("../context-packs/", imp
 // The running install's own Markdown: its specs, then its context packs.
 const bundledSpecReads = [path.resolve(fileURLToPath(new URL("../specs/", import.meta.url))), shippedPacks]
   .flatMap(root => spellings(root).map(dir => `Read(/${dir}/**/*.md)`));
+
+it("anchors a configured relative extra read to the launch project", async () => {
+  const { managedRestoreReadRules } = await import("../src/domain/managed-restore-read-access.js");
+  const f = fixture();
+  const extra = path.join(f.cwd, "docs", "extra.md"); mkdirSync(path.dirname(extra)); writeFileSync(extra, "owned extra\n");
+  const allow = managedRestoreReadRules({ openrigHome: f.home, session: SAVED, cwd: f.cwd,
+    nativeSessionId: CHILD, extraInstructionFile: "docs/extra.md" });
+  expect(allow).toContain(`Read(/${extra})`);
+  expect(allow).not.toContain(`Read(/${path.resolve("docs/extra.md")})`);
+});
+
 function settings(command: string) {
   // No provider executable: a private shell function records its arguments with NUL separators.
   const args = execFileSync("/bin/sh", ["-c", `claude() { printf '%s\\0' "$@"; }; ${command}`], { encoding: "utf8" }).split("\0");
   expect(args.filter(x => x === "--settings")).toHaveLength(1);
   return JSON.parse(args[args.indexOf("--settings") + 1]!);
 }
+
+it.each(
+  ["fresh", "fork", "resume", "continuation", "restart", "legacy", "legacy-continuation"].flatMap(kind =>
+    [false, true].flatMap(managed => ["unset", "absolute", "relative", "both"].map(selection => ({ kind, managed, selection })))),
+)("$kind managed=$managed forwards only the daemon's explicit packet root ($selection)", async ({ kind, managed, selection }) => {
+  const f = fixture(managed);
+  const selected = selection === "unset" ? undefined : selection === "relative" ? "relative packet root" : path.join(f.root, "selected packets");
+  const seatRoot = selection === "both" ? path.join(f.cwd, "seat packets") : undefined;
+  vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", selected);
+  const executable = path.join(f.root, "claude-env-fixture");
+  writeFileSync(executable, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ root: process.env.OPENRIG_COMPACTION_OUT_ROOT ?? null, legacy: process.env.OPENRIG_COMPACTION_PACKET_ROOT ?? null }));\n`, { mode: 0o700 });
+  f.binding.claudeExecutable = executable;
+  const captured = { args: ["--permission-mode", "acceptEdits"], warnings: [] };
+  let command: string;
+  if (kind === "restart") {
+    const built = await f.adapter.buildRestartCommand(f.binding, { resumeToken: CHILD, executable, args: captured.args, configDir: null });
+    expect(built.ok).toBe(true); if (!built.ok) return;
+    command = built.command;
+  } else if (kind.startsWith("legacy")) {
+    const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, ...(managed ? { claudeManagedLaunch: f.claudeManagedLaunch } : {}) });
+    vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
+    await resume.resume(SAVED, "claude_id", CHILD, f.cwd, "floor", undefined, managed ? "acceptEdits" : undefined, "node", undefined, undefined, false, true,
+      undefined, undefined, undefined, undefined, executable, undefined, undefined, kind === "legacy-continuation" ? captured : undefined);
+    command = f.commands.at(-1)!;
+  } else {
+    if (kind === "continuation") f.binding.claudeLaunch = captured;
+    expect((await f.adapter.launchHarness(f.binding, { name: SAVED,
+      ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: PARENT } } : {}),
+      ...(kind === "resume" || kind === "continuation" ? { resumeToken: CHILD } : {}) })).ok).toBe(true);
+    command = f.commands.at(-1)!;
+  }
+  // The child runs elsewhere with its own optional root: daemon transfer must not overwrite that seat setting.
+  const output = execFileSync("/bin/sh", ["-c", `claude() { ${shellQuote(executable)} "$@"; }; ${command}`], {
+    encoding: "utf8", cwd: f.cwd, env: { PATH: process.env.PATH, HOME: f.root, OPENRIG_COMPACTION_OUT_ROOT: seatRoot },
+  });
+  expect(JSON.parse(output)).toEqual({ root: seatRoot ?? null, legacy: selected ? path.resolve(selected) : null });
+});
 
 it.each([
   { kind: "fresh", managed: false }, { kind: "fork", managed: false }, { kind: "resume", managed: false },
@@ -343,30 +392,30 @@ function packetVariable(command: string): string | undefined {
 it.each([
   { kind: "fresh", managed: false }, { kind: "fork", managed: false }, { kind: "resume", managed: false },
   { kind: "fresh", managed: true }, { kind: "fork", managed: true }, { kind: "resume", managed: true },
-])("$kind, explicit mode=$managed: the launch hands the seat's hooks the packet folder its grant covers", async ({ kind, managed }) => {
+])("$kind, explicit mode=$managed: launch keeps packet selection in the project's existing writer", async ({ kind, managed }) => {
   const f = fixture(managed);
   vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", "");
   expect((await f.adapter.launchHarness(f.binding, { name: "owner@rig",
     ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: PARENT } } : {}),
     ...(kind === "resume" ? { resumeToken: CHILD } : {}) })).ok).toBe(true);
   const packets = path.join(f.home, "run", "compaction-restore");
-  expect(packetVariable(f.commands[0]!)).toBe(packets);
+  expect(packetVariable(f.commands[0]!)).toBeUndefined();
   expect(settings(f.commands[0]!).permissions.allow).toContain(`Read(/${packets}/${CHILD}-*/restore-instructions.md)`);
 });
 
-it.each([false, true])("legacy resume, explicit mode=%s: hands the seat's hooks the packet folder its grant covers", async managed => {
+it.each([false, true])("legacy resume, explicit mode=%s: leaves packet selection to the writer", async managed => {
   const f = fixture(managed);
   vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", "");
   const adapter = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, ...(managed ? { claudeManagedLaunch: f.claudeManagedLaunch } : {}) });
   vi.spyOn(adapter as any, "verifyResume").mockResolvedValue({ ok: true });
   await adapter.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, managed ? "acceptEdits" : undefined, "node", undefined, undefined, false, true);
-  expect(packetVariable(f.commands[0]!)).toBe(path.join(f.home, "run", "compaction-restore"));
+  expect(packetVariable(f.commands[0]!)).toBeUndefined();
 });
 
 it.each([
-  { grant: "the running Claude's, from before packets moved", previous: true, variable: false },
-  { grant: "the running Claude's, naming the OpenRig home's packet folder", previous: false, variable: true },
-])("a relaunch that keeps the running Claude's arguments keeps its grant, and names the packet folder only when that grant covers it: $grant", async ({ previous, variable }) => {
+  { grant: "the running Claude's, from before packets moved", previous: true },
+  { grant: "the running Claude's, naming the OpenRig home's packet folder", previous: false },
+])("a relaunch keeps the running Claude's grant without overriding packet selection: $grant", async ({ previous }) => {
   const { withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
   const f = fixture();
   vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", previous ? "/tmp/claude-compaction-restore" : "");
@@ -379,25 +428,7 @@ it.each([
   f.binding.claudeExecutable = executable;
   expect((await f.adapter.launchHarness(f.binding, { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
   const out = execFileSync("/bin/sh", ["-c", f.commands[0]!], { encoding: "utf8" });
-  expect(out).toBe(variable ? path.join(f.home, "run", "compaction-restore") : "unset");
-});
-
-it("names no packet folder for a launch whose grant has none: a legacy session name, no OpenRig home, or a --settings file", async () => {
-  const { compactionPacketLaunchEnv, withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
-  const f = fixture();
-  vi.stubEnv("OPENRIG_COMPACTION_OUT_ROOT", "");
-  const context = { openrigHome: f.home, session: "owner@rig", cwd: f.cwd };
-  const granted = withManagedRestoreReads([], { ...context, nativeSessionId: CHILD });
-  expect(compactionPacketLaunchEnv(granted, { openrigHome: f.home, nativeSessionId: CHILD }))
-    .toEqual({ OPENRIG_COMPACTION_PACKET_ROOT: path.join(f.home, "run", "compaction-restore") });
-  expect(compactionPacketLaunchEnv(granted, { openrigHome: f.home, nativeSessionId: PARENT })).toEqual({});
-  expect(compactionPacketLaunchEnv(withManagedRestoreReads([], { ...context, nativeSessionId: "legacy name" }),
-    { openrigHome: f.home, nativeSessionId: "legacy name" })).toEqual({});
-  expect(compactionPacketLaunchEnv(granted, { openrigHome: null, nativeSessionId: CHILD })).toEqual({});
-  const file = path.join(f.root, "settings.json");
-  writeFileSync(file, granted[1]!);
-  expect(compactionPacketLaunchEnv(["--settings", file], { openrigHome: f.home, nativeSessionId: CHILD })).toEqual({});
-  expect(compactionPacketLaunchEnv([], { openrigHome: f.home, nativeSessionId: CHILD })).toEqual({});
+  expect(out).toBe("unset");
 });
 
 it("grants reads of packaged Markdown specs, including the role a restore map names, without granting writes or other roots", async () => {
@@ -454,6 +485,54 @@ it.each([
   await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true, undefined,
     undefined, claudePermissions, undefined, "/native/claude", undefined, undefined, continuation);
   granted(argvOf(f.commands.at(-1)!));
+});
+
+// A continuation keeps the running Claude's captured arguments, so a Manual seat whose Claude started before the decisions reader's
+// grants (or a team seat's, before their ~ spelling) gets them as the restore reads do: through the additive --allowedTools route,
+// on both Claude resume paths, with no recorded seat rules, whatever form the captured settings take, and only once on a second
+// continuation. The captured settings themselves are kept.
+it.each([
+  { shape: "inline JSON settings", captured: ["--settings", JSON.stringify({ permissions: { allow: ["Read(./**)"], ask: ["Bash(git push *)"], deny: ["Bash(rm *)"] } })] },
+  { shape: "a settings file", captured: ["--settings", "/elsewhere/settings.json"] },
+  { shape: "no settings", captured: [] as string[] },
+])("both Claude resume paths give a Manual continuation with $shape the decisions reader's rules, once", async ({ captured }) => {
+  const f = fixture(true);
+  vi.stubEnv("HOME", f.root);
+  vi.stubEnv("OPENRIG_HOME", f.home);
+  const plugin = path.join(f.home, "plugins", "openrig-core");
+  mkdirSync(path.join(plugin, ".claude-plugin"), { recursive: true });
+  writeFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), "{}");
+  const script = path.join(plugin, "skills", "decisions", "scripts", "decisions.mjs");
+  mkdirSync(path.dirname(script), { recursive: true });
+  writeFileSync(script, "");
+  const forms = (at: string) => [`Bash(node ${at})`, `Bash(node ${at} --json)`, `Bash(node ${at} show *)`, `Bash(node ${at} cite *)`];
+  const expected = [...new Set([script, realpathSync(script)])].flatMap(forms).concat(forms("~/instance/plugins/openrig-core/skills/decisions/scripts/decisions.mjs"));
+  const reads = (argv: string[]) => {
+    const at = argv.indexOf("--allowedTools"), end = argv.indexOf("--resume");
+    expect(at, argv.join(" ")).toBeGreaterThan(-1);
+    return argv.slice(at + 1, end).filter(rule => rule.includes("decisions.mjs"));
+  };
+  const kept = (argv: string[]) => { if (captured.length) expect(argv.slice(argv.indexOf("--settings"), argv.indexOf("--settings") + 2)).toEqual(captured); };
+  const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, claudeManagedLaunch: f.claudeManagedLaunch,
+    fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
+  vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+  const manual = { ...f.binding, teamPermissionDefault: false, permissionMode: "manual", claudeExecutable: "/native/claude" } as NodeBinding;
+  expect((await adapter.launchHarness({ ...manual, claudeLaunch: { args: [...captured, "--model", "opus"], warnings: [] } }, { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
+  const first = argvOf(f.commands.at(-1)!);
+  expect(reads(first)).toEqual(expect.arrayContaining(expected));
+  kept(first);
+  // A second continuation of that Claude: its captured --allowedTools already carries the rules, so none is added again.
+  const again = first.slice(0, first.lastIndexOf("--resume"));
+  expect((await adapter.launchHarness({ ...manual, claudeLaunch: { args: again, warnings: [] } }, { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
+  const second = argvOf(f.commands.at(-1)!);
+  for (const rule of expected) expect(second.filter(arg => arg === rule), rule).toHaveLength(1);
+  const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, claudeManagedLaunch: f.claudeManagedLaunch });
+  vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
+  await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "manual", "node", undefined, undefined, false, false, undefined,
+    undefined, undefined, undefined, "/native/claude", undefined, undefined, { args: [...captured, "--model", "opus"], warnings: [] });
+  const resumed = argvOf(f.commands.at(-1)!);
+  expect(reads(resumed)).toEqual(expect.arrayContaining(expected));
+  kept(resumed);
 });
 
 // A seat whose working directory is elsewhere reads its own project's mission files without a native prompt: Claude Code

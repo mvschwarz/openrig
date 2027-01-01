@@ -776,7 +776,7 @@ describe("managed compact leftover recovery (#4887)", () => {
         : { state: "idle", reason: "fixture", evidenceSource: "pane_heuristic" };
       const next = await f.transport.send(seat, "ordinary work", { actorSession: "peer@test", verify: false });
       expect(next, JSON.stringify({ refuseDraft, promptDraft, next })).toMatchObject({ ok: true, sent: true, ownPasteSubmitted: true });
-      expect(next.warning).not.toContain("submit the combined input");
+      expect(next.warning).not.toContain("transport.draft_delivery is deliver");
       expect(f.body()).toBe("");
       expect(f.effects()).toEqual({ compactPastes: 1, prepPastes: 2, enters: 3 });
   });

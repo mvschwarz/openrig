@@ -16,7 +16,7 @@ import { resolve } from "node:path";
 import type Database from "better-sqlite3";
 import { ulid } from "ulid";
 import { parse as parseYaml } from "yaml";
-import type { StartedWorkflowSpec, WorkflowSpec, WorkflowSpecRow } from "./workflow-types.js";
+import type { StartedWorkflowSpec, WorkflowAcceptanceSpec, WorkflowSpec, WorkflowSpecRow } from "./workflow-types.js";
 import { WORKFLOW_AGENT_HARNESSES, WORKFLOW_EXIT_KINDS, WORKFLOW_NEXT_OWNER_MODES } from "./workflow-types.js";
 import { bindSpecToRig } from "./workflow-rig-placeholder.js";
 
@@ -144,7 +144,7 @@ export function bindRowToRig(row: WorkflowSpecRow, boundRig: string | null, boun
 export const WORKFLOW_ROLE_KEYS = ["skill_refs", "preferred_targets"] as const;
 export const WORKFLOW_NEXT_HOP_KEYS = ["mode", "suggested_roles", "on"] as const;
 export const WORKFLOW_GATE_KEYS = ["target", "summary", "evidence_ref"] as const;
-export const WORKFLOW_ACCEPTANCE_KEYS = ["candidate", "verdicts", "evidence_ref"] as const;
+export const WORKFLOW_ACCEPTANCE_KEYS = ["candidate", "verdicts", "evidence_ref", "proof_subject"] as const;
 export const WORKFLOW_TARGET_KEYS = ["rig"] as const;
 export const WORKFLOW_ENTRY_KEYS = ["role"] as const;
 export const WORKFLOW_INVARIANTS_KEYS = [
@@ -162,20 +162,6 @@ export const WORKFLOW_EXCEPTION_ROUTING_KEYS = [
   "orchestrator_role",
   "classes",
 ] as const;
-
-/** The fields an acceptance contract needs, wherever it was authored.
- *  `path` is the address of the mapping inside `sourcePath`. */
-export function assertAcceptanceFields(acceptance: Record<string, unknown>, path: string, sourcePath: string): void {
-  if (typeof acceptance.candidate !== "string" || acceptance.candidate.length === 0) {
-    throw new WorkflowSpecError("spec_field_missing", `workflow spec at ${sourcePath}: ${path}.candidate is required.`, { sourcePath, field: `${path}.candidate` });
-  }
-  if (!Array.isArray(acceptance.verdicts) || acceptance.verdicts.length === 0 || acceptance.verdicts.some((value) => typeof value !== "string" || value.length === 0)) {
-    throw new WorkflowSpecError("spec_field_invalid", `workflow spec at ${sourcePath}: ${path}.verdicts must be a non-empty list of verdict strings.`, { sourcePath, field: `${path}.verdicts` });
-  }
-  if (typeof acceptance.evidence_ref !== "string" || acceptance.evidence_ref.length === 0) {
-    throw new WorkflowSpecError("spec_field_missing", `workflow spec at ${sourcePath}: ${path}.evidence_ref is required.`, { sourcePath, field: `${path}.evidence_ref` });
-  }
-}
 
 /** FR-7: reject unknown keys loud (what/why/fix) instead of the
  *  pre-0.4.6 silent drop. Applied only to object-shaped nodes; shape
@@ -195,6 +181,38 @@ function rejectUnknownKeys(
         { sourcePath, path, key, allowed: [...allowed] },
       );
     }
+  }
+}
+
+/** The shared acceptance contract for standalone, profile/mission and slice-authored steps. */
+export function assertAcceptanceFields(value: unknown, field: string, sourcePath: string, options: { allowExtraKeys?: boolean } = {}): asserts value is WorkflowAcceptanceSpec {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new WorkflowSpecError(
+      "spec_field_invalid",
+      `workflow spec at ${sourcePath}: ${field} must be a mapping with candidate, verdicts, and evidence_ref.`,
+      { sourcePath, path: field },
+    );
+  }
+  if (!options.allowExtraKeys) rejectUnknownKeys(value, WORKFLOW_ACCEPTANCE_KEYS, field, sourcePath);
+  const acceptance = value as Record<string, unknown>;
+  if (typeof acceptance.candidate !== "string" || acceptance.candidate.length === 0) {
+    throw new WorkflowSpecError("spec_field_missing", `workflow spec at ${sourcePath}: ${field}.candidate is required.`, { sourcePath, field: `${field}.candidate` });
+  }
+  if (!Array.isArray(acceptance.verdicts) || acceptance.verdicts.length === 0 || acceptance.verdicts.some((value) => typeof value !== "string" || value.length === 0)) {
+    throw new WorkflowSpecError("spec_field_invalid", `workflow spec at ${sourcePath}: ${field}.verdicts must be a non-empty list of verdict strings.`, { sourcePath, field: `${field}.verdicts` });
+  }
+  if (typeof acceptance.evidence_ref !== "string" || acceptance.evidence_ref.length === 0) {
+    throw new WorkflowSpecError("spec_field_missing", `workflow spec at ${sourcePath}: ${field}.evidence_ref is required.`, { sourcePath, field: `${field}.evidence_ref` });
+  }
+  if (acceptance.proof_subject !== undefined) {
+    const subject = acceptance.proof_subject;
+    const subjectField = `${field}.proof_subject`;
+    if (!subject || typeof subject !== "object" || Array.isArray(subject))
+      throw new WorkflowSpecError("spec_field_invalid", `${subjectField} must be a mapping with ref and optional scope.`, { sourcePath, field: subjectField });
+    rejectUnknownKeys(subject, ["ref", "scope"], subjectField, sourcePath);
+    const proofSubject = subject as Record<string, unknown>;
+    if (typeof proofSubject.ref !== "string" || !proofSubject.ref.trim() || (proofSubject.scope !== undefined && (typeof proofSubject.scope !== "string" || !proofSubject.scope.trim())))
+      throw new WorkflowSpecError("spec_field_invalid", `${subjectField} needs a non-empty ref and, when supplied, scope.`, { sourcePath, field: subjectField });
   }
 }
 
@@ -559,17 +577,7 @@ export function parseWorkflowSpec(rawYaml: string, sourcePath: string): Workflow
           );
         }
       }
-      if (s.acceptance !== undefined) {
-        if (!s.acceptance || typeof s.acceptance !== "object" || Array.isArray(s.acceptance)) {
-          throw new WorkflowSpecError(
-            "spec_field_invalid",
-            `workflow spec at ${sourcePath}: workflow.steps[${idx}].acceptance must be a mapping with candidate, verdicts, and evidence_ref.`,
-            { sourcePath, path: `workflow.steps[${idx}].acceptance` },
-          );
-        }
-        rejectUnknownKeys(s.acceptance, WORKFLOW_ACCEPTANCE_KEYS, `workflow.steps[${idx}].acceptance`, sourcePath);
-        assertAcceptanceFields(s.acceptance as Record<string, unknown>, `workflow.steps[${idx}].acceptance`, sourcePath);
-      }
+      if (s.acceptance !== undefined) assertAcceptanceFields(s.acceptance, `workflow.steps[${idx}].acceptance`, sourcePath);
     }
   });
 

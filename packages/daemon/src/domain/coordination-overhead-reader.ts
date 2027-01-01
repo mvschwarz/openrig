@@ -57,7 +57,7 @@ export interface RigOverhead {
 }
 
 export const OVERHEAD_METHOD = Object.freeze({
-  id: "coordination-overhead/v1",
+  id: "coordination-overhead/v2.1",
   headline: "(C + O) / (P + C + O + H)",
   unit: "one model call",
   weight: "input + 1.25 x cache write (5 min) + 2 x cache write (1 h) + 0.1 x cache read + 5 x output",
@@ -70,8 +70,10 @@ export const OVERHEAD_METHOD = Object.freeze({
   carry: "calls that only read, wait or think take the class of the next action in their turn, else the previous one, else what started the turn",
   limits: Object.freeze([
     "Sub-agent runs inside a seat are not in its transcript, so their spend is on neither side.",
-    "Codex seats use the same rules with lower per-call accuracy; read their numbers as rough.",
+    "Codex seats use the same rules, their shell commands included, with lower per-call accuracy; read their numbers as rough.",
     "It measures cost, not usefulness: coordination that prevents rework still counts as coordination.",
+    "A prompt queued while an agent is busy doesn't start a new turn; the reply to it counts with the turn it arrived in.",
+    "Unlike the method's reference implementation, no person's private notes folder is treated as scratch, so writes there count as production.",
   ]),
 });
 

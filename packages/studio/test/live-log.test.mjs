@@ -82,3 +82,50 @@ test("gates from the log: asked with, added later, and unknown when an older dae
   assert.deepEqual([at10.get("g").gates, at10.get("n").gates, at10.get("old").gates], [["review"], [], null], "an absent field is unknown, never 'no gates'");
   assert.deepEqual(at11.get("n").gates, ["qa"], "a gate added later counts from its own event");
 });
+
+// Requests Core moves by a plain update (rig queue update, a workflow's step) rather than by their own verbs: Live shows them as they are.
+const asked = (seq, id, extra = {}) => ev(seq, seq, { type: "queue.created", qitemId: id, sourceSession: "lead@orders", destinationSession: "maker@orders", summary: `Task ${id}`, mission: "launch", ...extra });
+const moved = (seq, id, fromState, toState, extra = {}) => ev(seq, seq, { type: "queue.updated", qitemId: id, fromState, toState, actorSession: "maker@orders", closureReason: null, closureTarget: null, summary: `Task ${id}`, ...extra });
+
+test("a request handed off or denied by an update shows closed on Live, and a hand-off reads as handed on to whoever it went to", () => {
+  const steps = [asked(1, "h"), moved(2, "h", "pending", "handed-off", { closureReason: "handed_off_to", closureTarget: "checker@orders" }),
+    asked(3, "d"), moved(4, "d", "pending", "in-progress"), moved(5, "d", "in-progress", "denied"),
+    asked(6, "b"), moved(7, "b", "pending", "blocked"), moved(8, "b", "blocked", "handed-off", { closureReason: "handed_off_to", closureTarget: "lead@orders" })].map((e) => stepOf(e)).filter(Boolean);
+  const reqs = applyLog(steps).requests;
+  assert.deepEqual(["h", "d", "b"].map((id) => [reqs.get(id).st, reqs.get(id).how]), [["done", "handed_off"], ["done", "denied"], ["done", "handed_off"]], "none of them is still open");
+  const pass = steps.find((s) => s.id === "h" && s.k === "pass");
+  assert.deepEqual([pass?.from, pass?.to], ["maker@orders", "checker@orders"], "handed on from the agent who did it to the closure's target");
+  assert.equal(steps.some((s) => s.id === "b" && s.k === "unhold"), false, "a hand-off from on hold isn't 'back to waiting'");
+});
+
+test("a request reopened into blocked shows on hold; one closed while on hold and reopened to waiting isn't on hold any more", () => {
+  const reqs = applyLog([asked(1, "x"), moved(2, "x", "pending", "blocked"), moved(3, "x", "blocked", "done"), moved(4, "x", "done", "pending"),
+    asked(5, "y"), moved(6, "y", "pending", "done"), moved(7, "y", "done", "blocked")].map((e) => stepOf(e)).filter(Boolean)).requests;
+  assert.deepEqual([reqs.get("x").st, !!reqs.get("x").hold], ["wait", false], "reopened to waiting: waiting, not on hold");
+  assert.deepEqual([reqs.get("y").st, !!reqs.get("y").hold], ["wait", true], "reopened into blocked: on hold");
+});
+
+test("a request picked up by an update (rig queue update --state in-progress) shows claimed by the agent it's for", () => {
+  const steps = [asked(1, "p"), moved(2, "p", "pending", "in-progress")].map((e) => stepOf(e)).filter(Boolean);
+  const r = applyLog(steps).requests.get("p");
+  assert.deepEqual([r.st, r.to, r.claimedAt], ["claim", "maker@orders", Date.parse("2026-12-20T01:02:00Z")], "claimed from the update, not still waiting");
+});
+
+test("a summary edit renames the request on Live from then on; a note, which carries the summary unchanged, is quiet: kept for the order, no news", () => {
+  const steps = mergeSteps([asked(1, "t"), moved(2, "t", "pending", "pending", { summary: "Task t" }), moved(3, "t", "pending", "pending", { summary: "Bake the bread" }),
+    moved(4, "t", "pending", "pending", { summary: "Bake the bread" }), moved(5, "elsewhere", "pending", "pending", { summary: "Not in this log" })].map((e) => stepOf(e)).filter(Boolean));
+  assert.deepEqual(steps.filter((s) => !(s.k === "title" && s.quiet)).map((s) => [s.id, s.k]), [["t", "ask"], ["t", "title"]], "only the rename is news: not the notes, nor a request whose ask isn't here");
+  assert.equal(steps.filter((s) => s.k === "title").length, 4, "every title step stays in the log as evidence of the order");
+  assert.equal(applyLog(steps).requests.get("t").title, "Bake the bread");
+  assert.equal(applyLog(steps, Date.parse("2026-12-20T01:02:30Z")).requests.get("t").title, "Task t", "before the edit, its old title");
+});
+
+test("A, then B, then A again while disconnected: the rename back still wins when it arrives before the catch-up page that holds B", () => {
+  const ask = stepOf(asked(1, "t")), toB = stepOf(moved(2, "t", "pending", "pending", { summary: "Bake the bread" })), backToA = stepOf(moved(3, "t", "pending", "pending", { summary: "Task t" }));
+  // The live stream delivers the rename back first (it reads as unchanged against what's shown), then the first catch-up page brings B.
+  let steps = mergeSteps([ask], [backToA]);
+  assert.equal(applyLog(steps).requests.get("t").title, "Task t");
+  steps = mergeSteps(steps, [toB]);
+  assert.equal(applyLog(steps).requests.get("t").title, "Task t", "B, then back to A: the request reads A, never a stale B");
+  assert.deepEqual(steps.filter((s) => s.k === "title").map((s) => [s.title, s.quiet]), [["Bake the bread", false], ["Task t", false]], "both are renames in order");
+});

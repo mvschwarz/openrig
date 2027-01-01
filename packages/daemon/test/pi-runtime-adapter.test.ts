@@ -14,8 +14,9 @@ import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 import {
   piSeatPaths, buildPiRunnerCommand, buildPiChildArgs, buildPiChildEnv,
   PI_ENV_BASELINE_VARS,
-  providerFromModel, parsePiRunnerState, buildPendingRunnerState, PI_RUNNER_READY_MARKER,
+  providerFromModel, parsePiRunnerState, buildPendingRunnerState, PI_RUNNER_READY_MARKER, piRunnerInterpreter,
 } from "../src/adapters/pi-runner-protocol.js";
+import { shellWord } from "../src/adapters/shell-quote.js";
 import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 
 const STATE_ROOT = "/openrig-home/state/pi";
@@ -33,7 +34,7 @@ function mockTmux(overrides?: {
   sendText?: (target: string, text: string) => Promise<TmuxResult>;
   sendShellCommand?: (target: string, text: string) => Promise<TmuxResult>;
   sendKeys?: (target: string, keys: string[]) => Promise<TmuxResult>;
-  capturePaneContent?: (target: string, lines?: number) => Promise<string | null>;
+  capturePaneContent?: (target: string, lines?: number, opts?: { joinWrappedLines?: boolean }) => Promise<string | null>;
   hasSession?: (target: string) => Promise<boolean>;
   getPaneCommand?: (target: string) => Promise<string | null>;
 }) {
@@ -97,12 +98,24 @@ describe("pi-runner-protocol", () => {
     expect(p.runnerStatePath).toBe(nodePath.join(STATE_ROOT, SESSION, "runner-state.json"));
   });
 
+  // A daemon whose interpreter path holds a space: the command quotes it, and the assertions above read it the same way.
+  it("quotes an interpreter path that holds a space", () => {
+    const original = Object.getOwnPropertyDescriptor(process, "execPath")!;
+    Object.defineProperty(process, "execPath", { ...original, value: "/opt/Node Dist/bin/node" });
+    try {
+      const cmd = buildPiRunnerCommand({ runnerEntryPath: RUNNER, sessionName: SESSION, stateRoot: STATE_ROOT, cwd: "/work", trust: "no-approve", launchId: "launch-1" });
+      expect(cmd.startsWith(`'/opt/Node Dist/bin/node' '${RUNNER}'`)).toBe(true);
+      expect(cmd).toContain(`${shellWord(piRunnerInterpreter())} '${RUNNER}'`);
+    } finally { Object.defineProperty(process, "execPath", original); }
+  });
+
   it("builds the pane command with an EXPLICIT trust flag (BR-5) and no @file args", () => {
     const cmd = buildPiRunnerCommand({
       runnerEntryPath: RUNNER, sessionName: SESSION, stateRoot: STATE_ROOT,
       cwd: "/work", trust: "no-approve", model: "zai/glm-5.2", launchId: "launch-1",
     });
-    expect(cmd).toContain(`node '${RUNNER}'`);
+    // The interpreter is written as the builder writes it, quoted for the shell when its path needs quoting.
+    expect(cmd).toContain(`${shellWord(piRunnerInterpreter())} '${RUNNER}'`);
     expect(cmd).toContain("--launch-id 'launch-1'");
     expect(cmd).toContain("--no-approve");
     expect(cmd).toContain("--model 'zai/glm-5.2'");
@@ -473,6 +486,22 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     if (!result.ok) expect(result.error).toMatch(/native_id/);
   });
 
+  it("types nothing when the pending record can't replace an earlier unused final (#5224)", async () => {
+    const statePath = piSeatPaths(STATE_ROOT, SESSION).runnerStatePath;
+    const before = JSON.stringify({ ready: false, launchId: "old", updatedAt: "t",
+      final: { launchId: "old", generation: "g", origin: "fresh", outcome: "unused", signal: "SIGTERM", runnerPid: 1, at: "t" } });
+    const fsOps = memFs({ [statePath]: before });
+    fsOps.writeFile = () => { throw new Error("EROFS"); };
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const result = await adapterWith(fsOps, mockTmux({ sendShellCommand, sendText }))
+      .launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never, { name: SESSION })
+      .catch((error: Error) => ({ ok: false as const, error: error.message }));
+    expect(result).toMatchObject({ ok: false });
+    expect(sendShellCommand).not.toHaveBeenCalled();
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
   it("reports attention_required with pane evidence when the runner exits before ready", async () => {
     const fs = memFs();
     const sendShellCommand = vi.fn(async (_t: string, text: string) => {
@@ -489,6 +518,72 @@ describe("PiRuntimeAdapter.launchHarness", () => {
       expect(result.recovery).toBe("attention_required");
       expect(result.evidence).toContain("bad provider config");
     }
+  });
+
+  // The exit evidence is masked as every launch error's pane text is: a key whose BEGIN line scrolled above the capture,
+  // written with escaped line breaks (a JSON log line), doesn't reach the result. Built at run time: no key literal in source.
+  it("masks a truncated private key, with escaped line breaks, in the runner's exit evidence", async () => {
+    const fs = memFs();
+    const chunk = (i: number) => `MIIEv${String.fromCharCode(65 + i)}${"Q".repeat(58)}`;
+    const end = ["-----END", "PRIVATE", "KEY-----"].join(" ");
+    const sendShellCommand = vi.fn(async (_t: string, text: string) => {
+      fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = JSON.stringify({
+        ready: false, launchId: launchIdFrom(text), updatedAt: "t", exited: { code: 1, at: "t" },
+      });
+      return { ok: true as const };
+    });
+    const capturePaneContent = vi.fn(async () => `[pi-runner] ERROR {"out":"${chunk(0)}\\n${chunk(1)}\\n${end}\\n"}`);
+    const adapter = adapterWith(fs, mockTmux({ sendShellCommand, capturePaneContent }));
+    const result = await adapter.launchHarness(binding, { name: SESSION });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.evidence).toContain("[REDACTED]");
+      for (const i of [0, 1]) expect(result.evidence).not.toContain(chunk(i).slice(0, 20));
+    }
+  });
+
+  it("#5222: a runner that never reports ready says what the pane printed, not only that it timed out", async () => {
+    // The launch is typed, but the pane's shell can't find `node`: the runner never starts, so it writes nothing for this
+    // launch and only the adapter's own pending record is there.
+    const fs = memFs();
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const capturePaneContent = vi.fn(async () => "$ /bin/sh '/tmp/launch'\nenv: 'node': No such file or directory\n$ \n");
+    const adapter = adapterWith(fs, mockTmux({ sendShellCommand, capturePaneContent }));
+    const result = await adapter.launchHarness({ tmuxSession: SESSION, tmuxPane: "%4", cwd: "/work" } as never, { name: SESSION });
+    expect(sendShellCommand).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ ok: false, recovery: "attention_required",
+      error: "pi launch: timed out waiting for the runner to report ready. "
+        + `The pane's last lines: "$ /bin/sh '/tmp/launch'" / "env: 'node': No such file or directory" / "$".` });
+    // The pane the launch was typed into, with lines the pane wrapped joined.
+    expect(capturePaneContent).toHaveBeenCalledWith("%4", 40, { joinWrappedLines: true });
+  });
+
+  it("#5222: a credential the pane printed is masked in that error, and the failure still shows", async () => {
+    // Built at run time, so no credential-shaped literal sits in the source.
+    const token = ["ghp", "A".repeat(36)].join("_");
+    const fs = memFs();
+    const capturePaneContent = vi.fn(async () => `export GITHUB_TOKEN=${token}\nenv: 'node': No such file or directory\n$ \n`);
+    const adapter = adapterWith(fs, mockTmux({ sendShellCommand: vi.fn(async () => ({ ok: true as const })), capturePaneContent }));
+    const result = await adapter.launchHarness({ tmuxSession: SESSION, tmuxPane: "%4", cwd: "/work" } as never, { name: SESSION });
+    expect(result).toEqual({ ok: false, recovery: "attention_required",
+      error: "pi launch: timed out waiting for the runner to report ready. "
+        + `The pane's last lines: "export GITHUB_TOKEN=[REDACTED]" / "env: 'node': No such file or directory" / "$".` });
+    expect(JSON.stringify(result)).not.toContain(token);
+  });
+
+  it("#5222: a credential the pane wrapped at its edge is masked whole, with no piece of it in the error", async () => {
+    const token = ["ghp", "B".repeat(36)].join("_");
+    const line = `export GITHUB_TOKEN=${token}`;
+    // As tmux captures a line wider than a 30-column pane: one row per 30 columns, or the whole line with -J.
+    const rows = line.match(/.{1,30}/g)!;
+    const capturePaneContent = vi.fn(async (_target: string, _lines?: number, opts?: { joinWrappedLines?: boolean }) =>
+      `${opts?.joinWrappedLines ? line : rows.join("\n")}\nenv: 'node': No such file or directory\n$ \n`);
+    const adapter = adapterWith(memFs(), mockTmux({ sendShellCommand: vi.fn(async () => ({ ok: true as const })), capturePaneContent }));
+    const result = await adapter.launchHarness({ tmuxSession: SESSION, tmuxPane: "%4", cwd: "/work" } as never, { name: SESSION });
+    expect(result).toEqual({ ok: false, recovery: "attention_required",
+      error: "pi launch: timed out waiting for the runner to report ready. "
+        + `The pane's last lines: "export GITHUB_TOKEN=[REDACTED]" / "env: 'node': No such file or directory" / "$".` });
+    for (const piece of ["ghp_", "B".repeat(16)]) expect(JSON.stringify(result)).not.toContain(piece);
   });
 });
 
@@ -934,7 +1029,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
       runtime: "pi",
     });
     expect(sendShellCommand.mock.calls[0]![1]).toContain(
-      "node '/daemon-dist/adapters/pi-runner.js'",
+      `${shellWord(piRunnerInterpreter())} '/daemon-dist/adapters/pi-runner.js'`,
     );
     expect(sendShellCommand.mock.calls[0]![1]).toContain(
       "--launch-wrapper-arg '/resolved/bin/my-wrapper' --launch-wrapper-arg 'arg 1' --launch-wrapper-arg '--leading' --launch-wrapper-arg '' --launch-wrapper-arg '--'",
@@ -1031,7 +1126,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
     expect(wrappedSend).toHaveBeenCalledTimes(2);
     const expectedFlags = "--launch-wrapper-arg '/abs/bin/wrapper' --launch-wrapper-arg '--flag' --launch-wrapper-arg '--'";
     expect(wrappedSend.mock.calls[0]![1]).toContain(expectedFlags);
-    expect(wrappedSend.mock.calls[1]![1]).toMatch(/^node '/);
+    expect(wrappedSend.mock.calls[1]![1].startsWith(`${shellWord(piRunnerInterpreter())} '`)).toBe(true);
     expect(wrappedSend.mock.calls[1]![1]).toContain(expectedFlags);
 
     // Unwrapped (including empty array []): still retries bare cmd on launch_path_too_long without wrapper flags
@@ -1056,7 +1151,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
     );
     expect(unwrappedRes.ok).toBe(true);
     expect(unwrappedSend).toHaveBeenCalledTimes(2);
-    expect(unwrappedSend.mock.calls[1]![1]).toMatch(/^node '/);
+    expect(unwrappedSend.mock.calls[1]![1].startsWith(`${shellWord(piRunnerInterpreter())} '`)).toBe(true);
     expect(unwrappedSend.mock.calls[1]![1]).not.toContain("--launch-wrapper-arg");
   });
 
@@ -1093,7 +1188,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
       target: { runtime: "pi", nodeId: "node-pi", accountHome: undefined },
     }]);
     const expectedFlags = "--launch-wrapper-arg '/abs/bin/my-wrapper' --launch-wrapper-arg '--opt' --launch-wrapper-arg '--'";
-    expect(sendShellCommand.mock.calls[0]![1]).toContain("node '/daemon-dist/adapters/pi-runner.js'");
+    expect(sendShellCommand.mock.calls[0]![1]).toContain(`${shellWord(piRunnerInterpreter())} '/daemon-dist/adapters/pi-runner.js'`);
     expect(sendShellCommand.mock.calls[0]![1]).toContain(expectedFlags);
 
     // Without seatLaunchEnvironment -> refused before sendShellCommand or sidecar write
@@ -1148,7 +1243,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
     expect(tooLongRes.ok).toBe(true);
     expect(tooLongSend).toHaveBeenCalledTimes(2);
     expect(tooLongSend.mock.calls[0]![1]).toContain(expectedFlags);
-    expect(tooLongSend.mock.calls[1]![1]).toMatch(/^node '/);
+    expect(tooLongSend.mock.calls[1]![1].startsWith(`${shellWord(piRunnerInterpreter())} '`)).toBe(true);
     expect(tooLongSend.mock.calls[1]![1]).toContain(expectedFlags);
   });
 });
@@ -1360,5 +1455,22 @@ describe("optional run authority preserves existing native dispatch", () => {
     expect(await adapter.launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never,
       { name: SESSION, beforeNativeDispatch: () => false })).toMatchObject({ ok: false, error: expect.stringContaining("selection changed") });
     expect(sendShellCommand).not.toHaveBeenCalled();
+  });
+});
+
+// The startup check runs before each file Pi types into its runner: a file it holds gets neither its text nor its Enter.
+describe("Pi startup files typed into the runner", () => {
+  it("awaits the startup check before each send_text file, and types nothing for a file it holds", async () => {
+    const tmux = mockTmux();
+    const file = (name: string) => ({ path: name, absolutePath: `/spec/${name}`, ownerRoot: "/spec",
+      deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] });
+    const beforeTyping = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("held: the agent exited"));
+    const result = await adapterWith(memFs({ "/spec/first.md": "first", "/spec/second.md": "second" }), tmux as never)
+      .deliverStartup([file("first.md"), file("second.md")], { tmuxSession: SESSION, cwd: "/work" } as never, undefined, beforeTyping);
+    expect(beforeTyping).toHaveBeenCalledTimes(2);
+    expect(tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(tmux.sendText).toHaveBeenCalledWith(SESSION, "first");
+    expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
+    expect(result.failed).toEqual([{ path: "second.md", error: "held: the agent exited" }]);
   });
 });

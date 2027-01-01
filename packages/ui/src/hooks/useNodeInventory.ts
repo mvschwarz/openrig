@@ -10,6 +10,7 @@ export interface AgentActivitySummary {
   sampledAt: string;
   eventAt?: string | null;
   rawEvent?: string | null;
+  rawSubtype?: string | null;
   evidence?: string | null;
   staleness?: number | null;
   stale?: boolean;
@@ -67,6 +68,7 @@ export interface NodeInventoryEntry {
     remainingPercentage: number | null;
     contextWindowSize: number | null;
     availability: string | null;
+    reporter?: "harness" | null;
     sampledAt: string | null;
     fresh: boolean;
     totalInputTokens?: number | null;

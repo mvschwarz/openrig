@@ -63,6 +63,40 @@ describe("rig policy — the permission-policy verb", () => {
     expect(out.launchPosture).toBe("auto");
   });
 
+  it("show accepts a canonical builtin:<name> ref with output identical to the bare built-in name", async () => {
+    for (const [name, expectedPosture] of [
+      ["locked", "floor"],
+      ["standard", "floor"],
+      ["open", "floor"],
+      ["yolo", "full_bypass"],
+      ["auto", "auto"],
+    ] as const) {
+      const bare = await runCapture(["policy", "show", name, "--json"]);
+      const prefixed = await runCapture(["policy", "show", `builtin:${name}`, "--json"]);
+      expect(prefixed.exitCode).toBeUndefined();
+      expect(prefixed.errs).toEqual([]);
+      expect(prefixed.logs).toEqual(bare.logs);
+      const out = JSON.parse(prefixed.logs.join("")) as { name: string; ref: string; origin: string; launchPosture: string };
+      expect(out).toMatchObject({
+        name,
+        ref: `builtin:${name}`,
+        origin: "builtin",
+        launchPosture: expectedPosture,
+      });
+    }
+    const bareHuman = await runCapture(["policy", "permissions", "show", "standard"]);
+    const nested = await runCapture(["policy", "permissions", "show", "builtin:standard"]);
+    expect(nested.exitCode).toBeUndefined();
+    expect(nested.logs).toEqual(bareHuman.logs);
+    expect(nested.logs.join("\n")).toContain("Recorded as: permission_policy: builtin:standard");
+  });
+
+  it("show rejects builtin:none because none is a deliberate-none literal, not a builtin:<name> ref", async () => {
+    const { errs, exitCode } = await runCapture(["policy", "show", "builtin:none"]);
+    expect(errs.join(" ")).toContain("unknown built-in policy 'none'");
+    expect(exitCode).toBe(1);
+  });
+
   it("show on an unknown bare name treats it as a custom ref and refuses loudly when it does not resolve", async () => {
     const { errs, exitCode } = await runCapture(["policy", "show", "mystery"]);
     expect(errs.join(" ")).toContain("Custom policy 'mystery' does not resolve");

@@ -22,13 +22,17 @@ A queue row is erased in one of two ways:
 **The row's own copies go with it:**
 - its transitions;
 - events whose payload names it;
-- its mission-control audit rows.
+- its mission-control audit rows;
+- the events an exec run reported for it ([following a run's events](acp-agents.md#following-a-runs-events)), scrub and
+  delete alike. For a permission row, the tool call and options are removed from the run events that name it.
 
 **Copies held with someone else go only when they're the owner's.** These are outbox and inbox entries that point at the row or wake for it, and stream reader actions and dispositions that name it (including `duplicate_of`). For account deletion, the owner is the account: both of a copy's sessions must be members. Otherwise the owner is the row's own source and destination. OpenRig's own sessions (`daemon@kernel`, and any session starting `system:`), which send its wakes and notices, aren't counted when a copy has another session, so OpenRig's wake to the owner is the owner's. Any other copy is kept and listed under `keptCopies`:
 - `mixed`: one of its sessions is the owner's;
 - `foreign`: none of them are.
 
 **A row a workflow still references is never erased.** That covers a step trail, a frontier binding, a failure record, or a live instance's frontier. It's reported under `gaps` with the code `workflow-reference`.
+
+**Routine retention keeps a chain of handoffs whose work is still open.** A row that was handed on or replaced is kept while the row that took over its work, or any later one in that chain (up to 20 handoffs), is pending, in progress or blocked: that work's history is still read back through it. It's reported under `gaps` with the code `open-successor`, and erased by a later run once the work closes. An erase by id and an account deletion still erase it.
 
 ## Scopes
 
@@ -82,11 +86,12 @@ Otherwise it's refused (`erase_rig_mismatch`, `erase_rig_had_sessions` or `erase
 |---|---|---|
 | `retention.closed_content_days` | `0` (off) | Scrub closed rows this many days after they closed |
 | `retention.closed_metadata_days` | `0` (off) | Delete closed rows, keeping only their ids, this many days after they closed |
+| `retention.exec_run_events_days` | `30` | Remove an exec run (its record, events and gaps) this many days after the run ends, or after its row was erased if that's earlier, so an erased run that never ended goes too (`0` keeps them). Its stream then answers 404. Only the daily sweep and the daemon-start sweep run it, not `--routine` |
 | `retention.erasure_ledger` | empty (none) | An absolute file path, on local disk, since each batch appends to it while it holds the daemon. Every applied erasure, by the sweep or the command, appends each row's id, action, record, erased-id origin (`originHostId`), erased-id record kind (`markerKind`) and batch id there, one JSON line each, before anything in its batch changes, then a commit line once the batch commits (an abort line if it rolls back). A path that can't be written stops the run before it changes anything |
 
 - **Closed** means `done`, `canceled`, `denied` or `handed-off`. `failed` and open work are never touched by the windows.
 - **Age:** a row's age counts from when it entered its final closed state. A note on a closed row doesn't restart it, and a row reopened and closed again counts from its latest close.
-- **Running them now:** `rig queue erase --routine --apply` runs the windows immediately. `retention.enabled false` turns off the whole sweep, these windows included.
+- **Running them now:** `rig queue erase --routine --apply` runs the closed-row windows immediately. It doesn't run `retention.exec_run_events_days`, which only the sweep runs. `retention.enabled false` turns off the whole sweep, these windows included.
 - **When the sweep's erasure stops on an error,** that's logged, and the sweep's other passes still run.
 
 ## Account deletion, in order
@@ -111,7 +116,7 @@ The command prints one JSON report (`--json` makes it a single line):
 | `qitems` | each row erased (or that would be), with its `action`, `state` and `record` (`queue-row`). A staged pull item still waiting for its receiver ([queue pull](queue-pull.md)) under a listed id is listed here with the state and record `staged-pull`: the item and its content are removed. A staged item has no content-free form, so with either action its id is kept as erased and isn't used again. Each ledger line carries the same record. Replaying a `staged-pull` entry touches only staged items, always keeps the id as erased, and never touches a queue row with that id, so a restored or transferred row that happens to share the id is left as it is. Replaying a `queue-row` entry touches only queue rows, so another account's waiting staged item with that id is left. A scrub by plain id that names both records keeps the scrubbed queue row and records a `staged-pull` marker for the removed stage. A transfer carries the scrubbed row and leaves its staged-pull marker on the staging host. If an older archive includes this marker and the source still identifies it as staged-pull, export again before requesting a new online relinquishment receipt. An item the receiver already accepted holds only ids, endpoints, digest and times; it stays, and its id is reported in `alreadyAbsent` |
 | `mixed` | members scope: rows with one member endpoint and the other outside the account, left untouched |
 | `keptCopies` | copies of erased rows held with someone else, kept: `table`, `id`, `qitemId`, `ownership` (`mixed` or `foreign`) |
-| `gaps` | rows not erased and why: `workflow-reference`; `not-found` for an id to scrub that doesn't exist; `changed-during-run` for a row that no longer qualified when its batch ran (reopened, rerouted out of the account, or written to so it left its window) or an absent id created since selection; `unreadable-event` for a row an unreadable event names; `ledger-unresolved` for a replayed entry whose batch can't be shown to have committed |
+| `gaps` | rows not erased and why: `workflow-reference`; `open-successor` (routine scope) for a row handed on or replaced whose work is still open further on; `not-found` for an id to scrub that doesn't exist; `changed-during-run` for a row that no longer qualified when its batch ran (reopened, rerouted out of the account, or written to so it left its window) or an absent id created since selection; `unreadable-event` for a row an unreadable event names; `ledger-unresolved` for a replayed entry whose batch can't be shown to have committed |
 | `skipped` | ids scope, a ledger replay: entries whose batch rolled back, with the batch id; not replayed |
 | `ledger` | an applied run with a ledger: batches whose missing commit line it wrote from the database's record (`reconciled`) |
 | `alreadyAbsent` | ids to delete with no row; their erased-id record is written if it's missing (one already there keeps its origin), and they're listed once it's committed. They're rechecked as the record is written, so an id created during the run is reported as `changed-during-run` instead |
@@ -186,6 +191,8 @@ A restored database can bring erased content back: rows, copies, rig records and
    - **What's left:** a batch with neither line, which the restored database doesn't record either, is reported as `ledger-unresolved` and not replayed. The run isn't clean until an operator decides it.
 3. **Replay account deletions:** rerun `rig queue erase --members <file> --rig <id> --apply` for each account deleted since the backup, from its membership list and rig id. Keep those outside the backed-up data until every backup taken before the deletion has expired. This also covers the copies and rig records the ledger doesn't list.
 4. **Rerun the windows:** `rig queue erase --routine --apply`.
+   - Exec run events past `retention.exec_run_events_days` aren't removed by this. The sweep at daemon start removes them, in the background, so a restored run's expired events can still be read until it reaches that pass.
+   - The events of a run whose row was erased go with the row in the ledger replay (step 2).
 
 Backup expiry is the deployment's own schedule. Content erased from the live database stays in backups until they expire.
 

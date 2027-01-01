@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { readChange, candidates, parseNumstat, splitDiff, findCheckout, _resetChanges, CAPS } from "../server/places/lib/change.mjs";
+import { readChange, readScope, candidates, parseNumstat, splitDiff, findCheckout, _resetChanges, CAPS } from "../server/places/lib/change.mjs";
 import handle from "../server/places/change.mjs";
 
 const g = (dir, ...a) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8" }).trim();
@@ -155,12 +155,17 @@ test("when it can't tell, it says so and keeps the forge link: a commit check th
   assert.deepEqual([b.ok, b.why, !!b.forge], [false, "This change couldn't be read just now.", true]);
 });
 
-test("git runs with lazy fetching off, so a partial clone can't fetch a missing object (git 2.45 and newer honour it)", async () => {
+test("git runs with lazy fetching off, so a partial clone can't fetch a missing object (git 2.45 and newer honour it)", async (t) => {
   const src = (await import("node:fs")).readFileSync(new URL("../server/places/lib/change.mjs", import.meta.url), "utf8");
   assert.match(src, /GIT_NO_LAZY_FETCH: "1"/);
   const { git: run } = await import("../server/places/lib/change.mjs");
-  const late = await run("/", ["--version"], { ms: 0 });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = run("/", ["--version"], { ms: 100 });
+  // Advance before yielding to child-process events; Git's speed is irrelevant.
+  t.mock.timers.tick(100);
+  const late = await pending;
   assert.equal(late.ok, false, "a git call past its time comes back not ok");
+  assert.equal(late.timedOut, true);
 });
 
 test("numstat: renames, binaries and plain files, NUL-separated", () => {
@@ -347,4 +352,36 @@ test("the page keeps the forge link when the request itself fails", async () => 
   assert.equal(a.forge, "https://github.com/demo/pantry/compare/aaaaaaa...bbbbbbb");
   const b = await changeAnswer(t, { api: async () => ({ ok: false, status: 0, why: "This Studio didn't answer." }) });
   assert.deepEqual([b.why, b.forge], ["This Studio didn't answer.", "https://github.com/demo/pantry/compare/aaaaaaa...bbbbbbb"]);
+});
+
+test("readScope accepts ..-prefixed checkouts inside a Files root while rejecting parent and sibling escapes", async (t) => {
+  _resetChanges();
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "change-dotdot-"));
+  t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
+  const root = path.join(baseDir, "root");
+  const insideRepo = path.join(root, "..repo");
+  const insideNested = path.join(insideRepo, "nested");
+  const outsideRepo = path.join(baseDir, "..outside");
+  const siblingRoot = path.join(baseDir, "root-other");
+  for (const d of [insideNested, outsideRepo, siblingRoot]) fs.mkdirSync(d, { recursive: true });
+
+  const allow = readScope({ roots: { work: root } });
+  assert.equal(allow(root, root), true);
+  assert.equal(allow(insideRepo, insideRepo), true);
+  assert.equal(allow(insideNested, insideNested), true);
+  assert.equal(allow(baseDir, root), false, "parent directory is outside root");
+  assert.equal(allow(outsideRepo, root), false, "..-prefixed parent sibling is outside root");
+  assert.equal(allow(siblingRoot, root), false, "same-prefix sibling directory is outside root");
+
+  // End-to-end: a real git checkout under root/..repo discovered from a Files root at root/..repo/nested opens cleanly.
+  g(insideRepo, "init", "-q");
+  fs.writeFileSync(path.join(insideRepo, "a.txt"), "one\n");
+  g(insideRepo, "add", "-A"); g(insideRepo, "commit", "-qm", "base");
+  const baseSha = g(insideRepo, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(insideRepo, "a.txt"), "two\n");
+  g(insideRepo, "add", "-A"); g(insideRepo, "commit", "-qm", "edit");
+  const revSha = g(insideRepo, "rev-parse", "HEAD");
+  const found = await readChange(`nested@${baseSha}..${revSha}`, { roots: { work: root, sub: insideNested } });
+  assert.equal(found.ok, true, found.why);
+  assert.equal(found.change.revision, revSha);
 });

@@ -123,4 +123,35 @@ describe("rig host select (OPR.0.4.6.MH1 FR-1 command path)", () => {
     expect(exitCode).toBe(1);
     expect(err.join("\n").length).toBeGreaterThan(0);
   });
+
+  it("selects a registered dial-home (transport: reverse) host, lists it on typos, and still rejects pull receivers", async () => {
+    fs.writeFileSync(
+      path.join(dir, "hosts.yaml"),
+      [
+        "hosts:",
+        "  - id: mini",
+        "    transport: reverse",
+        "    bearer_file: /h/secrets/host-mini.token",
+        "  - id: pull-only",
+        "    queue_delivery: pull",
+        "",
+      ].join("\n"),
+    );
+
+    const ok = await capture(() => run(["select", "mini"]));
+    expect(ok.exitCode).toBeUndefined();
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(writes[0]!.body)).toEqual({ value: "mini" });
+    expect(ok.out.join("\n")).toContain("Selected host: mini");
+
+    const typo = await capture(() => run(["select", "typo"]));
+    expect(typo.exitCode).toBe(1);
+    expect(typo.err.join("\n")).toContain("Registered: mini");
+    expect(typo.err.join("\n")).not.toContain("pull-only");
+
+    const pull = await capture(() => run(["select", "pull-only"]));
+    expect(pull.exitCode).toBe(1);
+    expect(pull.err.join("\n")).toContain("cannot select 'pull-only'");
+    expect(writes).toHaveLength(1);
+  });
 });

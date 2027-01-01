@@ -9,6 +9,7 @@ import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import * as windowsFacts from "../src/domain/windows-process-facts.js";
 
 describe("startup completion observes its runtime instead of inheriting cached identity (#3578)", () => {
   let db: Database.Database;
@@ -66,15 +67,73 @@ describe("startup completion observes its runtime instead of inheriting cached i
       executableName: processCommand, command: processCommand, argv: [processCommand], startedAt: "Sat Jan  1 00:00:00 2000" },
       ...(state === "rebound" ? [{ pid: 84, ppid: 1, pgid: 84, tpgid: 84, executableName: "codex", command: "codex", argv: ["codex"],
         startedAt: "Sat Jan  1 00:00:00 2000" }] : [])];
+    const listProcesses = vi.fn(async () => processes);
     const orchestrator = new StartupOrchestrator({ db, sessionRegistry: registry, eventBus: bus, tmuxAdapter: tmux,
-      listProcesses: async () => processes, sleep: async () => undefined });
+      listProcesses, sleep: async () => undefined });
     const start = (isRestore: boolean) => orchestrator.startNode({
       rigId: rig.id, nodeId: node.id, sessionId: session.id, binding, adapter,
       plan: { runtime, cwd: "/project", entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] },
       resolvedStartupFiles: [], startupActions: [], isRestore,
     });
-    return { start, store, cached, bus, node, session, tmux, registry };
+    return { start, store, cached, bus, node, session, tmux, registry, listProcesses };
   }
+
+  // A failed listing is unknown, not a wrong process: as on main for `bash`, startup finishes with a warning.
+  it.each(["git", "node", "bash"])("finishes startup with a warning on a Windows %s label when the process listing fails", async label => {
+    const f = fixture("claude-code", "runtime");
+    f.registry.updateResumeToken(f.session.id, "claude_id", "win-token");
+    vi.spyOn(f.tmux, "isNativeWindows", "get").mockReturnValue(true);
+    vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue(label);
+    f.listProcesses.mockRejectedValue(new Error("process table unavailable"));
+    expect(await f.start(false)).toMatchObject({ ok: true, startupStatus: "ready",
+      submission: { reasons: expect.arrayContaining([expect.stringContaining("Startup runtime observation is unavailable: tmux pane identity lookup failed: native process listing failed")]) } });
+    expect(getLatestStartupFailedEvent(db, f.node.id, f.session.id)).toBeNull();
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
+  });
+
+  // Red when the failed listing writes its tmux_unavailable over a verdict that keeps the pane in identity attention: the
+  // operator's word alone would then clear it.
+  it.each([["mismatch", "process_identity_mismatch"], ["pane_missing", "session_missing"]] as const)(
+    "keeps a stored %s when the process listing fails under a Windows git label", async (verdict, reason) => {
+    const f = fixture("claude-code", "runtime");
+    f.registry.updateResumeToken(f.session.id, "claude_id", "win-token");
+    vi.spyOn(f.tmux, "isNativeWindows", "get").mockReturnValue(true);
+    vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("git");
+    f.listProcesses.mockRejectedValue(new Error("process table unavailable"));
+    f.store.upsert({ ...f.cached, verdict, reason, observedAt: new Date().toISOString() });
+    const before = f.store.getForNode(f.node.id);
+    expect(await f.start(false)).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(f.store.getForNode(f.node.id)).toEqual(before);
+  });
+
+  // The failed read is the recheck's, after both process checks read the console. It is unknown, as a failed first PID
+  // read is, and as on main. Red when it stops startup at attention_required.
+  it("finishes startup with a warning on a Windows git label when the pane's PID can't be read again after the process checks", async () => {
+    const f = fixture("claude-code", "runtime");
+    f.registry.updateResumeToken(f.session.id, "claude_id", "win-token");
+    vi.spyOn(f.tmux, "isNativeWindows", "get").mockReturnValue(true);
+    vi.spyOn(f.tmux, "getPaneCommand").mockResolvedValue("git");
+    f.listProcesses.mockResolvedValue([
+      { platform: "win32", pid: 42, ppid: 1, executableName: "pwsh.exe", executablePath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        command: "pwsh.exe", startedAt: "2026-01-01T00:00:00.000Z" },
+      { platform: "win32", pid: 43, ppid: 42, executableName: "claude.exe", executablePath: "C:\\bin\\claude.exe",
+        command: "\"C:\\bin\\claude.exe\" --session-id win-token", startedAt: "2026-01-01T00:00:01.000Z" },
+    ]);
+    let consoleReads = 0;
+    vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => { consoleReads++; return [42, 43]; });
+    const getPanePid = f.tmux.getPanePid.bind(f.tmux);
+    let failed = false;
+    vi.spyOn(f.tmux, "getPanePid").mockImplementation(async target => {
+      if (consoleReads < 2 || failed) return getPanePid(target);
+      failed = true;
+      return null;
+    });
+    expect(await f.start(false)).toMatchObject({ ok: true, startupStatus: "ready", submission: { reasons: expect.arrayContaining([
+      "Startup runtime observation is unavailable: tmux pane identity lookup failed: PID of tmux pane '%1' could not be read"]) } });
+    expect(failed).toBe(true);
+    expect(getLatestStartupFailedEvent(db, f.node.id, f.session.id)).toBeNull();
+    expect(f.store.getForNode(f.node.id)).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
+  });
 
   it("keeps a transient null in the native Codex proof unavailable when the pane still matches", async () => {
     const f = fixture("codex", "proof-pid-unreadable");

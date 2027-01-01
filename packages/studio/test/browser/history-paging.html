@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Conversation: paging back through a long record</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+<style>#host { height: 480px; display: flex; flex-direction: column; } #host .conv-b { flex: 1; overflow: auto; }</style></head>
+<body><div id="host"></div>
+<!-- Show earlier messages through a long conversation record, driven by test/browser/history-paging.mjs's window.harness.
+     Nothing here talks to a daemon: the ctx and the conversation provider's answers are invented. -->
+<script type="module" src="./history-paging.mjs"></script>
+</body></html>

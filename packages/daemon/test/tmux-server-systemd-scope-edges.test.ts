@@ -9,11 +9,12 @@ const NO_SERVER = Object.assign(new Error("Command failed: tmux has-session\nno 
 });
 
 /** A host where `tmux -D` (loose, or inside the scope's sh -c) brings the server up unless `scopedServerStarts` is false. */
-function host(options: { systemdRun?: (cmd: string) => string; scopedServerStarts?: boolean; serverArgs?: string[] } = {}) {
+function host(options: { systemdRun?: (cmd: string) => string; scopedServerStarts?: boolean; serverArgs?: string[]; linger?: string } = {}) {
   let up = false;
   const calls: string[] = [];
   const exec = vi.fn(async (cmd: string) => {
     calls.push(cmd);
+    if (cmd.startsWith("loginctl show-user ")) return options.linger ?? "";
     if (cmd.startsWith("systemd-run ")) {
       const out = options.systemdRun ? options.systemdRun(cmd) : "";
       if (options.scopedServerStarts !== false) up = true;
@@ -65,6 +66,23 @@ describe("seat tmux server systemd user scope: edges (#2710)", () => {
     expect(h.systemdRuns()).toEqual([]);
     expect(h.calls.filter(c => /^tmux (-S \S+ )?-D/.test(c))).toHaveLength(1);
     expect(warnings.filter(w => w.includes("MANAGERPID"))).toHaveLength(1);
+  });
+
+  it("a shell-started daemon with linger keeps the server's main behavior without reading linger", async () => {
+    vi.stubEnv("MANAGERPID", undefined);
+    const uid = Object.getOwnPropertyDescriptor(process, "getuid");
+    Object.defineProperty(process, "getuid", { value: () => 1000, configurable: true });
+    try {
+      const h = host({ linger: "yes\n" });
+      expect(await h.adapter.startServer()).toEqual({ ok: true });
+      expect(h.systemdRuns()).toEqual([]);
+      expect(h.calls.filter(c => /^tmux (-S \S+ )?-D/.test(c))).toHaveLength(1);
+      expect(h.calls.some(c => c.startsWith("loginctl "))).toBe(false);
+      expect(warnings.filter(w => w.includes("MANAGERPID"))).toHaveLength(1);
+    } finally {
+      if (uid) Object.defineProperty(process, "getuid", uid);
+      else Reflect.deleteProperty(process, "getuid");
+    }
   });
 
   it("a systemd that refuses OOMPolicy= for a scope (before 253) still gets the scope, without the property", async () => {

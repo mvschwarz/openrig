@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { exchangedPaneAddress } from "../adapters/psmux-switch.js";
 
 export interface OmpSeatLocation {
   storageSession: string;
@@ -49,7 +50,8 @@ export function ompSeatLocation(db: Database.Database, session: string): OmpSeat
   if (committed.current_generation === committed.successor_generation) {
     return { ...location, storageSession: committed.staging_session };
   }
-  if (!committed.tmux_pane || committed.tmux_pane !== committed.successor_pane) return location;
+  if (!committed.tmux_pane || !committed.successor_pane
+    || committed.tmux_pane !== exchangedPaneAddress(committed.successor_pane, committed.staging_session, session)) return location;
   if (committed.verified_adoption_generation === committed.current_generation) {
     return { ...location, storageSession: committed.staging_session };
   }

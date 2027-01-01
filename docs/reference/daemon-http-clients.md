@@ -610,6 +610,33 @@ Detail reads remain separate; clients need not fetch every body just to label co
   earlier session's record identity and size, under the terminal bearer token. Add `&sinceBytes=<n>` (`0` from the
   start) for up to 8 MiB of its bytes from that offset; while the answer says `truncated`, ask again 8 MiB further on.
   Each page is decoded on its own, so a character split by a page boundary reads as a replacement character.
+- **A bounded page of a record:** add `&untilBytes=<m>` beside `sinceBytes` on `generation-record`,
+  `generation-record-expected` or `generation-record-session` to read only the bytes from `sinceBytes` up to (not
+  including) `untilBytes`, or to the record's end if it's shorter, still at most 8 MiB. Use it to read one page back
+  from a known offset without carrying the rest of the record. The answer then has `untilBytes`: the offset just past
+  the bytes served, so `truncated: true` means the 8 MiB cap stopped short of your bound and the next page starts there.
+  An `untilBytes` that isn't a whole number greater than `sinceBytes`, or comes without `sinceBytes`, returns 400
+  `invalid_until_bytes`. A daemon from before this option ignores the parameter and answers to the end of the record,
+  without `untilBytes`, so check for the field instead of probing the version.
+- **Leaving bulky lines out of a record read:** add `&omit=<type>[,<type>...]` beside `sinceBytes` (up to 8 types,
+  each a record line's top-level `type`, such as `file-history-snapshot` or `attachment` in a Claude Code record) to have
+  each whole line of those types served as one short marker line:
+  `{"type":"openrig.omitted","omittedType":"<type>","bytes":<n>}`, where `<n>` is the left-out line's length in bytes
+  without its newline, which is kept. Count a marker line as `<n>` bytes (or pad it back to `<n>`) and every record
+  offset stays exact. The window, the 8 MiB cap and `untilBytes` still count record bytes; only what crosses the wire
+  shrinks. The first segment of a read that starts mid-record and a last line with no newline yet are served as they are.
+  The answer then has `omit`, the types left out. A malformed value, or one without `sinceBytes`, returns 400
+  `invalid_omit`. A daemon from before this option ignores the parameter and serves every line, without `omit`.
+- **Finding a literal in a record:** add `&find=<text>` beside `sinceBytes` (and optionally `untilBytes`) on the same three
+  routes to scan the record's raw bytes from its end (or `untilBytes`) back toward `sinceBytes` for lines holding the literal,
+  ASCII letters matched either case, newest first. Each scan is bounded: at most 60 lines, about 2 s, and 4 MiB of lines in one
+  answer. The answer echoes `find` (so a caller can tell a daemon that scans from one that served a suffix) and carries `hits`,
+  `scannedFrom` and `done`, plus `scannedAt`, the time of the line where the scan stopped, when one is dated. Each hit is
+  `{ offset, bytes, line }`; a line longer than 256 KiB comes back as `{ offset, bytes, head, long: true }`, with its first
+  4 KiB. While `done` is false, ask again with `untilBytes=<scannedFrom>` to scan on. `find` must be 1-256 characters with no
+  line break, needs `sinceBytes`, and can't be combined with `omit` (400 `invalid_find`). At most two scans run at once; a
+  third that finds no slot within about 10 s returns 503 `find_busy`. A daemon from before this option ignores `find` and
+  serves bytes instead, without echoing it.
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
   the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
   returns `invalid_wait_seconds`, and a `since` that isn't empty or a whole number returns `invalid_since` (an empty one counts as none).
@@ -660,6 +687,19 @@ Detail reads remain separate; clients need not fetch every body just to label co
   An unknown state returns 400 `state_invalid` and a bad `limit` 400 `limit_invalid`, each with the reason in
   `message`, and an `after` that names no job returns 404 `job_not_found`. `rig watchdog list` asks for active jobs this
   way, and `--state` and `--target` pass through.
+- **Pausing a watchdog job:** `POST /api/watchdog/:job_id/pause` takes `{ until?, timezone?, forSeconds?, reason? }`:
+  `until` is an ISO time with an offset, or `HH:MM` resolved in `timezone` (default UTC); `forSeconds` is a duration from
+  now; give at most one, and none pauses with no end. Any other key, or a non-empty body that isn't valid JSON, is 400 `field_unknown` (an empty body is `{}`), a bad time 400
+  `until_invalid`, a past one 400 `until_passed`; a stopped or terminal job is 409 `job_stopped` / `job_terminal`. The
+  job stays `active` with `pausedAt`, `pausedUntil` and `pauseReason` set, and the answer is `{ job, alreadyPaused,
+  pausedUntil, nextDueAt, role, effect }`. `POST /api/watchdog/:job_id/resume` (body `{}`) answers `{ job, resumed, nextDueAt,
+  dueNow, effect }`; the schedule restarts from the resume, so the job next fires one interval later and the runs it
+  missed are not replayed, except that a wake already marked on it wakes its owner once at the next pass. `POST /api/watchdog/pause` and `/resume` take `{ rig }` or `{ session }` (exactly one, else
+  400 `selector_invalid`) instead of a job id: pause answers `{ selector, matched, pausedUntil, paused, skipped }`
+  (each skipped job names why it was left running), resume answers `{ selector, matched, resumed, stillPaused }` (paused jobs the selector wouldn't have paused, left paused). A paused job's
+  `GET /api/watchdog/:job_id/status` carries `pause`. `watchdog.job_paused` and `watchdog.job_resumed` (`trigger`
+  `operator` or `until`) arrive on `/api/watchdog/sse`. A per-rig delivery drain differs: it holds every job for the
+  rig and they fire when it ends, while a pause skips the missed runs.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
 - **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take
@@ -712,6 +752,9 @@ Detail reads remain separate; clients need not fetch every body just to label co
   `null`), and optionally `evidence`, `expectedEvidence`, `subject`, `operationId`, `replace`, `project` and
   `projectRoot`. The judge is the request's sender identity. The response is `judgment`, the slice's `readiness`,
   `replayed` and `notification`: 201 for a new judgment, 200 when an `operationId` replays an earlier one.
+  Artifact judgments may include a writer-captured `subjectHash: { ref, sha256 }`.
+  Readiness items and their per-judge views include advisory `subjectCoverage`;
+  see [proof subject coverage](sdlc-conventions.md) for its states and file boundary.
 - **`POST /api/workflow/instantiate`** requires `specPath`, `rootObjective` and `createdBySession`, and takes
   `entryOwnerSession`, `targetRig` and `scope` (see [Project workspace](project-workspace.md) for `scope`).
   Success is 201 with `instance`, `spec`, `entryQitemId` and `entryOwnerSession`, any `advisories`, and
@@ -723,9 +766,19 @@ Detail reads remain separate; clients need not fetch every body just to label co
   and a `state`). A Claude row's `windows` are the seats' status-line readings, one entry per reading, each with
   its `window`, `usedPercent`, `resetsAt`, `asOf` and `seatSession`. A Codex row has `windows: []`. Treating the
   readings as one account rests on the deployment assumption the row's `provenance` names (one account per
-  host), not on a measured identity. Readings whose reset times disagree are reported as `anomalies`, and the
-  row's `state` can then be `explicit_unknown`. Show the row's `state`, `anomalies` and each reading's seat and
-  `asOf` as reported, rather than merging readings that happen to match.
+  host), not on a measured identity. Only current readings decide a Claude row's `state`: a percentage from 0 to
+  100, a reset that hasn't passed, and not yet past the reading's own freshness limit (15 minutes after `asOf` when it has none).
+  Two exceptions: an old 100% whose reset is still ahead keeps the row `limited`, unless a current reading of the
+  same `window` exists, and so does fresh limit evidence from the provider (a seat's usage-limit failure). A `limited`
+  Claude row has `resetsAt` only when the reset of every window that is, or may be, at its limit is known. Current
+  readings whose reset times disagree are reported as `anomalies`, and the row's `state` can then be
+  `explicit_unknown`. A current 100% whose reset time can't be read still makes the row `limited`, with no `resetsAt`.
+  When no reading can decide, fresh limit evidence from the provider keeps the row `limited`; without it, the row is
+  `explicit_unknown`. The row is also `explicit_unknown`, never `ok`, when one of its windows has no usable reading and
+  nothing else makes it `nearing` or `limited`. `unknownReason` says why; it starts with `stale_reading:` for an old
+  reading or a passed reset, and with `unreadable_reading:` for a value that can't be read, which it names. Readings
+  that don't decide stay in `windows`. The row says nothing about paid credits. Show the row's `state`, `anomalies` and
+  each reading's seat and `asOf` as reported, rather than merging readings that happen to match.
 - **Slack channels and people:** `GET /api/gateway/slack/channels` and `GET /api/gateway/slack/users` each return
   one page from Slack, read with the daemon's configured bot token, which never leaves the daemon. Channels are
   public and unarchived, as `{ id, name, isMember }`; people are `{ id, name, realName, displayName, isBot,

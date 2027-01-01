@@ -203,6 +203,63 @@ describe("runCrossHostCommand", () => {
     }
   });
 
+  // `rig ps --nodes --host <id>`: the caller's id for the host, so a restart step the remote rig ps prints names it.
+  it("prefixes OPENRIG_VIA_HOST=<id> into the sh -lc line after any other prefix, through the same quoting", async () => {
+    const triple = "dev50@v-rig@origin-host";
+    const argv = ["rig", "ps", "--nodes", "--rig", "team"];
+    for (const [opts, inner] of [
+      [{ viaHost: "vm-a" }, `OPENRIG_VIA_HOST=${shellQuote("vm-a")} ${argv.map(shellQuote).join(" ")}`],
+      [{ viaHost: "vm-a", originTriple: triple }, `OPENRIG_SESSION_NAME=${shellQuote(triple)} OPENRIG_VIA_HOST=${shellQuote("vm-a")} ${argv.map(shellQuote).join(" ")}`],
+    ] as const) {
+      const capture: { command?: string; args?: readonly string[] } = {};
+      const spawn = mockSpawnFor({ exitCode: 0, stdout: "ok\n", capture });
+      await runCrossHostCommand(HOST, argv, { spawn, ...opts });
+      expect(String(capture.args?.[capture.args.length - 1] ?? "")).toBe(`sh -lc ${shellQuote(inner)}`);
+    }
+  });
+
+  // #5755: an entry's remote installation settings go into the same line as data, one quoted word each: the home and the
+  // daemon address before the origin, the CLI in place of `rig` only. A home or an address first clears the daemon address
+  // the login shell has, so it can't come from another installation. The rest of the command is the one OpenRig built.
+  // A home or an address also sets OPENRIG_HOST_SELECTED=local after them, so a host selection saved on that machine (its
+  // login shell's or the selected home's) can't send the command to another host before the selected daemon is used.
+  const CLEARED = "unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE; ";
+  // A home also unsets the credentials and database the login shell names in place of the home's own.
+  const HOME_CLEARED = "unset OPENRIG_URL RIGGED_URL OPENRIG_PORT RIGGED_PORT OPENRIG_HOST RIGGED_HOST OPENRIG_HEADERS_FILE OPENRIG_TERMINAL_BEARER_TOKEN OPENRIG_AUTH_BEARER_TOKEN OPENRIG_DB RIGGED_DB; ";
+  const LOCAL = "OPENRIG_HOST_SELECTED=local ";
+  // A home with no address also asks the remote CLI to require that home's own daemon (selected-home.ts).
+  const HOME_DAEMON = "OPENRIG_REQUIRE_HOME_DAEMON=1 ";
+  it.each([
+    { label: "all three settings, with an origin, a relayed send and a via host", host: { remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig", remote_url: "http://127.0.0.1:7533" },
+      opts: { originTriple: "dev50@v-rig@origin-host", fromAnotherHost: true, viaHost: "vm-a" },
+      inner: (q: typeof shellQuote) => `${HOME_CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} OPENRIG_URL=${q("http://127.0.0.1:7533")} ${LOCAL}OPENRIG_SESSION_NAME=${q("dev50@v-rig@origin-host")} OPENRIG_SEND_FROM_ANOTHER_HOST=1 OPENRIG_VIA_HOST=${q("vm-a")} ${["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+    { label: "only a CLI path (the login shell's home, address and host selection)", host: { remote_cli: "/srv/openrig-2/bin/rig" }, opts: {},
+      inner: (q: typeof shellQuote) => ["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ") },
+    { label: "only a home (that home's own address)", host: { remote_home: "/srv/openrig-2/state" }, opts: {},
+      inner: (q: typeof shellQuote) => `${HOME_CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} ${LOCAL}${HOME_DAEMON}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+    { label: "only an address (the login shell's home)", host: { remote_url: "http://127.0.0.1:7533" }, opts: {},
+      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_URL=${q("http://127.0.0.1:7533")} ${LOCAL}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+    { label: "an address with its one root slash, which the command leaves out", host: { remote_url: "https://b.example/" }, opts: {},
+      inner: (q: typeof shellQuote) => `${CLEARED}OPENRIG_URL=${q("https://b.example")} ${LOCAL}${["rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+    { label: "a home and a CLI, with an origin", host: { remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig" }, opts: { originTriple: "dev50@v-rig@origin-host" },
+      inner: (q: typeof shellQuote) => `${HOME_CLEARED}OPENRIG_HOME=${q("/srv/openrig-2/state")} ${LOCAL}${HOME_DAEMON}OPENRIG_SESSION_NAME=${q("dev50@v-rig@origin-host")} ${["/srv/openrig-2/bin/rig", "send", "dev-impl@rig", "rig"].map(q).join(" ")}` },
+  ])("names the remote installation as data: $label", async ({ host, opts, inner }) => {
+    const capture: { command?: string; args?: readonly string[] } = {};
+    const spawn = mockSpawnFor({ exitCode: 0, capture });
+    await runCrossHostCommand({ ...HOST, ...host }, ["rig", "send", "dev-impl@rig", "rig"], { spawn, ...opts });
+    expect(capture.args?.slice(0, -1)).toEqual(["-o", "ConnectTimeout=10", "--", "vm-test.local"]);
+    expect(String(capture.args?.[capture.args.length - 1] ?? "")).toBe(`sh -lc ${shellQuote(inner(shellQuote))}`);
+  });
+
+  it("leaves a command that isn't rig (host doctor's shell probes) byte-unchanged on an entry with an installation", async () => {
+    const host = { ...HOST, remote_home: "/srv/openrig-2/state", remote_cli: "/srv/openrig-2/bin/rig", remote_url: "http://127.0.0.1:7533" };
+    for (const argv of [["true"], ["sh", "-c", "id -u openrig 2>/dev/null"]]) {
+      const capture: { command?: string; args?: readonly string[] } = {};
+      await runCrossHostCommand(host, argv, { spawn: mockSpawnFor({ exitCode: 0, capture }) });
+      expect(String(capture.args?.[capture.args.length - 1] ?? "")).toBe(`sh -lc ${shellQuote(argv.map(shellQuote).join(" "))}`);
+    }
+  });
+
   it("A2 — NO originTriple ⇒ NO env prefix (backward-compatible; the local/no-origin path is byte-unchanged)", async () => {
     const capture: { command?: string; args?: readonly string[] } = {};
     const spawn = mockSpawnFor({ exitCode: 0, stdout: "ok\n", capture });
@@ -375,7 +432,10 @@ describe("D13 — remote rig resolution + loud 127", () => {
     const r = d13Classify(127, "", "sh: rig: command not found");
     expect(r.ok).toBe(false);
     expect(r.failedStep).toBe("remote-command-not-found");
-    expect((r as { hint?: string }).hint).toMatch(/PATH|login|rigPath/i);
+    expect((r as { hint?: string }).hint).toMatch(/PATH|login/i);
+    // #5755: the hint names the entry setting that exists, never the hosts.yaml rigPath field, which doesn't.
+    expect((r as { hint?: string }).hint).toContain("rig host edit <id> --remote-cli <absolute path>");
+    expect((r as { hint?: string }).hint).not.toContain("rigPath");
   });
 
   it("control: non-127 remote failures keep their existing classification", () => {
@@ -563,5 +623,87 @@ describe("runCrossHostCommand timeoutMs (#3269)", () => {
     const spawn = (() => { setImmediate(() => { child.stdout.emit("data", "{}\n"); child.emit("close", 0); }); return child; }) as unknown as SpawnFn;
     const result = await runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 5_000 });
     expect(result).toMatchObject({ ok: true, stdout: "{}\n" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #3628: onStdout, for a remote command that waits (a sign-in)
+// ---------------------------------------------------------------------------
+
+describe("runCrossHostCommand onStdout", () => {
+  it("hands each stdout chunk over as it arrives, before the command ends, and still returns the whole stdout", async () => {
+    let child: MockChild | undefined;
+    const spawn = (() => {
+      child = makeMockChild();
+      return child as never;
+    }) as SpawnFn;
+    const seen: string[] = [];
+    const running = runCrossHostCommand(HOST, ["rig", "auth", "login", "work"], { spawn, onStdout: (text) => seen.push(text) });
+    await new Promise((resolve) => setImmediate(resolve));
+    child!.stdout.emit("data", Buffer.from("state: waiting\n", "utf-8"));
+    expect(seen).toEqual(["state: waiting\n"]);
+    child!.stdout.emit("data", Buffer.from("outcome: saved\n", "utf-8"));
+    child!.emit("close", 0);
+    const result = await running;
+    expect(seen).toEqual(["state: waiting\n", "outcome: saved\n"]);
+    expect(result).toMatchObject({ ok: true, stdout: "state: waiting\noutcome: saved\n" });
+  });
+});
+
+describe("runCrossHostCommand signal (CodeRabbit on #5251)", () => {
+  it("stops the ssh process when the caller's signal aborts, and reports that the remote command may still run", async () => {
+    let child: (MockChild & { kill: (s: string) => boolean }) | undefined;
+    const kills: string[] = [];
+    const spawn = (() => {
+      child = Object.assign(makeMockChild(), { kill: (s: string) => { kills.push(s); queueMicrotask(() => child!.emit("close", null)); return true; } });
+      return child as never;
+    }) as SpawnFn;
+    const stop = new AbortController();
+    const running = runCrossHostCommand(HOST, ["rig", "auth", "login", "work"], { spawn, signal: stop.signal });
+    await new Promise((resolve) => setImmediate(resolve));
+    stop.abort();
+    const result = await running;
+    expect(kills).toEqual(["SIGTERM"]);
+    expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable" });
+    expect((result as { sshStderr: string }).sshStderr).toContain("stopped here; the remote command may still be running");
+  });
+});
+
+describe("runCrossHostCommand signal, round 2 (CodeRabbit on #5251)", () => {
+  it("an error after the caller's SIGTERM (a failed signal) keeps the forced SIGKILL and stream cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean; unref: () => void };
+      const killed: Array<string | undefined> = [];
+      const destroyed: string[] = [];
+      child.kill = (signal?: string) => {
+        killed.push(signal);
+        if (signal === "SIGTERM") queueMicrotask(() => child.emit("error", new Error("kill EPERM")));
+        return signal !== "SIGTERM";
+      };
+      child.unref = vi.fn();
+      Object.assign(child.stdin, { destroy: () => destroyed.push("stdin") });
+      Object.assign(child.stdout, { destroy: () => destroyed.push("stdout") });
+      Object.assign(child.stderr, { destroy: () => destroyed.push("stderr") });
+      const spawn = (() => child) as unknown as SpawnFn;
+      const stop = new AbortController();
+      let settled = false;
+      const pending = runCrossHostCommand(HOST, ["rig", "auth", "login", "work"], { spawn, signal: stop.signal })
+        .then((r) => { settled = true; return r; });
+      await vi.advanceTimersByTimeAsync(1);
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(killed).toEqual(["SIGTERM"]);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(settled).toBe(true);
+      expect(killed).toEqual(["SIGTERM", "SIGKILL"]);
+      expect(destroyed.sort()).toEqual(["stderr", "stdin", "stdout"]);
+      expect(child.unref).toHaveBeenCalledTimes(1);
+      const result = await pending;
+      expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^stopped here; the remote command may still be running[\s\S]*kill EPERM/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

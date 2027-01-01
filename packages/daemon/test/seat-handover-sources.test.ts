@@ -1047,6 +1047,34 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
       sideEffects: { startupContextDelivered: true } } });
   });
 
+  it("fresh: a successor whose agent has exited to its shell gets no restore packet typed", async () => {
+    seedSeat({ resumeToken: "native-abc" });
+    // The successor starts, then its agent exits: tmux names its shell, and that shell holds the foreground alone.
+    let launched = false;
+    launchHarness.mockImplementation(async () => {
+      launched = true;
+      return { ok: true, resumeToken: "post-launch-tok", resumeType: "codex_id", appliedLaunch: observeCodexSandbox(" -s workspace-write") };
+    });
+    const init = { pid: 1, ppid: 0, pgid: 1, tpgid: -1, executableName: "systemd", command: "/sbin/init", startedAt: "Fri Apr 24 17:00:00 2026" };
+    const zsh = { pid: 77, ppid: 1, pgid: 77, tpgid: 77, executableName: "zsh", command: "-zsh", startedAt: "Fri Apr 24 18:29:00 2026" };
+    const handover = new SeatHandoverService({
+      db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
+      tmuxAdapter: { ...tmux(), getPanePid: vi.fn(async () => launched ? 77 : null) } as unknown as TmuxAdapter,
+      now: () => new Date("2026-04-24T18:30:00.000Z"), newSuccessorId: () => "01SUCCID0",
+      runtimeAdapters: { codex: codexAdapter() },
+      contextUsageStore: { readSidecar } as never, resumeTokenCapturer: { captureCodexThreadId } as never,
+      rebuildPrimingResolver: rebuildChain as never, rebuildArtifactExists: artifactExists as never,
+      readinessTimeoutMs: 50, sleep: async () => {},
+      listProcesses: async () => (launched ? [init, zsh] : [init]) as never,
+    });
+
+    const result = await handover.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh" });
+
+    expect(sendText).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, code: "context_delivery_failed",
+      message: expect.stringMatching(/deliver-restore-packet.*The codex agent in \S+ has exited to its shell, so nothing was typed/) });
+  });
+
   it("reads the packet back only with Claude Code's reader: a runtime declared to support it otherwise still reports accepted", async () => {
     const codex = ROUTE_DECLARATIONS.find((d) => d.route === "typed")!.capabilities.codex!;
     codex.continuity.restorePacketConfirmation = "supported";
