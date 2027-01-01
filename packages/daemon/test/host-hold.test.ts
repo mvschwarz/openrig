@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type Database from "better-sqlite3";
-import { HostHoldFile, hostHoldFromEnv, childProbe, MAX_CONTENT_BYTES, MAX_PROBE_DELAY_MS, type HostHold } from "../src/domain/host-hold.js";
+import { HostHoldFile, hostHoldFromEnv, childProbe, liveProbeCount, MAX_CONTENT_BYTES, MAX_LIVE_PROBES, MAX_PROBE_DELAY_MS, type HostHold } from "../src/domain/host-hold.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -142,6 +142,21 @@ describe("the machine's own hold file", () => {
     expect(stuck.timedOut).toBe(true);
     expect(stuck.hold?.message).toContain(": timeout)");
     expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("a killed probe child is counted until it exits, so no more than the cap are alive; once they exit, probes start again", async () => {
+    fs.writeFileSync(file, "");
+    const linger = [process.execPath, "-e", "setTimeout(() => {}, 1500)"];   // killed with a signal that doesn't end it: as a child held in the kernel
+    expect(await childProbe(file, 100, linger, "SIGCONT")).toMatchObject({ timedOut: true });
+    expect(await childProbe(file, 100, linger, "SIGCONT")).toMatchObject({ timedOut: true });
+    expect(liveProbeCount()).toBe(MAX_LIVE_PROBES);
+    const started = Date.now();
+    expect(await childProbe(file, 5_000)).toMatchObject({ timedOut: true, hold: { reason: "unknown" } });   // refused at once, nothing spawned
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(liveProbeCount()).toBe(MAX_LIVE_PROBES);
+    await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 5_000 });
+    expect(await childProbe(file, 5_000)).toMatchObject({ timedOut: false, hold: { reason: "host" } });
+    expect(liveProbeCount()).toBe(0);
   });
 
   it("in the background, a read that starts hanging replaces a clear answer with 'can't tell' instead of leaving it stale", async () => {

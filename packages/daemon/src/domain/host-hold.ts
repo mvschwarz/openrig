@@ -24,8 +24,10 @@ import { sessionRigOf } from "./session-name.js";
  * answer is dropped. While such a call is still out, no second one is made in the daemon (each would pin one of its
  * few I/O threads): the file is read instead by a short-lived child process, killed at the same bound, so a removed or
  * readable file is seen at the next pass whatever became of the stuck call. Probes that keep failing are spaced further
- * apart (doubling from the read interval to MAX_PROBE_DELAY_MS), so a file system that never answers costs at most one
- * killed child per spacing. Once the stuck call settles, reads are made in the daemon again.
+ * apart (doubling from the read interval to MAX_PROBE_DELAY_MS). A child is counted until it has exited, not only until
+ * it's killed: SIGKILL ends it at once unless the kernel holds it in a file system call, and then it exits when that call
+ * returns. No new child starts while MAX_LIVE_PROBES are still alive, so they can't pile up. Once the stuck call settles,
+ * reads are made in the daemon again.
  * The words are read from the open file, at most MAX_CONTENT_BYTES of it, so a file that grows or is replaced after
  * its stat is never read whole.
  */
@@ -41,6 +43,10 @@ const DEFAULT_MESSAGE = "This machine is nearly out of room, so new agents and n
 const READ_EVERY_MS = 10_000;
 export const READ_TIMEOUT_MS = 2_000;
 export const MAX_PROBE_DELAY_MS = 5 * 60_000;
+export const MAX_LIVE_PROBES = 2;
+/** Probe children spawned and not yet exited, across the process. */
+let liveProbes = 0;
+export const liveProbeCount = () => liveProbes;
 
 /** What one look at the file found: absent, an error, or what exists (its words only from a small regular file). */
 export type HoldFacts = { missing: true } | { error: string } | { file: boolean; mtimeMs: number; text: string | null };
@@ -203,9 +209,12 @@ const PROBE_SCRIPT = `(() => {
   out({ file: st.isFile(), mtimeMs: st.mtimeMs, text });
 })();`;
 
-/** Looks at the file from a child process, killed (SIGKILL) if it hasn't answered within timeoutMs. `command` is for tests. */
+/** Looks at the file from a child process, killed (SIGKILL) if it hasn't answered within timeoutMs; none is started while
+ *  MAX_LIVE_PROBES children are still alive ("can't tell (timeout)" then). `command` and `killSignal` are for tests. */
 export function childProbe(path: string, timeoutMs: number,
-  command: string[] = [process.execPath, "-e", PROBE_SCRIPT, "--", path]): Promise<{ hold: HostHold | null; timedOut: boolean }> {
+  command: string[] = [process.execPath, "-e", PROBE_SCRIPT, "--", path],
+  killSignal: NodeJS.Signals = "SIGKILL"): Promise<{ hold: HostHold | null; timedOut: boolean }> {
+  if (liveProbes >= MAX_LIVE_PROBES) return Promise.resolve({ hold: cannotTell(path, "timeout"), timedOut: true });
   return new Promise((resolve) => {
     let done = false, out = "";
     const finish = (r: { hold: HostHold | null; timedOut: boolean }) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
@@ -215,10 +224,14 @@ export function childProbe(path: string, timeoutMs: number,
     } catch {
       return resolve({ hold: cannotTell(path, "unknown"), timedOut: false });
     }
-    const timer = setTimeout(() => { child.kill("SIGKILL"); finish({ hold: cannotTell(path, "timeout"), timedOut: true }); }, timeoutMs);
+    liveProbes++;
+    let exited = false;
+    const gone = () => { if (!exited) { exited = true; liveProbes--; } };
+    child.on("exit", gone);
+    const timer = setTimeout(() => { child.kill(killSignal); finish({ hold: cannotTell(path, "timeout"), timedOut: true }); }, timeoutMs);
     timer.unref?.();
     child.stdout?.on("data", (chunk: Buffer) => { if (out.length < 64 * 1024) out += chunk.toString("utf8"); });
-    child.on("error", () => finish({ hold: cannotTell(path, "unknown"), timedOut: false }));
+    child.on("error", () => { gone(); finish({ hold: cannotTell(path, "unknown"), timedOut: false }); });
     child.on("close", () => {
       let facts: HoldFacts | null = null;
       try { facts = JSON.parse(out) as HoldFacts; } catch { facts = null; }
