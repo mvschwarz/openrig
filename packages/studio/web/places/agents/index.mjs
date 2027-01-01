@@ -25,8 +25,16 @@ import { groupOf } from "../../kit/topology.mjs";   // an agent's group: its net
 import { asksFrom, hereSubOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
-import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
-import { termConnection, frameFor } from "./term-socket.mjs";
+import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE, scrollToKeep } from "./term-fit.mjs";
+import { wireLinks, isMacLike } from "./term-links.mjs";
+import { FIND_WORDS, FIND_WAIT_MS, isFindKey, finder, matchCell } from "./term-find.mjs";
+import { SIZE_WORDS, SIZE_KEY, textStep, nextStep, stepFont, fitFontFor } from "./term-size.mjs";
+import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
+import { wireFullDone, FULL_WORDS } from "./term-full.mjs";   // Done: out of the full-screen terminal on a phone on its side
+import { keyRowTpl, wireKeyRow, followKeyboard, fitToKeyboard, typedFallback } from "./term-keys.mjs";
+import { FIT_WORDS, fitLease, fitSize, typingTakes, deviceLabel, fitFont } from "./term-fit-phone.mjs";
+import { SCROLL_WORDS, scrollBack, scrollGestures } from "./term-scroll.mjs";
+import { COMPOSER_WORDS, composerSender, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
 import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
@@ -34,6 +42,7 @@ import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
+import { phoneNav } from "./phone-nav.mjs";   // a phone's way back to Agents and to another agent, at the top of the header
 export { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead, forwardPage, jumpHistory } from "./history-pages.mjs";
 import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory, trimToWindow } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
 /** @typedef {import("./history-pages.mjs").Page} HistoryPage @typedef {import("./history-pages.mjs").Window} HistoryWindow */
@@ -55,6 +64,8 @@ export const ago2 = (iso, now = Date.now()) => {
 // input keeps the caller's words (the Conversation says "To <agent>": in a shared workspace it could be anyone's).
 export { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, instructionsWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
 import { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, instructionsWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
+/** How long the page waits for Core's answer to a fit it drew ahead of that answer before putting the line back. */
+const FIT_ANSWER_MS = 4000;
 /** A socket path asking Core for the pane's size frames (?geometry=1), kept beside any query it already has. @param {string} p */
 const withGeometry = (p) => `${p}${p.includes("?") ? "&" : "?"}geometry=1`;
 /** The conversation read's line under the thread. A read that never reached Studio (status 0, or a gateway answering for it) says nothing:
@@ -426,7 +437,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const slow = setTimeout(() => { try { if (!signal.aborted && el.childElementCount === 0) render(html`<div class="pad">${trusted(waiting(PWORDS.readingAgent))}</div>`, mount(el)); } catch { /* no DOM (tests) */ } }, 150);
     const { agents, why, unreadRigs, canSend } = await roster(ctx, signal); clearTimeout(slow); if (signal.aborted) return;
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
-    if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
+    if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed, phoneNav });
     const listed = agents.find((x) => x.id === route.agent);
     // This page's terminal said the agent quit before Core's reading (about.agentGone) caught up: read it as gone, the same one reading.
     const a = listed && quitAgents.has(listed.id) && listed.about?.agentGone !== true && !OFFLINE_STATES.has(listed.state)
@@ -485,6 +496,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     }
     const drawTabs = () => render(tabsFor(a).map(([id, lab]) => html`<a href=${ctx.href({ agent: a.id, tab: id, about: route.about, folder: route.folder, kind: route.kind, ref: route.ref, title: route.title })} data-tab=${id} aria-current=${tab === id ? "page" : nothing}>${lab}</a>`), el.querySelector("#atabs"));
     drawTabs(); followCrumbs(el, a, ctx, signal); markShort(el.querySelector(".agentview"), signal);
+    phoneNav(el.querySelector("[data-phone-nav]"), { ctx, signal, current: { id: a.id, name: a.name }, loc: "here", tab });
     // The chip is its own render root (a render into a span the header's template owns would add a second chip), so
     // when the Now read finds Core's state moved, the chip follows, and the open tab hears it (the Terminal's LIVE line).
     const chip = () => { const c = el.querySelector("#achip"); if (c) render(stateChip(a, asks), c); };
@@ -610,6 +622,8 @@ export const SHORT_PX = 520;
 function markShort(view, signal) {
   const page = /** @type {HTMLElement | null} */ (view?.closest?.(".vmain") ?? null);
   if (!view || !page || typeof ResizeObserver !== "function") return;
+  // A phone on its side is short too, though its page is as tall as its content: there the screen's own height says it.
+  const phoneShort = () => globalThis.matchMedia?.(`(pointer: coarse) and (max-height: ${SHORT_PX}px)`)?.matches === true;
   const thread = () => view.querySelector(".conv-b");
   // Kept as they scroll: after a resize it's too late to tell, and the browser's own scroll as it lays the new size out isn't the reader's.
   // (A click can open a long message, which moves the end.)
@@ -620,7 +634,7 @@ function markShort(view, signal) {
   page.addEventListener("click", () => requestAnimationFrame(keep), { signal });
   const ro = new ResizeObserver(() => {
     const t = at ? null : thread(); if (t && !followEnd(t)) back = readerPlace(t);   // the first run: a Work link has already gone to its exchange
-    view.toggleAttribute("data-short", page.offsetHeight > 0 && page.offsetHeight - /** @type {HTMLElement} */ (view).offsetTop < SHORT_PX);
+    view.toggleAttribute("data-short", (page.offsetHeight > 0 && page.offsetHeight - /** @type {HTMLElement} */ (view).offsetTop < SHORT_PX) || phoneShort());
     at = size(); back();
   });
   ro.observe(page, { box: "border-box" }); signal.addEventListener("abort", () => ro.disconnect(), { once: true });
@@ -1051,6 +1065,61 @@ export const CWORDS = Object.freeze({
   // An agent this Studio doesn't type into: the box still takes words, and they can only go as a request.
   requestOnly: (/** @type {string} */ _name) => "Answers show in Work",
 });
+export const UNSTICK_WORDS = Object.freeze({
+  label: "Send a key to its terminal",
+  escape: "Esc", interrupt: "Interrupt (Ctrl-C)",
+  interruptTitle: "Sends Ctrl-C once, to stop what it's doing now. On an agent that's doing nothing, a second Ctrl-C can quit it, so this waits a few seconds before it can be pressed again.",
+  sent: (/** @type {string} */ k, /** @type {string} */ n) => `Sent ${k} to ${n}'s terminal.`,
+  failed: (/** @type {string} */ n) => `Couldn't reach ${n}'s terminal. Open it and try there.`,
+  uncertain: (/** @type {string} */ n) => `Couldn't confirm the key reached ${n}'s terminal. Check it before trying again.`,
+  notWaiting: (/** @type {string} */ n) => `${n} isn't waiting on a choice any more, so nothing was sent.`,
+});
+/** After a press, the row stays away this long: the next read of the agent decides whether a choice is still waiting. */
+const UNSTICK_QUIET_MS = 8000;
+/** The unstick buttons: each sends one key through the terminal socket (term-socket.mjs sendKeysOnce) and says what it sent. Esc and 1-4
+ *  go only while the agent, read again at the press, is still waiting on a choice: a key aimed at an old menu could otherwise answer a
+ *  new one nobody saw, or interrupt work. After Esc or a digit the row goes away (onDone); it comes back when a later read shows a choice. */
+export function unstickRow(a, ctx, say, onDone = () => {}, state = /** @type {any} */ ({}), onSettled = () => {}) {
+  const row = document.createElement("span"); row.className = "v2a-unstick"; row.setAttribute("role", "group"); row.setAttribute("aria-label", UNSTICK_WORDS.label);
+  const send = async (name, words) => {
+    const r = await pressUnstick({
+      name,
+      readAgent: async () => (await ctx.api("/api/studio/agents", { fresh: true }).catch(() => null))?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id) ?? null,
+      sendKeys: async (keys) => {
+        const info = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal`, { fresh: true }).catch(() => null);
+        return info?.ws ? await sendKeysOnce({ connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${info.ws}`), keys }) : false;
+      },
+    });
+    if (name === "interrupt" && (r.outcome === "sent" || r.outcome === "uncertain")) state.interruptAt = Date.now();   // an uncertain write may have pressed it too
+    say(r.outcome === "sent" ? UNSTICK_WORDS.sent(words, a.name) : r.outcome === "uncertain" ? UNSTICK_WORDS.uncertain(a.name) : r.outcome === "not-waiting" ? UNSTICK_WORDS.notWaiting(a.name) : UNSTICK_WORDS.failed(a.name));
+    if (!r.keepRow) onDone();
+    return r.outcome === "sent";
+  };
+  /** @type {Array<() => void>} */ const rests = [];
+  const restAll = () => { for (const r of rests) r(); };
+  for (const [name, words, title] of [["escape", UNSTICK_WORDS.escape, ""], ["1", "1", ""], ["2", "2", ""], ["3", "3", ""], ["4", "4", ""], ["interrupt", UNSTICK_WORDS.interrupt, UNSTICK_WORDS.interruptTitle]]) {
+    const b = document.createElement("button"); b.type = "button"; b.className = "or-btn small"; b.textContent = words; b.dataset.unstick = name;
+    if (title) b.title = title;
+    // Interrupt is drawn off while it rests (state.interruptAt), whichever row is showing, and comes back on when the rest ends.
+    const rest = () => {
+      if (state.unstickPending) { b.disabled = true; return; }
+      if (name !== "interrupt" || !interruptResting(state.interruptAt)) return;
+      b.disabled = true;
+      setTimeout(() => { if (!state.unstickPending && !interruptResting(state.interruptAt)) b.disabled = false; }, INTERRUPT_REST_MS - (Date.now() - state.interruptAt) + 50);
+    };
+    rest(); rests.push(rest);
+    b.onclick = () => {
+      if (state.unstickPending || (name === "interrupt" && interruptResting(state.interruptAt))) return;
+      state.unstickPending = true;
+      const all = (/** @type {boolean} */ off) => { for (const x of row.querySelectorAll("button")) /** @type {HTMLButtonElement} */ (x).disabled = off; };
+      all(true);   // one key at a time
+      return send(name, words).finally(() => { state.unstickPending = false; all(false); restAll(); onSettled(); });
+    };
+    row.append(b);
+  }
+  return row;
+}
+
 export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // The thread keeps itself current (its own poll). A shell redraw would rebuild it at the end, under a person reading back (#5340).
   ctx.live?.();
@@ -1167,6 +1236,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     }
     out.textContent = state.status;
     if (state.statusLink) { const l = document.createElement("a"); l.className = "lnk"; l.href = ctx.href({ agent: a.id, tab: "term" }); l.textContent = "Open its terminal →"; out.append(" ", l); }
+    // Unstick it from here: while it's waiting on a choice, Esc, 1-4 and Interrupt go to its terminal through
+    // Type's own socket, so a person on a phone can clear a menu without the terminal. Only where this Studio can type into it.
+    // Not again right after a press (state.unstickAt): the read that follows decides whether a choice is still waiting.
+    const justPressed = state.unstickAt && Date.now() - state.unstickAt < UNSTICK_QUIET_MS;
+    if ((state.statusLink || waitingOnChoice(a)) && !justPressed && a.capabilities?.terminal && !opts.noUnstick) {
+      const row = unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }, () => { state.unstickAt = Date.now(); row.remove(); }, state, () => { if (!signal.aborted) controls(); });
+      out.append(row);
+    }
   };
   const toFile = (f) => ctx.href({ agent: a.id, tab: "conv", ...(about?.folder ? { folder: `${about.folder.root}:${about.folder.path}`, kind: about.kind, title: about.title } : about ? { about: about.item } : {}), peek: { file: f } });
   // Under Claude's own "Not logged in · Please run /login" (the WHOLE message, isNotSignedInBanner), Studio
@@ -1984,6 +2061,47 @@ function loadXterm() {
     const js = document.createElement("script"); js.src = "/shell/vendor/xterm/xterm.js"; js.onload = () => ok(globalThis.Terminal); js.onerror = () => { xtermReady = null; no(new Error("The terminal view couldn't load.")); }; document.head.append(js);
   });
 }
+// xterm's WebGL renderer (vendored beside it), loaded once, only for the Terminal tab's one focused terminal: tiles and walls stay on the
+// DOM renderer (a page can only hold so many WebGL contexts). Resolves to the addon's class, or null when it can't load.
+let webglReady = null;
+function loadWebgl() {
+  return webglReady ??= new Promise((ok) => {
+    const js = document.createElement("script"); js.src = "/shell/vendor/xterm/addon-webgl.js";
+    js.onload = () => ok(globalThis.WebglAddon?.WebglAddon ?? null); js.onerror = () => { webglReady = null; ok(null); }; document.head.append(js);
+  });
+}
+// xterm's link detection (vendored beside it), loaded once, for the Terminal tab: ./term-links.mjs says which click opens a link.
+// Resolves to the addon's class, or null when it can't load (the terminal works the same, links just don't open).
+let linksReady = null;
+function loadLinks() {
+  return linksReady ??= new Promise((ok) => {
+    const js = document.createElement("script"); js.src = "/shell/vendor/xterm/addon-web-links.js";
+    js.onload = () => ok(globalThis.WebLinksAddon?.WebLinksAddon ?? null); js.onerror = () => { linksReady = null; ok(null); }; document.head.append(js);
+  });
+}
+/** Draws `term` with WebGL where the browser can, and keeps the DOM renderer where it can't: no WebGL2, the addon failing to load, or
+ *  the person's choice (store "termRenderer": "dom"). A lost context (a phone that backgrounded the page, a GPU reset) drops back to the
+ *  DOM renderer by itself: the addon is disposed and xterm redraws with its own. `then` runs after a switch either way (the fit measures
+ *  again). @param {any} term @param {any} store @param {AbortSignal} signal @param {() => void} then */
+export async function useWebgl(term, store, signal, then) {
+  if (store?.get?.("termRenderer", "") === "dom") return false;
+  try { if (!document.createElement("canvas").getContext("webgl2")) return false; } catch { return false; }
+  const Addon = await loadWebgl();
+  if (!Addon || signal.aborted) return false;
+  try {
+    const gl = new Addon();
+    // The browser's own event, at once: the addon waits about 3 s for the context to come back first, and the canvas is a white box with a
+    // broken-image icon meanwhile (an iPhone coming back from the background).
+    let gone = false;
+    const drop = () => { if (gone) return; gone = true; try { gl.dispose(); } catch { /* already gone */ } then(); };
+    gl.onContextLoss(drop);
+    term.loadAddon(gl);
+    term.element?.addEventListener("webglcontextlost", drop, { capture: true, once: true, signal });
+    signal.addEventListener("abort", () => { try { gl.dispose(); } catch { /* the terminal went first */ } }, { once: true });
+  } catch { return false; }
+  then();
+  return true;
+}
 // Keys by tmux name, everything else as literal text: ./term-socket.mjs (kept exported here for its callers).
 export { frameFor };
 // A terminal whose socket isn't open says so over the terminal, with Reconnect.
@@ -2033,9 +2151,10 @@ export const TWORDS = Object.freeze({
   live: "Live", watch: "Watch", type: "Type", mode: "Mode", noType: "Typing isn't available on this machine",
   started: (/** @type {string} */ t) => `started ${t}`,
   typing: (/** @type {string} */ name) => `You're typing into ${name}'s terminal.`,   // keys go straight to its terminal, so not 'typing to' (that reads like Talk)
-  // At a prompt, Claude Code keeps its message box active under the choices: a number typed there goes into the box, not the choice
-  // ("Send or clear your message to answer"), in any terminal. So the line says how to choose.
-  typingPrompt: (/** @type {string} */ name) => `You're typing into ${name}'s terminal. To choose, use ↑ ↓ and Enter; a number types into its message box.`,
+  // A numbered menu takes a number as the choice, Claude Code's and Codex's alike: a typed digit goes as a key press (term-socket.mjs frameFor),
+  // and the phone's key row has 1-4. Only when a draft already sits in Claude Code's message box does a digit go there, and Claude Code then
+  // says so on its own screen ("Send or clear your message to answer").
+  typingMenu: (/** @type {string} */ name) => `You're typing into ${name}'s terminal. To choose, type or tap its number, or use ↑ ↓ and Enter.`,
   leave: "F6 leaves the terminal.",
   watching: "Watching. Choose Type to take part.",
   /** While it waits at a prompt: where to answer, and the same question's ref in Needs you when it has one. */
@@ -2044,7 +2163,7 @@ export const TWORDS = Object.freeze({
 });
 /** The footer's line in Watch or Type, from Core's state and Needs you's ref for its open question. @param {any} a */
 export function termLine(a, { typing = false, canType = false, ref = "" } = {}) {
-  if (typing) return atPermission(a) ? TWORDS.typingPrompt(a.name) : TWORDS.typing(a.name);
+  if (typing) return atPermission(a) ? TWORDS.typingMenu(a.name) : TWORDS.typing(a.name);
   if (!atPermission(a)) return TWORDS.watching;
   return canType ? TWORDS.answer(ref) : TWORDS.answerNoType(a.name, ref);
 }
@@ -2186,7 +2305,11 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
   const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
-  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span>${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
+  // Text size: "Aa" beside the LIVE line (not with Watch | Type, which is tight on a phone), opening Smaller and Larger (./term-size.mjs).
+  let step = textStep(ctx.store);
+  const mac = isMacLike();
+  const sizeTpl = html`<span class="v2a-tsize" style="position:relative;flex:none"><button type="button" class="or-btn small" data-tsize aria-label=${SIZE_WORDS.label} title=${SIZE_WORDS.label} aria-haspopup="true" aria-expanded="false">${SIZE_WORDS.button}</button><div class="v2a-tsize-pop" role="group" aria-label=${SIZE_WORDS.label} hidden><button type="button" class="or-btn small" data-tsize-by="-1" aria-label=${SIZE_WORDS.smaller} title=${SIZE_WORDS.smaller}>A−</button><button type="button" class="or-btn small" data-tsize-by="1" aria-label=${SIZE_WORDS.larger} title=${SIZE_WORDS.larger}>A+</button>${mode === "type" && !paired ? html`<p class="lab lab2" data-tsize-note>${SIZE_WORDS.note(a.name)}</p>` : nothing}</div></span>`;
+  const bar = html`<div class="row sb v2a-termbar"><span class="row v2a-livewrap"><span class="v2a-live" id="tlive"></span>${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}${sizeTpl}<button type="button" class="or-btn small" data-tfind-open title=${FIND_WORDS.tip(mac)}>${FIND_WORDS.button}</button></span><div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
   // The view takes the agent's real pane size (the host reads it from tmux); unknown, Core's canonical 90 columns, said plainly.
   const known = geometryOf(r.geometry), size = known ?? FALLBACK_GEOMETRY;
   const sizeNote = known ? nothing : html`<span class="lab lab2" id="tsz" style="margin-left:auto">${a.name}'s terminal size isn't known, so it's shown ${size.cols} columns wide.</span>`;
@@ -2195,7 +2318,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const toType = () => choose("type");
   /** @type {Map<string, any> | null} */ let asks = null; let ref = "";
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
-  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span class="v2a-watching"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tleave" hidden> ${TWORDS.leave}</span></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
+  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0"><button type="button" class="or-btn small v2a-full-done" data-full-done aria-label=${FULL_WORDS.leave}>${FULL_WORDS.done}</button>${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div><div id="tback" class="twatch" role="status" style="top:12px;bottom:auto" hidden></div><div id="tfind" class="twatch tfind" role="search" style="top:12px;bottom:auto" hidden><input type="search" data-tfind-box placeholder=${FIND_WORDS.placeholder} aria-label=${FIND_WORDS.placeholder} enterkeyhint="search"><span data-tfind-count class="lab lab2" role="status"></span><span class="row" style="gap:6px"><button type="button" class="or-btn small" data-tfind-prev aria-label=${FIND_WORDS.prev} title=${FIND_WORDS.prev}>↑</button><button type="button" class="or-btn small" data-tfind-next aria-label=${FIND_WORDS.next} title=${FIND_WORDS.next}>↓</button><button type="button" class="or-btn small" data-tfind-close aria-label=${FIND_WORDS.close} title=${FIND_WORDS.close}>×</button></span></div></div><div class="in"><span class="v2a-watching"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tleave" hidden> ${TWORDS.leave}</span></span><span id="tfit" class="v2a-fit" data-fit></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div>${
+    // Type on a phone: Esc, Tab, the arrows, Ctrl-C, Enter and 1-4, which its keyboard lacks (./term-keys.mjs). Never in Watch.
+    mode === "type" && r.ws ? keyRowTpl() : nothing}${mode === "type" && r.ws && !paired ? html`<form id="tcompose" class="row v2a-compose" style="gap:6px;align-items:flex-end" aria-label=${COMPOSER_WORDS.label}><textarea id="tcbox" rows="1" style="flex:1;min-height:40px;font-size:16px" placeholder=${COMPOSER_WORDS.placeholder} data-compose-box></textarea><label class="or-btn small" data-compose-picture>${COMPOSER_WORDS.picture}<input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden id="tcfile"></label><button class="or-btn small primary" type="submit" data-compose-send>${COMPOSER_WORDS.send}</button></form><p id="tcsaid" class="lab lab2" role="status" style="margin:4px 0 0"></p>` : nothing}</div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
@@ -2226,6 +2351,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
   // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).
   // The page's header carries the agent's one Open in menu on every tab, so the Terminal tab has no second one.
+  // On a phone on its side the terminal takes the whole screen: Done (./term-full.mjs) gives the tabs back, as turning upright does.
+  wireFullDone(el.querySelector(".bigterm"), el.querySelector("[data-full-done]"), { store: ctx.store, signal });
   // Talk or Full terminal: this machine's setting (a paired machine keeps its own), off the attach path.
   if (!paired) termModeInto(el.querySelector("#tmode"), ctx, signal);
   if (r.ws) {
@@ -2238,7 +2365,11 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const ratio = charRatio(MONO); let rowRatio = 1.2;
     const fitOf = (cols, rows) => fitTerminal({ width: tv.clientWidth, cols, ratio, height: tv.clientHeight, rows, rowRatio });
     const term = new Terminal({ cols: size.cols, rows: size.rows, disableStdin: mode !== "type", convertEol: false, cursorBlink: mode === "type", cursorStyle: "block",
-      scrollback: 5000, fontFamily: MONO, fontSize: fitOf(size.cols, size.rows).font, lineHeight: 1, theme: TERM_THEME });
+      // No local history: scrolling back reads the pane's own (./term-scroll.mjs), and a local one only put a scrollbar beside the screen.
+      // Core brackets a paste itself (tmux paste-buffer -p, only where the agent asked for it): xterm's own markers on top arrived inside
+      // that paste as literal text (Claude Code turns bracketed paste on, and its mode switch reaches this view through the output).
+      ignoreBracketedPasteMode: true,
+      scrollback: 0, fontFamily: MONO, fontSize: fitOf(size.cols, size.rows).font, lineHeight: 1, theme: TERM_THEME });
     term.open(tv);
     // Watch takes no input: a key that would type, or a paste, says so in the box with Type one click away, and nothing is sent
     // (./watch-hint.mjs). Only here, where this Studio can type at all.
@@ -2273,20 +2404,29 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // fresh) its prompt sits near the top of a tall pane, and the last rows are empty (Claude Code at 174x49 after
     // Herdr attached, cursor on row 7; a phone and a 1280x480 window showed NO text at all with the view kept at the bottom).
     let anchored = false;
+    // This page holds the agent's size (its Type fit): the grid already has the step in it, so the font fills the box as it is.
+    let sizeHeld = false;
     const keepCursor = () => {
       if (!anchored) return;
+      // The person just scrolled the box themselves (./term-scroll.mjs): the cursor-follow waits a moment rather than snap it back.
+      if (Date.now() - Number(tv.dataset.scrolledAt ?? 0) < 4000) return;
       const h = screenH() / term.rows; if (!(h > 0)) return;
-      const y = term.buffer.active.cursorY, below = (y + 3) * h;   // the cursor's row and the two after it (Claude Code's status line)
-      // In a box too short for all three, the cursor's own row wins: never scroll past its top.
-      tv.scrollTop = Math.max(0, Math.min(tv.scrollHeight - tv.clientHeight, y * h, below - tv.clientHeight));
+      // Text below the cursor stays in view too when it fits (a menu's "Esc to cancel" under the chosen option): scrollToKeep.
+      const b = term.buffer.active, y = b.cursorY;
+      let lastText = -1;
+      for (let i = term.rows - 1; i > y + 2; i--) if (b.getLine(b.baseY + i)?.translateToString(true).trim()) { lastText = i; break; }
+      tv.scrollTop = scrollToKeep({ cursor: y, lastText, rowH: h, boxH: tv.clientHeight, maxScroll: tv.scrollHeight - tv.clientHeight });
     };
     let fitBox = { w: 0, h: 0, at: 0 };
     const refit = () => {
-      const f = fitOf(term.cols, term.rows);
-      if (f.font !== term.options.fontSize) term.options.fontSize = f.font;
-      if (!f.bottom) for (let n = 0; n < 40 && tall() && term.options.fontSize - 0.25 >= FONT_READABLE; n++) term.options.fontSize -= 0.25;
+      const f = fitOf(term.cols, term.rows), font = sizeHeld ? f.font : stepFont(f.font, step);
+      if (font !== term.options.fontSize) term.options.fontSize = font;
+      // Larger text than the fit is the person's choice: it scrolls (the cursor-follow and the sideways hint below), never shrinks back.
+      if (!f.bottom && (sizeHeld || step <= 0)) for (let n = 0; n < 40 && tall() && term.options.fontSize - 0.25 >= FONT_READABLE; n++) term.options.fontSize -= 0.25;
       anchored = f.bottom || tall(); keepCursor();
-      if (tw2) tw2.hidden = !wide();
+      // While this page holds the size (or is taking it), the grid is this screen's own: never "scroll sideways". Shown then, it came back
+      // for a moment while the old, wider grid was still drawn, and the box it took away read as a smaller screen (a second fit).
+      if (tw2) tw2.hidden = sizeHeld || !wide();
       fitBox = { w: tv.clientWidth, h: tv.clientHeight, at: Date.now() };
     };
     term.onCursorMove(keepCursor);
@@ -2294,20 +2434,36 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const drawn = tv.querySelector(".xterm-rows")?.getBoundingClientRect().height;
     if (drawn > 0) rowRatio = drawn / term.rows / term.options.fontSize;
     refit();
+    // Then WebGL where the browser has it (measured on the DOM rows first: WebGL draws to a canvas). Its cells can come out a pixel
+    // different, so the fit runs again once it draws.
+    useWebgl(term, ctx.store, signal, () => { if (!signal.aborted) refit(); });
+    // Links open in a new tab: Cmd-click (Ctrl-click off a Mac), or a tap on a touch screen. The agent's own links (OSC 8) follow the rules at
+    // once; URLs in plain text once the addon has loaded.
+    wireLinks(term, null);
+    loadLinks().then((Links) => { if (Links && !signal.aborted) wireLinks(term, Links); });
     // Window, tab and phone changes refit the font; the agent's own resize (polled) changes the size itself.
-    // Not a refit of its own making: a font change can show or hide the box's scrollbar, which resizes the box, and refitting to that
-    // could flip the font back and forth (the same text at two sizes, alternating). A real change of window, tab or phone still refits.
-    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { if (refitWanted(fitBox, { w: tv.clientWidth, h: tv.clientHeight }, Date.now())) refit(); }) : null;
+    // While this page holds the size, a real box change refits and resizes it. Ignore scrollbar changes caused by the fit itself,
+    // which otherwise flip the font back and forth (the same text at two sizes, alternating).
+    // Its first report settles the initial footer/scrollbars: even a small change can make the whole screen readable.
+    let boxObserved = false;
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+      if (!boxObserved || refitWanted(fitBox, { w: tv.clientWidth, h: tv.clientHeight }, Date.now())) { boxObserved = true; refit(); resizeHeld(); }
+    }) : null;
     ro?.observe(tv);
     let sizeTimer = null;
+    // Once Core's socket has told this terminal its size (a geometry frame), the socket is the size's one source: a poll read before a
+    // fit and answered after it would put the old size back on the grid, which nothing repaints (an older Core sends no frames, so it
+    // keeps the poll).
+    let sizeFromSocket = false;
     const followSize = async () => {
-      if (signal.aborted) return;
+      if (signal.aborted || sizeFromSocket) return;
       // A hidden tab asks nothing: it looks again when it's next due after being shown.
       if (document.hidden) { sizeTimer = setTimeout(followSize, 3000); return; }
       const s2 = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal-size`, { signal }).catch(() => null);
       const g = geometryOf(s2?.geometry);
-      if (!signal.aborted && g && (g.cols !== term.cols || g.rows !== term.rows)) { term.resize(g.cols, g.rows); refit(); el.querySelector("#tsz")?.remove(); }
-      if (!signal.aborted) sizeTimer = setTimeout(followSize, 3000);
+      if (signal.aborted || sizeFromSocket) return;
+      if (g && (g.cols !== term.cols || g.rows !== term.rows)) { term.resize(g.cols, g.rows); refit(); el.querySelector("#tsz")?.remove(); }
+      sizeTimer = setTimeout(followSize, 3000);
     };
     if (known && !paired) sizeTimer = setTimeout(followSize, 3000);
     // Typing into a paired agent: if this Studio stops typing into it while the tab is open (its machine's list now names it, or can't be
@@ -2334,11 +2490,36 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Input only into an OPEN socket (./term-socket.mjs). Down: the terminal takes no input, and the overlay says so with Reconnect. A
     // new socket after a drop; after a reconnect that never opened, a reload. The reload is the person's own click, so it can't loop.
     const tdown = el.querySelector("#tdown"), typing = mode === "type";
+    const keysRow = typing ? el.querySelector("[data-term-keys]") : null;
     let quietTried = false;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
-    const conn = termConnection({
+    let composerHeld = (/** @type {string} */ _why, /** @type {any} */ _o) => {};   // the composer (below) sets this: Core held its words back
+    // Scrolling back (./term-scroll.mjs): the wheel or a swipe moves this viewer through the pane's history; a bar says so, with Back to live.
+    const tback = el.querySelector("#tback");
+    let lookingBack = false;
+    let findOpen = false;   // Find (below) has the top of the box while it's open: the looking-back bar waits
+    let findAnswered = false;   // this terminal's machine has answered a Find: it can search, so a missing answer never blames its OpenRig
+    let foundHeard = (/** @type {{ total: number, index: number, offset: number, row: number, searched: number, text?: string, asked?: number }} */ _f) => {};   // Find (below) sets this
+    const back = scrollBack({ send: (f) => conn?.send(f), onChange: (offset) => {
+      if (signal.aborted || !tback) return;
+      // Back to live puts the prompt in view, as a terminal does, even on an idle agent (nothing written, so the cursor-follow never ran):
+      // the person asked for live, so the wait after their own box scroll is over. Again once Core's live paint lands.
+      if (!offset && lookingBack) {
+        delete tv.dataset.scrolledAt; keepCursor();
+        const once = term.onWriteParsed?.(() => { once?.dispose(); if (!signal.aborted) keepCursor(); });
+      }
+      lookingBack = offset !== 0;
+      tback.hidden = offset === 0 || findOpen;
+      if (offset) render(html`<span>${SCROLL_WORDS.back}</span><button class="or-btn small" type="button" data-term-live @click=${() => back.live()}>${SCROLL_WORDS.live}</button>`, tback);
+    } });
+    scrollGestures(tv, back, () => (screenH() / term.rows) || 16, () => term.rows, signal);
+    let stoppedChecked = false;   // once per terminal mount: has the agent stopped since the page drew?
+    /** @type {any} */ let conn = null;
+    conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
       // ?geometry=1 (home Core 0.7.30+ relays it from that machine's own Core, 0.7.23+). An older Core sends none: the 90-column note stays.
-      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${paired ? withGeometry(r.ws) : withTalk(r.ws)}`), term, typing,
+      // Every socket asks for geometry now: a local terminal follows a fit's size at once too, and hears who holds Fit to my phone. This
+      // machine's terminal also asks for Talk's lines (a paired one keeps its machine's own lines in the stream).
+      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${paired ? withGeometry(r.ws) : withTalk(withGeometry(r.ws))}`), term, typing,
       // Talk's lines beside the terminal, never in it (an agent's redraw wiped them there): a refusal shows in the hint box for a while; a
       // shell in front stays said there and in the footer until the agent is back. This machine's terminal only (a paired one keeps its
       // machine's own lines in the stream).
@@ -2361,10 +2542,19 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         clearTimeout(talkTimer); tl.textContent = f.why === "plain" && agentSeat ? TMODE.quitLine : f.line; tl.classList.add("warn");
         talkTimer = setTimeout(() => { talkTimer = null; if (signal.aborted) return; showFront(); }, TALK_LINE_MS);
       },
-      onGeometry: paired ? (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); } : null,
+      onGeometry: (cols, rows) => { if (signal.aborted) return; sizeFromSocket = true; clearTimeout(sizeTimer); if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); },
+      onFit: (f) => { if (!signal.aborted) drawFit(f); },
+      // Core held the composer's words back: a menu was on the screen before the agent's state said so.
+      onRefused: (why, o) => { if (!signal.aborted) composerHeld(why, o); },
+      onScroll: (where) => { if (!signal.aborted) back.heard(where); },
+      onFound: (f) => { if (!signal.aborted) foundHeard(f); },
+      // Whoever is typing sets the size: typing here takes it (takeSize, below).
+      onInput: () => { if (!signal.aborted) { back.live(); takeSize(); } },   // typing goes back to live first, as a terminal does
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;
         open = s === "open"; live();
+        if (s === "open") back.reset();   // a new socket is a new viewer, live: an earlier look back doesn't carry over
+        keysRow?.querySelectorAll("button").forEach((/** @type {any} */ b) => { b.disabled = !open; });   // a key does nothing while it's down
         if (s !== "down") {
           tdown.style.display = "none"; render(nothing, tdown); tl.textContent = s === "open" ? idle() : TERM_DOWN.connecting(a.name);
           // Opened, but more was typed while it connected than it keeps: none of that was sent, said for a while (as a Talk line is).
@@ -2388,13 +2578,192 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
           render(html`<span>${relay.words}</span>${relay.retry ? html`<button class="or-btn small" type="button" data-relay-retry @click=${retryPaired}>${TERM_DOWN.reconnect}</button>` : nothing}`, tdown);
           tdown.style.display = "flex"; return;
         }
+        // This machine's terminal down: if the agent has stopped since the page drew (its session left), the page is drawn again, as a fresh
+        // load shows it ("Not running", Restart, no Terminal tab), rather than a connection error with a Reconnect that can't help.
+        if (!paired && !stoppedChecked && !OFFLINE_STATES.has(a.state)) {   // drawn as running: has it stopped since? (never a loop for one drawn offline)
+          stoppedChecked = true;
+          Promise.resolve(ctx.api("/api/studio/agents", { fresh: true })).then((r) => {
+            const now = r?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id);
+            if (!signal.aborted && now && OFFLINE_STATES.has(now.state)) ctx.go(ctx.href({ agent: a.id }), { replace: true });
+          }).catch(() => {});
+        }
         const said = `${info?.everOpened ? TERM_DOWN.down(a.name) : TERM_DOWN.never(a.name)}${info?.dropped ? ` ${TERM_DOWN.unsent}` : info?.unsure ? ` ${TERM_DOWN.unsure}` : ""}`;
         const reload = !info?.everOpened;
         render(html`<span>${said}</span><button class="or-btn small" type="button" @click=${() => (reload ? location.reload() : conn.reconnect())}>${TERM_DOWN.reconnect}</button>`, tdown);
         tdown.style.display = "flex";
       },
     });
-    signal.addEventListener("abort", () => { clearTimeout(sizeTimer); clearTimeout(typeTimer); clearTimeout(talkTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
+    if (typing) {
+      // The key row sends through the terminal's own door (only while it's open), and rides on top of the phone keyboard.
+      wireKeyRow(keysRow, (d) => conn.input(d), signal);
+      followKeyboard(keysRow, signal);
+      // The keyboard and the key row covered most of the terminal on a phone, menu and all: while the keyboard is up, the whole terminal
+      // takes the part of the screen still in view (its ResizeObserver refits the font and keeps the cursor's row in view), and the view
+      // goes to the newest lines, where the prompt is. That moves only this page's frame; the agent's pane keeps its size (Fit to my phone,
+      // below, is the person's explicit resize of the pane).
+      fitToKeyboard(el.querySelector(".v2a-term"), { typing, signal, onChange: (up) => { if (up) term.scrollToBottom(); } });
+      // A phone's character that xterm drops (iOS Safari's keyCode 229 order) still goes; no suggestion bar fills xterm's input.
+      term.textarea?.setAttribute("autocomplete", "off");
+      typedFallback({ root: tv, textarea: term.textarea, count: () => conn.typed, send: (d) => conn.input(d), signal });
+      // A paste goes as text, never as a key (a pasted "1" doesn't pick option 1): marked before xterm's own paste handler runs.
+      tv?.addEventListener("paste", () => conn.pasted(), { capture: true, signal });
+    }
+    // Fit to my phone (./term-fit-phone.mjs): offered while typing; whoever holds it is shown to every viewer, with a way to give it back.
+    const tfit = el.querySelector("#tfit");
+    const lease = fitLease({ send: (frame) => conn.send(frame) });
+    let fitState = { holder: null, you: false };
+    // Whoever is typing sets the size: a key typed here takes the fit at this screen's width when this page doesn't hold it,
+    // so the agent redraws for this screen; watching never does (typingTakes). The lease, its renewals and the give-back are Fit to my
+    // phone's. sent: the size last asked for, so a resize that changes nothing sends nothing.
+    const device = deviceLabel(navigator.userAgent, navigator.maxTouchPoints ?? 0);
+    // The box's own size, its scrollbars included (offsetWidth/offsetHeight; the box has no border or padding): a scrollbar that shows for a
+    // moment while the grid grows (before its font refits) never reads as a smaller screen, which sent a second fit and a second redraw.
+    const sizeHere = () => fitSize({ width: tv.offsetWidth, height: tv.offsetHeight, ratio, rowRatio, font: fitFontFor(fitFont(), step) });
+    // The footer is drawn as it will be once fitted before the size is measured: the fitted line (it can take a second line), and no "scroll
+    // sideways" hint (a grid fitted to this screen isn't wider than it). Measured before, the size had a row or two too many, corrected
+    // by a second fit once Core's answer drew them. If Core refuses, its answer redraws the line and the next refit the hint.
+    // Drawn ahead of Core's answer, so it says so (ahead): an answer that never comes (the socket dropped mid-fit) puts the line back as it was.
+    let aheadTimer = null;
+    const drawnFitted = () => {
+      if (!fitState.you) {
+        const before = fitState;
+        drawFit({ holder: device, you: true, ahead: true });
+        clearTimeout(aheadTimer);
+        aheadTimer = setTimeout(() => { if (!signal.aborted && fitState.ahead) drawFit(before); }, FIT_ANSWER_MS);
+      }
+      if (tw2) tw2.hidden = true;
+    };
+    let lastTake = 0, sent = "", heldTimer = null;
+    function takeSize() {
+      if (!typingTakes({ typing, paired: !!paired, holding: lease.holding, refused: fitState.why ?? "", lastTake })) return;
+      lastTake = Date.now(); drawnFitted(); const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lease.start(g.cols, g.rows, device);
+    }
+    function resizeHeld() {
+      if (!lease.holding) return;
+      clearTimeout(heldTimer);
+      heldTimer = setTimeout(() => {
+        if (signal.aborted || !lease.holding || !tv.clientWidth) return;
+        const g = sizeHere(); if (`${g.cols}x${g.rows}` === sent) return;
+        sent = `${g.cols}x${g.rows}`; lease.start(g.cols, g.rows, device);
+      }, 250);
+    }
+    function drawFit(f) {
+      fitState = f;
+      if (sizeHeld !== !!f.you) { sizeHeld = !!f.you; refit(); }
+      // Not ours (someone else holds it, nobody does, or Core refused ours): this page stops renewing, and its leave sends nothing.
+      if (!f.you) lease.lost();
+      if (!tfit) return;
+      // Ours: let our own fit go. Someone else's: "Give the size back", a person's explicit act, which Core honours from any viewer.
+      const giveBack = html`<button class="or-btn small" type="button" data-fit-release @click=${() => { if (f.you) { lease.lost(); conn.send({ type: "fit-release" }); } else conn.send({ type: "fit-give-back" }); }}>${FIT_WORDS.undo}</button>`;
+      const refused = f.why === "fit_unavailable" ? FIT_WORDS.unavailable : f.why === "fit_bad_size" ? FIT_WORDS.badSize : "";
+      render(f.you ? html`<span>${FIT_WORDS.fitted}</span> ${giveBack}`
+        : f.holder ? html`<span>${FIT_WORDS.heldBy(f.holder)}</span> ${giveBack}`
+        : refused ? html`<span data-fit-refused>${refused}</span>`
+        // Offered on this machine's own terminals: a paired machine's older Core would ignore the request without a word.
+        : typing && !paired ? html`<button class="or-btn small" type="button" data-fit-start title=${FIT_WORDS.fitTitle} @click=${() => {
+            drawnFitted(); const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lastTake = Date.now();
+            lease.start(g.cols, g.rows, device);
+          }}>${FIT_WORDS.fitFor(device)}</button>` : nothing, tfit);
+    }
+    drawFit(fitState);
+    // Text size (./term-size.mjs): Aa opens Smaller and Larger; a press redraws at once, and while this page holds the agent's size it
+    // asks for the size at the new font straight away (larger text, fewer columns). Esc or a press outside closes it.
+    const tsBtn = /** @type {HTMLButtonElement | null} */ (el.querySelector("[data-tsize]")), tsPop = /** @type {HTMLElement | null} */ (el.querySelector(".v2a-tsize-pop"));
+    if (tsBtn && tsPop) {
+      const byButtons = () => /** @type {HTMLButtonElement[]} */ ([...tsPop.querySelectorAll("[data-tsize-by]")]);
+      const drawSteps = () => byButtons().forEach((b) => { b.disabled = nextStep(step, Number(b.dataset.tsizeBy)) === step; });
+      const showSize = (/** @type {boolean} */ show) => { tsPop.hidden = !show; tsBtn.setAttribute("aria-expanded", String(show)); if (show) drawSteps(); };
+      tsBtn.onclick = () => showSize(tsPop.hidden);
+      byButtons().forEach((b) => { b.onclick = () => {
+        const next = nextStep(step, Number(b.dataset.tsizeBy)); if (next === step) return;
+        step = next; ctx.store?.set?.(SIZE_KEY, next); drawSteps(); refit();
+        if (lease.holding) { const g = sizeHere(); sent = `${g.cols}x${g.rows}`; lease.start(g.cols, g.rows, device); }
+      }; });
+      document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !tsPop.hidden) { showSize(false); tsBtn.focus(); } }, { signal });
+      document.addEventListener("pointerdown", (e) => { if (!tsPop.hidden && !/** @type {Element} */ (e.target)?.closest?.(".v2a-tsize")) showSize(false); }, { signal });
+    }
+    // Find in the agent's whole history (./term-find.mjs): Core scrolls this view to each match and says which row it's on; the match is
+    // then selected there. Enter goes to the next (older) match, Shift-Enter the previous; Esc or Close goes back to live.
+    const tfind = /** @type {HTMLElement | null} */ (el.querySelector("#tfind")), fbox = /** @type {HTMLInputElement | null} */ (el.querySelector("[data-tfind-box]"));
+    const fcount = el.querySelector("[data-tfind-count]");
+    if (tfind && fbox && fcount) {
+      // No answer in FIND_WAIT_MS: the machine's OpenRig is older than Find, and the bar says so rather than wait in silence.
+      let waitTimer = /** @type {any} */ (null);
+      signal.addEventListener("abort", () => clearTimeout(waitTimer), { once: true });
+      const find = finder({ send: (f) => { conn?.send(f); clearTimeout(waitTimer); waitTimer = setTimeout(() => { if (findOpen && !findAnswered) say(FIND_WORDS.old(paired?.machine || ctx.workspace || "this computer")); }, FIND_WAIT_MS); } });
+      const say = (/** @type {string} */ w) => { fcount.textContent = w; };
+      const showFind = () => { findOpen = true; tfind.hidden = false; if (tback) tback.hidden = true; fbox.focus(); fbox.select(); };
+      const closeFind = () => {
+        if (!findOpen) return;
+        findOpen = false; tfind.hidden = true; clearTimeout(waitTimer); say(""); find.reset(); term.clearSelection(); back.live(); term.focus();
+      };
+      const go = (/** @type {"search" | "prev"} */ how) => {
+        if (!open) { say(FIND_WORDS.down); return; }
+        // The same words again move on; changed words start again at the newest match.
+        if (how === "prev" && fbox.value === find.text) find.prev(); else find.search(fbox.value);
+      };
+      el.querySelector("[data-tfind-open]")?.addEventListener("click", showFind, { signal });
+      tfind.querySelector("[data-tfind-next]")?.addEventListener("click", () => go("search"), { signal });
+      tfind.querySelector("[data-tfind-prev]")?.addEventListener("click", () => go("prev"), { signal });
+      tfind.querySelector("[data-tfind-close]")?.addEventListener("click", closeFind, { signal });
+      fbox.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); go(e.shiftKey ? "prev" : "search"); }
+        else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeFind(); }
+      }, { signal });
+      // Cmd-F (Ctrl-Shift-F off a Mac) opens it here rather than the browser's find, which can't see the history; plain Ctrl-F stays the agent's.
+      document.addEventListener("keydown", (e) => { if (isFindKey(e, mac)) { e.preventDefault(); e.stopPropagation(); showFind(); } }, { signal, capture: true });
+      foundHeard = (f) => {
+        findAnswered = true;
+        // An answer to an earlier Find (a quick Enter, Enter): the latest one is still on its way, and it decides.
+        if (!find.latest(f)) return;
+        clearTimeout(waitTimer);
+        find.heard(f);
+        if (!findOpen) return;
+        if (!f.total) { say(FIND_WORDS.none(f.searched)); term.clearSelection(); return; }
+        say(FIND_WORDS.count(f.index + 1, f.total));
+        // After the painted view is parsed (it came first, on the same socket), select the match on its row.
+        const words = find.text;
+        term.write("", () => {
+          if (signal.aborted || f.row < 0) return;
+          const y = term.buffer.active.viewportY + f.row, col = matchCell(term.buffer.active.getLine(y), term.cols, words);
+          if (col >= 0) term.select(col, y, words.length);
+        });
+      };
+    }
+    // The composer (./term-composer.mjs): words to the prompt through this socket, and a picture through Core's image route.
+    const form = el.querySelector("#tcompose"), box = el.querySelector("#tcbox"), said = el.querySelector("#tcsaid");
+    const sayC = (w) => { if (said) said.textContent = w; };
+    if (form && box) {
+      // The agent's state now (not from when this view opened): the prompt may have come up since.
+      const fresh = () => freshAgent(ctx, a);
+      let pictureBusy = false;   // words wait for a picture in flight, so the agent never answers before the picture's path is at the prompt
+      // Send's own state and steps (term-composer.mjs composerSender): what it sends is what the box held when Send was pressed.
+      const sender = composerSender({ box, open: () => conn.state === "open", fresh, send: (f) => conn.send(f), live: () => back.live(), say: sayC, name: a.name, typed: takeSize, signal });
+      // Core reads the screen itself before the words and Enter go: a menu that came up before the agent's state says so holds them
+      // back, and they come back to the box (unless the person has started writing something else).
+      composerHeld = (why, o) => sender.held(why, o);
+      form.onsubmit = (e) => { e.preventDefault(); return sender.submit({ pictureBusy }); };
+      const sendPicture = async (file) => {
+        if (!file) return;
+        // A path typed into a numbered menu could choose an option: while it waits on a choice, answer that first.
+        if (waitingOnChoice(await fresh())) { sayC(COMPOSER_WORDS.waiting(a.name)); return; }
+        if (pictureBusy) { sayC(COMPOSER_WORDS.pictureBusy); return; }
+        pictureBusy = true; sayC(COMPOSER_WORDS.sendingPicture);
+        try {
+          const pic = await sendablePicture(file);
+          const r2 = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal-image`, { method: "POST", body: { data: await base64Of(pic) } });
+          if (r2?.delivered) sender.pictureDelivered();
+          sayC(r2?.delivered ? COMPOSER_WORDS.pictureIn : COMPOSER_WORDS.pictureFailed(r2?.why));
+        } catch { sayC(COMPOSER_WORDS.pictureFailed("")); }
+        finally { pictureBusy = false; }
+      };
+      el.querySelector("#tcfile")?.addEventListener("change", (e) => { sendPicture(e.target.files?.[0]); e.target.value = ""; }, { signal });
+      box.addEventListener("paste", (e) => {
+        const item = [...(e.clipboardData?.items ?? [])].find((i) => i.kind === "file" && i.type.startsWith("image/"));
+        if (item) { e.preventDefault(); sendPicture(item.getAsFile()); }
+      }, { signal });
+    }
+    signal.addEventListener("abort", () => { lease.stop(); clearTimeout(heldTimer); clearTimeout(sizeTimer); clearTimeout(typeTimer); clearTimeout(talkTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
     return;
   }
   // No terminal socket on this Studio: Watch through the agent's own screen text, refreshed while the tab is open.
@@ -2674,7 +3043,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const where = groupOf({ app: app?.id ?? a.app ?? null, group: a.group }), st = stale ? stateOf({ kind: "", seen: true, seenAt: list.asOf })
     : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app: a.app ?? null });
   // Its location: where the network's agents are listed.
-  const crumbs = html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol><li class="v2-phone-only"><a href="/agents">${PWORDS.agents}</a></li><li><a href=${agentsLink({ scope: scopeKey.loc(where) })}>${NET_LOC[where]}</a></li><li aria-current="page" data-crumb-agent>${name}</li></ol></nav>`;
+  const crumbs = html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol><li><a href=${agentsLink({ scope: scopeKey.loc(where) })}>${NET_LOC[where]}</a></li><li aria-current="page" data-crumb-agent>${name}</li></ol></nav>`;
   const title = html`<h1 class="v2a-title"><span class="v2a-mark" aria-hidden="true">${pi(app?.id ?? a.app)}</span><span class="v2a-name">${name}</span>${stateChipTpl({ kind: st.kind, cls: st.cls, words: st.words, line: st.line }, { net: true })}</h1>`;
   const netTabs = NET_TABS.map(([t, lab]) => html`<a href=${ctx.href({ agent: "net:" + id, tab: t })} data-tab=${t} aria-current=${tab === t ? "page" : nothing}>${lab}</a>`);
   // The same agent's page on openrig.ai, on the same tab: only with openrig.ai's own https address (the account link or an enrollment).
@@ -2683,7 +3052,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const back = networkAgentLink({ network: netPage, seat: a.address ?? "", label: NWORDS.onOpenrig, section: tab });
   // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
   // title, muted monospace.
-  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext"><div class="v2a-phonenav v2-phone-only" data-phone-nav></div>${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
   // The page follows the roster while it's open, on every tab: the head's stale note and state chip ("Disconnected" stayed 80 s after the
   // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
   // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
@@ -2714,6 +3083,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   let headTimer; const followHead = async () => { if (signal.aborted) return; await followRoster().catch(() => {}); if (!signal.aborted) headTimer = setTimeout(followHead, 2000); };
   headTimer = setTimeout(followHead, 2000); signal.addEventListener("abort", () => clearTimeout(headTimer), { once: true });
   const body = el.querySelector("#nb");
+  // On a phone: back to where the network's agents are listed, and the switch to another of them (phone-nav.mjs).
+  phoneNav(el.querySelector("[data-phone-nav]"), { ctx, signal, current: { id: "net:" + id, name }, loc: where, tab });
   if (tab === "about") { render(aboutTable(networkAboutRows(a, { network: networkName }), name), body); return; }
   if (tab === "work") {
     const rows = netReadOf(reqs).rows ? (reqs.requests ?? []).filter((q) => q.direction === "sent") : [];

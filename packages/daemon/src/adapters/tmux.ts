@@ -230,6 +230,24 @@ export interface TmuxCursorPosition {
   y: number;
   width: number;
   height: number;
+  /** The pane is in a mode (copy mode, a person scrolling back from their own terminal), where keys work the mode, not the program. */
+  inMode?: boolean;
+}
+
+/**
+ * The terminal state a program set on its pane that a screen capture doesn't carry: a viewer that joins later needs it to draw what
+ * comes next the way tmux does (a scroll region, a hidden cursor, the alternate screen and the main screen saved behind it).
+ */
+export interface TmuxScreenState {
+  /** The program hid the cursor. */
+  hidden: boolean;
+  /** The program is on the alternate screen; x/y is the cursor saved with the main screen (zero-based). */
+  alternate: { x: number; y: number } | null;
+  /** The scroll region's top and bottom rows (zero-based, inclusive). */
+  region: { top: number; bottom: number };
+  origin: boolean;
+  wrap: boolean;
+  insert: boolean;
 }
 
 /**
@@ -303,11 +321,24 @@ const CLIENT_FORMAT = [
   "#{client_name}",
   "#{client_session}",
 ].join(TMUX_FIELD_SEPARATOR);
+const SCREEN_STATE_FORMAT = [
+  "#{cursor_flag}",
+  "#{alternate_on}",
+  "#{alternate_saved_x}",
+  "#{alternate_saved_y}",
+  "#{scroll_region_upper}",
+  "#{scroll_region_lower}",
+  "#{origin_flag}",
+  "#{wrap_flag}",
+  "#{insert_flag}",
+].join(TMUX_FIELD_SEPARATOR);
+
 const CURSOR_FORMAT = [
   "#{cursor_x}",
   "#{cursor_y}",
   "#{pane_width}",
   "#{pane_height}",
+  "#{pane_in_mode}",
 ].join(TMUX_FIELD_SEPARATOR);
 
 export function isNoServerError(err: unknown): boolean {
@@ -3022,9 +3053,11 @@ export class TmuxAdapter {
       let result = await this.sendKeysUnchecked(pane, keys);
       // A read-only client stops send-keys but not load-buffer/paste-buffer (#2090). A lone submit key goes as its
       // carriage return through the unbracketed paste, once the same checks pass again, so input that changed in
-      // the gap is not submitted.
-      if (keys.length === 1 && isSubmitKey(keys[0]!) && isReadOnlyClientRefusal(result)) {
-        result = await this.sendTextUnchecked(pane, "\r", () => { beforeWrite(); beforeInput?.(); }, false,
+      // the gap is not submitted. A lone character (a person's keystroke: a digit at a numbered menu, or any letter typed in
+      // a web terminal) goes the same way, as itself: unbracketed, it reaches the agent as the key press would.
+      const lone = keys.length === 1 ? (isSubmitKey(keys[0]!) ? "\r" : /^[^\u0000-\u001f\u007f]$/u.test(keys[0]!) ? keys[0]! : null) : null;
+      if (lone !== null && isReadOnlyClientRefusal(result)) {
+        result = await this.sendTextUnchecked(pane, lone, () => { beforeWrite(); beforeInput?.(); }, false,
           { beforePaste: check, afterPaste: async () => {} });
       }
       if (result.ok && submit) this.deliveryGuard?.noteSubmitted(identity);
@@ -4027,9 +4060,11 @@ export class TmuxAdapter {
    */
   async captureSessionScreen(name: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> { return this.capturePaneScreen(name, opts, true); }
 
-  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }, literalSessionName = false): Promise<string | null> {
+  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean; alternate?: boolean }, literalSessionName = false): Promise<string | null> {
     const target = literalSessionName ? `=${paneId}:` : exactTarget(paneId);
     const flags = [
+      // -a: the screen that isn't showing; while a program is on the alternate screen, the main screen saved behind it.
+      ...(opts?.alternate ? ["-a"] : []),
       ...(opts?.escapeSequences ? ["-e"] : []),
       ...(opts?.joinWrappedLines ? ["-J"] : []),
     ];
@@ -4074,14 +4109,38 @@ export class TmuxAdapter {
     try {
       const argv = ["tmux", "display-message", "-p", "-t", exact, CURSOR_FORMAT], legacy = `tmux display-message -p -t ${shellQuote(exact)} "${CURSOR_FORMAT}"`;
       const output = literalSessionName ? await this.runNamedSession(argv, paneId, legacy, true) : await this.run(argv, legacy);
-      const [xRaw, yRaw, widthRaw, heightRaw] = output.trim().split(TMUX_FIELD_SEPARATOR);
+      const [xRaw, yRaw, widthRaw, heightRaw, modeRaw] = output.trim().split(TMUX_FIELD_SEPARATOR);
       const x = Number.parseInt(xRaw ?? "", 10);
       const y = Number.parseInt(yRaw ?? "", 10);
       const width = Number.parseInt(widthRaw ?? "", 10);
       const height = Number.parseInt(heightRaw ?? "", 10);
       if (![x, y, width, height].every(Number.isFinite)) return null;
       if (x < 0 || y < 0 || width < 1 || height < 1) return null;
-      return { x, y, width, height };
+      return { x, y, width, height, ...(modeRaw === "1" ? { inMode: true } : {}) };
+    } catch {
+      return null;
+    }
+  }
+
+  /** The terminal state a capture doesn't carry (TmuxScreenState). Null when unavailable or unreadable, so a bad read seeds as before. */
+  async getPaneScreenState(paneId: string): Promise<TmuxScreenState | null> {
+    const exact = exactTarget(paneId);
+    try {
+      const output = await this.run(["tmux", "display-message", "-p", "-t", exact, SCREEN_STATE_FORMAT],
+        `tmux display-message -p -t ${shellQuote(exact)} "${SCREEN_STATE_FORMAT}"`);
+      const [cursor, alt, altX, altY, upper, lower, origin, wrap, insert] = output.trim().split(TMUX_FIELD_SEPARATOR);
+      const n = (v: string | undefined) => (/^\d+$/.test(v ?? "") ? Number(v) : NaN);
+      const top = n(upper), bottom = n(lower);
+      if (!Number.isFinite(top) || !Number.isFinite(bottom) || bottom < top) return null;
+      const x = n(altX), y = n(altY);
+      return {
+        hidden: cursor === "0",
+        alternate: alt === "1" ? { x: Number.isFinite(x) ? x : 0, y: Number.isFinite(y) ? y : 0 } : null,
+        region: { top, bottom },
+        origin: origin === "1",
+        wrap: wrap !== "0",
+        insert: insert === "1",
+      };
     } catch {
       return null;
     }
@@ -4280,6 +4339,27 @@ export class TmuxAdapter {
     } catch (err) {
       if (isNoServerError(err) || isTmuxTransportAbsentError(err)) return [];
       throw err;
+    }
+  }
+
+  /** The session's clients as sizing sees them: name, whether it has focus (tmux's own flag; a client counts as focused until a
+   *  focus event says otherwise), its last activity (seconds), its size, and whether it's a control-mode, read-only or ignore-size client,
+   *  none of which sizes a window. Null when tmux can't be read. */
+  async listSizingClients(session: string): Promise<Array<{ name: string; focused: boolean; activity: number; created: number; focusEvents: boolean; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }> | null> {
+    const exact = exactTarget(session);
+    const S = TMUX_FIELD_SEPARATOR;
+    const format = `#{client_name}${S}#{client_flags}${S}#{client_activity}${S}#{client_width}${S}#{client_height}${S}#{client_control_mode}${S}#{client_readonly}${S}#{client_created}${S}#{focus-events}`;
+    try {
+      const output = await this.run(["tmux", "list-clients", "-t", exact, "-F", format], `tmux list-clients -t ${shellQuote(exact)} -F "${format}"`);
+      return output.split("\n").filter(Boolean).flatMap((line) => {
+        const [name, flags = "", activity, width, height, control, readonly, created, focusEvents] = line.split(S);
+        const f = flags.split(",");
+        const n = (v: string | undefined) => Number(v);
+        return name ? [{ name, focused: f.includes("focused"), activity: n(activity) || 0, created: n(created) || 0, focusEvents: focusEvents === "on" || focusEvents === "1", width: n(width) || 0, height: n(height) || 0,
+          control: control === "1" || f.includes("control-mode"), readonly: readonly === "1" || f.includes("read-only"), ignoreSize: f.includes("ignore-size") }] : [];
+      });
+    } catch (err) {
+      return isServerMissingError(err) || isSessionAbsenceError(tmuxReportedError(err)) ? [] : null;
     }
   }
 

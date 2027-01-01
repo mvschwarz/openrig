@@ -2992,6 +2992,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       () => deps.proofSourceWatch?.observation().state === "watching") : null;
     deps.terminalService = new TerminalService({
       eventBus,
+      unpinTileWindow: async (session) => (await import("./domain/terminal/tile-attach.js")).unpinTileWindow(tmuxAdapter, session),
       resolveProvider: (name) => providerMap[name] ?? null,
       resolveSessionProvider: (name, session) => name === "herdr" ? herdrSessionProvider(session) : null,
       resolveHerdrAppProvider,

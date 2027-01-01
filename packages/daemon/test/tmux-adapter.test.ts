@@ -712,7 +712,18 @@ describe("TmuxAdapter", () => {
       ]);
     });
 
-    it.each([{ keys: ["C-c", "Enter"] }, { keys: ["Enter", "Enter"] }, { keys: ["C-c"] }])("other key lists keep the refusal ($keys)", async ({ keys }) => {
+    it.each(["1", "7", "0", "a", "Y", " ", "é"])("a lone character %j (a keystroke) reaches the pane as itself through the unbracketed paste", async (key) => {
+      const tmux = readOnlyTmux();
+      expect(await new TmuxAdapter(tmux.exec, tmux.files).sendKeys("dev@rig", [key])).toEqual({ ok: true });
+      expect(tmux.writeFile).toHaveBeenCalledWith("/tmp/cr.txt", key, { mode: 0o600, flag: "wx" });
+      expect(tmux.cmds()).toEqual([
+        `tmux send-keys -t 'dev@rig' '${key}'`,
+        "tmux load-buffer -b 'cr' '/tmp/cr.txt'",
+        "tmux paste-buffer -t 'dev@rig' -b 'cr' -d -r",
+      ]);
+    });
+
+    it.each([{ keys: ["C-c", "Enter"] }, { keys: ["Enter", "Enter"] }, { keys: ["C-c"] }, { keys: ["12"] }, { keys: ["1", "2"] }])("other key lists keep the refusal ($keys)", async ({ keys }) => {
       const tmux = readOnlyTmux();
       expect(await new TmuxAdapter(tmux.exec, tmux.files).sendKeys("dev@rig", keys))
         .toMatchObject({ ok: false, message: expect.stringContaining("client is read-only") });
@@ -1465,16 +1476,21 @@ describe("TmuxAdapter", () => {
 
   describe("getPaneCursorPosition", () => {
     const EXPECTED_CMD =
-      `tmux display-message -p -t '%0' "#{cursor_x}|#{cursor_y}|#{pane_width}|#{pane_height}"`;
+      `tmux display-message -p -t '%0' "#{cursor_x}|#{cursor_y}|#{pane_width}|#{pane_height}|#{pane_in_mode}"`;
 
     it("constructs the printable-delimited display-message command and parses {x,y,width,height}", async () => {
-      const exec = vi.fn<ExecFn>().mockResolvedValue("4|7|120|40\n");
+      const exec = vi.fn<ExecFn>().mockResolvedValue("4|7|120|40|0\n");
       const adapter = new TmuxAdapter(exec);
 
       const pos = await adapter.getPaneCursorPosition("%0");
 
       expect(exec.mock.calls[0]![0]).toBe(EXPECTED_CMD);
       expect(pos).toEqual({ x: 4, y: 7, width: 120, height: 40 });
+    });
+
+    it("says when the pane is in a mode (copy mode), where keys work the mode", async () => {
+      const adapter = new TmuxAdapter(mockExec({ "display-message": { stdout: "4|7|120|40|1\n" } }));
+      expect(await adapter.getPaneCursorPosition("%0")).toEqual({ x: 4, y: 7, width: 120, height: 40, inMode: true });
     });
 
     it("accepts a zero cursor origin (x=0,y=0 valid)", async () => {

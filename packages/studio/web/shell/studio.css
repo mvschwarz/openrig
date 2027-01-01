@@ -158,7 +158,9 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 .st2{min-height:36px;padding:0 12px;font-size:14px;line-height:24px;color:var(--dim);box-shadow:inset 0 -2px 0 transparent;white-space:nowrap;flex:none}
 .st2[aria-selected="true"]{color:var(--ink);box-shadow:inset 0 -2px 0 var(--ink)}
 .bigterm{margin:20px 28px 24px;border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);background:var(--term);font:400 13px/20px var(--mono);color:var(--term-ink);padding:16px 20px;white-space:pre-wrap;min-height:360px;display:flex;flex-direction:column}
-.bigterm .tv{overflow:auto;white-space:normal;line-height:normal}
+/* isolation: xterm's own layers (its link layer and canvases, z-index up to 11) stay inside the screen, so what's drawn over it (Back to
+   live, Watching, the disconnected notice) takes clicks; under WebGL the link layer sat over Back to live and a click did nothing. */
+.bigterm .tv{overflow:auto;white-space:normal;line-height:normal;isolation:isolate}
 .bigterm .herdr a{font-weight:400;font-size:14px;line-height:24px}   /* the same weight as Watch/Type beside it */   /* xterm sizes itself to the agent's pane; past the smallest font it scrolls sideways */
 .bigterm .in{margin-top:auto;display:flex;gap:8px;align-items:center;padding-top:12px;box-shadow:inset 0 1px 0 #262822}
 
@@ -358,6 +360,9 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 .vside .sidehead .lab{color:var(--muted)}
 .vside .sidehead + .tree > .tg:first-child{padding-top:8px}
 .vmain{position:relative}
+/* The main panel takes focus after each navigation (app.mjs) so a screen reader starts at the new page; it is a landing spot, not a control,
+   so no ring. After a choice in iOS's picker (Switch agent) Safari counted that focus as keyboard focus and drew the ring down both edges. */
+.vmain:focus,.vmain:focus-visible{outline:none}
 .vmain.colpad{padding-left:28px}
 .colopen{position:absolute;left:4px;top:12px;z-index:2}
 
@@ -534,6 +539,15 @@ details.orig pre{white-space:pre-wrap;font-size:12px}
 /* The Watch hint (web/places/agents/watch-hint.mjs): inside the terminal box, over its foot, never covering the whole screen. */
 .twatch{position:absolute;left:12px;right:12px;bottom:12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:8px 12px;border-radius:var(--r8);background:var(--raised);box-shadow:inset 0 0 0 1px var(--edge),0 4px 16px rgba(0,0,0,.35);font-size:14px;line-height:20px}
 .twatch[hidden]{display:none}
+/* Looking back (#tback): a touch or a click on the card's words reaches the terminal under it, so a swipe that starts on the card still scrolls
+   (on a phone the card can cover much of the box); only its Back to live button takes them. */
+#tback{pointer-events:none}
+#tback .or-btn{pointer-events:auto}
+.tfind{justify-content:flex-start;flex-wrap:nowrap}
+.tfind input{flex:1 1 auto;min-width:0;font-size:16px;font-family:var(--or-sans)}
+.tfind [data-tfind-count]{flex:none;white-space:nowrap}
+.tfind [data-tfind-count]:empty{display:none}
+.tfind > .row{flex:none;flex-wrap:nowrap}
 
 /* ---- The one Studio shell (Studio lives in the <openrig-shell>). The shell is a page-flow frame; Studio is an app
    whose views (terminals, the Agents wall, conversations) fill the window, so the frame is fitted to the viewport through its parts and the
@@ -609,7 +623,6 @@ openrig-shell[narrow] .v2-page{padding:var(--or-space-4)}
 .v2-kicker{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 /* "Needs a look" is a section head like any other (the grammar: one shape), its name in the waiting colour. */
 .v2-kicker.v2-look{color:var(--or-wait);font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
-.v2-kicker.v2-look > span{margin-left:var(--or-space-2);color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 .v2-title{display:flex;align-items:center;gap:8px;margin:0;color:var(--or-text);font:500 var(--or-title-size)/var(--or-title-lh) var(--or-sans)}
 .v2-title .or-tree-icon{width:auto;margin:0}
 .v2-title .or-tree-icon > svg{width:18px;height:18px}
@@ -667,6 +680,18 @@ openrig-shell:not([narrow]) .v2-phone-only{display:none}
 openrig-shell[narrow] .v2-desk-only{display:none}
 openrig-shell[narrow] .v2-drill{display:flex}
 openrig-shell[narrow] .v2-drill .or-tree-row{height:44px}
+openrig-shell[narrow] .v2-mainfind{display:flex;width:100%}   /* the main view's search: the whole width of a phone */
+openrig-shell[narrow] .v2-mainfind input{min-height:44px}
+/* All agents on a phone: the Locations fold into one row the height of the others, and the state chips keep to one line (swiped sideways, the
+   empty ones left out), so the first agents show without scrolling. */
+openrig-shell[narrow] .v2-places > summary{min-height:44px;padding:0;border-bottom:1px solid var(--or-row-line)}
+.v2-places > summary > .or-tree-count{color:var(--or-muted);font-weight:400}
+.v2-places.or-disclosure > :not(summary){margin-left:0}
+openrig-shell[narrow] .v2-chips{flex-wrap:nowrap;overflow-x:auto;margin-inline:-16px;padding:2px 16px;scrollbar-width:none}
+openrig-shell[narrow] .v2-chips::-webkit-scrollbar{display:none}
+openrig-shell[narrow] .v2-chips > .or-chip{flex:none}
+openrig-shell[narrow] .v2-chips > .v2-chip-zero{display:none}
+openrig-shell[narrow] .v2-chips > .or-chip[aria-pressed="true"]{position:sticky;left:0;right:0;z-index:1}   /* the picked one stays in sight however far the line is swiped */
 .v2-drill .v2-chev{display:inline-flex;margin-left:8px;color:var(--or-placeholder)}
 openrig-shell[narrow] .v2-page{padding:12px 16px 24px}
 openrig-shell[narrow] .v2-table :is(.v2-where,.v2-doing,.v2-pod){display:none}
@@ -680,7 +705,6 @@ openrig-shell[narrow] .v2-table .v2-state{white-space:normal}
    .or-card.urgent, .or-ref, .or-search, .or-btn); this is the page's own layout, and the messages and composer the kit doesn't have yet. ---- */
 .vmain .agentview.v2a{display:flex;flex-direction:column;flex:1;min-height:0}
 .v2a-head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px 16px;padding:4px 28px 8px}
-openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:none}
 .v2a-headtext{min-width:0;flex:1 1 360px;display:flex;flex-direction:column;gap:4px}
 .v2a-crumbs{margin-bottom:4px}
 .v2a-title{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0;color:var(--or-text);font:600 var(--or-title-size)/var(--or-title-lh) var(--or-sans);letter-spacing:var(--or-title-track)}
@@ -772,11 +796,19 @@ mark[data-hit]{background:color-mix(in srgb,currentColor 18%,transparent);color:
 .v2a-termbar{gap:12px;margin-bottom:12px}
 .v2a-live{display:inline-flex;align-items:center;gap:8px;min-width:0;color:var(--or-muted);font-family:var(--or-sans);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}   /* sentence case */
 .v2a-seg{flex:none}
+.v2a-livewrap{flex:1 1 auto;min-width:0;gap:8px}
+.v2a-tsize-pop{position:absolute;top:calc(100% + 4px);left:0;z-index:20;display:flex;flex-wrap:wrap;gap:6px;width:max-content;max-width:min(320px,80vw);padding:8px;border:1px solid var(--or-line);border-radius:var(--or-radius,8px);background:var(--or-raised)}
+.v2a-tsize-pop[hidden]{display:none}
+.v2a-tsize-pop p{flex-basis:100%;margin:0;white-space:normal}
 /* The working folder keeps its case (mono, the text colour) and gives way first; "started …" in the sans line. */
 .v2a-livedir{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--or-text);font-family:var(--or-mono)}
 .v2a-livestart{flex:none;font-family:var(--or-sans);letter-spacing:0;text-transform:none}
 .v2a-term .in .v2a-watching{color:var(--or-muted);font-family:var(--or-sans)}
 .v2a-term .in .v2a-typing{color:var(--or-signal);font-family:var(--or-sans)}
+/* Who holds the size, in the page's own type, not the terminal's; on a phone it wraps under "You're typing…" rather than squeezing it. */
+.v2a-term .in{flex-wrap:wrap;row-gap:2px}
+.v2a-term .in .v2a-fit{color:var(--or-muted);font-family:var(--or-sans)}
+.v2a-term .v2a-compose textarea{font-family:var(--or-sans)}
 /* Work: the summary and In flight | Needs you | Done on one row; the notice; the table. */
 .v2a-workhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}
 .v2a-sum{margin:0;color:var(--or-muted)}
@@ -825,9 +857,20 @@ mark[data-hit]{background:color-mix(in srgb,currentColor 18%,transparent);color:
 .v2a-aboutacts{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
 .v2a-remove{margin-left:16px}
 .v2a-confirm{margin:0;max-width:560px}
-/* Phone: "‹ Agents › rig › pod", the name, then the chip with "<App> · <location>"; the tabs scroll; no header actions. */
+/* Phone: "‹ Agents" and Switch agent (phone-nav.mjs), "rig › pod", the name, then the chip with "<App> · <location>"; the tabs scroll; no header
+   actions. The row is the phone's way back and across (no sidebar), so a short page keeps it (data-short below hides only the crumbs): a
+   44px tap target each, the select over its own words so the phone's picker opens from a tap anywhere on them. */
 .v2a-break{flex-basis:100%;height:0}
 openrig-shell[narrow] .v2a-desk-only{display:none}
+openrig-shell[narrow] .v2a-crumbs li.v2a-desk-only + li::before{content:none}   /* the location is the computer's; the rig leads here */
+.v2a-phonenav{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:-8px -8px -4px}
+.v2a-up{display:inline-flex;align-items:center;gap:6px;min-width:44px;min-height:44px;padding:0 8px;border-radius:var(--or-radius-control);color:var(--or-text);text-decoration:none;font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.v2a-up > span{font-size:var(--or-agent-title-size);line-height:1;margin-top:-2px}
+.v2a-switch{position:relative;display:inline-flex;align-items:center;min-width:44px;min-height:44px;padding:0 8px;border-radius:var(--or-radius-control);color:var(--or-text-2);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.v2a-switchface{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.v2a-switch select{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;font-size:var(--or-list-title-size);cursor:pointer;-webkit-appearance:none;appearance:none}   /* 16px: iOS zooms into a smaller field */
+.v2a-switch:hover{color:var(--or-text)}
+.v2a-up:focus-visible,.v2a-switch:has(select:focus-visible){outline:var(--or-focus);outline-offset:-2px}
 openrig-shell[narrow] .v2a-head{padding:12px 16px 4px}
 openrig-shell[narrow] .v2a-title{font-size:var(--or-subhead-size);line-height:var(--or-subhead-lh);gap:6px 8px}
 openrig-shell[narrow] :is(.v2a-sub,.v2a-now,.v2a-actions){display:none}
@@ -849,6 +892,34 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
 .agentview.v2a[data-short] .v2a-term{margin:8px 16px;padding:8px 12px;min-height:0}
 .agentview.v2a[data-short] .v2a-termbar{margin-bottom:4px}
 .agentview.v2a[data-short] .v2a-term .in{padding-top:4px}
+/* Short (a phone on its side, a low window): "You're typing…" goes (Type says it), so who holds the size and the composer keep one row each. */
+.agentview.v2a[data-short] .v2a-term .in .v2a-typing{display:none}
+/* A phone on its side: Pop out, Herdr and Pin step aside too (a sign-in line stays), so the terminal gets the rows. */
+@media (pointer: coarse){ .agentview.v2a[data-short] :is(.v2a-acts,.v2a-pin){display:none} }
+/* And with the keyboard down, in Type and in Watch alike (a phone on its side is short and coarse): the terminal takes the screen, as it does
+   with the keyboard up ([data-kbfit]), so the agent gets rows to read rather than a sliver (Watch had 38-62 px under the header and
+   tabs). Watch/Type stays; turning the phone upright, or Done in the top corner ([data-unfull], term-full.mjs), gives the page back. The
+   path line and Open all terminals step aside. Done fades after a few seconds ([data-faded]) and comes back on a tap near the top. */
+.v2a-full-done{display:none}
+@media (pointer: coarse) and (max-height: 520px){
+  :root .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]){position:fixed;inset:0;z-index:40;margin:0;padding:6px 8px;min-height:0;border-radius:0;box-shadow:none}
+  .agentview.v2a .v2a-term:not([data-unfull]) :is(.v2a-live,.herdr){display:none}
+  .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]) > .v2a-full-done{display:inline-flex;position:absolute;top:6px;right:8px;z-index:2;transition:opacity .3s}
+  .agentview.v2a .v2a-full-done[data-faded]{opacity:0;pointer-events:none}
+}
+/* A phone upright, in Type with the keyboard down: the terminal takes the screen too (it had 49 px under the header, the bars, the
+   composer and the bottom navigation at 393x659). Done and Watch give the page back. Watch upright keeps the page, with the terminal at
+   least ~60% of the screen tall (it had 123 px), and the page (.vmain) scrolls so the header and tabs scroll away above it. */
+@media (pointer: coarse) and (max-width: 520px) and (min-height: 521px){
+  :root .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not(:has(.v2a-typing)){min-height:max(320px,60dvh)!important}
+  /* ...and the body below the tabs doesn't scroll on its own there (it did, so the header and tabs stayed pinned and the terminal's top
+     slid under them, clipping Open all terminals): it grows, and the page scrolls the header and tabs away with it. */
+  .agentview.v2a:has(.bigterm.v2a-term:not([data-kbfit]) #tl.v2a-watching) .v2a-body{flex:none;overflow:visible}
+  :root .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]):has(.v2a-typing){position:fixed;inset:0;z-index:40;margin:0;padding:6px 8px;min-height:0;border-radius:0;box-shadow:none}
+  .agentview.v2a .v2a-term:not([data-unfull]):has(.v2a-typing) :is(.v2a-live,.herdr){display:none}
+  .agentview.v2a .bigterm.v2a-term:not([data-kbfit]):not([data-unfull]):has(.v2a-typing) > .v2a-full-done{display:inline-flex;position:absolute;top:6px;right:8px;z-index:2;transition:opacity .3s}
+  .agentview.v2a .v2a-full-done[data-faded]{opacity:0;pointer-events:none}
+}
 /* A short page's Conversation scrolls with the page (.vmain): scrolled on its own, it got only what the header, tabs and composer left,
    three lines at 200% zoom and none at 400%. index.mjs scrollViewport finds which box scrolls. */
 .agentview.v2a[data-short]:has(.conv-b),.agentview.v2a[data-short] :is(.v2a-body:has(.conv-b),.conv-b){flex:1 0 auto;overflow:visible}
@@ -1072,7 +1143,7 @@ openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
 .ad-card .sub{margin:0;color:var(--or-text-2)}
 .ad-ic{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;margin-bottom:6px;border-radius:var(--or-radius-card,8px);background:var(--or-bg);box-shadow:inset 0 0 0 1px var(--or-line);color:var(--or-text)}
 .ad-act{margin-top:auto;padding-top:var(--or-space-3);color:var(--or-signal);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
-.ad-act .or-wait{margin:0}
+.ad-act .or-wait{margin:0;padding:0;min-height:0;height:var(--or-meta-lh)}   /* one line tall, as the words it becomes: the cards jumped when the check ended */
 .ad-act .or-wait-long{display:none}   /* the card has room for one line: the 15 s line would spill out of it (the moving mark still says it's checking) */
 .ad-dis{background:none;box-shadow:inset 0 0 0 1px var(--or-line);cursor:default}
 .ad-dis b,.ad-dis .ad-ic{color:var(--or-muted)}
@@ -1081,6 +1152,9 @@ openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
 /* Narrow (a laptop's pane): one card a row, laid across: icon, name over its line, the action at the end. */
 @container ad (max-width: 720px){ .ad-cards{grid-template-columns:minmax(0,1fr)} .ad-card{display:grid;grid-template-columns:36px minmax(0,1fr) auto;grid-template-areas:"ic name act" "ic what act";column-gap:var(--or-space-3);row-gap:2px;align-items:center}
   .ad-card .ad-ic{grid-area:ic;margin:0} .ad-card > b,.ad-card > a.or-row-link{grid-area:name} .ad-card .sub{grid-area:what} .ad-card .ad-act{grid-area:act;margin:0;padding:0;text-align:right;white-space:nowrap} }
+/* A phone: the action goes under the words, which it squeezed to two or three a line. */
+@container ad (max-width: 480px){ .ad-card{grid-template-columns:36px minmax(0,1fr);grid-template-areas:"ic name" "ic what" "ic act";align-items:start}
+  .ad-card .ad-act{margin-top:6px;text-align:left;white-space:normal} }
 @media (prefers-reduced-motion: reduce){ .ad-card{transition:none} }
 /* The shell's waiting mark beside a slow page or sidebar (app.mjs untilDrawn): the kit's mark, placed where the page will draw. */
 .shell-wait{padding-top:var(--or-space-6)}
@@ -1183,6 +1257,27 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 openrig-shell[narrow] .v2a-chint{display:none}
 .v2a-cbar > .or-btn{flex:none}   /* the request's words keep one line; the line beside them wraps */
 @media (prefers-reduced-motion: reduce){ .v2a-composer .box.v2a-cbox{transition:none} }
+
+/* Type on a phone: the keys its keyboard lacks (term-keys.mjs), under the footer. Shown on a touch screen, and anywhere while the phone
+   keyboard is up, when it rides on top of the keyboard (--v2a-kb: the keyboard's height, from the visual viewport). Every key in view: on a
+   phone they wrap to two rows (one sideways-scrolling row hid the menu's digits past the edge). */
+.v2a-keys{display:none;flex-wrap:wrap;gap:4px;padding-top:8px}
+/* Only while the phone keyboard is up ([data-kb], or inside a fitted terminal): with it down the row would sit in the terminal's own box and
+   cover its last lines. Tapping the terminal brings the keyboard, and the row with it. */
+.v2a-keys[data-kb]{display:flex;position:fixed;left:0;right:0;bottom:var(--v2a-kb,0px);z-index:40;padding:6px 8px;background:var(--or-panel);box-shadow:inset 0 1px 0 var(--or-line)}
+/* Type on a phone with its keyboard up (term-keys.mjs fitToKeyboard): the whole terminal takes the part of the screen still in view
+   (--v2a-kbtop, --v2a-kbh), the key row at its foot, so the keyboard and the row never cover its bottom lines (where a menu is). Its box
+   gets shorter and the terminal's own fit keeps the cursor's row in view. After the phone and short-page frame rules, and above them. */
+:root .bigterm.v2a-term[data-kbfit]{position:fixed;left:0;right:0;top:var(--v2a-kbtop,0px);height:var(--v2a-kbh,100%);z-index:40;margin:0;padding:6px 8px;min-height:0;border-radius:0;box-shadow:none}
+.v2a-term[data-kbfit] .v2a-termbar{margin-bottom:4px}
+.v2a-term[data-kbfit] .in{padding-top:4px}
+.v2a-term[data-kbfit] .v2a-keys{display:flex;position:static;padding:6px 0 0;background:none;box-shadow:none}
+/* A phone on its side leaves ~175-190 px above the keyboard: the bar and the footer took it all and the terminal got one row or none, menu
+   and all. There, while the keyboard is up, they step aside (they're back when it goes down); the terminal, the keys and the composer stay. */
+@media (max-height: 500px){ .v2a-term[data-kbfit] :is(.v2a-termbar,.in){display:none} }
+/* And while the person types in the terminal itself (its own input has the focus), the composer steps aside too, so the terminal gets its
+   rows. It's back as soon as the focus leaves the terminal (the keyboard goes down, or Watch). */
+@media (max-height: 500px){ .v2a-term[data-kbfit]:has(#tv:focus-within) :is(.v2a-compose,#tcsaid){display:none} }
 /* "Agent: <name> · Change": the part gives way before the app's title does; a long name is cut with "…"; Change never is */
 .ap-agentwrap{flex:0 1 auto;min-width:0}
 .ap-agent{display:inline-flex;gap:4px;min-width:0;max-width:100%}

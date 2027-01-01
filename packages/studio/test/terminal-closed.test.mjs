@@ -60,7 +60,7 @@ test("Reconnect opens a NEW socket; what was typed while down never reaches it; 
   assert.equal(all.length, 2, "a new socket");
   term.type("x");   // typed while the new one connects: kept for it
   all[1].open(); term.type("y");
-  assert.deepEqual(all[1].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "x" }, { type: "text", text: "y" }], "nothing from while it was down");
+  assert.deepEqual(all[1].sent.map((x) => JSON.parse(x)), [{ type: "keys", keys: ["x"] }, { type: "keys", keys: ["y"] }], "nothing from while it was down");
   // The new socket's old twin can't move the state any more.
   all[0].onclose?.({ code: 1006, reason: "" });
   assert.equal(c.state, "open");
@@ -92,7 +92,7 @@ test("what was kept while connecting is dropped, and counted, if that socket nev
   assert.deepEqual(s2.all[0].sent, [], "nothing of it, not the start of the line and not its Enter");
   assert.equal(st2.at(-1)[0], "open"); assert.ok(st2.at(-1)[1]?.dropped > 0, "the page can say it wasn't sent");
   t2.type("x");
-  assert.deepEqual(s2.all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "x" }], "typing after the open goes as usual");
+  assert.deepEqual(s2.all[0].sent.map((x) => JSON.parse(x)), [{ type: "keys", keys: ["x"] }], "typing after the open goes as usual (a typed character as a key)");
 });
 
 test("the terminal's own Device Attributes replies (ESC[?1;2c) are never sent as typing, alone or inside other input", () => {
@@ -125,12 +125,12 @@ test("the agents page uses it: no keystroke sent on readyState alone, the overla
 });
 
 test("CodeRabbit on #5770: what's typed while connecting stays within Core's 32 frames before attach; a refused flush says it was lost", () => {
-  // 33 one-character events: one text frame, never 33 (Core closes past 32 with 1009).
+  // 33 one-character events: one frame of 33 keys (a typed character goes as a key), never 33 frames (Core closes past 32 with 1009).
   const t = fakeTerm(), s = fakeSockets(), st = [];
   termConnection({ connect: s.connect, term: t, typing: true, onState: (x, i) => st.push([x, i]) });
   for (let i = 0; i < 33; i++) t.type("a");
   s.all[0].open();
-  assert.deepEqual(s.all[0].sent.map((x) => JSON.parse(x)), [{ type: "text", text: "a".repeat(33) }]);
+  assert.deepEqual(s.all[0].sent.map((x) => JSON.parse(x)), [{ type: "keys", keys: Array(33).fill("a") }]);
   // Keys stay their own frames, so 32 of them are kept, and a 33rd frame drops the attempt's typing, counted (never part of a line).
   const t2 = fakeTerm(), s2 = fakeSockets(), st2 = [];
   termConnection({ connect: s2.connect, term: t2, typing: true, onState: (x, i) => st2.push([x, i]) });
@@ -166,4 +166,14 @@ test("CodeRabbit on #5770, second round: a 1011 before any output, after typing 
   assert.equal(st3.at(-1)[1].unsure, undefined);
   const page = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   assert.match(page, /info\?\.dropped \? ` \$\{TERM_DOWN\.unsent\}` : info\?\.unsure \? ` \$\{TERM_DOWN\.unsure\}` : ""/, "the page says which");
+});
+
+test("characters typed one key at a time while it connects are kept as one frame, so a line doesn't run past Core's frame limit", () => {
+  const term = fakeTerm(), { all, connect } = fakeSockets();
+  termConnection({ connect, term, typing: true, onState: () => {} });
+  for (const ch of "a line typed key by key, longer than thirty-two keys") term.type(ch);
+  term.type("\r");
+  all[0].open();
+  const sent = all[0].sent.map((x) => JSON.parse(x));
+  assert.deepEqual(sent, [{ type: "keys", keys: [..."a line typed key by key, longer than thirty-two keys"] }, { type: "keys", keys: ["Enter"] }]);
 });

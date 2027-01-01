@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { createHost, paneGeometry, loadConfig } from "../server/host.mjs";
-import { FALLBACK_GEOMETRY, geometryOf, fitFontSize, fitTerminal, TERM_THEME, ANSI_KEYS, FONT_MIN, FONT_MAX, FONT_READABLE } from "../web/places/agents/term-fit.mjs";
+import { FALLBACK_GEOMETRY, geometryOf, fitFontSize, fitTerminal, scrollToKeep, TERM_THEME, ANSI_KEYS, FONT_MIN, FONT_MAX, FONT_READABLE } from "../web/places/agents/term-fit.mjs";
 
 test("the font fills the width at the pane's columns, to a quarter pixel, within the readable range", () => {
   assert.equal(fitFontSize({ width: 900, cols: 90, ratio: 0.6 }), 16.5);          // 900 / (90 * 0.6) = 16.67
@@ -24,6 +24,36 @@ test("the font fills the width at the pane's columns, to a quarter pixel, within
   assert.deepEqual(fitTerminal({ width: 1000, cols: 100, ratio: 0.6 }), { font: 16.5, bottom: false });                                        // height unknown
   // Never wider than the box at the chosen size (below the clamp).
   for (const [w, c] of [[640, 100], [1000, 120], [777, 91]]) { const f = fitFontSize({ width: w, cols: c, ratio: 0.6 }); if (f > FONT_MIN) assert.ok(f * 0.6 * c <= w, `${w}/${c}`); }
+});
+
+test("a screen taller than its box keeps the cursor's row in view, and the text below it when that fits (a menu's last line)", () => {
+  // The phone case: a 24-row pane at the 9 px floor draws 24 x 11 = 264 px in a 198 px box. Claude Code parks its cursor on the chosen
+  // option (row 19); "Esc to cancel" is the last row (23). Keeping only the cursor and two rows cut that line off.
+  for (const rowH of [10, 11, 32 / 3]) {
+    const boxH = 198, screen = 24 * rowH, top = scrollToKeep({ cursor: 19, lastText: 23, rowH, boxH, maxScroll: screen - boxH });
+    assert.ok(top + boxH >= 24 * rowH - 0.01, `row ${rowH}: the last row's bottom ${24 * rowH} is inside ${top}-${top + boxH}`);
+    assert.ok(top <= 19 * rowH, `row ${rowH}: the cursor's row is still in view`);
+  }
+  // Nothing below the cursor's next two rows: as before, the cursor's row and the two after it.
+  assert.equal(scrollToKeep({ cursor: 4, lastText: -1, rowH: 10, boxH: 100, maxScroll: 390 }), 0);
+  assert.equal(scrollToKeep({ cursor: 20, lastText: 21, rowH: 10, boxH: 100, maxScroll: 390 }), 130);   // (20 + 3) * 10 - 100
+  // Text far below a cursor near the top: the cursor's row wins (never scrolled past its top), with as much below it as fits.
+  assert.equal(scrollToKeep({ cursor: 2, lastText: 39, rowH: 10, boxH: 100, maxScroll: 300 }), 20);
+  // Never past the end, never negative, nothing measured: the top.
+  assert.equal(scrollToKeep({ cursor: 39, lastText: -1, rowH: 10, boxH: 100, maxScroll: 300 }), 300);
+  assert.equal(scrollToKeep({ cursor: 0, lastText: 5, rowH: 10, boxH: 300, maxScroll: 100 }), 0);
+  assert.equal(scrollToKeep({ cursor: 5, lastText: 9, rowH: 0, boxH: 100, maxScroll: 100 }), 0);
+});
+
+test("the box scrolls to a whole row where it can, so the top row isn't cut by its edge (a 900x700 window showed a sliced top row)", () => {
+  // The cursor's row and two more want 91 px of scroll; the next whole row (102) keeps them all in view and the top row whole.
+  assert.equal(scrollToKeep({ cursor: 20, lastText: -1, rowH: 17, boxH: 300, maxScroll: 500 }), 102);
+  // The box can't scroll that far: the row above (85), since the cursor's row still fits whole.
+  assert.equal(scrollToKeep({ cursor: 20, lastText: -1, rowH: 17, boxH: 300, maxScroll: 95 }), 85);
+  // Text below the cursor that a whole row would cut off: as before (the phone's "Esc to cancel" rule wins over a whole top row).
+  const t = scrollToKeep({ cursor: 19, lastText: 23, rowH: 11.3, boxH: 198, maxScroll: 24 * 11.3 - 198 });
+  assert.ok(Math.abs(t / 11.3 - Math.round(t / 11.3)) > 0.01, "a fractional scroll (not a whole row) is what reaches the snap");
+  assert.ok(Math.abs(t - (24 * 11.3 - 198)) < 1e-9 && t + 198 >= 24 * 11.3 - 1e-9, "and the last text row stays in view");
 });
 
 test("a reported pane size is used only when it's a plausible terminal; otherwise Core's canonical 90x27", () => {

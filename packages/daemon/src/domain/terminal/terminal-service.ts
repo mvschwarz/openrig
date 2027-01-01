@@ -1,5 +1,5 @@
 import type { ScopeViewError } from "./scope-task-terminal-view.js";
-import { pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
+import { tileAttachArgv } from "./tile-attach.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { parseTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, tmuxViewerCloseArgs, TMUX_VIEWER_OPTION_SNAPSHOT, TMUX_VIEWER_KEPT } from "./tmux-viewer-guard.js";
 import type { ViewerKey, ViewerResult } from "./herdr-viewer.js";
@@ -224,6 +224,8 @@ export interface CloseAllResult {
 export type BulkSeatRow = LiveSeatRow & { host?: string | null };
 
 export interface TerminalServiceDeps {
+  /** A window an earlier release's Herdr tile left pinned gets its own sizing back (tile-attach.ts unpinTileWindow), by tmux session. */
+  unpinTileWindow?(tmuxSession: string): Promise<unknown>;
   eventBus?: Pick<EventBus, "subscribe">;
   followingStatePath?: string;
   /** Resolve a provider name to its adapter, or null for an unknown name. */
@@ -402,6 +404,19 @@ export class TerminalService {
   private readonly rigViewers: RigViewerLedger;
 
   private unsubscribeScope?: () => void;
+  /** A window an earlier release's Herdr tile left pinned (manual, with nobody holding it) gets its own sizing back, for each writable
+   *  seat in a view that opens: before its tiles open, and again after, since an old tile still running its pinned command (Herdr
+   *  replays a tile's command on a restart) pins the window again before it's replaced. Idempotent: it acts only on the old record. */
+  private async releaseTilePins(composed: ComposedView): Promise<void> {
+    if (!this.deps.unpinTileWindow) return;
+    const sessions = new Set<string>();
+    for (const pane of composed.opened) {
+      const argv = pane.attachArgv;
+      if (!pane.readOnly && argv?.[3] === "openrig-tile" && argv[4]) sessions.add(argv[4]);
+    }
+    await Promise.all([...sessions].map((session) => this.deps.unpinTileWindow!(session).catch(() => {})));
+  }
+
   constructor(private readonly deps: TerminalServiceDeps) {
     this.rigViewers = new RigViewerLedger(deps.rigViewersDir);
     if (deps.invalidateScopeView) this.unsubscribeScope = deps.eventBus?.subscribe(event => {
@@ -461,7 +476,9 @@ export class TerminalService {
       return !("code" in current) && current.task?.complete === true && this.planId(selected.name,
         { ...current, opened: current.opened.map(p => this.viewerPane(p, selected.provider)) }, selected.session) === plan;
     };
+    if (composed) await this.releaseTilePins(composed);
     const result = await selected.provider.followView(selector.view, composed, controls, stillCurrent, membershipError);
+    if (composed) await this.releaseTilePins(composed);
     // Following resolves local task owners only, so its remote list is empty unless a composed tile says otherwise.
     return { ...result, remote: composed ? remoteOpened(composed, result.opened) : [], ...(selected.session !== undefined ? { session: selected.session } : {}),
       ...(composed?.task ? { task: composed.task } : {}), viewDescriptor: { kind: controls.enabled && result.following?.enabled !== false ? "following" : "fixed", name: composed?.task?.name ?? selector.view } };
@@ -566,7 +583,9 @@ export class TerminalService {
         absent: composedView.absent, degraded: composedView.degraded, notes,
       };
     }
+    await this.releaseTilePins(composedView);
     const tracked = await this.openTrackedHerdr(provider, composedView, planId, req.reuseLive, rigViewer, true, req.focusSeat);
+    await this.releaseTilePins(composedView);   // the old tiles are replaced now: whatever they pinned on the way out goes too
     const result = tracked.result;
     notes.push(...tracked.extraNotes);
     // herdr-app opens in the client the request came from: its failure says why, never "attach by hand elsewhere".
@@ -639,7 +658,6 @@ export class TerminalService {
       localTmux: await this.resolveLocalTmux(),
       localTmuxServer: this.getTmuxServerArgs(),
       localTmuxServerMode: daemonTmuxServerInfo()?.mode,
-      ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}),
       ...(provider?.packsPods ? { podTabs: true } : {}),
       ...(viewportColumns !== undefined ? { viewportColumns } : {}),
     });
@@ -659,7 +677,7 @@ export class TerminalService {
     const resolved = await this.resolveView(view);
     if ("code" in resolved) return resolved;
     const rigViewer = resolved.rigViewer === true;
-    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}), ...(provider?.packsPods && resolved.panesPerPage === undefined ? { podTabs: true } : {}) });
+    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(provider?.packsPods && resolved.panesPerPage === undefined ? { podTabs: true } : {}) });
     if (resolved.rigName !== undefined) composed.rigName = resolved.rigName;
     const saved = view.startsWith("saved:") ? this.deps.viewsStore.get(view.slice(6))
       : !/^(qitem|mission|slice|pod|seat|rig):/.test(view) ? this.deps.viewsStore.get(view) : null;
@@ -1074,8 +1092,8 @@ export class TerminalService {
   private viewerPane(pane: import("./terminal-provider.js").ComposedPane, provider: TileProvider) {
     const original = pane.attachArgv;
     if (!original) return pane;
-    const attachArgv = provider.pinsWritableSeats ? pinnedTileAttachArgv(original[5]!, original.slice(6), original[4]!)
-      : tileAttachArgv(original[5]!, original.slice(6), original[4]!, false);
+    // Writable tiles attach plain under either terminal.sizing: tmux sizes the window whenever no Studio fit holds it.
+    const attachArgv = tileAttachArgv(original[5]!, original.slice(6), original[4]!, false);
     return { ...pane, readOnly: false, attachArgv, paneCommand: attachArgv.map(shellQuote).join(" ") };
   }
 

@@ -72,6 +72,17 @@ test("what isn't a client frame ends the socket: unmasked, a reserved opcode, a 
   assert.equal(f.destroyed, true, "over the cap");
 });
 
+test("Find reaches Core through every filter a watched seat's socket has, as scroll-back does; keys still don't", async () => {
+  const find = frame({ type: "find", text: "error", index: 0 }), keys = frame({ type: "keys", keys: ["Enter"] });
+  // host.mjs's two filters: an agent of this machine that isn't running, and a paired machine's seat with typing off or not known.
+  const notRunning = async (/** @type {Buffer} */ p) => false || watchFrame(p);
+  const typingOff = async (/** @type {Buffer} */ p) => /** @type {string} */ ("unknown") === "on" || watchFrame(p);
+  for (const [name, allow] of [["an agent that isn't running", notRunning], ["a paired seat with typing off", typingOff]]) {
+    const r = await run([Buffer.concat([find, keys])], allow);
+    assert.deepEqual(r.out, find, `${name}: Find passes`); assert.deepEqual(r.dropped, [JSON.stringify({ type: "keys", keys: ["Enter"] })], `${name}: keys don't`);
+  }
+});
+
 test("revoked while a message is being decided (the sign-in ended): it never goes on, and nothing after it does", async () => {
   let decide; const pending = new Promise((r) => { decide = r; });
   const out = [], f = wsInputFilter({ allow: () => pending });

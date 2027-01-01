@@ -1,1 +1,1 @@
-xterm.js 5.5.0 (@xterm/xterm, npm tarball sha256 bd954fa721872170…), MIT (LICENSE). Vendored unmodified: lib/xterm.js, css/xterm.css.
+xterm.js 6.0.0 (@xterm/xterm, npm tarball sha256 908e66e04af6c8dc…), MIT (LICENSE), and its WebGL renderer @xterm/addon-webgl 0.19.0 (npm tarball sha256 b51c9ca08dfd1b35…), MIT (LICENSE-addon-webgl), and its link detection @xterm/addon-web-links 0.12.0 (npm tarball sha256 bf463cfff1af4bb1…), MIT (LICENSE-addon-web-links). Vendored unmodified: lib/xterm.js, css/xterm.css, lib/addon-webgl.js, lib/addon-web-links.js.

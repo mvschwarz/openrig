@@ -192,6 +192,8 @@ export interface RiggedConfig {
     /** Rows of tmux scrollback per pane; `rig setup` writes it into the managed `~/.tmux.conf` block. */
     historyLimit: number;
     fixedGeometry: boolean;
+    /** Who sizes an agent's terminal: "lease" (the terminal service, one holder) or "latest" (tmux's own rule for native clients). */
+    sizing: "lease" | "latest";
     inheritTmuxEnvironment: boolean;
     /** macOS `--window` launcher app: unset keeps automatic detection; ghostty, terminal, or iterm2 wins over it. */
     macosApp: "" | "ghostty" | "terminal" | "iterm2";
@@ -419,6 +421,7 @@ const DEFAULTS = {
     tmuxServer: "inherit",
     historyLimit: 10000,
     fixedGeometry: false,
+    sizing: "lease",
     inheritTmuxEnvironment: false,
     macosApp: "",
   },
@@ -631,6 +634,8 @@ export const VALID_KEYS = [
   // The managed ~/.tmux.conf block's history-limit, written by `rig setup`; lockstep with the daemon twin.
   "terminal.history_limit",
   "terminal.fixed_geometry",
+  // Who sizes an agent's terminal; lockstep with the daemon twin.
+  "terminal.sizing",
   "terminal.inherit_tmux_environment",
   // macOS window launcher app choice; CLI-read, twin of the daemon key (#5642).
   "terminal.macos_app",
@@ -802,6 +807,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "terminal.tmux_server": { primary: "OPENRIG_TMUX_SERVER" },
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
+  "terminal.sizing": { primary: "OPENRIG_TERMINAL_SIZING" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
   "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
@@ -942,6 +948,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "terminal.tmux_server": ["terminal", "tmuxServer"],
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
+  "terminal.sizing": ["terminal", "sizing"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
   "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
@@ -1280,6 +1287,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "terminal.tmux_server": (raw) => {
     if (raw !== "inherit" && raw !== "isolated") {
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
+    }
+  },
+  "terminal.sizing": (raw, value) => {
+    if (typeof value !== "string" || (value !== "lease" && value !== "latest")) {
+      throw new Error(`Invalid value for terminal.sizing: must be "lease" or "latest", got "${raw}"`);
     }
   },
   "terminal.macos_app": (raw, value) => {
@@ -1845,6 +1857,7 @@ export class ConfigStore {
         tmuxServer: v("terminal.tmux_server") as "inherit" | "isolated",
         historyLimit: v("terminal.history_limit") as number,
         fixedGeometry: v("terminal.fixed_geometry") as boolean,
+        sizing: v("terminal.sizing") as "lease" | "latest",
         inheritTmuxEnvironment: v("terminal.inherit_tmux_environment") as boolean,
         macosApp: v("terminal.macos_app") as "" | "ghostty" | "terminal" | "iterm2",
       },

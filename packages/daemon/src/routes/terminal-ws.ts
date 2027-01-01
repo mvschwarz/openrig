@@ -1,4 +1,7 @@
 import type { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { decodeImage, uploadsDir, writeImage, IMAGE_MAX_BYTES } from "../terminal/image-paste.js";
+import { OPENRIG_HOME } from "../openrig-compat.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
@@ -7,6 +10,7 @@ import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
 import { seatNamesFor, TYPING_OFF_LINE, typingOffFor } from "../domain/hosts/typing-off.js";
 import {
   TerminalBrokerRegistry,
+  refusedBeforeTyping,
   type BrokerTmux,
   type TerminalSessionBroker,
   type TerminalSubscriber,
@@ -64,7 +68,7 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
     if (off !== true) { told = false; return true; }
     let type: unknown;
     try { type = (JSON.parse(data) as { type?: unknown } | null)?.type; } catch { type = undefined; }
-    if (type === "scroll") return true;
+    if (type === "scroll" || type === "find") return true;
     if ((type === "keys" || type === "text") && !told) {
       told = true;
       try { client?.send(`\r\n${TYPING_OFF_LINE}\r\n`); } catch { /* closed socket */ }
@@ -168,12 +172,12 @@ export function terminalAuthMiddleware(opts: { bearerToken: string | null }) {
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: Parameters<typeof import("@hono/node-ws").createNodeWebSocket>[0] extends { app: infer _A } ? never : never,
-  opts: { bearerToken: string | null; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
+  opts: { bearerToken: string | null; fixedGeometry?: () => boolean; sizing?: () => "lease" | "latest"; remoteOpenTimeoutMs?: number },
 ): () => Promise<void>;
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: (createHandler: (c: unknown) => unknown) => unknown,
-  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number; terminalMode?: () => TerminalMode },
+  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; sizing?: () => "lease" | "latest"; remoteOpenTimeoutMs?: number; terminalMode?: () => TerminalMode },
 ): () => Promise<void> {
   // Talk (the default) or Full terminal, read for each frame so a change applies to open sockets at their next key.
   const modeNow = opts.terminalMode ?? (() => readTerminalMode().mode);
@@ -187,10 +191,46 @@ export function registerTerminalWs(
   let registry: TerminalBrokerRegistry | null = null;
   const getRegistry = (tmux: BrokerTmux): TerminalBrokerRegistry => {
     if (!registry) {
-      registry = new TerminalBrokerRegistry(tmux, { livenessMs: opts.livenessIntervalMs, fixedGeometry: opts.fixedGeometry });
+      registry = new TerminalBrokerRegistry(tmux, { livenessMs: opts.livenessIntervalMs, fixedGeometry: opts.fixedGeometry, ...(opts.sizing ? { sizing: opts.sizing } : {}) });
     }
     return registry;
   };
+
+  // Image paste (terminal/image-paste.ts): the image is written under the daemon's state folder and its path typed at the agent's prompt,
+  // through the same typing guard; delivered only once the path reached the prompt. Images only, 10 MB, a local seat only.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (app as any).post(
+    "/api/terminal/:sessionName/image",
+    terminalAuth,
+    bodyLimit({ maxSize: Math.ceil(IMAGE_MAX_BYTES / 3) * 4 + 64 * 1024, onError: (c: any) => c.json({ error: "image_too_large" }, 413) }),
+    async (c: any) => {
+      const sessionName = c.req.param("sessionName")!;
+      const tmux = c.get("tmuxAdapter") as TmuxAdapter | undefined;
+      if (!tmux) return c.json({ error: "tmux_unavailable" }, 503);
+      const body = await c.req.json().catch(() => null) as { data?: unknown } | null;
+      const img = decodeImage(body?.data);
+      if ("error" in img) return c.json({ error: img.error }, img.error === "image_too_large" ? 413 : 400);
+      if (!(await tmux.hasSession(sessionName))) return c.json({ error: "session_not_found" }, 404);
+      let file: string;
+      try { file = writeImage(uploadsDir(OPENRIG_HOME, sessionName), img.bytes, img.ext); }
+      catch { return c.json({ error: "image_write_failed" }, 500); }
+      // The path at the prompt, with a space after it so the person's next words don't run into it; no Enter.
+      const type = async () => {
+        // Spaces escaped as a terminal's own drag-and-drop does, so a state folder with a space still reads as one path.
+        const r = await tmux.sendText(sessionName, `${file.replace(/([\\ ])/g, "\\$1")} `);
+        if (!r.ok) throw Object.assign(new Error(r.message ?? "not typed"), { code: r.code });
+      };
+      try {
+        await getRegistry(tmux as unknown as BrokerTmux).externalInput(sessionName, async () => {
+          if (typeof (tmux as any).humanInput === "function") await (tmux as any).humanInput(sessionName, type); else await type();
+        });
+      } catch (error) {
+        const code = (error as { code?: unknown })?.code;
+        return c.json({ error: "image_not_delivered", reason: typeof code === "string" ? code : "terminal_input_failed", path: file }, 409);
+      }
+      return c.json({ ok: true, delivered: true, path: file, type: img.type, bytes: img.bytes.length });
+    },
+  );
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (app as any).get(
@@ -243,6 +283,7 @@ export function registerTerminalWs(
       // "working" row). The echo of this viewer's own frames isn't counted, or a Ctrl-C after typing would pass as if Codex were writing.
       const outClock = new OutputClock();
       let sendTalk: ((frame: Record<string, unknown>) => void) | null = null;
+      let sendInput: ((frame: Record<string, unknown>) => void) | null = null;
       let frontTimer: ReturnType<typeof setTimeout> | null = null;
       const settings = c.get("settingsStore") as { resolveOne?: (k: string) => { value: unknown; source: string } | undefined } | undefined;
       const rigRepo = c.get("rigRepo") as { listUnarchivedRigNames?: () => string[] } | undefined;
@@ -262,14 +303,23 @@ export function registerTerminalWs(
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(data) as Record<string, unknown>; }
         catch { return; } // Malformed frames are not input attempts.
+        if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
+        // A composer submit: its outcome goes back to the composer that sent it, under the id it chose (never the words themselves).
+        const submit = msg.type === "text" && msg.submit === true;
+        const oneShot = msg.type === "keys" && typeof msg.id === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(msg.id);
+        const sendId = (submit || oneShot) && typeof msg.id === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(msg.id) ? msg.id : undefined;
         try {
-          // Talk: refused input gets one line to this viewer and never reaches the pane.
+          // Talk: refused input gets one line to this viewer and never reaches the pane. A composer submit is judged with the Enter it
+          // ends with (the broker presses it after the words), so what it would submit is checked, and Talk's line stays in step.
           const input: TerminalInputMessage | null = msg.type === "keys" && Array.isArray(msg.keys) ? { type: "keys", keys: (msg.keys as unknown[]).map(String) }
-            : msg.type === "text" && typeof msg.text === "string" ? { type: "text", text: msg.text } : null;
+            : msg.type === "text" && typeof msg.text === "string" ? { type: "text", text: submit ? `${msg.text}\r` : msg.text } : null;
           if (input && talk && modeNow() === "talk") {
             const d = await talk.admit(input);
             outClock.input();
             if (!d.ok) {
+              // The composer hears it too, so its words come back to its box (nothing of them reached the pane).
+              if (submit && subscriber?.refused) subscriber.refused(`talk_${d.why}`, { staged: false, ...(sendId ? { id: sendId } : {}) });
+              if (oneShot) sendInput?.({ type: "input", sent: false, why: `talk_${d.why}`, id: sendId, uncertain: false });
               if (sendTalk) sendTalk({ type: "talk", why: d.why, line: talkLine(d, machineLabel), ...(d.quiet ? { quiet: true } : {}) });
               else if (!d.quiet) { try { subscriber?.send(`\r\n${talkLine(d, machineLabel)}\r\n`); } catch { /* disconnected */ } }
               return;
@@ -280,22 +330,61 @@ export function registerTerminalWs(
             talk.bypassed();
           }
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
-            await target.input({ type: "keys", keys: msg.keys as string[] }, generation);
+            await target.input({ type: "keys", keys: msg.keys as string[] }, subscriber ?? undefined, generation);
+            if (oneShot) sendInput?.(target.isTorndown
+              ? { type: "input", sent: false, why: "terminal_closed", id: sendId, uncertain: true }
+              : { type: "input", sent: true, id: sendId });
           } else if (msg.type === "text" && typeof msg.text === "string") {
-            await target.input({ type: "text", text: msg.text }, generation);
+            // submit: the composer's words then Enter, as one guarded write (Enter only once the words landed).
+            const pictures = submit && Number.isInteger(msg.pictures) && (msg.pictures as number) >= 0 && (msg.pictures as number) <= 50 ? msg.pictures as number : undefined;
+            await target.input({ type: "text", text: msg.text, ...(submit ? { submit: true } : {}), ...(pictures !== undefined ? { pictures } : {}) }, subscriber ?? undefined, generation);
+          } else if (msg.type === "fit" && subscriber && typeof msg.cols === "number" && typeof msg.rows === "number") {
+            // FR-7's one exception, "Fit to my phone": an explicit request by this viewer (the person chose it), held on a lease.
+            // A refusal goes back to the asker as a fit frame with why, so the page can say it in words.
+            try { await target.fitTo(subscriber, msg.cols, msg.rows, typeof msg.label === "string" ? msg.label : ""); }
+            catch (error) {
+              const why = (error as { code?: unknown })?.code;
+              if ((why === "fit_unavailable" || why === "fit_bad_size") && subscriber.fit) { subscriber.fit(target.fitHolder(), false, why); return; }
+              throw error;
+            }
+          } else if (msg.type === "fit-renew" && subscriber) {
+            target.renewFit(subscriber);
+          } else if (msg.type === "fit-release" && subscriber) {
+            // This viewer letting its own fit go (leaving Type, closing): never someone else's.
+            await target.releaseFit(subscriber, "released");
+          } else if (msg.type === "fit-give-back" && subscriber) {
+            // Any viewer choosing "Give the size back": a person's explicit act, so it gives back whoever holds it.
+            await target.releaseFit(subscriber, "given-back");
           } else if (msg.type === "scroll" && typeof msg.offset === "number") {
             // OPR.0.4.0.39: per-subscriber scroll-back (tmux capture-pane window).
             // offset = lines above the live bottom; 0 = live. Per-connection so each
             // viewer scrolls independently (read-only on the shared pane).
             if (subscriber) await target.scroll(subscriber, msg.offset);
+          } else if (msg.type === "find" && typeof msg.text === "string") {
+            // Find in the pane's history: read-only, this viewer's view only (the broker scrolls it to the match and says what it found).
+            if (subscriber) await target.find(subscriber, msg.text, typeof msg.index === "number" ? msg.index : 0);
           }
           // FR-7: there is intentionally NO resize branch. The broker owns the
           // fixed canonical geometry; a client-driven resize is ignored so
-          // multiple viewers cannot shrink the shared pane.
+          // multiple viewers cannot shrink the shared pane. Its one exception is
+          // "Fit to my phone" above: chosen by a person, one holder, leased, shown
+          // to every other viewer, and given back (TerminalSessionBroker fitTo).
         } catch (error) {
           const failure = error as { code?: unknown; cancelQueued?: boolean; inputIssued?: boolean } | undefined;
           const reason = failure?.code;
           const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
+          if (oneShot) {
+            sendInput?.({ type: "input", sent: false, why: code, id: sendId, uncertain: failure?.inputIssued === true || !refusedBeforeTyping(error) });
+            return;
+          }
+          // A composer submit that didn't go hears why on the control channel, whatever stopped it, and whether its words are already at
+          // the prompt (staged: an Enter that wasn't pressed after them), so the page puts back only words that never left it.
+          if (submit && subscriber?.refused) {
+            // Which hold fired, once per held submit (the words themselves are never logged).
+            console.warn(`[terminal] ${target.sessionName}: a composer send was held back (${code}).`);
+            subscriber.refused(code, { staged: failure?.inputIssued === true, ...(sendId ? { id: sendId } : {}) });
+            return;
+          }
           // A failed native Windows text (cancelQueued) may already be in the console.
           const status = failure?.cancelQueued && failure.inputIssued ? "may have been typed. Check the pane" : "was not sent";
           // Terminal frames are text, written directly by every viewer. Report to this sender only, without echoing input.
@@ -308,6 +397,7 @@ export function registerTerminalWs(
           if (shuttingDown) { closed = true; ws.close(1001, "daemon shutting down"); return; }
           const tmux = c.get("tmuxAdapter") as TmuxAdapter | undefined;
           if (!tmux) { ws.close(1011, "tmux adapter unavailable"); return; }
+          sendInput = (frame) => { try { ws.send(new TextEncoder().encode(JSON.stringify(frame))); } catch { /* closed socket */ } };
           // Adapt the WebSocket to a broker subscriber. The broker owns the pipe,
           // the seed, the fanout, honest session-death close, and cleanup.
           const sub: TerminalSubscriber = {
@@ -317,6 +407,22 @@ export function registerTerminalWs(
           if (wantsGeometry) {
             sub.geometry = (cols: number, rows: number) => {
               try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "geometry", cols, rows }))); } catch { /* closed socket */ }
+            };
+            // Who holds "Fit to my phone", in the same binary JSON frames as the geometry (never mixed into terminal text).
+            sub.fit = (holder: string | null, you: boolean, why?: string) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "fit", holder, you, ...(why ? { why } : {}) }))); } catch { /* closed socket */ }
+            };
+            // Input this viewer sent that wasn't written (choice_waiting), on the same channel.
+            sub.refused = (why: string, o?: { staged?: boolean; id?: string }) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "input", sent: false, why, staged: o?.staged === true, ...(o?.id ? { id: o.id } : {}) }))); } catch { /* closed socket */ }
+            };
+            // Where this viewer's scroll-back landed (lines above the live bottom, and whether that's the top of the history).
+            sub.scrolled = (offset: number, top: boolean) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "scroll", offset, top }))); } catch { /* closed socket */ }
+            };
+            // What this viewer's Find found, on the same channel.
+            sub.found = (result) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "found", ...result }))); } catch { /* closed socket */ }
             };
           }
           subscriber = sub;

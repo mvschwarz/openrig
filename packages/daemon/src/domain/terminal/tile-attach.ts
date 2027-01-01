@@ -3,8 +3,11 @@ import { tileAttachArgv0711 } from "./earlier-tile-attach-0711.js";
 import { pinnedTileAttachArgv0723 } from "./earlier-tile-attach-0723.js";
 import { pinnedTileAttachArgv0724 } from "./earlier-tile-attach-0724.js";
 import { pinnedTileAttachArgv0726 } from "./earlier-tile-attach-0726.js";
-import { WINDOW_SIZE_PRIOR_OPTION } from "../../terminal/window-pin.js";
+import { WINDOW_SIZE_PRIOR_OPTION, readPinSizing, withWindowPin, type PinTmux } from "../../terminal/window-pin.js";
 
+/** The size from before a Studio fit, as the fit records it beside its pin (TerminalSessionBroker FIT_BEFORE_OPTION; not imported, since the
+ *  broker imports this file). */
+const FIT_BEFORE = "@openrig-fit-before";
 /** The window options recording a seat's standing size pin, as a writable tile sets it: the seat's width and height. */
 export const SEAT_PIN_WIDTH_OPTION = "@openrig-pin-width";
 export const SEAT_PIN_HEIGHT_OPTION = "@openrig-pin-height";
@@ -37,16 +40,48 @@ export function earlierTileAttachment(kept: readonly string[], current: readonly
   if (current.length < 6) return false;
   const [session, tmux, ...server] = current.slice(4) as [string, string, ...string[]];
   const pinned0730 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : makePinnedTileAttachArgv(t, s, n, 30, false);
+  // 0.8.4's pinned writable tile: Herdr tiles attach plain since (tmux sizes the window whenever no Studio fit holds it).
+  const pinned084 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv(t, s, n);
   const pinned0726 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0726(t, s, n);
   const pinned0724 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0724(t, s, n);
   const pinned0723 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0723(t, s, n);
-  return [pinned0730, pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
+  return [pinned084, pinned0730, pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
     const earlier = make(tmux, server, session, readOnly);
     return earlier.length === kept.length && earlier.every((word, i) => word === kept[i]);
   });
 }
 
-/** A Herdr view's writable tile: 0.7.10's attach and follow, with the seat pinned before each attach (`pin`).
+/** A window an earlier release's Herdr tile pinned (`window-size manual` with the tile's size record, and no OpenRig window pin holding
+ * it) gets its own sizing back, and the records go. Herdr tiles attach plain now: whenever no Studio fit holds the window, tmux's own
+ * `latest` rule sizes it to the client that gains focus or types, and a closed tile can no longer leave it fixed with nobody holding it.
+ * The old tile's hooks may stay on the session, but each acts only while the record is there, so they do nothing. A person's own fixed
+ * window (manual with no tile record) and a window a live OpenRig pin holds are left alone. A pin record whose holders are all gone (a
+ * daemon that stopped mid-fit over a tile's pin) doesn't hold it: that record goes too, with the size from before that fit put back.
+ * Resolves to whether it unpinned. */
+export async function unpinTileWindow(tmux: PinTmux & { resizeWindow?(target: string, cols: number, rows: number): Promise<unknown> }, target: string): Promise<boolean> {
+  const tile = await tmux.readWindow?.(target, SEAT_PIN_WIDTH_OPTION).catch(() => null);
+  if (!tile || !/^[1-9]\d{0,3}$/.test(tile.userOption.trim())) return false;   // a tile records the seat's width, a whole number
+  return withWindowPin(tile.id, async () => {
+    if ((await tmux.readWindow?.(tile.id, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption.trim()) {
+      const sizing = await readPinSizing(tmux, tile.id);
+      if (!sizing || sizing.holders.length > 0) return false;
+      const before = /^(\d{1,4})x(\d{1,4})$/.exec((await tmux.readWindow?.(tile.id, FIT_BEFORE).catch(() => null))?.userOption.trim() ?? "");
+      if (before) await tmux.resizeWindow?.(tile.id, Number(before[1]), Number(before[2])).catch(() => {});
+      for (const option of [WINDOW_SIZE_PRIOR_OPTION, FIT_BEFORE]) await tmux.restoreWindowOption?.(tile.id, option, null).catch(() => {});
+    }
+    if ((await tmux.getWindowLocalOption?.(tile.id, "window-size").catch(() => undefined)) === "manual") {
+      const restored = await tmux.restoreWindowOption?.(tile.id, "window-size", null).catch(() => null);
+      if (!restored?.ok) return false;
+    }
+    for (const option of [SEAT_PIN_WIDTH_OPTION, SEAT_PIN_HEIGHT_OPTION, "@openrig-pin-focused-client"]) {
+      await tmux.restoreWindowOption?.(tile.id, option, null).catch(() => {});
+    }
+    return true;
+  });
+}
+
+/** 0.8.4's Herdr writable tile (no longer composed; kept so a kept tile running it is recognized and replaced): 0.7.10's attach and
+ * follow, with the seat pinned before each attach (`pin`).
  * A writable tile is a tmux client of its seat, and tmux sizes a window from its latest client (`window-size latest`), so a
  * Herdr tile used to resize the agent to the tile, where it stayed after the tile closed; `attach -f ignore-size` doesn't
  * help, since tmux sizes a window from ignore-size clients when no other client does. So before each attach (the first one,

@@ -99,10 +99,11 @@ export type PinRelease = "given-back" | "kept-by-another-holder" | "not-listed" 
 
 /** Let go of `holder`'s pin on `window`, once. While another live holder remains, only drop this one. As the last one,
  *  run `beforeGiveBack` (a readable capture puts the size back), then give the window its recorded `window-size` back (unset when
- *  it had none) and drop the record. A recorded `manual` is unset too, so a pin never leaves a window fixed. A window
- *  that no longer lists this holder (the record was cleared, or the tmux server restarted and `@N` is another window)
- *  is left alone. */
-export function releasePin(tmux: PinTmux, window: string, holder: string, beforeGiveBack?: () => Promise<void>): Promise<PinRelease> {
+ *  it had none) and drop the record, then run `o.afterGiveBack` with that value (a fit checks whether anything sized the window).
+ *  A recorded `manual` is unset too, so a pin never leaves a window fixed. A window that no longer lists this holder (the record
+ *  was cleared, or the tmux server restarted and `@N` is another window) is left alone. */
+export function releasePin(tmux: PinTmux, window: string, holder: string, beforeGiveBack?: () => Promise<void>,
+  o: { afterGiveBack?: (own: string | null) => Promise<void> } = {}): Promise<PinRelease> {
   return withWindowPin(window, async () => {
     try {
       const record = parsePinRecord((await tmux.readWindow?.(window, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption ?? "");
@@ -118,6 +119,7 @@ export function releasePin(tmux: PinTmux, window: string, holder: string, before
       // Kept when the give-back failed: this holder is then no longer live, so the next one gives it back instead.
       if (!restored?.ok) return "failed";
       await tmux.restoreWindowOption?.(window, WINDOW_SIZE_PRIOR_OPTION, null).catch(() => {});
+      await o.afterGiveBack?.(own).catch(() => {});
       return "given-back";
     } finally {
       heldHere.delete(holder);

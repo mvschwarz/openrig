@@ -26,6 +26,8 @@ beforeAll(async () => {
       resizeWindow: async () => ({ ok: true }),
       getPaneCommand: async () => fg,
       capturePaneContent: async () => ["", RULE, "❯ ", RULE, "  ? for shortcuts"].join("\n"),
+      // The broker's own read before a composer Send (an empty prompt: nothing waiting there).
+      capturePaneScreen: async () => ["", RULE, "❯ ", RULE, "  ? for shortcuts"].join("\n"),
       // The broker's own empty refresh on attach (sendKeys ["", ""]) isn't a viewer's input.
       sendKeys: async (_n: string, keys: string[]) => { if (keys.some((k) => k !== "")) sent.push(`keys:${keys.join(",")}`); return { ok: true }; },
       sendText: async (_n: string, text: string) => { sent.push(`text:${text}`); return { ok: true }; },
@@ -85,6 +87,28 @@ describe("agent terminal: Talk and Full terminal", () => {
       fg = "zsh";
       await vi.waitFor(() => expect(frames).toContainEqual({ type: "talk-front", shell: true, why: "quit", line: TALK_WORDS.quit }), { timeout: 5000 });
     } finally { ws.close(); fg = "claude"; }
+  }, 10_000);
+
+  it("Talk judges a composer Send with its Enter, and a Send it refuses comes back to the composer, so its words aren't lost", async () => {
+    mode = "talk"; fg = "claude"; sent.length = 0;
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/api/terminal/seat-a?token=${TOKEN}&talk=1&geometry=1`);
+    ws.binaryType = "arraybuffer";
+    const frames: Record<string, unknown>[] = [];
+    ws.onmessage = (e) => { if (typeof e.data !== "string") frames.push(JSON.parse(new TextDecoder().decode(e.data as ArrayBuffer))); };
+    await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = () => reject(new Error("open failed")); });
+    try {
+      await vi.waitFor(() => expect(frames).toContainEqual({ type: "talk-front", shell: false }), { timeout: 1000 });
+      ws.send(JSON.stringify({ type: "text", text: "!ls", submit: true, id: "s9", pictures: 0 }));
+      await vi.waitFor(() => expect(frames.filter((f) => f.type === "input")).toEqual([{ type: "input", sent: false, why: "talk_bang", staged: false, id: "s9" }]), { timeout: 1000 });
+      expect(frames.some((f) => f.type === "talk" && f.why === "bang")).toBe(true);   // and Talk's own line beside the terminal
+      expect(sent).toEqual([]);
+      // Ordinary words go, with their Enter; Talk's line is empty again after it, so the next "!" starts a line and is refused.
+      ws.send(JSON.stringify({ type: "text", text: "hello there", submit: true, id: "s10", pictures: 0 }));
+      await vi.waitFor(() => expect(sent).toEqual(["text:hello there", "keys:Enter"]), { timeout: 1000 });
+      ws.send(JSON.stringify({ type: "text", text: "!" }));
+      await vi.waitFor(() => expect(frames.filter((f) => f.type === "talk" && f.why === "bang")).toHaveLength(2), { timeout: 1000 });
+      expect(sent).toEqual(["text:hello there", "keys:Enter"]);
+    } finally { ws.close(); }
   }, 10_000);
 
   it("Talk: a plain terminal (a shell in front) is view-only, and says so", async () => {

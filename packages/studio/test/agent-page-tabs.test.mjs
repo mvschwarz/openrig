@@ -74,7 +74,7 @@ test("Terminal: the Live line says the connection, not the state again; the foot
   assert.equal(termLine(waiting, { canType: false, ref }), "Watching. harbor is waiting for an answer in its terminal, and this machine can't type into it; the same question is ND-0145 in Needs you.");
   assert.equal(termLine(agent({ activity: "working" }), { canType: true }), TWORDS.watching);
   // At a prompt, Claude Code keeps its message box active, so a number goes into the box: the line says how to choose.
-  assert.equal(termLine(waiting, { typing: true }), "You're typing into harbor's terminal. To choose, use ↑ ↓ and Enter; a number types into its message box.");
+  assert.equal(termLine(waiting, { typing: true }), "You're typing into harbor's terminal. To choose, type or tap its number, or use ↑ ↓ and Enter.");
   assert.equal(termLine(agent({ activity: "working" }), { typing: true }), "You're typing into harbor's terminal.", "not at a prompt: as before");
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(src, /permissionBanner|data-permission-banner|>Allow<|>Deny<|Allow\/Deny strip/, "no Allow/Deny strip on the Terminal tab");

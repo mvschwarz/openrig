@@ -6,6 +6,8 @@ import {
   TerminalBrokerRegistry,
   screenSnapshotEscape,
   cursorPositionEscape,
+  takesSize,
+  FIND_LINES,
   type BrokerTmux,
   type TerminalSubscriber,
 } from "../src/terminal/TerminalSessionBroker.js";
@@ -107,11 +109,118 @@ describe("cursor-safe seed helpers", () => {
   it("normalizes CRLF and drops exactly one trailing newline; null cursor homes", () => {
     expect(screenSnapshotEscape("a\r\nb\r\n", null)).toBe("\x1b[0m\x1b[2J\x1b[1;1Ha\x1b[2;1Hb\x1b[0m\x1b[H");
   });
+
+  it("with the pane's state: plain modes first, the main screen behind the alternate one, then the screen, the program's modes and the cursor", () => {
+    const state = { hidden: true, alternate: { x: 0, y: 2 }, region: { top: 1, bottom: 5 }, origin: true, wrap: false, insert: true };
+    const out = screenSnapshotEscape("row 1\nrow 2", { x: 3, y: 4, height: 8 }, "", { state, main: "main one\nmain two" });
+    expect(out).toBe("\x1b[0m\x1b[?1049l\x1b[r\x1b[?6l\x1b[?7h\x1b[4l"
+      + "\x1b[2J\x1b[1;1Hmain one\x1b[2;1Hmain two\x1b[0m\x1b[3;1H\x1b[?1049h"
+      + "\x1b[2J\x1b[1;1Hrow 1\x1b[2;1Hrow 2\x1b[0m"
+      + "\x1b[2;6r\x1b[?6h\x1b[?7l\x1b[4h\x1b[4;4H\x1b[?25l");
+  });
+
+  it("with the pane's state on the main screen and a whole-screen region: no region set, the cursor shown", () => {
+    const state = { hidden: false, alternate: null, region: { top: 0, bottom: 7 }, origin: false, wrap: true, insert: false };
+    expect(screenSnapshotEscape("a", { x: 1, y: 0, height: 8 }, "", { state }))
+      .toBe("\x1b[0m\x1b[?1049l\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b[2J\x1b[1;1Ha\x1b[0m\x1b[1;2H\x1b[?25h");
+  });
 });
 
 // ---- broker behavior --------------------------------------------------------
 
 describe("TerminalSessionBroker", () => {
+  it.each([false, true])("printable character arrays use the same safe fallback without replaying uncertain writes (native Windows=%s)", async (isNativeWindows) => {
+    let uncertain = false;
+    const landed: string[] = [], calls: string[][] = [];
+    const tmux = makeTmux({ isNativeWindows, sendKeys: async (_name, keys) => {
+      if (keys.every((key) => key === "")) return { ok: true };
+      calls.push([...keys]);
+      if (keys.length > 1) {
+        if (uncertain) { landed.push(...keys); return { ok: false, code: "unknown", message: "timed out" }; }
+        return { ok: false, code: "input_guard_refused", message: "client is read-only" };
+      }
+      landed.push(...keys); return { ok: true };
+    } });
+    const broker = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10 }));
+    await broker.attach(makeSub());
+    await broker.input({ type: "keys", keys: ["a", "b"] });
+    await broker.input({ type: "keys", keys: ["Enter"] });
+    expect(landed).toEqual(["a", "b", "Enter"]);
+    expect(calls).toEqual([["a", "b"], ["a"], ["b"], ["Enter"]]);
+    uncertain = true; calls.length = 0; landed.length = 0;
+    await expect(broker.input({ type: "keys", keys: ["c", "d"] })).rejects.toMatchObject({ code: "unknown" });
+    expect(calls).toEqual([["c", "d"]]);
+    expect(landed).toEqual(["c", "d"]);
+  });
+
+  it("a scroll that lands at zero repaints and rejoins live output without another scroll command", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => "one\ntwo\nthree\n",
+      capturePaneScreen: async () => "one\ntwo\nthree",
+    }), { rows: 3, pollMs: 10 }));
+    const where: number[] = [], sub = { ...makeSub(), scrolled: (offset: number) => { where.push(offset); } };
+    await broker.attach(sub);
+    await broker.scroll(sub, 5);
+    expect(where.at(-1)).toBe(0);
+    sub.received.length = 0;
+    fs.appendFileSync(broker.pipeOutputPath!, "fresh-live-output");
+    await vi.waitFor(() => expect(sub.received.join("")).toContain("fresh-live-output"), { timeout: 1000 });
+  });
+
+  it("an older fit's delayed window read cannot release a newer fit on another window", async () => {
+    const windows = new Map<string, Map<string, string>>([["@1", new Map()], ["@2", new Map()]]);
+    let current = "@1", delay = false;
+    let release!: () => void, read!: () => void;
+    const pending = new Promise<void>((resolve) => { read = resolve; });
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    const options = (target: string) => windows.get(target === "dev@rig" ? current : target)!;
+    const tmux = makeTmux({
+      readWindow: async (target, option) => {
+        const id = target === "dev@rig" ? current : target;
+        if (delay && target === "dev@rig") { delay = false; read(); await wait; }
+        return { id, userOption: windows.get(id)?.get(option) ?? "" };
+      },
+      getWindowLocalOption: async (target, option) => options(target).get(option) ?? null,
+      setWindowOption: async (target, option, value) => { options(target).set(option, value); return { ok: true }; },
+      restoreWindowOption: async (target, option, value) => { if (value === null) options(target).delete(option); else options(target).set(option, value); return { ok: true }; },
+      getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 150, height: 45 }),
+    });
+    const broker = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10, livenessMs: 60_000 }));
+    const a = { ...makeSub(), geometry() {}, fit() {} }, b = { ...makeSub(), geometry() {}, fit() {} };
+    await broker.attach(a); await broker.attach(b);
+    delay = true;
+    const older = broker.fitTo(a, 40, 25, "older");
+    await pending;
+    current = "@2";
+    expect(await broker.fitTo(b, 60, 30, "newer")).toBe(true);
+    const pin = windows.get("@2")!.get("@openrig-window-size-prior");
+    release();
+    expect(await older).toBe(false);
+    expect(broker.fitHolder()).toBe("newer");
+    expect(windows.get("@2")!.get("@openrig-window-size-prior")).toBe(pin);
+    expect(windows.get("@2")!.get("window-size")).toBe("manual");
+  });
+
+  it("a zero-landed scroll whose repaint fails stays out of live fanout until a repaint succeeds", async () => {
+    let readable = true;
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => "one\ntwo\nthree\n",
+      capturePaneScreen: async () => readable ? "one\ntwo\nthree" : null,
+    }), { rows: 3, pollMs: 10 }));
+    const where: number[] = [], sub = { ...makeSub(), scrolled: (offset: number) => { where.push(offset); } };
+    await broker.attach(sub);
+    readable = false; await broker.scroll(sub, 5);
+    expect(where).toEqual([]);
+    sub.received.length = 0;
+    fs.appendFileSync(broker.pipeOutputPath!, "held-live-output");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sub.received.join("")).not.toContain("held-live-output");
+    readable = true; await broker.scroll(sub, 0);
+    expect(where).toEqual([0]);
+    fs.appendFileSync(broker.pipeOutputPath!, "next-live-output");
+    await vi.waitFor(() => expect(sub.received.join("")).toContain("next-live-output"), { timeout: 1000 });
+  });
+
   it("test 1: fans output bytes out to ALL subscribers", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));
     const a = makeSub();
@@ -127,6 +236,21 @@ describe("TerminalSessionBroker", () => {
       expect(a.received.join("")).toContain("hello-world");
       expect(b.received.join("")).toContain("hello-world");
     }, { timeout: 1000 });
+  });
+
+  it("a joining viewer is seeded with the pane's state when tmux can read it: the main screen behind the alternate one, then the screen", async () => {
+    const capturePaneScreen = vi.fn(async (_n: string, opts?: { alternate?: boolean }) => (opts?.alternate ? "main behind" : "on the alternate screen"));
+    const state = { hidden: true, alternate: { x: 0, y: 1 }, region: { top: 0, bottom: 23 }, origin: false, wrap: true, insert: false };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen, getPaneCursorPosition: async () => ({ x: 2, y: 0, width: 80, height: 24 }), getPaneScreenState: async () => state,
+    }), { pollMs: 10 }));
+    const a = makeSub();
+    await broker.attach(a);
+    const seed = a.received.join("");
+    expect(seed).toContain("main behind");
+    expect(seed.indexOf("main behind")).toBeLessThan(seed.indexOf("\x1b[?1049h"));
+    expect(seed.indexOf("\x1b[?1049h")).toBeLessThan(seed.indexOf("on the alternate screen"));
+    expect(seed.endsWith("\x1b[1;3H\x1b[?25l")).toBe(true);
   });
 
   it("test 2: a 2nd subscriber does NOT start a second pipe-pane", async () => {
@@ -149,6 +273,346 @@ describe("TerminalSessionBroker", () => {
 
     expect(sendText).toHaveBeenCalledWith("dev@rig", "echo hi");
     expect(sendKeys).toHaveBeenCalledWith("dev@rig", ["Enter"]);
+  });
+
+  it("test 3a: the composer's submit presses Enter after its words, and never when the words didn't land", async () => {
+    const calls: string[] = [];
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    let refuse = false;
+    const sendText = vi.fn(async (_n: string, t: string) => {
+      calls.push(`text:${t}`);
+      return refuse ? { ok: false as const, code: "input_guard_refused", message: "a draft is at the prompt" } : { ok: true as const };
+    });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0;   // only what the composer's frames send
+    await broker.input({ type: "text", text: "yes, go ahead", submit: true });
+    expect(calls).toEqual(["text:yes, go ahead", "keys:Enter"]);
+    refuse = true; calls.length = 0;
+    await expect(broker.input({ type: "text", text: "and this", submit: true })).rejects.toMatchObject({ code: "input_guard_refused" });
+    expect(calls).toEqual(["text:and this"]);   // no Enter on its own: it would submit whatever else sits at the prompt
+    refuse = false; calls.length = 0;
+    await broker.input({ type: "text", text: "no submit" });
+    expect(calls).toEqual(["text:no submit"]);
+  });
+
+  it("test 3a2: the composer's words never answer a menu on the screen, whatever the agent's state reads", async () => {
+    const native = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-question-picker-2.1.289.json", import.meta.url), "utf8")) as Record<string, string>;
+    const calls: string[] = [];
+    let screen: string | null = native.picker100!;
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen: async () => screen }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0;
+    await expect(broker.input({ type: "text", text: "these words should be held back", submit: true })).rejects.toMatchObject({ code: "choice_waiting" });
+    expect(calls).toEqual([]);   // neither the words nor Enter: Enter would pick the highlighted option
+    await broker.input({ type: "keys", keys: ["1"] });   // a key the person presses still goes: that's how a menu is answered
+    expect(calls).toEqual(["keys:1"]);
+    screen = native.dismissed100!; calls.length = 0;
+    await broker.input({ type: "text", text: "now it can go", submit: true });
+    expect(calls).toEqual(["text:now it can go", "keys:Enter"]);
+    // A phone-sized pane (36x13): Claude Code draws the menu as a scrolling list with a short footer, under its status rule.
+    screen = ["────────────────────────────────────", "  Ask · Tree", "", "  Oak or elm?", "  ❯ 1. Oak", "       Choose oak.", "  ↓ 2. Elm",
+      "       Choose elm.", "  +1 more option", "  enter to select · esc to cancel", "────────────── advisor-lead@kernel ─"].join("\n");
+    calls.length = 0;
+    await expect(broker.input({ type: "text", text: "held back at a phone's size", submit: true })).rejects.toMatchObject({ code: "choice_waiting" });
+    expect(calls).toEqual([]);
+    // A numbered list in a reply isn't a menu: no pointer on it, an empty prompt below.
+    screen = ["● Three options:", "  1. Oak", "  2. Elm", "  3. Ash", "", "────────────────────", "❯ ", "────────────────────"].join("\n");
+    calls.length = 0;
+    await broker.input({ type: "text", text: "the second", submit: true });
+    expect(calls).toEqual(["text:the second", "keys:Enter"]);
+    screen = null; calls.length = 0;   // a screen that can't be read doesn't hold the words back
+    await broker.input({ type: "text", text: "unread screen", submit: true });
+    expect(calls).toEqual(["text:unread screen", "keys:Enter"]);
+  });
+
+  it("test 3a3: the composer's words don't join text already in the input box, and Enter goes only for the words as sent", async () => {
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● The earlier turn was interrupted.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let screens: Array<string | null> = [];
+    let shown: string | null = null;
+    const capturePaneScreen = async () => (screens.length ? screens.shift()! : shown);
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    // A prompt Claude Code put back after an interrupt is in the box: the words don't go at all.
+    calls.length = 0; shown = box("Please use your AskUserQuestion tool now");
+    await expect(broker.input({ type: "text", text: "Reply with just the three words", submit: true })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+    // It arrives while the words are pasted: the box settles on the two together, and Enter isn't pressed.
+    calls.length = 0; screens = [box("")]; shown = box("Reply with just the three worPlease use your AskUserQuestion tool nowds");
+    await expect(broker.input({ type: "text", text: "Reply with just the three words", submit: true })).rejects.toMatchObject({ code: "words_changed" });
+    expect(calls).toEqual(["text:Reply with just the three words"]);
+    // The words alone, drawn a read later: Enter goes.
+    calls.length = 0; screens = [box(""), box(""), box("Reply with just")]; shown = box("Reply with just the three words");
+    await broker.input({ type: "text", text: "Reply with just the three words", submit: true });
+    expect(calls).toEqual(["text:Reply with just the three words", "keys:Enter"]);
+    // A long paste Claude shows as its label: Enter goes.
+    calls.length = 0; screens = [box("")]; shown = box("[Pasted text #2 +3 lines]");
+    await broker.input({ type: "text", text: "a\nb\nc\nd", submit: true });
+    expect(calls).toEqual(["text:a\nb\nc\nd", "keys:Enter"]);
+    // A plain shell has no input box to read: as before.
+    calls.length = 0; screens = []; shown = "lead@box:~$ ";
+    await broker.input({ type: "text", text: "ls", submit: true });
+    expect(calls).toEqual(["text:ls", "keys:Enter"]);
+  });
+
+  it("typed characters that wait behind a write go together, in order, and a refused batch goes again key by key", async () => {
+    const calls: string[] = [];
+    let slow = true, refuseLists = false;
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => {
+      if (slow) await new Promise((r) => setTimeout(r, 40));
+      if (refuseLists && keys.length > 1) return { ok: false as const, code: "input_refused", message: "client is read-only" };
+      calls.push(`keys:${keys.join(",")}`); return { ok: true as const };
+    });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0;
+    // a b c d arrive before the first write starts, so they go together; the text keeps its place; "e" after it goes on its own; Enter is
+    // never batched. Then keys typed while a write is in flight wait and go together.
+    await Promise.all([
+      broker.input({ type: "keys", keys: ["a"] }), broker.input({ type: "keys", keys: ["b"] }), broker.input({ type: "keys", keys: ["c"] }),
+      broker.input({ type: "keys", keys: ["d"] }), broker.input({ type: "text", text: "X" }), broker.input({ type: "keys", keys: ["e"] }),
+      broker.input({ type: "keys", keys: ["Enter"] }),
+    ]);
+    expect(calls).toEqual(["keys:a,b,c,d", "text:X", "keys:e", "keys:Enter"]);
+    calls.length = 0;
+    const first = broker.input({ type: "keys", keys: ["f"] });
+    await new Promise((r) => setTimeout(r, 10));   // "f" is being written
+    await Promise.all([first, ...["g", "h", "i"].map((k) => broker.input({ type: "keys", keys: [k] }))]);
+    expect(calls).toEqual(["keys:f", "keys:g,h,i"]);
+    // A read-only client refuses a list: each key goes again on its own (where the adapter has its lone-key fallback).
+    calls.length = 0; refuseLists = true;
+    await Promise.all(["p", "q", "r"].map((k) => broker.input({ type: "keys", keys: [k] })));
+    expect(calls).toEqual(["keys:p", "keys:q", "keys:r"]);
+    slow = false;
+  });
+
+  it("review C1/C2: Claude's suggestion isn't a draft, and words go with a picture the composer put at the prompt", async () => {
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● ok", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let screens: string[] = [];
+    let shown = "";
+    const capturePaneScreen = async () => (screens.length ? screens.shift()! : shown);
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    // A styled capture: Claude draws its post-turn suggestion faint (SGR 2). Nobody typed it.
+    calls.length = 0; screens = [box("\x1b[2m/compact\x1b[22m")]; shown = box("go on");
+    await broker.input({ type: "text", text: "go on", submit: true });
+    expect(calls).toEqual(["text:go on", "keys:Enter"]);
+    // The real fresh-session frame (unstyled): "Try ..." is Claude's suggestion, after a non-breaking space.
+    const fresh = fs.readFileSync(new URL("./fixtures/input-box/claude-code-2.1.296/idle-fresh-suggestion.txt", import.meta.url), "utf8");
+    calls.length = 0; screens = [fresh]; shown = fresh.replace(/❯\u00a0Try "[^"]*"/, "❯ hello there");
+    await broker.input({ type: "text", text: "hello there", submit: true });
+    expect(calls).toEqual(["text:hello there", "keys:Enter"]);
+    // The same word typed in an unstyled frame can't be told from a draft: it's held back.
+    calls.length = 0; screens = []; shown = box("/compact");
+    await expect(broker.input({ type: "text", text: "go on", submit: true })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+    // A picture the composer delivered: Claude's "[Image #1]", or the picture's path. The words go with it.
+    for (const pic of ["[Image #1] ", "/home/a/.openrig/uploads/x/pasted-1.png "]) {
+      calls.length = 0; screens = [box(pic)]; shown = box(`${pic}what is in this picture?`);
+      await broker.input({ type: "text", text: "what is in this picture?", submit: true });
+      expect(calls).toEqual(["text:what is in this picture?", "keys:Enter"]);
+    }
+    // Other text beside a picture is still a draft.
+    calls.length = 0; screens = []; shown = box("[Image #1] half a thought");
+    await expect(broker.input({ type: "text", text: "more", submit: true })).rejects.toMatchObject({ code: "draft_waiting" });
+  });
+
+  it("a picture sent without words gets the same checks as words: no Enter at a menu or beside a draft, and nothing pasted", async () => {
+    const native = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-question-picker-2.1.289.json", import.meta.url), "utf8")) as Record<string, string>;
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● Done.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let shown: string | null = native.picker100!;
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen: async () => shown }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    // A menu came up after the page read the roster: the picture's Send doesn't pick its highlighted option.
+    calls.length = 0;
+    await expect(broker.input({ type: "text", text: "", submit: true })).rejects.toMatchObject({ code: "choice_waiting" });
+    expect(calls).toEqual([]);
+    await broker.input({ type: "keys", keys: ["Enter"] });   // a person's own Enter key still answers the menu
+    expect(calls).toEqual(["keys:Enter"]);
+    // Only the picture at the prompt: one Enter, and no paste of empty words.
+    for (const pic of ["[Image #1] ", "/home/a/.openrig/uploads/x/pasted-1.png "]) {
+      shown = box(pic); calls.length = 0;
+      await broker.input({ type: "text", text: "", submit: true });
+      expect(calls).toEqual(["keys:Enter"]);
+    }
+    // Other text beside the picture: it isn't sent with it.
+    shown = box("[Image #1] half a thought"); calls.length = 0;
+    await expect(broker.input({ type: "text", text: "", submit: true })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+  });
+
+  it("a picture that reached the prompt after Send was pressed isn't sent with it: the Send says how many pictures it covers", async () => {
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● Done.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let shown = box("[Image #1] [Image #2] ");
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen: async () => shown }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0;
+    await expect(broker.input({ type: "text", text: "", submit: true, pictures: 1 })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+    await broker.input({ type: "text", text: "", submit: true, pictures: 2 });
+    expect(calls).toEqual(["keys:Enter"]);
+    shown = box("/home/a/up/one.png/home/a/up/two.png"); calls.length = 0;
+    await expect(broker.input({ type: "text", text: "and these", submit: true, pictures: 1 })).rejects.toMatchObject({ code: "draft_waiting" });
+    expect(calls).toEqual([]);
+  });
+
+  it("a menu that comes up while the words are pasted: no Enter, and the words are reported at the prompt", async () => {
+    const native = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-question-picker-2.1.289.json", import.meta.url), "utf8")) as Record<string, string>;
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● Done.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let screens: string[] = [];
+    const capturePaneScreen = async () => screens.shift() ?? native.picker100!;
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    calls.length = 0; screens = [box("")];   // an empty prompt when the Send arrives; the menu on every read after the paste
+    await expect(broker.input({ type: "text", text: "go on", submit: true })).rejects.toMatchObject({ code: "choice_waiting", inputIssued: true });
+    expect(calls).toEqual(["text:go on"]);
+    // A plain shell (no input box, no menu) still gets its Enter.
+    calls.length = 0; screens = ["$ ", "$ go on", "$ go on"];
+    await broker.input({ type: "text", text: "go on", submit: true });
+    expect(calls).toEqual(["text:go on", "keys:Enter"]);
+  });
+
+  it("the terminal closing while the words are pasted: no Enter after it, and the words are reported at the prompt", async () => {
+    const rule = "─".repeat(40);
+    const box = (input: string) => ["● Done.", rule, `❯ ${input}`, rule, "  ? for shortcuts"].join("\n");
+    const calls: string[] = [];
+    let reads = 0, hold!: () => void;
+    const held = new Promise<void>((r) => { hold = r; });
+    let reached!: () => void;
+    const atStagedRead = new Promise<void>((r) => { reached = r; });
+    const capturePaneScreen = async () => {
+      reads += 1;
+      if (reads === 2) { reached(); await held; }   // the first read after the paste waits
+      return reads === 1 ? box("") : box("go on");
+    };
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const sendText = vi.fn(async (_n: string, t: string) => { calls.push(`text:${t}`); return { ok: true as const }; });
+    const broker = new TerminalSessionBroker("dev@rig", makeTmux({ sendText, sendKeys, capturePaneScreen }), { pollMs: 10 });
+    await broker.attach(makeSub());
+    calls.length = 0; reads = 0;
+    const sending = broker.input({ type: "text", text: "go on", submit: true });
+    await atStagedRead;
+    const disposing = broker.dispose();
+    hold();
+    await expect(sending).rejects.toMatchObject({ code: "terminal_closed", inputIssued: true });
+    await disposing;
+    expect(calls).toEqual(["text:go on"]);
+  });
+
+  it("an Enter that fails after the words were pasted is reported with the words at the prompt", async () => {
+    const sendKeys = vi.fn(async () => ({ ok: false as const, code: "unknown", message: "tmux timed out" }));
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    await expect(broker.input({ type: "text", text: "go on", submit: true })).rejects.toMatchObject({ code: "unknown", inputIssued: true });
+  });
+
+  it("a sizing setting that can't be read keeps the one last read and says so once; the liveness tick doesn't reject", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let reads = 0;
+    const sizing = (): "lease" | "latest" => { reads += 1; if (reads > 1) throw new Error("the settings file isn't valid"); return "latest"; };
+    try {
+      const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ listSizingClients: async () => [] }), { pollMs: 10, livenessMs: 15, sizing }));
+      await broker.attach(makeSub());
+      await vi.waitFor(() => { expect(reads).toBeGreaterThan(4); }, { timeout: 2000 });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(unhandled).toEqual([]);
+      expect(warn.mock.calls.filter(([m]) => String(m).includes("sizing setting couldn't be read"))).toHaveLength(1);
+      expect((broker as unknown as { sizingMode(): string }).sizingMode()).toBe("latest");
+    } finally { process.off("unhandledRejection", onUnhandled); warn.mockRestore(); }
+  });
+
+  it("review S2: a batch is replayed key by key only when it was refused before typing, and a refused key doesn't stop the rest", async () => {
+    const landed: string[] = [];
+    let mode: "timeout" | "refuse" = "timeout";
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => {
+      await new Promise((r) => setTimeout(r, 15));
+      if (mode === "timeout" && keys.length > 1) { landed.push(...keys); return { ok: false as const, code: "unknown", message: "tmux timed out" }; }
+      if (mode === "refuse" && (keys.length > 1 || keys[0] === "a")) return { ok: false as const, code: "input_guard_refused", message: "refused" };
+      landed.push(...keys); return { ok: true as const };
+    });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys }), { pollMs: 10 }));
+    await broker.attach(makeSub());
+    landed.length = 0;   // only the keys below (attaching nudges a redraw)
+    // A timeout may have typed them: no replay, so nothing arrives twice; the failure is reported.
+    const typed = ["x", "y"].map((k) => broker.input({ type: "keys", keys: [k] }));
+    expect((await Promise.allSettled(typed)).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(landed).toEqual(["x", "y"]);
+    // Refused before typing: each key again on its own, and the refused one doesn't stop the others.
+    landed.length = 0; mode = "refuse";
+    await Promise.allSettled(["a", "b", "c"].map((k) => broker.input({ type: "keys", keys: [k] })));
+    expect(landed).toEqual(["b", "c"]);
+  });
+
+  it("review S1: a pane left in copy mode is taken out of it before typed keys", async () => {
+    const calls: string[] = [];
+    const sendKeys = vi.fn(async (_n: string, keys: string[]) => { calls.push(`keys:${keys.join(",")}`); return { ok: true as const }; });
+    const cancelPaneMode = vi.fn(async () => { calls.push("leave-mode"); return { ok: true as const }; });
+    let inMode = true;
+    const getPaneCursorPosition = async () => ({ x: 0, y: 0, width: 80, height: 24, ...(inMode ? { inMode: true } : {}) });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys, cancelPaneMode, getPaneCursorPosition }), { pollMs: 10, livenessMs: 20 }));
+    await broker.attach({ send: () => {}, close: () => {}, geometry: () => {} });
+    calls.length = 0;   // only the keys below (attaching nudges a redraw)
+    await new Promise((r) => setTimeout(r, 80));   // a size read sees the mode
+    inMode = false;
+    await broker.input({ type: "keys", keys: ["q"] });
+    await broker.input({ type: "keys", keys: ["Enter"] });
+    expect(calls.slice(0, 3)).toEqual(["leave-mode", "keys:q", "keys:Enter"]);
+  });
+
+  it("review C3: a native client takes the fit only by gaining focus or typing, never by losing focus or merely attaching", () => {
+    const seen = { at: 1000, focused: new Set(["desk"]), present: new Set(["desk", "tile"]) };
+    const c = (o: Partial<Parameters<typeof takesSize>[0]>) => ({ name: "tile", focused: false, activity: 990, created: 900, focusEvents: true, ...o });
+    expect(takesSize(c({ focused: false, activity: 1005 }), seen)).toBe(false);                 // loses focus (focus-out bumps activity)
+    expect(takesSize(c({ focused: true, activity: 1001 }), seen)).toBe(true);                   // gains focus after the fit
+    expect(takesSize(c({ name: "desk", focused: true, activity: 990 }), seen)).toBe(false);     // focused since before the fit, untouched
+    expect(takesSize(c({ name: "desk", focused: true, activity: 1003 }), seen)).toBe(true);     // focused since before, and typed
+    expect(takesSize(c({ name: "new", focused: true, created: 1004, activity: 1004 }), seen)).toBe(false);   // attached after the fit
+    expect(takesSize(c({ name: "new", focused: true, created: 1004, activity: 1007 }), seen)).toBe(true);    // ... then typed
+    expect(takesSize(c({ focusEvents: false, focused: false, activity: 1002 }), seen)).toBe(true);           // focus-events off: typing
+    expect(takesSize(c({ focusEvents: false, focused: false, activity: 999 }), seen)).toBe(false);
+  });
+
+  it("output reaches viewers as tmux writes it, not on the next poll", async () => {
+    let file = "";
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ startPipePane: async (_n, f) => { file = f; fs.writeFileSync(f, ""); return { ok: true as const }; } }),
+      { pollMs: 3_600_000 }));   // a poll that never comes in this test: only the file's change notice can deliver
+    const got: string[] = [];
+    await broker.attach({ send: (d: string) => { got.push(d); }, close: () => {} });
+    got.length = 0;
+    // One turn of the loop first: on macOS a write in the same turn the watcher was armed in isn't reported (the product loses at most
+    // one poll there); the point here is what happens to later writes.
+    await new Promise((r) => setImmediate(r));
+    fs.appendFileSync(file, "typed x");
+    const t0 = Date.now();
+    while (!got.join("").includes("typed x") && Date.now() - t0 < 2000) await new Promise((r) => setTimeout(r, 5));
+    expect(got.join("")).toContain("typed x");
+    expect(Date.now() - t0).toBeLessThan(1000);
   });
 
   it("test 3b: serializes rapid input before calling tmux (ordering preserved)", async () => {
@@ -217,8 +681,8 @@ describe("TerminalSessionBroker", () => {
       sendKeys: async (_name, keys) => { sent.push(...keys); return { ok: true }; },
     })));
     const before = broker.inputGeneration;
-    await expect(broker.input({ type: "text", text: "unfinished" }, before)).rejects.toMatchObject({ cancelQueued: true, inputIssued: true });
-    await expect(broker.input({ type: "keys", keys: ["Enter"] }, before)).rejects.toMatchObject({ code: "terminal_input_cancelled" });
+    await expect(broker.input({ type: "text", text: "unfinished" }, undefined, before)).rejects.toMatchObject({ cancelQueued: true, inputIssued: true });
+    await expect(broker.input({ type: "keys", keys: ["Enter"] }, undefined, before)).rejects.toMatchObject({ code: "terminal_input_cancelled" });
     await broker.input({ type: "keys", keys: ["C-u"] });
     expect(sent).toEqual(["C-u"]);
   });
@@ -954,7 +1418,124 @@ describe("terminal snapshot styling (#2598)", () => {
 // pane-global copy-mode (which would freeze every viewer). A scrolled subscriber is
 // painted a static history window and SKIPPED by the live fanout until it returns to
 // the bottom (offset 0), where it repaints the live screen and rejoins the fanout.
+describe("TerminalSessionBroker - Find in the pane's history", () => {
+  type Found = { total: number; index: number; offset: number; row: number; searched: number; text: string; asked: number };
+  // Real tmux: `capture-pane -S -N` ends at the live bottom with ~N history lines above the screen. L1..L60, L60 the live bottom.
+  const BUF = Array.from({ length: 60 }, (_, i) => (i === 9 ? "an \x1b[1mErr\x1b[0mor at L10" : i === 29 ? "error at L30" : i === 58 ? "error at L59" : `L${i + 1}`));
+  const ROWS = 5;
+  const tmuxFor = (buf: string[] | null) => makeTmux({
+    capturePaneContent: vi.fn(async (_n: string, n: number) => (buf ? buf.slice(buf.length - Math.min(buf.length, n + ROWS)).join("\n") : null)),
+    capturePaneScreen: async () => (buf ? buf.slice(-ROWS).join("\n") : null),
+  });
+  const viewer = () => {
+    const found: Found[] = [], scrolled: Array<[number, boolean]> = [];
+    return { found, scrolled, sub: { ...makeSub(), geometry: () => {}, scrolled: (o: number, t: boolean) => { scrolled.push([o, t]); }, found: (f: Found) => { found.push(f); } } };
+  };
+
+  it("finds lines newest first, case-insensitive and through colour, reads FIND_LINES back, and says how far it searched", async () => {
+    const tmux = tmuxFor(BUF);
+    const broker = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    await broker.find(v.sub, "ERROR", 1);
+    expect(tmux.capturePaneContent).toHaveBeenLastCalledWith("dev@rig", FIND_LINES + ROWS, { escapeSequences: true });
+    // Matches, newest first: L59 (on the live screen), L30, L10 (its "Err" in bold). Index 1 is L30, drawn mid-window.
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 1, offset: 28, row: 2, searched: 60, text: "ERROR", asked: 1 });
+    const painted = v.sub.received.at(-1)!;
+    expect(painted).toContain("\x1b[3;1Herror at L30");
+    expect(painted).toContain("\x1b[1;1HL28");
+    expect(painted).not.toContain("L33");
+    expect(v.scrolled.at(-1)).toEqual([28, false]);
+  });
+
+  it("Next past the oldest match wraps to the newest; one on the live screen goes back to live", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", tmuxFor(BUF), { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    await broker.find(v.sub, "error", 2);
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 2, offset: 48, row: 2, searched: 60, text: "error", asked: 2 });   // L10, mid-window (L8..L12)
+    await broker.find(v.sub, "error", 3);
+    // Wrapped to index 0: L59 is on the live screen, so this viewer goes live and the row is on the screen (L56..L60, row 3).
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 0, offset: 0, row: 3, searched: 60, text: "error", asked: 3 });
+    expect(v.scrolled.at(-1)).toEqual([0, false]);
+    await broker.find(v.sub, "error", -1);
+    expect(v.found.at(-1)).toMatchObject({ index: 2 });
+  });
+
+  it("no match says how many lines were searched; an unreadable pane says none; words that are only spaces find nothing, and say so", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", tmuxFor(BUF), { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    await broker.find(v.sub, "nowhere", 0);
+    expect(v.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 60, text: "nowhere", asked: 0 });
+    await broker.find(v.sub, "   ", 0);
+    expect(v.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 0, text: "   ", asked: 0 });
+    const gone = track(new TerminalSessionBroker("dev@rig", tmuxFor(null), { pollMs: 10, rows: ROWS }));
+    const w = viewer();
+    await gone.attach(w.sub);
+    await gone.find(w.sub, "error", 0);
+    expect(w.found.at(-1)).toEqual({ total: 0, index: 0, offset: 0, row: -1, searched: 0, text: "error", asked: 0 });
+  });
+
+  it("an index that isn't a finite number reads as 0, never NaN", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", tmuxFor(BUF), { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    await broker.find(v.sub, "error", Infinity);
+    expect(v.found.at(-1)).toEqual({ total: 3, index: 0, offset: 0, row: 3, searched: 60, text: "error", asked: 0 });
+    expect(v.scrolled.every(([o]) => Number.isFinite(o))).toBe(true);
+  });
+
+  it("a live-screen match whose repaint a newer scroll overtakes sends no answer: the newer request owns the view", async () => {
+    let slow = false, release = () => {};
+    const tmux = makeTmux({
+      capturePaneContent: vi.fn(async (_n: string, n: number) => BUF.slice(BUF.length - Math.min(BUF.length, n + ROWS)).join("\n")),
+      capturePaneScreen: async () => { if (slow) await new Promise<void>((r) => { release = r; }); return BUF.slice(-ROWS).join("\n"); },
+    });
+    const broker = track(new TerminalSessionBroker("dev@rig", tmux, { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await broker.attach(v.sub);
+    slow = true;
+    const finding = broker.find(v.sub, "error", 0);   // L59 is on the live screen: it repaints live first
+    await new Promise((r) => setTimeout(r, 20));
+    const wheel = broker.scroll(v.sub, 5);   // the person scrolls while that repaint waits
+    release(); await finding; await wheel;
+    expect(v.found).toEqual([]);
+  });
+
+  it("the top of the history only when the read reached its start, not the edge of what Find reads", async () => {
+    const short = ["error first", ...BUF.slice(1)];
+    const a = track(new TerminalSessionBroker("dev@rig", tmuxFor(short), { pollMs: 10, rows: ROWS }));
+    const v = viewer();
+    await a.attach(v.sub);
+    await a.find(v.sub, "error first", 0);
+    expect(v.scrolled.at(-1)).toEqual([55, true]);
+    const long = ["error first", ...Array.from({ length: FIND_LINES + ROWS - 1 }, (_, i) => `M${i}`)];
+    const b = track(new TerminalSessionBroker("dev@rig", tmuxFor(long), { pollMs: 10, rows: ROWS }));
+    const w = viewer();
+    await b.attach(w.sub);
+    await b.find(w.sub, "error first", 0);
+    expect(w.scrolled.at(-1)).toEqual([FIND_LINES, false]);
+  });
+});
+
 describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", () => {
+  it("a geometry viewer hears where its scroll-back landed: the offset, or less at the top of the history; 0 back at live", async () => {
+    const BUF = Array.from({ length: 20 }, (_, i) => `L${i + 1}`);
+    const ROWS = 3;
+    const capturePaneContent = vi.fn(async (_n: string, n: number) => BUF.slice(BUF.length - Math.min(BUF.length, n + ROWS)).join("\n"));
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ capturePaneContent, capturePaneScreen: async () => "L18\nL19\nL20" }), { pollMs: 10, rows: ROWS }));
+    const heard: Array<[number, boolean]> = [];
+    const a = { ...makeSub(), geometry: () => {}, scrolled: (o: number, top: boolean) => { heard.push([o, top]); } };
+    await broker.attach(a);
+    await broker.scroll(a, 5);
+    expect(heard.at(-1)).toEqual([5, false]);
+    await broker.scroll(a, 1000);   // past the top: the window starts at L1, which is 17 lines above the live bottom
+    expect(heard.at(-1)).toEqual([17, true]);
+    await broker.scroll(a, 0);
+    expect(heard.at(-1)).toEqual([0, false]);
+  });
+
   it("scroll(offset>0) paints a BOTTOM-anchored tmux history window (offset lines up) to ONLY that subscriber", async () => {
     // Model REAL tmux: `capture-pane -p -S -N` returns a buffer that ENDS at the live
     // bottom and contains ~N lines of history ABOVE the visible screen PLUS the screen
@@ -1614,6 +2195,127 @@ describe("pane size for a viewer that asked (geometry)", () => {
     expect(sized.sizes).toEqual([[80, 24], [100, 30]]);
   });
 
+  it("after a size change, each live viewer that follows the size gets the screen again, once, after it's told the size", async () => {
+    // The agent redraws for the new size while the viewer's grid still has the old one; without a fresh screen that stays garbled.
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    const plain = makeSub();
+    await broker.attach(sized);
+    await broker.attach(plain);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    await vi.waitFor(() => expect(sized.received.some((d) => d.includes("SCREEN 117x28"))).toBe(true), { timeout: 2000 });
+    const seed = sized.received.find((d) => d.includes("SCREEN 117x28"))!;
+    expect(seed).toContain("\x1b[2J");
+    expect(sized.order.indexOf("size 117x28")).toBeGreaterThanOrEqual(0);
+    expect(sized.order.lastIndexOf("output")).toBeGreaterThan(sized.order.indexOf("size 117x28"));
+    await new Promise((r) => setTimeout(r, 600));
+    expect(sized.received.filter((d) => d.includes("SCREEN 117x28"))).toHaveLength(1);
+    expect(sized.sizes).toEqual([[80, 24], [117, 28]]);
+    // A viewer that doesn't follow the size keeps its own grid: no new screen for it.
+    expect(plain.received.some((d) => d.includes("SCREEN 117x28"))).toBe(false);
+  });
+
+  it("the screen comes again only once the agent's redraw is over: not while the pane is still writing", async () => {
+    // A capture taken mid-redraw leaves out what the agent writes during the repaint (the viewer is out of the fanout then), so the
+    // viewer would keep a garbled screen: the repaint waits for the output to go quiet.
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    await vi.waitFor(() => expect(sized.sizes).toEqual([[80, 24], [117, 28]]), { timeout: 1000 });
+    // The agent redraws for ~800 ms after the resize.
+    let lastWrite = 0;
+    for (let i = 0; i < 16; i++) { fs.appendFileSync(broker.pipeOutputPath!, `redraw ${i}\n`); lastWrite = Date.now(); await new Promise((r) => setTimeout(r, 50)); }
+    let seededAt = 0;
+    await vi.waitFor(() => { const hit = sized.received.some((d) => d.includes("SCREEN 117x28")); if (hit && !seededAt) seededAt = Date.now(); expect(hit).toBe(true); }, { timeout: 2000, interval: 10 });
+    expect(seededAt - lastWrite).toBeGreaterThanOrEqual(100);
+    expect(sized.received.join("")).toContain("redraw 15");
+  });
+
+  it("an agent that never goes quiet still gets its viewers the screen again, within a few seconds of the size change", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    const changed = Date.now();
+    let writing = true;
+    const writer = (async () => { while (writing) { fs.appendFileSync(broker.pipeOutputPath!, "tick\n"); await new Promise((r) => setTimeout(r, 40)); } })();
+    try {
+      await vi.waitFor(() => expect(sized.received.some((d) => d.includes("SCREEN 117x28"))).toBe(true), { timeout: 5000, interval: 20 });
+      expect(Date.now() - changed).toBeLessThan(4500);
+    } finally { writing = false; await writer; }
+  }, 10000);
+
+  it("a repaint forced by the deadline while the agent still writes gets one more once it goes quiet, and no chain after that", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    const seeds = () => sized.received.filter((d) => d.includes("SCREEN 117x28")).length;
+    // Writing past the 3 s deadline, then quiet: the forced repaint, then its follow-up after the quiet.
+    let writing = true, lastWrite = 0;
+    const writer = (async () => { while (writing) { fs.appendFileSync(broker.pipeOutputPath!, "tick\n"); lastWrite = Date.now(); await new Promise((r) => setTimeout(r, 40)); } })();
+    try {
+      await vi.waitFor(() => expect(seeds()).toBe(1), { timeout: 5000, interval: 20 });
+      await new Promise((r) => setTimeout(r, 400));
+    } finally { writing = false; await writer; }
+    await vi.waitFor(() => expect(seeds()).toBe(2), { timeout: 2000, interval: 20 });
+    expect(Date.now() - lastWrite).toBeGreaterThanOrEqual(100);
+    await new Promise((r) => setTimeout(r, 800));
+    expect(seeds()).toBe(2);
+  }, 12000);
+
+  it("an agent that never goes quiet gets the forced repaint and one follow-up, never a repaint every few seconds", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    let writing = true;
+    const writer = (async () => { while (writing) { fs.appendFileSync(broker.pipeOutputPath!, "tick\n"); await new Promise((r) => setTimeout(r, 40)); } })();
+    try {
+      await new Promise((r) => setTimeout(r, 8000));
+      expect(sized.received.filter((d) => d.includes("SCREEN 117x28")).length).toBe(2);
+    } finally { writing = false; await writer; }
+  }, 15000);
+
+  it("a viewer scrolled back is told the new size but keeps its window: no screen until it returns to live", async () => {
+    let size = { x: 0, y: 0, width: 80, height: 24 };
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneScreen: async () => `SCREEN ${size.width}x${size.height}`,
+      capturePaneContent: async () => Array.from({ length: 60 }, (_, i) => `old ${i}`).join("\n"),
+      getPaneCursorPosition: async () => size,
+    }), { pollMs: 10, livenessMs: 10 }));
+    const sized = makeSizedSub();
+    await broker.attach(sized);
+    await broker.scroll(sized, 5);
+    size = { x: 3, y: 2, width: 117, height: 28 };
+    await vi.waitFor(() => expect(sized.sizes).toEqual([[80, 24], [117, 28]]), { timeout: 2000 });
+    await new Promise((r) => setTimeout(r, 600));
+    expect(sized.received.some((d) => d.includes("SCREEN 117x28"))).toBe(false);
+    await broker.scroll(sized, 0);
+    expect(sized.received.some((d) => d.includes("SCREEN 117x28"))).toBe(true);
+  });
+
   it("an unreadable size sends nothing and keeps the viewer attached", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
       capturePaneScreen: async () => "screen",
@@ -1672,5 +2374,75 @@ describe("pane size for a viewer that asked (geometry)", () => {
     await back;
     expect(sized.order.length).toBe(told);
     expect(sized.sizes).toEqual([[80, 24]]);
+  });
+});
+
+describe("a fit's sizes: nothing in between (each size costs the agent a redraw)", () => {
+  /** A window @1 modelled the way tmux sizes it: a resize fixes it at that size; with its own window-size unset it follows a client that
+   *  sizes it (not ignore-size, not read-only), unless window-size manual is set globally. The resizes and option writes, in order. */
+  function windowTmux(clients: Array<{ name: string; focused: boolean; activity: number; width: number; height: number; control: boolean; readonly: boolean; ignoreSize: boolean }>, globalManual = false) {
+    const opts = new Map<string, string>(); let own: string | null = null; let size = { w: 150, h: 45 };
+    const events: string[] = [];
+    const follow = () => { const c = clients.find((x) => !x.ignoreSize && !x.readonly && x.height > 0); if (own === null && !globalManual && c) size = { w: c.width, h: c.height }; };
+    const tmux = makeTmux({
+      readWindow: async (_t: string, o: string) => ({ id: "@1", userOption: opts.get(o) ?? "" }),
+      getWindowLocalOption: async (_t: string, o: string) => (o === "window-size" ? own : null),
+      setWindowOption: async (_t: string, o: string, v: string) => { if (o === "window-size") { own = v; events.push(`window-size ${v}`); } else opts.set(o, v); return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, o: string, v: string | null) => { if (o === "window-size") { own = v; events.push(`window-size ${v ?? "unset"}`); follow(); } else if (v === null) opts.delete(o); else opts.set(o, v); return { ok: true as const }; },
+      resizeWindow: async (_w: string, c: number, r: number) => { size = { w: c, h: r }; own = "manual"; events.push(`resize ${c}x${r}`); return { ok: true as const }; },
+      getPaneCursorPosition: async () => ({ x: 0, y: 0, width: size.w, height: size.h }),
+      listSizingClients: async () => clients,
+    } as Partial<BrokerTmux>);
+    return { tmux, events, size: () => `${size.w}x${size.h}`, own: () => own };
+  }
+  const desk = { name: "/dev/pts/1", focused: false, activity: 0, width: 110, height: 35, control: false, readonly: false, ignoreSize: false };
+  const fitThenRelease = async (w: ReturnType<typeof windowTmux>) => {
+    const b = track(new TerminalSessionBroker("dev@rig", w.tmux, { pollMs: 10 }));
+    const phone = { ...makeSub(), geometry: () => {}, fit: () => {} };
+    await b.attach(phone);
+    expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
+    w.events.length = 0;
+    expect(await b.releaseFit(phone, "released")).toBe(true);
+  };
+
+  it("a fit resizes the window before it fixes it, so the agent never sees tmux's default size on the way", async () => {
+    const w = windowTmux([desk]);
+    const b = track(new TerminalSessionBroker("dev@rig", w.tmux, { pollMs: 10 }));
+    const phone = { ...makeSub(), geometry: () => {}, fit: () => {} };
+    await b.attach(phone);
+    expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
+    expect(w.events.indexOf("resize 46x30")).toBeGreaterThanOrEqual(0);
+    expect(w.events.indexOf("resize 46x30")).toBeLessThan(w.events.indexOf("window-size manual"));
+  });
+
+  it("a fit tells viewers the new size at once, not on the next liveness tick, and then gives them the screen again", async () => {
+    const w = windowTmux([desk]);
+    w.tmux.capturePaneScreen = async () => "screen";
+    const b = track(new TerminalSessionBroker("dev@rig", w.tmux, { pollMs: 10, livenessMs: 60_000 }));
+    const sizes: Array<[number, number]> = [];
+    const received: string[] = [];
+    const phone = { ...makeSub(), send: (d: string) => { received.push(d); }, geometry: (c: number, r: number) => { sizes.push([c, r]); }, fit: () => {} };
+    await b.attach(phone);
+    expect(sizes).toEqual([[150, 45]]);
+    const before = received.length;
+    expect(await b.fitTo(phone, 46, 30, "an iPhone")).toBe(true);
+    await vi.waitFor(() => expect(sizes).toEqual([[150, 45], [46, 30]]), { timeout: 200 });
+    await vi.waitFor(() => expect(received.slice(before).some((d) => d.includes("\x1b[2J"))).toBe(true), { timeout: 1500 });
+  });
+
+  it("the give-back leaves the window to an attached client that sizes it: no resize to the size from before the fit", async () => {
+    const w = windowTmux([desk]);
+    await fitThenRelease(w);
+    expect(w.events).toEqual(["window-size unset"]);
+    expect(w.size()).toBe("110x35");
+  });
+
+  it("when nothing resizes it (no client that sizes it, or window-size manual set globally), the size from before the fit goes back", async () => {
+    for (const [clients, globalManual] of [[[], false], [[{ ...desk, ignoreSize: true }], false], [[{ ...desk, height: 0, control: true }], false], [[desk], true]] as const) {
+      const w = windowTmux([...clients], globalManual);
+      await fitThenRelease(w);
+      expect(w.events, JSON.stringify({ clients, globalManual })).toEqual(["window-size unset", "resize 150x45", "window-size unset"]);
+      expect(w.size()).toBe("150x45"); expect(w.own()).toBe(null);
+    }
   });
 });

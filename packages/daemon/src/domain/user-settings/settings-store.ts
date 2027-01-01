@@ -237,6 +237,8 @@ export const SETTINGS_VALID_KEYS = [
   // The managed ~/.tmux.conf block's history-limit; written by `rig setup` (CLI), twin of the CLI key.
   "terminal.history_limit",
   "terminal.fixed_geometry",
+  // Who sizes an agent's terminal: "lease" (the terminal service, one holder) or "latest" (tmux's own rule for native clients).
+  "terminal.sizing",
   "terminal.inherit_tmux_environment",
   // macOS window launcher app choice; CLI-read, twin of the CLI key (#5642).
   "terminal.macos_app",
@@ -418,6 +420,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "terminal.tmux_server": { primary: "OPENRIG_TMUX_SERVER" },
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
+  "terminal.sizing": { primary: "OPENRIG_TERMINAL_SIZING" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
   "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
@@ -555,6 +558,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "terminal.tmux_server": ["terminal", "tmuxServer"],
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
+  "terminal.sizing": ["terminal", "sizing"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
   "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
@@ -970,6 +974,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "terminal.tmux_server": return "inherit";
     case "terminal.history_limit": return 10000;
     case "terminal.fixed_geometry": return false;
+    case "terminal.sizing": return "lease";
     case "terminal.inherit_tmux_environment": return false;
     case "terminal.macos_app": return "";
     case "output.compact": return false;
@@ -1068,6 +1073,7 @@ function choiceConstraint(choices: readonly string[], message: (raw: string) => 
   });
 }
 const PROVIDER_SELECTED_CHOICES: readonly string[] = ["", "claude", "codex", "claude,codex", "codex,claude"];
+const TERMINAL_SIZING_CHOICES: readonly string[] = ["lease", "latest"];
 const MACOS_APP_CHOICES: readonly string[] = ["", "ghostty", "terminal", "iterm2"];
 
 function positiveIntegerConstraint(key: string) {
@@ -1139,6 +1145,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   },
   "policies.seat_scale.protected_rigs": seatScaleRigListConstraint,
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
+  "terminal.sizing": described({ choices: TERMINAL_SIZING_CHOICES }, (raw, value) => {
+    if (typeof value !== "string" || !TERMINAL_SIZING_CHOICES.includes(value)) {
+      throw new Error(`Invalid value for terminal.sizing: must be "lease" or "latest", got "${raw}"`);
+    }
+  }),
   "terminal.tmux_server": choiceConstraint(["inherit", "isolated"],
     (raw) => `Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`),
   // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.

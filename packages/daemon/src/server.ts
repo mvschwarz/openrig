@@ -1196,7 +1196,8 @@ export function createApp(deps: AppDeps): Hono {
     injectWebSocket = ws.injectWebSocket as never;
     _lastInjectWebSocket = injectWebSocket;
     const closeTerminalSessions = registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
-      fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true });
+      fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true,
+      sizing: () => (deps.settingsStore?.resolveOne("terminal.sizing").value === "latest" ? "latest" : "lease") });
     if (reverseHub) {
       registerReverseChannelRoute(app, ws.upgradeWebSocket as never, reverseHub);
       // Pairing a machine that can't be reached: the owner's attempts (operator bearer) and the machine's attempt connection.

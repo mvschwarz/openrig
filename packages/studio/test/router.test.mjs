@@ -95,6 +95,18 @@ test("a paired machine's file peek keeps its root whole: m:<machine>:<folder>, t
   assert.deepEqual(R.parse("/files/work?peek=file:work:a:b.md").peek, { file: { root: "work", path: "a:b.md" } });
 });
 
+test("a place's front is what its tab opens; an agent, a card or a filter is a page inside it (a phone's tab goes back to the front)", () => {
+  assert.equal(R.atFront("http://studio.local/agents", "agents"), true);
+  assert.equal(R.atFront("http://studio.local/agents?peek=file:work:a.md", "agents"), true, "an open drawer is still the front");
+  assert.equal(R.atFront("http://studio.local" + R.href({ agent: "lead@team" }), "agents"), false, "an agent's page is inside Agents");
+  assert.equal(R.atFront("http://studio.local" + R.href({ agent: "lead@team", tab: "term" }), "agents"), false);
+  assert.equal(R.atFront("http://studio.local/agents?in=loc%3Ahere", "agents"), false, "a location's list is inside Agents too");
+  assert.equal(R.atFront("http://studio.local/", "home"), true, "Studio's root is Home's front");
+  assert.equal(R.atFront("http://studio.local/home", "home"), true);
+  assert.equal(R.atFront("http://studio.local/agents?in=loc%3Aharbor-box", "agents"), false);
+  assert.equal(R.atFront("http://studio.local/agents", "needs"), false, "another place's front isn't this one's");
+});
+
 test("People links round-trip, What I bring you with them", () => {
   assert.equal(R.href({ people: {} }), "/people");
   assert.equal(R.href({ people: { who: "you", notes: true } }), "/people/you/notes");

@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>Agents: an agent's page on a phone</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+<style>body { margin: 0; }</style></head>
+<body>
+<!-- An agent's page inside the real <openrig-shell> frame (narrow below its breakpoint), as Studio's app.mjs builds it: this machine's agent, a
+     paired machine's agent and a network agent, on Conversation and Terminal, against a fake ctx and socket. agent-phone.mjs's window.harness
+     runs the checks (the gate) and opens one variant for a screenshot (harness.open({ v, tab })). No daemon. -->
+<div id="studio" class="dev"><openrig-shell product="OpenRig"><div slot="sidebar" class="vside"></div><div class="vmain" tabindex="-1"><div id="main" style="display:contents"></div></div></openrig-shell></div>
+<script type="module" src="./agent-phone.mjs"></script>
+</body></html>

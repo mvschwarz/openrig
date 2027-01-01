@@ -187,7 +187,7 @@ test("the page: a Terminal tab only under the rule, as the same terminal() at th
   assert.match(fn, /const tabs = html`<nav class="or-tabs v2a-tabs"/);
   assert.match(fn, /if \(tab === "term" && canTerm\) return ui\.terminal\(el\.querySelector\("\[data-machine-term\]"\), a, ctx, signal, null, \{ info: pairedTermInfo\(r\.machine\?\.id \?\? machine, a\.seat\), typingAt: pairedTypingAt\(r\.machine\?\.id \?\? machine, a\.seat\), machine: /);
   const index = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(index, /machineAgent\(el, route, ctx, signal, \{ APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS\.tabs, typed \}\)/);
+  assert.match(index, /machineAgent\(el, route, ctx, signal, \{ APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS\.tabs, typed, phoneNav \}\)/);
   const term = index.slice(index.indexOf("async function terminal("), index.indexOf("\n}\n", index.indexOf("async function terminal(")));
   assert.match(term, /const infoPath = paired\?\.info \?\? `\/api\/studio\/agents\/\$\{encodeURIComponent\(a\.id\)\}\/terminal`;/);
   assert.match(term, /if \(known && !paired\) sizeTimer = setTimeout\(followSize, 3000\);/, "no size poll for a remote seat");

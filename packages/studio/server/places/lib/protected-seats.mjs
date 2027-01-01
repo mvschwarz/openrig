@@ -11,16 +11,24 @@ export const PROTECTED_CODE = "protected_target";
 const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
 
+/** The longest words a Find frame carries (Core searches for at most this many characters). */
+export const FIND_TEXT_MAX = 200;
+
 /**
- * Is a terminal client frame one a watcher may send to a protected seat? Only scroll-back is (Core's `{type:"scroll", offset}`, read-only
- * and per viewer). Keys and text are input; any other type, and anything that isn't a well-formed frame, is refused (fail closed).
+ * Is a terminal client frame one a watcher may send to a protected seat? Only scroll-back and Find are, both read-only and per viewer:
+ * Core's `{type:"scroll", offset}`, and `{type:"find", text, index}` with words up to FIND_TEXT_MAX and a whole-number index. Keys and text
+ * are input; any other type or key, and anything that isn't a well-formed frame, is refused (fail closed).
  * @param {unknown} raw the frame as received (a string, bytes such as a Node Buffer, or anything else)
  */
 export function watchFrame(raw) {
   let f;
   try { f = JSON.parse(typeof raw === "string" ? raw : raw instanceof Uint8Array ? new TextDecoder().decode(raw) : ""); } catch { return false; }
-  return !!f && typeof f === "object" && !Array.isArray(f) && f.type === "scroll" && Object.keys(f).every((k) => k === "type" || k === "offset")
-    && Number.isFinite(f.offset);
+  if (!f || typeof f !== "object" || Array.isArray(f)) return false;
+  const only = (/** @type {string[]} */ keys) => Object.keys(f).every((k) => keys.includes(k));
+  if (f.type === "scroll") return only(["type", "offset"]) && Number.isFinite(f.offset);
+  if (f.type === "find") return only(["type", "text", "index"]) && typeof f.text === "string" && f.text.length <= FIND_TEXT_MAX
+    && (f.index === undefined || (Number.isInteger(f.index) && Math.abs(f.index) <= 1_000_000));
+  return false;
 }
 
 /**

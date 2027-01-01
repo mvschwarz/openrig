@@ -270,6 +270,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "terminal.tmux_server",
       "terminal.history_limit",
       "terminal.fixed_geometry",
+      "terminal.sizing",
       "terminal.inherit_tmux_environment",
       "terminal.macos_app",
       // Slice 15 (OPR.0.7.0.15) — compact command-output defaults switch.

@@ -1,14 +1,21 @@
 // Protected seats: watchable and messageable, never typed into. Studio's reading of the one list Core keeps for each paired machine.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { watchFrame, protectedSeats, PROTECTED_CODE } from "../server/places/lib/protected-seats.mjs";
+import { watchFrame, protectedSeats, PROTECTED_CODE, FIND_TEXT_MAX } from "../server/places/lib/protected-seats.mjs";
 
-test("a watcher's frame: only scroll-back passes; keys, text, unknown types and anything malformed are refused", () => {
+test("a watcher's frame: only scroll-back and Find pass; keys, text, unknown types and anything malformed are refused", () => {
   assert.equal(watchFrame(JSON.stringify({ type: "scroll", offset: 40 })), true);
+  // Find is read-only and per viewer, like scroll-back: bounded words and a whole-number index.
+  assert.equal(watchFrame(JSON.stringify({ type: "find", text: "error", index: 2 })), true);
+  assert.equal(watchFrame(JSON.stringify({ type: "find", text: "x".repeat(FIND_TEXT_MAX), index: -1 })), true);
+  assert.equal(watchFrame(JSON.stringify({ type: "find", text: "error" })), true, "no index: the newest match");
   assert.equal(watchFrame(Buffer.from(JSON.stringify({ type: "scroll", offset: 0 }))), true, "a Buffer frame reads the same");
   for (const f of [
     { type: "keys", keys: ["Enter"] }, { type: "text", text: "rm -rf ~" }, { type: "paste", text: "x" }, { type: "resize", cols: 80 },
     { type: "scroll", offset: "40" }, { type: "scroll", offset: 1, text: "smuggled" }, { type: "scroll" }, { type: "SCROLL", offset: 1 },
+    { type: "find", text: "x".repeat(FIND_TEXT_MAX + 1), index: 0 }, { type: "find", text: 7, index: 0 }, { type: "find", index: 0 },
+    { type: "find", text: "x", index: 1.5 }, { type: "find", text: "x", index: 2_000_000 }, { type: "find", text: "x", index: "1" },
+    { type: "find", text: "x", index: 0, keys: ["Enter"] },
     [{ type: "scroll", offset: 1 }], null, 7,
   ]) assert.equal(watchFrame(JSON.stringify(f)), false, JSON.stringify(f));
   for (const raw of ["", "not json", "{", undefined, null, 12, {}]) assert.equal(watchFrame(raw), false, String(raw));

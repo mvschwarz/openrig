@@ -56,9 +56,10 @@ test("the line under the name: '<harness> · <rig> · <machine>', only what Stud
   assert.equal(answersTo(agent(), null), null);
 });
 
-test("the breadcrumb: location · rig · pod, each a link into Agents; a phone starts at Agents and leaves the location out", () => {
+test("the breadcrumb: location · rig · pod, each a link into Agents; a phone leaves the location out (its way back is the row above)", () => {
   const h = toHtml(crumbsOf(agent(), ctx()));
-  assert.match(h, /<li class="v2-phone-only"><a href="\/agents">Agents<\/a><\/li><li class="v2a-desk-only"><a href="\/agents\?in=loc%3Ahere">harbor-box<\/a><\/li>/);
+  assert.match(h, /<ol><li class="v2a-desk-only"><a href="\/agents\?in=loc%3Ahere">harbor-box<\/a><\/li>/);
+  assert.doesNotMatch(h, />Agents</, "no phone-only Agents crumb: phone-nav.mjs's row says it");
   assert.match(h, /<a href="\/agents\?in=rig%3Ahere%7Cteam">team<\/a>/); assert.match(h, /<a href="\/agents\?in=pod%3Ahere%7Cteam%7Cdev">dev<\/a>/);
   // A Hosted box's generic rig is never a crumb: the location already names the machine; the pod keeps its link.
   const box = toHtml(crumbsOf(agent({ id: "workshop-lead@hosted", rig: "hosted", pod: "workshop" }, { rigName: "hosted", logicalId: "workshop.lead" }), ctx()));

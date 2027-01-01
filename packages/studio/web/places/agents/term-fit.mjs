@@ -1,7 +1,8 @@
 // @ts-check
 // A Studio terminal that looks like the agent's real terminal (the text used to never fill the full width, like floating text). The browser terminal takes the agent's pane size exactly (cols x rows), so every line wraps
 // where the agent's terminal wraps it, and it fills the view by FONT SIZE, never by changing columns: Core never resizes the agent's pane
-// for a viewer, and a viewer never squeezes it for others. Core's own UI does the same (FocusedTerminal: the font scales).
+// for a viewer, and a viewer never squeezes it for others. Core's own UI does the same (FocusedTerminal: the font scales). The one
+// exception is a person's explicit "Fit to my phone" (docs/reference/terminal-sessions.md), leased and shown to every viewer.
 
 // Core's canonical terminal size (CANONICAL_COLS/ROWS), used when this machine can't report the agent's pane size.
 export const FALLBACK_GEOMETRY = Object.freeze({ cols: 90, rows: 27 });
@@ -38,6 +39,28 @@ export function fitTerminal({ width, cols, ratio = 0.6, height = 0, rows = 0, ro
   if (whole >= FONT_READABLE || !(height > 0)) return { font: whole, bottom: false };
   const wide = fitFontSize({ width, cols, ratio });
   return { font: wide, bottom: wide > whole };
+}
+
+/**
+ * Where a terminal taller than its box scrolls to (its scrollTop, px) when the whole screen can't be shown: the cursor's row (where the
+ * agent takes input) and the two after it (Claude Code's status line), and on down to the screen's last row with text when that fits with
+ * the cursor's row still in view. Claude Code parks its cursor on a menu's chosen option, so "Esc to cancel" rows below it was cut off on a
+ * phone (a 24-row pane in a 198 px box at the 9 px floor). In a box too short for both, the cursor's own row wins: never past its top.
+ * `cursor` and `lastText` are screen rows (0-based; `lastText` -1 for none), `rowH` the drawn row height, `boxH` the box's visible height.
+ */
+export function scrollToKeep({ cursor, lastText = -1, rowH, boxH, maxScroll }) {
+  if (!(rowH > 0) || !(cursor >= 0)) return 0;
+  const bottom = Math.max(cursor + 3, lastText + 1) * rowH;
+  const t = Math.max(0, Math.min(maxScroll, cursor * rowH, bottom - boxH));
+  // On a whole row where it can be, so the top row isn't cut by the box's edge (a 900x700 window showed a sliced top row): the next row
+  // down when the box scrolls that far (the cursor's row and everything below stay in view), else the row above when the cursor's row and
+  // the text below it still fit whole.
+  const rows = t / rowH;
+  if (t <= 0 || Math.abs(rows - Math.round(rows)) < 0.01) return t;
+  const up = Math.ceil(rows) * rowH, down = Math.floor(rows) * rowH;
+  if (up <= maxScroll && up <= cursor * rowH) return up;
+  if (down + boxH >= Math.max(cursor + 1, lastText + 1) * rowH) return down;
+  return t;
 }
 
 /** The font's cell width per pixel of font size, measured once in the browser (0.6 when it can't be measured). */
