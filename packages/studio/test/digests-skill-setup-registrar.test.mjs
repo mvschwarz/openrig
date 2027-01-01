@@ -159,3 +159,17 @@ test("stopped handover duties are replaced once; a live duty and its registrar s
   assert.ok(active.every(j => j.registeredBySession === "openrig-studio"));
   assert.match(active.find(j => j.specYaml.includes("draft front-page")).specYaml, /--tz America\/Los_Angeles/);
 });
+
+// #5194: a team's post id (and so its spec file's name) now names its rig. A reminder registered before that, for the writer's own pod
+// (its spec names only --pod, as every earlier install's does), is still that team's: re-running setup --register after the upgrade
+// matches it and registers nothing beside it. (The case sk91 worked through and proved on #5206.)
+test("setup --register after the upgrade keeps an own-rig post reminder from before it: nothing registered beside it", t => {
+  const before = { jobId: "post-before", policy: "periodic-reminder", state: "active", targetSession: lead, registeredBySession: lead, intervalSeconds: 86400,
+    specYaml: "message: \"Write today's post for workshop: node /s/digests.mjs draft post --pod workshop, write each line's sentence.\"" };
+  const f = fixture(t, [before]);
+  const out = f.setup("--pod", "workshop");
+  assert.equal(f.jobs().length, 1, `nothing registered beside the earlier reminder: ${out}`);
+  assert.equal(f.jobs()[0].jobId, "post-before");
+  f.setup("--pod", "workshop");
+  assert.equal(f.jobs().length, 1, "and a rerun keeps it so");
+});
