@@ -96,16 +96,15 @@ function cwdOf(pid) {
  * shared machine another user's Studio is never picked. Relative paths are resolved against that process's working folder. When this
  * user runs more than one Studio, it doesn't guess: it says so, and --studio/--config (or the env) choose.
  */
-/** A Studio UI host in `ps -o pid=,args=`: its pid, its folder (before server/host.mjs) and its --config. */
-const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s.*?)?\s--config\s+(\S+)/;
-/** Any Studio host process, whatever its flags: one started with no --config (npm start's `node server/host.mjs`) reads studio-ui.json. */
-const STUDIO_HOST_ANY = /^\s*\d+\s+(?:\S*\/)?node\S*\s+(?:.*\s)?\S*?server\/host\.mjs(?:\s|$)/;
-/** How many Studio hosts this user runs, every one whatever its flags (findStudio's pattern reads only those naming a config, for their
- *  paths; this counts them all, and is counted even when flags or the environment name the Studio). Exactly one
- *  means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
+/** A Studio UI host in `ps -o pid=,args=`, whatever its flags: its pid, its folder (before server/host.mjs) and its --config, or none (npm
+ *  start's `node server/host.mjs` reads studio-ui.json in its working folder). ps joins the arguments with spaces, so a space inside a path
+ *  looks like a separator: the config is the rest of the line, as host.mjs reads no other argument and Core passes --config last. */
+const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s(?:.*?\s)?--config\s+(.*\S))?(?:\s.*)?$/;
+/** How many Studio hosts this user runs, every one whatever its flags (counted even when flags or the environment name the Studio). Exactly
+ *  one means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
 export function studioHostsRunning({ uid = process.getuid?.(), ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
   let out = ""; try { out = uid === undefined ? "" : ps(); } catch { return 0; }
-  return out.split("\n").filter((l) => STUDIO_HOST_ANY.test(l)).length;
+  return out.split("\n").filter((l) => STUDIO_HOST_LINE.test(l)).length;
 }
 export function findStudio({ flags = {}, env = process.env, uid = process.getuid?.(), cwdOf: cwd = cwdOf, exists = fs.existsSync,
   // The list is this user's every process with its whole command line: over 1 MiB on a busy machine, past execFileSync's default buffer,
@@ -130,9 +129,10 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
     const m = STUDIO_HOST_LINE.exec(line);
     if (!m) continue;
     seen++;
-    const rel = !m[2].startsWith("/") || !m[3].startsWith("/"), base = rel ? cwd(m[1]) : "/";
+    const conf = m[3] ?? "studio-ui.json";   // no --config: host.mjs's own default, in its working folder
+    const rel = !m[2].startsWith("/") || !conf.startsWith("/"), base = rel ? cwd(m[1]) : "/";
     if (!base) continue;   // relative paths and no way to read where it runs: not this one
-    const d = path.resolve(base, m[2] || "."), c = path.resolve(base, m[3]);
+    const d = path.resolve(base, m[2] || "."), c = path.resolve(base, conf);
     // pid: the host's, so its working folder can be read when its config names a relative folder (hostCwd).
     if (!found.some((f) => f.dir === d && f.config === c)) found.push({ dir: d, config: c, pid: m[1] });
   }

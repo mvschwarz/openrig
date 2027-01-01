@@ -413,6 +413,30 @@ test("finding Studio: a chosen config or folder finds its running host however t
   assert.equal(other.dir, null); assert.match(other.why, /no Studio running here uses /);
 });
 
+test("finding Studio: a --config path with spaces is read whole (ps joins a host's arguments with spaces)", () => {
+  const SPACED = " 7 node /opt/ui/server/host.mjs --config /tmp/Team Space/studio.json\n";
+  const want = { dir: "/opt/ui", config: "/tmp/Team Space/studio.json", pid: "7" };
+  assert.deepEqual(findStudio({ flags: { config: "/tmp/Team Space/studio.json" }, env: {}, uid: 1, exists: () => true, ps: () => SPACED }), want, "a chosen config with a space");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => SPACED }), want, "the one running Studio's config, nothing chosen");
+  // A busy machine: the chosen config takes its own host, never the other one; a path that's only the start of it is no host's.
+  const BUSY = SPACED + " 5 node /core/ui/server/host.mjs --config /core/rt/studio-ui.json\n";
+  assert.deepEqual(findStudio({ flags: { config: "/tmp/Team Space/studio.json" }, env: {}, uid: 1, exists: () => true, ps: () => BUSY }), want);
+  assert.match(findStudio({ flags: { config: "/tmp/Team" }, env: {}, uid: 1, exists: () => true, ps: () => BUSY }).why ?? "", /no Studio running here uses \/tmp\/Team;/);
+});
+
+test("finding Studio: a host started with no --config (npm start) is a running Studio, reading studio-ui.json in its working folder", () => {
+  const PLAIN = " 8 node server/host.mjs\n", at = (pid) => (pid === "8" ? "/home/me/studio-ui" : null);
+  const want = { dir: "/home/me/studio-ui", config: "/home/me/studio-ui/studio-ui.json", pid: "8" };
+  assert.deepEqual(findStudio({ flags: { studio: "/home/me/studio-ui" }, env: {}, uid: 1, cwdOf: at, exists: () => true, ps: () => PLAIN }), want, "--studio alone");
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/home/me/studio-ui" }, uid: 1, cwdOf: at, exists: () => true, ps: () => PLAIN }), want, "the environment's folder alone");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: at, ps: () => PLAIN }), want, "nothing chosen");
+  // Where it runs can't be read: it's still running, so never the restart wait, and the choice it can't complete is said.
+  const unread = findStudio({ flags: { studio: "/home/me/studio-ui" }, env: {}, uid: 1, cwdOf: () => null, exists: () => true, ps: () => PLAIN });
+  assert.equal(unread.notRunning, undefined); assert.match(unread.why ?? "", /no Studio running here uses \/home\/me\/studio-ui;/);
+  // A chosen config that isn't this host's still never takes it.
+  assert.match(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, cwdOf: at, exists: () => true, ps: () => PLAIN }).why ?? "", /no Studio running here uses \/second\/studio-ui\.json;/);
+});
+
 // Studio's workstream registry as Studio writes it: each workstream lists its slices.
 function registryDir(streams, raw) {
   const d = tmp();
