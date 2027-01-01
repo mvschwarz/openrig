@@ -149,6 +149,9 @@ Examples:
     .option("--json", "JSON output")
     .action(async (opts: { runtime?: string; json?: boolean }) => {
       try {
+        if (opts.runtime && opts.runtime !== "claude-code" && opts.runtime !== "codex") {
+          console.error(`unknown runtime '${opts.runtime}'; known runtimes are claude-code, codex`);
+        }
         const client = await getClient();
         const res = await client.get<AgentImageEntryWire[]>("/api/agent-images/library");
         if (res.status !== 200) throw new Error(`Daemon returned HTTP ${res.status}`);

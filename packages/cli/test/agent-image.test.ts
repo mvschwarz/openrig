@@ -220,6 +220,65 @@ describe("rig agent-image create — --image-version flag", () => {
   });
 });
 
+describe("rig agent-image list runtime filter", () => {
+  it("warns for an unknown runtime while preserving the filtered JSON result", async () => {
+    const get = vi.fn(async () => ({ status: 200, data: [{ name: "saved", runtime: "claude-code" }] }));
+    const client = { get } as unknown as DaemonClient;
+    const program = new Command().addCommand(agentImageCommand({ lifecycleDeps: runningLifecycleDeps(1), clientFactory: () => client }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await program.parseAsync(["node", "rig", "agent-image", "list", "--runtime", "codxe", "--json"]);
+      expect(error.mock.calls.join("\n")).toContain("unknown runtime 'codxe'; known runtimes are claude-code, codex");
+      expect(get).toHaveBeenCalledWith("/api/agent-images/library");
+      expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toEqual([]);
+      expect(process.exitCode).toBeUndefined();
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+      process.exitCode = undefined;
+    }
+  });
+
+  it("keeps the ordinary empty-list message for an unknown runtime", async () => {
+    const get = vi.fn(async () => ({ status: 200, data: [{ name: "saved", runtime: "claude-code" }] }));
+    const client = { get } as unknown as DaemonClient;
+    const program = new Command().addCommand(agentImageCommand({ lifecycleDeps: runningLifecycleDeps(1), clientFactory: () => client }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await program.parseAsync(["node", "rig", "agent-image", "list", "--runtime", "newer-runtime"]);
+      expect(error.mock.calls.join("\n")).toContain("unknown runtime 'newer-runtime'");
+      expect(get).toHaveBeenCalledWith("/api/agent-images/library");
+      expect(log.mock.calls.join("\n")).toContain("No agent images.");
+      expect(process.exitCode).toBeUndefined();
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+      process.exitCode = undefined;
+    }
+  });
+
+  it("keeps filtering valid runtimes in JSON output", async () => {
+    const get = vi.fn(async () => ({ status: 200, data: [
+      { name: "first", runtime: "claude-code" },
+      { name: "second", runtime: "codex" },
+    ] }));
+    const client = { get } as unknown as DaemonClient;
+    const program = new Command().addCommand(agentImageCommand({ lifecycleDeps: runningLifecycleDeps(1), clientFactory: () => client }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await program.parseAsync(["node", "rig", "agent-image", "list", "--runtime", "codex", "--json"]);
+      expect(get).toHaveBeenCalledWith("/api/agent-images/library");
+      expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toEqual([{ name: "second", runtime: "codex" }]);
+      expect(process.exitCode).toBeUndefined();
+    } finally {
+      log.mockRestore();
+      process.exitCode = undefined;
+    }
+  });
+});
+
 describe("rig agent-image prune", () => {
   async function prune(...flags: string[]): Promise<{ sent: unknown; output: string }> {
     let sent: unknown;
