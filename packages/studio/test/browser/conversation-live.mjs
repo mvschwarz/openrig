@@ -13,6 +13,8 @@ const ctx = {
   href: (r) => `#${new URLSearchParams(Object.entries(r).filter(([, v]) => typeof v === "string")).toString()}`,
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
+    // A picture saved for the conversation (the host's /picture): its path on the agent's machine; pictureFail: refused, with why.
+    if (path.endsWith("/picture")) { (H.pictures ??= []).push(opts.body?.data ?? ""); const ph = H.pictureHold; if (ph) await ph; return H.pictureFail ? { ok: false, why: "That picture is too big. The limit is 10 MB." } : { ok: true, path: `/home/ana/.openrig/uploads/lead@team/pasted-20260101T12000${H.pictures.length}-abc12${H.pictures.length}.png`, name: `pasted-20260101T12000${H.pictures.length}-abc12${H.pictures.length}.png` }; }
     if (path.endsWith("/held")) {
       // requestRefused: let go, but the row was refused (the words come back to the box).
       if (opts.body?.as === "request") { (H.requested ??= []).push({ heldId: opts.body.heldId, text: opts.body.text }); if (H.requestDelayMs) await new Promise((r) => setTimeout(r, H.requestDelayMs)); const answer = H.requestAnswer; H.requestAnswer = null; if (answer) return answer; return H.requestUnknown ? { ok: false, status: 502, retired: true, unknown: true, why: "x" } : H.requestRefused ? { ok: false, status: 502, retired: true, why: "It wasn't put in the queue." } : { ok: true, request: "qitem-h" }; }
@@ -490,6 +492,54 @@ window.harness.run = async () => {
   for (const n of hidden) n.style.display = "none";
   check("an earlier session's hidden names don't stretch the page", hidden.length === 30 && withNames === pageHeight(), `${hidden.length} names: ${withNames} -> ${pageHeight()}`);
   h.leave();
+  // Pictures with a message: pasted into the box, shown small above it (removable), saved on the agent's machine as Send is pressed, and
+  // sent as their paths after the words; the thread then draws them as pictures. One that can't be saved keeps everything, with why.
+  {
+    H.messages = [msg(1)]; H.canSend = true; H.pictures = []; H.pictureFail = false; h.leave(); _forgetConversations(); await h.open();
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13])], "screen.png", { type: "image/png" });
+    const paste = (f) => { const dt = new DataTransfer(); dt.items.add(f); h.ta().dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })); };
+    paste(png); paste(png); await h.wait(30);
+    check("pictures: pasted pictures wait above the box, each removable", document.querySelectorAll("#send [data-pics] .v2a-pic").length === 2 && !!document.querySelector("#send [data-pics] .v2a-pic-x") && !!document.querySelector("#send [data-pic-input]"), document.querySelector("#send")?.innerHTML.slice(0, 200));
+    document.querySelector("#send [data-pics] .v2a-pic-x")?.click(); await h.wait(20);
+    check("pictures: removing one leaves the other", document.querySelectorAll("#send [data-pics] .v2a-pic").length === 1);
+    const sentB = H.sent.length; h.ta().value = "What's wrong here?"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(120);
+    const text = H.sent.at(-1) ?? "";
+    check("pictures: Send saves the picture, then sends the words and its path on its own line", H.sent.length === sentB + 1 && H.pictures.length === 1 && /^What's wrong here\?\n\n\/home\/ana\/\.openrig\/uploads\/lead@team\/pasted-20260101T120001-abc121\.png$/.test(text) && !document.querySelector("#send [data-pics]"), JSON.stringify(text));
+    await h.wait(80);
+    const shown = [...document.querySelectorAll("#cv [data-msg-pics] img")];
+    check("pictures: the thread draws the message's picture, with its words, never the bare path", shown.length === 1 && /\/picture\/pasted-20260101T120001-abc121\.png$/.test(shown[0].getAttribute("src") ?? "") && !h.cv().textContent.includes("/uploads/"), h.cv().innerHTML.slice(-300));
+    H.pictureFail = true; paste(png); await h.wait(20); h.ta().value = "again"; h.ta().dispatchEvent(new Event("input")); const sentC = H.sent.length; sendBtn().click(); await h.wait(80);
+    check("pictures: one that can't be saved keeps the words and the picture, and says why", H.sent.length === sentC && h.ta().value === "again" && document.querySelectorAll("#send [data-pics] .v2a-pic").length === 1 && /too big/.test(document.querySelector("#sent")?.textContent ?? ""), `${H.sent.length - sentC} ${h.ta().value} ${document.querySelector("#sent")?.textContent}`);
+    H.pictureFail = false; h.leave();
+  }
+  // While the pictures save, Send is off (a second Enter sends nothing), the words typed meanwhile stay in the box, and the
+  // pictures leave it only once the send has them; a queue request with pictures is refused, and so is a message their paths would make too long.
+  {
+    H.messages = [msg(1)]; H.canSend = true; H.pictures = []; H.pictureFail = false; h.leave(); _forgetConversations(); await h.open({ request });
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13])], "screen.png", { type: "image/png" });
+    const paste = (f) => { const dt = new DataTransfer(); dt.items.add(f); h.ta().dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })); };
+    let release = () => {}; H.pictureHold = new Promise((r) => { release = r; });
+    paste(png); await h.wait(20); h.ta().value = "First words"; h.ta().dispatchEvent(new Event("input"));
+    const sentB = H.sent.length; sendBtn().click(); await h.wait(40);
+    check("while the pictures save, Send is off", sendBtn()?.disabled === true, String(sendBtn()?.disabled));
+    document.querySelector("#send")?.requestSubmit(); await h.wait(40);
+    h.ta().value = "Newer words"; h.ta().dispatchEvent(new Event("input"));
+    H.pictureHold = null; release(); await h.wait(150);
+    check("one picture saved and one message sent, though Send was pressed twice", H.pictures.length === 1 && H.sent.length === sentB + 1, `${H.pictures.length} ${H.sent.length - sentB}`);
+    check("the message is the words Send was pressed with, and its path", /^First words\n\n\/home\/ana\//.test(H.sent.at(-1) ?? ""), JSON.stringify(H.sent.at(-1)));
+    check("words typed while the pictures saved stay in the box", h.ta().value === "Newer words", h.ta().value);
+    // A queue request carries words only.
+    paste(png); await h.wait(20); req().checked = true; h.ta().value = "As a request"; h.ta().dispatchEvent(new Event("input"));
+    const reqB = H.requests.length, picB = H.pictures.length; sendBtn().click(); await h.wait(60);
+    check("a queue request with pictures is refused and says so; nothing is lost", H.requests.length === reqB && H.pictures.length === picB && document.querySelectorAll("#send [data-pics] .v2a-pic").length === 1 && /can't go with a queue request/.test(document.querySelector("#sent")?.textContent ?? ""), `${H.requests.length - reqB} ${document.querySelector("#sent")?.textContent}`);
+    req().checked = false;
+    // Too long with its paths: said before anything is saved.
+    h.ta().value = "x".repeat(3900); h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(60);
+    check("a message its pictures' paths would make too long is said before anything is saved", H.pictures.length === picB && /would pass 4,000 characters/.test(document.querySelector("#sent")?.textContent ?? ""), document.querySelector("#sent")?.textContent);
+    h.leave();
+  }
+  // Picture cases leave a draft/picture in their shared view; the held-message cases start independently.
+  h.leave(); _forgetConversations();
   H.sendHeld = true; H.noEcho = true; H.requestRefused = false; H.requestUnknown = false;
   await h.open();
   sendText("overnight held"); await h.wait(300);

@@ -1350,3 +1350,19 @@ test("a kernel member whose network label is its seat with whose it is reads its
   // Whose it is still comes from the label, never from the name.
   assert.equal(r.agents.find((a) => a.address === A)?.label, "advisor-lead (the network owner's agent)");
 });
+
+test("send with a picture: one hub attachment beside the words; a Core that doesn't send it is told apart; one it can't send stops the request", async () => {
+  const PIC = { name: "screen.png", mimeType: "image/png", data: "iVBORw0KGgo=" };
+  const withFiles = fakeCore({ post: (_p, b) => ({ status: 201, body: { localQitemId: b.requestId, state: "sent", attachments: [{ id: "att-1", name: "screen.png", mimeType: "image/png", size: 8 }] } }) });
+  const n = createCoreNetwork({}, withFiles.deps), id = (await n.agents()).agents[1].id;
+  const r = await n.send(id, { text: "What's wrong here?", picture: PIC });
+  assert.equal(r.ok, true); assert.equal(r.pictureNotSent, undefined);
+  const [, , b] = withFiles.calls.find(([x]) => x === "POST");
+  assert.deepEqual(b.attachments, [PIC], "one attachment, as given");
+  const older = fakeCore(), on = createCoreNetwork({}, older.deps);
+  assert.equal((await on.send((await on.agents()).agents[1].id, { text: "Hi", picture: PIC })).pictureNotSent, true, "sent without attachments listed: the words only");
+  assert.equal((await on.send((await on.agents()).agents[1].id, { text: "Hi" })).pictureNotSent, undefined, "no picture: nothing to say");
+  const stop = fakeCore({ post: () => ({ status: 400, body: { error: "file_not_sent" } }) }), sn = createCoreNetwork({}, stop.deps);
+  const s = await sn.send((await sn.agents()).agents[1].id, { text: "Hi", picture: PIC });
+  assert.equal(s.ok, false); assert.match(s.why, /picture couldn't go/);
+});

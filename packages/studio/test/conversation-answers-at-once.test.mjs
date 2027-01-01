@@ -26,10 +26,10 @@ test("the working sign: after the person's newest message, while the agent is wo
 
 test("the send clears the box with the bubble, keeps the box usable, and keeps a refused message in the thread with Retry", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  const send = src.slice(src.indexOf("const send = async (text, fromBox, again = null) => {"), src.indexOf("form.onsubmit = "));
+  const send = src.slice(src.indexOf("const send = async (text, fromBox, again = null, /** @type {string | null} */ boxWas = null) => {"), src.indexOf("form.onsubmit = "));
   assert.match(send, /clearBox\(\);\n\s+if \(!signal\.aborted\) await draw\(\{ local: true \}\);   \/\/ the bubble shows now, before the send answers/, "the box clears with the bubble, before the send answers");
   assert.match(send, /else \{ echo\.phase = "failed"; echo\.why = `\$\{a\.name\} couldn't take your message\./, "a refusal keeps the bubble, marked failed");
-  assert.match(src, /form\.text\.disabled = !canSend && !onlyRequest;\n\s+form\.querySelector\("button"\)\.disabled = \(!canSend && !onlyRequest\) \|\| state\.pending \|\| requestHeld\(\);/, "the box stays usable while Send waits for the one in flight (and, as a request, where typing is off)");
+  assert.match(src, /form\.text\.disabled = !canSend && !onlyRequest;\n\s+form\.querySelector\("button\[type=submit\]"\)\.disabled = \(!canSend && !onlyRequest\) \|\| state\.pending \|\| requestHeld\(\) \|\| savingPics;/, "the box stays usable while Send waits for the one in flight (and, as a request, where typing is off)");
   assert.match(src, /data-failed><span class="lab">\$\{chatLabel\(\{ from: "me", by: "you" \}, a\.name\)\} · \$\{ECHO_WORDS\.failed\}<\/span>[\s\S]*?data-resend=\$\{e\.id\}>\$\{canSend \? ECHO_WORDS\.retry : opts\.request \? ECHO_WORDS\.asRequest : ECHO_WORDS\.backToBox\}<\/button>/);
   assert.match(src, /if \(echo\?\.phase === "unconfirmed" \|\| echo\?\.phase === "failed"\) send\(echo\.text, false, echo\);/, "Retry sends that same message");
   assert.equal(ECHO_WORDS.failed, "Not sent."); assert.equal(ECHO_WORDS.retry, "Retry");

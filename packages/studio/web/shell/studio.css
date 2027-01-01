@@ -1207,3 +1207,12 @@ openrig-shell[narrow] .v2a-chint{display:none}
 .ap-more [data-app-newtab-menu]{display:none}
 openrig-shell[narrow] .ap-more [data-app-newtab-menu]{display:block}
 openrig-shell[narrow] .ap-actions [data-app-newtab]{display:none}
+
+/* Pictures with a message (agents/pictures.mjs): waiting above the box, and shown in the thread. */
+.v2a-pics{display:flex;flex-wrap:wrap;gap:8px;padding:8px 8px 0}
+.v2a-pic{position:relative;width:64px;height:64px;border-radius:6px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--or-line)}
+.v2a-pic img{width:100%;height:100%;object-fit:cover;display:block}
+.v2a-pic-x{position:absolute;top:2px;right:2px;width:20px;height:20px;border-radius:50%;border:0;background:var(--or-panel);color:var(--or-text);font-size:var(--or-meta-size);line-height:1;cursor:pointer}
+.v2a-cbox.dropping{box-shadow:0 0 0 2px var(--or-signal)}
+.v2a-shown{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 6px}
+.v2a-shown img{max-width:240px;max-height:240px;border-radius:6px;display:block}
