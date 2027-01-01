@@ -56,7 +56,14 @@ export async function resolveGrantSeatIdentities(grant: McpGrant, resolve: (node
     nodes.set(nodeId, address);
     resolved.set(name, address);
   }
-  return { ...grant, seat: resolved.get(grant.seat)!,
+  const seatNodes: Record<string, string> = {};
+  for (const name of acting) {
+    if (!Object.hasOwn(grant.seatNodes, name)) continue;
+    const nodeId = grant.seatNodes[name];
+    const address = resolved.get(name);
+    if (nodeId !== undefined && address !== undefined) seatNodes[address] = nodeId;
+  }
+  return { ...grant, seatNodes, seat: resolved.get(grant.seat)!,
     ...(grant.seats ? { seats: grant.seats.map(s => resolved.get(s)!) } : {}),
     ...(grant.peerSeats !== undefined ? { peerSeats: peerSeats.flatMap(s => { const address = resolved.get(s); return address ? [address] : []; }) } : {}) };
 }
@@ -133,7 +140,7 @@ export type McpPrincipal = { source: string; id: string; grant?: string; version
 /** One request's caller as this server decided it: no seat, access or principal for the loopback local owner. */
 type RequestCaller = { seat?: string; access?: McpAccess; principal?: McpPrincipal; signal: AbortSignal;
   /** An authenticated caller's further seats (rig_join), and the digest of its credential, which signs their handles. */
-  seats?: readonly string[]; credential?: string };
+  seats?: readonly string[]; seatNodes?: Readonly<Record<string, string>>; credential?: string };
 
 const queueWaitCall = z.object({ method: z.literal("tools/call"), id: z.union([z.string(), z.number()]),
   params: z.union([
@@ -621,7 +628,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     const person = caller.access?.external ? caller.access.external.person : caller.access?.room ? caller.access.room.person : caller.access?.person;
     const client = makeClient(opts.daemonUrl, caller.seat, caller.principal, evidenceRoots(caller.access));
     const proofSeat = caller.credential && caller.access?.external ? caller.seat : undefined;
-    return createMcpServer(client, { seat: caller.seat, access: caller.access, principalSource: caller.principal?.source,
+    return createMcpServer(client, { seat: caller.seat, seatNodes: caller.seatNodes, access: caller.access, principalSource: caller.principal?.source,
       requestSignal: caller.signal, instructions: opts.instructions, countToolCall,
       taskDestination: opts.taskDestination, presenceFile: () => presenceFile, frontDoor: opts.frontDoor === true,
       unknownSender, ...(opts.unfilledSeat ? { unfilledSeat: opts.unfilledSeat } : {}),
@@ -750,6 +757,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
     let access: McpAccess | undefined;
     let seat: string | undefined;
     let seats: readonly string[] | undefined;
+    let seatNodes: Readonly<Record<string, string>> | undefined;
     let principal: McpPrincipal | undefined;
     let authenticated = false;
     let body: unknown;
@@ -868,6 +876,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
         if (profile.newWorkRetryAfterSeconds !== undefined) access.newWorkRetryAfterMs = profile.newWorkRetryAfterSeconds * 1000;
         seat = grant.seat;
         seats = grant.seats;
+        seatNodes = grant.seatNodes;
         // A token-file grant has a name and nothing more: no grant id or version is invented for it.
         principal = { source: "file", id: grant.name };
         authenticated = true;
@@ -898,7 +907,7 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       active.add(controller);
       queueWaits.set(key, active);
     }
-    const caller: RequestCaller = { seat, access, principal, signal: controller.signal,
+    const caller: RequestCaller = { seat, seatNodes, access, principal, signal: controller.signal,
       ...(authenticated ? { credential } : {}), ...(seats && seats.length > 0 ? { seats } : {}) };
     (req as http.IncomingMessage & { auth?: AuthInfo }).auth = { token: "", clientId: principal?.id ?? "local-owner", scopes: [], extra: { caller } };
     try { await serveMcp(req, res, body); }
