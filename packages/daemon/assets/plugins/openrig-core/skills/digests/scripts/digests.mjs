@@ -101,6 +101,8 @@ function cwdOf(pid) {
  *  spaces, so a space inside a path looks like a separator: the config runs to the next ` --flag` or the line's end (host.mjs reads the one
  *  argument after --config and ignores the rest, and Core passes --config last); the folder is read in findStudio. */
 const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+((?:.*\s)?\S*?)server\/host\.mjs(?:\s(?:.*?\s)?--config\s+(.*?\S)(?=\s+--[A-Za-z]|\s*$))?(?:\s.*)?$/;
+/** Node options whose value is the next argument, so that argument is never the script's path. */
+const VALUE_OPTION = /(?:^|\s)(?:--import|--require|-r|--loader|--experimental-loader)\s+$/;
 /** How many Studio hosts this user runs, every one whatever its flags (counted even when flags or the environment name the Studio). Exactly
  *  one means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
 export function studioHostsRunning({ uid = process.getuid?.(), ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
@@ -135,7 +137,10 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
     // then it may be a folder with a space in it (/opt/Team Space/ui), and each reading is kept. The host's own folder is the one reading
     // that holds server/host.mjs; with none or several it's unknown (null), never a guess. A chosen folder is matched against every reading.
     const before = m[2], word = before.slice(before.search(/\S*$/));
-    const longer = [...before.matchAll(/(^|\s)(?=\/)/g)].map((x) => before.slice(x.index + x[1].length));
+    // A longer reading starts only where the script path could: not at the value of a node option that takes one (--import <file>), and
+    // never one that needs "." or ".." to be a folder, which resolving would fold into another real folder.
+    const longer = [...before.matchAll(/(^|\s)(?=\/)/g)].map((x) => x.index + x[1].length).filter((i) => !VALUE_OPTION.test(before.slice(0, i)))
+      .map((i) => before.slice(i)).filter((r) => !r.split("/").some((s) => s === "." || s === ".."));
     const spaced = word !== "" && !word.startsWith("/") && longer.length > 0;
     const base = !word.startsWith("/") || !conf.startsWith("/") ? cwd(m[1]) : "/";
     if (!conf.startsWith("/") && !base) continue;   // a relative config and no way to read where it runs: not this one
@@ -155,7 +160,9 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   }
   // The one running Studio is taken only when nothing chose one: a chosen config (or folder) takes only the host running THAT one, never
   // another instance's code with this config.
-  const pick = found.find((f) => (!dir || (readings.get(f) ?? []).some((r) => same(dir, r))) && (!config || same(config, f.config))) ?? (found.length === 1 && !dir && !config ? found[0] : null);
+  // A host's own folder is matched first; its other readings (a folder with a space that the files couldn't confirm) only after that.
+  const fits = (f, loose) => (!dir || (loose ? readings.get(f) ?? [] : [f.dir]).some((r) => same(dir, r))) && (!config || same(config, f.config));
+  const pick = found.find((f) => fits(f, false)) ?? found.find((f) => fits(f, true)) ?? (found.length === 1 && !dir && !config ? found[0] : null);
   // A choice that found no running host to complete it says what was looked for, never "the validator is missing".
   const miss = !pick && (dir ? !config : !!config) ? `no Studio running here uses ${config ?? dir}${listWhy ? ` (${listWhy})` : ""}; pass both --studio <its code folder> and --config <its studio-ui.json>.`
     : !pick && !dir && !config && listWhy ? `${listWhy}, so the running Studio wasn't found; pass --studio and --config.` : "";
@@ -265,12 +272,24 @@ export function configOf(configFile, home = os.homedir(), cwd = null) {
 }
 
 /** The editions folder and Studio's data folder, the way Studio reads them from its config. */
+/** Studio's own editions-folder rule (server/places/lib/briefing.mjs editionsDir), for when Studio's code isn't found: the same config
+ *  gives the same folder, so a post is still saved where Studio will read it. A test compares the two. */
+export function editionsDirOf(cfg) {
+  const e = cfg?.home?.editions ?? null;
+  const roots = cfg?.roots ?? {};
+  const root = e?.root || Object.keys(roots)[0];
+  const rel = e?.path ?? "project/briefings";
+  if (!root || !roots[root]) return { why: "This machine has no folder for briefings set up." };
+  if (!String(rel).split("/").filter(Boolean).every((s) => /^[\w. -]+$/.test(s) && s !== "." && s !== "..")) return { why: "The briefings folder setting isn't a plain path." };
+  return { dir: path.join(roots[root], ...String(rel).split("/").filter(Boolean)), root, path: rel };
+}
 export function foldersOf(studio, configFile, flags = {}, home = os.homedir(), cwd = null) {
   let c = {};
   if (configFile) { try { c = JSON.parse(fs.readFileSync(configFile, "utf8")); } catch { c = {}; } }
   const abs = absOf(home, cwd);
   const roots = Object.fromEntries(Object.entries(c.roots ?? {}).map(([k, p]) => [k, abs(p)]));
-  const picked = studio?.editionsDir ? studio.editionsDir({ home: c.home, roots }) : { why: "Studio's folder rule isn't available here." };
+  const picked = studio?.editionsDir ? studio.editionsDir({ home: c.home, roots })
+    : configFile ? editionsDirOf({ home: c.home, roots }) : { why: "Studio's code wasn't found, so its folder rule isn't here: pass --folder, or --studio and --config." };
   const editions = flags.folder ? path.resolve(flags.folder) : picked.dir ?? null;
   const data = dataDirOf(c, home, cwd);
   return { editions, data, why: editions ? null : picked.why ?? "No editions folder: pass --folder or --config." };
@@ -1159,7 +1178,7 @@ async function main(argv) {
     if (!folders.editions) { console.error(`digests: ${folders.why}`); process.exit(1); } };
   if (where.why) console.error(`digests: ${where.why}`);
   else if (where.notRunning) console.error(`digests: ${STUDIO_NOT_RUNNING}`);
-  else if (!studio) console.error(`digests: ${notFoundWhy(where)} Files are written unchecked, and Studio shows a wrong one as unreadable, with every reason.`);
+  else if (!studio) console.error(`digests: ${notFoundWhy(where)}${folders.editions ? " Files are written unchecked, and Studio shows a wrong one as unreadable, with every reason." : ""}`);
 
   // ---- the Press ----
   if (["post", "journal", "front-page"].includes(what) && (verb === "draft" || verb === "write")) {

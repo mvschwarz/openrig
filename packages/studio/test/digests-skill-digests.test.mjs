@@ -463,6 +463,24 @@ test("finding Studio: a code folder with a space in it is the one the person nam
   for (const other of ["/opt/Team", "/opt/Other Space/ui"]) assert.match(findStudio({ flags: { studio: other }, env: {}, uid: 1, cwdOf: at, exists: held, ps: () => LINE }).why ?? "", /no Studio running here uses /, other);
 });
 
+test("finding Studio: a node option's value is never read as part of the code folder, and no reading folds across ..", () => {
+  // The first host runs ../../ui from /home/me/a/b (so its folder is /home/me/ui); the second runs /opt/other/ui. Both folders exist.
+  const TWO = " 12 node --import /opt/other/lifecycle.mjs ../../ui/server/host.mjs --config /first/config.json\n 13 node /opt/other/ui/server/host.mjs --config /second/config.json\n";
+  const at = (pid) => (pid === "12" ? "/home/me/a/b" : null), both = (p) => p === "/home/me/ui/server/host.mjs" || p === "/opt/other/ui/server/host.mjs";
+  assert.deepEqual(findStudio({ flags: { studio: "/opt/other/ui" }, env: {}, uid: 1, cwdOf: at, exists: both, ps: () => TWO }),
+    { dir: "/opt/other/ui", config: "/second/config.json", pid: "13" }, "--studio /opt/other/ui is the second host, not the first");
+  assert.deepEqual(findStudio({ flags: { studio: "/home/me/ui" }, env: {}, uid: 1, cwdOf: at, exists: both, ps: () => TWO }),
+    { dir: "/home/me/ui", config: "/first/config.json", pid: "12" }, "the first host's own folder");
+  // The first host alone: /opt/other/ui isn't it.
+  const ONE = TWO.split("\n")[0] + "\n";
+  assert.match(findStudio({ flags: { studio: "/opt/other/ui" }, env: {}, uid: 1, cwdOf: at, exists: both, ps: () => ONE }).why ?? "", /no Studio running here uses \/opt\/other\/ui;/);
+  // --require's value, with no .. at all: still not a folder reading.
+  const REQ = " 14 node --require /opt/other Space/ui/server/host.mjs --config /c.json\n";
+  assert.match(findStudio({ flags: { studio: "/opt/other Space/ui" }, env: {}, uid: 1, cwdOf: () => "/home/me", exists: () => true, ps: () => REQ }).why ?? "", /no Studio running here uses /);
+  assert.deepEqual(findStudio({ flags: { studio: "/home/me/Space/ui" }, env: {}, uid: 1, cwdOf: () => "/home/me", exists: () => true, ps: () => REQ }),
+    { dir: "/home/me/Space/ui", config: "/c.json", pid: "14" }, "the script's own relative folder");
+});
+
 // Studio's workstream registry as Studio writes it: each workstream lists its slices.
 function registryDir(streams, raw) {
   const d = tmp();
@@ -600,6 +618,37 @@ test("a manual post that names no team, on a lookup miss, is saved under the id 
     assert.equal(files.length, 1);
     assert.equal(JSON.parse(fs.readFileSync(path.join(home, files[0]), "utf8")).team, "the-launch-notes");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("without --folder, a post on a lookup miss is saved where Studio's own folder rule puts it, from the config's roots", async () => {
+  const { execFile } = await import("node:child_process");
+  const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "digests-miss-")), cfg = path.join(dir, "studio.json"), draft = path.join(dir, "post.json");
+  try {
+    fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") }));
+    fs.writeFileSync(draft, JSON.stringify({ title: "The launch notes", summary: "Ready to use.", team: "app-team", author: "lead@demo", lines: [{ what: "Prepared the launch notes.", links: [] }] }));
+    const nocode = path.join(dir, "nocode"); fs.mkdirSync(nocode);
+    // The skill's own command: no --folder.
+    const got = await new Promise((resolve) => execFile(process.execPath, [script, "write", "post", draft, "--studio", nocode, "--config", cfg, "--tz", "UTC"],
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "", OPENRIG_HOME: path.join(dir, "home") } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    assert.equal(got.code, 0, got.stderr);
+    const home = path.join(dir, "project", "briefings", "teams", "app-team");
+    assert.match(got.stdout, /^Written: .+ \(unchecked\)\. It's a team digest, not a Press post/m, got.stdout);
+    assert.equal(got.stdout.includes(home), true, got.stdout);
+    assert.equal(fs.readdirSync(home).length, 1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("without Studio's code, the editions folder follows Studio's own rule, and says what to pass when no config is known", async () => {
+  const d = tmp(), cfg = path.join(d, "studio-ui.json");
+  fs.writeFileSync(cfg, JSON.stringify({ roots: { work: "/srv/work" } }));
+  assert.equal(foldersOf(null, cfg, {}, "/home/demo").editions, "/srv/work/project/briefings");
+  assert.match(foldersOf(null, null, {}, "/home/demo").why, /pass --folder, or --studio and --config/);
+  // The copy of Studio's rule gives what Studio's own gives.
+  const { editionsDirOf } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs");
+  const cfgs = [{ roots: { work: "/w" } }, { roots: { a: "/a", b: "/b" }, home: { editions: { root: "b", path: "team/notes" } } }, { roots: {} }, { roots: { w: "/w" }, home: { editions: { path: "../out" } } }];
+  assert.ok(studio?.editionsDir, "Studio's own rule is loaded here");
+  for (const c of cfgs) assert.deepEqual(editionsDirOf(c), studio.editionsDir(c), JSON.stringify(c));
 });
 
 test("a journal or front page with Studio's discovery unavailable says what was looked for, never that the Studio is from before the Press", async () => {
