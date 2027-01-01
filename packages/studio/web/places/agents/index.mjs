@@ -652,7 +652,7 @@ export function foldedHits(t, needle) {
   }
   return out;
 }
-/** At most this many unconfirmed messages are kept per conversation (the newest). */
+/** At most this many non-held unconfirmed messages are kept per conversation (the newest). */
 export const UNCONFIRMED_KEPT = 5;
 /** A kept unconfirmed message is let go after six hours (by then it has arrived, or the person has written again). */
 export const UNCONFIRMED_MAX_MS = 6 * 60 * 60_000;
@@ -663,6 +663,22 @@ const NET_UNCONFIRMED = "Delivery isn’t confirmed. Check this conversation bef
 let echoIds = 0;
 /** A kept bubble's reference (what it was about when sent), as aboutOf makes it; anything else is none. @param {any} ab */
 const keptAbout = (ab) => (ab && typeof ab === "object" && (typeof ab.item === "string" || (ab.folder && typeof ab.folder.root === "string" && typeof ab.folder.path === "string")) ? ab : null);
+// Live held messages belong to Core until typed or cancelled. A refused conversion is no longer held,
+// so it shares the bounded history with other unconfirmed sends, not the live held messages' places.
+const retainedEchoes = (echoes) => {
+  const recent = new Set(echoes.filter((e) => e.phase !== "held").slice(-UNCONFIRMED_KEPT));
+  return echoes.filter((e) => e.phase === "held" || recent.has(e));
+};
+const restoredEchoes = (saved) => retainedEchoes((Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - unconfirmedAt(e) < UNCONFIRMED_MAX_MS))).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "", about: keptAbout(e.about),
+          ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}) }
+        : e.phase === "held" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "held", durable: true, heldId: typeof e.heldId === "string" ? e.heldId : null, line: typeof e.line === "string" ? e.line : "",
+          code: typeof e.code === "string" ? e.code : null, heldLine: typeof e.heldLine === "string" ? e.heldLine.slice(0, 400) : null, about: keptAbout(e.about) }
+        : e.phase === "queueUnknown" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queueUnknown", queueUnknownAt: unconfirmedAt(e), durable: true }
+        : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true });
+const keepEchoes = (drafts, key, echoes) => { const u = retainedEchoes(echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed"))
+    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, about: ab }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}) }
+      : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null } : phase === "queueUnknown" ? { text, at, before, phase, queueUnknownAt: Number.isFinite(queueUnknownAt) ? queueUnknownAt : at } : { text, at, before }));
+  drafts.set("unconfirmed:" + key, u.length ? u : ""); };
 /** A send the agent's typing guard is holding, in the person's words: why, and what happens next. */
 export const HELD_WORDS = {
   label: "Waiting",
@@ -1020,6 +1036,12 @@ export function firstSend(el, a, ctx, signal) {
   if (!el) return;
   const holder = globalThis.document?.createElement("div"); if (!holder) return;
   el.append(holder);
+  const key = JSON.stringify([a.id, ""]), drafts = kept(ctx), draftKey = "draft:" + key;
+  const existing = conversations.get(key)?.echoes ?? restoredEchoes(drafts.get("unconfirmed:" + key, null));
+  // A held first message is already a conversation in progress, even before a native record exists.
+  // Use the same bubbles, persistence and controls as the full Conversation.
+  const showConversation = () => { render(nothing, holder); return conversation(holder, a, {}, ctx, signal); };
+  if (existing.length) { void showConversation(); return; }
   // The lead with nothing recorded yet (a brand-new team): the same hello as the Conversation's (HELLO), above this first composer. The button
   // puts the hello in the box and sends it through this form, so it's sent once, as the person, by the same path.
   const hello = ctx.lead && a.id === ctx.lead ? html`<div class="v2-panel" data-say-hello-card style="margin-bottom:12px"><p>${HELLO.lede(a.name, hereName(ctx) || "this machine")}</p><div class="or-acts"><button class=${needsSignIn(a) ? "btn sm" : "btn pri sm"} type="button" data-say-hello>${HELLO.button}</button></div></div>` : nothing;
@@ -1028,7 +1050,6 @@ export function firstSend(el, a, ctx, signal) {
   const btn = /** @type {HTMLButtonElement} */ (form.querySelector("button")), status = /** @type {HTMLElement} */ (form.querySelector("[data-first-status]"));
   // The same kept draft as the full Conversation's composer (conversation()'s key with no item), so words typed here survive the swap to
   // the Conversation once it's recorded, and a reload.
-  const drafts = kept(ctx), draftKey = "draft:" + JSON.stringify([a.id, ""]);
   box.value = drafts.get(draftKey, "");
   const arrival = takeArrival(ctx, a.id);
   if (arrival) { focusEnd(box); if (arrival.kept) status.textContent = ARRIVE_WORDS.kept; }
@@ -1041,14 +1062,27 @@ export function firstSend(el, a, ctx, signal) {
     e.preventDefault();
     const raw = box.value, text = raw.trim(); if (!text || btn.disabled) { box.focus(); return; }
     btn.disabled = true; status.textContent = "Sending…";
+    const at = Date.now();
     const s = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/send`, { method: "POST", body: { text } }).catch(() => null);
+    const uncertain = !s || s.unknown || (s.ok === false && (!s.status || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean");
+    // Save Core's held result before clearing its draft, including when it settles after navigation.
+    // A newer draft stays in the composer; submitted words belong only to the held bubble.
+    if (!uncertain && s.ok === false && s.held && s.waits) {
+      const state = conversations.get(key), echoes = state?.echoes ?? restoredEchoes(drafts.get("unconfirmed:" + key, null));
+      echoes.push({ id: ++echoIds, text, at, before: echoes.filter((e) => e.text === text).length, phase: "held", durable: true,
+        heldId: typeof s.heldId === "string" ? s.heldId : null, code: s.code ?? null, line: "", about: null });
+      if (state) state.echoes = echoes;
+      keepEchoes(drafts, key, echoes);
+      if (box.value === raw) box.value = "";
+      if (drafts.get(draftKey, "") === raw) drafts.set(draftKey, "");
+      if (!signal.aborted) await showConversation();
+      return;
+    }
     if (signal.aborted) return;
     // Not confirmed either way: the words stay and Send stays off until they're edited, so it's never sent twice by a second click.
-    if (!s || s.unknown || (s.ok === false && (!s.status || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")) {
+    if (uncertain) {
       status.textContent = FIRST.unknown(a.name); box.addEventListener("input", () => { btn.disabled = false; }, { once: true }); return;
     }
-    // Held for its half-typed message: Core types it by itself, so the words leave the box (a second Send would be typed too).
-    if (s.ok === false && s.held && s.waits) { if (box.value === raw) box.value = ""; if (drafts.get(draftKey, "") === raw) drafts.set(draftKey, ""); status.textContent = HELD_WORDS.why(s.code, a.name); btn.disabled = false; return; }
     if (s.ok === false) {
       status.textContent = s.waiting ? `Not sent: ${a.name} is waiting on a choice in its terminal. Answer it there, then send again.`
         : `${a.name} couldn't take your message. ${s.why ? String(s.why).replace(/\s*Your draft is kept\.?\s*$/, "").replace(/[.\s]+$/, "") + ". " : ""}Your words are still here.`;
@@ -1142,20 +1176,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // the next message never loses them), each with its own bubble and Send again. A refused one is kept too, Not sent with its reason and
   // Retry (the box cleared when it was sent, so the bubble is the only copy of its words). A sending or confirmed one isn't.
   const unconfirmedKey = "unconfirmed:" + key;
-  if (!state.echoes) {
-    const saved = drafts.get(unconfirmedKey, null);
-    state.echoes = (Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - unconfirmedAt(e) < UNCONFIRMED_MAX_MS))
-      .slice(-UNCONFIRMED_KEPT).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "", about: keptAbout(e.about),
-          ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}) }
-        : e.phase === "held" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "held", durable: true, heldId: typeof e.heldId === "string" ? e.heldId : null, line: typeof e.line === "string" ? e.line : "",
-          code: typeof e.code === "string" ? e.code : null, heldLine: typeof e.heldLine === "string" ? e.heldLine.slice(0, 400) : null, about: keptAbout(e.about) }
-        : e.phase === "queueUnknown" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queueUnknown", queueUnknownAt: unconfirmedAt(e), durable: true }
-        : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true });
-  }
-  const keepUnconfirmed = () => { const u = state.echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed").slice(-UNCONFIRMED_KEPT)
-    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, about: ab }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}) }
-      : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null } : phase === "queueUnknown" ? { text, at, before, phase, queueUnknownAt: Number.isFinite(queueUnknownAt) ? queueUnknownAt : at } : { text, at, before }));
-    drafts.set(unconfirmedKey, u.length ? u : ""); };
+  if (!state.echoes) state.echoes = restoredEchoes(drafts.get(unconfirmedKey, null));
+  const keepUnconfirmed = () => keepEchoes(drafts, key, state.echoes);
   form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; }
     // An unconfirmed (or old pending) request's hold lets go once its words are edited, and its stored copy of the words goes with it: the
     // browser keeps no second copy of an Ask the person has since changed. A request still on its way keeps its hold.
@@ -2006,9 +2028,17 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       (async () => {
         const r = await Promise.resolve(asReq ? api.held(held.heldId, (held.line ?? "") + held.text) : api.held(held.heldId)).catch(() => null);
         held.busy = false;
-        const drop = () => { state.echoes = state.echoes.filter((x) => x !== held); };
+        const drop = (noCopy = false) => {
+          // A confirmed cancellation/conversion removes one expected native copy. Later identical
+          // sends must not keep waiting for it, or mistake an older recorded copy for their own.
+          if (noCopy) {
+            const after = state.echoes.indexOf(held) + 1;
+            for (const echo of state.echoes.slice(after)) if (echo.text === held.text && echo.before > held.before) echo.before = Math.max(held.before, echo.before - 1);
+          }
+          state.echoes = state.echoes.filter((x) => x !== held);
+        };
         // Done, or no longer held (it went, or Core let it go): the bubble goes; the record shows it if it was typed.
-        if (r?.ok === true) { drop(); state.status = asReq ? HELD_WORDS.queued(a.name, held.code) : r.converted ? HELD_WORDS.alreadyQueued(a.name) : r.taken ? HELD_WORDS.taken : HELD_WORDS.cancelled; }
+        if (r?.ok === true) { drop(true); state.status = asReq ? HELD_WORDS.queued(a.name, held.code) : r.converted ? HELD_WORDS.alreadyQueued(a.name) : r.taken ? HELD_WORDS.taken : HELD_WORDS.cancelled; }
         else if (r?.went) { drop(); state.status = HELD_WORDS.went(a.name); }
         // Refused, by what its record shows: maybe on its way (the bubble goes, the record shows it if it lands); anything not final (the bubble
         // stays, still Waiting: Core's retry may still type it, so no Retry is offered and nothing is dropped on a guess).
@@ -2017,7 +2047,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
         else if (r?.status === 404 || r?.status === 409) { drop(); state.status = HELD_WORDS.gone; }
         // Let go but refused by the queue: it won't be typed, so the bubble keeps its words as Not sent, with Retry, which files the same request
         // again. Maybe filed: the words stay, with no way to send them again from here.
-        else if (r?.retired && r.unknown) { held.phase = "queueUnknown"; held.queueUnknownAt = Date.now(); delete held.heldId; state.status = ""; }
+        else if (r?.retired && r.unknown) { held.phase = "queueUnknown"; held.durable = true; held.queueUnknownAt = Date.now(); delete held.heldId; state.status = ""; }
         else if (r?.retired) { held.phase = "failed"; held.why = HELD_WORDS.notQueued; state.status = ""; }
         else if (asReq && (!r || !r.status || r.status >= 500)) { held.phase = "held"; held.durable = true; held.heldLine = HELD_WORDS.maybeQueued(a.name); state.status = held.heldLine; }
         else state.status = r?.why || (asReq ? HELD_WORDS.cantQueue : HELD_WORDS.cantCancel);
