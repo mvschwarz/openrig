@@ -1,6 +1,7 @@
 import type { Context, MiddlewareHandler } from "hono";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
+import { MINTED_BY_HEADER, RELAY_HEADER } from "./require-sender-identity.js";
 import {
   WRITE_CHECK_DEPTH_LIMIT, WRITE_CHECK_RUN_HEADER, WRITE_CHECK_SETTING_KEY, WRITE_CHECK_TIMEOUT_MS,
   buildWriteCheckInput, endWriteCheckRun, forwardedWriteCheckMarker, parseWriteCheckArgv, parseWriteCheckMarker,
@@ -28,6 +29,8 @@ export interface WriteCheckRequest {
   target: Record<string, unknown>;
   /** The final values, or a function giving them, read only when the check runs. */
   fields: Record<string, unknown> | (() => Record<string, unknown>);
+  /** Given only where the route attributes the sender itself (a pull accept's registry entry); otherwise it is the host a
+   *  forwarding daemon named on this request (forwardedFromHost), or null. */
   forwardedFrom?: WriteCheckEnvelope["forwardedFrom"];
   /** The row the write targets, for the run's ledger (null for a create or a send). */
   outerRow?: string | null;
@@ -44,6 +47,14 @@ export type WriteCheckGate =
   | { kind: "refused"; response: Response };
 
 const ADVISORIES_KEY = "writeCheckAdvisories";
+
+/** The host a forwarding daemon named on this request: the relay header every daemon forward of a covered write sets (a
+ *  create or handoff successor forwarded with a sender, a send or broadcast with `host`), else the minted-by header a handoff
+ *  successor carries; null for a request no daemon forwarded. The forwarder's own claim: data for the checker, not a proof. */
+export function forwardedFromHost(c: Context): string | null {
+  const named = c.req.header(RELAY_HEADER)?.trim() || c.req.header(MINTED_BY_HEADER)?.trim();
+  return named ? sanitizeWriteCheckText(named) || null : null;
+}
 
 /** This daemon's host id as a marker names it. */
 export function writeCheckHostId(): string {
@@ -164,7 +175,7 @@ export async function writeCheckGate(c: Context, request: WriteCheckRequest): Pr
   const envelope: WriteCheckEnvelope = {
     op: request.op, host: hostId, route: request.route, actor: request.actor, target: request.target,
     fields: typeof request.fields === "function" ? request.fields() : request.fields,
-    nested: inbound ? { by: inbound.hostId, depth } : null, forwardedFrom: request.forwardedFrom ?? null,
+    nested: inbound ? { by: inbound.hostId, depth } : null, forwardedFrom: request.forwardedFrom !== undefined ? request.forwardedFrom : forwardedFromHost(c),
   };
   const input = buildWriteCheckInput(envelope);
   if (!input.ok) {
