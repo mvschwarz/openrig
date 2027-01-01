@@ -205,6 +205,29 @@ imports:
     expect(result.errors[0]).toMatch(/path:.*absolute path/);
   });
 
+  it("path: with traversal segments is rejected", () => {
+    // Single-quoted YAML scalars preserve backslashes literally, so the Windows-shaped
+    // spelling reaches the validator instead of failing as an invalid YAML escape.
+    for (const ref of ["path:/opt/agents/../secret", "path:C:/agents/../secret", "path:/opt/agents\\..\\secret"]) {
+      const scalar = ref.includes("\\") ? `'${ref}'` : `"${ref}"`;
+      const result = validateAgentSpec(parseAgentSpec(`name: test\nversion: "1.0"\nimports:\n  - ref: ${scalar}\n`));
+      expect(result.valid, ref).toBe(false);
+      expect(result.errors[0], ref).toMatch(/path:.*traversal/);
+    }
+  });
+
+  it("path: with a leading backslash is not accepted as a POSIX absolute path", () => {
+    const result = validateAgentSpec(parseAgentSpec("name: test\nversion: \"1.0\"\nimports:\n  - ref: 'path:\\agents\\foo'\n"));
+    expect(result.valid).toBe(false);
+    expect(result.errors[0]).toMatch(/path:.*absolute path/);
+  });
+
+  it("path: drive-relative spelling is rejected as not absolute", () => {
+    const result = validateAgentSpec(parseAgentSpec('name: test\nversion: "1.0"\nimports:\n  - ref: "path:C:agents/foo"\n'));
+    expect(result.valid).toBe(false);
+    expect(result.errors[0]).toMatch(/path:.*absolute path/);
+  });
+
   // T4: version range rejected
   it("version range string is rejected", () => {
     const raw = parseAgentSpec(`
