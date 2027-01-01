@@ -28,6 +28,9 @@ export const TALK_WORDS = Object.freeze({
   plain: "A plain terminal is view-only in Talk. Full terminal lets you type.",
   unread: "Talk couldn't read yet what's running in this terminal, so it didn't send that. Try again in a moment, or switch to Full terminal.",
   unchecked: "Talk couldn't check that line before it ran, so none of it was sent. Send it one key at a time, or switch to Full terminal.",
+  // After a refusal at Enter (decision.clear): what was typed on that line was in the agent's input, where the next message would join it.
+  cleared: "That line is cleared from the agent's input.",
+  notCleared: "That line may still be in the agent's input, and the next message would be added to it. Clear it (Ctrl-U) before anything else is sent.",
 });
 /** The line a refusal shows in the viewer's terminal. */
 export const talkLine = (d: { why: TalkWhy; key?: string }, machine: string): string =>
@@ -50,7 +53,9 @@ export interface TalkProbe {
 
 export type TalkWhy = "bang" | "leave" | "quit" | "plain" | "unread" | "unchecked";
 /** quiet: the rest of a line already refused (its line is still showing), so the viewer isn't told again in the terminal itself. */
-export type TalkDecision = { ok: true } | { ok: false; why: TalkWhy; key?: string; quiet?: boolean };
+/** clear: the refusal came at Enter, so what was typed on that line is in the agent's input still; the socket clears it (clear()), since
+ *  the next message delivered to the agent would be typed onto it and submitted with it (a "!" line run as shell commands). */
+export type TalkDecision = { ok: true } | { ok: false; why: TalkWhy; key?: string; quiet?: boolean; clear?: true };
 
 const ENTER = new Set(["Enter", "C-m", "KPEnter"]);
 const LEAVE_KEYS = new Map([["C-d", "Ctrl-D"], ["C-z", "Ctrl-Z"], ["C-\\", "Ctrl-\\"]]);
@@ -120,6 +125,9 @@ const CLEAR_CHARS = new Set(["\x03", "\x15"]);
  *  character can start shell mode. */
 const PASTE = /\x1b\[200~([\s\S]*?)(?:\x1b\[201~|$)/g;
 const PASTE_END = /\x1b\[201~/g;
+/** The terminal's focus reports (xterm answers a focus change with these when the agent turns focus events on, as Codex and Claude Code
+ *  do). They aren't typing: they pass to the pane and leave this viewer's line as it was. */
+const FOCUS_REPORT = /\x1b\[[IO]/g;
 /** What one frame holds, in order: a key by tmux name, one typed character, or one bracketed paste. */
 type Token = { k: string } | { c: string } | { paste: string };
 const isEnter = (t: Token) => ("k" in t && ENTER.has(t.k)) || ("c" in t && (t.c === "\r" || t.c === "\n"));
@@ -216,7 +224,33 @@ export class TalkGate {
   private async startsLine(line: string | null): Promise<boolean> {
     if (line === "") return true;
     if (line !== null) return false;
-    return (await this.composer()) === "";
+    // The composer reader first, else the prompt row on the screen (Codex's reader often can't say). Neither readable: taken as the line's
+    // start, so the "!" is held back rather than let into the agent's input, where a refusal at Enter would leave it.
+    const shown = (await this.composer()) ?? promptRowText(await this.screen());
+    return shown === null || shown.trim() === "";
+  }
+
+  /**
+   * Empty the agent's input after a refusal at Enter (decision.clear): Ctrl-U, and Backspace where shell mode stays with nothing in it, until
+   * the composer reads empty and out of shell mode, at most three rounds. true once it's seen empty; false when it couldn't be (the caller
+   * says so). send: the keys to the pane, past Talk. settleMs: the pane's redraw after each key.
+   */
+  async clear(send: (keys: string[]) => Promise<void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<boolean> {
+    const settle = () => (settleMs > 0 ? new Promise<void>((r) => setTimeout(r, settleMs)) : Promise.resolve());
+    const empty = async (): Promise<boolean> => {
+      const screen = await this.screen();
+      if (screen && composerShellMode(screen)) return false;
+      const shown = (await this.composer()) ?? promptRowText(screen);
+      return shown !== null && shown.trim() === "";
+    };
+    for (let round = 0; round < 3; round++) {
+      await send(["C-u"]); await settle();
+      const screen = await this.screen();
+      if (screen && composerShellMode(screen) && ((await this.composer()) ?? promptRowText(screen) ?? "").trim() === "") { await send(["BSpace"]); await settle(); }
+      if (await empty()) { this.line = ""; this.held = false; return true; }
+    }
+    this.line = null; this.held = false;
+    return false;
   }
 
   /** The next Ctrl-C would quit the agent: the screen says so, or one passed under a second ago at an idle prompt (an empty composer, no
@@ -249,6 +283,7 @@ export class TalkGate {
       if (LEAVE_KEYS.has(k)) return { ok: false, why: "leave", key: LEAVE_KEYS.get(k) };
       if (k === "Space") { tokens.push({ c: " " }); continue; }
       if (KEY_NAME.test(k)) { tokens.push({ k }); continue; }
+      if (k.replace(FOCUS_REPORT, "") === "") continue;   // a focus report, not typing
       // Not a key name: tmux types it as it is, so it's text.
       for (const [ch, key] of LEAVE_CHARS) if (k.includes(ch)) return { ok: false, why: "leave", key };
       for (const c of k) tokens.push({ c });
@@ -256,7 +291,8 @@ export class TalkGate {
     return this.run(tokens);
   }
 
-  private async text(raw: string): Promise<TalkDecision> {
+  private async text(input: string): Promise<TalkDecision> {
+    const raw = input.replace(FOCUS_REPORT, "");
     for (const [ch, key] of LEAVE_CHARS) if (raw.includes(ch)) return { ok: false, why: "leave", key };
     const tokens: Token[] = [];
     let at = 0;
@@ -269,6 +305,9 @@ export class TalkGate {
   /** One frame, in order. Nothing of a refused frame is sent. */
   private async run(tokens: Token[]): Promise<TalkDecision> {
     let line = this.line, held = this.held;
+    // Something this viewer typed in earlier frames may be in the agent's input (a line typed so far, or one Talk can't know): a refusal at
+    // Enter then leaves it there (decision.clear). A refused frame sends nothing of itself, so a line typed and refused in one frame leaves none.
+    const residue = this.line !== "";
     // The composer read describes the screen before this frame: once this frame has made its line unknown, a "!" after that can't be
     // checked against it, so it's refused.
     let unknownHere = false;
@@ -324,7 +363,7 @@ export class TalkGate {
       if (isEnter(t)) {
         // The same frame made the line unknown (history, Home, Ctrl-A...): the screen Enter would read is from before this frame, so the
         // line it submits can't be checked. One key per frame (as Studio sends them) reads the screen after the move instead.
-        if (line === null && unknownHere) return { ok: false, why: "unchecked" };
+        if (line === null && unknownHere) return { ok: false, why: "unchecked", ...(residue ? { clear: true as const } : {}) };
         let submits = line, rebuilt = false;
         if (line === null && tail !== "") {
           // The composer before this frame, with what this frame typed put where it lands: at the cursor when the reader says where that is
@@ -339,7 +378,7 @@ export class TalkGate {
         }
         const d = await this.enter(submits, rebuilt);
         tail = ""; clearedHere = false;
-        if (!d.ok) return d;
+        if (!d.ok) return residue ? { ...d, clear: true } : d;
         // Claude Code's line continuation: a "\" before Enter adds a line to the same message instead of sending it.
         line = line !== null && line.endsWith("\\") ? `${line.slice(0, -1)}\n` : "";
         continue;

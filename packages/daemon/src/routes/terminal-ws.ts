@@ -12,7 +12,7 @@ import {
   type TerminalSubscriber,
   type TerminalInputMessage,
 } from "../terminal/TerminalSessionBroker.js";
-import { OutputClock, TalkGate, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { OutputClock, TalkGate, TALK_WORDS, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { thisMachineName } from "../domain/hosts/machine-name.js";
 import { readTerminalMode } from "../domain/terminal/terminal-mode.js";
@@ -270,8 +270,15 @@ export function registerTerminalWs(
             const d = await talk.admit(input);
             outClock.input();
             if (!d.ok) {
-              if (sendTalk) sendTalk({ type: "talk", why: d.why, line: talkLine(d, machineLabel), ...(d.quiet ? { quiet: true } : {}) });
-              else if (!d.quiet) { try { subscriber?.send(`\r\n${talkLine(d, machineLabel)}\r\n`); } catch { /* disconnected */ } }
+              // Refused at Enter: what this viewer typed on that line is in the agent's input, and the next message delivered to the agent
+              // would be typed onto it and submitted with it (a "!" line run as shell commands). Talk empties it, past itself, and says so.
+              let line = talkLine(d, machineLabel);
+              if (d.clear) {
+                const cleared = await talk.clear((keys) => target.input({ type: "keys", keys }, generation)).catch(() => false);
+                line = `${line} ${cleared ? TALK_WORDS.cleared : TALK_WORDS.notCleared}`;
+              }
+              if (sendTalk) sendTalk({ type: "talk", why: d.why, line, ...(d.quiet ? { quiet: true } : {}) });
+              else if (!d.quiet) { try { subscriber?.send(`\r\n${line}\r\n`); } catch { /* disconnected */ } }
               return;
             }
           } else if (input && talk) {
