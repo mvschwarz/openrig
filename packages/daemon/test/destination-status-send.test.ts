@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { createDb } from "../src/db/connection.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { createDaemon } from "../src/startup.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("send destination status preserves the message without forwarding", () => {
@@ -83,6 +84,31 @@ describe("send destination status preserves the message without forwarding", () 
     expect(await response.json()).not.toHaveProperty("outcome", "recorded");
     expect(record).not.toHaveBeenCalled();
     expect(f.send).not.toHaveBeenCalled();
+  });
+
+  // Red before: a send that came from another machine (rig send --host, or a relay), whose caller had already chosen this one,
+  // was told "If this names another host, pass --host." The whole daemon in-process, with its real advisory; no tmux server.
+  it("a send from another machine isn't told to pass --host; a local one still is", async () => {
+    const daemon = await createDaemon({ cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); }, tmuxExec: async () => "" });
+    const { app, deps } = daemon;
+    try {
+      const send = async (extra: Record<string, unknown>) => {
+        const res = await app.request("/api/transport/send", { method: "POST",
+          headers: { "content-type": "application/json", "x-openrig-session": "sender@status-source" },
+          body: JSON.stringify({ session: "reader@absent-rig", text: "keep this message", ...extra }) });
+        expect(res.status).toBe(200);
+        return await res.json() as { outcome?: string; sent?: boolean; destinationStatus?: { status?: string; message?: string } };
+      };
+      const relayed = await send({ fromAnotherHost: true });
+      expect(relayed).toMatchObject({ outcome: "recorded", sent: false, destinationStatus: { status: "missing" } });
+      expect(relayed.destinationStatus?.message).toContain("No local rig absent-rig; no live seat by this name on this daemon. The row keeps the exact destination.");
+      expect(relayed.destinationStatus?.message).not.toContain("--host");
+      const local = await send({});
+      expect(local.destinationStatus?.message).toContain("The row keeps the exact destination. If this names another host, pass --host.");
+    } finally {
+      vi.restoreAllMocks(); daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop();
+      deps.seatActivityService?.stop(); daemon.db.close();
+    }
   });
 
   it.each(["hosted", "unknown"] as const)("does not block supported %s delivery", async status => {

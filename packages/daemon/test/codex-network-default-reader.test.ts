@@ -3,7 +3,7 @@ import os from "node:os";
 import nodePath from "node:path";
 import { spawn } from "node:child_process";
 import { afterEach, describe, it, expect } from "vitest";
-import { codexNetworkDefaultReader } from "../src/domain/codex-network-default.js";
+import { codexNetworkDefaultReader, readCodexHookList } from "../src/domain/codex-network-default.js";
 import type { CodexGuidanceObservation } from "../src/domain/codex-guidance-budget.js";
 
 // #275 — the production reader against a fake `codex` on a temporary PATH. The fake speaks the
@@ -35,6 +35,7 @@ process.stdin.on("data", (chunk) => {
     if (msg.method === "initialize") { out({ method: "some/notification", params: {} }); out({ id: msg.id, result: { userAgent: "fake/0.0.0" } }); }
     else if (msg.method === "config/read") out(mode.configError ? { id: msg.id, error: { code: -32603, message: "failed to read configuration layers" } } : { id: msg.id, result: mode.config });
     else if (msg.method === "configRequirements/read") out({ id: msg.id, result: mode.requirements });
+    else if (msg.method === "hooks/list") out(mode.hooks ? { id: msg.id, result: mode.hooks } : { id: msg.id, error: { code: -32601, message: "method not found" } });
   }
 });
 process.stdin.on("end", () => { if (!mode.ignoreEof) process.exit(0); });
@@ -150,5 +151,22 @@ describe("#275 codexNetworkDefaultReader (fake codex)", () => {
     expect(ticked).toBe(true);
     expect(settled).toBe(false);
     expect((await pending).apply).toBe(false);
+  });
+});
+
+describe("the hooks a Codex started now would find (#5208)", () => {
+  it("asks only hooks/list, for the seat's folder and home, and leaves no process", async () => {
+    const hooks = { data: [{ cwd: "/seat", hooks: [], warnings: [], errors: [] }] };
+    const f = fakeCodex({ hooks });
+    expect(await readCodexHookList({ cwd: f.cwd, launchPath: f.launchPath, home: f.home, codexHome: f.codexHome })).toEqual({ ok: true, list: hooks });
+    expect(f.read("received.json").map((message: { method: string }) => message.method)).toEqual(["initialize", "initialized", "hooks/list"]);
+    expect(f.read("received.json")[2].params).toEqual({ cwds: [f.cwd] });
+    expect(f.read("seen.json")).toMatchObject({ CODEX_HOME: f.codexHome, HOME: f.home });
+    expect(() => process.kill(f.read("seen.json").pid, 0)).toThrow();
+  });
+
+  it("reports a Codex without hooks/list as a failed read, never as an empty list", async () => {
+    const f = fakeCodex({});
+    expect(await readCodexHookList({ cwd: f.cwd, launchPath: f.launchPath, home: f.home, codexHome: f.codexHome })).toMatchObject({ ok: false });
   });
 });

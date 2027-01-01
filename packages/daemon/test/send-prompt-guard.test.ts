@@ -6,6 +6,7 @@
 // fallback (Codex's sole prompt guard — exact render from qa-codex-approval-render-research-20260627).
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -46,7 +47,7 @@ function mockTmux(overrides?: Partial<{
   hasSession: (name: string) => Promise<boolean>;
   sendText: (target: string, text: string) => Promise<TmuxResult>;
   sendKeys: (target: string, keys: string[]) => Promise<TmuxResult>;
-  capturePaneContent: (paneId: string, lines?: number) => Promise<string | null>;
+  capturePaneContent: TmuxAdapter["capturePaneContent"];
   getPaneCommand: (paneId: string) => Promise<string | null>;
 }>): TmuxAdapter {
   return {
@@ -695,6 +696,56 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendText).not.toHaveBeenCalled();
   });
 
+  // Reconstructed from #5071. These choices have no numbers and the mode bar can still be visible.
+  const heldMessage = "Held message from another session\nFrom: worker@demo-rig\nSynthetic greeting.\n\n❯ Deny\n  Deliver this message to Claude";
+  const modeBar = "⏵⏵ bypass permissions on (shift+tab to cycle)";
+  it.each([
+    ["after the permission hook ages out", true, heldMessage + "\n" + modeBar],
+    ["without a hook or mode bar", false, heldMessage],
+  ] as const)("refuses a send at Claude's held message question %s", async (_label, withHook, pane) => {
+    const seat = "dev-impl@my-rig";
+    if (withHook) {
+      agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: seat, hookEvent: "Notification", subtype: "permission_prompt" });
+    }
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys }),
+      { now: () => new Date(Date.now() + 36_000) });
+    expect(await transport.send(seat, "Status update")).toMatchObject({
+      ok: false, reason: "target_needs_input", activity: { state: "needs_input", reason: "permission_prompt" },
+    });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("recognizes either highlighted answer but not a quoted or incomplete held message menu", () => {
+    const deliver = heldMessage.replace("❯ Deny\n  Deliver", "  Deny — drop it and tell the sender it was declined\n❯ Deliver");
+    expect(classifyPaneActivity(deliver + "\n" + modeBar + "\n──── worker@demo-rig ─", { runtime: "claude-code" }))
+      .toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const idle = heldMessage + "\n──────────\n❯ \n──────────\n" + modeBar;
+    expect(classifyPaneActivity(idle, { runtime: "claude-code" }).state).toBe("agent_idle");
+    expect(classifyPaneActivity(heldMessage.replace("❯ ", "  "), { runtime: "claude-code" }).state).not.toBe("attention");
+    expect(classifyPaneActivity(heldMessage, { runtime: "codex" }).state).not.toBe("attention");
+  });
+
+  // A real held-message question from Claude Code 2.1.358 at 80 columns (socket path and pid replaced): the question replaces
+  // the input area, and a key-hint row ending "esc to cancel" sits under the choices. A send to it is refused, with nothing typed.
+  const realHeld = readFileSync(join(import.meta.dirname, "fixtures/held-message/claude-2.1.358-80col.txt"), "utf8");
+  it("refuses a send at a real held message question drawn by Claude Code 2.1.358, with its key-hint row", async () => {
+    expect(classifyPaneActivity(realHeld, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => realHeld, sendText, sendKeys }));
+    expect(await transport.send("dev-impl@my-rig", "Status update")).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("allows only that hint row under the choices: a row that only mentions cancelling isn't it", () => {
+    const deliverFocused = realHeld.replace(" ❯ Deny", "   Deny").replace("   Deliver this message to Claude", " ❯ Deliver this message to Claude");
+    expect(classifyPaneActivity(deliverFocused, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const other = realHeld.replace("ctrl+x a to always deliver › · esc to cancel", "press esc to cancel the build");
+    expect(classifyPaneActivity(other, { runtime: "claude-code" }).reason).not.toBe("permission_prompt");
+  });
+
   // K-3 (footgun separation): --force does NOT bypass the prompt guard.
   it("K-3: --force to an interactive prompt is STILL refused (force does not bypass the prompt guard)", async () => {
     const { sendText, sendKeys } = spies();
@@ -1180,6 +1231,98 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendText).toHaveBeenCalled();
   });
 
+  // Codex 0.177.3 draws its box between two rules (recorded frame). Edit: its status line wrapped onto a second row, as Codex
+  // wraps it in a narrower pane, so the prompt row stays above the last three rows even where the rules read as blank rows.
+  const tallFooter = (frame: string) => frame.replace(/^.*GPT-6\.3-Astra default.*$/m, "$&\n  identity context (not a project task)");
+  const CODEX_0177_IDLE = tallFooter(readFileSync(new URL("./fixtures/input-box/codex-0.177.3/idle.J.txt", import.meta.url), "utf8"));
+  const CODEX_0177_STYLED = tallFooter(readFileSync(new URL("./fixtures/input-box/codex-0.177.3/idle.styled.txt", import.meta.url), "utf8"));
+  const captureCodexIdle: TmuxAdapter["capturePaneContent"] = async (_pane, _lines, opts) =>
+    opts?.escapeSequences ? CODEX_0177_STYLED : CODEX_0177_IDLE;
+
+  it("Codex 0.177.3: --wait-for-idle sends to an idle seat with no hook on record", async () => {
+    const seat = seedCodexSeat();
+    const { sendText } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: captureCodexIdle, sendText }));
+    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(r).toMatchObject({ ok: true, activity: { state: "idle", evidenceSource: "pane_heuristic" } });
+    expect(sendText).toHaveBeenCalled();
+  });
+
+  it("Codex 0.177.3: --wait-for-idle does not send to the empty box while a running hook is display-fresh", async () => {
+    const fixedNow = new Date("2026-06-27T12:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "UserPromptSubmit", 90_000, seat);
+    const { sendText } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: captureCodexIdle, sendText }), { now: () => fixedNow });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(r).toMatchObject({ ok: false, reason: "wait_for_idle_timeout", activity: { state: "running" } });
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it("waits for queued Codex input even without styling", async () => {
+    const seat = seedCodexSeat();
+    const { sendText, sendKeys } = spies();
+    const pane = CODEX_0177_IDLE.replace(/^─+/m, "• Queued follow-up inputs\n  ↳ check the tests\n$&");
+    const t = makeTransport(mockTmux({ sendText, sendKeys, capturePaneContent: async () => pane }));
+    const result = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(result).toMatchObject({ ok: false, reason: "wait_for_idle_timeout", activity: { state: "running" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  // Bug: a status row clipped before its ")" far above the ruled box (any header) didn't count, so the seat read idle.
+  it.each([
+    ["• Exploring the test fixtures (6m 1", false],
+    ["◦ Working (6m 12s • esc to interrupt", false],
+    // Codex 0.177.3 cuts a long row with "…" and, with animations off, draws no bullet (status_indicator_widget.rs).
+    ["• Exploring the test fix…", false],
+    ["• Working on the test fixtures (…", false],
+    ["Working on the test fixtures (6m 12s…", false],
+    ["Exploring (6m 12s • esc to interrupt)", false],
+    ["• Exploring (6m 12s)", false],
+    ["• All tests passed (123 unit", true],
+    ["• Ran 12 tests (all green)", true],
+    ["  └ a long tool result…", true],
+  ] as const)("a --wait-for-idle send with %j far above the ruled box sends: %s", async (row, sends) => {
+    const seat = seedCodexSeat();
+    const { sendText, sendKeys } = spies();
+    const t = makeTransport(mockTmux({ sendText, sendKeys, capturePaneContent: async (...args) => `${row}\n${await captureCodexIdle(...args)}` }));
+    const result = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    if (sends) {
+      expect(result).toMatchObject({ ok: true, activity: { state: "idle" } });
+    } else {
+      expect(result).toMatchObject({ ok: false, reason: "target_activity_unknown", activity: { reason: "no_activity_signal" } });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    }
+  });
+
+  // Bug: a clipped "• Working … (6m 12s" row far above the ruled box read running, so a send skipped a pending permission.
+  it("refuses at a send-stale pending Codex permission when a clipped status row sits far above the ruled box", async () => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "PermissionRequest", 90_000, seat);
+    const { sendText, sendKeys } = spies();
+    const t = makeTransport(mockTmux({ sendText, sendKeys,
+      capturePaneContent: async (...args) => `• Working on the test fixtures (6m 12s\n${await captureCodexIdle(...args)}` }), { now: () => fixedNow });
+    expect(await t.send(seat, "follow up")).toMatchObject({ ok: false, reason: "target_needs_input",
+      activity: { reason: "permission_request_unverified" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each(["normal", "missing"])("waits on the typed Codex placeholder with %s styling", async (style) => {
+    const seat = seedCodexSeat();
+    const { sendText, sendKeys } = spies();
+    const typed = CODEX_0177_STYLED.replace("\x1b[0;2mAsk Codex", "Ask Codex");
+    const t = makeTransport(mockTmux({ sendText, sendKeys,
+      capturePaneContent: async (_pane, _lines, opts) => opts?.escapeSequences && style === "normal" ? typed : CODEX_0177_IDLE }));
+    const result = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(result).toMatchObject({ ok: false, reason: "target_activity_unknown", activity: { reason: "no_activity_signal" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
   it("--wait-for-idle sends to an idle Codex seat whose finished turn ended with 'Working tree is clean' right above the prompt (#3544)", async () => {
     const fixedNow = new Date("2026-06-27T12:00:00.000Z");
     const seat = seedCodexSeat();
@@ -1402,8 +1545,8 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
       });
     }
     async function adviseWith(store: AgentActivityStore, ageMs: number, generation: string | null,
-      hasSessionEnv?: (sessionName: string, varName: string) => Promise<boolean | null>) {
-      store.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "UserPromptSubmit",
+      hasSessionEnv?: (sessionName: string, varName: string) => Promise<boolean | null>, hookEvent = "UserPromptSubmit") {
+      store.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent,
         occurredAt: new Date(now.getTime() - ageMs).toISOString(), generation });
       const { sendText } = spies();
       const base = mockTmux({ capturePaneContent: async () => "xyzzy no prompt here", sendText });
@@ -1459,6 +1602,27 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     it("an OLD hook with no generation gate is STALE, not 'producer link OK'", async () => {
       const w = await adviseWith(storeWith({ generation: null, live: null, resolver: false }), FOUR_DAYS, null);
       expect(w).toContain("producer link STALE — the last activity hook arrived 345600s ago (beyond the store window)");
+      expect(w).not.toContain("producer link OK");
+    });
+
+    // A recent hook of the live occupant with no generation verdict: the diagnosis gives that hook's state and the age of
+    // its event (the producer's time, never negative). No step compared identities, and the readiness may come from the
+    // hook itself, so it claims no mismatch and no pane result.
+    it.each([
+      { hookEvent: "UserPromptSubmit", ageMs: 20_000, reason: "no_activity_signal",
+        diagnosis: "hook received — the latest activity hook reports state running for an event 20s ago — activity" },
+      { hookEvent: "SessionStart", ageMs: 5_000, reason: "session_start_observed",
+        diagnosis: "hook received — the latest activity hook reports state unknown for an event 5s ago — activity" },
+      { hookEvent: "SessionStart", ageMs: -10_000, reason: "session_start_observed",
+        diagnosis: "hook received — the latest activity hook reports state unknown for an event ahead of this daemon's clock — activity" },
+    ])("a recent $hookEvent hook of the live occupant, event $ageMs ms old, is reported as seen, with no identity or pane claim", async ({ hookEvent, ageMs, reason, diagnosis }) => {
+      const w = await adviseWith(storeWith({ generation: "live-gen", live: "live-gen" }), ageMs, "live-gen", undefined, hookEvent);
+      expect(w).toContain(`producer-link: ${diagnosis}`);
+      expect(w).toContain(`activity could not be determined (${reason}); sent anyway (telemetry is advisory).`);
+      expect(w).not.toMatch(/-\d+s ago/);
+      expect(w).not.toContain("identity mismatch");
+      expect(w).not.toContain("pane probe");
+      expect(w).not.toContain("confirm idle");
       expect(w).not.toContain("producer link OK");
     });
   });

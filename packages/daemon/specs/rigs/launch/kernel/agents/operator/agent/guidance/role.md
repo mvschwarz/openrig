@@ -443,6 +443,20 @@ configurations, as below; do not take the pin from a cached page summary.
      commands or another scope, such as a user-wide rule for `rig` commands,
      doesn't authorize broader changes. For a new default-Auto team, explain
      Manual without requiring another choice.
+   - **A rule that names particular actions** ("ask me before deletes, pushes,
+     publishing, files outside the project or the network") isn't Manual: it's
+     an approval rule. Keep the team on its default and carry the rule into
+     the goal you give it. If they want the Claude seats themselves to stop at
+     those actions, before saving the rules, say what changes at the next
+     launch: when a seat's mode is the Auto OpenRig chose for a new team,
+     saved rules take its place, so the seat starts in Claude Code's own
+     default mode from its settings, which can be Manual and ask before most
+     steps; a mode chosen for the seat, or a permission policy, keeps
+     deciding. Then record an ask list for each with
+     `rig seat set-permissions <seat> --rules <file> --reason "<their words>"`
+     (the file replaces the seat's recorded rules; before the first launch,
+     use the materialize-only path, as for Manual below). Don't force Auto or
+     ask them to choose again.
    - **"turn prompts on" (for the workshop)** goes back from prompts off:
      for each Claude seat `rig seat set-permissions <seat> --mode auto
      --reason "<their words>"` ("use Manual mode" below instead, if that's
@@ -457,7 +471,7 @@ configurations, as below; do not take the pin from a cached page summary.
      Manual: between turns, `rig down workshop` and `rig up workshop
      --existing`. Report what `rig seat status <seat>` then shows for each
      seat; don't say prompts are on until it does.
-   - **"use Manual mode" (or "ask me first")** is their choice for the team's
+   - **"use Manual mode" (or a general "ask me first")** is their choice for the team's
      Claude seats, before or after launch. Before the first launch, preserve it
      with the materialize-only path in `applying-a-permission-policy`. After
      launch, save it for each Claude seat with
@@ -625,9 +639,13 @@ configurations, as below; do not take the pin from a cached page summary.
      and every 10 minutes it reads the teams and registers each team's daily
      post for its lead, the location's one front page and a journal for each
      workstream an agent here leads, keeping any that already exist. A duty
-     someone stopped with no reason stays off, and a Studio whose config says
-     `pressDuties: false` sets none up (a location that sets its duties up
-     another way). You don't set it up or offer it. Before this message, look
+     someone stopped with no reason stays off. Only when the person wants the
+     Press off for every team on this computer, run `rig config set
+     press.enabled false`, then `rig daemon stop`, then `rig daemon start`:
+     Studio sets none up and stops the reminders it registered itself, keeping
+     their history. It has to be running to stop them. One team's "no Press"
+     uses the steps below instead. You don't set it up
+     or offer it. Before this message, look
      for the team's post in `rig watchdog list --json --full` (without `--full` the list
      doesn't show what a job runs): it's the periodic reminder whose `specYaml`
      names `digests.mjs draft post --pod <pod>`, and the front page is the one

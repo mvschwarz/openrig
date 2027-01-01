@@ -239,7 +239,18 @@ unseen — which makes messages the one delivery channel that never gets skipped
   about the delivery, not proof the agent read it; where the input landed can read unknown, and a
   missing record doesn't show there was no send.
   Since 0.7.16 a direct send that finds no receiver keeps the message in your outbox: the CLI
-  prints "Recorded, not delivered", `--verify` exits nonzero, and `rig walk` stops there. A queue
+  prints "Recorded, not delivered" and `rig walk` stops there. It reached no seat's terminal (the
+  Destination status line says why: no such seat or rig, an archived rig, a hosted member, or a
+  conversation that reads the queue), so `rig send` exits 1 for it, as for a refusal (earlier
+  versions exited 0 unless `--verify` was given). A send the seat's own setting held
+  (`Retained, not delivered`) exits 1 too: the message is saved with its reason, `rig seat
+  held-messages` lists it, and in a send to several seats or a `rig broadcast` one held recipient
+  makes the command exit 1 while the summary counts it as held. Exit 0 still covers `Typed into <seat>,
+  unconfirmed`, so read the printed result to tell it from `Sent to <seat>`. A daemon that can't be
+  reached, or whose answer is lost, exits 1 too, and a lost answer may still have delivered: check
+  with `rig capture <seat>` before resending. A nonzero exit is not blanket permission to resend:
+  a lost response may have delivered, and a retained draft-only attempt may still have recovery
+  pending. Inspect the recorded outcome before deciding what to do. A queue
   row to an absent rig or seat keeps its exact address, with a destination advisory
   (`destination_status`, or `unmatched_destination_seat` for a missing seat in a known rig) naming
   missing, archived, hosted or unknown. Nothing is forwarded or retried: restore the seat or
@@ -393,7 +404,7 @@ unseen — which makes messages the one delivery channel that never gets skipped
   the failure. In the window's `--json` output, `reusedWorkspace` with no new tiles means an
   existing view was reused, which is success. `--provider herdr` or `--provider cmux` opens the
   view in a provider that is already running, without opening a window. Since 0.7.24
-  `--provider orca` (experimental, macOS only, opt-in) opens the seats in an existing Orca workspace
+  `--provider orca` (experimental, macOS and Linux, WSL untested, opt-in) opens the seats in an existing Orca workspace
   (`--orca-workspace <selector>`, by default the calling Orca terminal's). Herdr reuses a workspace
   that still shows the view with live attachments (`reusedWorkspace`, no new tiles); otherwise an
   ordinary open adds a new workspace. Task follow mode reuses one.
@@ -413,7 +424,8 @@ unseen — which makes messages the one delivery channel that never gets skipped
   responses carry `viewDescriptor` (`kind`, `name`); membership grants no input authority.
   **`rig terminal open slice:<name-or-id> --follow --provider herdr`** follows owners of the
   slice's exact-tagged pending, in-progress and blocked rows, with every obligation listed.
-  Associate rows with `rig queue create --slice <name-or-id>`; handoffs inherit tags unless replaced.
+  Associate rows with `rig queue create --slice <name-or-id>`. A handoff keeps the row's project, mission and slice
+  tags unless its `--tags` name one of those levels, which replaces that level and the ones under it (a row in two missions keeps both and adds a named mission; `--tags project:new` replaces both).
   New slice views default to four automatic tiles (`--max-tiles` overrides it). Known empty slices
   stay following; incomplete reads keep prior viewers, and draft/focus protection still applies.
   A join refused before a pane split can join on a later refresh. Hold notices keep the seat and phase.
@@ -538,7 +550,10 @@ not be complete. Check the queue and the slice, not only what the agent remember
   `rig queue transitions` shows the latest five, and `rig whoami --json` bounds its peer list; `--full` (or `--all-peers`) prints
   everything. Since 0.7.18 `rig queue tag <id> --add <tag>` adds tags to a row that already
   exists, in any state, without changing its state, claim or closure; an added `project:`,
-  `mission:` or `slice:` tag reaches the scope views like a create-time tag.
+  `mission:` or `slice:` tag reaches the scope views like a create-time tag. `--remove <filing tag>` with `--add`
+  corrects where the row is filed on that same row, in one write; only `project:`, `mission:` and `slice:` tags can be removed.
+  A correction that also passes `--expect-filing <id>` (the `filingTransitionId` from the `rig queue show` you decided on) writes
+  nothing after any filing change since, even one back to the same tags; without it, only a removed tag that's already gone is caught.
   Since 0.7.28 `rig queue create --blocked-on <blocker> --wake-after <duration>` creates a row
   already parked on a named blocker, with a timer that wakes it. Not for a host that receives rows
   by pull: such a create is refused (`pull_park_unsupported`) and nothing is staged, so create it
@@ -742,8 +757,12 @@ you that is still running.
   the parked-owner check reminds the same owner at most once an hour by default; its job's
   `owner_min_interval_s` context sets the interval. Since 0.8.0 those reminders close by themselves
   once every task they name has ended.
+- **`rig watchdog pause <jobId>` / `resume`** (`--until <when>`, or `--rig` / `--session` for every plain
+  reminder that wakes those seats) — park a job without losing it; on resume it next fires one interval
+  later and missed runs aren't replayed, except that a wake already marked on it wakes its owner once at the next
+  pass. `--rig` doesn't match a recipient on another host (`member@rig@host`); use `--session` or the id.
 - **`rig watchdog list` / `show` / `status` / `stop`** — did it fire, is it still live, did someone
-  stop it. `list` defaults to active, compact, and 100; `--all --full` is the complete history.
+  stop it (`stop` is permanent; `pause` is not). `list` defaults to active, compact, and 100; `--all --full` is the complete history.
   **Quiet skips are not recorded**, so a healthy idle job and a job that never ran look identical
   in `status` — INDETERMINATE is the honest read until `show` says otherwise. Since 0.7.27 a job
   OpenRig can't use is logged once, with its repair, not on every pass. Since 0.7.32 a token or
@@ -1502,6 +1521,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   Since 0.7.30 `rig daemon status` also shows the addresses the daemon listens on, warns when a listener
   is on a public address (or on `0.0.0.0` or `::` on a machine with a public address) and gives the fix,
   and warns when a listener outside loopback and the tailnet has no operator or terminal bearer check.
+  Its `Version:` line says which OpenRig the running daemon is, beside the installed one (`rig --version`); when
+  the daemon is older it says how to finish the upgrade, and a daemon that reports no version reads unknown.
+  `rig status --json` carries both as `version`.
   Since 0.7.15 start gives the child it started a 180-second readiness budget, with a progress
   line about every 20 s: let it finish rather than starting again. Synchronous work can run past
   the budget, and it isn't a cure for a slow start. `rig config set daemon.start_readiness_wait_seconds <seconds>`
@@ -1979,7 +2001,10 @@ version, from checking the environment to a useful report to the OpenRig team.
   empty box, with the same map and no new preparation prompt. A held attempt stops on a fresh sample below the threshold
   or from another conversation (`below_threshold_while_prepared`), once usage has risen 15 points since its request or
   two hours after its map was ready (`prepared_map_stale`), or when its map no longer reads ready
-  (`preparation_incomplete`). After an attempt
+  (`preparation_incomplete`). Any attempt, held or not, sends no `/compact` once the seat reports it compacted on its
+  own since the attempt began (`seat_compacted_on_its_own`). Its restore steps still follow, as after a managed
+  `/compact`: the restore request names the attempt's completed map (with `--skip-map`, only one the seat completed
+  anyway) and says no `/compact` was sent. A map still being written is waited for, as before. After an attempt
   stops with its request delivered, the next automatic request for the same conversation waits for an idle seat, also
   across a daemon restart, for up to the restart-recovery window (6 hours by default) after that attempt stopped. Manual expiry reads
   `map_complete_seat_never_idle` when the map is finished; in either mode, `preparation_incomplete` when it is not.
@@ -2321,8 +2346,12 @@ reaching them is ordinary work rather than an escalation.
   instead of reporting it unsaved. Behind an optional sign-in door (reached with `--headers-file`), an
   expired pass now says so in `rig start`, `rig daemon status`, `rig stream watch` and `rig chatroom
   watch`.
-- **`rig network`** — **experimental, unsupported and at your own risk.** It connects one local seat
-  to a hub you already have. The daemon starts the connector, sweeps leftover credential folders and
+- **Joining your machines over Tailscale** — `rig context get reference/tailscale-fleets.md` takes one
+  machine at a time: what to check first, joining a server with a tagged key, making OpenRig reachable on
+  the tailnet, checking it from another machine, linking it, and the way back. It says which steps have
+  been run on real machines and which haven't yet.
+- **`rig network`** — connects local seats to a network: through an enrollment in an account's network
+  (`rig network enroll`, then `rig network connect <seat>`), or to a hub you already have (`--hub`). The daemon starts the connector, sweeps leftover credential folders and
   schedules local rounds even with no binding, so it isn't inert, and its migrations apply on upgrade.
   Since 0.7.32 an enrolled daemon can share its fleet inventory (its registered machines, rigs and seats)
   with the network's account page: when the person chooses it (`--share-inventory` at enrollment, or

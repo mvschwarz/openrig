@@ -473,6 +473,22 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     if (!result.ok) expect(result.error).toMatch(/native_id/);
   });
 
+  it("types nothing when the pending record can't replace an earlier unused final (#5224)", async () => {
+    const statePath = piSeatPaths(STATE_ROOT, SESSION).runnerStatePath;
+    const before = JSON.stringify({ ready: false, launchId: "old", updatedAt: "t",
+      final: { launchId: "old", generation: "g", origin: "fresh", outcome: "unused", signal: "SIGTERM", runnerPid: 1, at: "t" } });
+    const fsOps = memFs({ [statePath]: before });
+    fsOps.writeFile = () => { throw new Error("EROFS"); };
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const result = await adapterWith(fsOps, mockTmux({ sendShellCommand, sendText }))
+      .launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never, { name: SESSION })
+      .catch((error: Error) => ({ ok: false as const, error: error.message }));
+    expect(result).toMatchObject({ ok: false });
+    expect(sendShellCommand).not.toHaveBeenCalled();
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
   it("reports attention_required with pane evidence when the runner exits before ready", async () => {
     const fs = memFs();
     const sendShellCommand = vi.fn(async (_t: string, text: string) => {
@@ -1360,5 +1376,22 @@ describe("optional run authority preserves existing native dispatch", () => {
     expect(await adapter.launchHarness({ tmuxSession: SESSION, cwd: "/work" } as never,
       { name: SESSION, beforeNativeDispatch: () => false })).toMatchObject({ ok: false, error: expect.stringContaining("selection changed") });
     expect(sendShellCommand).not.toHaveBeenCalled();
+  });
+});
+
+// The startup check runs before each file Pi types into its runner: a file it holds gets neither its text nor its Enter.
+describe("Pi startup files typed into the runner", () => {
+  it("awaits the startup check before each send_text file, and types nothing for a file it holds", async () => {
+    const tmux = mockTmux();
+    const file = (name: string) => ({ path: name, absolutePath: `/spec/${name}`, ownerRoot: "/spec",
+      deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] });
+    const beforeTyping = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("held: the agent exited"));
+    const result = await adapterWith(memFs({ "/spec/first.md": "first", "/spec/second.md": "second" }), tmux as never)
+      .deliverStartup([file("first.md"), file("second.md")], { tmuxSession: SESSION, cwd: "/work" } as never, undefined, beforeTyping);
+    expect(beforeTyping).toHaveBeenCalledTimes(2);
+    expect(tmux.sendText).toHaveBeenCalledTimes(1);
+    expect(tmux.sendText).toHaveBeenCalledWith(SESSION, "first");
+    expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
+    expect(result.failed).toEqual([{ path: "second.md", error: "held: the agent exited" }]);
   });
 });

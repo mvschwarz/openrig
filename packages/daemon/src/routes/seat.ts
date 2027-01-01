@@ -8,8 +8,10 @@ import type { SessionRegistry } from "../domain/session-registry.js";
 import type { DiscoveryRepository } from "../domain/discovery-repository.js";
 import type { EventBus } from "../domain/event-bus.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
-import { observeClaudePaneStartedAt } from "../domain/native-process-lineage.js";
-import { SeatStatusService } from "../domain/seat-status-service.js";
+import { codexProcessArgv, observeClaudePaneStartedAt, observeCodexPaneProcess } from "../domain/native-process-lineage.js";
+import { lstartToMinTs } from "../domain/codex-thread-id.js";
+import { codexHookRanAt, declaresCodexToolHooks, readCodexToolHookStatus, type CodexToolHookStatusInput, type RunningCodexEvidence } from "../domain/codex-tool-hook-status.js";
+import { SeatStatusService, seatCommandRef } from "../domain/seat-status-service.js";
 import { SeatHandoverService } from "../domain/seat-handover-service.js";
 import { SeatRuntimeSwitchService, askedPlace, runtimeSwitchSummary, type RuntimeSwitchWaiting } from "../domain/seat-runtime-switch-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -31,6 +33,8 @@ import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
 import { PERMISSIONS_DENY } from "../domain/runner-permissions.js";
+import { renameSeat } from "./seat-rename.js";
+import { readSeatRigCliReport } from "../domain/seat-rig-cli-report.js";
 
 export const seatRoutes = new Hono();
 
@@ -45,6 +49,8 @@ seatRoutes.use("*", async (c, next) => {
   return next();
 });
 
+seatRoutes.post("/rename", c => renameSeat(c, ref => seatLifecycleService(c).resolveSeatForMove(ref)));
+
 seatRoutes.post("/set-input-route/:seatRef", async c => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => null);
   if (!body || !["typed", "native"].includes(String(body.route)) || typeof body.reason !== "string" || !body.reason.trim())
@@ -53,7 +59,7 @@ seatRoutes.post("/set-input-route/:seatRef", async c => {
   const repo = c.get("rigRepo" as never) as RigRepository;
   if (!guard) return c.json({ error: "Delivery guard unavailable." }, 503);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     await guard.custody([target.nodeId], async () => {
       const node = repo.db.prepare("SELECT rig_id,input_route FROM nodes WHERE id=?").get(target.nodeId) as { rig_id: string; input_route: "typed" | "native" };
       if (node.input_route === body.route) return;
@@ -83,7 +89,7 @@ seatRoutes.post("/command/:seatRef", async c => {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
     if (!channel || !guard) return c.json({ error: "Native cancellation unavailable." }, 503);
     try {
-      const target = guard.target(c.req.param("seatRef"));
+      const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
       const receipt = await guard.custody([target.nodeId], async () => {
         if (c.req.raw.signal.aborted && !channel.outbox.runnerReceipt(body.requestId as string))
           throw Object.assign(new Error("Caller cancelled before native admission."), { code: "caller_cancelled" });
@@ -100,7 +106,7 @@ seatRoutes.post("/command/:seatRef", async c => {
   const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
   if (!transport?.deliveryGuard) return c.json({ error: "Native transport unavailable." }, 503);
   try {
-    const target = transport.deliveryGuard.target(c.req.param("seatRef"));
+    const target = transport.deliveryGuard.target(seatCommandRef(transport.deliveryGuard, c.req.param("seatRef")));
     const result = await transport.sendNativeWake(target.session, body.question, body.requestId, transportSenderSession(c) ?? "unknown");
     return c.json(result, result.ok ? result.runnerReceipt?.stage === "completed" ? 200 : 202 : 409);
   } catch (error) { return c.json({ error: (error as Error).message, code: (error as { code?: string }).code }, 409); }
@@ -110,7 +116,7 @@ seatRoutes.get("/command/:seatRef", c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable." }, 503);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     const id = c.req.query("requestId");
     if (!id) return c.json({ error: "requestId required." }, 400);
     const receipt = new OutboxHandler(guard.db).runnerReceipt(id);
@@ -134,13 +140,14 @@ seatRoutes.post("/set-typing-guard/:seatRef", async c => {
   // the guard records it as unattributed. The body never names the actor.
   const actor = transportSenderSession(c) ?? null;
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     const preference = await guard.set(target.nodeId, { mode: body.mode ?? (body.enabled ? "hold" : "off") }, actor, body.reason,
       undefined, () => {
         // Leaving hold: one notice follows the effective transition. Nothing held is typed.
         const notice = heldMessagesNotice(guard.db, target.nodeId, target.session);
         const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
-        if (notice && transport) void transport.send(target.session, `Automatic input is no longer held. ${notice}`, { openrigNotice: true }).catch(() => undefined);
+        if (notice && transport) void transport.send(target.session, `Automatic input is no longer held. ${notice}`, { openrigNotice: true,
+          wake: { decider: "hold-released-notice", kind: "notice", subject: target.nodeId, evidenceKey: new Date().toISOString() } }).catch(() => undefined);
       });
     return c.json({ ...preference, tradeoff: "Hold retains all automatic input. Each draft-aware request attempts input or immediately holds with the exact refusal reason; retrying is a new attempt. Off permits new sends. Changing mode flushes no held message; a message held only for a draft is typed once draft-aware delivery sees a clear input." }, preference.pending ? 202 : 200);
   } catch (error) {
@@ -154,7 +161,7 @@ seatRoutes.get("/wake-window/:seatRef", c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     return c.json({ ok: true, session: target.session, ...readWakeWindow(guard.db, target.nodeId) });
   } catch (error) {
     return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
@@ -171,7 +178,7 @@ seatRoutes.post("/wake-window/:seatRef", async c => {
   }
   const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
   let target: ReturnType<typeof guard.target>;
-  try { target = guard.target(c.req.param("seatRef")); } catch (error) {
+  try { target = guard.target(seatCommandRef(guard, c.req.param("seatRef"))); } catch (error) {
     return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
   }
   try {
@@ -186,7 +193,7 @@ seatRoutes.get("/held-messages/:seatRef", c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     const outbox = new OutboxHandler(guard.db);
     const guarded = (c.get("sessionTransport" as never) as SessionTransport | undefined)?.guardedDelivery;
     const id = c.req.query("id");
@@ -215,12 +222,24 @@ seatRoutes.post("/retire-held-message/:seatRef/:id", async c => {
   const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
   if (typeof body.reason !== "string" || !body.reason.trim()) return c.json({ error: "Reason required" }, 400);
   try {
-    const target = guard.target(c.req.param("seatRef"));
+    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
     const outbox = new OutboxHandler(guard.db); const id = c.req.param("id");
     if (outbox.getById(id)?.guardBinding?.nodeId !== target.nodeId) return c.json({ error: "No held message for this node and ID" }, 404);
     const entry = outbox.retire(id, actor, body.reason);
     return c.json({ entry, effect: "Retired from active quota; evidence preserved. No delivery, native consumption or work closure is asserted." });
   } catch (error) { return c.json({ error: (error as Error).message }, 409); }
+});
+
+// GET /api/seat/rig-cli — every running agent seat's rig command against the daemon's own, for `rig doctor`
+// (seat-rig-cli-report.ts): from its launch record, else read from its processes now. Report only: it refuses nothing and
+// repoints nothing. It can write one thing: when a live read is of the very process a seat's Claude launch record names
+// (pid and start time) and that record names no rig yet, the rig read is added to that record. The write is conditional
+// on the record being unchanged since it was read, and idempotent: once the record names a rig, later reads write nothing.
+seatRoutes.get("/rig-cli", async (c) => {
+  const rigRepo = c.get("rigRepo" as never) as RigRepository;
+  const sessionRegistry = c.get("sessionRegistry" as never) as SessionRegistry;
+  const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
+  return c.json(await readSeatRigCliReport({ db: rigRepo.db, sessionRegistry, ...(tmux ? { tmux } : {}) }));
 });
 
 seatRoutes.get("/status/:seatRef", async (c) => {
@@ -235,7 +254,7 @@ seatRoutes.get("/status/:seatRef", async (c) => {
 
   if (result.ok) {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
-    const target = guard?.maybeTarget(seatRef);
+    const target = guard?.maybeTarget(seatCommandRef(guard, seatRef));
     const node = rigRepo.db.prepare(`
       SELECT n.id, b.tmux_pane
       FROM nodes n JOIN rigs r ON r.id = n.rig_id
@@ -269,9 +288,11 @@ seatRoutes.get("/status/:seatRef", async (c) => {
           : { state: "not_applied", requested: { ...limits }, reason: "the seat is not running; the limit applies at its next fresh launch" }
         // No limit stored: nothing is read, so a seat without process_limits is unchanged.
         : null;
+    // #5208: only that the seat declares tool hooks. Where each stands asks Codex, so it has its own route.
+    const codexToolHooks = nodeId && result.status.runtime === "codex" && declaresCodexToolHooks(rigRepo.db, nodeId);
     const channel = c.get("runnerChannel" as never) as RunnerChannel | undefined;
     const nativeTurn = channel && nodeId ? channel.currentTurn(nodeId) : null;
-    return c.json({ ...result.status, ...(channel && nodeId ? { nativeInput: { input: channel.capable(nodeId, "input"), wake: channel.capable(nodeId, "wake"), cancel: channel.capable(nodeId, "cancel"), unresolved: channel.unresolved(nodeId), recovery: "The person operating this seat or its responsible agent can inspect these request IDs and destinations. Evidence from earlier runs does not mean current input is held. A submitted Pi cancellation holds person prompts until its named run emits agent_settled; normal input/wake readiness still applies. Continue retained native words with a new plain prompt in that pane, without resending them. This is distinct from /abort or stopping the seat, is not cancellation proof, and never restores withdrawn approvals. Responsible-agent work uses its ordinary queue route; if no independent agent can act, the person operating this seat can take that step. Explicit manual choice: rig seat stop <seat> --reason <text>. No automatic restart or replay.", target: nativeTurn ? { runId: nativeTurn.runId, nativeTurnId: nativeTurn.nativeTurnId } : null } } : {}), ...(runtimeSwitch ? { runtimeSwitch } : {}), ...(processLimits ? { processLimits } : {}), ...(guard && target ? { typingGuard: {
+    return c.json({ ...result.status, ...(channel && nodeId ? { nativeInput: { input: channel.capable(nodeId, "input"), wake: channel.capable(nodeId, "wake"), cancel: channel.capable(nodeId, "cancel"), unresolved: channel.unresolved(nodeId), recovery: "The person operating this seat or its responsible agent can inspect these request IDs and destinations. Evidence from earlier runs does not mean current input is held. A submitted Pi cancellation holds person prompts until its named run emits agent_settled; normal input/wake readiness still applies. Continue retained native words with a new plain prompt in that pane, without resending them. This is distinct from /abort or stopping the seat, is not cancellation proof, and never restores withdrawn approvals. Responsible-agent work uses its ordinary queue route; if no independent agent can act, the person operating this seat can take that step. Explicit manual choice: rig seat stop <seat> --reason <text>. No automatic restart or replay.", target: nativeTurn ? { runId: nativeTurn.runId, nativeTurnId: nativeTurn.nativeTurnId } : null } } : {}), ...(runtimeSwitch ? { runtimeSwitch } : {}), ...(processLimits ? { processLimits } : {}), ...(codexToolHooks ? { declaresCodexToolHooks: true } : {}), ...(guard && target ? { typingGuard: {
       ...guard.preference(target.nodeId), heldCount: new OutboxHandler(guard.db).heldCount(target.nodeId),
     } } : {}) });
   }
@@ -283,6 +304,37 @@ seatRoutes.get("/status/:seatRef", async (c) => {
     return c.json(result, 400);
   }
   return c.json(result, 404);
+});
+
+/** #5208: where each tool hook a Codex seat declares stands. It starts one short-lived Codex to ask, when a hook is written. */
+seatRoutes.get("/codex-tool-hooks/:seatRef", async (c) => {
+  const rigRepo = c.get("rigRepo" as never) as RigRepository;
+  const result = new SeatStatusService({ rigRepo }).getStatus(localSeatAddress(c.req.param("seatRef")!, rigRepo.db));
+  if (!result.ok) return c.json(result, result.code === "seat_ambiguous" ? 409 : result.code === "seat_ref_required" ? 400 : 404);
+  const { status } = result;
+  const node = rigRepo.db.prepare(`
+    SELECT n.id, n.codex_config_profile, b.tmux_pane FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id
+    WHERE n.rig_id = ? AND n.logical_id = ? ORDER BY n.created_at LIMIT 1
+  `).get(status.rig_id, status.logical_id) as { id: string; codex_config_profile: string | null; tmux_pane: string | null } | undefined;
+  if (!node || status.runtime !== "codex") return c.json({ hooks: [] });
+  const tmux = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
+  const readHomes = c.get("codexRunningHomes" as never) as ((pids: number[]) => Promise<ReadonlyMap<number, string>>) | undefined;
+  const target = node.tmux_pane ?? status.current_occupant;
+  // Only the process says which home and options it runs with: the seat's saved ones are for its next launch.
+  const observeCodex = async (): Promise<RunningCodexEvidence | undefined> => {
+    const row = tmux && target ? (await observeCodexPaneProcess({ target, tmux, requireArgv: true }))?.process : undefined;
+    const startedAt = lstartToMinTs(row?.startedAt), argv = row && codexProcessArgv(row), home = row && (await readHomes?.([row.pid]))?.get(row.pid);
+    const activity = (c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined)
+      ?.latestRecorded({ nodeId: node.id, sessionName: status.current_occupant }, (record) => codexHookRanAt(record) !== undefined);
+    return startedAt !== undefined && argv && home ? { startedAt, argv, home, hookRanAt: codexHookRanAt(activity) } : undefined;
+  };
+  return c.json({ hooks: await readCodexToolHookStatus({
+    db: rigRepo.db, nodeId: node.id, cwd: status.launch_cwd, home: status.runtime_home?.home ?? null,
+    running: status.session_status === "running" ? true : status.session_status === "attached" ? "unknown" : false,
+    ...(node.codex_config_profile ? { otherSettings: `the seat's Codex config profile '${node.codex_config_profile}' holds its own trust choices, which OpenRig doesn't read` }
+      : status.runtime_home?.launchWrapper ? { otherSettings: "the seat's launch wrapper may choose another Codex home" } : {}),
+    listHooks: c.get("codexHookList" as never) as CodexToolHookStatusInput["listHooks"], observeCodex,
+  }) ?? [] });
 });
 
 seatRoutes.get("/status/node/:nodeId", (c) => {
@@ -535,7 +587,7 @@ const handoverHandler = (checked: boolean) => async (c: Context) => {
   if (result.code === "tmux_probe_failed") {
     return c.json(result, 502);
   }
-  if (result.code === "address_conflict" || result.code === "current_occupant_required" ||
+  if (result.code === "rename_committed_moves_pending" || result.code === "address_conflict" || result.code === "current_occupant_required" ||
     result.code === "discovered_not_active" ||
     result.code === "successor_tmux_absent" ||
     result.code === "successor_already_managed" ||
@@ -711,7 +763,7 @@ seatRoutes.post("/move-work", async (c) => {
   if (result.ok) return c.json(result, 200);
   const status = result.code === "seat_not_found" ? 404
     : result.code === "move_id_reused" || result.code === "plan_changed" || result.code === "plan_seats_mismatch"
-      || result.code === "seat_address_conflict" ? 409 : 400;
+      || result.code === "seat_address_conflict" || result.code === "rename_committed_moves_pending" ? 409 : 400;
   return c.json(result, status);
 });
 seatRoutes.post("/set-permissions/node/:nodeId", setPermissionsHandler);
@@ -730,11 +782,14 @@ const setPolicyHandler = async (c: Context) => {
 seatRoutes.post("/set-policy/:seatRef", setPolicyHandler);
 seatRoutes.post("/set-policy/node/:nodeId", setPolicyHandler);
 
+// Save (or, with clear: true, remove) one seat's model id, as set-effort does for its effort choice.
 const setModelHandler = async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  const clear = body["clear"] === true;
+  if (clear && body["model"] !== undefined) return c.json({ ok: false, code: "invalid_model", message: "Pass a model or clear, not both." }, 400);
   const result = await seatLifecycleService(c).setModel({
     ...settingTarget(c),
-    model: typeof body["model"] === "string" ? body["model"] : "",
+    model: clear ? null : typeof body["model"] === "string" ? body["model"] : "",
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: transportSenderSession(c) ?? (typeof body["operator"] === "string" ? body["operator"] : null),
   });

@@ -212,6 +212,11 @@ test("a seat at a prompt: Core refused so the message couldn't answer it; that's
   assert.equal(talkOutcome({ status: 200, body: { ok: false, outcome: "refused", remote: { reason: "something_else" } } }), "refused");
 });
 
+test("a send that seat's machine kept as a queue row at a prompt is 'queued', never 'delivered' (#5108)", () => {
+  const r = { status: 200, body: { ok: true, outcome: "queued", remote: { ok: true, outcome: "queued", sent: false, qitemId: "qitem-1" } } };
+  assert.equal(talkOutcome(r), "queued");
+});
+
 test("a seat whose session is gone there: Core's session_missing is 'gone', never 'try again'", () => {
   assert.equal(talkOutcome({ status: 200, body: { ok: false, outcome: "refused", remoteStatus: 404, remote: { reason: "session_missing", sent: false } } }), "gone");
 });
@@ -328,4 +333,12 @@ test("someone admitted with no person of their own talks too: as the viewed pers
   assert.equal(w.posts.at(-1)[1].text, sentText(ASK), "a verified person: no extra line");
   const none = await w.call("/box2/lead%40team/talk", { viewer: {} });
   assert.equal(none.body.ok, true); assert.equal(w.posts.at(-1)[1].author, "human@host");
+  // Behind a door (actorLocal false) the Viewing as pick is a view only: no person of their own goes as this computer's person, named.
+  await w.call("/box2/lead%40team/talk", { viewer: { entityId: "maya", actorEntityId: null, actorSession: null, actorLocal: false, admittedEmail: "visitor@example.com" } });
+  assert.equal(w.posts.at(-1)[1].author, "human@host");
+  assert.ok(w.posts.at(-1)[1].text.startsWith("From visitor@example.com, through Studio:\n"));
+  // Behind a door with no person and no email: named on the message, never sent as this computer's person with nothing to say who.
+  await w.call("/box2/lead%40team/talk", { viewer: { entityId: "maya", actorEntityId: null, actorSession: null, actorLocal: false } });
+  assert.equal(w.posts.at(-1)[1].author, "human@host");
+  assert.ok(w.posts.at(-1)[1].text.startsWith("From Someone signed in to this Studio, through Studio:\n"), w.posts.at(-1)[1].text);
 });

@@ -300,7 +300,7 @@ function rigWords(rigs: Rig[], all?: boolean): string {
   return all ? `every rig on this daemon (${rigs.length})` : rigs.map((r) => r.name).join(", ");
 }
 
-function resolveCaller(db: Database.Database, ref: string | null): { ref: string; nodeId: string | null; seat: string | null } | null {
+export function resolveCaller(db: Database.Database, ref: string | null): { ref: string; nodeId: string | null; seat: string | null } | null {
   if (!ref) return null;
   const row = db.prepare(`SELECT n.id AS nodeId, s.session_name AS seat FROM nodes n JOIN sessions s ON s.node_id = n.id
     WHERE s.session_name = ? OR n.id = ? ORDER BY s.created_at DESC, s.id DESC LIMIT 1`).get(ref, ref) as { nodeId: string; seat: string } | undefined;

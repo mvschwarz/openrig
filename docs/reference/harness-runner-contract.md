@@ -149,6 +149,18 @@ Unreadable observations cannot revoke a grant. Confirmed exit/replacement or int
 For builtin Pi/OMP, a foreground shell proves exit only after a current-attempt runner sidecar is ready or exited.
 Missing, unreadable, stale or pending launch evidence retains the grant; this limits cleanup, not launch or report admission.
 
+The built-in Pi runner also ends a launch with a conversation record. On SIGHUP or SIGTERM, when its pane input ends or
+fails, or when Pi exits by itself, it ends Pi's input, waits up to five seconds for Pi to exit and close its output, and
+then writes `exited` and `final` to the sidecar as one synced write. `final` holds the launch id, the occupant
+generation, how the launch began (`fresh`, `resume` or `fork`), the outcome (`unused`, `used` or `unknown`), what began
+the stop, the runner's pid and the time. A repeated SIGTERM or a SIGINT ends the runner at once, and keeps a record
+already written. From the moment a stop begins, the runner replaces the sidecar only while it still holds this launch's
+id, and leaves a missing, unreadable or newer one as it is. An abort is not an input here: a launch whose only input was
+one still reads `unused`. A runner that is killed,
+can't confirm Pi's exit, or can't write leaves no `final`, and no input is ever held back for this record. An input Pi
+answered "handled", one it never answered and an automatically cancelled dialog read `unknown`. OMP and community
+harness runners write no such record.
+
 Core activates a pending credential after dispatch against its selected session, pane and recorded runner. A staged
 successor waits for the existing binding cutover; pending posts receive `activity_grant_pending` and must retry.
 An unreadable binding is `activity_grant_unverified` (409, retryable): it could not be verified now, not proven stale.
@@ -191,7 +203,11 @@ Stored values, JSON/API payloads and identity
 comparisons retain the original spelling. Observation Pi paths opt into format characters without changing ordinary
 launch/resume validation; their absolute-path, traversal, length and `.jsonl` checks remain.
 Their source is `runner_reported`, displayed as “runner-reported”; existing Claude/Codex/Pi native model
-readers retain their evidence paths and labels. Omitted components retain their own sample times.
+readers retain their evidence paths and labels. A plain preset that opts into `context_reports` gets a credential for
+context observations only, in `OPENRIG_CONTEXT_REPORT_TOKEN` and `OPENRIG_CONTEXT_REPORT_RUN_ID`; its reading is
+labelled **harness-reported** and carries `reporter: "harness"`, while the source stays `runner_reported`. That
+credential cannot post turns, results, identity, model or session observations, cannot reach permission or runner
+channel routes, and cannot use the Pi usage routes. Omitted components retain their own sample times.
 An unreadable binding or report is unknown (`binding_unverified`), not evidence of replacement. The grant and
 existing receipt remain intact; retrying after verification recovers the same accepted receipt. A standing that becomes
 unverified during observation admission, including a failed standing read, returns retryable `409 runner_observation_unverified`.
@@ -380,7 +396,7 @@ After native protocol submission/acceptance the runner posts `submitted`; native
 
 `POST /api/seat/command/:seatRef` accepts `{requestId,type:"wake",question}` and returns its saved custody stage. `GET` at the same resource with `?requestId=...` reads its result. `rig ask <rig> <question> --wake <seat>` uses this live path only when the seat explicitly selects `native`; unavailable native capability is a refusal. Historical Claude/Codex one-shot wakes and raw session tokens retain their existing semantics.
 
-A wake waits for the current execution to finish and then gets its own native prompt. Pi's ordinary busy input continues to steer; dsh's ordinary busy input continues to queue. During the dedicated wake, later managed input waits. Pi gates the dedicated prompt on native control-state evidence and pending person/startup preflight, not on a guessed idle flag. Person controls remain usable; a person steering into the wake makes its attribution unknown. Only that prompt's actual assistant text and terminal native outcome become `{kind:"wake",answer:string|null,nativeTurnId,completion:"completed"|"interrupted"|"failed"|"unknown"}`. Tools, old output and partial streaming text are not substituted for an answer. Known terminal native outcomes release the managed barrier. Pi waits for the authoritative prompt disposition before committing any answer: only a dedicated `started` invocation can answer. A queued or otherwise uncorrelated execution reports `{completion:"unknown",answer:null,ownershipUnknown:true}` and quarantines all managed input for that run as `native_ownership_unknown`. Core persists that fence atomically with the result; reconnect, restart and content erasure cannot clear it. A handled command with no execution evidence returns no answer and can release normally. A caller timeout returns the request ID and latest saved stage for lookup; it neither clears the native barrier nor cancels the prompt.
+A wake waits for the current execution to finish and then gets its own native prompt. Pi's ordinary busy input continues to steer; dsh's ordinary busy input continues to queue. During the dedicated wake, later managed input waits. Pi gates the dedicated prompt on native control-state evidence and pending person/startup preflight, not on a guessed idle flag. Person controls remain usable; a person steering into the wake makes its attribution unknown. Only that prompt's actual assistant text and terminal native outcome become `{kind:"wake",answer:string|null,nativeTurnId,completion:"completed"|"interrupted"|"failed"|"unknown"}`. Tools, old output and partial streaming text are not substituted for an answer. When Pi ends a run with `willRetry: true`, the wake stays open for the retried run and reports that run's outcome (text from before the retry cannot by itself complete the wake); if Pi emits `agent_settled` or an `auto_retry_end` with `success: false` without starting one, it reports the failed attempt. The retried invocation has a new native turn ID, which the wake result names, and keeps the wake's managed ownership, so it can be cancelled by that ID; if a person typed into the wake, the next run is not OpenRig's to cancel. Known terminal native outcomes release the managed barrier. Pi waits for the authoritative prompt disposition before committing any answer: only a dedicated `started` invocation can answer. A queued or otherwise uncorrelated execution reports `{completion:"unknown",answer:null,ownershipUnknown:true}` and quarantines all managed input for that run as `native_ownership_unknown`. Core persists that fence atomically with the result; reconnect, restart and content erasure cannot clear it. A handled command with no execution evidence returns no answer and can release normally. A caller timeout returns the request ID and latest saved stage for lookup; it neither clears the native barrier nor cancels the prompt.
 
 Consumer fixtures exercise Pi RPC shapes from the installed Pi 1.5.0 SDK and dsh's ACP implementation at 0.2.1-rc.2. Stand-in native backends prove the runner/Core plumbing, not actual program or provider qualification. Separate opt-in tests execute installed Pi 1.5.0 and dsh 0.2.1-rc.2 against a loopback fake Anthropic provider with scratch homes and dummy keys. They exercise actual idle/busy input and dedicated wake sequencing, not a real vendor backend, named cancellation or other versions/forks; no program default is promoted. Set `OPENRIG_NATIVE_PROGRAM_PROOF=1`, `OPENRIG_NATIVE_PI_BIN` and `OPENRIG_NATIVE_DSH_BIN` to explicit installed executables, then run the existing `runner-conformance-real-routes.test.ts` in a private network namespace with loopback enabled.
 

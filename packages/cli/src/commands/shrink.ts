@@ -4,6 +4,7 @@ import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-life
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { resolveRigHandle } from "../rig-handle.js";
+import { printKeptSkills, printSkillWarnings } from "./kept-skills-output.js";
 
 type ShrinkResponse = {
   ok: boolean;
@@ -21,6 +22,8 @@ type ShrinkResponse = {
     status: "removed" | "failed";
     sessionsKilled: number;
     sessionKeptFor?: string;
+    keptSkills?: string[];
+    skillWarnings?: string[];
     error?: string;
   }>;
   error?: string;
@@ -93,6 +96,7 @@ export function shrinkCommand(depsOverride?: StatusDeps): Command {
           const kept = node.sessionKeptFor ? ` (session kept: owned by ${node.sessionKeptFor})` : "";
           console.log(`  [${icon}] ${node.logicalId}${kept}${error}`);
         }
+        printNodeSkills(res.data.nodes ?? []);
         process.exitCode = 1;
         return;
       }
@@ -103,7 +107,14 @@ export function shrinkCommand(depsOverride?: StatusDeps): Command {
       for (const node of res.data.nodes ?? []) {
         if (node.sessionKeptFor) console.log(`  ${node.logicalId}: session kept, owned by ${node.sessionKeptFor}`);
       }
+      printNodeSkills(res.data.nodes ?? []);
     });
 
   return cmd;
+}
+
+/** The skill files the removed members kept, and why any member's storage was kept whole, as `rig down` says them. */
+function printNodeSkills(nodes: ReadonlyArray<{ keptSkills?: string[]; skillWarnings?: string[] }>): void {
+  printKeptSkills(nodes.flatMap((node) => node.keptSkills ?? []));
+  printSkillWarnings(nodes.flatMap((node) => node.skillWarnings ?? []));
 }

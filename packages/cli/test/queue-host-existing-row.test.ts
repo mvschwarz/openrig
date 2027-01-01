@@ -537,6 +537,53 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(process.exitCode).toBeUndefined();
   });
 
+  it("a closed --host note names the history host and closer contact route, leaving the foreign successor unverified", async () => {
+    const successor = "qitem-next@third-host";
+    const message = `Closed by ops@devbox. Recorded successor: ${successor} (not checked for reachability or current ownership).`;
+    const advisory = { code: "note_without_wake", qitemId: "qitem-remote-1", closedState: "done", closedBy: "ops@devbox", successor, message };
+    const transitions: Array<Record<string, unknown>> = [{ transitionId: 1, state: "done", closureReason: "no-follow-on", actorSession: "ops@devbox" }];
+    remoteAnswer = (req) => {
+      if (req.path === "/healthz") return { status: 200, data: { healthy: true, selfHostId: "devbox-id" } };
+      if (req.path.endsWith("/transitions")) return { status: 200, data: transitions };
+      if (req.method === "POST" && req.path.endsWith("/update")) {
+        transitions.push({ transitionId: transitions.length + 1, state: "done",
+          transitionNote: (req.body as { transitionNote: string }).transitionNote, actorSession: String(req.headers["x-openrig-session"]) });
+        return { status: 200, data: { ...ROW, state: "done", advisories: [advisory] } };
+      }
+      return { status: 200, data: { ...ROW, state: "done" } };
+    };
+    await run("update", "qitem-remote-1", "--host", "devbox", "--note", "late finding", "--json");
+    expect(err).toEqual([]);
+    const advice = JSON.parse(out.join("\n")).advisories[0];
+    expect(advice).toMatchObject({ ...advisory, host: "devbox", message: expect.any(String) });
+    expect(advice.message).toContain("history is on host devbox");
+    expect(advice.message).toContain('rig send ops@devbox "<message>" --host devbox');
+    expect(advice.message).toContain("rig queue create --destination ops@devbox --host devbox");
+    expect(advice.message).toContain(`Recorded successor: ${successor} (not checked for reachability or current ownership)`);
+    expect(advice.message).not.toContain(`${successor} --host devbox`);
+    out.length = 0;
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "1");
+    await run("update", "qitem-remote-1", "--host", "devbox", "--note", "one more late detail");
+    expect(out.join("\n")).toContain(advice.message);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("closed --host advice preserves a closer's explicit location and keeps an unknown closer unknown", async () => {
+    const { noteAdvisoriesForHost } = await import("../src/queue-receipt.js");
+    const qualified = { code: "note_without_wake", closedState: "done", closedBy: "ops@rig@origin", message: "Recorded close." };
+    const unknown = { code: "note_without_wake", closedState: "done", closedBy: null, message: "Closing actor and time are unknown." };
+    const row = { advisories: [qualified, unknown] };
+    expect(noteAdvisoriesForHost(row, undefined)).toBe(row);
+    const remote = noteAdvisoriesForHost(row, "devbox");
+    for (const advice of remote.advisories) {
+      expect(advice).toMatchObject({ host: "devbox" });
+      expect(advice.message).toContain("history is on host devbox");
+      expect(advice.message).not.toContain("rig send ops@rig@origin");
+    }
+    expect(remote.advisories[0]?.closedBy).toBe("ops@rig@origin");
+    expect(remote.advisories[1]?.closedBy).toBeNull();
+  });
+
   it("only a --host write's note advice changes; wording this CLI doesn't know gains one sentence", async () => {
     const { noteAdvisoriesForHost } = await import("../src/queue-receipt.js");
     const park = { code: "park_without_wake", qitemId: "qitem-remote-1", message: "No wake is set for this park." };

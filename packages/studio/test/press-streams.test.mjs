@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { keptOn, readStreams, publishStreams, PRESS_FILE, PRESS_SCHEMA } from "../server/places/lib/press-streams.mjs";
+import { keptOn, readStreams, publishStreams, PRESS_FILE, PRESS_SCHEMA, _forgetTold } from "../server/places/lib/press-streams.mjs";
 import { pressDir } from "../server/places/lib/press.mjs";
 import { handle as needs } from "../server/places/needs.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
@@ -50,7 +50,7 @@ test("a local Press reads this Studio's own registry, unchanged", () => {
 test("a paired Press reads the copy that came with it; missing or unreadable copies say so plainly", () => {
   const cfg = pairedCfg(), f = copyOf(cfg);
   const missing = readStreams(cfg, store(REG), { name: "Studio Mac" });
-  assert.equal(missing.ok, false); assert.match(missing.why, /come with Studio Mac's Press, and haven't arrived here yet/);
+  assert.equal(missing.ok, false); assert.match(missing.why, /kept on Studio Mac, with its Press, and haven't arrived here yet/);
   fs.mkdirSync(path.dirname(f), { recursive: true });
   fs.writeFileSync(f, JSON.stringify({ schema: PRESS_SCHEMA, ...REG }));
   const got = readStreams(cfg, store({ streams: [{ id: "local-only", name: "Mine", code: "MIN" }] }));
@@ -90,6 +90,22 @@ test("publish never writes for a paired Press, a Press folder that isn't there o
   assert.deepEqual(publishStreams(localCfg(), store(REG, { writable: false })), { wrote: false, why: "not-writer" });
 });
 
+test("a copy that can't be written is said in the log once per reason; normal skips aren't said", (t) => {
+  _forgetTold();
+  const said = []; const warn = console.warn; console.warn = (m) => said.push(String(m)); t.after(() => { console.warn = warn; });
+  const linked = localCfg({ press: false }), elsewhere = tmp();
+  fs.mkdirSync(path.join(linked.roots.work, "project"), { recursive: true });
+  fs.symlinkSync(elsewhere, pressDir(linked).dir);
+  publishStreams(linked, store(REG)); publishStreams(linked, store(REG));
+  assert.equal(said.length, 1, "a Press folder that's a link: said once");
+  assert.match(said[0], /wasn't written \(not-a-folder\)/);
+  publishStreams(localCfg(), store(REG, { ok: false }));
+  assert.equal(said.length, 2, "another reason is said too");
+  publishStreams(pairedCfg(), store(REG)); publishStreams(localCfg({ press: false }), store(REG)); publishStreams(localCfg(), store(REG, { writable: false }));
+  const c = localCfg(); publishStreams(c, store(REG)); publishStreams(c, store(REG));
+  assert.equal(said.length, 2, "another machine's Press, no Press, not the saver, written and unchanged: nothing said");
+});
+
 test("a Studio showing a paired machine's Press lists that machine's workstreams and refuses to change them", async () => {
   const cfg = pairedCfg(), f = copyOf(cfg);
   fs.mkdirSync(path.dirname(f), { recursive: true });
@@ -103,7 +119,7 @@ test("a Studio showing a paired machine's Press lists that machine's workstreams
   for (const [p, body] of [["workstreams", { id: "new-one", name: "New one", code: "NEW" }], ["workstreams/edit", { id: "launch", name: "Renamed" }], ["workstreams/retire", { id: "launch" }]]) {
     const r = await call(cfg, { p, body });
     assert.equal(r.code, 409, p);
-    assert.match(r.body.why, /come with .+'s Press, so they're changed there: in its Studio, or by asking one of its agents/);
+    assert.match(r.body.why, /kept on .+, with its Press, so they're changed there: in its Studio, or by asking one of its agents/);
   }
   assert.equal(fs.existsSync(path.join(cfg.dataDir, "workstreams.json")), false, "no second list is started here");
   assert.deepEqual(JSON.parse(fs.readFileSync(f, "utf8")).streams.map((s) => s.id), ["launch", "growth"], "the copy is untouched");

@@ -102,7 +102,7 @@ const launchBases = new Map();   // `${rig}\n${seat}` -> the seat's launch compa
 export function filesRefOf(dir, roots) {
   for (const [root, base] of Object.entries(roots ?? {})) {
     const rel = path.relative(String(base), dir);
-    if (rel === "" || (rel && !rel.startsWith("..") && !path.isAbsolute(rel))) return { root, path: rel };
+    if (rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))) return { root, path: rel };
   }
   return null;
 }

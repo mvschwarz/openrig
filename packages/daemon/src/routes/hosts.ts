@@ -69,6 +69,7 @@ import { PAIR_SOURCE_SESSION, quotedRequester, quotedRequesterWithin } from "../
 import { remoteTerminalReach } from "../domain/hosts/remote-terminal.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { eligibleQueueBindings, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
+import { loadReportedMachineIds, reportedMachineIdsPath, saveReportedMachineIds, type ReportedMachineId } from "../domain/hosts/reported-machine-ids.js";
 import { directoryByMachine, type HostDirectoryRecord, type NetworkDirectory } from "../domain/network/machine-directory.js";
 import { broadcastTargetOf, broadcastTypingOff, relayedInputOf, relayedSeatCommandOf, sendIsTypingOff, typingOffReadBack, typingOffSendRefusal, withLeftOut } from "../domain/hosts/typing-off.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -458,13 +459,25 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; linkToken?: Li
     return typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) ? id : null;
   }
 
-  /** The id each known machine last reported, kept while this daemon runs, for the entry and the address it answered at: a paired
-   *  machine that's offline still joins its directory record, and an entry pointed elsewhere doesn't carry the old machine's id. Not
-   *  kept across a restart (`rig host doctor` records it for good). */
-  const reported = new Map<string, { at: string; machineId: string }>();
+  /** The id each known machine last reported, for the entry and the address it answered at: a paired machine that's offline still joins
+   *  its directory record, and an entry pointed elsewhere doesn't carry the old machine's id. Kept in this daemon's home
+   *  (reported-machine-ids.ts), so it survives a restart: after one, an offline machine was listed twice, once as the paired entry with no
+   *  id and once as its network's record. Display only, never a route; `rig host doctor` still
+   *  records the routing binding. Read from the file of the home in use, as the registry is. */
+  let reported: { path: string; ids: Map<string, ReportedMachineId> } | null = null;
+  const reportedIds = () => {
+    const path = reportedMachineIdsPath();
+    if (!reported || reported.path !== path) reported = { path, ids: loadReportedMachineIds(path) };
+    return reported;
+  };
   function reportedId(key: string, at: string, read: string | null): string | null {
-    if (read) { reported.set(key, { at, machineId: read }); return read; }
-    const kept = reported.get(key);
+    const r = reportedIds();
+    if (read) {
+      const kept = r.ids.get(key);
+      if (!kept || kept.at !== at || kept.machineId !== read) { r.ids.set(key, { at, machineId: read }); saveReportedMachineIds(r.ids, r.path); }
+      return read;
+    }
+    const kept = r.ids.get(key);
     return kept && kept.at === at ? kept.machineId : null;
   }
 
@@ -937,7 +950,12 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; linkToken?: Li
     const tokenFile = pairedTokenFileOf(res.entry as { id: string; bearer_file?: string }, getOpenRigHome());
     let tokenFileRemoved = false;
     if (tokenFile) { try { removePairedToken(tokenFile); tokenFileRemoved = true; } catch { /* reported below */ } }
-    return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c), ...(tokenFile ? { tokenFileRemoved } : {}) });
+    // Its feed subscription goes with the entry, in the same step: the aggregate otherwise keeps asking an id this machine no longer
+    // has, and a stale setting would outlive the pairing it was for. Said either way (false: it's still there; null: no settings here).
+    const store = c.get("settingsStore" as never) as SettingsStore | undefined;
+    let feedSubscriptionRemoved: boolean | null = null;
+    if (store) { try { store.reset(`feed.subscriptions.${id.trim()}.enabled`); feedSubscriptionRemoved = true; } catch { feedSubscriptionRemoved = false; } }
+    return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c), ...(tokenFile ? { tokenFileRemoved } : {}), feedSubscriptionRemoved });
   });
 
   // This machine's own link to its home, when it has one (`rig host dial-home`): its state, linking over an attempt the home's owner
