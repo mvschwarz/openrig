@@ -103,7 +103,9 @@ describe("agents open the apps: the SDK gets Core's agent hooks only with a door
   it("no environment file: Core's hooks are never given, and the composition is 0.8.0's byte for byte", () => {
     const { uiConfig, runtime } = localStudioComposition({ ...options(), agentHooksModule: hooks });
     expect(sha(JSON.stringify(uiConfig, null, 2) + "\n")).toBe("26acb2f64795ebebf8e24cc592b69af7dbe213efc6edb353f23e06db73d27dd2");
-    expect(sha(JSON.stringify(runtime))).toBe("a58d7079b0c222aa75542a0f1fdaf3f6700e9cfe4284701699d8ae423606c57c");
+    // 0.8.0's, but for the marks file the apps keep since (OPENRIG_STUDIO_ANNOTATIONS), as the first case reads it.
+    const { OPENRIG_STUDIO_ANNOTATIONS: _marks, ...sdk080 } = runtime.sdkEnvironment!;
+    expect(sha(JSON.stringify({ ...runtime, sdkEnvironment: sdk080 }))).toBe("a58d7079b0c222aa75542a0f1fdaf3f6700e9cfe4284701699d8ae423606c57c");
     expect(studioAgentApps(undefined, hooks)).toBeUndefined();
   });
   it("the agent socket: in the local socket's folder, never its name or Files', and none when the path can't be a socket", () => {

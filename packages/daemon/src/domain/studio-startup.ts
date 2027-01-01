@@ -124,7 +124,7 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
   };
   try {
     if (fixed !== undefined) {
-      if (avoid.includes(fixed)) throw new StudioStaysOff(`Studio's configured port ${fixed} belongs to a preview origin. Choose another Studio port; that origin cannot be reassigned`);
+      if (slots.includes(fixed)) throw new StudioStaysOff(`Studio's configured port ${fixed} belongs to a preview origin. Choose another Studio port; that origin cannot be reassigned`);
       if (!(await free(fixed))) throw new StudioStaysOff(`Studio's port ${fixed} (the environment file's port) is in use by another program, so Studio stays off. Free that port, or choose another in the environment file`);
       return { ui: fixed, sdk: await pair(fixed) };
     }

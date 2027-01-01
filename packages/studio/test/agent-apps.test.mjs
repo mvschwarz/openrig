@@ -103,7 +103,7 @@ test("agent hooks: the socket is 0600 in a 0700 folder; a checked seat is routed
 test("agent hooks: no seat, a bad seat or two seats are refused and reach no app; upgrades are refused", async (t) => {
   const w = await installed(t);
   for (const headers of [{}, { "x-openrig-session": "" }, { "x-openrig-session": "owner" }, { "x-openrig-session": "a@b@c" }, { "x-openrig-session": "-x@team" },
-    { "x-openrig-session": `${"a".repeat(81)}@team` }, { "x-openrig-identity": '{"agent":"dev-qa@team"}' }]) {
+    { "x-openrig-session": `${"a".repeat(82)}@team` }, { "x-openrig-identity": '{"agent":"dev-qa@team"}' }]) {
     const r = await socketRequest(w.sock, "/api/files/tree", { headers });
     assert.equal(r.status, 403, JSON.stringify(headers));
     assert.equal(JSON.parse(r.body).ok, false);
@@ -118,6 +118,8 @@ test("agent hooks: no seat, a bad seat or two seats are refused and reach no app
   assert.equal(bad.status, 400);
   assert.match(await upgradeOn(w.sock), / 403 /);
   assert.equal(w.routed.length, 0, "nothing reached an app");
+  // Core's longest seat name (a 40-character pod, a dash and a 40-character member: 81 before the @) is a seat; one more is not (above).
+  assert.notEqual((await socketRequest(w.sock, "/api/files/tree", { headers: { "x-openrig-session": `${"a".repeat(81)}@team` } })).status, 403);
 });
 
 // A door with its own child.env, whose admission records the identity header it was handed and admits anyone.
