@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SpecLibraryService } from "../src/domain/spec-library-service.js";
@@ -152,6 +152,21 @@ describe("SpecLibraryService", () => {
       ok: true, entry: { id: entry.id, sourcePath: entry.sourcePath, name: "builder" },
     });
     expect(lib.get(entry.id)?.yaml).toContain("# local guidance");
+  });
+
+  it("rename replaces a folder's spec in one step instead of writing over its only copy", () => {
+    const folder = join(tmpDir, "impl");
+    mkdirSync(folder);
+    writeFileSync(join(folder, "agent.yaml"), VALID_AGENT_YAML);
+    const before = join(tmpDir, "before.txt");
+    linkSync(join(folder, "agent.yaml"), before);
+    const lib = createLibrary();
+    lib.scan();
+
+    expect(lib.rename(lib.list()[0]!.id, "builder")).toMatchObject({ ok: true });
+    // Writing into the old file would show through its second name.
+    expect(readFileSync(before, "utf-8")).toBe(VALID_AGENT_YAML);
+    expect(readdirSync(folder)).toEqual(["agent.yaml"]);
   });
 
   it("rename moves a nested file with a name of its own, unless the new name is taken", () => {

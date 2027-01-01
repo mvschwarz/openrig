@@ -1,6 +1,6 @@
-import { readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, relative, dirname, extname } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isMap, isScalar, parse as parseYaml, parseDocument, visit } from "yaml";
 import { SpecReviewService } from "./spec-review-service.js";
 
@@ -273,7 +273,16 @@ export class SpecLibraryService {
 
     const nextYaml = doc.toString({ lineWidth: 0 });
     if (nextPath === entry.sourcePath) {
-      writeFileSync(entry.sourcePath, nextYaml, "utf-8");
+      // This is the only copy of the spec, so replace it in one step. The scan doesn't read `.tmp` files.
+      const target = realpathSync(entry.sourcePath);
+      const staged = `${target}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(staged, nextYaml, { encoding: "utf-8", mode: statSync(target).mode });
+        renameSync(staged, target);
+      } catch (err) {
+        rmSync(staged, { force: true });
+        throw err;
+      }
     } else {
       writeFileSync(nextPath, nextYaml, "utf-8");
       unlinkSync(entry.sourcePath);
