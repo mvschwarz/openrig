@@ -187,7 +187,8 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
         const status = await getDaemonStatus(deps.lifecycleDeps);
         if (daemonMayAnswer(status)) {
           daemonUrl = getDaemonUrl(status);
-        } else if (opts.http || readOpenRigEnv("OPENRIG_URL", "RIGGED_URL") !== undefined) {
+        } else if (opts.http || readOpenRigEnv("OPENRIG_URL", "RIGGED_URL") !== undefined || status.otherHome) {
+          // Another home's daemon holds this home's address: serving anyway would send every tool call to it.
           daemonStatusGuard(status);
           return;
         } else {

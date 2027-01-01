@@ -1623,6 +1623,8 @@ For anything that watches the daemon, and for a script that starts it with
   JSON (such as `rig archive --json`), print the same shape with outcome
   `not_delivered`:
   - `daemon_not_running`: stopped, or its record is stale;
+  - `daemon_other_home`: this home has no daemon record, and the daemon at its
+    address belongs to another OpenRig home on this machine;
   - `daemon_starting`: a start is in progress and nothing listens yet;
   - `daemon_connection_blocked`: this machine blocked the health check;
   - `daemon_unreachable`: no connection.
@@ -2060,6 +2062,17 @@ start and at later Codex launches, so a Codex home that several daemons use foll
 whichever set it up most recently. The startup "home isolation advisory" names which of
 these apply. For a test that needs its own OpenRig, use another machine, such as a VM
 or VPS.
+
+Two homes on one machine also need two daemon ports. A home with no daemon record
+(no `daemon.json`, and no `OPENRIG_URL`) checks whose daemon answers at its
+`daemon.port`, comparing the host id that daemon reports with the one in this home's
+database. Its commands use that daemon only when it's this home's. Another home's
+daemon there isn't used: commands stop with the code `daemon_other_home`, say whose it
+is (naming the home beside this one that records it, when there is one), and say how to
+go on: set `OPENRIG_HOME` to that home to work in it, or give this home its own port
+with `rig config set daemon.port <port>` and run `rig daemon start`. When whose daemon
+it is can't be told (it reports no host id, or this home has no database yet), commands
+use it as before, and the first one to use it warns that OpenRig couldn't tell.
 
 ## Daemon start wait
 

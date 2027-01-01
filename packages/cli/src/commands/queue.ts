@@ -434,6 +434,11 @@ async function withClient<T>(
   // A running daemon whose health check failed or reported a starved loop is busy, not down: it gets
   // the request, under the request's own timeout.
   const positiveDown = status.state === "stopped" || status.state === "stale";
+  // Another home's daemon answers at the configured target, which the request below would fall back to: nothing goes there.
+  if (status.otherHome) {
+    daemonStatusGuard(status);
+    return undefined;
+  }
   if (positiveDown) {
     if (!attemptWhenProbeUnconfirmed) {
       // B8-1b: the ONE epistemic-matched guard renders both branches.

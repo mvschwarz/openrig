@@ -4,7 +4,8 @@ import { isHumanSeatSessionRef } from "../session-name.js";
 import { Command } from "commander";
 import { resolveEffectiveHost } from "../host-selection.js";
 import { DaemonClient, DaemonConnectionError, terminalAuthHeaders } from "../client.js";
-import { getDaemonStatus, getDaemonUrl, fetchSelfHostId, resolveOriginSelfHostId } from "../daemon-lifecycle.js";
+import { getDaemonStatus, getDaemonUrl, fetchSelfHostId, resolveOriginSelfHostId, statusGuardCode, statusGuardMessage } from "../daemon-lifecycle.js";
+import { DaemonGuardError } from "../daemon-reachability.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, type HttpHostEntry } from "../host-registry.js";
@@ -288,6 +289,8 @@ export async function resolveLocalDaemonUrl(deps: Pick<StatusDeps, "lifecycleDep
   if (envUrl) return envUrl;
   const status = await getDaemonStatus(deps.lifecycleDeps);
   if (status.state === "running" && status.port !== undefined) return getDaemonUrl(status);
+  // Another home's daemon answers at the configured target: nothing is sent there (the guard's words say how to go on).
+  if (status.otherHome) throw new DaemonGuardError(statusGuardMessage(status), statusGuardCode(status));
   // Configured-target resolution reused verbatim from the arg-less
   // DaemonClient (env alias > ConfigStore file > default) — never a
   // hardcoded literal, so a config-file custom daemon.host/port is honored.
