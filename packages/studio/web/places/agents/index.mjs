@@ -669,15 +669,20 @@ const retainedEchoes = (echoes) => {
   const recent = new Set(echoes.filter((e) => e.phase !== "held").slice(-UNCONFIRMED_KEPT));
   return echoes.filter((e) => e.phase === "held" || recent.has(e));
 };
-const restoredEchoes = (saved) => retainedEchoes((Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - unconfirmedAt(e) < UNCONFIRMED_MAX_MS))).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "", about: keptAbout(e.about),
-          ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}) }
+const restoredEchoes = (saved) => {
+  const echoes = retainedEchoes((Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - unconfirmedAt(e) < UNCONFIRMED_MAX_MS))).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "", about: keptAbout(e.about),
+          ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}), ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}) }
         : e.phase === "held" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "held", durable: true, heldId: typeof e.heldId === "string" ? e.heldId : null, line: typeof e.line === "string" ? e.line : "",
           code: typeof e.code === "string" ? e.code : null, heldLine: typeof e.heldLine === "string" ? e.heldLine.slice(0, 400) : null, about: keptAbout(e.about) }
-        : e.phase === "queueUnknown" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queueUnknown", queueUnknownAt: unconfirmedAt(e), durable: true }
+        : e.phase === "queueUnknown" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queueUnknown", queueUnknownAt: unconfirmedAt(e), durable: true, ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}) }
         : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true });
+  // Older saved conversions lack the marker and may still count toward later identical sends.
+  for (const echo of echoes) if (echo.phase === "queueUnknown" || (echo.phase === "failed" && echo.heldId)) retireEcho(echoes, echo);
+  return echoes;
+};
 const keepEchoes = (drafts, key, echoes) => { const u = retainedEchoes(echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed"))
-    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, about: ab }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}) }
-      : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null } : phase === "queueUnknown" ? { text, at, before, phase, queueUnknownAt: Number.isFinite(queueUnknownAt) ? queueUnknownAt : at } : { text, at, before }));
+    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, noNativeCopy, about: ab }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}), ...(noNativeCopy ? { noNativeCopy: true } : {}) }
+      : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null } : phase === "queueUnknown" ? { text, at, before, phase, queueUnknownAt: Number.isFinite(queueUnknownAt) ? queueUnknownAt : at, noNativeCopy: true } : { text, at, before }));
   drafts.set("unconfirmed:" + key, u.length ? u : ""); };
 /** A send the agent's typing guard is holding, in the person's words: why, and what happens next. */
 export const HELD_WORDS = {
@@ -737,11 +742,19 @@ export function workingSign({ messages, echoes, a, now = Date.now() }) {
  *  @param {any[]} messages @param {string} text */
 export const echoCount = (messages, text) => (messages ?? []).filter((m) => m?.from === "me" && typeof m.text === "string" && m.text.trim().endsWith(text)).length;
 /** Does the record have the sent message yet? One more match than when it was sent (so an earlier identical message doesn't count).
- *  @param {any[]} messages @param {{ text: string, before: number }} echo */
-export const echoArrived = (messages, echo) => echoCount(messages, echo.text) > echo.before;
+ *  @param {any[]} messages @param {{ text: string, before: number, noNativeCopy?: boolean }} echo */
+export const echoArrived = (messages, echo) => !echo.noNativeCopy && echoCount(messages, echo.text) > echo.before;
 /** The record is a sliding window, so an old identical copy can slide out of it. When the count falls below a bubble's
- *  before, before follows it down, so the next copy still counts as its arrival. @param {any[]} messages @param {{ text: string, before: number }} echo */
-export const echoSlide = (messages, echo) => { const n = echoCount(messages, echo.text); if (n >= echo.before) return false; echo.before = n; return true; };
+ *  before, before follows it down, so the next copy still counts as its arrival. @param {any[]} messages @param {{ text: string, before: number, noNativeCopy?: boolean }} echo */
+export const echoSlide = (messages, echo) => { if (echo.noNativeCopy) return false; const n = echoCount(messages, echo.text); if (n >= echo.before) return false; echo.before = n; return true; };
+/** A confirmed retirement removes one expected native copy, once, even if its queue outcome stays visible.
+ * @param {any[]} echoes @param {any} retired */
+function retireEcho(echoes, retired) {
+  if (retired.noNativeCopy) return;
+  const after = echoes.indexOf(retired) + 1;
+  for (const echo of echoes.slice(after)) if (!echo.noNativeCopy && echo.text === retired.text && echo.before > retired.before) echo.before = Math.max(retired.before, echo.before - 1);
+  retired.noNativeCopy = true;
+}
 // A reply longer than this many lines collapses to 'Show all <n> lines'.
 export const LONG_LINES = 24, SHOW_ALL = (/** @type {number} */ n) => `Show all ${n} lines`;
 /** The conversation's About: a queue item (about=<id>), or a proposed Work slice or release by its folder (folder=<root>:<path>, kind,
@@ -1930,7 +1943,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     state.followSent = true;
     state.pending = true; state.status = "Sending…"; state.statusLink = false; controls();
     // Each bubble waits for its own copy: the record's matches now, plus the bubbles still waiting with the same words.
-    const echo = again ?? { id: ++echoIds, text, before: echoCount(shown, text) + state.echoes.filter((e) => e.text === text).length, about: about ?? null };
+    const echo = again ?? { id: ++echoIds, text, before: echoCount(shown, text) + state.echoes.filter((e) => !e.noNativeCopy && e.text === text).length, about: about ?? null };
     // A Retry sends what the message was about when it was first sent (kept with its bubble), never what the page is about now.
     const sendAbout = again && "about" in again ? again.about : about;
     const wasFailed = again?.phase === "failed";
@@ -2031,10 +2044,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
         const drop = (noCopy = false) => {
           // A confirmed cancellation/conversion removes one expected native copy. Later identical
           // sends must not keep waiting for it, or mistake an older recorded copy for their own.
-          if (noCopy) {
-            const after = state.echoes.indexOf(held) + 1;
-            for (const echo of state.echoes.slice(after)) if (echo.text === held.text && echo.before > held.before) echo.before = Math.max(held.before, echo.before - 1);
-          }
+          if (noCopy) retireEcho(state.echoes, held);
           state.echoes = state.echoes.filter((x) => x !== held);
         };
         // Done, or no longer held (it went, or Core let it go): the bubble goes; the record shows it if it was typed.
@@ -2047,8 +2057,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
         else if (r?.status === 404 || r?.status === 409) { drop(); state.status = HELD_WORDS.gone; }
         // Let go but refused by the queue: it won't be typed, so the bubble keeps its words as Not sent, with Retry, which files the same request
         // again. Maybe filed: the words stay, with no way to send them again from here.
-        else if (r?.retired && r.unknown) { held.phase = "queueUnknown"; held.durable = true; held.queueUnknownAt = Date.now(); delete held.heldId; state.status = ""; }
-        else if (r?.retired) { held.phase = "failed"; held.why = HELD_WORDS.notQueued; state.status = ""; }
+        else if (r?.retired && r.unknown) { retireEcho(state.echoes, held); held.phase = "queueUnknown"; held.durable = true; held.queueUnknownAt = Date.now(); delete held.heldId; state.status = ""; }
+        else if (r?.retired) { retireEcho(state.echoes, held); held.phase = "failed"; held.why = HELD_WORDS.notQueued; state.status = ""; }
         else if (asReq && (!r || !r.status || r.status >= 500)) { held.phase = "held"; held.durable = true; held.heldLine = HELD_WORDS.maybeQueued(a.name); state.status = held.heldLine; }
         else state.status = r?.why || (asReq ? HELD_WORDS.cantQueue : HELD_WORDS.cantCancel);
         keepUnconfirmed();

@@ -165,8 +165,11 @@ window.harness = { async run() {
       check(`${label}: the remaining send expects one copy`, w.saved().find((e) => e.phase === "held")?.before === 0, JSON.stringify(w.saved()));
       await w.open(false, true);
       check(`${label}: reload does not adjust the baseline twice`, w.saved().find((e) => e.phase === "held")?.before === 0);
+      const legacy = w.saved().map((e) => { const copy = { ...e }; delete copy.noNativeCopy; if (copy.phase === "held") copy.before = 1; return copy; });
+      kept(w.ctx).set("unconfirmed:" + JSON.stringify([w.a.id, ""]), legacy);
+      await w.open(false, true);
       w.H.messages = [{ from: "me", by: "you", text: "retired duplicate", at: new Date().toISOString() }]; await w.open(false, true);
-      check(`${label}: one native copy clears only the later send`, w.held().length === 0 && w.saved().length === 1, JSON.stringify(w.saved()));
+      check(`${label}: one native copy clears only the later send, including legacy storage`, w.held().length === 0 && w.saved().length === 1, JSON.stringify(w.saved()));
       check(`${label}: the conversion keeps its recovery control`, unknown ? !!w.host.querySelector("[data-queue-unknown]") : !!w.host.querySelector("[data-failed] [data-resend]"), w.host.textContent);
       if (!unknown) {
         await w.send("retired duplicate");
