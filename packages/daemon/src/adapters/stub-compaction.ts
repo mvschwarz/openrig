@@ -94,5 +94,13 @@ export function fireCompaction(opts: FireCompactionOpts): CompactionResult {
       `precompact hook produced no restore-pending marker at ${markerPath}`,
     );
   }
+  // Then the compaction itself, as Claude Code does it: it writes a compact_boundary into the conversation's transcript, which
+  // the restore bridge looks for before it delivers (#5073-N-b). Only into the authored transcript the hook was given.
+  if (opts.transcriptPath && nodeFs.existsSync(opts.transcriptPath)) {
+    let sessionId: unknown = null;
+    try { sessionId = (JSON.parse(nodeFs.readFileSync(markerPath, "utf8")) as { sessionId?: unknown }).sessionId ?? null; } catch { /* no id */ }
+    nodeFs.appendFileSync(opts.transcriptPath, `${JSON.stringify({ type: "system", subtype: "compact_boundary",
+      ...(typeof sessionId === "string" && sessionId ? { sessionId } : {}), compactMetadata: { trigger: "manual" } })}\n`);
+  }
   return { markerPath };
 }

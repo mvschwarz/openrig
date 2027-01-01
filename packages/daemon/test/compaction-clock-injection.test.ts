@@ -20,7 +20,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { spawnSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -167,8 +167,10 @@ describe("A3-R3 compaction-asset clock/stamp injection (real-spawn)", () => {
       // SessionStart/UserPromptSubmit event shape). The bridge's R5 premise gate delivers ONLY
       // for the matching compaction — a bare, identity-less payload is (correctly) gated to
       // no-deliver, so exercising the deliveredAt stamp requires passing the real identity.
+      // The compaction happened: it wrote its boundary, which the bridge needs before it delivers (#5073-N-b).
+      appendFileSync(jsonl, `${JSON.stringify({ type: "system", subtype: "compact_boundary", sessionId: "fixture-sess", compactMetadata: { trigger: "manual" } })}\n`);
       expect(runBridge(home, { hook_event_name: "UserPromptSubmit", transcript_path: jsonl }, INJECTED_ISO).status).toBe(0);
-      expect(runBridge(home, { hook_event_name: "PostCompact" }, INJECTED_ISO).status).toBe(0);
+      expect(runBridge(home, { hook_event_name: "PostCompact", transcript_path: jsonl }, INJECTED_ISO).status).toBe(0);
       const m = readMarker(home);
       // Normalize the ephemeral per-run tmp prefix out of outputDir — the timestamped
       // STAMP element (the clock-derived part) is what the pin proves deterministic.
