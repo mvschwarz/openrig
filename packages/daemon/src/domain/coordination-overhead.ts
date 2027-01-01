@@ -45,7 +45,10 @@ const HEADER_RE = /From:\s*(<unknown sender>|[A-Za-z0-9._-]+@[A-Za-z0-9._@-]+)\s
 const SYSTEM_PREFIXES = ["This session is being continued", "<command-name>", "<local-command", "OpenRig post-compaction",
   "Please respond to this normal user message now by restoring", "Now audit your compaction",
   "OpenRig automatic compaction preparation", "Base directory for this skill", "Caveat:",
-  "OpenRig-generated identity context", "OpenRig session identity", "Operator post-restore"];
+  "OpenRig-generated identity context", "OpenRig session identity", "Operator post-restore",
+  // OpenRig's own seat plumbing reaches a pi seat as plain user messages: rebuild/seat handovers, role priming, a review gate.
+  "# Seat rebuild handover", "=== OpenRig seat handover", "# Role:", "Read your role file and durable campaign brief",
+  "# Queue Worker — Startup Context", "[REVIEW-GATE]"];
 const SUB_PREFIXES = ["Another Claude session sent a message", "<task-notification>", "The user sent a new message while you were working"];
 const startsWithAny = (s: string, prefixes: readonly string[]) => prefixes.some((p) => s.startsWith(p));
 
@@ -309,6 +312,61 @@ function countKinds(target: Partial<Record<ToolKind, number>>, kinds: readonly T
   for (const k of kinds) target[k] = (target[k] ?? 0) + 1;
 }
 
+// ---------------------------------------------------------------- pi (senpi JSONL): what one tool call does
+
+const PI_BASH_TEMPLATE_RE = /\$`((?:[^`\\]|\\.)*)`/g; // a Bun.$`...` template literal carries the shell line verbatim
+const PI_BASH_CALL_RE = /tool\.bash\(\s*\{[^{}]*?['"]?command['"]?\s*:\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/g;
+const PI_WRITE_CALL_RE = /tool\.(?:write|edit)\(\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/g;
+const PI_TOOL_REF_RE = /\btool\.(read|bash_output|task_output|lsp_diagnostics|webfetch|tool_search|tool_schema|bash_input|task_send|ask_user_question|task|memory|todo|kill_bash|create_goal|monitor)\b/g;
+
+/** The kinds of one pi toolCall block. Pi names its tools in lower case (senpi prefixes some with `tool.`); write and edit
+ *  address their target with `path`, and `eval` — senpi's code mode, most of a pi seat's calls — carries the commands in its
+ *  code, so its kinds are read out of that code the same way a Bash command's are. */
+export function piToolKinds(name: string, args: unknown): ToolKind[] {
+  const n = name.startsWith("tool.") ? name.slice("tool.".length) : name;
+  const inp = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
+  if (n === "bash") return bashKinds(typeof inp.command === "string" ? inp.command : "");
+  // Typing into a live shell is the command being typed; steering it with keys is waiting on it.
+  if (n === "bash_input") return typeof inp.input === "string" && inp.input.trim() !== "" ? bashKinds(inp.input) : ["wait"];
+  if (n === "write" || n === "edit") return [writeTargetKind(String(inp.path || ""))];
+  if (n === "eval") return evalKinds(typeof inp.code === "string" ? inp.code : "");
+  if (n === "task_send" || n === "ask_user_question") return ["coord_msg"];
+  if (n === "task") return ["prod"];
+  if (n === "memory") return ["orient"];
+  if (["read", "bash_output", "task_output", "lsp_diagnostics", "webfetch", "tool_search", "tool_schema"].includes(n)) return ["read"];
+  if (["todo", "kill_bash", "create_goal", "monitor"].includes(n)) return ["wait"];
+  return ["script_read"];
+}
+
+/** The kinds of one pi `eval` call, read from the code it carries: shell commands (Bun.$ templates, tool.bash calls) by
+ *  bashKinds; direct tool.<name> calls by the tool map; a write's or edit's target path by where it points. Code naming
+ *  none of these is judged by what its content does, and otherwise it read. */
+export function evalKinds(code: string): ToolKind[] {
+  const kinds: ToolKind[] = [];
+  for (const m of code.matchAll(PI_BASH_TEMPLATE_RE)) kinds.push(...bashKinds(m[1]!));
+  for (const m of code.matchAll(PI_BASH_CALL_RE)) {
+    const raw = m[1]!;
+    let cmd: string;
+    if (raw[0] === "'") cmd = raw.slice(1, -1);
+    else { try { cmd = JSON.parse(raw) as string; } catch { cmd = raw.slice(1, -1); } }
+    kinds.push(...bashKinds(String(cmd)));
+  }
+  for (const m of code.matchAll(PI_WRITE_CALL_RE)) {
+    const raw = m[1]!;
+    let p: string;
+    if (raw[0] === "'") p = raw.slice(1, -1);
+    else { try { p = JSON.parse(raw) as string; } catch { p = raw.slice(1, -1); } }
+    kinds.push(writeTargetKind(p));
+  }
+  for (const m of code.matchAll(PI_TOOL_REF_RE)) kinds.push(...piToolKinds(`tool.${m[1]!}`, {}));
+  if (kinds.length) return kinds;
+  // Not a shell name-judgment (eval code opens with `const`, `await`, ...): what the text does decides.
+  if (RIG_MSG_RE.test(code)) return ["script_msg"];
+  if (WRITE_RE.test(code.replace(DEVNULL_RE, ""))) return ["script_prod"];
+  if (RIG_BOARD_RE.test(code)) return ["script_board"];
+  return ["script_read"];
+}
+
 // ---------------------------------------------------------------- transcript parsers (incremental: feed one line at a time)
 
 const CLAUDE_SKIP_PREFIX = ['{"type":"api-request', '{"type":"file-history', '{"type":"data-flow', '{"type":"last-prompt"',
@@ -486,6 +544,73 @@ export function createCodexRolloutParser(): TranscriptParser {
         countKinds(kinds, pending);
         cur.calls.push({ ts, tokens: { input: Math.max(inp - cr, 0), cacheWrite: num(lu.cache_write_input_tokens), cacheRead: cr, output: num(lu.output_tokens), cacheWrite1h: 0 }, kinds });
         pending = [];
+      }
+    },
+  };
+}
+
+function piTokens(u: Record<string, unknown>): CallTokens {
+  return { input: num(u.input), cacheWrite: num(u.cacheWrite), cacheRead: num(u.cacheRead), output: num(u.output), cacheWrite1h: num(u.cacheWrite1h) };
+}
+
+/** Pi transcript (senpi JSONL, session format v3: every entry is {type, id, parentId, timestamp}; the first line is the
+ *  session header). A turn is a user message; a call is one assistant message entry — counted also when it aborted or
+ *  errored with no usage, which Pi persists and the seat did spend. A fork header (parentSession) marks copied history:
+ *  entries stamped at or before the fork's creation are the parent's, never the fork's own spend (the same millisecond
+ *  decides nothing by itself, so it stays out too, as the usage-facts reader leaves its ambiguous origin out). Injected
+ *  context (custom_message/custom/session_info/model_change), compaction, tool results and standalone usage entries are
+ *  neither turns nor calls. */
+export function createPiTranscriptParser(): TranscriptParser {
+  const turns: OverheadTurn[] = [];
+  const calls = new Map<string, { call: OverheadCall; outTok: number }>();
+  let cur: OverheadTurn | null = null;
+  let nativeId: string | undefined;
+  let forkCreated: string | null = null;
+  return {
+    get turns() { return turns; },
+    get agentName() { return null; },
+    get nativeId() { return nativeId; },
+    feed(line: string) {
+      // Every line, before any is skipped, as the raw reader reads them: a pi file's first line is its session header.
+      if (nativeId === undefined) nativeId = nativeIdFromLine(line, "pi");
+      let e: Record<string, unknown>;
+      try { e = rec(JSON.parse(line)); } catch { return; }
+      if (e.type === "session") {
+        if (typeof e.parentSession === "string" && e.parentSession !== "" && typeof e.timestamp === "string" && !Number.isNaN(Date.parse(e.timestamp)))
+          forkCreated = e.timestamp;
+        return;
+      }
+      if (e.type !== "message") return;
+      const m = rec(e.message);
+      const ts = typeof e.timestamp === "string" ? e.timestamp : "";
+      if (forkCreated !== null) {
+        const at = ms(ts), created = ms(forkCreated);
+        if (Number.isFinite(at) && Number.isFinite(created) && at <= created) return;
+      }
+      if (m.role === "user") {
+        const text = typeof m.content === "string" ? m.content
+          : (Array.isArray(m.content) ? m.content : []).filter((b) => b && typeof b === "object" && !Array.isArray(b))
+            .map((b) => { const x = rec(b).text; return typeof x === "string" ? x : ""; }).join(" ");
+        const { trigger, fyi } = classifyTrigger(text);
+        cur = { ts, trigger, fyi, calls: [] };
+        turns.push(cur);
+        return;
+      }
+      if (m.role === "assistant") {
+        const u = rec(m.usage);
+        if (cur === null) { cur = { ts, trigger: "human", fyi: false, calls: [] }; turns.push(cur); }
+        const key = typeof m.responseId === "string" && m.responseId !== "" ? m.responseId : String(e.id ?? "");
+        let r = calls.get(key);
+        if (!r) {
+          r = { call: { ts, tokens: piTokens(u), kinds: {} }, outTok: num(u.output) };
+          calls.set(key, r);
+          cur.calls.push(r.call);
+        }
+        if (Object.keys(u).length > 0 && num(u.output) >= r.outTok) { r.call.tokens = piTokens(u); r.outTok = num(u.output); }
+        for (const b0 of Array.isArray(m.content) ? m.content : []) {
+          const b = rec(b0);
+          if (b.type === "toolCall") countKinds(r.call.kinds, piToolKinds(String(b.name ?? ""), b.arguments));
+        }
       }
     },
   };

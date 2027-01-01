@@ -15,14 +15,14 @@ import { nativeSessionsForNode, nativeSessionRecord } from "./native-session-his
 import { contextSampleOwnership } from "./context-sample-ownership.js";
 import { nativeIdFromLine } from "./native-record-identity.js";
 import {
-  createClaudeTranscriptParser, createCodexRolloutParser, emptyTally, mergeTallies, ms, sharesOf, tallyTurns,
+  createClaudeTranscriptParser, createCodexRolloutParser, createPiTranscriptParser, emptyTally, mergeTallies, ms, sharesOf, tallyTurns,
   type OverheadShares, type OverheadTally, type OverheadTurn, type TranscriptParser,
 } from "./coordination-overhead.js";
 
-export type OverheadRuntime = "claude-code" | "codex";
+export type OverheadRuntime = "claude-code" | "codex" | "pi";
 export type SeatOverheadStatus = "measured" | "no_calls" | "unknown";
 export type SeatOverheadUnknownReason =
-  | "runtime_not_measured"     // a runtime whose transcripts this method doesn't read (terminal, pi, omp, ...)
+  | "runtime_not_measured"     // a runtime whose transcripts this method doesn't read (terminal, omp, ...)
   | "no_transcript_recorded"   // no transcript on disk for the window yet (a seat that hasn't taken a prompt; Claude saves on the first)
   | "transcript_unreadable"    // a record Core knows of couldn't be found or read, or isn't the conversation Core recorded for it
   | "no_cost_recorded";        // measured: calls were counted, but none carried a cost, so there is no share to give
@@ -74,6 +74,7 @@ export const OVERHEAD_METHOD = Object.freeze({
     "It measures cost, not usefulness: coordination that prevents rework still counts as coordination.",
     "A prompt queued while an agent is busy doesn't start a new turn; the reply to it counts with the turn it arrived in.",
     "Unlike the method's reference implementation, no person's private notes folder is treated as scratch, so writes there count as production.",
+    "Pi seats are measured by the same rules, but a tool call's kinds are read from the code it carries (senpi's eval), which is a heuristic, and a compaction's summary call is not measured.",
   ]),
 });
 
@@ -128,7 +129,7 @@ export class TranscriptTurnCache {
       }
       // A different file at the path, or one that shrank, is read again from the start.
       if (!f || f.runtime !== runtime || f.ino !== st.ino || st.size < f.offset) {
-        f = { runtime, ino: st.ino, offset: 0, rest: Buffer.alloc(0), parser: runtime === "codex" ? createCodexRolloutParser() : createClaudeTranscriptParser(), usedAt: 0 };
+        f = { runtime, ino: st.ino, offset: 0, rest: Buffer.alloc(0), parser: runtime === "pi" ? createPiTranscriptParser() : runtime === "codex" ? createCodexRolloutParser() : createClaudeTranscriptParser(), usedAt: 0 };
         this.files.set(path, f);
       }
       const buf = Buffer.alloc(CHUNK);
@@ -220,7 +221,7 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
     const res = nativeSessionsForNode(db, nodeId, { limit: 50, cursor, env: opts.env, homedir: opts.homedir });
     if (!res) break;
     for (const entry of res.sessions) {
-      if (entry.runtime !== "claude-code" && entry.runtime !== "codex") continue;
+      if (entry.runtime !== "claude-code" && entry.runtime !== "codex" && entry.runtime !== "pi") continue;
       const started = coreTimeToIso(entry.startedAt), ended = entry.endedAt ? coreTimeToIso(entry.endedAt) : null;
       if (window.until && ms(started) >= ms(window.until)) continue;
       if (ended && ms(ended) < ms(window.since)) continue;
@@ -232,7 +233,11 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
       if (seen.has(rec.record)) continue;
       seen.add(rec.record);
       // The recorded native id goes with the path: the file found for it must name that conversation (finding: a filename match alone).
-      out.sources.push({ path: rec.record, runtime: entry.runtime, ...(rec.nativeId ? { nativeId: rec.nativeId } : {}) });
+      // A pi record is the file itself, and the conversation it must name is read from the file's name (Pi writes the session
+      // header's id into it); without that uuid in the name the file is read with no id to check against.
+      const nativeId = entry.runtime === "pi" ? /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(rec.record)?.[1]
+        : rec.nativeId ?? undefined;
+      out.sources.push({ path: rec.record, runtime: entry.runtime, ...(nativeId ? { nativeId } : {}) });
     }
     if (!res.nextCursor) break;
     cursor = res.nextCursor;
@@ -321,7 +326,7 @@ export async function readRigOverhead(db: Database.Database, rigRef: string, cac
   const needed = new Set<string>();
   for (const n of nodes) {
     const base = { nodeId: n.id, logicalId: n.logical_id, sessionName: n.session_name, runtime: n.runtime, rough: n.runtime === "codex" };
-    if (n.runtime !== "claude-code" && n.runtime !== "codex") {
+    if (n.runtime !== "claude-code" && n.runtime !== "codex" && n.runtime !== "pi") {
       seats.push({ ...base, status: "unknown", reason: "runtime_not_measured", transcripts: { read: 0, unreadable: 0 }, tally: null, shares: null, series: null });
       continue;
     }

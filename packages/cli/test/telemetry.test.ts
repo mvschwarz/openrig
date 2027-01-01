@@ -123,6 +123,20 @@ describe("rig telemetry overhead: the human reading says when a seat was read on
     expect(lines.find((l) => l.startsWith("coverage:"))).toMatch(/; 2 read in part$/);
     expect(lines.at(-1)).toMatch(/add --json$/);
   });
+  it("a pi seat reads like any measured seat: no rough flag, that is Codex's", async () => {
+    const { overheadLines } = await import("../src/commands/telemetry.js");
+    const shares = { total: 1, P: 0.3, C: 0.5, O: 0.2, H: 0, overhead: 0.7 };
+    const lines = overheadLines({
+      rig: { name: "coordination" }, window: { since: "2026-12-13T22:10:42.000Z", until: null }, observedAt: "2026-12-24T11:00:00.000Z",
+      team: { shares, seatsMeasured: 1, seatsRough: 0, tally: { calls: { P: 1, C: 2, O: 1, H: 0 } } },
+      seats: [{ logicalId: "core.supervisor", runtime: "pi", status: "measured", reason: null, rough: false, shares,
+        tally: { calls: { P: 1, C: 2, O: 1, H: 0 } }, transcripts: { read: 1, unreadable: 0 } }],
+      coverage: { seats: 1, measured: 1, noCalls: 0, unknown: 0 },
+    });
+    expect(lines.find((l) => l.includes("core.supervisor:"))).toBe("  core.supervisor: 70% (C 50%, O 20%, P 30%, H 0%) 4 calls");
+    expect(lines[1]).toContain("1 seat(s)");
+    expect(lines.join("\n")).not.toContain("rough");
+  });
   it("a team whose counted calls carry no cost says how many calls, not that there were none", async () => {
     const { overheadLines } = await import("../src/commands/telemetry.js");
     const base = { rig: { name: "demo" }, window: { since: "2026-12-24T10:00:00.000Z", until: null }, observedAt: "2026-12-24T11:00:00.000Z" };
