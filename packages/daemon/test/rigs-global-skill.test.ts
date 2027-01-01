@@ -147,6 +147,27 @@ describe("the rigs skill installed globally", () => {
     }
   });
 
+  // A newcomer's first run: the agent installed the CLI and asked only about setup's choices afterwards. The CLI install is
+  // the first change named in the one setup message, asked before it runs; the dry run follows their yes.
+  it("first run: the CLI install is in the one message that asks before anything is installed", () => {
+    for (const dir of [SOURCE, PACKAGED]) {
+      const skill = readFileSync(join(dir, "SKILL.md"), "utf8");
+      const start = skill.indexOf("- **Install:** `npm install -g @openrig/cli`");
+      expect(start, "the Install bullet").toBeGreaterThan(-1);
+      const rest = skill.slice(start + 1);
+      const install = rest.slice(0, rest.search(/\n- \*\*/)).replace(/\s+/g, " ");
+      expect(install).toContain("Installing the CLI changes their machine too, so ask before you run it, not only before setup.");
+      expect(install).toContain("A request to install OpenRig isn't that yes yet");
+      const message = install.slice(install.indexOf("\"Here's what I'll set up:"));
+      expect(message.indexOf("`npm install -g @openrig/cli`"), "the install is in the message").toBeGreaterThan(-1);
+      expect(message.indexOf("`npm install -g @openrig/cli`"), "the install comes first").toBeLessThan(message.indexOf("tmux"));
+      expect(install.indexOf("On their yes, install the CLI, then run setup with `--dry-run`"), "the dry run follows the yes")
+        .toBeGreaterThan(install.indexOf("OK, or tell me what to leave out?\""));
+      expect(readFileSync(join(dir, "references", "install-and-plugin.md"), "utf8").replace(/\s+/g, " "))
+        .toContain("in one message with the CLI install itself, before you run either");
+    }
+  });
+
   it("is not an openrig-core plugin skill", () => {
     expect(existsSync(resolve(import.meta.dirname, "../assets/plugins/openrig-core/skills/rigs"))).toBe(false);
   });
