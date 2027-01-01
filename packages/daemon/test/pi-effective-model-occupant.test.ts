@@ -381,6 +381,26 @@ describe("Pi runner must match the supported managed-launch shape", () => {
       expect(r.pending).toEqual([]);
     });
 
+    // The daemon's own interpreter counts by its exact path, whatever its file is called (a distribution's `nodejs`, say),
+    // with argv as without it.
+    it("matches the daemon's own interpreter by its exact path from argv, when its file isn't named node", async () => {
+      const original = Object.getOwnPropertyDescriptor(process, "execPath")!;
+      const own = "/opt/nodejs/bin/nodejs";
+      Object.defineProperty(process, "execPath", { ...original, value: own });
+      try {
+        const f = fixture(matching);
+        const r = await pass(monitorFor({ ...f, paneChildren: [runnerRow(f, own, argvOf(f, own)),
+          child(PANE_PID + 2, PANE_PID + 1, "pi --mode rpc --model anthropic/claude-fable-5")] }));
+        expect(r.fired).toEqual([]);
+        expect(r.pending).toEqual([]);
+        // Another file of that name, not the daemon's, doesn't match.
+        const g = fixture(mismatching);
+        expect(await pendingReason({ ...g, paneChildren: [runnerRow(g, "/elsewhere/nodejs", argvOf(g, "/elsewhere/nodejs"))] })).toMatch(/managed runner arguments/);
+      } finally {
+        Object.defineProperty(process, "execPath", original);
+      }
+    });
+
     it("stays unmatched from its command line alone, and argv that isn't node by an absolute path, or moves an argument, doesn't match", async () => {
       const f = fixture(mismatching);
       for (const row of [

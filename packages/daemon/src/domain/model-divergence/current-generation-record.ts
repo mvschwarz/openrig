@@ -528,8 +528,8 @@ export async function resolveIdentityVerifiedPiRecord(
   const command = runner.command.trim();
   // The interpreter is node by an absolute path (#5222: the daemon's own when it started the runner, which may since have moved with a node
   // upgrade), or plain `node` for a runner started before that. The managed arguments after it are what identify the runner.
-  // Where the census read the process's own argv, it decides: the interpreter is argv[0] (node by an absolute path, a path with
-  // spaces included, or plain `node`) and the managed arguments follow it word for word. Without argv, the command line is read
+  // Where the census read the process's own argv, it decides: the interpreter is argv[0] (the daemon's own by its exact path,
+  // node by an absolute path, a path with spaces included, or plain `node`) and the managed arguments follow it word for word. Without argv, the command line is read
   // as ps shows it, and an earlier interpreter is recognised only by an absolute path without spaces: from a flattened line a
   // spaced prefix can't be told from shell text.
   const argv = !native && Array.isArray(runner.argv) && runner.argv.length > 0 && runner.argv.every(word => typeof word === "string") ? runner.argv : null;
@@ -537,7 +537,7 @@ export async function resolveIdentityVerifiedPiRecord(
   const at = command.indexOf(` ${args}`);
   const interpreter = argv ? argv[0]! : at > 0 ? command.slice(0, at) : "";
   const startsAsRunner = argv
-    ? (interpreter === "node" || (isAbsolute(interpreter) && basename(interpreter) === "node"))
+    ? (interpreter === "node" || interpreter === piRunnerInterpreter() || (isAbsolute(interpreter) && basename(interpreter) === "node"))
       && argv[1] === input.runner.entryPath && argv[2] === "--session-name" && argv[3] === input.sessionName
       && argv[4] === "--state-root" && argv[5] === input.runner.stateRoot && argv[6] === "--cwd" && !!argv[7]
     : interpreter === "node" || interpreter === piRunnerInterpreter()
