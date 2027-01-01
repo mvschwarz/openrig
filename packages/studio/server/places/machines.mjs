@@ -212,7 +212,10 @@ export function agentOf(n, machineId) {
     signinNeeded: startup?.signinNeeded ?? null, signinLost: startup?.signinLost === true, ...(startup?.signinErrorAt ? { signinErrorAt: startup.signinErrorAt } : {}),
     ...((cp) => (cp ? { contextPending: cp } : {}))(contextPendingOf(n)),
     ...((u) => (u && !startup ? { usageLimit: u } : {}))(usageLimitOf(n)),   // out of usage on its plan: why it stopped, and when it resumes
-    lastActivity: [n.lastActivityAt, n.lastActivity].find((v) => typeof v === "string" && !Number.isNaN(Date.parse(v))) ?? null };
+    lastActivity: [n.lastActivityAt, n.lastActivity].find((v) => typeof v === "string" && !Number.isNaN(Date.parse(v))) ?? null,
+    // Its team's readable name, where its rig's spec gives one (Core's node rigLabel), kept as this machine's own host keeps it: trimmed,
+    // at most 80 characters, none when blank. Agents names a paired team by it as it does a local one.
+    ...((l) => (l ? { rigLabel: l } : {}))(typeof n.rigLabel === "string" ? str(n.rigLabel.trim(), 80) : null) };
 }
 
 /** The mark on a machine list whose read went wrong (a symbol, so it never reaches a page's JSON). */
