@@ -55,7 +55,14 @@ test("the gate still refuses what isn't an agent's address", () => {
 });
 
 
-test("the default network adapter sends a picture through daemonPost into Core", async (t) => {
+// Each picture outcome Core's reply carries reaches the page through the host's route with its own fields, so the page says it in its
+// own words: went (nothing extra), refused by the network (pictureWhy), or not known (pictureUnknown). The route used to pass only
+// pictureNotSent, so a network refusal read as this machine's OpenRig not sending pictures, and an unknown one as plain "Waiting".
+for (const [what, fileOut, want] of [
+  ["went", { name: "screen.png", outcome: "went", message: "screen.png went with the request." }, {}],
+  ["refused by the network", { name: "screen.png", outcome: "not_sent", code: "file_too_large", message: "Too big." }, { pictureNotSent: true, pictureWhy: "network" }],
+  ["not known", { name: "screen.png", outcome: "unknown", message: "The hub didn't say." }, { pictureUnknown: true }],
+  ["not known (a reply without the field)", null, { pictureUnknown: true }]]) test(`the default network adapter sends a picture through daemonPost into Core; ${what} reaches the page as such`, async (t) => {
   const posts = [];
   const core = http.createServer(async (req, res) => {
     const json = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
@@ -64,7 +71,7 @@ test("the default network adapter sends a picture through daemonPost into Core",
     if (req.method === "POST" && /\/requests$/.test(req.url)) {
       let data = ""; for await (const chunk of req) data += chunk;
       const b = JSON.parse(data); posts.push(b);
-      return json(201, { state: "sent", localQitemId: b.requestId, attachments: b.attachments });
+      return json(201, { state: "sent", localQitemId: b.requestId, ...(fileOut ? { file: fileOut } : {}) });
     }
     return json(404, {});
   });
@@ -78,7 +85,8 @@ test("the default network adapter sends a picture through daemonPost into Core",
   const picture = { name: "screen.png", mimeType: "image/png", data: "iVBORw0KGgo=" };
   const r = await fetch(`${base}/api/studio/network/${reader.id}/requests`, { method: "POST", headers: { origin: base, "content-type": "application/json" }, body: JSON.stringify({ text: "Look", picture }) });
   const answer = await r.json(); assert.equal(answer.ok, true, JSON.stringify(answer));
-  assert.notEqual(answer.pictureNotSent, true); assert.equal(posts.length, 1);
+  const { ok: _ok, id: _id, ...fields } = answer;
+  assert.deepEqual(fields, want, JSON.stringify(answer)); assert.equal(posts.length, 1);
   assert.deepEqual(posts[0].attachments, [picture]);
 });
 

@@ -4084,7 +4084,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             const r = await net.send(nm[1], { text, ...(pic ? { picture: pic } : {}) });
             // Core records the request as the team's lead's (no person field reaches the network); this host's log keeps who typed it.
             if (r?.ok === true && coreNet) console.error(`studio-ui network: request ${String(r.id).slice(0, 60)} sent as the team's lead, typed by this computer`);
-            if (r?.ok === true && typeof r.id === "string" && r.id) return json(res, 200, { ok: true, id: r.id, ...(r.pictureNotSent === true ? { pictureNotSent: true } : {}) });
+            // What became of a picture goes on to the page as the network module said it: not sent (and whose refusal: the network's), or
+            // not known; nothing extra when it went.
+            if (r?.ok === true && typeof r.id === "string" && r.id) return json(res, 200, { ok: true, id: r.id,
+              ...(r.pictureNotSent === true ? { pictureNotSent: true, ...(r.pictureWhy === "network" ? { pictureWhy: "network" } : {}) } : r.pictureUnknown === true ? { pictureUnknown: true } : {}) });
             // The network couldn't be reached (core.mjs): said as such, so the composer words it.
             if (r?.ok === false && !r.unknown) return json(res, 409, { ok: false, why: String(r.why ?? "Not sent."), ...(r.unreachable === true ? { unreachable: true } : {}) });
             if (r?.unknown === true && r.saved === true && typeof r.id === "string" && r.id) return json(res, 200, { unknown: true, saved: true, id: r.id });
