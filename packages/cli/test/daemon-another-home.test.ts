@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -380,6 +381,15 @@ describe("case 2: the other home is named only when its own database holds the i
     const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-c", { config: { db: { path: "c.sqlite" } } }], [".openrig-a"]]) });
     expect(status.otherHome?.home).toBeUndefined();
     expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
+  });
+
+  it("a home whose daemon.json is a FIFO isn't read (the read would block), so no home is named, and the status read returns", async () => {
+    mkdirSync(join(HOMES, ".openrig-f"), { recursive: true });
+    execFileSync("mkfifo", [join(HOMES, ".openrig-f", "daemon.json")]);
+    seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-f"], [".openrig-a"]]) });
+    expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
+    expect(status.otherHome?.home).toBeUndefined();
   });
 
   it("two homes holding the same id (a copied home) name neither, and the words say to find that home's folder", async () => {
