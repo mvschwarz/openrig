@@ -18,7 +18,7 @@ data.counts = { ...(data.counts ?? {}), current: data.items.length };
 const byId = (id) => data.items.find((x) => x.id === id);
 const store = new Map(), went = [];
 let current = { layer: "current", stream: "all", open: "" };
-const ctx = {
+const baseCtx = {
   workspace: "harness", lead: null,
   href: (r) => `#${encodeURIComponent(JSON.stringify(r.needs ?? r))}`,
   // The router re-enters the route with the URL's place, as the app does.
@@ -45,6 +45,8 @@ const ctx = {
     return { ok: true, items: [] };
   },
 };
+// A scene of its own is a visit of its own (as needs-steps' scene()): a fresh ctx, so the page reads its list again rather than use the last one.
+let ctx = baseCtx;
 const setAside = [];   // the cards set aside (Later, Decline): Saved for later lists them, and Bring back returns them
 let layerDelayMs = 0;   // how long a Later or Bring back takes to confirm
 let layerRefuseOnce = false;   // the next Later is refused
@@ -55,6 +57,14 @@ const host = () => document.getElementById("host"), vm = () => document.getEleme
 async function open(r) { current = r; ctrl?.abort(); ctrl = new AbortController(); const h = host(), n = /** @type {HTMLElement} */ (h.cloneNode(true)); h.replaceWith(n); await needs.main(n, r, ctx, ctrl.signal); }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const head = (id) => host().querySelector(`.hd[data-open="${CSS.escape(id)}"]`);
+// An answer by click, as a person gives it now: a one-question card's option answers in one press (held undoMs with Undo, as A's is);
+// any other card's option, then Decide. Resolves once the answer is on its way; true when the card had those controls.
+const byClick = async (/** @type {string} */ id, /** @type {string} */ o, pickMs = 100) => {
+  const press = host().querySelector(`[data-press="${CSS.escape(id)}"][data-q="q1"][data-o="${o}"]`);
+  if (press) { /** @type {HTMLElement} */ (press).click(); await wait(answerTiming.undoMs); return true; }
+  const opt = host().querySelector(`[data-opt="${CSS.escape(id)}"][data-q="q1"][data-o="${o}"]`); /** @type {HTMLElement | null} */ (opt)?.click(); await wait(pickMs);
+  const decide = host().querySelector(`[data-decide="${CSS.escape(id)}"]`); /** @type {HTMLElement | null} */ (decide)?.click(); return !!opt && !!decide;
+};
 const cardOf = (id) => head(id)?.closest(".ask-card") ?? host().querySelector(`[data-line-for="${CSS.escape(id)}"]`);
 const byTitle = new Map(data.items.map((i) => [i.id, i.title]));
 const top = (node) => (node ? Math.round(node.getBoundingClientRect().top - vm().getBoundingClientRect().top) : NaN);
@@ -94,8 +104,7 @@ window.harness.run = async () => {
     head(id)?.click(); await wait(400);
     const at = top(cardOf(id)), goes = went.length;
     // An open card's answer: its option, then Decide.
-    host().querySelector(`[data-opt="${CSS.escape(id)}"][data-q="q1"][data-o="g"]`)?.click(); await wait(100);
-    host().querySelector(`[data-decide="${CSS.escape(id)}"]`)?.click();
+    await byClick(id, "g");
     await wait(1500);
     const next = `qitem-still-${n + 1}`;
     check(`answer ${n} by click: it's answered, its line where the card was`, !head(id) && !!host().querySelector(`[data-line-for="${CSS.escape(id)}"]`) && !byId(id), `head ${!!head(id)}, listed ${!!byId(id)}`);
@@ -260,6 +269,7 @@ window.harness.run = async () => {
   const recs = Array.from({ length: 8 }, (_, n) => ({ ...clone(proto), id: `qitem-rec-${n + 1}`, recovery: true, kind: "stopped", title: `Agent ${n + 1} stopped`,
     note: "It stopped and needs starting again.", at: "2026-11-22T00:00:00Z", ask: undefined }));
   const keep = data.items; data.items = recs.slice(); data.counts = { ...data.counts, current: data.items.length };
+  ctx = { ...baseCtx };   // a visit of its own: Needs you draws the list it last read at once, and holds new cards a later read brings
   await within("a list of recovery cards", () => open({ layer: "current", stream: "all", open: "" })); await wait(500);
   const recOf = (n) => [...host().querySelectorAll("article[data-recovery]")].find((a) => a.textContent.includes(`Agent ${n} stopped`)) ?? null;
   vm().scrollTop += top(recOf(5)) - 60; await wait(100);

@@ -89,6 +89,14 @@ const host = () => document.getElementById("host"), vm = () => document.getEleme
 async function open(r) { current = r; ctrl?.abort(); ctrl = new AbortController(); const h = host(), n = /** @type {HTMLElement} */ (h.cloneNode(true)); h.replaceWith(n); await needs.main(n, r, ctx, ctrl.signal); }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const head = (id) => host().querySelector(`.hd[data-open="${CSS.escape(id)}"]`);
+// An answer by click, as a person gives it now: a one-question card's option answers in one press (held undoMs with Undo, as A's is);
+// any other card's option, then Decide. Resolves once the answer is on its way; true when the card had those controls.
+const byClick = async (/** @type {string} */ id, /** @type {string} */ o, pickMs = 100) => {
+  const press = host().querySelector(`[data-press="${CSS.escape(id)}"][data-q="q1"][data-o="${o}"]`);
+  if (press) { /** @type {HTMLElement} */ (press).click(); await wait(answerTiming.undoMs); return true; }
+  const opt = host().querySelector(`[data-opt="${CSS.escape(id)}"][data-q="q1"][data-o="${o}"]`); /** @type {HTMLElement | null} */ (opt)?.click(); await wait(pickMs);
+  const decide = host().querySelector(`[data-decide="${CSS.escape(id)}"]`); /** @type {HTMLElement | null} */ (decide)?.click(); return !!opt && !!decide;
+};
 const top = (node) => (node ? Math.round(node.getBoundingClientRect().top - vm().getBoundingClientRect().top) : NaN);
 const opensOther = (since, self) => went.slice(since).some((u) => { const m = /"open":"([^"]+)"/.exec(decodeURIComponent(u)); return !!m && m[1] !== self; });
 
@@ -116,10 +124,8 @@ window.harness.run = async () => {
     head("qitem-dp-a")?.focus(); head("qitem-dp-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
     await wait(answerTiming.undoMs + 500);
     const goes = went.length;
-    host().querySelector('[data-opt="qitem-dp-a"][data-q="q1"][data-o="g"]')?.click(); await wait(150);
-    const decide = host().querySelector('[data-decide="qitem-dp-a"]');
-    decide?.click(); await wait(1500);
-    check("A unknown, then Decide by click: it's answered", !!decide && !byId("qitem-dp-a"), `Decide ${!!decide}, listed ${!!byId("qitem-dp-a")}`);
+    const clicked = await byClick("qitem-dp-a", "g", 150); await wait(1500);
+    check("A unknown, then Decide by click: it's answered", clicked && !byId("qitem-dp-a"), `clicked ${clicked}, listed ${!!byId("qitem-dp-a")}`);
     check("A unknown, then Decide by click before A's check: no other card opens", !opensOther(goes, "qitem-dp-a") && current.open !== "qitem-dp-b", `open ${current.open}; went ${went.slice(goes).map(decodeURIComponent).join(" | ")}`);
     await wait(answerTiming.recheckMs);
   } finally { answerTiming.recheckMs = recheck0; }
@@ -143,8 +149,7 @@ window.harness.run = async () => {
   data.items = [card("qitem-g-a1", 1, { workstream: "wa" }), card("qitem-g-b1", 2, { workstream: "wb" }), card("qitem-g-a2", 3, { workstream: "wa" })];
   await open({ layer: "current", stream: "all", open: "qitem-g-a1" }); await wait(800);
   const before = [...host().querySelectorAll(".hd[data-open], h3")].map((e) => e.getAttribute("data-open") ?? `[${e.textContent?.trim().slice(0, 12)}]`).join(",");
-  host().querySelector('[data-opt="qitem-g-a1"][data-q="q1"][data-o="b"]')?.click(); await wait(150);
-  host().querySelector('[data-decide="qitem-g-a1"]')?.click(); await wait(1500);
+  await byClick("qitem-g-a1", "b", 150); await wait(1500);
   const lineAt = host().querySelector('[data-line-for="qitem-g-a1"]');
   let next = lineAt?.nextElementSibling; while (next && !next.querySelector?.(".hd[data-open]")) next = next.nextElementSibling;
   check("grouped: a card answered by click leaves its line where it was, before the next card of its own group",
@@ -270,8 +275,7 @@ window.harness.run = async () => {
     head("qitem-dc-a")?.focus(); head("qitem-dc-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
     await wait(answerTiming.undoMs + 450);   // A sent and unknown; its check sent, not back yet
     const g12 = went.length;
-    host().querySelector('[data-opt="qitem-dc-a"][data-q="q1"][data-o="g"]')?.click(); await wait(80);
-    host().querySelector('[data-decide="qitem-dc-a"]')?.click(); await wait(2500);
+    await byClick("qitem-dc-a", "g", 80); await wait(2500);
     check("A's check in flight, Decide clicked, the check confirmed first: no other card opens", !byId("qitem-dc-a") && !opensOther(g12, "qitem-dc-a") && current.open !== "qitem-dc-b",
       `listed ${!!byId("qitem-dc-a")}; open ${current.open}; went ${went.slice(g12).map(decodeURIComponent).join(" | ")}`);
   } finally { answerTiming.recheckMs = recheck0; answerDelays.length = 0; data.items = []; }
@@ -285,8 +289,7 @@ window.harness.run = async () => {
     head("qitem-dw-a")?.focus(); head("qitem-dw-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
     await wait(answerTiming.undoMs + 150);   // A sent and unknown; its check due in 600 ms
     const g13 = went.length, sent13 = answersSent.length;
-    host().querySelector('[data-opt="qitem-dw-a"][data-q="q1"][data-o="g"]')?.click(); await wait(50);
-    host().querySelector('[data-decide="qitem-dw-a"]')?.click(); await wait(3000);   // the check comes due while Decide's write is out
+    await byClick("qitem-dw-a", "g", 50); await wait(3000);   // the check comes due while the click's write is out
     const sentAfter13 = answersSent.slice(sent13).filter((x) => x.startsWith("qitem-dw-a:")).length;   // Decide's send only
     check("Decide being sent when A's check comes due: the check doesn't run, and no other card opens", sentAfter13 === 1 && !byId("qitem-dw-a") && !opensOther(g13, "qitem-dw-a") && current.open !== "qitem-dw-b",
       `sent ${sentAfter13}; listed ${!!byId("qitem-dw-a")}; open ${current.open}; went ${went.slice(g13).map(decodeURIComponent).join(" | ")}`);
@@ -423,8 +426,7 @@ window.harness.run = async () => {
     head("qitem-la-a")?.focus(); head("qitem-la-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
     await wait(answerTiming.undoMs + 150);   // A sent (Green), landed, unknown here
     unknownNext = 1;   // Decide's answer won't come back either
-    const picked = host().querySelector('[data-opt="qitem-la-a"][data-q="q1"][data-o="b"]'); picked?.click(); await wait(200);
-    host().querySelector('[data-decide="qitem-la-a"]')?.click(); await wait(2600);
+    const picked = await byClick("qitem-la-a", "b", 200); await wait(2600);
     data.items = data.items.filter((x) => x.id !== "qitem-la-a");   // the list catches up: it's closed
     host().querySelector('[data-check="qitem-la-a"]')?.click(); await wait(1200);
     const text = host().textContent ?? "";
