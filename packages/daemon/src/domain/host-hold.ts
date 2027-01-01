@@ -19,8 +19,10 @@ import { sessionRigOf } from "./session-name.js";
  * exactly that, and how to lift it.
  *
  * Every read has a time bound (READ_TIMEOUT_MS): a stat or read that doesn't answer in time (a stalled network mount,
- * say) counts as "can't tell" with the reason "timeout", so daemon start and the cached answer never wait on it. While
- * such a read is still out, no second one is started (it would take another I/O thread); its late answer is dropped.
+ * say) counts as "can't tell" with the reason "timeout", so daemon start and the cached answer never wait on it. The
+ * next read is a fresh call, so a mount that recovers or a removed file is seen at the next pass, whatever became of
+ * the old one; at most MAX_STALLED calls may be out past their bound (more would take the I/O threads), and beyond
+ * that a read answers "timeout" at once. A late answer is dropped.
  * The words are read from the open file, at most MAX_CONTENT_BYTES of it, so a file that grows or is replaced after
  * its stat is never read whole.
  */
@@ -35,6 +37,7 @@ const DEFAULT_MESSAGE = "This machine is nearly out of room, so new agents and n
   + "The Advisor and Needs you still work.";
 const READ_EVERY_MS = 10_000;
 export const READ_TIMEOUT_MS = 2_000;
+export const MAX_STALLED = 2;
 export const MAX_CONTENT_BYTES = 4096;
 
 /** Where the hold comes from and how to lift it, said after every hold's words. */
@@ -44,8 +47,8 @@ export class HostHoldFile {
   private cached: { at: number; hold: HostHold | null } | null = null;
   private pending: Promise<HostHold | null> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
-  /** The file system call still out after its time bound, if any: no new one starts until it settles. */
-  private stalled: Promise<unknown> | null = null;
+  /** File system calls still out after their time bound: a new one starts only while fewer than MAX_STALLED are. */
+  private stalled = 0;
   constructor(readonly path: string | null, private readonly now: () => number = () => Date.now(),
     private readonly readEveryMs = READ_EVERY_MS, private readonly readTimeoutMs = READ_TIMEOUT_MS,
     private readonly readFile: (path: string) => Promise<HostHold | null> = readHold) {}
@@ -88,10 +91,10 @@ export class HostHoldFile {
     return this.pending;
   }
 
-  /** One read, answered within readTimeoutMs: "can't tell (timeout)" when the file system doesn't answer in time, and
-   *  again while that call is still out. Its late answer never reaches the cache. Never rejects. */
+  /** One read, answered within readTimeoutMs: "can't tell (timeout)" when the file system doesn't answer in time, or
+   *  at once while MAX_STALLED calls are still out. A late answer never reaches the cache. Never rejects. */
   private boundedRead(path: string): Promise<HostHold | null> {
-    if (this.stalled) return Promise.resolve(cannotTell(path, "timeout"));
+    if (this.stalled >= MAX_STALLED) return Promise.resolve(cannotTell(path, "timeout"));
     const io = this.readFile(path).catch((): HostHold => cannotTell(path, "unknown"));
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<"timeout">((resolve) => {
@@ -101,8 +104,8 @@ export class HostHoldFile {
     return Promise.race([io, timeout]).then((answer) => {
       clearTimeout(timer);
       if (answer !== "timeout") return answer;
-      const stalled = io.finally(() => { if (this.stalled === stalled) this.stalled = null; });
-      this.stalled = stalled;
+      this.stalled++;
+      void io.finally(() => { this.stalled--; });
       return cannotTell(path, "timeout");
     });
   }
