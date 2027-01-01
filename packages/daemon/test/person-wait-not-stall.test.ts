@@ -85,6 +85,16 @@ describe("the store reads the waits the person answered", () => {
     expect(f.waits(8)!.waitedMs).toBe(3 * MIN);
   });
 
+  // #896: a request that expired after 5 minutes with no dialog seen wasn't answered: no credit, and the wait is closed.
+  it("a wait that ended only by expiring isn't an answered wait", () => {
+    const f = seat();
+    f.hook("PermissionRequest", 9);
+    f.hook("Notification", 8.9, "permission_prompt");
+    f.hook("PermissionPromptCleared", 3, "expired");
+    f.hook("PreToolUse", 1);
+    expect(f.waits(10)).toBeNull();
+  });
+
   it("an answer that stops the turn (the person declined) also ends the wait", () => {
     const f = seat();
     f.hook("PermissionRequest", 6);
