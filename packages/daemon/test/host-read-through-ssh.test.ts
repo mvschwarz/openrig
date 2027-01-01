@@ -38,9 +38,9 @@ function makeApp(spawn: (command: string, args: string[]) => unknown) {
     await next();
   });
   app.use("/api/*", hostReadThrough());
-  // The socket address the Node server puts on each request; `null` is a request with no socket at all.
-  return { request: (path: string, init?: RequestInit, peer: string | null = "127.0.0.1") =>
-    app.request(path, init, peer === null ? undefined : { incoming: { socket: { remoteAddress: peer } } }) };
+  // The socket address the Node server puts on each request.
+  return { request: (path: string, init?: RequestInit, peer = "127.0.0.1") =>
+    app.request(path, init, { incoming: { socket: { remoteAddress: peer } } }) };
 }
 
 /** A stand-in for the ssh child: its stdio is a connection to `port`, or it exits with `failure` without connecting. */
@@ -187,21 +187,15 @@ describe("hostReadThrough — ssh-registered host", () => {
     warn.mockRestore();
   });
 
-  // This daemon answers the tailnet without a token, and these reads use its owner's ssh key.
-  it.each(["100.64.0.9", "192.168.1.20", null])("a caller at %s is refused and starts no ssh", async (peer) => {
-    const ssh = fakeSsh(null);
-    const res = await makeApp(ssh.spawn).request("/api/rigs/r1/nodes?host=laptop", undefined, peer);
-    expect(res.status).toBe(502);
-    expect(await res.json()).toMatchObject({ failureClass: "local-caller-only" });
-    expect(ssh.calls).toEqual([]);
-  });
-
-  // A proxy on this machine (tailscale serve, a tunnel) connects from loopback for someone else.
-  it.each(["x-forwarded-for", "forwarded", "x-real-ip", "via"])("a loopback caller carrying %s is refused and starts no ssh", async (header) => {
-    const ssh = fakeSsh(null);
-    const res = await makeApp(ssh.spawn).request("/api/rigs/r1/nodes?host=laptop", { headers: { [header]: "100.64.0.9" } });
-    expect(await res.json()).toMatchObject({ failureClass: "local-caller-only" });
-    expect(ssh.calls).toEqual([]);
+  // Who may read is this daemon's own access rule: an ssh host is read by the same callers as an http one.
+  it.each([
+    ["on the private network", "100.64.0.9", {}],
+    ["behind a proxy on this machine", "127.0.0.1", { "x-forwarded-for": "100.64.0.9" }],
+  ])("a caller %s reads an ssh host's rigs", async (_where, peer, headers) => {
+    const ssh = fakeSsh(await remoteDaemon([]));
+    const res = await makeApp(ssh.spawn).request("/api/rigs/summary?host=laptop", { headers }, peer);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual([{ name: "build" }]);
   });
 
   it.each([

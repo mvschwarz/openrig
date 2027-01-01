@@ -35,7 +35,7 @@ import { remoteRawRequest, requestNeverConnected, type RemoteRawBytesResult, typ
 import { SSH_REMOTE_DAEMON_URL, sshDaemonFetch, type SshSpawn } from "./ssh-daemon-fetch.js";
 import { filterSshRead } from "./ssh-read-fields.js";
 import { authBearerTokenMiddleware } from "../../middleware/auth-bearer-token.js";
-import { BY_HEADER, fromThisComputer, resolveActorWithDeferral, transportSenderSession } from "../../routes/require-sender-identity.js";
+import { BY_HEADER, resolveActorWithDeferral, transportSenderSession } from "../../routes/require-sender-identity.js";
 
 // The 5s single-host READ deadline class (matches the shipped aggregate
 // read class in attention-aggregator.ts; deadline is a REQUIRED arg on the
@@ -145,7 +145,7 @@ export const READ_THROUGH_ALLOWLIST = [
 ] as const;
 
 /** The reads that also cross to an ssh-registered host: its rigs and a rig's seats, what the topology view lists. They go
- *  over ssh to that machine's loopback daemon (ssh-daemon-fetch.ts), for loopback callers only, and are cut to the fields
+ *  over ssh to that machine's loopback daemon (ssh-daemon-fetch.ts) and are cut to the fields
  *  that view draws (ssh-read-fields.ts). Everything else still needs an http entry. */
 export const SSH_READ_THROUGH_ALLOWLIST: readonly string[] = ["/api/rigs/summary", "/api/rigs/:rigId/nodes"];
 
@@ -271,11 +271,6 @@ export function hostReadThrough() {
     let host = resolved.host.transport === "http" ? resolved.host : undefined;
     let sshFetch: typeof fetch | undefined;
     if (resolved.host.transport === "ssh" && !write && isSshReadThroughPath(path)) {
-      // This daemon also answers the tailnet without a token, and the read spends its owner's ssh key.
-      // A forwarding header means a proxy on this machine is relaying someone else.
-      if (!fromThisComputer(c)) {
-        return fail(`host '${hostId}' is SSH-declared; it is read over ssh only for callers on this daemon's own machine`, "local-caller-only");
-      }
       host = { id: resolved.host.id, transport: "http", url: SSH_REMOTE_DAEMON_URL };
       sshFetch = sshDaemonFetch(resolved.host, c.get("sshSpawnImpl" as never) as SshSpawn | undefined);
     }
