@@ -149,3 +149,18 @@ test("a plan keeps its project's rows when the folder's id changed after the sha
   assert.equal(plan.mission.project, "web");
   assert.match(JSON.stringify(plan), /qitem-1/);
 });
+
+test("a link naming the folder's new id isn't moved to an alias's project on the strength of the earlier look", async () => {
+  for (const [path, q, read] of [
+    ["/plan", "project=web&mission=launch", (x) => x.mission.project],
+    ["/plan", "project=web&missions=1&bounded=1", (x) => x.missions[0].id],
+    ["/list", "project=web", (x) => x.items[0].project],
+  ]) {
+    const { get, dir } = setup({ rows: [row("qitem-1", "web", "2026-01-02T00:00:00Z")], projects: [{ id: "elsewhere", aliases: ["web"] }] });
+    await get("/tree");
+    put(`${dir}/project.yaml`, "schema: openrig.project/v0alpha1\nkind: project\nid: web\n");
+    const out = await get(path, q);
+    assert.equal(read(out), q.includes("missions=1") ? "launch" : "web", `${path}?${q}: ${out.why}`);
+    forgetCatalog(); forgetMachineRoots();
+  }
+});

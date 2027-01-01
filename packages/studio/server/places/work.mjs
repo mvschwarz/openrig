@@ -1668,7 +1668,11 @@ export async function handle(req, res, args) {
   const boundedMissions = path === "/plan" && ["missions", "bounded"].every((k) => url.searchParams.get(k) === "1") && !url.searchParams.get("mission") && !url.searchParams.get("slice");
   const projectOf = async (/** @type {string} */ name) => {
     const id = aliasMap(catalogEntries()).get(name);
-    return id && !(await recordedIds()).has(name) ? id : name;
+    if (!id || (await recordedIds()).has(name)) return name;
+    // The shared look can be behind a folder's new id, so look again before a link is moved off the name it asked for.
+    if (!(await folderIds(roots)).has(name)) return id;
+    readIds.add(name);
+    return name;
   };
   if (!onOneMachine && url.searchParams.get("project")) {
     await readCatalog(core);
