@@ -501,7 +501,9 @@ export const RWORDS = {
   removeBody: "It stops and leaves the rig. Its conversations, its work and what it learned stay in the record.",
   // Core's receiving agent (the answers and work nothing else is set to receive): removing it chooses no other one. The
   // remedy is Core's own: the setting, or the Operator back.
-  removeReceiver: (/** @type {string} */ a) => `${a} receives the answers and work nothing else is set to receive. Removing it chooses no other agent for that: choose one with rig config set agents.operator_session <agent>, or start the kernel's Operator again.`,
+  removeReceiver: (/** @type {string} */ a, configured = false) => configured
+    ? `${a} receives the answers and work nothing else is set to receive, as agents.operator_session says. Removing it chooses no other agent for that: change or clear agents.operator_session with rig config set, or bring ${a} back.`
+    : `${a} receives the answers and work nothing else is set to receive. Removing it chooses no other agent for that: choose one with rig config set agents.operator_session <agent>, or start the kernel's Operator again.`,
   keep: "Keep it",
   hasWork: (/** @type {string} */ a, /** @type {string} */ lead) => `${a} has open work. Remove it and give its work to ${lead}?`,
   giveWork: (/** @type {string} */ lead) => `Give its work to ${lead} and remove`,   // what happens first
@@ -625,10 +627,11 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
   const rig = rigOf(a) || "its rig";
   // This Studio's own lead isn't removed from here (the host refuses it too); Restart stays.
   const isLead = !!ctx.lead && a?.id === ctx.lead, leadName = ctx.lead ? String(ctx.lead).split("@")[0] : "";
-  let ask = /** @type {null | "restart" | "fresh" | "remove" | "work"} */ (null), busy = false, said = "", lead = "", receives = false;
+  let ask = /** @type {null | "restart" | "fresh" | "remove" | "work"} */ (null), busy = false, said = "", lead = "", receives = false, configured = false;
   /** Whether Core's receiving agent is this one, read before the Remove confirm; unknown reads as not (the confirm as before). */
   const receiverOf = async () => {
-    const p = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/remove-plan`, { signal }).catch(() => null);
+    const p = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/remove-plan`, { signal, fresh: true }).catch(() => null);
+    configured = p?.configured === true;
     return p?.ok === true && p.receives === true;
   };
   /** Core's forecast for a Restart, read before the confirm (its rig launch plan): only awaiting-decision or fresh-primed say it won't resume.
@@ -670,7 +673,7 @@ export function aboutWrites(el, /** @type {any} */ a, /** @type {any} */ ctx, /*
       isLead || restartOnly ? nothing : html`<button class="or-btn small danger v2a-remove" type="button" data-remove ?disabled=${running} @click=${async () => { said = ""; forget(); receives = await receiverOf(); ask = "remove"; draw(); }}>${RWORDS.remove}</button>`}`
     : html`<div class="or-notice confirm v2a-confirm" role="alertdialog" aria-labelledby="awq" data-confirm=${ask}><b id="awq">${ask === "restart" || ask === "fresh" ? RWORDS.restartTitle(a.name) : ask === "remove" ? RWORDS.removeTitle(a.name, rig) : RWORDS.hasWork(a.name, lead)}</b>${
       ask === "work" ? nothing : html`<p>${ask === "restart" ? RWORDS.restartBody : ask === "fresh" ? RWORDS.cantResume(a.name) : RWORDS.removeBody}</p>`}${
-      (ask === "remove" || ask === "work") && receives ? html`<p data-remove-receiver>${RWORDS.removeReceiver(a.name)}</p>` : nothing}<div class="v2a-row">${
+      (ask === "remove" || ask === "work") && receives ? html`<p data-remove-receiver>${RWORDS.removeReceiver(a.name, configured)}</p>` : nothing}<div class="v2a-row">${
       ask === "restart" ? html`${btn("", RWORDS.restart, () => act("restart"), "go")}${btn("", RWORDS.cancel, () => { ask = null; draw(); })}`
       : ask === "fresh" ? html`${btn("", OFFLINE.has(a?.state) ? RWORDS.cancel : RWORDS.keepRunning, () => { ask = null; draw(); })}${btn("", RWORDS.startNew, () => act("fresh"), "go")}`
       : ask === "remove" ? html`${btn("danger", RWORDS.remove, () => act("remove"), "go")}${btn("", RWORDS.keep, () => { ask = null; draw(); })}`

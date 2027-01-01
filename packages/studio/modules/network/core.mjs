@@ -126,7 +126,8 @@ export function ownerOfWhose(w) {
  */
 export default function createCoreNetwork(cfg, deps = {}) {
   const get = deps.get, post = deps.post, now = deps.now ?? Date.now, log = deps.log ?? ((l) => console.error(l));
-  const lead = deps.lead ?? cfg?.lead ?? null;
+  // The lead as it is now (deps.lead may be a getter: the host's reload changes it), so a lead that changes is followed without a restart.
+  const leadNow = () => (typeof deps.lead === "function" ? deps.lead() : deps.lead) ?? cfg?.lead ?? null;
   const secret = deps.secret ?? crypto.randomBytes(32);
   const opaque = (kind, value) => crypto.createHmac("sha256", secret).update(`openrig studio network ${kind} v1:${value}`).digest("base64url").slice(0, 22);
   // A member's opaque id: from its join-issued connection when the hub gives one, so a rename keeps its id (and its conversation) and a
@@ -202,8 +203,12 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // hasn't said yet.
     // The lead's own binding first. When the lead has none (a Studio led by the kernel's Advisor, with its Operator bound), the one bound
     // seat of this Studio's kernel: the network it showed before its lead moved to the Advisor. Two kernel seats bound is still no guess.
-    const ownOf = (/** @type {any[]} */ list) => list.find((b) => lead && b.localSession === lead)
-      ?? ((k) => (k.length === 1 ? k[0] : undefined))(list.filter((b) => /@kernel$/.test(String(b.localSession ?? ""))));
+    // Whose bindings these are: the lead's, else the one kernel seat that has any (a seat's several bindings, a revoked one and a newer
+    // one, are still one seat). null: no guess.
+    const lead = leadNow();
+    const ownSession = (/** @type {any[]} */ list) => (lead && list.some((b) => b.localSession === lead) ? lead
+      : ((k) => (k.size === 1 ? [...k][0] : null))(new Set(list.map((b) => String(b.localSession ?? "")).filter((x) => /@kernel$/.test(x)))));
+    const ownOf = (/** @type {any[]} */ list) => ((s) => (s ? list.find((b) => b.localSession === s) : undefined))(ownSession(list));
     const nets = active.map(networkOf);
     const sameNetwork = active.length > 1 && nets.every(Boolean) && new Set(nets).size === 1;
     const pick = ownOf(active) ?? (active.length === 1 ? active[0] : null)
@@ -221,7 +226,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // An ended binding (revoked or disconnected): the supported unavailable state, naming its network so the page stays on it.
     // The newest one that knows its network, never the oldest by list order (a revoked pre-0.8.2 binding beside a newer one).
     const newest = (list) => [...list].sort((x, y) => (networkOf(y) ? 1 : 0) - (networkOf(x) ? 1 : 0) || String(y.updatedAt ?? "").localeCompare(String(x.updatedAt ?? "")))[0] ?? null;
-    const leads = ((o) => (o ? usable.filter((b) => b.localSession === o.localSession) : []))(ownOf(usable));
+    const leads = ((s) => (s ? usable.filter((b) => b.localSession === s) : []))(ownSession(usable));
     const ended = leads.length ? newest(leads) : (usable.length === 1 ? usable[0] : null);
     return ended ? { why: WHY.notActive, ended: { state: text(ended.state, 20), network: { id: networkOf(ended) }, at: iso(ended.updatedAt) } } : { why: WHY.none, none: true };
   }
