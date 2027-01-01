@@ -54,7 +54,7 @@ async function studio(t, extra = {}) {
 }
 
 test("another machine's picture: its bytes, as that machine answered them", async (t) => {
-  const { base } = await studio(t);
+  const { base } = await studio(t, { filesRoots: {} });
   const r = await fetch(`${base}/api/studio/files/raw?root=m%3Alaptop%3Awork&path=shots%2Fa.png`);
   assert.equal(r.status, 200); assert.equal(r.headers.get("content-type"), "image/png"); assert.equal(await r.text(), "PNG");
 });

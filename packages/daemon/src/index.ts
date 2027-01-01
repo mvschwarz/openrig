@@ -8,7 +8,9 @@ import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
 import { keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioStaysOff, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
 import { readStudioEnvironment } from "./domain/studio-environment.js";
-import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
+import { z } from "zod";
+import { configFileStamp } from "./domain/config-file-stamp.js";
+import { studioFilesRoots, studioAutoTeamRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange, STUDIO_FILES_SETTING_NOTICE } from "./domain/studio-local-composition.js";
 import { NO_SERVED_ORIGINS, serveWatch, previewOriginPorts, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
@@ -545,6 +547,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let studioUnsubscribe: (() => void) | undefined;
   let studioEndpoint: { host: string; port: number } | undefined;
   let studioIdentity = "";
+  let studioFilesConfigStamp = "";
+  let studioSeedRoots: Record<string, string> = {};
   // The owner.timeZone Studio was last given (ui.timezone); settings that can't be read on a refresh keep it.
   let studioOwnerZone: string | undefined;
   let studioUiCapabilityList: string[] = [];
@@ -618,6 +622,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       const environmentPath = String(new SettingsStore().resolveOne("studio.environment_file").value ?? "").trim();
       const environmentFile = environmentPath ? await readStudioEnvironment(environmentPath) : undefined;
       const connectHost = boundHost === "0.0.0.0" ? "127.0.0.1" : boundHost === "::" ? "::1" : boundHost;
+      studioSeedRoots = { project: instanceConfig.workspaceRoot, media: mediaRoot };
       return startManagedStudio({
         // A serve config that can't be read starts Studio on loopback and is reported; the check below adds Serve once it reads.
         servedOrigins: (uiPort) => studioServe.start(uiPort),
@@ -636,7 +641,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // The person's day for Studio and the Press: a configured ui.timezone, as owner.timeZone (the identity refresh keeps it current).
         ownerTimeZone: studioOwnerZone,
         // The same tokens this daemon's bearer checks compare against (#4181).
-        roots: { project: instanceConfig.workspaceRoot, media: mediaRoot },
+        roots: studioSeedRoots,
         // A team's result in a folder the owner chose opens from the conversation and Files. The local owner's Studio only.
         // The folders the person's teams work in, door or not; the identity refresh keeps them current. Never the owner's
         // home folder by itself.
@@ -717,18 +722,42 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       const zone = studioOwnerTimeZone();
       const ownerTimeZone = zone.ok ? zone.zone : studioOwnerZone;
       const next = JSON.stringify({ identity, teamRoots, ownerTimeZone });
-      if (next === studioIdentity) return;
-      if (identity.peopleError) console.warn("[studio] registered people unavailable", identity.peopleError);
       const studioDir = process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio");
+      const studioJson = path.join(studioDir, "studio.json");
+      let stamp: string;
+      try { stamp = configFileStamp(studioJson); } catch { stamp = "unreadable"; }
+      if (next === studioIdentity && stamp === studioFilesConfigStamp) return;
+      if (identity.peopleError) console.warn("[studio] registered people unavailable", identity.peopleError);
+      const oldNotice = deps.studioEntry?.notice;
       const file = path.join(studioDir, ".runtime/core/studio-ui.json");
       const previous = JSON.parse(await fs.promises.readFile(file, "utf8"));
       const config = { ...previous };
-      // A team launched (or removed) since Studio started: its folder joins (or leaves) Files. The configured roots are studio.json's,
-      // as at start; when that can't be read, the roots stay as they are.
+      let filesNotice: string | undefined;
+      let validFilesSetting = false;
+      // Discovery keeps the normal roots. Only Files operations use the restricted selection. A malformed switch keeps the
+      // running discovery and Files maps together, so the same name cannot point to different folders.
       try {
-        const configured = (JSON.parse(await fs.promises.readFile(path.join(studioDir, "studio.json"), "utf8")) as { roots?: Record<string, string> }).roots;
-        if (configured) config.roots = studioFilesRoots(configured, teamRoots);
-      } catch { /* the roots stay as composed */ }
+        const configured = z.object({ roots: z.record(z.string(), z.string()).optional(), autoTeamRoots: z.unknown().optional() })
+          .parse(JSON.parse(await fs.promises.readFile(studioJson, "utf8")));
+        const setting = studioAutoTeamRoots(configured.autoTeamRoots);
+        if (!setting.ok) {
+          filesNotice = setting.notice;
+          console.warn("[studio]", filesNotice);
+        } else {
+          validFilesSetting = true;
+          if (!setting.value) {
+            config.filesRoots = configured.roots ?? {};
+          } else delete config.filesRoots;
+          config.roots = studioFilesRoots(configured.roots ?? studioSeedRoots, teamRoots);
+        }
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") validFilesSetting = true;
+        else {
+          filesNotice = STUDIO_FILES_SETTING_NOTICE;
+          console.warn("[studio]", filesNotice);
+          stamp = ""; // A failed read must retry even if the file's stamp stays unchanged.
+        }
+      }
       delete config.lead; delete config.customer;
       Object.assign(config, { owner: studioOwner(identity.ownerName ?? os.userInfo().username, ownerTimeZone), agentRigs: "all" },
         identity.lead ? { lead: identity.lead } : {}, identity.customer ? { customer: identity.customer } : {});
@@ -742,7 +771,14 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         if (!studioAbort.signal.aborted) deps.studioEntry = studioReadyEntry(studioRuntime!.uiUrl, studioLaunched);
       }
       studioIdentity = next;
+      studioFilesConfigStamp = stamp;
       studioOwnerZone = ownerTimeZone;
+      if (deps.studioEntry?.state === "ready") {
+        const kept = validFilesSetting || filesNotice ? oldNotice?.replace(STUDIO_FILES_SETTING_NOTICE, "").trim() : oldNotice;
+        const notice = [kept, filesNotice].filter(Boolean).join(" ") || undefined;
+        const { notice: _previousNotice, ...entry } = deps.studioEntry;
+        if (notice !== deps.studioEntry.notice) deps.studioEntry = { ...entry, ...(notice ? { notice } : {}) };
+      }
     }).catch(error => {
       deps.studioEntry = { state: "failed" };
       console.error("[studio] identity refresh", error);

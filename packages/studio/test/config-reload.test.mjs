@@ -132,7 +132,7 @@ test("Files' root list follows a reload: the bridge reads the roots it has now, 
 test("the real host restarts only studio-host on a roots change, on the same socket or port, the old one gone first", () => {
   const HOST = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   assert.ok(HOST.includes('handler = await createHost(cfg, { files, configFile, ...(restartFiles ? { onRoots: restartFiles } : {}) });'));
-  assert.ok(HOST.includes('if (old.exitCode !== null || old.signalCode !== null) next(); else { old.once("exit", next); try { old.kill(); } catch { next(); } }'));
+  assert.ok(HOST.includes('if (!old || old.exitCode !== null || old.signalCode !== null) next(); else { old.once("exit", next); try { old.kill(); } catch { next(); } }'));
   assert.ok(HOST.includes("const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });"));
 });
 

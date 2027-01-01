@@ -2,6 +2,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { referenceName, withoutLine } from "./reference-name.mjs";
+/** Local file operations use Core's selected folders; discovery keeps the ordinary roots. An explicit empty selection means none. */
+export function localFilesRoots(cfg) {
+  return Object.hasOwn(cfg ?? {}, "filesRoots") ? cfg.filesRoots ?? {} : cfg?.roots ?? {};
+}
 const inside = (base, file) => file === base || file.startsWith(base + path.sep);
 export function resolveFileReference(roots, target, { root = "", path: from = "", entry = false } = {}) {
   // Read as every resolver reads it (reference-name.mjs); an exact existing filename is preferred to one without its :line.

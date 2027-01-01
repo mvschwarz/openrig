@@ -30,6 +30,32 @@ back on and restarting sets the reminders up again, without duplicates; one you 
 Turning Studio itself off (`ui.enabled false`) stops no reminder and removes no one: change `press.enabled` while Studio is on if you
 want the reminders stopped.
 
+## Choosing Files folders
+
+In the Studio directory's existing `studio.json`, set `autoTeamRoots` to `false` alongside `roots` to share only the folders in that
+map. For example, these properties select one folder:
+
+```json
+{
+  "autoTeamRoots": false,
+  "roots": { "project": "/srv/project" }
+}
+```
+
+An empty or missing `roots` map then shares no folders. A configured folder includes its contents, including any team folder inside it.
+The default (`true`, or the property absent) still adds teams' working folders automatically. A non-boolean value, such as `"false"`
+or `null`, shows a notice asking for `true` or `false`. Studio still starts, with Files using only listed roots. On a later refresh,
+an invalid value keeps both previous discovery and Files lists and shows the same notice. Correcting it clears that notice on the next refresh,
+even when the selected folders have not changed; other notices stay.
+
+Core applies the selection at Studio startup and on its regular refresh, including when teams join or leave. It supplies the same
+selected roots to the Files server and checks them for every file request, including links and previews from other places. Needs you
+keeps its items, and Work still discovers team projects and plans. The generated UI configuration records a separate Files selection;
+this is derived from `autoTeamRoots` and `roots`, not another setting to maintain.
+
+Turning the switch with the same `roots` leaves Home and the Press where they are. Changing the first root, or emptying the list,
+can move Home with or without this switch. This selects Files folders; it does not change the other Studio apps' capabilities.
+
 ## What Studio needs
 
 Studio runs on the Node.js that runs OpenRig. Three parts of it need more on this computer: Sign-ins needs Python 3 to sign agents in to Claude and Codex, the Terminal app's Shell tab needs ttyd, and Herdr in the browser needs ttyd and Herdr. A later release moves the Claude and Codex sign-ins to Node, so Studio won't need Python 3. Each is described below.

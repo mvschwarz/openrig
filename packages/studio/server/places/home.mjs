@@ -14,7 +14,7 @@
 import { requestContext, normalize, storeFor } from "./lib/context.mjs";
 import { changeOf } from "./lib/briefing.mjs";
 import { servedWaiting, homeOf } from "./needs.mjs";
-import { resolveFileReference } from "../file-reference.mjs";
+import { resolveFileReference, localFilesRoots } from "../file-reference.mjs";
 import { readRegular } from "./lib/read-regular.mjs";
 import nodePath from "node:path";
 import { pieceLink, realDate, parsePiece, MAX_BYTES, pressDir } from "./lib/press.mjs";
@@ -84,7 +84,7 @@ async function resolveMentions(edition, c, daemon, w, cfg, more = []) {
   const checkedFiles = new Map();
   for (const target of fileTargets) {
     const i = target.indexOf(":");
-    const file = resolveFileReference(cfg.roots, target.slice(i + 1), { root: target.slice(0, i) });
+    const file = resolveFileReference(localFilesRoots(cfg), target.slice(i + 1), { root: target.slice(0, i) });
     checkedFiles.set(target, file ? { file } : { unavailable: true });
   }
   for (const m of all.flat()) if (m.kind === "file") m.resolved = checkedFiles.get(m.target) ?? { unchecked: true };

@@ -7,10 +7,10 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { localStudioComposition, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
+import { localStudioComposition, STUDIO_FILES_SETTING_NOTICE, type LocalStudioCompositionOptions, type TeamFolder } from "../src/domain/studio-local-composition.js";
 
 const mocks = vi.hoisted(() => ({
-  serve: vi.fn(), createDaemon: vi.fn(), identity: vi.fn(), packagedStudio: vi.fn(), startManagedStudio: vi.fn(), zone: vi.fn(),
+  serve: vi.fn(), createDaemon: vi.fn(), identity: vi.fn(), packagedStudio: vi.fn(), startManagedStudio: vi.fn(), zone: vi.fn(), teamRoots: vi.fn(),
 }));
 // ui.timezone as the settings give it (studioOwnerTimeZone, tested on its own in studio-owner-timezone.test.ts); the rest is real.
 vi.mock("../src/domain/studio-local-composition.js", async (importOriginal) => ({
@@ -19,12 +19,21 @@ vi.mock("../src/domain/studio-local-composition.js", async (importOriginal) => (
 vi.mock("@hono/node-server", () => ({ serve: mocks.serve }));
 vi.mock("../src/startup.js", () => ({ createDaemon: mocks.createDaemon }));
 vi.mock("../src/server.js", () => ({ createGuestActivityApp: vi.fn() }));
-vi.mock("../src/domain/studio-local-identity.js", () => ({ localStudioIdentity: mocks.identity, registerInstallingPerson: async () => ({}), teamFolderRoots: () => [] }));
+vi.mock("../src/domain/studio-local-identity.js", () => ({ localStudioIdentity: mocks.identity, registerInstallingPerson: async () => ({}), teamFolderRoots: mocks.teamRoots }));
 // The payload and the Studio start are fakes; reading the UI's capabilities and writing its config are Core's own.
 vi.mock("../src/domain/studio-startup.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/domain/studio-startup.js")>(),
   packagedStudio: mocks.packagedStudio, startManagedStudio: mocks.startManagedStudio,
 }));
+// Run Core's own Studio cleanup before deleting a fixture: a pending retry must not start in the next fixture's environment.
+vi.mock("../src/daemon-shutdown.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/daemon-shutdown.js")>();
+  return { ...actual, createDaemonShutdown: (options: Parameters<typeof actual.createDaemonShutdown>[0]) => {
+    const studio = options.phases.find(([name]) => name === "studio");
+    if (studio) cleanups.push(async () => { await studio[1]({ remainingMs: () => actual.DAEMON_SHUTDOWN_TIMEOUT_MS }); });
+    return actual.createDaemonShutdown(options);
+  } };
+});
 import { studioUiCapabilities, writeStudioUiConfig } from "../src/domain/studio-startup.js";
 
 const CAPABLE = JSON.stringify({ name: "@openrig/studio-ui", type: "module", openrig: { capabilities: ["config-reload:lead"] } }, null, 2);
@@ -36,8 +45,11 @@ type Zone = { ok: true; zone?: string } | { ok: false; reason: string };
 const PACIFIC: Zone = { ok: true, zone: "America/Los_Angeles" };
 const UNSET: Zone = { ok: true };
 
-const cleanups: (() => void)[] = [];
-afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.restoreAllMocks(); });
+const cleanups: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  try { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }
+  finally { vi.restoreAllMocks(); }
+});
 
 function tempRoot(): string {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "studio-identity-reload-")));
@@ -53,13 +65,19 @@ function restoreEnv(key: string, value: string): void {
 
 /** Starts Core with a fake Studio runtime over a payload whose UI has `packageJson` (null: none), and waits for ready. */
 async function bootStudio(packageJson: string | null, identity: Identity, startConfig: (config: Record<string, unknown>) => void = () => {},
-  { expectReady = true, zone = PACIFIC, ports = [9440] }: { expectReady?: boolean; zone?: Zone; ports?: number[] } = {}) {
+  { expectReady = true, zone = PACIFIC, ports = [9440], studioConfig, initialTeams = [], compositionRoots }: { expectReady?: boolean; zone?: Zone; ports?: number[]; studioConfig?: Record<string, unknown>; initialTeams?: TeamFolder[]; compositionRoots?: LocalStudioCompositionOptions["roots"] } = {}) {
   const root = tempRoot();
   const uiEntry = path.join(root, "payload/ui/server/host.mjs");
   fs.mkdirSync(path.dirname(uiEntry), { recursive: true });
   fs.writeFileSync(uiEntry, "");
   if (packageJson !== null) fs.writeFileSync(path.join(root, "payload/ui/package.json"), packageJson);
   const studioDir = path.join(root, "studio");
+  if (studioConfig) {
+    fs.mkdirSync(studioDir, { recursive: true });
+    fs.writeFileSync(path.join(studioDir, "studio.json"), JSON.stringify(studioConfig));
+  }
+  let currentTeams: TeamFolder[] = initialTeams;
+  mocks.teamRoots.mockImplementation(() => currentTeams);
   const file = path.join(studioDir, ".runtime/core/studio-ui.json");
   restoreEnv("OPENRIG_STUDIO_DIR", studioDir);
   restoreEnv("OPENRIG_BIND_HOST", "127.0.0.1");
@@ -76,7 +94,9 @@ async function bootStudio(packageJson: string | null, identity: Identity, startC
     const uiPort = ports[Math.min(starts++, ports.length - 1)]!;
     // The config file the real start writes, from the real composition.
     const { uiConfig } = localStudioComposition({ ...options, uiEntry: options.payload.uiEntry, uiConfigFile: file,
-      uiPort, sdkPort: 9450, sdkRoot: path.join(root, "payload/sdk"), appsRoot: path.join(studioDir, "apps") });
+      uiPort, sdkPort: 9450, sdkRoot: path.join(root, "payload/sdk"), appsRoot: path.join(studioDir, "apps"),
+      ...(compositionRoots === undefined ? {} : { roots: compositionRoots }),
+      ...(typeof studioConfig?.autoTeamRoots === "boolean" ? { autoTeamRoots: studioConfig.autoTeamRoots } : {}) });
     startConfig(uiConfig);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(uiConfig, null, 2) + "\n");
@@ -134,7 +154,8 @@ async function bootStudio(packageJson: string | null, identity: Identity, startC
     expect(mocks.identity.mock.calls.length).toBeGreaterThan(before);
   }, { timeout: 10_000 });
   return {
-    file, restartUi, states, entries, ready, entry: () => entry,
+    file, studioDir, restartUi, states, entries, ready, entry: () => entry,
+    changeTeams: async (next: TeamFolder[]) => { currentTeams = next; await settled(); await settled(); },
     /** The identity changes and Core's refresh is triggered once, without waiting for it. */
     trigger: (next: Identity) => { current = next; onEvent({ type: "rig.changed" }); },
     text: () => fs.readFileSync(file, "utf8"),
@@ -447,4 +468,116 @@ describe("a configured studio.environment_file", () => {
     expect(configs.at(-1)).toMatchObject({ door: fs.realpathSync(door), noShell: true });
     expect(configs.at(-1)!.origins).toContain("https://studio.example.test");
   });
+});
+
+
+it.each([undefined, true, false])("a later team respects studio.json autoTeamRoots=%s during the real Core refresh", async autoTeamRoots => {
+  const configured = { project: "/fixture/project" };
+  const capabilities = JSON.stringify({ name: "@openrig/studio-ui", type: "module", openrig: { capabilities: ["config-reload:lead", "config-reload:roots"] } });
+  const config = { roots: configured, ...(autoTeamRoots === undefined ? {} : { autoTeamRoots }) };
+  // Startup has its own read/compose tests; the fake runtime begins with that compiled configured map here.
+  const studio = await bootStudio(capabilities, ADA, c => { c.roots = configured; }, { studioConfig: config, compositionRoots: configured });
+  await studio.changeTeams([{ folder: "/fixture/later", team: "new-team" }]);
+  expect(studio.config().roots).toEqual({ ...configured, later: "/fixture/later" });
+  if (autoTeamRoots === false) expect(studio.config().filesRoots).toEqual(configured);
+  else expect(studio.config()).not.toHaveProperty("filesRoots");
+  expect(studio.restartUi).not.toHaveBeenCalled();
+});
+
+it("a later team cannot add a seed root when automatic roots are off and no roots map was configured", async () => {
+  const capable = JSON.stringify({ name: "@openrig/studio-ui", type: "module", openrig: { capabilities: ["config-reload:lead", "config-reload:roots"] } });
+  const studio = await bootStudio(capable, ADA, c => { c.filesRoots = {}; }, { studioConfig: { autoTeamRoots: false } });
+  await studio.changeTeams([{ folder: "/fixture/later", team: "new-team" }]);
+  expect(studio.config().filesRoots).toEqual({});
+  expect(studio.config().roots).toHaveProperty("later", "/fixture/later");
+  expect(studio.restartUi).not.toHaveBeenCalled();
+});
+
+it.each(["false", null])("a malformed Files setting keeps both root lists when a name points to a new folder: %j", async autoTeamRoots => {
+  const selected = { project: "/fixture/selected", earlierTeam: "/fixture/earlier-team" };
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = selected; }, { studioConfig: { roots: { project: "/fixture/other" } } });
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  fs.writeFileSync(path.join(studio.studioDir, "studio.json"), JSON.stringify({ roots: { project: "/fixture/other" }, autoTeamRoots }));
+  await studio.changeTeams([{ folder: "/fixture/later", team: "new-team" }]);
+  // The Files map intentionally doesn't change; wait for the observable refresh result, not only its identity read.
+  await vi.waitFor(() => expect(studio.entry()).toMatchObject({ state: "ready", notice: expect.stringMatching(/autoTeamRoots.*true or false/) }));
+  expect(studio.config()).not.toHaveProperty("filesRoots");
+  expect(studio.config().roots).toEqual(selected);
+  expect(warning).toHaveBeenCalledWith("[studio]", studio.entry()?.notice);
+  expect(studio.restartUi).not.toHaveBeenCalled();
+});
+
+
+it("clears only the Files warning on a valid refresh with unchanged identity and selection", async () => {
+  const configured = { project: "/fixture/project" };
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = configured; }, { studioConfig: { roots: configured, autoTeamRoots: false }, compositionRoots: configured });
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  fs.writeFileSync(path.join(studio.studioDir, "studio.json"), JSON.stringify({ roots: configured, autoTeamRoots: "false" }));
+  await studio.change({ ...ADA, ownerName: "Ada Lovelace" });
+  await vi.waitFor(() => expect(studio.entry()).toHaveProperty("notice"));
+  const old = studio.entry();
+  if (!old || !("notice" in old)) throw new Error("Expected the Files warning");
+  // Another producer's notice is retained; a valid switch clears only this warning.
+  Object.assign(old, { notice: `An unrelated notice. ${old.notice}` });
+  fs.writeFileSync(path.join(studio.studioDir, "studio.json"), JSON.stringify({ roots: configured, autoTeamRoots: false }));
+  await studio.change({ ...ADA, ownerName: "Ada Lovelace" });
+  expect(studio.entry()).toMatchObject({ state: "ready", notice: "An unrelated notice." });
+  expect(studio.config().roots).toEqual(configured);
+  expect(studio.restartUi).not.toHaveBeenCalled();
+  warning.mockRestore();
+});
+
+it("broken Studio JSON warns without changing either map; repaired JSON applies and clears the warning", async () => {
+  const selected = { project: "/fixture/selected" }, next = { project: "/fixture/next" };
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = selected; c.filesRoots = selected; }, { studioConfig: { roots: selected, autoTeamRoots: false } });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const file = path.join(studio.studioDir, "studio.json");
+  fs.writeFileSync(file, '{"autoTeamRoots": false,');
+  await studio.change(ADA);
+  await vi.waitFor(() => expect(studio.entry()).toMatchObject({ state: "ready", notice: expect.stringMatching(/autoTeamRoots.*true or false/) }));
+  expect(studio.config().roots).toEqual(selected);
+  expect(studio.config().filesRoots).toEqual(selected);
+  fs.writeFileSync(file, JSON.stringify({ roots: next, autoTeamRoots: false }));
+  await studio.change(ADA);
+  await vi.waitFor(() => expect(studio.config()).toMatchObject({ roots: next, filesRoots: next }));
+  expect(studio.entry()).not.toHaveProperty("notice");
+});
+
+it("a missing Studio JSON file stays quiet and clears only the earlier Files warning", async () => {
+  const selected = { project: "/fixture/selected" };
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = selected; c.filesRoots = selected; }, { studioConfig: { roots: selected, autoTeamRoots: false } });
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await studio.change(ADA);
+  expect(studio.entry()).not.toHaveProperty("notice");
+  const entry = studio.entry();
+  if (!entry) throw new Error("Expected a ready Studio");
+  Object.assign(entry, { notice: `An unrelated notice. ${STUDIO_FILES_SETTING_NOTICE}` });
+  fs.unlinkSync(path.join(studio.studioDir, "studio.json"));
+  await studio.change(ADA);
+  expect(studio.entry()).toMatchObject({ state: "ready", notice: "An unrelated notice." });
+  expect(studio.config()).toMatchObject({ roots: selected, filesRoots: selected });
+  expect(warning).not.toHaveBeenCalled();
+});
+
+it("one Studio JSON read error warns, then the unchanged file applies on the next refresh", async () => {
+  const selected = { project: "/fixture/selected" }, next = { project: "/fixture/next" };
+  const studio = await bootStudio(CAPABLE, ADA, c => { c.roots = selected; c.filesRoots = selected; }, { studioConfig: { roots: selected, autoTeamRoots: false } });
+  await studio.change(ADA);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const file = path.join(studio.studioDir, "studio.json");
+  fs.writeFileSync(file, JSON.stringify({ roots: next, autoTeamRoots: false }));
+  const unchanged = fs.statSync(file);
+  // The refresh first reads its generated UI file, then studio.json. Only the latter read fails once.
+  const readFile = fs.promises.readFile;
+  const reads = vi.spyOn(fs.promises, "readFile").mockImplementationOnce(readFile)
+    .mockRejectedValueOnce(Object.assign(new Error("fixture read failure"), { code: "EIO" }));
+  studio.trigger(ADA);
+  await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(2));
+  expect(studio.config()).toMatchObject({ roots: selected, filesRoots: selected });
+  await studio.change(ADA);
+  await vi.waitFor(() => expect(studio.config()).toMatchObject({ roots: next, filesRoots: next }));
+  expect(studio.entry()).not.toHaveProperty("notice");
+  expect(warning).toHaveBeenCalledWith("[studio]", STUDIO_FILES_SETTING_NOTICE);
+  expect(fs.statSync(file).mtimeMs).toBe(unchanged.mtimeMs);
+  expect(fs.statSync(file).size).toBe(unchanged.size);
 });

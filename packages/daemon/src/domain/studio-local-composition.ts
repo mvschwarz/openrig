@@ -27,11 +27,15 @@ export interface LocalStudioCompositionOptions {
   /** The press.enabled setting, read at every Studio start. false: the UI config says pressDuties: false. */
   pressEnabled?: boolean;
   roots: Record<string, string>;
+  /** The configured Files selection, before adding discovery roots. Core writes it only while automatic folders are off. */
+  filesRoots?: Record<string, string>;
   /** Root ids whose saves Studio keeps as Git versions (studio-host --versioned): only the writing folder Core made and put in
    *  Git (studioVersionedRoots). Absent or empty: no versioned roots. */
   versioned?: string[];
   /** The folders the person's teams work in (teamFolderRoots), as Files roots. Never saved in studio.json. */
   teamRoots?: readonly TeamFolder[];
+  /** studio.json autoTeamRoots; absent: include team folders as before. */
+  autoTeamRoots?: boolean;
   bearerToken: string | null;
   terminalBearerToken: string | null;
   /** The key this daemon carries an agent's drive, focus and annotations to Studio with (rig studio drive|focus|annotate): made once per
@@ -86,11 +90,20 @@ export function localStudioInitialConfig(roots: Record<string, string>) {
 /** A folder one of the person's teams works in, and that team's name. */
 export interface TeamFolder { folder: string; team: string }
 
+export const STUDIO_FILES_SETTING_NOTICE = "studio.json autoTeamRoots couldn't be read; set it to true or false. Files uses only listed roots at startup and keeps its selected folders on refresh.";
+
+/** A bad optional Files setting must neither add folders nor prevent the other Studio apps starting. */
+export function studioAutoTeamRoots(value: unknown = true): { ok: true; value: boolean } | { ok: false; notice: string } {
+  return typeof value === "boolean" ? { ok: true, value } : { ok: false,
+    notice: STUDIO_FILES_SETTING_NOTICE };
+}
+
 /** Studio's Files roots: the configured ones, then the folders the person's teams work in, each named after the folder ("bakery");
  *  a name already taken is the folder's and its team's ("bakery · starter"), then numbered. A folder a configured root already opens
  *  adds nothing. The owner's home folder is never added by itself: only the team folders and what was configured. */
-export function studioFilesRoots(configured: Record<string, string>, teamRoots: readonly TeamFolder[] = []): Record<string, string> {
+export function studioFilesRoots(configured: Record<string, string>, teamRoots: readonly TeamFolder[] = [], autoTeamRoots = true): Record<string, string> {
   const roots: Record<string, string> = { ...configured };
+  if (!autoTeamRoots) return roots;
   const opened = (folder: string) => Object.values(configured).some(base => folder === base || folder.startsWith(base.endsWith(path.sep) ? base : base + path.sep));
   for (const { folder, team } of teamRoots) {
     if (opened(folder)) continue;
@@ -107,7 +120,7 @@ export function studioFilesRoots(configured: Record<string, string>, teamRoots: 
 /** The UI config keys a UI re-reads from its file while it runs, by the capability that declares it. */
 const UI_RELOADED_KEYS: Record<string, readonly string[]> = {
   "config-reload:lead": ["lead", "customer", "owner", "humanPrincipals"],
-  "config-reload:roots": ["roots"],
+  "config-reload:roots": ["roots", "filesRoots"],
 };
 
 /** How a running UI takes a change to its config file. No change needs nothing. A UI that declares `config-reload:lead`
@@ -215,6 +228,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     agentRigs: "all", writes: true, appsRoot: options.appsRoot,
     ...(options.pressEnabled === false ? { pressDuties: false } : {}),
     roots: studioFilesRoots(options.roots, options.teamRoots),
+    ...(options.autoTeamRoots === false ? { filesRoots: options.filesRoots ?? options.roots } : {}),
     ...(options.versioned?.length ? { versioned: options.versioned } : {}),
     studioDir: options.studioDir, sdkRuntime: sdkUrl,
     // The UI reads these at start, so a change restarts it (studioUiConfigChange). publicOrigins: the funneled ones the owner set
@@ -241,7 +255,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     ...(options.environmentFile ? environmentFileUiConfig(options.environmentFile) : {}),
   };
   // The UI's Files place reads files; the shipped SDK Files app supplies editing.
-  const sdkConfig = { ...localStudioInitialConfig(options.roots), appsRoot: options.appsRoot, port: options.sdkPort };
+  const sdkConfig = { ...localStudioInitialConfig(options.autoTeamRoots === false ? options.filesRoots ?? options.roots : options.roots), appsRoot: options.appsRoot, port: options.sdkPort };
   const runtime: StudioRuntimeOptions = {
     uiEntry: options.uiEntry, uiConfig: options.uiConfigFile, uiPort: options.uiPort,
     sdkEntry: path.join(options.sdkRoot, "tools/studio.mjs"), sdkPort: options.sdkPort,

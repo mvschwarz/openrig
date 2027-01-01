@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
-import { localStudioComposition, localStudioInitialConfig, type LocalStudioCompositionOptions } from "./studio-local-composition.js";
+import { localStudioComposition, localStudioInitialConfig, studioAutoTeamRoots, type LocalStudioCompositionOptions } from "./studio-local-composition.js";
 import { prepareStudioWorkspace, type StudioWorkspaceExplanation } from "./studio-workspace.js";
 import { startStudioRuntime, type StudioRuntime } from "./studio-runtime.js";
 import { studioTeamPlan } from "./studio-team-terminal.js";
@@ -138,7 +138,7 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
 }
 
 export interface ManagedStudioOptions extends Omit<LocalStudioCompositionOptions,
-  "uiEntry" | "uiConfigFile" | "uiPort" | "sdkPort" | "sdkRoot" | "appsRoot" | "served"> {
+  "uiEntry" | "uiConfigFile" | "uiPort" | "sdkPort" | "sdkRoot" | "appsRoot" | "served" | "autoTeamRoots"> {
   payload: PackagedStudio;
   coreVersion: string;
   /** The owner's Serve addresses in front of the UI's port, read once that port is chosen. Absent: loopback only. */
@@ -304,7 +304,7 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
   });
   // A rollback happened whether or not the preparation after it succeeded; the person is told either way.
   const { rolledBack } = prepared;
-  const notice = [rolledBack ? `Rolled Studio back from ${rolledBack.from} to ${rolledBack.to}, the kept release this Core ships.` : undefined, moved]
+  let notice = [rolledBack ? `Rolled Studio back from ${rolledBack.from} to ${rolledBack.to}, the kept release this Core ships.` : undefined, moved]
     .filter(Boolean).join(" ") || undefined;
   if (rolledBack) console.log(`[studio] rolled Studio back from ${rolledBack.from} to ${rolledBack.to}, the kept release this Core ships`);
   if (prepared.outcome !== "done" && prepared.outcome !== "noop") {
@@ -322,7 +322,7 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
     options.signal?.throwIfAborted();
     const studioJson = path.join(options.studioDir, "studio.json");
     const config = JSON.parse(await fs.readFile(studioJson, "utf8")) as {
-      appsRoot: string; roots?: Record<string, string>; serverHooks?: unknown;
+      appsRoot: string; roots?: Record<string, string>; autoTeamRoots?: unknown; serverHooks?: unknown;
     };
     // A server hooks module named in studio.json that isn't the environment file's door: never start this Studio without it.
     const hooksRefusal = await serverHooksRefusal(studioJson, config.serverHooks, door?.door);
@@ -333,10 +333,18 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
     // Herdr in the browser (/team/): the listener Core starts beside the SDK when this computer has Herdr and ttyd.
     const team = await studioTeamPlan({ sdkRoot, studioDir: options.studioDir, environment: options.environment });
     if ("absent" in team) console.info(`[studio] Herdr in the browser: ${team.absent}`);
-    const composition = localStudioComposition({ ...options, uiEntry: options.payload.uiEntry, uiConfigFile,
+    const setting = studioAutoTeamRoots(config.autoTeamRoots);
+    const autoTeamRoots = setting.ok ? setting.value : false;
+    if (!setting.ok) {
+      console.warn("[studio]", setting.notice);
+      notice = [notice, setting.notice].filter(Boolean).join(" ");
+    }
+    const roots = config.roots ?? seedRoots;
+    const composition = localStudioComposition({ ...options, autoTeamRoots, uiEntry: options.payload.uiEntry, uiConfigFile,
+      filesRoots: config.roots ?? {},
       ...("listener" in team ? { team: team.listener } : {}),
       uiPort: ports.ui, sdkPort: ports.sdk, sdkRoot, appsRoot: config.appsRoot,
-      roots: config.roots ?? seedRoots, versioned: await studioVersionedRoots(config.roots ?? seedRoots, options.writingRoot), served });
+      roots, versioned: await studioVersionedRoots(roots, options.writingRoot), served });
     await writeStudioUiConfig(uiConfigFile, composition.uiConfig);
     const apps = await launchedApps(config.appsRoot, options.studioDir);
     const runtime = await startStudioRuntime({ ...composition.runtime, signal: options.signal });
