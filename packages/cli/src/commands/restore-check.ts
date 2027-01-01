@@ -221,7 +221,7 @@ Exit codes:
 
   cmd
     .option("--json", "JSON output (compact summary by default; use --full --json for complete detail)")
-    .option("--full", "Show complete per-seat detail (today's default)")
+    .option("--full", "Show complete per-seat detail instead of the compact default")
     .option("--ready", "Show ready-seat detail in addition to not-ready")
     .option("--rig <name>", "Check one rig only")
     .option("--no-queue", "Skip queue file checks")

@@ -67,13 +67,14 @@ function makeApp(opts: {
   fetchImpl?: typeof fetch;
   registry?: HostRegistry;
   repo?: QueueRepository;
+  withoutRepo?: boolean;
 }): Hono {
   const queueRepo = opts.repo ?? new QueueRepository(opts.db, opts.bus, { validateRig: () => true });
   const app = new Hono();
   app.use("*", async (c, next) => {
     const set = c.set.bind(c) as (k: string, v: unknown) => void;
     set("eventBus", opts.bus);
-    set("queueRepo", queueRepo);
+    if (!opts.withoutRepo) set("queueRepo", queueRepo);
     set("hostRegistryLoader", () => ({ ok: true, registry: opts.registry ?? REGISTRY }));
     if (opts.fetchImpl) set("remoteFetchImpl", opts.fetchImpl);
     await next();
@@ -112,6 +113,18 @@ describe("MH-3 C1 — cross-host queue create (route)", () => {
     bus = new EventBus(db);
   });
   afterEach(() => db.close());
+
+  it("forwarding-only create needs no local queue repository", async () => {
+    const requests: string[] = [];
+    const app = makeApp({ db, bus, withoutRepo: true, fetchImpl: async (input, init) => {
+      requests.push(String(input));
+      return jsonResponse({ ...forwardedRequest(init), qitemId: "qitem-forward-only", state: "pending" });
+    } });
+    const response = await post(app, { ...BASE, hostId: "anon-b" });
+    expect(response.status).toBe(201);
+    expect(requests).toEqual(["http://anon-b:7433/api/queue/create"]);
+    expect(rowCount(db)).toBe(0);
+  });
 
   it("no-host create: the local path runs and writes ONE local row (FR-6 zero-regression)", async () => {
     const app = makeApp({ db, bus });

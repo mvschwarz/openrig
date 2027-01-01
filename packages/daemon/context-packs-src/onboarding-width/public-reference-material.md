@@ -50,6 +50,13 @@ seconds and it is the single cheapest habit on this list.
 you are about to build something, read that list first — the most expensive failure here is
 building a parallel solution out of primitives that already compose into the answer.
 
+## Guides by address — `rig context get reference/<file>`
+
+Some how-to guides ship with OpenRig, matched to the installed version, and load one file or section at
+a time. `rig context show reference` lists them with a line on each; `rig context get reference/<file>`
+reads one, and `#<section>` reads one section of it. For example, `rig context get
+reference/tailscale-fleets.md` covers joining your OpenRig machines over Tailscale.
+
 ## Outside the forest — when nothing on this machine can answer it
 
 There is a whole class of question the source repo and live `--help` do not reach: what an external

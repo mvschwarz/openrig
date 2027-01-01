@@ -43,3 +43,11 @@ export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry,
     && !isPoolAgent(db, seat.nodeId);
   return { eligible, snapshot, session, generation: generation?.generation_uuid ?? null, activitySeq: activity?.seq ?? 0 };
 }
+
+/** The runtimes whose input box the guard's composer reader can read (Claude's and Codex's prompts). A stop that would end
+ *  a seat's agent waits for that box to read empty; on any other runtime (Pi, OMP and the rest) the box can't be read yet,
+ *  so no input-box condition applies there, and a draft in it isn't protected until its prompt can be read. */
+export const INPUT_BOX_RUNTIMES: ReadonlySet<string> = new Set(["claude-code", "codex"]);
+export function inputBoxMustReadEmpty(runtime: string | null | undefined): boolean {
+  return !!runtime && INPUT_BOX_RUNTIMES.has(runtime);
+}

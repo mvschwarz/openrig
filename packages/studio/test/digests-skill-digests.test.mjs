@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { notFoundWhy } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
-import { draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { podSeatsWithRetries, seatRetryDelaysFrom, draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const studio = await loadStudio(STUDIO_DIR);
@@ -113,6 +113,9 @@ test("a team's draft has a line only where a record shows the work, with who, wh
   assert.equal(calls.filter((c) => c.startsWith("stream show")).length, 1, "one stream read per decision id seen");
   const empty = draftTeam(fakeRig({}), { pod: "app-team", date: DAY, seats: ["builder@demo"], author: "builder@demo" });
   assert.equal(empty.lines.length, 0); assert.match(empty.empty, /no digest to write/);
+  // The same work drafted for a team on another machine marks its change as elsewhere.
+  const remote = draftTeam(run, { pod: "app-team", date: DAY, seats: ["builder@demo", "checker@demo"], author: "builder@demo", remote: true });
+  assert.equal(remote.lines[0].links[0].elsewhere, true);
 });
 
 test("a request that came through the network is the team's work, though its rig's daemon relayed it; the daemon's own notices aren't", () => {
@@ -257,6 +260,9 @@ test("link labels name the kind of work; a code result becomes <repo>@<base>..<r
   assert.equal(urlLink("https://ci.example.com/x/actions/runs/1").text, "Test run");
   assert.equal(urlLink("https://numbers.example.com/q3.").target, "https://numbers.example.com/q3");
   assert.equal(changeLink({ repo: "/home/me/app", base: BASE, revision: REV }).target, `app@${BASE}..${REV}`);
+  // A team on another machine: the link says so, so its page is the forge's (or none), never this Studio's Change page.
+  assert.equal(changeLink({ repo: "/home/me/app", base: BASE, revision: REV }).elsewhere, undefined);
+  assert.equal(changeLink({ repo: "/home/me/app", base: BASE, revision: REV }, { remote: true }).elsewhere, true);
   // A hosted repo keeps its host, so Studio can open the change there.
   for (const repo of ["https://github.com/demo/app.git", "git@github.com:demo/app.git", "ssh://git@GitHub.com/demo/app", "https://github.com/demo/app/"])
     assert.equal(changeLink({ repo, base: BASE, revision: REV }).target, `github.com/demo/app@${BASE}..${REV}`, repo);
@@ -329,10 +335,10 @@ test("setup: the pod's first seat writes unless one is named; the reminder is a 
 
 test("finding Studio: flags, then the environment, then the UI host running here; its folder rule names the editions folder", () => {
   assert.deepEqual(findStudio({ flags: { studio: "/a", config: "/a/c.json" }, env: {}, ps: () => "" }), { dir: "/a", config: "/a/c.json" });
-  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => "  12 x\n  40 /usr/bin/node /opt/studio-ui/server/host.mjs --config /etc/studio-ui.json\n" }), { dir: "/opt/studio-ui", config: "/etc/studio-ui.json" });
+  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => "  12 x\n  40 /usr/bin/node /opt/studio-ui/server/host.mjs --config /etc/studio-ui.json\n" }), { dir: "/opt/studio-ui", config: "/etc/studio-ui.json", pid: "40" });
   // Started with relative paths: resolved against that process's working folder.
   assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: (pid) => (pid === "77" ? "/home/me/studio-ui" : null), ps: () => " 77 node server/host.mjs --config studio-ui.json\n" }),
-    { dir: "/home/me/studio-ui", config: "/home/me/studio-ui/studio-ui.json" });
+    { dir: "/home/me/studio-ui", config: "/home/me/studio-ui/studio-ui.json", pid: "77" });
   // Relative, and where it runs can't be read: not picked.
   assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: () => null, ps: () => " 77 node server/host.mjs --config studio-ui.json\n" }), { dir: null, config: null });
   // No Studio running at all (e.g. at 06:30, mid-update): "try again shortly", never a setup question. A running one
@@ -353,19 +359,19 @@ test("finding Studio: flags, then the environment, then the UI host running here
   // that's gone is ignored, and the running Studio is found. An explicit flag is the caller's choice and stays as given.
   const RUN = "  40 /usr/bin/node --import /x/lifecycle.mjs /new/ui/server/host.mjs --config /rt/studio-ui.json\n";
   const gone = (p) => !String(p).startsWith("/old/");
-  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/old/ui", OPENRIG_STUDIO_UI_CONFIG: "/rt/studio-ui.json" }, uid: 1, exists: gone, ps: () => RUN }), { dir: "/new/ui", config: "/rt/studio-ui.json" });
-  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/new/ui" }, uid: 1, exists: () => true, ps: () => RUN }), { dir: "/new/ui", config: "/rt/studio-ui.json" }, "a live setting is used");
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/old/ui", OPENRIG_STUDIO_UI_CONFIG: "/rt/studio-ui.json" }, uid: 1, exists: gone, ps: () => RUN }), { dir: "/new/ui", config: "/rt/studio-ui.json", pid: "40" });
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/new/ui" }, uid: 1, exists: () => true, ps: () => RUN }), { dir: "/new/ui", config: "/rt/studio-ui.json", pid: "40" }, "a live setting is used");
   assert.deepEqual(findStudio({ flags: { studio: "/old/ui", config: "/old/c.json" }, env: {}, exists: gone, ps: () => "" }), { dir: "/old/ui", config: "/old/c.json" }, "a flag is kept as given");
   // A seat Core started names Core's own Studio; a reminder's --config names another Studio (a second Studio beside Core's). Its folder is
   // that running host's, never Core's Studio's code with the second Studio's records.
   const CORE = { OPENRIG_STUDIO_UI_DIR: "/core/ui", OPENRIG_STUDIO_UI_CONFIG: "/core/rt/studio-ui.json" };
   const SECOND = " 5 node /core/ui/server/host.mjs --config /core/rt/studio-ui.json\n 6 node /second/ui/server/host.mjs --config /second/studio-ui.json\n";
-  assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json" }, "another Studio's config finds its own folder");
+  assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json", pid: "6" }, "another Studio's config finds its own folder");
   assert.deepEqual(findStudio({ flags: { config: "/core/rt/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/core/ui", config: "/core/rt/studio-ui.json" }, "the environment's own config keeps its folder");
-  assert.deepEqual(findStudio({ flags: { studio: "/second/ui" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json" }, "another Studio's folder finds its own config");
+  assert.deepEqual(findStudio({ flags: { studio: "/second/ui" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json", pid: "6" }, "another Studio's folder finds its own config");
   // The chosen config resolves to the code that's RUNNING it, across an update that moves the code.
   const MOVED = (v) => ` 9 node /home/u/studio-${v}/server/host.mjs --config /second/studio-ui.json\n 5 node /core/ui/server/host.mjs --config /core/rt/studio-ui.json\n`;
-  assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, exists: () => true, ps: () => MOVED("a") }), { dir: "/home/u/studio-a", config: "/second/studio-ui.json" });
+  assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, exists: () => true, ps: () => MOVED("a") }), { dir: "/home/u/studio-a", config: "/second/studio-ui.json", pid: "9" });
   assert.equal(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, exists: () => true, ps: () => MOVED("b") }).dir, "/home/u/studio-b", "a moved export is followed");
   assert.equal(findStudio({ flags: { config: "/second/studio-ui.json" }, env: { OPENRIG_STUDIO_UI_DIR: "/home/u/studio-old" }, uid: 1, exists: (q) => !String(q).includes("studio-old"), ps: () => MOVED("b") }).dir,
     "/home/u/studio-b", "a stale env folder beside the chosen config");
@@ -383,7 +389,7 @@ test("finding Studio: flags, then the environment, then the UI host running here
   // Two Studios, one of them the one OpenRig itself runs (its config in OpenRig's own Studio folder): that one is this machine's Studio, so
   // a hand run with nothing named works; any other is chosen only by name.
   const beside = " 1 node /opt/cli/studio/server/host.mjs --config /h/.openrig/studio/.runtime/core/studio-ui.json\n 2 node /trial/studio-ui/server/host.mjs --config /trial/studio-ui.json\n";
-  assert.deepEqual(findStudio({ env: { OPENRIG_HOME: "/h/.openrig" }, uid: 1, ps: () => beside }), { dir: "/opt/cli/studio", config: "/h/.openrig/studio/.runtime/core/studio-ui.json" });
+  assert.deepEqual(findStudio({ env: { OPENRIG_HOME: "/h/.openrig" }, uid: 1, ps: () => beside }), { dir: "/opt/cli/studio", config: "/h/.openrig/studio/.runtime/core/studio-ui.json", pid: "1" });
   assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_DIR: "/trial" }, uid: 1, ps: () => beside }).dir, null, "a Studio folder set elsewhere: neither is OpenRig's, no guess");
   assert.equal(coreStudioConfig({}, "/home/me"), "/home/me/.openrig/studio/.runtime/core/studio-ui.json");
   // The process list asked for is this user's only (ps -U <uid>), so another user's Studio never appears in it.
@@ -492,7 +498,7 @@ test("Needs you is read on the Studio's own local socket when its config names o
     fs.writeFileSync(cfg, JSON.stringify({ port: 9440 }));
     assert.equal(configOf(cfg, "/home/x").localSocket, undefined, "none named: the default socket, then the port, as before");
     const src = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8");
-    assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\) \}\)/);
+    assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\), alone: studioHostsRunning\(\) === 1 \}\)/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -507,7 +513,7 @@ test("a post with Studio's discovery unavailable is still saved as today's team 
     // --studio names a folder with no Studio code in it: the lookup misses, as it does when the running Studio can't be found.
     const nocode = path.join(dir, "nocode"); fs.mkdirSync(nocode);
     const got = await new Promise((resolve) => execFile(process.execPath, [script, "write", "post", draft, "--studio", nocode, "--config", cfg, "--folder", path.join(dir, "editions"), "--tz", "UTC"],
-      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "" } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "", OPENRIG_HOME: path.join(dir, "home") } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
     assert.equal(got.code, 0, got.stderr);
     assert.match(got.stdout, /^Written: .+teams[\\/]app-team[\\/].+ \(unchecked\)\. It's a team digest, not a Press post: Studio wasn't found, so the Press wasn't reached\./m, got.stdout);
     assert.match(got.stderr, /doesn't hold Studio's code/); assert.match(got.stderr, /--studio/);
@@ -522,8 +528,11 @@ test("a journal or front page with Studio's discovery unavailable says what was 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "digests-miss-")), cfg = path.join(dir, "studio.json"), nocode = path.join(dir, "nocode");
   try {
     fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") })); fs.mkdirSync(nocode);
+    // A rig with no network binding, so the front page is this machine's own to write (never the test machine's real network).
+    const rig = path.join(dir, "rig");
+    fs.writeFileSync(rig, `#!${process.execPath}\nconst a = process.argv.slice(2);\nif (a[0] === "network" && a[1] === "status") { console.log(JSON.stringify({ bindings: [] })); } else { process.exit(1); }\n`, { mode: 0o755 });
     const run = (args) => new Promise((resolve) => execFile(process.execPath, [script, ...args, "--studio", nocode, "--config", cfg, "--folder", path.join(dir, "editions"), "--tz", "UTC"],
-      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "" } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "", OPENRIG_HOME: path.join(dir, "home"), RIG_BIN: rig } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
     const cases = [["draft", "journal", "app"], ["draft", "front-page"]];
     assert.ok(cases.length > 0);
     for (const args of cases) {
@@ -533,4 +542,40 @@ test("a journal or front page with Studio's discovery unavailable says what was 
       assert.doesNotMatch(got.stderr + got.stdout, /from before the Press/, args.join(" "));
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// At the 05:00 reminder every team drafts at once, and a seat read that times out works a minute or two later: the read is tried
+// again after short, jittered waits, and only the last failure is given up on.
+test("the team's seat read is tried again after a jittered wait, and the last failure still comes through", async () => {
+  const waits = [];
+  let calls = 0;
+  const flaky = () => { calls++; if (calls < 3) throw new Error("rig ps timed out"); return { pod: "crew", seats: ["crew-lead@x"] }; };
+  assert.deepEqual(await podSeatsWithRetries(flaky, { delaysMs: [100, 200], sleep: async (ms) => { waits.push(ms); }, random: () => 0.5 }), { pod: "crew", seats: ["crew-lead@x"] });
+  assert.deepEqual(waits, [100, 200]);
+  const always = () => { throw new Error("rig ps timed out"); };
+  calls = 0;
+  await assert.rejects(podSeatsWithRetries(() => { calls++; return always(); }, { delaysMs: [1, 1], sleep: async () => {}, random: () => 0 }), /timed out/);
+  assert.equal(calls, 3);
+  // The jitter keeps each wait within 75-125% of its delay.
+  const one = [];
+  await podSeatsWithRetries((() => { let n = 0; return () => { if (n++ === 0) throw new Error("x"); return 1; }; })(), { delaysMs: [1000], sleep: async (ms) => { one.push(ms); }, random: () => 0.999 });
+  assert.ok(one[0] >= 750 && one[0] <= 1250, String(one[0]));
+});
+
+// Node runs a timer longer than 2,147,483,647 ms after 1 ms, so a wait is capped there: a configured huge delay, or one
+// jitter pushes over, still waits (the longest a timer can), never retries at once.
+test("a retry wait is never longer than Node's longest timer, whatever the delay or its jitter", async () => {
+  const waits = [];
+  const failing = () => { throw new Error("timed out"); };
+  await assert.rejects(podSeatsWithRetries(failing, { delaysMs: [3_000_000_000, 2_000_000_000, 1000], sleep: async (ms) => { waits.push(ms); }, random: () => 1 }));
+  assert.deepEqual(waits, [2_147_483_647, 2_147_483_647, 1250]);
+});
+
+// The retry waits from the environment: a blank value (or only spaces and commas) is the default backoff, never a single
+// zero wait; real values are kept, and anything else dropped.
+test("a blank DIGESTS_SEAT_RETRY_DELAYS_MS is the default backoff, not one zero wait", () => {
+  for (const blank of [undefined, "", "   ", ",", " , "]) assert.equal(seatRetryDelaysFrom(blank), undefined, JSON.stringify(blank));
+  assert.deepEqual(seatRetryDelaysFrom("0,0"), [0, 0]);
+  assert.deepEqual(seatRetryDelaysFrom(" 100 , 250 "), [100, 250]);
+  assert.deepEqual(seatRetryDelaysFrom("100,soon,-5"), [100]);
 });

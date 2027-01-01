@@ -1,4 +1,4 @@
-import type { DaemonClient } from "../client.js";
+import { DaemonResponseError, type DaemonClient } from "../client.js";
 import type { SystemWorldContextSelection } from "@openrig/daemon/system-world";
 
 /** One composed piece of a world pack, as the daemon's profile route returns it. */
@@ -24,8 +24,9 @@ export interface WorldContent {
 }
 
 /** The selected work, for a declared profile that composes the project, mission and slice. `limit` says why it can't be
- *  passed (the profile route reads only the default workspace's missions folder). */
-export type WorldWork = { mission: string; slice: string } | { limit: string };
+ *  passed (for example, no slice is selected). `outsideLegacyWorkTree` says the legacy request omitted mission and slice;
+ *  otherwise it kept them without a project. A refused enriched request can replay that same legacy request. */
+export type WorldWork = { project?: string; mission: string; slice: string; outsideLegacyWorkTree?: boolean } | { limit: string };
 
 type ProfileWire = { pieces?: WorldContentPiece[]; warnings?: string[]; provenanceWarnings?: string[]; error?: string; message?: string };
 type PreviewWire = { bundleText?: string; estimatedTokens?: number; missingFiles?: Array<{ path: string; role: string }> };
@@ -49,6 +50,7 @@ export async function composeWorlds(input: {
 }): Promise<WorldContent[]> {
   const out: WorldContent[] = [];
   const work = input.work && "mission" in input.work && SEGMENT.test(input.work.mission) && SEGMENT.test(input.work.slice) ? input.work : undefined;
+  const legacyWork = work?.outsideLegacyWorkTree ? undefined : work && { mission: work.mission, slice: work.slice };
   const workLimit = input.work && "limit" in input.work ? input.work.limit : undefined;
   for (const { selection, from } of input.selections) {
     const declared = input.runtime === "claude" || input.runtime === "codex"
@@ -63,30 +65,44 @@ export async function composeWorlds(input: {
     }
     // The selected work goes only with a declared profile: without one, the route would add its default work walk to
     // every pack, repeating the files this command already delivers.
-    const compose = (profile: string | null) => {
+    const compose = (profile: string | null, profileWork: typeof work) => {
       const params = new URLSearchParams({ ref: relativePath, situation: "fresh", runtime: input.runtime });
       if (profile) params.set("profile", profile);
       if (input.seat && SEGMENT.test(input.seat.rig) && SEGMENT.test(input.seat.seat)) {
         params.set("rig", input.seat.rig);
         params.set("seat", input.seat.seat);
       }
-      if (profile && work) {
-        params.set("mission", work.mission);
-        params.set("slice", work.slice);
+      if (profile && profileWork) {
+        if (profileWork.project !== undefined) params.set("project", profileWork.project);
+        params.set("mission", profileWork.mission);
+        params.set("slice", profileWork.slice);
       }
       return input.client.get<ProfileWire>(`/api/context-packs/library/by-ref/profile?${params.toString()}`);
     };
+    let note: string | undefined;
     try {
-      let res = await compose(declared);
-      let note: string | undefined;
+      let res;
+      try {
+        res = await compose(declared, work);
+      } catch (err) {
+        if (!(declared && work?.project !== undefined && err instanceof DaemonResponseError && err.status >= 400)) throw err;
+        res = { status: err.status, data: { message: err.message } };
+      }
+      let usedProfile = declared;
+      if (declared && work?.project !== undefined && res.status !== 200) {
+        const why = res.data?.message ?? res.data?.error ?? `HTTP ${res.status}`;
+        note = `the request with selected work failed (${why}), so the profile was retried with its legacy workspace context`;
+        res = await compose(declared, legacyWork);
+      }
       if (declared && res.status === 400 && res.data?.error === "profile_context_missing") {
         const why = res.data.message ?? "it needs more context";
-        note = `its ${input.runtime} profile "${declared}" didn't compose here (${why}${workLimit ? `; ${workLimit}` : ""}), so this is the pack's own fresh context`;
-        res = await compose(null);
+        note = `${note ? `${note}; ` : ""}its ${input.runtime} profile "${declared}" didn't compose here (${why}${workLimit ? `; ${workLimit}` : ""}), so this is the pack's own fresh context`;
+        usedProfile = null;
+        res = await compose(null, undefined);
       }
       if (res.status === 200) {
         const warnings = [...(res.data?.warnings ?? []), ...(res.data?.provenanceWarnings ?? [])];
-        out.push({ ...base, profile: note ? null : declared, pieces: res.data?.pieces ?? [], ...(note ? { note } : {}),
+        out.push({ ...base, profile: usedProfile, pieces: res.data?.pieces ?? [], ...(note ? { note } : {}),
           ...(warnings.length > 0 ? { warnings } : {}) });
         continue;
       }
@@ -95,23 +111,23 @@ export async function composeWorlds(input: {
           `/api/context-packs/library/by-ref/preview?ref=${encodeURIComponent(relativePath)}`);
         if (from === "project") {
           if (whole.status !== 200 || typeof whole.data?.bundleText !== "string") {
-            out.push({ ...base, error: `the pack declares no atoms and its whole text couldn't be read (HTTP ${whole.status})` });
+            out.push({ ...base, ...(note ? { note } : {}), error: `the pack declares no atoms and its whole text couldn't be read (HTTP ${whole.status})` });
             continue;
           }
           const missing = (whole.data.missingFiles ?? []).map((file) => `${file.path} (${file.role}) is listed by the pack but missing`);
-          out.push({ ...base, note: "the pack declares no atoms, so this is its whole text, as rig context get serves it",
+          out.push({ ...base, note: `${note ? `${note}; ` : ""}the pack declares no atoms, so this is its whole text, as rig context get serves it`,
             pieces: [{ atomId: "whole-pack", address: relativePath, sourceKind: "library", text: whole.data.bundleText,
               estimatedTokens: whole.data.estimatedTokens ?? 0 }],
             ...(missing.length > 0 ? { warnings: missing } : {}) });
           continue;
         }
         const size = whole.status === 200 && typeof whole.data?.estimatedTokens === "number" ? `about ${whole.data.estimatedTokens} tokens` : "size unknown";
-        out.push({ ...base, note: `no profile to compose (the pack declares no atoms); it's ${size} whole, so load it when it's needed: rig context get ${selection.ref}` });
+        out.push({ ...base, note: `${note ? `${note}; ` : ""}no profile to compose (the pack declares no atoms); it's ${size} whole, so load it when it's needed: rig context get ${selection.ref}` });
         continue;
       }
-      out.push({ ...base, error: res.data?.message ?? res.data?.error ?? `the daemon returned HTTP ${res.status}` });
+      out.push({ ...base, ...(note ? { note } : {}), error: res.data?.message ?? res.data?.error ?? `the daemon returned HTTP ${res.status}` });
     } catch (err) {
-      out.push({ ...base, error: (err as Error).message });
+      out.push({ ...base, ...(note ? { note } : {}), error: (err as Error).message });
     }
   }
   return out;
@@ -124,6 +140,7 @@ export function worldContentLines(worlds: WorldContent[]): string[] {
     const label = `${world.from === "system" ? "System World" : "project world"} ${world.ref}${world.profile ? `, profile ${world.profile}` : ""}`;
     if (world.error) {
       lines.push(`=== ${label} (not delivered: ${world.error}) ===`);
+      if (world.note) lines.push(`(${world.note})`);
       continue;
     }
     lines.push(`=== ${label} ===`);

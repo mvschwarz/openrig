@@ -83,6 +83,31 @@ describe("ClaimService", () => {
     return rigRepo.createRig("test-rig");
   }
 
+  it.each(["bind", "reconcile", "new member"])("reports the pending rename at the claim's %s path", async path => {
+    const rig = rigRepo.createRig("pending-claim"), node = rigRepo.addNode(rig.id, "dev.new", { runtime: "codex" });
+    const session = sessionRegistry.registerSession(node.id, "dev-new@pending-claim");
+    sessionRegistry.markIntentionallyStopped(session.id);
+    const discovered = seedDiscovery({ runtimeHint: "codex", tmuxSession: "dev-new@pending-claim" });
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('rename-claim',?,'dev.old','dev.new','dev-old@pending-claim','dev-new@pending-claim',?,'{"moves":[]}',1)`)
+      .run(node.id, JSON.stringify({ reason: "new role", actor: "owner@pending-claim" }));
+    const before = sessionRegistry.getSessionsForRig(rig.id);
+    let result;
+    if (path === "bind") result = await claimService.bind({ discoveredId: discovered.id, rigId: rig.id, logicalId: node.logicalId });
+    else if (path === "reconcile") result = await claimService.reconcileSession({ sessionName: "dev-new@pending-claim", rigId: rig.id, logicalId: node.logicalId });
+    else {
+      const { PodRepository } = await import("../src/domain/pod-repository.js");
+      const pod = new PodRepository(db).createPod(rig.id, "ops", "Ops");
+      result = await claimService.createAndBindToPod({ discoveredId: discovered.id, rigId: rig.id, podId: pod.id, podNamespace: "ops", memberName: "imported" });
+    }
+    expect(result).toMatchObject({ ok: false, code: "rename_committed_moves_pending" });
+    expect("error" in result ? result.error : result.message).toMatch(/rename-claim.*rig seat rename/s);
+    expect(sessionRegistry.getSessionsForRig(rig.id)).toEqual(before);
+    expect(sessionRegistry.getBindingForNode(node.id)).toBeNull();
+    expect(startPipePaneSpy).not.toHaveBeenCalled();
+    expect(rigRepo.getRig(rig.id)!.nodes).toHaveLength(1);
+  });
+
   // claim() method removed in bind consolidation — claim-specific tests deleted
 
   it("an unresolved pane on claim applies to the newly registered occupant", async () => {

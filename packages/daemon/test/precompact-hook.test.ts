@@ -46,7 +46,7 @@ const BRIDGE_SCRIPT = resolve(
 const APPEND_MARKER = "Operator-configured post-compaction restore instruction";
 
 function runHook(openrigHome: string, withTranscript = true, extraEnv: NodeJS.ProcessEnv = {}, hook = HOOK_SCRIPT, transcriptSize = 0,
-  eventIdentity: { session_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
+  eventIdentity: { session_id?: string; agent_id?: string } = {}): { stdout: string; stderr: string; status: number | null } {
   const fixtureRoot = dirname(openrigHome);
   const transcript = join(fixtureRoot, "transcript.jsonl");
   if (withTranscript) writeFileSync(transcript, `${JSON.stringify({
@@ -166,17 +166,32 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     expect(existsSync(join(marker.outputDir, "restore-instructions.md"))).toBe(true);
   });
 
+  it("a sub-agent's compaction (input has agent_id) writes no packet and leaves the seat's marker as it was", () => {
+    expect(runHook(openrigHome).status).toBe(0);
+    const pending = join(openrigHome, "compaction", "restore-pending");
+    const marker = readFileSync(pendingMarker(openrigHome), "utf8");
+    const files = readdirSync(pending);
+    const packets = readdirSync(join(tmpDir, "packets"));
+
+    const { stdout, status } = runHook(openrigHome, true, {}, HOOK_SCRIPT, 0, { agent_id: "agent-1" });
+    expect(status).toBe(0);
+    expect(stdout).toBe("");
+    expect(readdirSync(join(tmpDir, "packets"))).toEqual(packets);
+    expect(readdirSync(pending)).toEqual(files);
+    expect(readFileSync(pendingMarker(openrigHome), "utf8")).toBe(marker);
+  });
+
   // A seat's packet location, from its launch: no explicit root, the launch project as a seat has it.
   function seatEnv(project: string | undefined, granted: string | undefined): NodeJS.ProcessEnv {
     return { OPENRIG_COMPACTION_OUT_ROOT: undefined, OPENRIG_COMPACTION_PACKET_ROOT: granted,
       OPENRIG_SEAT_PROJECT_DIR: project, CLAUDE_PROJECT_DIR: project };
   }
 
-  it("a seat whose launch grants the OpenRig home's packet folder gets its packet there, owner-only, and the hook names it", () => {
-    const packets = join(openrigHome, "run", "compaction-restore");
+  it("even an older launch's internal packet variable leaves new packets in the launch project, owner-only", () => {
     const project = join(tmpDir, "project");
+    const packets = join(project, ".openrig", "compaction", "packets");
     mkdirSync(project);
-    const { stdout, status } = runHook(openrigHome, true, seatEnv(project, packets));
+    const { stdout, status } = runHook(openrigHome, true, seatEnv(project, join(openrigHome, "run", "compaction-restore")));
     expect(status).toBe(0);
     const markerPath = pendingMarker(openrigHome);
     const marker = JSON.parse(readFileSync(markerPath, "utf8"));
@@ -184,7 +199,7 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     expect(existsSync(join(marker.outputDir, "restore-instructions.md"))).toBe(true);
     expect(statSync(packets).mode & 0o777).toBe(0o700);
     expect(statSync(marker.outputDir).mode & 0o777).toBe(0o700);
-    expect(existsSync(join(project, ".openrig"))).toBe(false);
+    expect(existsSync(join(openrigHome, "run", "compaction-restore"))).toBe(false);
     const message = JSON.parse(stdout).systemMessage as string;
     expect(message).toContain(`it writes under ${packets}`);
     expect(message).not.toContain("/tmp/claude-compaction-restore");

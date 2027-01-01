@@ -21,6 +21,9 @@ import { renderCaughtTransportError } from "../cli-error.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
+import { DaemonGuardError } from "../daemon-reachability.js";
+import { statusGuardCode } from "../daemon-lifecycle.js";
+import { renderDaemonGuardError } from "../cli-error.js";
 
 const KNOWN_SPEC_KINDS = ["rig", "agent", "workflow"] as const;
 const ROOT_SPEC_FILES = ["rig.yaml", "rig.yml", "agent.yaml", "agent.yml"];
@@ -376,7 +379,7 @@ Examples:
     const status = await getDaemonStatus(deps.lifecycleDeps);
     if (!daemonMayAnswer(status)) {
       // B8-1b: epistemic-matched language via the one helper (down ≠ busy).
-      const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
+      throw new DaemonGuardError(statusGuardMessage(status), statusGuardCode(status));
     }
     return deps.clientFactory(getDaemonUrl(status));
   }
@@ -421,7 +424,7 @@ Examples:
           console.log(`${e.name.padEnd(24)} ${e.kind.padEnd(8)} ${e.version.padEnd(8)} ${e.sourceType.padEnd(12)} ${e.sourcePath}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -450,7 +453,7 @@ Examples:
         console.log(`Path:     ${entry.sourcePath}`);
         console.log(`ID:       ${entry.id}`);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -492,7 +495,7 @@ Examples:
         }
         if (teamChoice) console.log(`  Next: ${teamChoice}`);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });

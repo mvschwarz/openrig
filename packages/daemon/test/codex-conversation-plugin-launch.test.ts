@@ -5,6 +5,8 @@ import { describe, expect, it, vi } from "vitest";
 import { mockShellCommand } from "./helpers/shell-command-mock.js";
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
+import { compileRoleMcp, type RoleMcpReader } from "../src/domain/role-mcp.js";
+import { parse } from "smol-toml";
 import {
   CODEX_CONVERSATION_PLUGIN_OFF, codexConversationPluginPlan, codexHonoursPluginOverride, type CodexVisibleLayer,
 } from "../src/domain/codex-core-plugin-install.js";
@@ -122,6 +124,46 @@ describe("what a managed launch does about the conversation plugin", () => {
 });
 
 describe("a managed Codex launch leaves the conversation plugin out", () => {
+  it("the first staged Codex launch uses the target role selection", async () => {
+    const entries = [{ category: "runtime_resource" as const, effectiveId: "role:target", sourceSpec: "role", sourcePath: "/fixture",
+      resourcePath: "tools.json", absolutePath: "/fixture/tools.json", resourceType: "mcp_servers", classification: "safe_projection" as const }];
+    const f = adapter({ "/codex-home/config.toml": CORE_ONLY }, { roleMcp: (_node, runtime, selected) => selected === entries
+      ? compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "target-fixture" } } }), resourceId: "role:target", runtime })
+      : { args: [], warnings: [] } });
+    expect(await f.codex.launchHarness(binding({ roleMcpEntries: entries }), { name: "r01-qa" })).toMatchObject({ ok: true });
+    expect(f.sent().join(" ")).toContain("target-fixture");
+  });
+
+  it.each(["fresh", "resume", "fork", "legacy", "inplace"])("role MCP overrides reach %s without changing native configuration", async mode => {
+    const proof = provenCodexResume("history-id");
+    const roleMcp: RoleMcpReader = (node, runtime) => {
+      expect(node).toBe("n1");
+      return compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "fixture-docs", env_vars: ["DOCS_TOKEN"] } } }),
+        resourceId: "role:lead", runtime });
+    };
+    const tmux = mockTmux({ getPanePid: proof.getPanePid });
+    const f = adapter({ "/codex-home/config.toml": CORE_ONLY }, { tmux, roleMcp,
+      listProcesses: proof.listProcesses, readResumeEvidence: proof.readResumeEvidence, readThreadIdByPid: () => "child-id" });
+    const before = { ...f.fsOps._store };
+    const legacy = new CodexResumeAdapter(tmux, { roleMcp, sleep: async () => {} });
+    const result = mode === "legacy"
+      ? await legacy.resume("r01-qa", "codex_id", "history-id", "/project", undefined, undefined, undefined,
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "n1")
+      : mode === "inplace"
+        ? await f.codex.buildResumeCommand(binding(), { name: "r01-qa", resumeToken: "history-id", preview: true })
+        : await f.codex.launchHarness(binding(), { name: "r01-qa",
+          ...(mode === "resume" ? { resumeToken: "history-id" } : {}),
+          ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-id", pendingIdAllowed: true } } : {}) });
+    const command = "command" in result ? result.command : f.sent().join(" ");
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+    const configs = (command.match(/'mcp_servers\.[^']+'/g) ?? []).map(text => parse(text.slice(1, -1)));
+    expect(configs).toHaveLength(1);
+    expect(Object.values(configs[0]?.mcp_servers ?? {})).toEqual([
+      { command: "fixture-docs", env_vars: ["DOCS_TOKEN"], enabled: true },
+    ]);
+    expect(f.fsOps._store).toEqual(before);
+    expect(result.warnings?.join(" ")).toContain("not verified");
+  });
   it("fresh: adds the override right after OpenRig's operational flags, and writes nothing", async () => {
     const { codex, sent, fsOps } = adapter({ "/codex-home/config.toml": NAMED });
     const result = await codex.launchHarness(binding(), { name: "dev-qa@test-rig" });

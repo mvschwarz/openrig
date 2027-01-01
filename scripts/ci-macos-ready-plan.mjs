@@ -1,10 +1,13 @@
-// Decides whether a run of the review-ready macOS workflow tests the macOS package suites, and for which head.
+// Decides whether a run of the review-ready macOS workflow tests the macOS CLI suite, and for which head.
 //
-// The two macOS package suites (daemon, cli) are required checks, but they run only for a head a maintainer has
-// approved, not for every push during review rounds. The approval is a pull_request_review event whose review
-// names the commit it approved (`review.commit_id`); the suites run only when that commit is still the pull
-// request's head. A push after the approval leaves the new head without these checks, so it can't merge until a
-// maintainer approves the new head, and readiness for one commit never applies to another.
+// The macOS CLI suite is a required check, but it runs only for a head a maintainer has approved, not for every push
+// during review rounds. The macOS daemon suite is no pull request's check: it runs on main after merges, in batches
+// (macos-daemon-main.yml), and a manual run here still tests both suites.
+//
+// The approval is a pull_request_review event whose review names the commit it approved (`review.commit_id`); the suite
+// runs only when that commit is still the pull request's head. A push after the approval leaves the new head without
+// this check, so it can't merge until a maintainer approves the new head, and readiness for one commit never applies
+// to another.
 //
 // A first-time contributor's review run is held by GitHub until a maintainer approves it, and GitHub's approval
 // endpoint refuses a review run. Their pull_request run is held too, but it can be approved. So a pull_request run
@@ -22,14 +25,13 @@
 //
 // GitHub's required checks read only the latest check suite of each workflow on a commit, and every workflow run has its
 // own suite. So any later run of this workflow on a head (a comment review, requested changes, a repeat approval) would
-// erase the required pair an approval run passed if it reported only the placeholder. Such a run therefore tests the head
+// erase the required check an approval run passed if it reported only the placeholder. Such a run therefore tests the head
 // itself whenever a maintainer's approval of that head stands, read live as a pull_request run reads it, and never reuses
 // an earlier run's pass; with no such approval there is no required result for its placeholder to replace.
 
 import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 
 export const MACOS_ENTRIES = [
-  { package: "daemon", os: "macos-latest", check: "package-tests (daemon)" },
   { package: "cli", os: "macos-latest", check: "package-tests (cli)" },
 ];
 export const MANUAL_ENTRIES = [

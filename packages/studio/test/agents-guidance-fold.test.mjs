@@ -25,7 +25,7 @@ test("a seat's skill-changed notice is a guidance update; OpenRig's own stays it
 test("the line names the seat and the agent, quietly: never a count (a team's housekeeping, not news for the person)", () => {
   assert.equal(guidanceWords("ops-agent", "workshop-lead"), "ops-agent updated workshop-lead's guidance");
   assert.ok(WEB.includes('<div class="msg other event" data-guidance=${e.guidance.length}'), "muted like an OpenRig event");
-  assert.ok(WEB.includes('<details class="orig"><summary class="sub">${guidanceWords(e.by, a.name)}'), "still opens: the lead's replies stay readable");
+  assert.ok(WEB.includes('<details class="orig"><summary class="sub">${e.instructions ? instructionsWords(a.name) : guidanceWords(e.by, a.name)}'), "still opens: the lead's replies stay readable");
 });
 
 test("the conversation folds a run from ONE seat, closed, and dates it by its newest", () => {
@@ -102,7 +102,7 @@ test("no reply folds when the person or another notice comes first, and a seat's
 });
 
 test("the fold shows the notices and the answers as they came, the answers as the lead's own rows, dated by the last answer", () => {
-  assert.ok(WEB.includes('${(e.order ?? [...e.guidance, ...(e.replies ?? [])]).map((n) => (e.guidance.includes(n) ? html`<div class="bub">${body(n)}</div>` : row(n)))}</details></div>'));
+  assert.ok(WEB.includes('${(e.order ?? [...e.guidance, ...(e.replies ?? [])]).map((n) => (e.guidance.includes(n) ? html`<div class="bub" data-mid=${typeof n.id === "string" ? n.id : nothing}>${body(n)}</div>` : row(n)))}</details></div>'));
   assert.ok(WEB.includes("e.replies?.at(-1)?.at ?? e.guidance?.at(-1)?.at"));
   const f = threadFlow(foldEntries([from("OpenRig", NEW, { at: "2026-12-07T23:17:00Z" }), said("Loaded hosted-team-changes.", "2026-12-08T00:01:00Z")], ["n", "s"]), [], new Date("2026-12-08T08:00:00Z"));
   assert.equal(f.filter((x) => x.day).length, 1, "dated once, by the answer's day");

@@ -2,13 +2,29 @@
 // honest failure. Deterministic (injected lister + clock).
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { ProcessCensus } from "../src/domain/process-census.js";
-import { readProcessTable } from "../src/domain/process-table.js";
+import { paneClaudeSessionIdArgument } from "../src/domain/model-divergence/current-generation-record.js";
+import * as processTable from "../src/domain/process-table.js";
 import { restoreProc, serveFakeProc } from "./helpers/fake-proc.js";
 
 const ROWS = [{ pid: 1, ppid: 0, command: "init" }];
 afterEach(() => { restoreProc(); });
 
 describe("ProcessCensus", () => {
+  it("finds a native Windows Claude session through the default census", async () => {
+    const id = "daaeb7b4-841b-45cb-8a33-b062e0ce8296";
+    const table = vi.spyOn(processTable, "readProcessTable").mockResolvedValueOnce([
+      { pid: 10, ppid: 1, platform: "win32", executableName: "pwsh.exe", executablePath: "C:\\bin\\pwsh.exe",
+        command: "C:\\bin\\pwsh.exe", startedAt: "2026-12-18T21:00:00Z" },
+      { pid: 20, ppid: 10, platform: "win32", executableName: "claude.exe", executablePath: "C:\\bin\\claude.exe",
+        command: `"C:\\bin\\claude.exe" --session-id ${id}`, startedAt: "2026-12-18T21:00:01Z" },
+    ]);
+    try {
+      const census = new ProcessCensus();
+      expect(await paneClaudeSessionIdArgument("seat", { getPanePid: async () => 10, listProcesses: census.cycleLister() }))
+        .toEqual({ ok: true, id });
+    } finally { table.mockRestore(); }
+  });
+
   it("coalesces concurrent callers onto ONE in-flight enumeration", async () => {
     let release!: (rows: typeof ROWS) => void;
     const list = vi.fn(() => new Promise<typeof ROWS>((r) => { release = r; }));
@@ -106,7 +122,7 @@ describe("ProcessCensus", () => {
       { pid: 10, ppid: 1, pgid: 10, tpgid: 20, name: "zsh", startedAt, command: "zsh" },
       { pid: 20, ppid: 10, pgid: 20, tpgid: 20, name: "claude", startedAt, command: "claude --session-id A" },
     ]);
-    const inFlight = readProcessTable();
+    const inFlight = processTable.readProcessTable();
     serveFakeProc([
       { pid: 10, ppid: 1, pgid: 10, tpgid: 21, name: "zsh", startedAt, command: "zsh" },
       { pid: 21, ppid: 10, pgid: 21, tpgid: 21, name: "claude", startedAt, command: "claude --session-id B" },

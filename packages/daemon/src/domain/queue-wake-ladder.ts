@@ -16,6 +16,7 @@ import { findQueueRecovery, isUntouchedGeneratedTitle, recoveryTag, withRecovery
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
 import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHandedOnRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
+import { retireRelayTask } from "./relay-retirement.js";
 import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
 import { HELD_SENDER_NOTICE_PREFIX, WITHHELD_INPUT_NOTICE_START } from "./outbox-handler.js";
@@ -64,6 +65,7 @@ import { recordSlowSyncSite, runSyncSite } from "./sync-site-wrap.js";
 
 import type Database from "better-sqlite3";
 import type { OwedNoticeCursor, QueueItem, QueueRepository } from "./queue-repository.js";
+import { queueCreatorAddress } from "./seat-address-identity.js";
 import { deriveUsageLimitPools, type UsageLimitPool } from "./provider/provider-signals.js";
 import type { FourBlockReadModel } from "./provider/provider-types.js";
 import {
@@ -516,18 +518,39 @@ export const RECOVERY_INDEX_MIN_ROWS = 4;
  * owns. From RECOVERY_INDEX_MIN_ROWS rows up, the pass shares one recovery index. getRow reads a row; the custody
  * check reads only the row's own fields, so it can skip the waiting view. */
 export function queueRecoveryOwnedAmong(db: Database.Database, qitemIds: string[], getRow: (qitemId: string) => QueueItem | null): Set<string> {
-  const owned = () => new Set(qitemIds.filter((qitemId) => queueRecoveryOwnsWake(db, getRow(qitemId))));
-  return qitemIds.length < RECOVERY_INDEX_MIN_ROWS ? owned() : withRecoveryIndex(db, owned);
+  return new Set(queueRecoveryOwnersAmong(db, qitemIds, getRow).keys());
+}
+
+/** Which part of the existing ladder owns a row's next wake: an open (or just-closed) recovery row, or the ladder's own
+ *  retry and confirmation of a failed or unconfirmed wake, with no recovery row. */
+export type QueueWakeOwner = "recovery" | "ladder";
+
+/** queueRecoveryOwnedAmong with the owner of each owned row, read in the same pass and recovery index. */
+export function queueRecoveryOwnersAmong(db: Database.Database, qitemIds: string[], getRow: (qitemId: string) => QueueItem | null): Map<string, QueueWakeOwner> {
+  const owners = () => {
+    const found = new Map<string, QueueWakeOwner>();
+    for (const qitemId of qitemIds) {
+      const owner = queueRecoveryOwnerOf(db, getRow(qitemId));
+      if (owner) found.set(qitemId, owner);
+    }
+    return found;
+  };
+  return qitemIds.length < RECOVERY_INDEX_MIN_ROWS ? owners() : withRecoveryIndex(db, owners);
 }
 
 /** Another consumer may diagnose the same parked seat, but the existing
  * delivery ladder/disposition already owns these obligations' next wake.
  * Diagnosis remains visible; only duplicate delivery is suppressed. */
 export function queueRecoveryOwnsWake(db: Database.Database, row: QueueItem | null): boolean {
-  if (!row || !["pending", "in-progress", "blocked"].includes(row.state)) return false;
+  return queueRecoveryOwnerOf(db, row) !== null;
+}
+
+/** queueRecoveryOwnsWake, saying which owner: the recovery row, or the ladder itself. */
+export function queueRecoveryOwnerOf(db: Database.Database, row: QueueItem | null): QueueWakeOwner | null {
+  if (!row || !["pending", "in-progress", "blocked"].includes(row.state)) return null;
   const recovery = findWakeRecovery(db, row.qitemId);
   if (recovery) {
-    if (["pending", "in-progress", "blocked"].includes(recovery.state)) return true;
+    if (["pending", "in-progress", "blocked"].includes(recovery.state)) return "recovery";
     // The ladder keeps a lead's closed disposition. Only the consumer's duplicate-wake
     // suppression expires, so an idle owner can receive its ordinary reminder again.
     const closed = db.prepare(`SELECT ts FROM queue_transitions WHERE qitem_id = ?
@@ -535,16 +558,16 @@ export function queueRecoveryOwnsWake(db: Database.Database, row: QueueItem | nu
       ORDER BY transition_id DESC LIMIT 1`).get(recovery.qitemId) as { ts: string } | undefined;
     const ageMs = Date.now() - Date.parse(closed?.ts ?? "");
     // Missing, invalid or future closure times cannot justify suppressing a wake.
-    return ageMs >= 0 && ageMs < resolveStuckSweepIntervalSeconds() * 1000;
+    return ageMs >= 0 && ageMs < resolveStuckSweepIntervalSeconds() * 1000 ? "recovery" : null;
   }
   const mode = unclaimedWakeMode(row);
-  if (!mode) return false;
+  if (!mode) return null;
   if (row.state === "pending" && !row.claimedAt && row.handedOffFrom) {
-    return mode === "failed" || !hasPickupEvidence(db, row);
+    return mode === "failed" || !hasPickupEvidence(db, row) ? "ladder" : null;
   }
   return row.state === "in-progress" && mode === "failed" && Boolean(db.prepare(
     "SELECT 1 FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'parked-owner wake delivery failed:%' LIMIT 1",
-  ).get(row.qitemId));
+  ).get(row.qitemId)) ? "ladder" : null;
 }
 
 /** F2 — derived suspension: the destination's post-swap grace (nodes.handover_at within
@@ -696,7 +719,7 @@ interface HeldSenderNotice { sender: string; body: string; outboxId: string | nu
  *  marked, and sent after it (sendHeldSenderNotice): a restart in between, or a send that definitely wrote nothing,
  *  leaves it owed for the next tick's owed-notice pass, never lost and never marked told. */
 function stageHeldSenderNotice(deps: WakeLadderDeps, m: { row: QueueItem; view: LadderView }, owner: string, now: Date): HeldSenderNotice | null {
-  const { row } = m, dest = row.destinationSession, sender = row.sourceSession;
+  const { row } = m, dest = row.destinationSession, sender = row.sourceSession ? queueCreatorAddress(deps.db, row) : null;
   const held = readWakeOutcome(row.lastNudgeResult);
   if (m.view.senderNoticed || held?.fact !== "held" || !sender || sender === dest || isOpenRigSender(sender)
     || /@(system|external)$/.test(sender)) return null;
@@ -839,9 +862,9 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
     // The phases run one after another, and each can be long and synchronous on a busy daemon. After a long stretch,
     // the tick lets other work run before its next phase, so one tick doesn't hold the event loop for the sum of its
     // phases. It yields only where nothing a phase derived is used later: after the prompt refusals and the sender
-    // notices. The usage-limit pools, the candidate rows, their ladders and escalations run together, as before, so a
-    // row is never parked on pools read before a wait. The scheduler starts no tick while one runs, so ticks never
-    // overlap. A quick tick doesn't yield at all.
+    // notices. The candidate loop also yields between rows (#4489, at the loop), reading again what a row's decision
+    // uses, so a row is never parked on pools read before a wait. The scheduler starts no tick while one runs, so ticks
+    // never overlap. A quick tick doesn't yield at all.
     let sinceYield = performance.now();
     const betweenPhases = async () => {
       if (performance.now() - sinceYield < WAKE_LADDER_YIELD_AFTER_MS) return;
@@ -907,9 +930,10 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
     await betweenPhases();
     let exhaustedThisTick = 0;
     const usagePoolBySeat = new Map<string, UsageLimitPool>();
-    if (deps.getProviderReadModel) {
+    const readUsagePools = async (getProviderReadModel: NonNullable<WakeLadderDeps["getProviderReadModel"]>): Promise<void> => {
+      usagePoolBySeat.clear();
       try {
-        const model = await deps.getProviderReadModel();
+        const model = await getProviderReadModel();
         const pools = deriveUsageLimitPools({
           ...model,
           now,
@@ -923,7 +947,8 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       } catch (err) {
         log(`[wake-ladder] provider signal read unavailable; preserving shipped ladder: ${err instanceof Error ? err.message : String(err)}`);
       }
-    }
+    };
+    if (deps.getProviderReadModel) await readUsagePools(deps.getProviderReadModel);
     mark("usage_pools");
     const blockerByPool = new Map<string, QueueItem>();
 
@@ -966,6 +991,8 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
        *  aggregate REFRESH is detection-gated only (the S02 shape — F3). */
       due: boolean;
       suspended: string | null;
+      /** How many times the loop had yielded when this member's row was read (#4489, below). */
+      readAtYield: number;
     }
     mark("candidate_reads");
     /** Escalation-phase members grouped per destination (F3 aggregation). */
@@ -989,8 +1016,31 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       return windowBudget.get(dest)!;
     };
 
+    // #4489: the candidate loop is one long synchronous stretch when thousands of rows are owed to one seat (about 1.5 s
+    // for 2,600 rows on a warm test database, after the per-row reads were made cheap), so it yields once a stretch passes
+    // WAKE_LADDER_YIELD_AFTER_MS, before reading its next row. Each row is read as it is after the yield. The attempt
+    // budget per destination carries across, read once and counted on by the tick, as across its wakes before: the ticks
+    // never overlap, and a seat's idle retry of a draft-held wake (QueueRepository) also writes attempt markers, which the
+    // next tick counts. The usage-limit pools are read again after a yield while any seat is in one, so a row is never
+    // parked on pools read before a wait; with none, or when that read fails (as a failed first read does), a seat
+    // limited meanwhile is woken as at a tick's start, and its wake's result says so. A member gathered for escalation
+    // before a yield is checked again before it's used: its row, and its seat's post-swap grace.
+    let ladderYields = 0;
     for (const { qitem_id } of [...batonRows, ...parkedOwnerFailureRows]) {
-      const row = deps.queueRepo.getById(qitem_id);
+      if (performance.now() - sinceYield >= WAKE_LADDER_YIELD_AFTER_MS) {
+        mark("ladders");
+        await yieldToLoop(0);
+        mark();
+        ladderYields += 1;
+        if (usagePoolBySeat.size > 0 && deps.getProviderReadModel) {
+          await readUsagePools(deps.getProviderReadModel);
+          blockerByPool.clear();
+        }
+        sinceYield = performance.now();
+      }
+      // The ladder reads the row's own fields, never its waiting view, and that view costs a per-destination attempt
+      // read for each row: with thousands of rows owed to one seat, a tick spent most of its time building views it threw away.
+      const row = deps.queueRepo.getById(qitem_id, { waiting: false });
       if (!row || deliveryHeld(deps.queueRepo, row) || recoversEscalationNotice(deps, row)) continue;
       // #48: a created row is here only for its held escalation, so anything else, and correspondence or a decision for a
       // person (as in the stuck sweep), keeps its own path before any park or wake.
@@ -1143,13 +1193,15 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       }
       const dest = row.destinationSession;
       if (!escalating.has(dest)) escalating.set(dest, []);
-      escalating.get(dest)!.push({ row, view, mode, reason, due, suspended });
+      escalating.get(dest)!.push({ row, view, mode, reason, due, suspended, readAtYield: ladderYields });
     }
 
     mark("ladders");
     // F3 — per-destination aggregation: ONE escalation carrying the row list, refreshed
     // not duplicated (the S02 idempotency shape), and rung markers on every member baton.
-    for (const [dest, members] of escalating) {
+    for (const [dest, gathered] of escalating) {
+      const members = unchangedSinceRead(deps.db, gathered, ladderYields);
+      if (members.length === 0) continue;
       if (members.some(m => deliveryHeld(deps.queueRepo, m.row))) continue;
       const orch = openEscalationOwner(deps, escalationDedupTag(dest)) ?? resolveOrch(dest);
       const route = !deps.resolveOrchestrator
@@ -1161,6 +1213,12 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
       // live escalation group refreshes its one open row every pass, no wake attached.
       await refreshEscalationRowIfExists(deps, dest, members);
       if (members.some(m => deliveryHeld(deps.queueRepo, m.row))) continue;
+      // #4489: a member read before the loop's latest yield had its seat's suspension (a swap's grace) read then too: a
+      // handover since then must hold its escalation, so read it once more for the destination.
+      if (members.some((m) => m.readAtYield < ladderYields)) {
+        const suspendedNow = suspensionReason(deps.db, dest, graceS, now, current());
+        for (const m of members) if (m.readAtYield < ladderYields) m.suspended = m.due ? suspendedNow : null;
+      }
 
       const actionable = members.filter((m) => m.due && !m.suspended);
       const needsOrchRung = actionable.filter((m) => !m.view.orchRung);
@@ -1283,7 +1341,10 @@ export function classifyPromptAfterRefusal(
   refusedAt: string,
 ): "blocked" | "clear" | "unknown" {
   if (!state || state.activity === "unknown") return "unknown";
-  if (state.needsInput.count > 0) return "blocked";
+  // The seat's own report alone (Claude's `waiting`: a dialog, or a permission prompt) doesn't hold a wake as blocked: it can
+  // outlive a closed settings panel, since closing one fires no hook. It isn't a clear either, so the caller reads the stored
+  // hook next, which still holds a prompt that waits on a person, and says unknown when nothing shows one.
+  if (state.needsInput.count > 0) return state.needsInputEvidence?.rung === "self-report" ? "unknown" : "blocked";
   const evidence = state.needsInputEvidence;
   if (!evidence) return "unknown";
   return Date.parse(evidence.observedAt) > Date.parse(refusedAt) ? "clear" : "unknown";
@@ -1461,6 +1522,85 @@ const PROMPT_RETIRED_NOTE = "prompt escalation retired: the seat's prompt read c
  * A transition, not the resolution: a fallback route may already hold that field's text. */
 const PROMPT_CLEARED_NOTE = "prompt escalation: the seat's prompt read clear";
 const PROMPT_NEW_NOTE = "prompt escalation: a new permission prompt joined this alert";
+
+/** The permission prompts a prompt alert carries, read from its permission-hook episode tags: each one's seat occupant
+ *  (hook generation) and, when it was read, when the prompt started. None for any other row. */
+function permissionPromptsOf(tags: readonly unknown[] | null | undefined): Array<{ occupant: string; start?: string }> {
+  if (!Array.isArray(tags) || !tags.includes(PROMPT_ALERT_TAG)) return [];
+  const dest = promptAlertDestination(tags);
+  if (!dest) return [];
+  const prefix = `${PROMPT_EPISODE_TAG}${dest}|permission-hook:`;
+  const prompts: Array<{ occupant: string; start?: string }> = [];
+  for (const tag of tags) {
+    if (typeof tag !== "string" || !tag.startsWith(prefix)) continue;
+    // `<occupant>[|prompt:<start>]|after:<alert id or start>`: the occupant is what's left once the end is cut off.
+    let rest = tag.slice(prefix.length);
+    const after = rest.lastIndexOf("|after:");
+    if (after >= 0) rest = rest.slice(0, after);
+    const prompt = rest.lastIndexOf("|prompt:");
+    const start = prompt >= 0 ? rest.slice(prompt + "|prompt:".length) : undefined;
+    if (prompt >= 0) rest = rest.slice(0, prompt);
+    if (rest) prompts.push({ occupant: rest, ...(start ? { start } : {}) });
+  }
+  return prompts;
+}
+
+/** The seat occupants (hook generations) whose permission prompts a prompt alert carries, read from its permission-hook
+ *  episode tags; none for any other row. A person's permission-alert delay (#5234) applies only to an alert with some. */
+export function permissionPromptOccupants(tags: readonly unknown[] | null | undefined): string[] {
+  return [...new Set(permissionPromptsOf(tags).map(p => p.occupant))];
+}
+
+/** Where a person's delay before a permission-prompt alert posts (#5234) stands, from what this ladder recorded on the
+ *  alert after the delay began, and the seat as it reads now:
+ *  - "answered": the ladder read the seat's prompt clear (its clear marker or its retirement), no new prompt joined the
+ *    alert after that (by a new-prompt note, or by a prompt start the alert records from after the clear), the alert is
+ *    closed, and every prompt it carries is one of the occupants the delay began for.
+ *  - "confirming": the delay has ended, the seat reads clear now for one of those occupants, and the ladder's next pass
+ *    can still record it: the alert is open and no owner holds it (the ladder retires it), or it's closed and carries no
+ *    clear marker yet (an agent answered the prompt and closed the alert first; the ladder marks a closed alert once, so
+ *    one that has a marker gets no other). The deferral waits for that record, for at most `confirmMs` past the end.
+ *  - "owed": anything else, including a different occupant, a prompt still waiting, and a row or seat that can't be read.
+ *    Once the delay ends, the post goes out.
+ *  Claims, wakes and other notes on the alert change none of this, and nothing here moves the delay's end. */
+export function permissionAlertDelayState(
+  queueRepo: Pick<QueueRepository, "getById" | "transitionLog" | "readPermissionPrompts">,
+  check: { qitemId: string; jobId: string; occupants: readonly string[]; overdueMs: number },
+  confirmMs: number,
+): "answered" | "confirming" | "owed" {
+  try {
+    const row = queueRepo.getById(check.qitemId);
+    if (!row) return "owed";
+    const transitions = queueRepo.transitionLog.listForQitem(check.qitemId);
+    const armed = transitions.findIndex(t => (t.transitionNote ?? "").startsWith(`delivery-deferral-armed job_id=${check.jobId} `));
+    if (armed < 0) return "owed";
+    const prompts = permissionPromptsOf(row.tags);
+    // A prompt of another occupant joined the alert: a clear the ladder read for it says nothing of this delay's prompts.
+    if (prompts.some(prompt => !check.occupants.includes(prompt.occupant))) return "owed";
+    let cleared = false;
+    let clearedAt = Number.NaN;
+    for (const t of transitions.slice(armed + 1)) {
+      const note = t.transitionNote ?? "";
+      if ((t.actorSession === LADDER_ACTOR && note === PROMPT_CLEARED_NOTE)
+        || (t.actorSession === row.sourceSession && note === PROMPT_RETIRED_NOTE)) { cleared = true; clearedAt = Date.parse(t.ts); }
+      else if (t.actorSession === LADDER_ACTOR && note.startsWith(PROMPT_NEW_NOTE)) cleared = false;
+    }
+    // A prompt that started after that clear isn't the one the ladder read clear. An owner-held alert first keyed by its
+    // occupant alone takes its first readable prompt start with no new-prompt note (runWakeLadderTick), so the start the
+    // alert records is the only sign of a later prompt there. A start that can't be read as a time isn't shown covered.
+    if (cleared && prompts.some(prompt => prompt.start !== undefined && !(Date.parse(prompt.start) <= clearedAt))) cleared = false;
+    const closed = !["pending", "in-progress", "blocked"].includes(row.state);
+    if (cleared && closed) return "answered";
+    if (check.overdueMs < 0 || check.overdueMs >= confirmMs || row.state === "blocked"
+      || (closed && transitions.some(t => t.actorSession === LADDER_ACTOR && t.transitionNote === PROMPT_CLEARED_NOTE))) return "owed";
+    const dest = promptAlertDestination(row.tags);
+    if (!dest) return "owed";
+    const current = queueRepo.readPermissionPrompts(dest).find(o => o.destination === dest);
+    return current?.state === "clear" && check.occupants.includes(current.episode) ? "confirming" : "owed";
+  } catch {
+    return "owed";
+  }
+}
 /** Rows whose tag text could hold the prompt alert tag: valid JSON stores a string verbatim or with backslash
  * escapes, so this superset (LIKE also ignores case) loses no row the exact json_each test below accepts. It only
  * spares JSON parsing of the rows that cannot match. The alert tag holds no LIKE wildcard. */
@@ -1516,6 +1656,26 @@ export const PROMPT_REFUSAL_CANDIDATES_SQL = `WITH scored AS MATERIALIZED (
 
 /** A tick that has run this long since it last yielded lets other work run before its next phase. */
 export const WAKE_LADDER_YIELD_AFTER_MS = 50;
+
+/** #4489: the escalation members whose rows are as the candidate loop read them. A member read before the loop's latest
+ *  yield is kept only while its row's state, claim, wake result, destination and update time are unchanged; any change
+ *  leaves it to the next tick, which reads it afresh. One read for all of a destination's members. */
+function unchangedSinceRead<M extends { row: QueueItem; readAtYield: number }>(db: Database.Database, members: M[], yields: number): M[] {
+  const earlier = members.filter((m) => m.readAtYield < yields);
+  if (earlier.length === 0) return members;
+  const live = new Map((db.prepare(`SELECT qitem_id, state, claimed_at, last_nudge_result, last_nudge_attempt, destination_session, ts_updated
+      FROM queue_items WHERE qitem_id IN (SELECT value FROM json_each(?))`)
+    .all(JSON.stringify(earlier.map((m) => m.row.qitemId))) as Array<{ qitem_id: string; state: string; claimed_at: string | null;
+      last_nudge_result: string | null; last_nudge_attempt: string | null; destination_session: string; ts_updated: string }>)
+    .map((r) => [r.qitem_id, r]));
+  return members.filter((m) => {
+    if (m.readAtYield >= yields) return true;
+    const r = live.get(m.row.qitemId);
+    return !!r && r.state === m.row.state && (r.claimed_at ?? null) === (m.row.claimedAt ?? null)
+      && (r.last_nudge_result ?? null) === (m.row.lastNudgeResult ?? null) && (r.last_nudge_attempt ?? null) === (m.row.lastNudgeAttempt ?? null)
+      && r.destination_session === m.row.destinationSession && r.ts_updated === m.row.tsUpdated;
+  });
+}
 
 /** Names a tick's phases in the slow-operation log. Each mark records the time since the previous one (or since the
  *  clock started) as `queue.wake_ladder.tick.<phase>`, only when it reaches the recorder's slow threshold, as a sync site
@@ -2352,11 +2512,7 @@ async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: strin
       // The current prompt's own relay stays: a repeat after an interrupted tick reuses it.
       if (keepOccurrence && key.endsWith(`|${keepOccurrence}`)) continue;
       const note = `${RETURN_ROUTE_NOTE_PREFIX}superseded: ${why}, so don't send an answer for that prompt. A new prompt gets a new task.`;
-      if (deps.queueRepo.listTransitions(qitem_id).some(t => t.transitionNote === note)) continue;
-      if (relay.state === "pending") {
-        await deps.queueRepo.update({ qitemId: qitem_id, actorSession: relay.sourceSession, state: "done", closureReason: "canceled",
-          closureTarget: "prompt-cleared", transitionNote: note });
-      } else appendDisposition(deps.queueRepo, relay, note);
+      retireRelayTask(deps.queueRepo, relay, note, { closureReason: "canceled", closureTarget: "prompt-cleared" }, LADDER_ACTOR);
     } catch (err) {
       (deps.log ?? console.error)(`[wake-ladder] relay ${qitem_id} not superseded: ${err instanceof Error ? err.message : String(err)}`);
     }

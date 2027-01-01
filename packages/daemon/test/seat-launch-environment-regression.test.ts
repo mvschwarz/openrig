@@ -9,6 +9,7 @@ import { shellQuote } from "../src/adapters/shell-quote.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { codexDaemonSupportProbe } from "../src/domain/codex-daemon-support.js";
 import { probeCodexVersion } from "../src/domain/codex-version.js";
+import { pointSeatRigLinks } from "../src/domain/seat-rig-links.js";
 
 const exec = promisify(execFile), roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -114,6 +115,26 @@ it("B: a reused link remains rig-only; unexpected contents are preserved and fal
   expect(await f.launch.command("seat@rig", "claude")).toBe("claude");
   expect(readdirSync(path.dirname(rig)).sort()).toEqual(["node", "rig"]);
   expect(readlinkSync(rig)).toBe(realpathSync(f.cli)); expect(f.warn).toHaveBeenCalledTimes(1);
+});
+
+it("B: a launch points its own folder's link back to its CLI when OpenRig pointed it at another one", async () => {
+  const f = fixture(), command = "/bin/sh -c 'command -v rig'";
+  const rig = (await f.run(await f.launch.command("seat@rig", command))).stdout.trim();
+  // A later install's daemon pointed this home's links at its own CLI; this install runs again (a rollback, say).
+  const later = path.join(f.root, "later-cli"); f.exe(later, "#!/bin/sh\nprintf later-rig\\n\n");
+  pointSeatRigLinks(f.env.OPENRIG_HOME, realpathSync(later));
+  expect(readlinkSync(rig)).toBe(realpathSync(later));
+  expect((await f.run(await f.launch.command("seat@rig", command))).stdout.trim()).toBe(rig);
+  expect(readlinkSync(rig)).toBe(realpathSync(f.cli)); expect(readdirSync(path.dirname(rig))).toEqual(["rig"]);
+  expect(f.warn).not.toHaveBeenCalled();
+});
+it("B: a link something else changed is left as it is and the launch falls back", async () => {
+  const f = fixture(), command = "/bin/sh -c 'command -v rig'";
+  const rig = (await f.run(await f.launch.command("seat@rig", command))).stdout.trim();
+  const mine = path.join(f.root, "my-rig"); f.exe(mine, "#!/bin/sh\nexit 0\n");
+  rmSync(rig); symlinkSync(mine, rig);
+  expect(await f.launch.command("seat@rig", "claude")).toBe("claude");
+  expect(readlinkSync(rig)).toBe(mine); expect(f.warn).toHaveBeenCalledTimes(1);
 });
 
 it("export helper resolves executable from cwd when PATH has empty segments", () => {
@@ -250,7 +271,7 @@ it("Codex env-bash keeps the previous non-isolated command and logs its safe rea
   const f = fixture();
   f.exe(path.join(f.shared, "codex"), "#!/usr/bin/env bash\nprintf synthetic-body-secret\n");
   const previous = "codex --no-daemon resume 'old'";
-  expect(await f.launch.command("seat@rig", previous, { codexCwd: f.cwd, runtime: "codex" })).toBe(`env PATH=${shellQuote(f.env.PATH)} ${previous}`);
+  expect(await f.launch.command("seat@rig", previous, { codexCwd: f.cwd, runtime: "codex" })).toBe(`env PATH=${shellQuote(f.env.PATH)} OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=0 ${previous}`);
   expect(f.warn).toHaveBeenCalledExactlyOnceWith(`[seat launch] Environment correction unavailable; using the previous launch command. ${ENV_BASH_REASON}`);
 });
 
@@ -260,7 +281,7 @@ it("legacy Codex env-bash correction warns with the safe reason while retaining 
   const command = await f.launch.command("seat@rig", "codex --no-daemon resume 'old'", {
     codexCwd: f.cwd, runtime: "codex", accountHome, startOnFailedCorrection: warning,
   });
-  expect(command).toContain(`PATH=${shellQuote(f.env.PATH)} CODEX_HOME=${shellQuote(accountHome)} codex --no-daemon resume 'old'`);
+  expect(command).toContain(`PATH=${shellQuote(f.env.PATH)} CODEX_HOME=${shellQuote(accountHome)} OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=0 codex --no-daemon resume 'old'`);
   expect(command).toContain("-u OPENAI_API_KEY ");
   expect(warning).toHaveBeenCalledTimes(1);
   expect(warning.mock.calls[0]![0]).toContain(`(${ENV_BASH_REASON})`);

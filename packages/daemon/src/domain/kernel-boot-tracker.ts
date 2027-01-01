@@ -75,8 +75,10 @@ export interface KernelBootStatus {
   /** Present when the boot started a runtime whose sign-in check couldn't decide: why it wasn't confirmed. The seats
    *  themselves show whether they're signed in. */
   signInUnconfirmed?: string;
-  /** Present when this home's seats run on a tmux server of its own because the home chose it itself at its first kernel
-   *  boot (another home's seats were on the server it would have inherited): why, and how to undo it. */
+  /** Present when there's something to say about this home's tmux server: it runs its seats on a server of its own, chosen
+   *  by itself at its first kernel boot (another home's seats were on the server it would have inherited), or it kept a
+   *  server its seats still run on instead of the one it was started for; and seats this start found aren't on it. Why,
+   *  and what to do. */
   tmuxServerNote?: string;
 }
 
@@ -93,7 +95,7 @@ export interface KernelBootTrackerDeps {
   /** Where the boot's outcome is logged (the daemon log): a boot that fails, or doesn't reach ready in time, says so
    *  there, with its detail. The line at startup only ever reads booting, since the boot runs in the background. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
-  /** Why this home's seats run on a tmux server of its own, when the home chose it itself at its first kernel boot. */
+  /** What's to say about this home's tmux server (KernelBootStatus.tmuxServerNote). */
   tmuxServerNote?: string;
 }
 
