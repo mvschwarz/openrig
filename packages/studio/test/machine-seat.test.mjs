@@ -442,6 +442,8 @@ test("a paired agent's refresh: a sleep or a limit the fresh read leaves out is 
   assert.equal(a.state, "running"); assert.equal("sleep" in a, false, "woken: no sleep kept"); assert.equal("usageLimit" in a, false);
   takeFresh(a, { seat: "s@r", state: "exited", sleep: { state: "wake_failed" } });
   assert.deepEqual(a.sleep, { state: "wake_failed" }, "a fresh sleep is kept");
+});
+
 // A paired agent's read that never reached this Studio (status 0, a restart to add an
 // app) or that a gateway answered for (unreached) says so, as a local agent's does, so the Conversation's line stays blank under the band.
 test("pairedConversationApi read: a no-answer or an unreached answer is forwarded as one; another failure keeps its words only", async () => {
