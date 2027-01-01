@@ -35,6 +35,7 @@ import {
   defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, type LastRestart, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory, whileRestartInFlight,
   type InPlaceRestartTmux, type ProcessFacts,
 } from "./seat-restart-in-place.js";
+import { clearKeepAliveHeld } from "./rig-repository.js";
 import { launchedRigRecord } from "./seat-rig-cli.js";
 import { readProcessTableCensusNow } from "./process-table.js";
 
@@ -1259,7 +1260,11 @@ export class ClaudeInPlaceRestart {
 
   private persist(event: RigEvent): void {
     let persisted: PersistedEvent | null = null;
-    this.deps.db.transaction(() => { persisted = this.deps.eventBus.persistWithinTransaction(event); })();
+    this.deps.db.transaction(() => {
+      persisted = this.deps.eventBus.persistWithinTransaction(event);
+      // #5069: a restart whose replacement was seen running is the seat's next launch.
+      if (event.type === RESTART_FINISHED && event.outcome === "restarted") clearKeepAliveHeld(this.deps.db, event.nodeId);
+    })();
     if (persisted) this.deps.eventBus.notifySubscribers(persisted);
   }
 }

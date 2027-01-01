@@ -20,7 +20,7 @@ import type Database from "better-sqlite3";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.js";
-import type { RigRepository } from "./rig-repository.js";
+import { keepAliveWaitsForLaunch, type RigRepository } from "./rig-repository.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import { resolvePersistedRestorePosture } from "./permission-policy/persisted-restore-posture.js";
 import { claudeResumeRotation, SessionAddressConflict, type SessionRegistry } from "./session-registry.js";
@@ -958,7 +958,8 @@ export class RestoreOrchestrator {
     if (!guard.ownsLifecycle(nodeId)) {
       return guard.lifecycle([nodeId], () => this.retireFailedCodexStartup(rigId, nodeId, sessionId, shouldContinue));
     }
-    const current = () => this.db.prepare(`SELECT s.id, s.session_name AS name, b.tmux_pane AS pane
+    // #5069: nothing is current for a seat whose keep_alive counts only from its next launch.
+    const current = () => keepAliveWaitsForLaunch(this.db, nodeId) ? undefined : this.db.prepare(`SELECT s.id, s.session_name AS name, b.tmux_pane AS pane
       FROM nodes n JOIN sessions s ON s.node_id = n.id JOIN bindings b ON b.node_id = n.id
       WHERE n.id = ? AND n.rig_id = ? AND n.runtime = 'codex' AND n.keep_alive = 1
         AND s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY created_at DESC, id DESC LIMIT 1)
@@ -1418,6 +1419,7 @@ export class RestoreOrchestrator {
     const declared = (this.db.prepare("SELECT keep_alive FROM nodes WHERE id = ?").get(nodeId) as { keep_alive: number } | undefined)
       ?.keep_alive === 1;
     if (!declared) return `'${logicalId}' no longer declares keep_alive; it wasn't relaunched.`;
+    if (keepAliveWaitsForLaunch(this.db, nodeId)) return `'${logicalId}' has keep_alive from its next launch; it wasn't relaunched.`;
     const latest = this.db.prepare(
       "SELECT intentionally_stopped AS flag FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
     ).get(nodeId) as { flag: number } | undefined;

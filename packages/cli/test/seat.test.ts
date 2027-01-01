@@ -138,6 +138,37 @@ describe("seat typing guard commands", () => {
       .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
     expect(human.logs.filter((l) => l.startsWith("Origin:"))).toEqual(line ? [line] : []);
   });
+  const down = "seat was stopped intentionally by 'dev-lead@seat-rig' (done for today)";
+  const cold = (fields: Record<string, unknown>) => ({ member: null, pod: null, on: false, eligible: false, reason: "x", ...fields });
+  it.each([
+    { name: "on and held back", autoStart: { keepAlive: false, coldStart: cold({ member: true, on: true, reason: down }) },
+      lines: ["Keep alive: off", `Cold start: on, but queued work won't start it now: ${down}`] },
+    { name: "on and eligible", autoStart: { keepAlive: true, coldStart: cold({ member: true, on: true, eligible: true, reason: null }) },
+      lines: ["Keep alive: on", "Cold start: on; queued work starts this seat"] },
+    { name: "off", autoStart: { keepAlive: false, coldStart: cold({}) }, lines: ["Keep alive: off", "Cold start: off"] },
+    { name: "off under a pod that has it on", autoStart: { keepAlive: false, coldStart: cold({ member: false, pod: true }) },
+      lines: ["Keep alive: off", "Cold start: off for this seat; its pod has it on"] },
+    { name: "asleep", autoStart: { keepAlive: false, coldStart: cold({ eligible: true, reason: "asleep; queued work wakes it whatever cold_start says" }) },
+      lines: ["Keep alive: off", "Cold start: off; asleep, and queued work wakes it either way"] },
+    { name: "unreadable", autoStart: { keepAlive: false, coldStart: { state: "unknown", error: "the recipe can't be read" } },
+      lines: ["Keep alive: off", "Cold start: unknown (the recipe can't be read)"] },
+    { name: "off on the seat, with no pod value", autoStart: { keepAlive: false, coldStart: cold({ member: false }) },
+      lines: ["Keep alive: off", "Cold start: off"] },
+    { name: "asleep with it on", autoStart: { keepAlive: false, coldStart: cold({ member: true, on: true, eligible: true, reason: "asleep" }) },
+      lines: ["Keep alive: off", "Cold start: on; asleep, and queued work wakes it either way"] },
+    { name: "keep_alive unreadable", autoStart: { keepAlive: { state: "unknown", error: "no column" }, coldStart: cold({}) },
+      lines: ["Keep alive: unknown (no column)", "Cold start: off"] },
+    { name: "on, from the next launch", autoStart: { keepAlive: true, keepAliveFromNextLaunch: true, coldStart: cold({}) },
+      lines: ["Keep alive: on, from the seat's next launch", "Cold start: off"] },
+    // A daemon that predates autoStart.
+    { name: "not sent", autoStart: undefined, lines: [] },
+  ])("#5069: seat status prints keep_alive and cold_start ($name)", async ({ autoStart, lines }) => {
+    const human = await captureLogs(() => makeCommand(makeDeps({ status: 200, data: { ...STATUS, autoStart } }, []))
+      .parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]).then(() => undefined));
+    expect(human.exitCode).toBeUndefined();
+    expect(human.logs.filter((l) => /^(Keep alive|Cold start):/.test(l))).toEqual(lines);
+    if (lines.length) expect(human.logs.indexOf(lines[0]!)).toBe(human.logs.indexOf("Startup: ready") + 1);
+  });
   it("shows body-free current and historical native recovery evidence in human and JSON seat status", async () => {
     const nativeInput = { input: true, wake: true, cancel: false, target: null,
       unresolved: [{ requestId: "uncertain", runId: "old", inCurrentRun: false, kind: "cancel", stage: "completed", outcome: "requested", destination: "dev@rig" }],

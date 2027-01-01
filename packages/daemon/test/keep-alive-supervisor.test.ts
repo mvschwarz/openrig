@@ -961,9 +961,17 @@ describe("KeepAliveSupervisor (#2940)", () => {
     deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), launchHarness: vi.fn(async () => ({ ok: true as const })),
     checkReady: vi.fn(async () => ({ ready: true })),
   });
+  /** What `rig seat set-auto-start --keep-alive false`, then `true`, leaves behind. */
+  const holdBack = () => {
+    rigRepo.setNodeKeepAlive(nodeId, false);
+    rigRepo.setNodeKeepAlive(nodeId, true);
+    rigRepo.holdKeepAliveUntilNextLaunch(nodeId);
+  };
+
   const ownShells = () => sessionRegistry.getSessionsForRig(rigId).filter((s) => s.nodeId === nodeId && s.id !== fallenId);
 
-  it.each(["timeout", "earlier timeout", "unrelated output", "another job", "job starts before stop", "stop requested"] as const)(
+  it.each(["timeout", "earlier timeout", "unrelated output", "another job", "job starts before stop", "stop requested",
+    "held back before retiring", "held back before stop"] as const)(
     "after a Codex startup failure, keep-alive only retries the current proven empty shell (%s)", async (kind) => {
       const name = "dev-driver@r01";
       const command = "/bin/sh '/scratch/staged-launch'";
@@ -980,6 +988,7 @@ describe("KeepAliveSupervisor (#2940)", () => {
       const stopSession = vi.fn(() => probes.set(name, "absent"));
       const kill = vi.fn(async (_target: string, beforeEffect: () => Promise<void>) => {
         if (jobStartsBeforeStop) hasChildProcess = true;
+        if (kind === "held back before stop") holdBack();
         try {
           await beforeEffect();
         } catch (error) {
@@ -1013,14 +1022,18 @@ describe("KeepAliveSupervisor (#2940)", () => {
         if (kind === "stop requested") sessionRegistry.markIntentionallyStopped(attempt.id);
         return { ...result, launched: [{ nodeId, logicalId: "dev.driver", status: "attention_required", error }] };
       });
-      const retire = vi.fn((...args: Parameters<RestoreOrchestrator["retireFailedCodexStartup"]>) =>
-        orchestrator.retireFailedCodexStartup(...args));
+      const retire = vi.fn((...args: Parameters<RestoreOrchestrator["retireFailedCodexStartup"]>) => {
+        // The value is turned off and on again after the tick passed its own check.
+        if (kind === "held back before retiring") holdBack();
+        return orchestrator.retireFailedCodexStartup(...args);
+      });
       const keep = supervisor(launch, { restoreOrchestrator: { launchSingleNode: launch, retireFailedCodexStartup: retire } });
       await keep.runTickNow();
       expect(kill).not.toHaveBeenCalled();
       nowMs += BACKOFF - 1;
       await keep.runTickNow();
-      expect(kill).toHaveBeenCalledTimes(expectedRetry || jobStartsBeforeStop ? 1 : 0);
+      expect(kill).toHaveBeenCalledTimes(expectedRetry || jobStartsBeforeStop || kind === "held back before stop" ? 1 : 0);
+      if (kind === "held back before retiring") expect(retire).toHaveResolvedWith(false);
       expect(stopSession).toHaveBeenCalledTimes(expectedRetry ? 1 : 0);
       if (jobStartsBeforeStop) {
         expect(refusal).toHaveBeenCalledExactlyOnceWith(new Error("Codex startup shell changed before keep-alive could retire it"));
@@ -1097,6 +1110,47 @@ describe("KeepAliveSupervisor (#2940)", () => {
       try { native("kill-server"); } catch { /* The sole fixture pane may already be gone. */ }
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("a relaunch already past the supervisor's check starts nothing once the value is held back (#5069)", async () => {
+    const { launch } = realOrchestrator(async () => ({ ok: true }));
+    const harness = readyHarness();
+    const results: NarrowLaunchResult[] = [];
+    const late = vi.fn(async (...args: Parameters<typeof launch>) => {
+      holdBack();
+      const result = await launch(...args);
+      results.push(result);
+      return result;
+    });
+
+    await supervisor(late, { adapters: { "claude-code": harness } as never }).runTickNow();
+
+    expect(results).toEqual([expect.objectContaining({ ok: false, code: "stop_requested" })]);
+    expect(harness.launchHarness).not.toHaveBeenCalled();
+    expect(ownShells()).toEqual([]);
+  });
+
+  it("after a real one-seat launch the held value counts, and a seat whose recovery had run out gets a full set (#5069)", async () => {
+    const { launch } = realOrchestrator(async () => ({ ok: true }));
+    const failing = launchReturns({ ok: true, launched: [{ nodeId, logicalId: "dev.driver", status: "failed" } as never] });
+    const first = supervisor(failing);
+    await first.runTickNow();
+    nowMs += BACKOFF;
+    await first.runTickNow();
+    expect(budget()!.exhausted_at).not.toBeNull();
+    holdBack();
+    createdAt(fallenId, T0 - 60_000);
+
+    const person = await launch(rigId, "dev.driver", { adapters: { "claude-code": readyHarness() } as never });
+    expect(person.ok).toBe(true);
+    const started = ownShells().at(-1)!.id;
+    probes.delete("dev-driver@r01");
+    sessionRegistry.updateStatus(started, "detached");
+    const again = relaunches();
+    await supervisor(again).runTickNow();
+
+    expect(again).toHaveBeenCalledOnce();
+    expect(budget()).toMatchObject({ attempts: 1, exhausted_at: null, fallen_session_id: started });
   });
 
   // A shutdown that begins after the relaunch's shell exists: the real launch rolls the shell back, and only a stop

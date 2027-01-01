@@ -31,6 +31,7 @@ import { shellWords } from "../adapters/shell-quote.js";
 import { codexCredentialStore } from "./codex-auth.js";
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
+import { clearKeepAliveHeld } from "./rig-repository.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -958,6 +959,8 @@ export class CodexInPlaceRestart {
     let persisted: PersistedEvent | null = null;
     this.deps.db.transaction(() => {
       persisted = this.deps.eventBus.persistWithinTransaction(event);
+      // #5069: a restart whose replacement was seen running is the seat's next launch.
+      if (event.type === RESTART_FINISHED && event.outcome === "restarted_account_unverified") clearKeepAliveHeld(this.deps.db, event.nodeId);
     })();
     if (persisted) this.deps.eventBus.notifySubscribers(persisted);
   }

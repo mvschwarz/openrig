@@ -5,6 +5,8 @@ import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { readStandbyStop } from "../src/domain/seat-standby.js";
 import { createHash } from "node:crypto";
+import { Hono } from "hono";
+import { seatRoutes } from "../src/routes/seat.js";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -3826,6 +3828,89 @@ profiles:
         expect(first, JSON.stringify(first)).toMatchObject({ ok: true });
         const reexported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(imported.result.rigId) as RigSpec;
         expect("keepAlive" in reexported.pods.find((p) => p.id === "dev")!.members.find((m) => m.id === "plain")!).toBe(false);
+      } finally {
+        db.close();
+      }
+    });
+
+    /** `rig seat set-auto-start`, asked through its route. */
+    async function setAutoStart(ctx: ReturnType<typeof setup>, nodeId: string, body: Record<string, unknown>) {
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        const values = { rigRepo: ctx.rigRepo, sessionRegistry: ctx.sessionRegistry, eventBus: ctx.eventBus, tmuxAdapter: ctx.tmux };
+        for (const [key, value] of Object.entries(values)) c.set(key as never, value as never);
+        await next();
+      });
+      app.route("/api/seat", seatRoutes);
+      const response = await app.request(`/api/seat/set-auto-start/node/${nodeId}`, { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ reason: "changed my mind", ...body }) });
+      expect(response.status, await response.clone().text()).toBe(200);
+    }
+    const coldOf = (rigRepo: RigRepository, nodeId: string) =>
+      rigRepo.getNodeLaunchRecipe(nodeId)?.rigSpec.pods[0]?.members[0]?.coldStart;
+
+    it("keep_alive and cold_start set by command are what an export carries and an import gets (#5069)", async () => {
+      const ctx = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: keptAgentYaml("impl") });
+      const { db, rigRepo, sessionRegistry, inst, tmux } = ctx;
+      try {
+        tmux.startServer = vi.fn(async () => {});
+        tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+        const mat = await inst.materialize(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+        expect(mat.ok, JSON.stringify(mat)).toBe(true);
+        if (!mat.ok) return;
+        const rigId = mat.result.rigId;
+        const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+        expect(keepOf(db, nodeId)).toBe(1);
+
+        await setAutoStart(ctx, nodeId, { keepAlive: false, coldStart: true });
+
+        const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+        const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(rigId) as RigSpec;
+        expect(exported.pods[0]!.members[0]).toMatchObject({ keepAlive: false, coldStart: true });
+
+        const imported = await inst.materialize(RigSpecCodec.serialize({ ...exported, name: "set-rt-imported" }), RIG_ROOT);
+        expect(imported.ok, JSON.stringify(imported)).toBe(true);
+        if (!imported.ok) return;
+        const back = rigRepo.getRig(imported.result.rigId)!.nodes[0]!.id;
+        expect([keepOf(db, back), coldOf(rigRepo, back)]).toEqual([0, true]);
+      } finally {
+        db.close();
+      }
+    });
+
+    it("a launch from saved state keeps both set values; a launch from the spec takes its keep_alive again and keeps cold_start (#5069)", async () => {
+      const ctx = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+      const { db, rigRepo, sessionRegistry, inst, tmux } = ctx;
+      try {
+        tmux.startServer = vi.fn(async () => {});
+        tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
+        const spec = RigSpecCodec.serialize(makeRigSpec());
+        const mat = await inst.materialize(spec, RIG_ROOT);
+        expect(mat.ok, JSON.stringify(mat)).toBe(true);
+        if (!mat.ok) return;
+        const rigId = mat.result.rigId;
+        const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+
+        await setAutoStart(ctx, nodeId, { keepAlive: true, coldStart: true });
+
+        const first = await inst.launchFirstMaterializedNode(rigId, nodeId);
+        expect(first, JSON.stringify(first)).toMatchObject({ ok: true });
+        expect([keepOf(db, nodeId), coldOf(rigRepo, nodeId)]).toEqual([1, true]);
+
+        for (const s of sessionRegistry.getSessionsForRig(rigId)) {
+          sessionRegistry.markDetached(s.id);
+          sessionRegistry.clearBinding(s.nodeId);
+        }
+        await inst.launchPersistedFresh(rigId, nodeId);
+        expect([keepOf(db, nodeId), coldOf(rigRepo, nodeId)]).toEqual([1, true]);
+
+        for (const s of sessionRegistry.getSessionsForRig(rigId)) {
+          sessionRegistry.markDetached(s.id);
+          sessionRegistry.clearBinding(s.nodeId);
+        }
+        const relaunched = await inst.launchMaterialized(spec, RIG_ROOT, rigId);
+        expect(relaunched.ok, JSON.stringify(relaunched)).toBe(true);
+        expect([keepOf(db, nodeId), coldOf(rigRepo, nodeId)]).toEqual([0, true]);
       } finally {
         db.close();
       }

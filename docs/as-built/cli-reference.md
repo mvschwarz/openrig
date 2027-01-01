@@ -1379,6 +1379,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat set-effort <seat>` | — | `--effort <level>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-statusline-throttle <seat>` | — | `--seconds <n>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-env <seat> [assignments...]` | — | `--unset <name>` (repeatable)<br>`--expect <KEY=VALUE>` (repeatable, compare-and-set)<br>`--expect-absent <KEY>` (repeatable, compare-and-set)<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
+| `rig seat set-auto-start <seat>` | — | `--cold-start <true\|false>`<br>`--keep-alive <true\|false>`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-permissions-to <seat>` | — | `--to <person>`<br>`--clear`<br>`--deny`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat decide-permission <request>` | — | `--option <id>` **required**<br>`--reason <text>`<br>`--person-said <words>`<br>`--relay`<br>`--json` |
 | `rig seat effort <seat>` | — | `--json` |

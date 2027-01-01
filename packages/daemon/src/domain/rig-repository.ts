@@ -389,6 +389,20 @@ interface NodeOptions {
   launchRecipe?: NodeLaunchRecipe;
 }
 
+/** #5069: whether keep_alive was turned on after the seat's latest session started, so it counts only from the next launch.
+ *  The one rule for the keep_alive supervisor and the checks of a relaunch under way. */
+export function keepAliveWaitsForLaunch(db: Database.Database, nodeId: string): boolean {
+  if (!(db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>).some((c) => c.name === "keep_alive_held_session_id")) return false;
+  return !!db.prepare(`SELECT 1 FROM nodes n WHERE n.id = ? AND n.keep_alive_held_session_id =
+    (SELECT id FROM sessions WHERE node_id = n.id ORDER BY created_at DESC, id DESC LIMIT 1)`).get(nodeId);
+}
+
+/** #5069: hold nothing back any more: the seat counts as launched with its saved keep_alive. */
+export function clearKeepAliveHeld(db: Database.Database, nodeId: string): void {
+  if (!(db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>).some((c) => c.name === "keep_alive_held_session_id")) return;
+  db.prepare("UPDATE nodes SET keep_alive_held_session_id = NULL WHERE id = ?").run(nodeId);
+}
+
 export class RigRepository {
   readonly db: Database.Database;
   /** OPR.0.5.6.24 — born-armed (advisor-ruled birth-property principle):
@@ -972,16 +986,65 @@ export class RigRepository {
    *  (undefined: it declares none). The recipe is written when the seat is created, while each applied spec rewrites the
    *  resolved value; an export reads the member's own declaration from the recipe, so without this a later
    *  `keep_alive: false` would be exported as nothing and come back on from the agent spec. */
-  setNodeAuthoredKeepAlive(nodeId: string, logicalId: string, keepAlive: boolean | undefined): void {
+  setNodeAuthoredKeepAlive(nodeId: string, logicalId: string, keepAlive: boolean | undefined): boolean {
+    const found = this.findRecipeMember(nodeId, logicalId);
+    if (!found) return false;
+    if (found.member.keepAlive === keepAlive) return true;
+    if (keepAlive === undefined) delete found.member.keepAlive;
+    else found.member.keepAlive = keepAlive;
+    this.writeLaunchRecipe(nodeId, found.recipe);
+    return true;
+  }
+
+  /** #5069: set the member's own cold_start in the seat's saved launch recipe; the pod's value is left alone. `from` is the
+   *  member's own value before, null when it declared none. Null: the recipe can't be read or doesn't hold the member
+   *  exactly once, and nothing was written. */
+  setNodeAuthoredColdStart(nodeId: string, logicalId: string, coldStart: boolean): { changed: boolean; from: boolean | null } | null {
+    const found = this.findRecipeMember(nodeId, logicalId);
+    if (!found) return null;
+    const from = found.member.coldStart ?? null;
+    if (from === coldStart) return { changed: false, from };
+    found.member.coldStart = coldStart;
+    this.writeLaunchRecipe(nodeId, found.recipe);
+    return { changed: true, from };
+  }
+
+  /** The member a seat's saved launch recipe holds for it, when it holds it exactly once. */
+  private findRecipeMember(nodeId: string, logicalId: string) {
     const recipe = this.getNodeLaunchRecipe(nodeId);
-    if (!recipe || !Array.isArray(recipe.rigSpec.pods)) return;
+    if (!recipe || !Array.isArray(recipe.rigSpec.pods)) return null;
     const [podId, memberId] = logicalId.split(".");
     const pods = recipe.rigSpec.pods.filter((pod) => pod && pod.id === podId);
     const members = pods.length === 1 && Array.isArray(pods[0]!.members) ? pods[0]!.members.filter((member) => member && member.id === memberId) : [];
-    if (members.length !== 1 || members[0]!.keepAlive === keepAlive) return;
-    if (keepAlive === undefined) delete members[0]!.keepAlive;
-    else members[0]!.keepAlive = keepAlive;
+    return members.length === 1 ? { recipe, member: members[0]! } : null;
+  }
+
+  private writeLaunchRecipe(nodeId: string, recipe: NodeLaunchRecipe): void {
     this.db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), nodeId);
+  }
+
+  /** A launch recipe is stored for the seat but can't be read, as opposed to none being stored. */
+  hasUnreadableLaunchRecipe(nodeId: string): boolean {
+    if (!this.hasNodeColumn("launch_recipe_json") || this.getNodeLaunchRecipe(nodeId)) return false;
+    return !!this.db.prepare("SELECT 1 FROM nodes WHERE id = ? AND launch_recipe_json IS NOT NULL AND launch_recipe_json != ''").get(nodeId);
+  }
+
+  /** A seat's saved keep_alive; null when this database has no column for it. */
+  getNodeKeepAlive(nodeId: string): boolean | null {
+    if (!this.hasNodeColumn("keep_alive")) return null;
+    return !!(this.db.prepare("SELECT keep_alive FROM nodes WHERE id = ?").get(nodeId) as { keep_alive: number | null } | undefined)?.keep_alive;
+  }
+
+  /** #5069: whether this database can hold a seat's keep_alive back until its next launch. */
+  canHoldKeepAlive(): boolean {
+    return this.hasNodeColumn("keep_alive_held_session_id");
+  }
+
+  /** #5069: hold keep_alive back from the seat's latest session, so it counts from the next launch. A seat with no session
+   *  holds nothing back. "Latest" is the keep_alive supervisor's own order. */
+  holdKeepAliveUntilNextLaunch(nodeId: string): void {
+    this.db.prepare(`UPDATE nodes SET keep_alive_held_session_id = (SELECT id FROM sessions WHERE node_id = nodes.id
+      ORDER BY created_at DESC, id DESC LIMIT 1) WHERE id = ?`).run(nodeId);
   }
 
   /** One node, parsed as `getRig` parses it, without reading the rest of its rig. Throws when this node's own stored
@@ -1144,7 +1207,9 @@ export class RigRepository {
       if (value) throw new Error("Cannot persist keep_alive: database migration is required");
       return false;
     }
-    return this.db.prepare("UPDATE nodes SET keep_alive = ? WHERE id = ?").run(value ? 1 : 0, nodeId).changes > 0;
+    const changed = this.db.prepare("UPDATE nodes SET keep_alive = ? WHERE id = ?").run(value ? 1 : 0, nodeId).changes > 0;
+    clearKeepAliveHeld(this.db, nodeId);
+    return changed;
   }
 
   /** #3416 (3): persist or clear (null) a Claude seat's status line throttle in seconds. Its launches read it. */
