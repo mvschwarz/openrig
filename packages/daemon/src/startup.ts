@@ -13,6 +13,7 @@ import { ActivityGrantStore } from "./domain/activity-grants.js";
 import { judgeContextGrantDelivery, runnerGrantIssuer } from "./domain/runner-grant-launch.js";
 import { piAccountStateRoot } from "./domain/pi-account-state.js";
 import { SeatColdStarter } from "./domain/seat-cold-start.js";
+import { readSeatOnDemand } from "./domain/seat-standby.js";
 import { StandbySends } from "./domain/standby-send.js";
 import { EnvironmentStartup } from "./domain/environment-startup.js";
 import { EnvironmentPlatform } from "./domain/environment-platform.js";
@@ -3532,6 +3533,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     deps.seatReaper = new SeatReaperService({
       db, eventBus, activity: seatActivityService, guard: tmuxAdapter.deliveryGuard,
       postCompactStagePending: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
+      // On demand: the seat's saved launch recipe says so (member, else pod), as it says cold_start.
+      // Work that arrived while a stop was under way is woken again once it's done, which resumes the seat.
+      rewakeAfterStop: (sessionName) => queueRepoInstance.rewakeAfterStandbyStop(sessionName),
+      onDemand: (nodeId) => readSeatOnDemand(db, nodeId,
+        (db.prepare("SELECT logical_id FROM nodes WHERE id = ?").get(nodeId) as { logical_id: string } | undefined)?.logical_id),
       lifecycle: new SeatLifecycleService({ db, eventBus, rigRepo, sessionRegistry, tmuxAdapter }),
       capture: seat => deriveResumeToken({ runtime: seat.runtime, sessionName: seat.canonicalSessionName ?? "", nodeId: seat.nodeId }, {
         contextUsageStore, claudeProcessStartedAt, resumeTokenCapturer: resumeMetadataRefresher,
