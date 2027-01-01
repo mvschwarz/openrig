@@ -253,7 +253,7 @@ describe("what a launch sends and records for denied MCP servers", () => {
     const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
     if (input.managed) { args[6] = "auto"; args[7] = "n1"; }
     if (input.captured) { args[16] = "/native/claude"; args[19] = { args: input.captured, configDir: null, warnings: [], appliedDeniedMcpServers: input.recorded, keepModel: input.keepModel } as never; }
-    args[26] = input.list as never;
+    args[27] = input.list as never;
     const result = await adapter.resume(...args) as unknown as Launched;
     return { result, sent: input.managed ? command.mock.calls[0]![0].join(" ") : JSON.stringify([vi.mocked(terminal.sendText).mock.calls, vi.mocked(terminal.sendShellCommand).mock.calls]) };
   };
@@ -311,7 +311,7 @@ describe("what a launch sends and records for denied MCP servers", () => {
             const adapter = new ClaudeResumeAdapter(terminal, { pollMs: 0, maxWaitMs: 0, sleep: async () => {}, openrigHome: stateDir, launchTelemetry, claudeManagedLaunch });
             const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
             if (managed) args[6] = "auto";
-            args[7] = "n1"; args[16] = "/native/claude"; args[19] = claudeLaunch as never; args[26] = list as never;
+            args[7] = "n1"; args[16] = "/native/claude"; args[19] = claudeLaunch as never; args[27] = list as never;
             result = await adapter.resume(...args) as unknown as Launched;
           }
           const argv = managed ? command.mock.calls[0]![0].join(" ")
@@ -352,7 +352,7 @@ describe("what a launch sends and records for denied MCP servers", () => {
       } else {
         const adapter = new ClaudeResumeAdapter(terminal, { pollMs: 0, maxWaitMs: 0, sleep: async () => {}, openrigHome: stateDir, launchTelemetry });
         const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
-        args[7] = "n1"; args[16] = "/native/claude"; args[19] = claudeLaunch as never; args[26] = list as never;
+        args[7] = "n1"; args[16] = "/native/claude"; args[19] = claudeLaunch as never; args[27] = list as never;
         result = await adapter.resume(...args) as unknown as Launched;
       }
       const argv = [...vi.mocked(terminal.sendText).mock.calls, ...vi.mocked(terminal.sendShellCommand).mock.calls].flat().join(" ");
@@ -393,7 +393,7 @@ describe("what a launch sends and records for denied MCP servers", () => {
     } else {
       const adapter = new ClaudeResumeAdapter(terminal, { pollMs: 0, maxWaitMs: 0, sleep: async () => {}, openrigHome: stateDir, launchTelemetry, prepareSeatFolder });
       const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
-      args[7] = "n1"; args[26] = input.list as never;
+      args[7] = "n1"; args[27] = input.list as never;
       if (claudeLaunch) { args[16] = "/native/claude"; args[19] = claudeLaunch as never; }
       result = await adapter.resume(...args) as unknown as Launched;
     }

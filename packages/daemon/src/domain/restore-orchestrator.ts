@@ -3993,8 +3993,7 @@ export class RestoreOrchestrator {
       ];
       // A seat on Claude's own mode resumes without a permission flag, as it launched (native-permission-store), and OpenRig's
       // new-team Auto default carries its fallback. Their slots follow the reopen observation (14) and the script (15) that the
-      // resume signature carries before them: the native default at 16, the fallback at 17,
-      // the denied MCP servers at 18.
+      // resume signature carries before them: the native default at 16, the fallback at 17.
       const nativeTail = claudeNativeDefault || automaticPermissionFallback
         ? [...generationTail, ...Array(Math.max(0, 16 - generationTail.length)).fill(undefined), claudeNativeDefault ? true : undefined,
           ...(automaticPermissionFallback ? [automaticPermissionFallback] : [])]
@@ -4003,6 +4002,7 @@ export class RestoreOrchestrator {
       // follows the native default (16) and the fallback (17): 18.
       const resumeTail = claudeSideload === false
         ? [...nativeTail, ...Array(Math.max(0, 18 - nativeTail.length)).fill(undefined), false] : nativeTail;
+      // The denied MCP servers follow launch.claude_sideload (18): 19.
       const deniedTail = claudeDeniedMcpServers === undefined ? resumeTail
         : [...resumeTail, ...Array(Math.max(0, 19 - resumeTail.length)).fill(undefined), claudeDeniedMcpServers];
       const result = await this.claudeResume.resume(sessionName, resumeType, resumeToken, cwd, resolvedPosture, model, permissionMode, nodeId,

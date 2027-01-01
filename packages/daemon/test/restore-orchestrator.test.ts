@@ -2116,10 +2116,11 @@ describe("RestoreOrchestrator", () => {
     await (orch as any).attemptResume(seat.id, "s-auto", "claude_id", "tok-1", "/work", null, "sonnet", "floor");
     await (orch as any).attemptResume(plain.id, "s-plain", "claude_id", "tok-2", "/work", null, "sonnet", "floor");
     const call = claudeResume.mock.calls[0] as unknown[];
-    expect(call).toHaveLength(27); // 8 base arguments, then the tail up to the denied list (18), after the automatic fallback (17)
+    expect(call).toHaveLength(28); // 8 base arguments, then the tail up to the denied list (19), after launch.claude_sideload (18)
     expect(call[20]).toEqual(block);
     expect(call[25]).toBeUndefined();
-    expect(call[26]).toEqual(denied);
+    expect(call[26]).toBeUndefined();
+    expect(call[27]).toEqual(denied);
     expect(claudeResume.mock.calls[1] as unknown[]).not.toContainEqual(block);
   });
 
