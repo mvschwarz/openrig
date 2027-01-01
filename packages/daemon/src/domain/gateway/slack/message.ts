@@ -418,6 +418,8 @@ const MAX_TABLE_COLUMNS = 20;
 const MAX_TABLE_CELL_CHARS = 10_000;
 // Slack does not wrap a column unless asked; a column holding a cell longer than this is wrapped.
 const TABLE_WRAP_WIDTH = 40;
+// A `:name:` emoji shortcode; Slack renders it in rich text, not in a raw_text table cell.
+const TABLE_EMOJI_SHORTCODE = /:[a-z0-9_+-]{2,}:/i;
 
 /** Split one Markdown pipe-table row into trimmed cells. A `|` escaped as `\|` or inside a
  *  backtick code span does not split a cell; one optional outer leading and trailing pipe is
@@ -488,14 +490,15 @@ function parsePipeTable(lines: string[], start: number, charsLeft: number): { bl
     ...(align[c] !== "left" ? { align: align[c] } : {}),
     ...(wrapped[c] ? { is_wrapped: true } : {}),
   }));
-  // A cell of plain text is raw text; one with code, bold or a safe https link becomes rich
-  // text, the same inline parsing a list item gets (never parsed for mentions). Slack requires
-  // at least one character in a raw_text cell, so an empty one holds a space.
+  // A cell of plain text is raw text; one with code, bold, a safe https link or an emoji
+  // shortcode becomes rich text, the same inline parsing a list item gets (never parsed for
+  // mentions). Slack decodes `:name:` shortcodes in rich text but not in a raw_text cell.
+  // Slack requires at least one character in a raw_text cell, so an empty one holds a space.
   const cell = (text: string): TableCell => {
     const elements = richInline(text);
     if (elements.every((e) => e.type === "text" && !e.style)) {
       const plain = elements.map((e) => (e.type === "text" ? e.text : "")).join("").trim();
-      return { type: "raw_text", text: plain || " " };
+      if (!TABLE_EMOJI_SHORTCODE.test(plain)) return { type: "raw_text", text: plain || " " };
     }
     return { type: "rich_text", elements: [{ type: "rich_text_section", elements }] };
   };

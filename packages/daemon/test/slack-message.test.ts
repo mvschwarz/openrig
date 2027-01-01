@@ -531,6 +531,16 @@ describe("Markdown pipe tables become Slack table blocks", () => {
     expect(rows[2]![1]).toEqual({ type: "raw_text", text: "see http://insecure.example and <@U123>" });
   });
 
+  it("renders a cell holding an emoji shortcode as rich text, since raw_text cells do not decode shortcodes", () => {
+    const body = ["| Item | State |", "| --- | --- |", "| deploy | :white_check_mark: done |", "| plain | ready |"].join("\n");
+    const { tables } = tableMessage(body);
+    const rows = tables[0]!.rows;
+    expect(rows[1]![1]).toEqual({ type: "rich_text", elements: [{ type: "rich_text_section", elements: [
+      { type: "text", text: ":white_check_mark: done" },
+    ] }] });
+    expect(rows[2]![1]).toEqual({ type: "raw_text", text: "ready" });
+  });
+
   it("keeps a pipe inside a code span or escaped with a backslash in one cell", () => {
     const body = ["| Command | Result |", "| --- | --- |", "| `rig queue list \\| head` | ok |", "| `a | b` | x |", "| a \\| b | c |"].join("\n");
     const { tables } = tableMessage(body);
