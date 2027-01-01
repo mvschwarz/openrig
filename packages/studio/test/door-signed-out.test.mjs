@@ -157,7 +157,8 @@ test("the account menu: the admitted person's email; Sign out and Invite people 
   const behind = accountHtml({ email: "ada@example.test", name: "Ada", links: { account: "", help: "", networks: "", plan: "" }, signOut: true, invite: "https://people.example.test/invite" });
   assert.match(behind, /data-menu-email>ada@example\.test</);
   assert.match(behind, /<button role="menuitem" type="button" data-signout>Sign out<\/button>/);
-  assert.match(behind, /<a role="menuitem" href="https:\/\/people\.example\.test\/invite">Invite people<\/a>/);
+  // The door's own page: a full navigation (target="_self"), never the Studio router, at a URL elsewhere as at a path here.
+  assert.match(behind, /<a role="menuitem" href="https:\/\/people\.example\.test\/invite" target="_self">Invite people<\/a>/);
   assert.equal(WORDS.invitePeople, "Invite people"); assert.equal(WORDS.signOut, "Sign out");
   // An invite the page can't use is left out.
   assert.doesNotMatch(accountHtml({ email: "a@example.test", invite: "javascript:alert(1)" }), /Invite people/);

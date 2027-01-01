@@ -491,8 +491,20 @@ export function writeKept(i, kept, now = Date.now()) {
     if (!kept.length) st.removeItem(`${draftKey(i)}|kept`); else st.setItem(`${draftKey(i)}|kept`, JSON.stringify({ kept, at: now }));
   } catch { /* storage full or refused: the page still holds them */ }
 }
-/** The answer was confirmed received: its draft goes. */
-export function clearDraft(i) { try { draftStorage()?.removeItem(draftKey(i)); } catch { /* nothing kept */ } }
+/** A card's reply being written, and its question to the agent that owns it (their own boxes, beside the answer's): kept the same way,
+ *  so a sign-in round trip or a renew's reload gives them back too. @param {any} i @param {"reply" | "question"} kind */
+export function readWords(i, kind) {
+  try { const v = JSON.parse(draftStorage()?.getItem(`${draftKey(i)}|${kind}`) ?? "null"); return typeof v?.text === "string" ? v.text : ""; } catch { return ""; }
+}
+/** Keep them as they stand (emptied: removed). @param {any} i @param {"reply" | "question"} kind @param {string} text */
+export function writeWords(i, kind, text, now = Date.now()) {
+  try {
+    const st = draftStorage(); if (!st || !i) return;
+    if (!String(text ?? "").trim()) st.removeItem(`${draftKey(i)}|${kind}`); else st.setItem(`${draftKey(i)}|${kind}`, JSON.stringify({ text: String(text), at: now }));
+  } catch { /* storage full or refused: the page still holds them */ }
+}
+/** The answer was confirmed received: its draft goes, and the card's reply and question with it. */
+export function clearDraft(i) { try { const st = draftStorage(); st?.removeItem(draftKey(i)); st?.removeItem(`${draftKey(i)}|reply`); st?.removeItem(`${draftKey(i)}|question`); } catch { /* nothing kept */ } }
 /** Drop drafts older than DRAFT_DAYS (and any that can't be read). */
 export function pruneDrafts(now = Date.now()) {
   try {
@@ -1267,6 +1279,14 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   return html`<article class=${`ask-card open${th?.open ? " nd-chatting" : ""}`}>${head}${heldRow}${body}</article>`;
 }
 
+/** Signed in again (session.mjs): an answer's or reply's "You've been signed out" note goes, and so does a question's signed-out line
+ *  (its thread keeps its messages and words). Every other line stays. @param {Map<string, any>} notes */
+export function signedBackIn(notes) {
+  for (const [k, n] of [...notes]) {
+    if (n?.outcome === "signedout") notes.delete(k);
+    else if (k.startsWith("thread:") && n?.signedOut === true) notes.set(k, { ...n, status: null, warn: false, signedOut: false });
+  }
+}
 /** A card's kept draft comes back the first time this page draws it (after a reload or a sign-in): its words into the own-words box and its
  *  options chosen. Nothing is sent. Once per card per page: after that the page's own state is the draft. */
 /** keepPicks: whether a card's form shows picks (a one-press card's doesn't, so a draft's picks would go unseen with its words). */
@@ -1276,6 +1296,8 @@ function restoreDrafts({ notes, chosen, restored }, items, keepPicks = (/** @typ
     if (restored.has(k)) continue;
     restored.add(k);
     if (!notes.has(`off:${k}`)) { const kept = readKept(i); if (kept.length) notes.set(`off:${k}`, kept); }
+    if (!notes.has(`draft:${k}`)) { const w = readWords(i, "reply"); if (w) { notes.set(`draft:${k}`, w); notes.set(`ask-open:${k}`, true); } }
+    if (!notes.has(`tdraft:${k}`)) { const w = readWords(i, "question"); if (w) notes.set(`tdraft:${k}`, w); }
     if (notes.has(`own:${k}`) || chosen.has(k)) continue;
     const dr = readDraft(i); if (!dr) continue;
     if (dr.text) notes.set(`own:${k}`, dr.text);
@@ -2070,7 +2092,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // say): a card's "You've been signed out" line goes, its words stay, and Decide is back.
     session.addEventListener("change", () => {
       if (signal.aborted) return;
-      if (!isSignedOut()) for (const [k, n] of [...notes]) if (n?.outcome === "signedout") notes.delete(k);
+      if (!isSignedOut()) signedBackIn(notes);
       draw();
     }, { signal });
     // After an answer, the card changes in place (no blank list and no wait on a fresh read from Core before it shows): a fresh
@@ -2352,10 +2374,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const dr = /** @type {HTMLInputElement | null} */ (/** @type {Element} */ (e.target).closest?.("input[data-dreach]"));
       if (dr && el.contains(dr)) { notes.set(`dreach:${dr.dataset.dreach}`, dr.value); return; }
       const tq = /** @type {HTMLTextAreaElement | null} */ (/** @type {Element} */ (e.target).closest?.("textarea[data-tq]"));
-      if (tq && el.contains(tq)) { notes.set(`tdraft:${tq.dataset.tq}`, tq.value); return; }
+      if (tq && el.contains(tq)) { notes.set(`tdraft:${tq.dataset.tq}`, tq.value); writeWords(find(tq.dataset.tq ?? ""), "question", tq.value); return; }
       const box = /** @type {HTMLTextAreaElement | null} */ (/** @type {Element} */ (e.target).closest?.("textarea[data-reply]")); if (!box || !el.contains(box)) return;
       // An emptied draft is kept as '' (not deleted), so an old failed text never comes back as a fallback.
-      notes.set(`draft:${box.dataset.reply}`, box.value);
+      notes.set(`draft:${box.dataset.reply}`, box.value); writeWords(find(box.dataset.reply ?? ""), "reply", box.value);
       notes.set(`ask-open:${box.dataset.reply}`, true);   // a box being written in stays open through an in-place draw, even emptied
     });
     // Rename's end: Save keeps the typed title (an emptied one goes back to the proposal's), Cancel puts back the one before; focus returns
@@ -2474,7 +2496,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const keepSent = cur?.op === op && cur.outcome === "sent" && !confirmed;
         if (own && !keepSent) notes.set(`reply:${id}`, { id, op, attempt: cur?.attempt ?? attempt, text, ...(confirmed ? { outcome: "sent", at: res.at, kind: res.kind } : res.signedOut === true ? { outcome: "signedout" } : uncertain ? { outcome: "uncertain" }
           : res.outcome === "changed" ? { outcome: "changed", why: res.why } : { outcome: "failed", why: res.why }) });
-        if (own && confirmed && notes.get(`draft:${id}`) === text) notes.delete(`draft:${id}`);
+        if (own && confirmed && notes.get(`draft:${id}`) === text) { notes.delete(`draft:${id}`); if (readWords(find(id), "reply") === text) writeWords(find(id), "reply", ""); }
         if (!uncertain && ctx.store.get(k) === op && (confirmed || cur?.attempt === attempt)) ctx.store.set(k, null);   // only an unconfirmed send keeps its id for a retry; never retire another's
         // If the person has left this view, don't redraw (or remount) the page they're on now.
         if (signal.aborted) { fresh(); return; }
@@ -2634,14 +2656,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // The agent page's outcomes (agents/index.mjs): unconfirmed, waiting on a choice in its terminal, refused, or sent.
         const out = s.unknown || (s.ok === false && (s.status === 0 || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")
           ? { status: `Sent. ${capFirst(agentName(o))} hasn't confirmed it got your question yet.`, warn: false }
-          : s.ok === false && s.signedOut === true ? { status: `${SIGNED_OUT.leadQuestion} ${SIGNED_OUT.rest("Ask")}`, warn: true }   // the band says Sign in
+          : s.ok === false && s.signedOut === true ? { status: `${SIGNED_OUT.leadQuestion} ${SIGNED_OUT.rest("Ask")}`, warn: true, signedOut: true }   // the band says Sign in
           : s.ok === false && s.waiting ? { status: `Not sent. ${capFirst(agentName(o))} is waiting on a choice in its terminal. Answer it there, then ask again.`, warn: true, term: true }
           // A replayed held question is already waiting there; asking again would type a duplicate.
           : s.ok === false && s.held && s.waits ? { status: heldQuestion(s.code, capFirst(agentName(o))), warn: false, sent: true }
           : s.ok === false ? { status: `${capFirst(agentName(o))} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
           : { status: null, warn: false, sent: true };
-        if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) notes.set(`tdraft:${id}`, "");
-        notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}),
+        if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) { notes.set(`tdraft:${id}`, ""); writeWords(i, "question", ""); }
+        notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, signedOut: out.signedOut === true, ...(out.sent ? { follow: false } : {}),
           heldQuestion: s.ok === false && s.held && s.waits ? { text, status: out.status, before } : null });
         if (signal.aborted) return;
         await threadGo(id); return;

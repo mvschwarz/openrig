@@ -107,6 +107,22 @@ export function mergeExposed(old, next) {
   return { info, changed: true };
 }
 
+/** What a door says on each info read: the person it admits (me: their e-mail, and Core's name for them), whether a door is in front,
+ *  and its own links. */
+const DOOR_FIELDS = ["me", "door", "signOut", "invite"];
+/** A later info read's door fields over what the page has: the person the door admits NOW (another tab may have signed someone else in),
+ *  and whether there's a door at all (a first read that failed left none). A field the read leaves out is dropped. The rest stays.
+ *  @param {any} old @param {any} next */
+export function mergeDoorInfo(old, next) {
+  const info = { ...(old ?? {}) };
+  let changed = false;
+  for (const k of DOOR_FIELDS) {
+    if (JSON.stringify(info[k] ?? null) === JSON.stringify(next?.[k] ?? null)) continue;
+    changed = true;
+    if (next?.[k] === undefined) delete info[k]; else info[k] = next[k];
+  }
+  return { info: changed ? info : old, changed };
+}
 export function mergeNetworkInfo(old, next) {
   const info = { ...(old ?? {}) };
   let changed = false;
@@ -206,9 +222,9 @@ export function peopleHtml({ people = [], state = "", cur = "", source = "", ids
 export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false, invite = "", signOut = false, iconBadge = null, needsAlerts = null }) {
   // Who: the admitted person's e-mail when the host names one (behind a door), else a name (this computer's owner, with no door).
   const who = String(email || name || "").trim(), first = (who[0] || "?").toUpperCase();
-  const item = (href, words, extra = "") => (href ? `<a role="menuitem" href="${esc(href)}">${esc(words)}${extra}</a>` : "");
+  const item = (href, words, extra = "", attrs = "") => (href ? `<a role="menuitem" href="${esc(href)}"${attrs}>${esc(words)}${extra}</a>` : "");
   const sep = `<div role="separator"></div>`;
-  const links1 = item(links.account, WORDS.account) + item(links.plan, WORDS.plan) + item(doorLink(invite), WORDS.invitePeople)
+  const links1 = item(links.account, WORDS.account) + item(links.plan, WORDS.plan) + item(doorLink(invite), WORDS.invitePeople, "", ` target="_self"`)
     + item(links.networks, WORDS.allNetworksMenu, `<span class="st-mend" aria-hidden="true">${icon("forward", { size: 14 })}</span>`);
   return `<span slot="header-actions" class="ors-actions">`
     + `<or-menu label="${WORDS.yourAccount}"><details class="or-menu st-acct" data-account-menu>`
