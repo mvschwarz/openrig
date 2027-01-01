@@ -2394,22 +2394,23 @@ async function noRecordOwner(deps: LifecycleDeps, ev: { selfHostId?: string; pid
 }
 
 /** The one home beside this one whose own database holds `hostId`, the id the answering daemon reported: that daemon's
- *  home, shown by the same identity read as this home's own, and not by a PID that a stale daemon.json may still name. A
- *  home's database is the one its daemon.json says its last launch used, else its default one. Two or more homes holding
- *  the id (a copied home, or a shared host.name) name none. Never throws: a failed read just names none. */
+ *  home, shown by the same identity read as this home's own, and not by a PID that a stale daemon.json may still name.
+ *  Each home's database is the one it chooses for itself (resolveHomeDb: its configured db.path, else its last launch's
+ *  --db, else its default), opened at the path as written. None is named when two or more homes hold the id (a copied
+ *  home, or a shared host.name), or when a home's database can't be told from here, since that home might be the one.
+ *  Never throws: a failed read just names none. */
 async function siblingHomeWithId(deps: LifecycleDeps, hostId: string): Promise<string | undefined> {
   if (!deps.listDir) return undefined;
   try {
     const { readOriginAt } = await import("./local-origin.js");
+    const { resolveHomeDb } = await import("./local-db.js");
     const home = deps.homeDir ?? OPENRIG_DIR;
     const parent = path.dirname(home);
-    const holders = deps.listDir(parent).filter((entry) => entry.startsWith(".openrig") && entry !== path.basename(home))
-      .map((entry) => path.join(parent, entry)).filter((sibling) => {
-        let recorded: unknown;
-        try { recorded = (JSON.parse(deps.readFile(path.join(sibling, "daemon.json")) ?? "null") as { db?: unknown } | null)?.db; } catch { /* none */ }
-        return readOriginAt(typeof recorded === "string" && recorded ? path.resolve(sibling, recorded) : path.join(sibling, DEFAULT_DB)) === hostId;
-      });
-    return holders.length === 1 ? holders[0] : undefined;
+    const homes = deps.listDir(parent).filter((entry) => entry.startsWith(".openrig") && entry !== path.basename(home))
+      .map((entry) => ({ home: path.join(parent, entry), db: resolveHomeDb(path.join(parent, entry)) }));
+    if (homes.some(({ db }) => db === undefined)) return undefined;
+    const holders = homes.filter(({ db }) => readOriginAt(db!) === hostId);
+    return holders.length === 1 ? holders[0]!.home : undefined;
   } catch {
     return undefined;
   }

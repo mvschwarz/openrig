@@ -9,15 +9,14 @@
 // 3. It can't be told (no id from the daemon, or none readable here): used as before, with a warning that says so.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { getDaemonStatus, startDaemon, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import { getDaemonStatus, startDaemon, statusGuardMessage, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { daemonMayAnswer, shouldAutoStartDaemon } from "../src/daemon-reachability.js";
 import { SystemPreflight } from "../src/system-preflight.js";
 import { ConfigStore } from "../src/config-store.js";
-import { readHostedCheckIns } from "../src/commands/roster.js";
 
 const THIS_ID = "host-b0b0b0b0";
 const OTHER_ID = "host-a1a1a1a1";
@@ -270,40 +269,58 @@ describe("case 2: another home's daemon on 7433, with no daemon.json and no OPEN
 });
 
 describe("case 2: rig roster's check-ins are read from the daemon that answers, as the rest of roster reads it", () => {
-  /** A client for the check-in read, answering with `status` and `data`. */
-  function checkInClient(status: number, data: unknown) {
+  /** roster's check-in read, called as roster calls it (no arguments), with this home's daemon read through `lifecycle`
+   *  and its client answering the check-in request with `status` and `data`: the reader's own imports are replaced, so
+   *  whichever version of it runs sees the same daemon and the same answer. */
+  async function readCheckIns(lifecycle: LifecycleDeps, status: number, data: unknown) {
     const asked: string[] = [];
-    return { asked, clientFor: (url: string) => ({ get: async (path: string) => { asked.push(`${url}${path}`); return { status, data }; } }) as never };
+    vi.resetModules();
+    vi.doMock("../src/commands/daemon.js", async (original) => ({ ...(await original<object>()), realDeps: () => lifecycle }));
+    vi.doMock("../src/client.js", async (original) => ({ ...(await original<object>()), DaemonClient: class {
+      constructor(readonly baseUrl: string) {}
+      async get(path: string) { asked.push(`${this.baseUrl}${path}`); return { status, data }; }
+    } }));
+    try {
+      const { readHostedCheckIns } = await import("../src/commands/roster.js");
+      return { checkIns: await readHostedCheckIns(), asked };
+    } finally {
+      vi.doUnmock("../src/commands/daemon.js");
+      vi.doUnmock("../src/client.js");
+      vi.resetModules();
+    }
   }
 
   it("asks that daemon, keeps what it answers, and warns once", async () => {
     const member = { seat: "dev@demo", status: "ok", lastCheckInAt: "2027-01-01T00:00:00Z" };
-    const { asked, clientFor } = checkInClient(200, { hostId: OTHER_ID, members: [member] });
     const err: string[] = [];
     vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { err.push(args.join(" ")); });
-    vi.resetModules();
-    const { readHostedCheckIns: fresh } = await import("../src/commands/roster.js");
-    expect(await fresh(deps(OTHER_ID, true), clientFor)).toEqual({ hostId: OTHER_ID, members: [member] });
+    const { checkIns, asked } = await readCheckIns(deps(OTHER_ID, true), 200, { hostId: OTHER_ID, members: [member] });
     expect(asked).toEqual(["http://127.0.0.1:7433/api/queue/hosted-members"]);
+    expect(checkIns).toEqual({ hostId: OTHER_ID, members: [member] });
     expect(err).toEqual([otherHomeWarning(true)]);
   });
 
   it("still reads unknown when that daemon's answer fails", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const { asked, clientFor } = checkInClient(500, { error: "boom" });
-    expect(await readHostedCheckIns(deps(OTHER_ID, true), clientFor)).toBeNull();
+    const { checkIns, asked } = await readCheckIns(deps(OTHER_ID, true), 500, { error: "boom" });
     expect(asked).toHaveLength(1);
+    expect(checkIns).toBeNull();
   });
 });
 
 describe("case 2: the other home is named only when its own database holds the id that daemon reported", () => {
-  /** Homes beside this one, listed in this order, each with the daemon.json text given (none when null). */
-  function beside(homes: Array<[name: string, record: object | null]>): Partial<LifecycleDeps> {
-    const records = new Map(homes.filter(([, r]) => r).map(([name, r]) => [join(HOMES, name, "daemon.json"), JSON.stringify(r)]));
+  /** Homes beside this one, listed in this order. Each may have a daemon.json and a config.json, written as given. */
+  function beside(homes: Array<[name: string, files?: { record?: object; config?: object }]>): Partial<LifecycleDeps> {
+    for (const [name, files] of homes) {
+      mkdirSync(join(HOMES, name), { recursive: true });
+      if (files?.record) writeFileSync(join(HOMES, name, "daemon.json"), JSON.stringify(files.record));
+      if (files?.config) writeFileSync(join(HOMES, name, "config.json"), JSON.stringify(files.config));
+    }
+    // The homes' files are real, and read as the status read's other file reads are.
     return {
       listDir: vi.fn((p: string) => (p === HOMES ? [".openrig", ...homes.map(([name]) => name)] : [])),
-      readFile: vi.fn((p: string) => records.get(p) ?? null),
-      exists: vi.fn((p: string) => records.has(p)),
+      readFile: vi.fn((p: string) => { try { return readFileSync(p, "utf8"); } catch { return null; } }),
+      exists: vi.fn((p: string) => existsSync(p)),
     };
   }
 
@@ -311,23 +328,67 @@ describe("case 2: the other home is named only when its own database holds the i
     // Home c's daemon stopped long ago, and its record kept pid 4242; home a's daemon, started later, was given 4242.
     seed(join(HOMES, ".openrig-c", "openrig.sqlite"), "host-c3c3c3c3");
     seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
-    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-c", { pid: OTHER_PID, port: 7433 }], [".openrig-a", null]]) });
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-c", { record: { pid: OTHER_PID, port: 7433 } }], [".openrig-a"]]) });
     expect(status.otherHome?.home).toBe(OTHER_HOME);
   });
 
   it("a home whose daemon.json names its database elsewhere is read there", async () => {
     const elsewhere = join(scratch, "elsewhere", "a.sqlite");
     seed(elsewhere, OTHER_ID);
-    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-a", { pid: OTHER_PID, port: 7433, db: elsewhere }]]) });
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-a", { record: { pid: OTHER_PID, port: 7433, db: elsewhere } }]]) });
     expect(status.otherHome?.home).toBe(OTHER_HOME);
   });
 
-  it("two homes holding the same id (a copied home) name neither, and the warning says to find that home's folder", async () => {
+  it("a recorded path through a symlink and '..' is opened as written: the file the OS resolves, not a collapsed one", async () => {
+    // data/link points at else/nested, so data/link/../selected.sqlite is else/selected.sqlite; collapsing the ".." by
+    // text would name data/selected.sqlite, which holds another home's id.
+    mkdirSync(join(scratch, "else", "nested"), { recursive: true });
+    mkdirSync(join(scratch, "data"), { recursive: true });
+    symlinkSync(join(scratch, "else", "nested"), join(scratch, "data", "link"), "dir");
+    seed(join(scratch, "else", "selected.sqlite"), OTHER_ID);
+    seed(join(scratch, "data", "selected.sqlite"), "host-d0d0d0d0");
+    const recorded = `${join(scratch, "data", "link")}/../selected.sqlite`;
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-a", { record: { pid: OTHER_PID, port: 7433, db: recorded } }]]) });
+    expect(status.otherHome?.home).toBe(OTHER_HOME);
+  });
+
+  it("a leftover default database holding the id doesn't name a home whose configured db.path is elsewhere", async () => {
+    // Home c uses data/c.sqlite (its config.json's db.path) and has no daemon.json; its old default file holds the id
+    // of the daemon that answers, which belongs to a home that isn't beside this one.
+    seed(join(scratch, "data", "c.sqlite"), "host-c3c3c3c3");
+    seed(join(HOMES, ".openrig-c", "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-c", { config: { db: { path: join(scratch, "data", "c.sqlite") } } }]]) });
+    expect(status.otherHome?.home).toBeUndefined();
+    expect(statusGuardMessage(status).action).toContain("set OPENRIG_HOME to its folder");
+  });
+
+  it("with that leftover beside it, the home whose chosen database holds the id is still named", async () => {
+    seed(join(scratch, "data", "c.sqlite"), "host-c3c3c3c3");
+    seed(join(HOMES, ".openrig-c", "openrig.sqlite"), OTHER_ID);
+    seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID),
+      ...beside([[".openrig-c", { config: { db: { path: join(scratch, "data", "c.sqlite") } } }], [".openrig-a"]]) });
+    expect(status.otherHome?.home).toBe(OTHER_HOME);
+  });
+
+  it("a home whose database is a relative path can't be read from here, so no home is named, not even one that matches", async () => {
+    // Its daemon opened db.path from whatever folder it started in. The file that path names from inside that home holds
+    // the id, but that may not be the file its daemon opened; and that home might be the daemon's, so a match elsewhere
+    // isn't shown to be the only one.
+    seed(join(HOMES, ".openrig-c", "c.sqlite"), OTHER_ID);
+    seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-c", { config: { db: { path: "c.sqlite" } } }], [".openrig-a"]]) });
+    expect(status.otherHome?.home).toBeUndefined();
+    expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
+  });
+
+  it("two homes holding the same id (a copied home) name neither, and the words say to find that home's folder", async () => {
     seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
     seed(join(HOMES, ".openrig-copy", "openrig.sqlite"), OTHER_ID);
-    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-a", null], [".openrig-copy", null]]) });
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-a"], [".openrig-copy"]]) });
     expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID, pid: OTHER_PID });
     expect(status.otherHome?.home).toBeUndefined();
+    expect(statusGuardMessage(status).action).toContain("set OPENRIG_HOME to its folder");
   });
 });
 
