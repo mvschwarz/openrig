@@ -620,6 +620,8 @@ export interface RestoreDeliveryAttempt {
   sent?: boolean;
   inputPhase?: SendResult["inputPhase"];
   submissionStaged?: SendResult["submissionStaged"];
+  /** Current completion refusal, independent of an earlier unconfirmed restore submission. */
+  readinessReason?: string;
   activity?: Pick<NonNullable<SendResult["activity"]>, "state" | "reason" | "evidenceSource">;
   errorClass?: string;
   failures: number;
@@ -1732,7 +1734,9 @@ export class ClaudeCompactionEnforcer {
     if (this.isCombinedCompletionWait(sessionName)) {
       if (record?.restoreDeliveryCaveat === "restore_submission_unconfirmed") {
         if (lastDelivery?.submissionStaged === true) return { stage, held: true, ...last, ...pending, detail: `The restore request was rendered, but its submission is unconfirmed; it is still staged in the input box. Readiness cannot confirm delivery. OpenRig keeps this attempt held and sends neither a second restore nor a separate audit. Inspect the pane before deciding whether to submit it; cancel the managed attempt to release its hold.${pendingDetail}` };
-        return { stage, held: failed && lastDelivery?.stage === "compliance_prompt", ...last, ...pending, detail: `The restore request's submission is unconfirmed, with no text known to remain staged. Completion follows normal audit readiness without confirming delivery; no second restore or separate audit is sent.${pendingDetail}` };
+        const readiness = lastDelivery?.stage === "compliance_prompt"
+          ? [lastDelivery.readinessReason, lastDelivery.activity?.reason].filter(Boolean).join("; ") : "";
+        return { stage, held: failed && lastDelivery?.stage === "compliance_prompt", ...last, ...pending, detail: `The restore request's submission is unconfirmed, with no text known to remain staged. Completion follows normal audit readiness without confirming delivery; no second restore or separate audit is sent.${pendingDetail}${readiness ? ` Last readiness result: ${readiness}.` : ""}` };
       }
       return { stage, held: failed, ...last, ...pending, detail: `The restore request was delivered. Completion follows the normal audit readiness, including its bounded unknown-activity fallback; no separate audit or repeated restore request is sent. Queue wakes and parked-owner reminders remain held until that check ends.${pendingDetail}${lastDelivery?.stage === "compliance_prompt" ? ` Last readiness result: ${lastDelivery.reason}.` : ""}` };
     }
@@ -2078,6 +2082,7 @@ export class ClaudeCompactionEnforcer {
       ? (prior && prior.stage === stage ? prior.unreadable ?? 0 : 0) + 1 : 0;
     const lastDelivery: RestoreDeliveryAttempt = {
       stage, at: new Date(this.now()).toISOString(), ok: result.ok, reason: unconfirmed ? "restore_submission_unconfirmed" : result.reason ?? "send_failed",
+      ...(unconfirmed && stage === "compliance_prompt" && result.reason && result.reason !== "restore_submission_unconfirmed" ? { readinessReason: result.reason } : {}),
       ...(result.outcome ? { outcome: result.outcome } : {}),
       ...(inputPhase ? { inputPhase } : {}), ...(inputSent !== undefined ? { sent: inputSent } : {}),
       ...(unconfirmed && typeof prior?.submissionStaged === "boolean" ? { submissionStaged: prior.submissionStaged } : {}),

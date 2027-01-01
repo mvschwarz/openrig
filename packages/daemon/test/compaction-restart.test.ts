@@ -497,6 +497,25 @@ it('read-only readiness refuses an external target before probing it',async()=>{
  expect(f.tmux.probeSession).not.toHaveBeenCalled();expect(f.writes).toHaveLength(0);
 });
 
+it('unconfirmed completion retains its current refusal through restart without resending',async()=>{
+ const f=fixture(true);f.policy.postRestoreAuditMode='with_restore';const e=await compactedBy(f);await staleTick(e);
+ f.hooks.otherHook=true;
+ Object.assign(f.tmux,{capturePaneContent:async()=>`● Previous turn\n${'─'.repeat(40)}\n❯ ${f.body()}\n${'─'.repeat(40)}\n  ⏵⏵ accept edits on (shift+tab to cycle)\n`,lastClientActivity:async()=>null});
+ await staleTick(e);expect(restores(f)).toHaveLength(1);expect(f.body()).toBe('');
+ f.policy.enabled=false;await staleTick(e);
+ expect(e.getOwedRestore(seat)?.lastDelivery).toMatchObject({reason:'restore_submission_unconfirmed',readinessReason:'disabled'});
+ expect(e.getOwedRestore(seat)?.detail).toContain('disabled');
+ const restarted=f.daemon();await staleTick(restarted);
+ expect(restarted.getOwedRestore(seat)?.lastDelivery).toMatchObject({reason:'restore_submission_unconfirmed',readinessReason:'disabled'});
+ expect(restarted.getOwedRestore(seat)?.detail).toContain('disabled');
+ f.policy.enabled=true;
+ vi.spyOn(f.transport,'waitForRestoreReadiness').mockResolvedValue({ok:false,sessionName:seat,sent:false,inputPhase:'not_reached',reason:'target_needs_input',activity:{state:'needs_input',reason:'permission_prompt',evidenceSource:'pane_heuristic'}});
+ await staleTick(restarted);
+ expect(restarted.getOwedRestore(seat)?.detail).toContain('permission_prompt');
+ expect(restarted.getOwedRestore(seat)?.detail).not.toContain('disabled');
+ expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
+});
+
 it('read-only readiness refuses a binding that changes during runtime observation',async()=>{
  const f=fixture();(f.transport as any).claudeDeliveryObservation=async()=>{f.generation('generation-two');return{state:'unknown',detail:'fixture'};};
  expect(await f.transport.waitForRestoreReadiness(seat,{waitForIdleMs:50})).toMatchObject({ok:false,reason:'target_runtime_conflict'});

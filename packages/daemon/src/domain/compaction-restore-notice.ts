@@ -160,7 +160,8 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
   const completionWait = failure.postRestoreAuditMode === "with_restore" && lastDelivery.stage === "compliance_prompt" && !submissionStaged;
   const failureId = `qitem-compaction-restore-${attemptId}`;
   const thresholdId = `qitem-compaction-restore-threshold-${attemptId}`;
-  const reason = [lastDelivery.reason, lastDelivery.activity?.reason, lastDelivery.errorClass].filter(Boolean).join("; ");
+  const readinessReason = [lastDelivery.readinessReason, lastDelivery.activity?.reason, lastDelivery.errorClass].filter(Boolean).join("; ");
+  const reason = [lastDelivery.reason, readinessReason].filter(Boolean).join("; ");
   const delivered = lastDelivery.ok && lastDelivery.outcome !== "retained";
   const awaitingFallback = lastDelivery.reason === "target_activity_unknown" && !lastDelivery.unknownAllowed;
   const escalatedFailure = !delivered && lastDelivery.failures >= 2 && !awaitingFallback;
@@ -230,7 +231,7 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     ? `${submissionStaged ? "restore submission" : completionWait ? "restore completion" : threshold.stage} pending for ${pendingText} with context at ${threshold.usedPercentage}% (threshold ${threshold.thresholdPercent}%)`
     : "";
   const summary = submissionUnconfirmed
-    ? `Managed restore for ${sessionName}: restore submission unconfirmed; ${submissionStaged ? "may still be staged" : "completion waiting for readiness"}${threshold ? `; ${thresholdSummary}` : ""}`
+    ? `Managed restore for ${sessionName}: restore submission unconfirmed; ${submissionStaged ? "may still be staged" : "completion waiting for readiness"}${readinessReason ? ` (${readinessReason})` : ""}${threshold ? `; ${thresholdSummary}` : ""}`
     : completionWait
     ? `Managed restore for ${sessionName}: restore delivered, completion waiting for readiness (${reason})${threshold ? `; ${thresholdSummary}` : ""}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`
     : threshold

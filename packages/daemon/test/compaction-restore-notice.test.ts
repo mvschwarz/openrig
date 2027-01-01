@@ -70,6 +70,14 @@ it.each([false,undefined])("completion with unconfirmed unstaged submission sett
     await reportRestoreDeliveryFailure(db,queue,failure);
     const id="qitem-compaction-restore-uncertain";
     expect(queue.getById(id)?.body).not.toContain("to release its hold");
+    failure.lastDelivery={...failure.lastDelivery,readinessReason:"disabled",activity:{state:"needs_input",reason:"permission_prompt"}};
+    await reportRestoreDeliveryFailure(db,queue,failure);
+    expect(queue.getById(id)?.summary).toContain("disabled");
+    expect(queue.getById(id)?.summary).toContain("permission_prompt");
+    failure.lastDelivery={...failure.lastDelivery,readinessReason:"target_needs_input",activity:{state:"needs_input",reason:"selection_prompt"}};
+    await reportRestoreDeliveryFailure(db,queue,failure);
+    expect(queue.getById(id)?.summary).toContain("selection_prompt");
+    expect(queue.getById(id)?.summary).not.toContain("disabled");
     failure.lastDelivery={...failure.lastDelivery,stage:"restore_prompt",failures:0};
     await reportRestoreDeliveryFailure(db,queue,failure,{completed:true});
     const row=queue.getById(id)!;
