@@ -219,8 +219,8 @@ window.harness.run = async () => {
   // A retired conversion has no native copy: identical recorded text cannot confirm its queue outcome.
   H.messages = [...H.messages, { from: "me", by: "you", text: "maybe filed", at: new Date().toISOString() }]; await tick();
   check("held: an identical native copy preserves the uncertain queue outcome", !!unknownBubble() && /couldn't confirm it went in the queue/.test(unknownBubble().textContent), h.cv().innerHTML.slice(-300));
-  // Later independent scenarios use another conversation, rather than relying on that warning disappearing.
-  h.leave(); agent.id = "followups@team"; await h.open();
+  // Reset this completed fixture explicitly: its retained warning must not act as the next scenario's pending message.
+  h.leave(); store.clear(); localStorage.clear(); _forgetConversations(); await h.open();
   // The host's answer to an older conversion whose refusal came after a newer one started (which may have filed it): couldn't confirm.
   // That tab keeps the words with no way to send them again, never Not sent with a Retry.
   sendText("older tab"); await h.wait(300);
@@ -231,6 +231,8 @@ window.harness.run = async () => {
     !!olderTab() && /couldn't confirm it went in the queue/.test(olderTab()?.textContent ?? "") && !olderTab()?.querySelector("button")
       && ![...h.cv().querySelectorAll("[data-failed]")].some((x) => /older tab/.test(x.textContent ?? "")), olderTab()?.outerHTML ?? h.cv().innerHTML.slice(-400));
   H.messages = [...H.messages, { from: "me", by: "you", text: "older tab", at: new Date().toISOString() }]; await tick();
+  check("held: an older conversion warning survives identical native text", !!olderTab(), h.cv().innerHTML.slice(-300));
+  h.leave(); store.clear(); localStorage.clear(); _forgetConversations(); await h.open();
   const statusLine = () => document.getElementById("sent")?.textContent ?? "";   // the status line under the box
   // Held because OpenRig couldn't read its input (draft_input_unknown): never "a half-typed message"; the reason survives a reload.
   H.heldCode = "draft_input_unknown"; sendText("input unknown"); await h.wait(300);
