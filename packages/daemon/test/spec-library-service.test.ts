@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SpecLibraryService } from "../src/domain/spec-library-service.js";
@@ -158,6 +158,7 @@ describe("SpecLibraryService", () => {
     const folder = join(tmpDir, "impl");
     mkdirSync(folder);
     writeFileSync(join(folder, "agent.yaml"), VALID_AGENT_YAML);
+    chmodSync(join(folder, "agent.yaml"), 0o666); // more than the usual umask gives a new file
     const before = join(tmpDir, "before.txt");
     linkSync(join(folder, "agent.yaml"), before);
     const lib = createLibrary();
@@ -167,6 +168,7 @@ describe("SpecLibraryService", () => {
     // Writing into the old file would show through its second name.
     expect(readFileSync(before, "utf-8")).toBe(VALID_AGENT_YAML);
     expect(readdirSync(folder)).toEqual(["agent.yaml"]);
+    expect(statSync(join(folder, "agent.yaml")).mode).toBe(statSync(before).mode);
   });
 
   it("rename moves a nested file with a name of its own, unless the new name is taken", () => {

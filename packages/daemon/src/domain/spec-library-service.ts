@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, relative, dirname, extname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { isMap, isScalar, parse as parseYaml, parseDocument, visit } from "yaml";
@@ -277,7 +277,8 @@ export class SpecLibraryService {
       const target = realpathSync(entry.sourcePath);
       const staged = `${target}.${randomUUID()}.tmp`;
       try {
-        writeFileSync(staged, nextYaml, { encoding: "utf-8", mode: statSync(target).mode });
+        writeFileSync(staged, nextYaml, "utf-8");
+        chmodSync(staged, statSync(target).mode);
         renameSync(staged, target);
       } catch (err) {
         rmSync(staged, { force: true });
