@@ -626,8 +626,11 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // returns where it stands and never sends twice). Refused: Core closed the local row failed and says why.
       let r = await post(path, payload);
       if (!(r?.status === 201 && r.body?.state === "sent") && !(r?.status === 201 && r.body?.state === "refused") && !(r?.status >= 400 && r?.status < 500)) r = await post(path, payload);
-      // A Core that doesn't send attachments answers sent without them: the words went, the picture didn't, and the person is told.
-      if (r?.status === 201 && r.body?.state === "sent" && r.body?.localQitemId === requestId) return { ok: true, id: requestId, ...(payload.attachments && !(Array.isArray(r.body?.attachments) && r.body.attachments.length) ? { pictureNotSent: true } : {}) };
+      // Sent with a picture means it went: Core refuses the whole request when a picture can't go (invalid_file, file_not_sent below), and its
+      // reply never lists what went. Only a reply that says the hub took the request but refused its attachment (attachmentsRefused) says the
+      // words went alone; any other reply claims nothing about the picture (0.8.8 testing: every picture read as not sent).
+      if (r?.status === 201 && r.body?.state === "sent" && r.body?.localQitemId === requestId) return { ok: true, id: requestId,
+        ...(payload.attachments && Array.isArray(r.body?.attachmentsRefused) && r.body.attachmentsRefused.length ? { pictureNotSent: true } : {}) };
       // The picture couldn't go (Core: invalid_file, file_not_sent): nothing was sent.
       if (r?.status >= 400 && r?.status < 500 && (r.body?.error === "invalid_file" || r.body?.error === "file_not_sent")) return { ok: false, why: "The picture couldn't go to the network, so nothing was sent." };
       if (r?.status === 201 && r.body?.state === "refused") return { ok: false, why: "The network didn't accept this request." };
