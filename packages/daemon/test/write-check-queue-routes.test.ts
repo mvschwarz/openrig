@@ -333,6 +333,46 @@ describe("handoff and claim snapshots (tests 5, 11)", () => {
     expect((await post(daemon, `/${item.qitemId}/claim`, {}, as(BETA))).status).toBe(409);
     expect(daemon.repo.getById(item.qitemId)!.state).toBe("pending");
   });
+
+  it("a custody holder change during a claim's check is refused (11c, claim)", async () => {
+    const item = await row(daemon);
+    // The row is given to another seat while the checker runs, with no transition: the holder the checker was shown is gone.
+    daemon.setDecide(() => { daemon.db.prepare("UPDATE queue_items SET destination_session = ? WHERE qitem_id = ?").run(GAMMA, item.qitemId); return { verdict: "allow" }; });
+    const res = await post(daemon, `/${item.qitemId}/claim`, {}, as(BETA));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_state_changed", changedDuringWriteCheck: "its custody holder changed" });
+    expect(daemon.repo.getById(item.qitemId)!.state).toBe("pending");
+  });
+
+  it("a changed effective value during a local handoff's check is refused (11d, handoff)", async () => {
+    const item = await row(daemon);
+    // The handoff names no body, so the successor's body is the row's: a change to it with no transition changes what was checked.
+    daemon.setDecide(() => { daemon.db.prepare("UPDATE queue_items SET body = ? WHERE qitem_id = ?").run("rewritten meanwhile", item.qitemId); return { verdict: "allow" }; });
+    const res = await post(daemon, `/${item.qitemId}/handoff`, { toSession: GAMMA, nudge: false }, as(BETA));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_state_changed", changedDuringWriteCheck: "the values checked changed" });
+    expect(daemon.repo.getById(item.qitemId)!.state).toBe("pending");
+  });
+
+  it("a changed effective value during a park toward another host's blocker is refused by the snapshot (11d, update with readRow)", async () => {
+    const far = makeDaemon();
+    const upstream = await far.repo.create({ sourceSession: ALPHA, destinationSession: GAMMA, body: "upstream", nudge: false } as never);
+    const registry: HostRegistry = { hosts: [{ id: "far", transport: "http", url: "http://far.test" }] };
+    const home = makeDaemon({ registry: () => ({ ok: true, registry }),
+      fetchImpl: (async (url: string | URL, init?: RequestInit) => far.app.request(new URL(String(url)).pathname, init)) as typeof fetch });
+    try {
+      const item = await home.repo.create({ sourceSession: ALPHA, destinationSession: BETA, body: "w", nudge: false } as never);
+      home.repo.claim({ qitemId: item.qitemId, destinationSession: BETA });
+      // A non-closing update keeps the row's own resolution, so the checker was shown it; it changes with no transition.
+      home.setDecide(() => { home.db.prepare("UPDATE queue_items SET resolution = ? WHERE qitem_id = ?").run("changed meanwhile", item.qitemId); return { verdict: "allow" }; });
+      const res = await home.app.request(`/api/queue/${item.qitemId}/update`, { method: "POST", headers: { "Content-Type": "application/json", ...as(BETA) },
+        body: JSON.stringify({ state: "blocked", blockedOn: `host:far/${upstream.qitemId}` }) });
+      expect(res.status).toBe(409);
+      // The snapshot's own refusal (it names what changed), not the readRow guard's: the row wasn't parked before.
+      expect(await res.json()).toMatchObject({ error: "qitem_state_changed", changedDuringWriteCheck: "the values checked changed" });
+      expect(home.repo.getById(item.qitemId)!.state).toBe("in-progress");
+    } finally { far.db.close(); home.db.close(); }
+  });
 });
 
 describe("nested writes and the ledger (tests 7, 17, 19, 22; review condition 2)", () => {

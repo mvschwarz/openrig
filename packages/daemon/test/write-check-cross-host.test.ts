@@ -22,7 +22,7 @@ const ALPHA = "alpha@example-rig";
 const BETA = "beta@example-rig";
 const GAMMA = "gamma@example-rig";
 
-interface Input { op: string; host: string; nested: null | { by: string; depth: number }; fields: Record<string, unknown> }
+interface Input { op: string; host: string; nested: null | { by: string; depth: number }; fields: Record<string, unknown>; forwardedFrom: unknown }
 interface Node {
   id: string; db: Database.Database; repo: QueueRepository; app: Hono; calls: Input[];
   received: Array<{ path: string; headers: Record<string, string> }>;
@@ -165,6 +165,15 @@ describe("each configured daemon checks its own effect (test 6, test 14)", () =>
     ]));
   });
 
+  it.each(OPS)("$name: the destination's checker sees forwardedFrom naming the forwarding host; the source's sees null (design 7)", async (op) => {
+    source.setting.value = CHECKER;
+    dest.setting.value = CHECKER;
+    const res = await op.run();
+    expect(res.status).toBeLessThan(300);
+    expect(source.calls.map((c) => c.forwardedFrom)).toEqual([null]);
+    expect(dest.calls.map((c) => c.forwardedFrom)).toEqual(["host-a"]);
+  });
+
   it("a handoff whose successor the destination refused leaves the source open", async () => {
     dest.setting.value = CHECKER;
     dest.decide.fn = refuse("no");
@@ -183,6 +192,39 @@ describe("a cross-host handoff's snapshot (test 11)", () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ error: "qitem_state_changed" });
     expect(dest.received).toEqual([]);
+    expect(source.repo.getById(row.qitemId)!.state).toBe("pending");
+  });
+
+  it("a changed effective value during the check is refused before forwarding (11d): nothing reaches the destination", async () => {
+    source.setting.value = CHECKER;
+    const row = await sourceRow();
+    // The handoff names no body, so the successor's body is the row's: a change to it with no transition changes what was checked.
+    source.decide.fn = () => { source.db.prepare("UPDATE queue_items SET body = ? WHERE qitem_id = ?").run("rewritten meanwhile", row.qitemId); return { verdict: "allow" }; };
+    const res = await call(source, `/api/queue/${row.qitemId}/handoff`, { toSession: GAMMA, hostId: "host-b", nudge: false }, { "X-OpenRig-Session": BETA });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_state_changed", changedDuringWriteCheck: "the values checked changed" });
+    expect(dest.received).toEqual([]);
+    expect(source.repo.getById(row.qitemId)!.state).toBe("pending");
+  });
+
+  it("a custody change during the check is refused before forwarding (11c): nothing reaches the destination", async () => {
+    source.setting.value = CHECKER;
+    const row = await sourceRow();
+    source.decide.fn = () => { source.db.prepare("UPDATE queue_items SET destination_session = ? WHERE qitem_id = ?").run(GAMMA, row.qitemId); return { verdict: "allow" }; };
+    const res = await call(source, `/api/queue/${row.qitemId}/handoff`, { toSession: GAMMA, hostId: "host-b", nudge: false }, { "X-OpenRig-Session": BETA });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_state_changed" });
+    expect(dest.received).toEqual([]);
+  });
+
+  it("a changed effective value while the successor is forwarded is refused before the local close (11d): the source stays open", async () => {
+    source.setting.value = CHECKER;
+    dest.setting.value = CHECKER;
+    const row = await sourceRow();
+    dest.decide.fn = () => { source.db.prepare("UPDATE queue_items SET body = ? WHERE qitem_id = ?").run("rewritten during the forward", row.qitemId); return { verdict: "allow" }; };
+    const res = await call(source, `/api/queue/${row.qitemId}/handoff`, { toSession: GAMMA, hostId: "host-b", nudge: false }, { "X-OpenRig-Session": BETA });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "qitem_state_changed", outcome: "partial", changedDuringWriteCheck: "the values checked changed" });
     expect(source.repo.getById(row.qitemId)!.state).toBe("pending");
   });
 
