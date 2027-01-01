@@ -1,8 +1,10 @@
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { userHome } from "../src/openrig-compat.js";
 import { seatRuntimeHomeBySession, codexObservationHomeForSession, claudeConfigRootFor, declaredRuntimeHomes, effectiveRuntimeHome, seatAccountHome, seatRuntimeHome, withoutRuntimeHomes, withoutIgnoredRuntimeHomes } from "../src/domain/seat-runtime-home.js";
 
 // A seat's own runtime home comes from its stored `env:`: the member's value, else the rig's.
@@ -83,6 +85,16 @@ describe("withoutRuntimeHomes and claudeConfigRootFor", () => {
     expect(claudeConfigRootFor(d, "plain", { CLAUDE_CONFIG_DIR: "/daemon/claude" }, "/users/op")).toBe("/daemon/claude");
     expect(claudeConfigRootFor(d, "plain", {}, "/users/op")).toBe("/users/op/.claude");
     expect(claudeConfigRootFor(d, undefined, {}, "/users/op")).toBe("/users/op/.claude");
+  });
+
+  it("with no home passed and HOME empty, reads ~/.claude under the account home seats are launched with", () => {
+    const d = db({ members: { plain: undefined } });
+    const saved = process.env.HOME;
+    try {
+      process.env.HOME = "";
+      expect(claudeConfigRootFor(d, "plain", {})).toBe(path.join(userHome(), ".claude"));
+      expect(path.isAbsolute(claudeConfigRootFor(d, "plain", {}))).toBe(true);
+    } finally { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; }
   });
 });
 
