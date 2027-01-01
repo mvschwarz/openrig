@@ -20,7 +20,7 @@ const QITEM_ID = /^qitem-[A-Za-z0-9-]{1,96}$/;
 const FINAL = new Set(["done", "canceled", "denied", "failed"]);
 const HANDED_ON = "handed-off";
 /** The work tags a copy carries to the hub (what it's about), never the card's routing or bookkeeping tags. */
-const WORK_TAG = /^(project|mission|slice|service|workstream):[^\s]{1,120}$/;
+const WORK_TAG = /^(project|mission|slice|service|workstream):[A-Za-z0-9._:/-]{1,120}$/;
 
 /** The copy: its body (the first line naming whom the card asks, a blank line, then the card's words), and the card's words alone. */
 export interface MirrorCopy { body: string; words: string; summary: string | null; humanQuestions: HumanQuestion[] | null; tags: string[] }

@@ -777,7 +777,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   let peer = askPerson ? ASK_PERSON_PEER : text(input.peer) || (requesterLocal ? `requester of ${requesterLocal}` : "");
   const requestId = text(input.requestId);
   const body = typeof input.body === "string" ? input.body : "";
-  const summary = text(input.summary) || null;
+  // A mirror's recorded summary is also its answer-check snapshot: keep the card's exact words, including padding.
+  const summary = mirrorOf && typeof input.summary === "string" ? input.summary : text(input.summary) || null;
   if (!peer) throw new NetworkBindingError("invalid_peer", "Name the peer as rig network peers lists it.");
   if (requesterLocal && text(input.peer)) throw new NetworkBindingError("invalid_request_route", "Choose a peer or --requester-of, not both.");
   if (!requestId || /\s/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "Give the request an id of your own with no spaces, unique to this request; retry only with the same id.");
@@ -1757,6 +1758,16 @@ async function closeMirrorOnHub(deps: NetworkRequestDeps, receipt: RequestRow, h
   if (!shown) {
     noteError(deps, receipt, MIRROR_COPY_UNKNOWN);
     throw new HubError("unavailable", MIRROR_COPY_UNKNOWN);
+  }
+  if (handedOn(shown)) {
+    const { end, stopped } = await requestEndOnHub(hub, shown);
+    if (!end || handedOn(end) || !HUB_FINAL.has(end.state)) {
+      const message = stopped?.message ?? "The network copy has a waiting or unreadable successor, so it isn't confirmed closed yet.";
+      noteError(deps, receipt, message);
+      if (stopped) throw stopped;
+      throw new NetworkBindingError("mirror_still_open", message, 409);
+    }
+    shown = end;
   }
   if (HUB_FINAL.has(shown.state)) {
     finish(shown.state, "Already closed on the network");

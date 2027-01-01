@@ -4790,6 +4790,30 @@ describe("network connector", () => {
         expect(bare.body).not.toContain("@external");
       });
 
+      it("a mirror omits unsupported copied work tags without changing the local card", async () => {
+        const { post, card } = await setup();
+        const tags = ["project:shop", "project:\u00e9cole", "service:web@host", "slice:notes/v2", "network-binding:x"];
+        await card(CARD, { tags });
+        const response = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(response.status).toBe(201);
+        expect(hub.personAsks.at(-1)?.tags).toEqual(["project:shop", "slice:notes/v2"]);
+        expect(repo.getById(CARD)?.tags).toEqual(tags);
+      });
+
+      it.each([" Ship the notes? ", "   "])("an unchanged mirror summary %j accepts its network answer", async (summary) => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { summary, humanQuestions: questions });
+        const response = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(response.status).toBe(201);
+        const sent = await response.json();
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them",
+          humanAnswers: { ship: "yes" }, answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)?.summary).toBe(summary);
+        expect(repo.getById(CARD)?.state).toBe("done");
+        expect(repo.getById(CARD)?.relayedAnswers?.relays).toEqual([expect.objectContaining({ optionId: "yes", channel: "network" })]);
+      });
+
       it("a network answer is recorded on the card as the person's, channel network with Core's network record; the request closes and says so", async () => {
         const { binding, post, card } = await setup();
         await card(CARD, { humanQuestions: questions });
@@ -4849,6 +4873,36 @@ describe("network connector", () => {
         expect(repo.getById(R)!.state).toBe("done");
         expect(await (await post(`/requests/${R}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here", already: true });
         expect((await (await post("/requests/route-nothing/answered-elsewhere", {})).json()).error).toBe("request_not_found");
+      });
+
+      it.each(["pending", "unreadable", "missing", "no successor"])("answered-elsewhere retains a handed-on copy with a %s successor", async (mode) => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        const successor = "hub-question-successor";
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "handed_off_to",
+          successor: mode === "no successor" ? null : successor });
+        if (mode !== "missing") hub.items.set(successor, { ...hub.items.get(sent.hubQitemId)!, qitemId: successor,
+          state: "pending", closureReason: null, successor: null });
+        if (mode === "unreadable") hub.duringShow = (id) => { if (id === successor) throw new HubError("unavailable", "controlled successor read failure"); };
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "The local answer." });
+        const response = await post(`/requests/${R1}/answered-elsewhere`, {});
+        expect(response.status).toBe(mode === "unreadable" ? 503 : 409);
+        expect((await response.json()).message).toMatch(/successor|controlled successor/);
+        expect(repo.getById(R1)?.state).toBe("blocked");
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toEqual({ settled_at: null });
+        expect(hub.elsewhere).toHaveLength(0);
+        expect(hub.closes).toBe(0);
+        expect(hub.personAsks).toHaveLength(1);
+        // Once the same successor is readable and final, retry can release the slot without sending the local answer over it.
+        hub.duringShow = null;
+        Object.assign(hub.items.get(sent.hubQitemId)!, { successor });
+        hub.items.set(successor, { ...hub.items.get(sent.hubQitemId)!, qitemId: successor,
+          state: "done", closureReason: "no-follow-on", resolution: "The successor's answer.", successor: null });
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "closed-on-network", already: true });
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toEqual({ settled_at: expect.any(String) });
+        expect(hub.elsewhere).toHaveLength(0);
+        expect(hub.items.get(successor)?.resolution).toBe("The successor's answer.");
       });
 
       it("answered-elsewhere: a card closed here without an answer withdraws the copy", async () => {
