@@ -56,6 +56,8 @@ import { kernelMember, kernelNameOf } from "../web/places/agents/kernel-team.mjs
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+/** Saving or typing a picture has one bounded wait at the host. */
+const TERMINAL_IMAGE_TIMEOUT_MS = 30_000;
 /** A picture sent with a message: what a refusal says. */
 export const PICTURE_WORDS = Object.freeze({
   tooBig: "That picture is too big. The limit is 10 MB.", kinds: "Only PNG, JPEG, GIF and WebP pictures can be sent.", notOne: "That isn't a picture this can send.",
