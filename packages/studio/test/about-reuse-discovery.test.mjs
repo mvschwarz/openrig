@@ -11,27 +11,28 @@ const agent = (seat) => ({ key: "k-" + seat, seat, runtime: "claude-code", logic
 const GROUPS = [{ group: "Your team", rig: "ops", agents: [agent("lead@ops")] }, { group: "lab", rig: "lab", agents: [agent("lead@lab")] }];
 const node = (rig, model) => ({ nodeId: `${rig}-lead`, rigId: `rig-${rig}`, logicalId: "team.lead", canonicalSessionName: `lead@${rig}`, runtime: "claude-code", model, sessionStatus: "running", resumeToken: `rt-${rig}` });
 
-async function serve(t, { discovery = undefined } = {}) {
+async function serve(t, { discovery = undefined, groups = () => GROUPS, labNodes = () => [node("lab", "own-lab")] } = {}) {
   let clock = 1_000_000;
   const cfg = { agentRigs: "all", port: 0, origins: [], daemon: "http://daemon.invalid", workspace: "Desk", lead: "lead@ops", owner: { name: "F" }, writes: true, roots: {}, apps: [], appsRoot: null, dataDir: null };
-  const boxChat = { handle: async (_req, verb) => (verb === "roster" ? [200, { groups: GROUPS }] : [200, { messages: [] }]),
+  const boxChat = { handle: async (_req, verb) => (verb === "roster" ? [200, { groups: groups() }] : [200, { messages: [] }]),
     ...(discovery ? { discovery: () => discovery(clock) } : {}) };
   const reads = [];
   const host = await createHost(cfg, { now: () => clock, boxChat, fetchImpl: async (input) => {
     const p = new URL(input).pathname; reads.push(p);
     if (p === "/api/ps") return new Response(JSON.stringify([{ rigId: "rig-ops", rigName: "ops" }, { rigId: "rig-lab", rigName: "lab" }]));
     if (p === "/api/rigs/rig-ops/nodes") return new Response(JSON.stringify([node("ops", "own-ops")]));
-    if (p === "/api/rigs/rig-lab/nodes") return new Response(JSON.stringify([node("lab", "own-lab")]));
+    if (p === "/api/rigs/rig-lab/nodes") { const list = labNodes(); return list ? new Response(JSON.stringify(list)) : new Response("{}", { status: 500 }); }
     return new Response("[]");
   } });
   const server = http.createServer(host); await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const origin = "http://127.0.0.1:" + server.address().port; cfg.port = server.address().port; cfg.origins = [origin];
   t.after(() => { host.close?.(); server.closeAllConnections(); server.close(); });
-  const models = async () => { const r = await (await fetch(origin + "/api/studio/agents")).json(); return Object.fromEntries(r.agents.map((a) => [a.id, a.about?.model ?? null])); };
+  const agents = async () => (await (await fetch(origin + "/api/studio/agents")).json()).agents;
+  const models = async () => Object.fromEntries((await agents()).map((a) => [a.id, a.about?.model ?? null]));
   const ownReads = () => reads.filter((p) => p === "/api/ps" || /\/api\/rigs\/[^/]+\/nodes$/.test(p)).length;
   // The Agents read serves its last answer and refreshes behind it: read until the refresh that's wanted has landed.
   const until = async (/** @type {(m: any) => boolean} */ ok) => { const end = performance.now() + 2000; for (;;) { const m = await models(); if (ok(m)) return m; assert(performance.now() < end, "refresh never landed"); await new Promise((r) => setTimeout(r, 20)); } };
-  return { models, until, ownReads, reads, tick: (ms) => { clock += ms; }, now: () => clock };
+  return { agents, models, until, ownReads, reads, tick: (ms) => { clock += ms; }, now: () => clock };
 }
 const fresh = (clock, over = {}) => ({ key: "k", at: clock - 1000, inflight: null, rigs: [
   { rigId: "rig-ops", rigName: "ops", nodes: [node("ops", "shared-ops")], at: clock - 1000, stale: false, failed: false },
@@ -95,3 +96,26 @@ test("a discovery in flight that fails or hangs never fails or holds About: it r
   assert.ok(performance.now() - started < 6000, "bounded: it stopped waiting and read on its own");
 });
 
+// A rig whose nodes read fails keeps its last good nodes. After a stop, a restart and a crash, that kept node still records the stop.
+test("a kept node explains why a seat ended only for the roster's own session, so an earlier stop never explains a newer crash", async (t) => {
+  const S1 = "2026-12-20T08:00:00.000Z", S2 = "2026-12-20T09:00:00.000Z";
+  // before: the kept stop's session; now: the session the roster reports ended; ms: how long after the good read.
+  const run = async ({ now: current, ms, provider = true }) => {
+    let failed = false, session = S1;
+    const s = await serve(t, { groups: () => [GROUPS[0], { ...GROUPS[1], agents: [{ ...agent("lead@lab"), available: false, state: "exited", activity: { state: null, at: session } }] }],
+      labNodes: () => (failed ? null : [{ ...node("lab", "own-lab"), sessionStatus: "exited", intentionallyStopped: true, sessionStartedAt: S1 }]),
+      // Too old for About to reuse, so the host reads the nodes itself; it still says which session the roster is about.
+      ...(provider ? { discovery: (clock) => fresh(clock, { at: clock - 25_000, rigs: [fresh(clock).rigs[0], { ...fresh(clock).rigs[1], nodes: [{ ...node("lab", "x"), sessionStatus: "exited", sessionStartedAt: session }] }] }) } : {}) });
+    const lab = async () => (await s.agents()).find((a) => a.id === "lead@lab");
+    assert.equal((await lab()).state, "stopped", "the stop, read in its own session");
+    failed = true; session = current; s.tick(ms);
+    const seen = ms > 20_000 ? s.ownReads() + 3 : 0, end = performance.now() + 2000;
+    // The refresh runs behind the served answer: wait until it has landed (its own activity time says so).
+    const marked = async () => { const a = await lab(); return s.ownReads() >= seen && a.about.lastActivity === current ? a : null; };
+    for (;;) { const a = await marked(); if (a) return (await lab()).state; assert(performance.now() < end, "refresh never landed"); await new Promise((r) => setTimeout(r, 20)); }
+  };
+  assert.equal(await run({ now: S2, ms: 6_000 }), "exited", "a newer session: the earlier stop says nothing about it");
+  assert.equal(await run({ now: S2, ms: 25_000 }), "exited");
+  assert.equal(await run({ now: S1, ms: 25_000 }), "stopped", "the same session: still a deliberate stop, however long the reads fail");
+  assert.equal(await run({ now: S2, ms: 25_000, provider: false }), "exited", "no session to compare (an older Apps): only a recent node explains it");
+});

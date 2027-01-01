@@ -144,16 +144,24 @@ has the cases.
 - **What it needs:** macOS or Linux, Node.js 22 or 24, tmux, and Claude Code or Codex signed in. Check only what's
   missing: `node --version`, `tmux -V`, `claude auth status` or `codex login status`.
 - **Install:** `npm install -g @openrig/cli`, then `rig setup --providers codex` (or `claude`, or `both`: the harness
-  the person uses). Before it runs, run it with `--dry-run` (that changes nothing), then put all of setup's choices in
-  one message, plain words first and each with its default, for example: "Here's what I'll set up: tmux, which keeps
-  the agents running, with a few OpenRig lines in its settings file; Herdr, a window for watching your team (yes); and,
-  because Tailscale is on, OpenRig reachable from your other computers on your Tailscale network (yes, or keep it on
-  this computer only). Then I'll start OpenRig, which adds some settings and skills for Claude Code and Codex in your
+  the person uses). Before installing, explain what the CLI install and setup will change. Use the authorization the
+  person has already given for the changes it covers, including a clear request to install OpenRig; a question about
+  what OpenRig is, or a goal for this skill that doesn't ask for an install, isn't one. Ask once about any setup change
+  they haven't authorized, and don't ask them to approve the CLI install again. Put the CLI install and all of setup's
+  choices in one message, the install first, plain words first and each with its default, for example: "Here's what
+  I'll set up: OpenRig's `rig` command, installed with npm (`npm install -g @openrig/cli`); tmux, which keeps the
+  agents running, with a few OpenRig lines in its settings file; and Herdr, a window for watching your team (yes).
+  Then I'll start OpenRig, which adds some settings and skills for Claude Code and Codex in your
   home folder and starts OpenRig's own helper agents. OpenRig's agents are set up to use two online services, Exa
   for web search and research and Context7 for library documentation: what an agent asks one goes to it and can
-  include project information, and Claude Code may connect to them at startup. OK, or tell me what to leave out?" Name only what the dry run shows: tmux or the
-  harness only if it would install them (the lines in tmux's settings file always), and the Tailscale line only when
-  it reports `daemonBind`. A no to Herdr is
+  include project information, and Claude Code may connect to them at startup. OK, or tell me what to leave out?" Name
+  tmux or the harness only if the checks above found them missing (the lines in tmux's settings file always). When
+  their authorization already covers everything the message names, say it as what you're about to do and go on,
+  without its closing question; otherwise ask, and wait only for the choice still missing. Then install the CLI, and
+  run setup with `--dry-run` (that changes nothing) before it runs for real. If the dry run shows a change your
+  message didn't name, ask about only that one before setup runs; the rest of what they authorized stands.
+  The usual one is Tailscale: when the dry run reports `daemonBind`, ask whether OpenRig should be reachable from
+  their other computers on their Tailscale network (yes, or keep it on this computer only). A no to Herdr is
   `--no-herdr`; keeping it on this computer is `rig config set daemon.host 127.0.0.1` before the daemon starts. Don't
   ask again about anything this message settled. Setup doesn't start the daemon: the start sentence is always in the
   message, and so is the online services one (its full words, and the folders it also applies to, are in

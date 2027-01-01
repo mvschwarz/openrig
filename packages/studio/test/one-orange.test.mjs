@@ -18,7 +18,7 @@ test("a lead waiting for its sign-in: Say hello and Send are quiet; the head's S
   assert.equal(needsSignIn({ about: { signinNeeded: "codex" } }), true);
   assert.equal(needsSignIn({ about: { activity: "needs-input" } }), false, "a prompt isn't a sign-in");
   assert.equal(AGENTS.split('class=${needsSignIn(a) ? "btn sm" : "btn pri sm"} type="button" data-say-hello').length - 1, 2, "both Say hello cards");
-  assert.ok(AGENTS.includes('if (v2) form.querySelector("button").classList.toggle("primary", !needsSignIn(a) && !opts.asks?.items?.some((/** @type {any} */ x) => !x.done));'),
+  assert.ok(AGENTS.includes('if (v2) form.querySelector("button[type=submit]").classList.toggle("primary", !needsSignIn(a) && !opts.asks?.items?.some((/** @type {any} */ x) => !x.done));'),
     "Send is quiet while a sign-in is needed or a card in the thread still asks (an answered card doesn't)");
 });
 

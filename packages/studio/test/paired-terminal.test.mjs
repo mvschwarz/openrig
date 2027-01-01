@@ -161,7 +161,7 @@ test("the relay's close words: one per code, Reconnect only for 4503, and Studio
   assert.deepEqual(relayClose(4409, who), { words: "Harbor box is only reachable over ssh, so Studio can't open its terminal.", retry: false });
   assert.deepEqual(relayClose(4404, who), { words: "Harbor box isn't connected to this Studio any more.", retry: false });
   // The target's own closes, by Core's exact reasons: only what Studio knows. A close that says
-  // the session is gone is stopped: the page then reads the agent as Offline (the chip kept saying running).
+  // the session is gone is stopped: the page then reads the agent as Stopped (the chip kept saying running).
   assert.deepEqual(relayClose(1011, { ...who, reason: "terminal attach failed" }), { words: "builder isn't running.", retry: true, stopped: true });
   assert.deepEqual(relayClose(1011, { ...who, reason: "terminal broker unavailable" }), { words: "builder's terminal closed. Reconnect to open it again.", retry: true, quiet: true },
     "the broker race: the seat still runs; one quiet reconnect, then these words with Reconnect");

@@ -82,7 +82,7 @@ openrig-shell[narrow] .wk-desk{display:none}
 .wk-progw{color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
 .wk-prog.warn .wk-progw{color:var(--or-wait)}
 .wk-prog.bad .wk-progw{color:var(--or-danger)}
-.wk-prog.done .wk-progw{color:var(--or-muted)}
+.wk-prog:is(.done,.off) .wk-progw{color:var(--or-muted)}
 .wk-who{white-space:nowrap}
 .wk-av{width:18px;height:18px;margin-right:6px;font-size:var(--or-tag-size);font-weight:600}
 .wk-you{font-weight:400}
