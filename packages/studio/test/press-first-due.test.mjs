@@ -26,7 +26,8 @@ test.afterEach(() => { _closeStores(); _resetAgents(); _resetPressCache(); _rese
 test.after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 // ---- the words ----
-test("the words: tonight / today / tomorrow / a later day, in the owner's zone, the time as Made by says it without :00 on the hour", () => {
+test("the words: tonight / today / tomorrow / a later day, in the owner's zone, the time as Made by says it without :00 on the hour", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: T0 }); // Keep the rendering clock in the fixture year.
   const w = (/** @type {string} */ at, now = T0) => sp(dueWords(at, PT, { now, ...en }));
   assert.equal(w(POST_AT), "tonight at 10 PM");
   assert.equal(w(FRONT_AT), "tomorrow at 6:30 AM");
@@ -202,7 +203,7 @@ async function draw(/** @type {any} */ press, roster = { agents: [{ id: "dev-bui
 test("the page: the empty Press says when, the lead named as Agents names it; with nothing registered, today's line", async () => {
   const now = Date.now(), at = (/** @type {number} */ h) => new Date(now + h * 3600_000).toISOString();
   const h = await draw({ ok: true, empty: true, groups: [], firstDue: { post: { lead: "dev-build@starter", at: at(2) }, front: { at: at(30) }, tz: "UTC" } });
-  assert.match(h, /<p>Dev Build's first post comes (tonight|today|tomorrow) at [^<]+, and the first front page (tomorrow|on \d+ \w+) at [^<]+\.<\/p>/);
+  assert.match(h, /<p>Dev Build's first post comes (tonight|today|tomorrow) at [^<]+, and the first front page (tomorrow|on \d+ \w+( \d{4})?) at [^<]+\.<\/p>/);
   assert.doesNotMatch(h, /land here by day/);
   // Before the first piece Home opens on Today: one ask box to the lead, and the Press's line at the foot.
   assert.match(h, /data-today-ask/, "Today's one way to start");

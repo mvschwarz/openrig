@@ -18,6 +18,9 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "../src/domain/wake-records.js";
+import { WakeGate } from "../src/domain/wake-gate.js";
+import { sendReceipt, type SendResult } from "../src/domain/session-transport.js";
 
 // A send bound to an original conversation: the native record check is the expected-identity suite's; here it passes,
 // so the only question is whether the bridge takes the send.
@@ -301,6 +304,33 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     expect(s.writes.filter((w) => w === "paste")).toHaveLength(1);
   });
 
+  // A plain message handed back for typing whose fallback is refused because the seat is at a prompt or dialog (nothing
+  // typed: target_needs_input, not_reached) stays the bridge's, as for a tmux that didn't answer: the sender already has its
+  // bridged receipt, so ending it failed would lose it. It's tried again at the bridge's next turn boundary or sweep, each
+  // typing nothing while the prompt holds; the seat's loop stops at it, so nothing behind it overtakes it.
+  const atPrompt = (sessionName: string) => ({ ok: false as const, sessionName, sent: false, inputPhase: "not_reached" as const,
+    reason: "target_needs_input", error: `Refused: '${sessionName}' is at an interactive prompt (selection_prompt). No text was sent.` });
+  it.each(["released", "still queued"] as const)("keeps a plain message whose typed fallback met a dialog (%s), and types it once after it closes", async (when) => {
+    const s = await seat();
+    s.optInAndArm();
+    const queued = await s.transport.send(s.sessionName, "From: peer@team\n---\nhello\n---", { actorSession: "peer@team" });
+    const id = queued.outboxIds![0]!;
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async (_name: string, _text: string, sendOpts?: { hookBridgeFallback?: { whileLeased?: (r: unknown) => void } }) => {
+      if (when === "released") s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture: handed back, then the dialog held the send");
+      return underLease(sendOpts, atPrompt(s.sessionName)) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("sending");
+    expect(s.bridge.queued(s.nodeId).map((row) => row.outboxId)).toEqual([id]);
+    expect(s.writes).toEqual([]);
+    vi.mocked(s.transport.send).mockRestore();
+    const typed = await s.transport.sweepHookBridge();
+    expect(typed.map((t) => t.outboxId)).toEqual([id]);
+    expect(s.writes.filter((w) => w === "paste")).toHaveLength(1);
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+  });
+
   // A queue wake isn't kept: the wake ladder sends a wake for its row again, so keeping it too could wake the seat twice.
   it("ends a queue wake whose typed fallback met a frozen tmux as today; the wake ladder sends it again", async () => {
     const s = await seat();
@@ -416,6 +446,27 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     expect(typed).toHaveLength(1);
     expect(s.writes.filter((w) => w === "paste")).toHaveLength(1);
     expect(new OutboxHandler(s.db).getById(second.outboxIds![0]!)?.deliveryState).toBe("sending"); // the bridge's, claimed
+  });
+  it("records a typed fallback that a waiter claimed first under its own entry, so the bridge's end settles that attempt", async () => {
+    const s = await seat();
+    const attempts = new WakeAttemptsStore(s.db);
+    const gate = new WakeGate({ attempts, reader: wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(s.db), drainHolds: () => false }),
+      seatOf: (name) => ({ nodeId: s.nodeId, generation: s.occupant, sessionName: name }), readSendResult: (r) => sendReceipt(r as SendResult) });
+    s.transport.attachWakeGate(gate);
+    s.optInAndArm();
+    await s.transport.send(s.sessionName, "From: peer@team\n---\none\n---", { actorSession: "peer@team" });
+    const second = (await s.transport.send(s.sessionName, "From: peer@team\n---\ntwo\n---", { actorSession: "peer@team" })).outboxIds![0]!;
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    s.hooks.onPaste = () => {
+      const { armId } = s.bridge.arm({ nodeId: s.nodeId, sessionName: s.sessionName, generation: s.occupant, hookEvent: "Stop" });
+      s.bridge.poll(s.nodeId, armId);
+    };
+    await s.transport.sweepHookBridge();
+    // The sweep's typed fallback for the second found the waiter had it: nothing typed, and the result named no entry.
+    const fallback = () => s.db.prepare("SELECT fact, route, outbox_id FROM wake_attempts WHERE decider = 'hook-bridge-fallback' AND subject = ?").get(second);
+    expect(fallback()).toEqual({ fact: "queued-not-started", route: "hook-bridge", outbox_id: second });
+    gate.bridgeEnded({ outboxId: second, kind: "handed-to-hook" });
+    expect(fallback()).toMatchObject({ fact: "accepted", outbox_id: second });
   });
   // #3270 round 2.
   /** A queue whose wakes go through this seat's real transport, as startup wires it. */

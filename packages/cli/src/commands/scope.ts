@@ -563,7 +563,7 @@ function buildSliceCreateCommand(): Command {
           intent,
           depends_on: dependsOn,
         });
-        const proofBody = renderSliceProofTemplate({ id, title });
+        const proofBody = renderSliceProofTemplate({ id, title, slice: sliceFolder, mission: mission.name });
         const readmePath = path.join(sliceAbs, "SPEC.md");
         const proofPath = path.join(sliceAbs, "PROOF.md");
         let scaffoldCompleted = false;
@@ -1889,7 +1889,7 @@ function buildAuditCommand(): Command {
               proofFilePath: proofFile,
               proofDirExists: fs.existsSync(proofDir),
               proofDirPath: proofDir,
-              proofDirHasEntries: directoryHasEntries(proofDir),
+              proofDirHasEntries: proofDirectoryHasEntries(proofDir),
               hasProofPacket: hasProofPacketForSlice(dogfoodEvidenceRoot, entry),
               // OPR.0.4.4.19 FR-10 backstop inputs.
               proofArtifacts: listProofArtifactsForAudit(proofDir),
@@ -2018,9 +2018,9 @@ function extractFrontmatterRaw(content: string): string | null {
   return match ? match[1]! : null;
 }
 
-function directoryHasEntries(dir: string): boolean {
+function proofDirectoryHasEntries(dir: string): boolean {
   try {
-    return fs.readdirSync(dir).some((entry) => !entry.startsWith("."));
+    return fs.readdirSync(dir).some((entry) => !entry.startsWith(".") || entry.toLowerCase().endsWith(".md"));
   } catch {
     return false;
   }
@@ -2692,6 +2692,8 @@ function ensureSliceProofSurface(dir: string, rawId: unknown, fallbackName: stri
   fs.writeFileSync(proofPath, renderSliceProofTemplate({
     id: typeof rawId === "string" ? rawId : fallbackName,
     title: titleFromSlug(fallbackName.replace(/^\d+-/, "")),
+    slice: path.basename(dir),
+    mission: path.basename(path.dirname(path.dirname(dir))),
   }), "utf8");
 }
 

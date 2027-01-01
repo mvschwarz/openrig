@@ -877,6 +877,15 @@ describe("Ps CLI", () => {
       expect(exitCode).toBe(1);
     });
 
+    it("ps --limit rejects a blank value instead of silently showing zero rigs", async () => {
+      psData = [{ rigId: "rig-1", name: "test-rig", status: "running" }];
+      const { logs, exitCode } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--json", "--limit", " "]);
+      });
+      expect(logs.some((l) => l.includes("--limit must be a non-negative integer"))).toBe(true);
+      expect(exitCode).toBe(1);
+    });
+
     // C9a: --fields UX rejection alignment with --filter pattern.
 
     it("ps exposes served keep-alive state in selective and compact node JSON", async () => {

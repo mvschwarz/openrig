@@ -1457,7 +1457,7 @@ describe("--providers: a provider the person didn't choose reads not selected, n
       exec: (cmd: string) => {
         execs.push(cmd);
         if (cmd.startsWith("codex") || cmd.includes("@openai/codex")) throw new Error("codex unavailable");
-        if (cmd === "claude auth status" && !claudeAuth) throw new Error("not logged in");
+        if (cmd.includes("claude auth status") && !claudeAuth) throw new Error("not logged in");   // nor in a new terminal (its login shell)
         return base(cmd);
       },
     });

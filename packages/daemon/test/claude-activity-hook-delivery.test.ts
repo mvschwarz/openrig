@@ -245,6 +245,14 @@ describe("Claude activity-hook delivery — ENABLE (entry present, source + mani
     expect(Object.keys(readSettings(fs).hooks)).toEqual(["Stop"]);
   });
 
+  it("ships 15s UserPromptSubmit timeouts for the activity relay and compaction restore bridge", () => {
+    const manifest = JSON.parse(readFileSync(new URL("../assets/plugins/openrig-core/hooks/claude.json", import.meta.url), "utf8"));
+    const hooks = manifest.hooks.UserPromptSubmit.flatMap((group: any) => group.hooks);
+    for (const script of ["activity-relay.cjs", "compaction-restore-bridge.cjs"]) {
+      expect(hooks.find((hook: any) => hook.command.includes(`/hooks/scripts/${script}"`))?.timeout, script).toBe(15);
+    }
+  });
+
   it("adds the optional permission observation and formatter during normal managed reprojection", async () => {
     const source = `${dirname(RELAY_SRC)}/permission-stop-descriptor.cjs`;
     const formatter = readFileSync(new URL("../assets/plugins/openrig-core/hooks/scripts/permission-stop-descriptor.cjs", import.meta.url), "utf8");

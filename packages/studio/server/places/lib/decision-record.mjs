@@ -9,6 +9,8 @@
 export const SCHEMA = "openrig.decision/v1";
 export const KINDS = ["standing", "one-time"];
 const LIMITS = { title: 120, decision: 600, reason: 600, name: 120, words: 4000 };
+/** The most of a person's words a record keeps (a writer fits longer words to it; every reader checks it). */
+export const WORDS_LIMIT = LIMITS.words;
 // Header keys, in the order they're written. Required ones are checked by validate().
 const KEYS = ["id", "title", "decision", "reason", "kind", "decided-by", "decided-by-id", "at", "asked-by", "path", "source", "project", "mission",
   "slice", "rig", "asked-in", "until", "replaces"];

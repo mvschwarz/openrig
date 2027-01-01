@@ -79,8 +79,8 @@ export interface KernelBootDeps {
   /** The sessions this start's reconcile marked detached. Only a kernel it found down is restored; one already detached
    *  before this start stays down. */
   detachedAtStart?: ReadonlySet<string>;
-  /** Why this home's seats run on a tmux server of its own when the home chose it itself (TmuxServerSelection.automatic),
-   *  shown with the kernel's status. */
+  /** What's to say about this home's tmux server (the selection's note, and seats the startup reconcile found aren't on
+   *  it), shown with the kernel's status. */
   tmuxServerNote?: string;
   /** The daemon's one tracker, which the boot reports on. A new one when absent; the retry passes the daemon's. */
   tracker?: KernelBootTracker;

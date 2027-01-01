@@ -1,4 +1,4 @@
-import { resolveCurrentSessionAddress } from "./session-registry.js";
+import { resolveCurrentSessionAddress, seatReleasedAddress } from "./session-registry.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { SettingsStore, type SettingSource } from "./user-settings/settings-store.js";
 import type Database from "better-sqlite3";
@@ -48,7 +48,8 @@ export function resolveSessionNodeId(db: Database.Database, session: string): st
   const row = db
     .prepare("SELECT node_id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
     .get(session) as { node_id: string } | undefined;
-  return row?.node_id ?? resolveCurrentSessionAddress(db, session)?.nodeId ?? null;
+  return row && !seatReleasedAddress(db, row.node_id, session) ? row.node_id
+    : resolveCurrentSessionAddress(db, session)?.nodeId ?? null;
 }
 
 /** Default orchestrator derivation: the destination's BOUND node → the source of its

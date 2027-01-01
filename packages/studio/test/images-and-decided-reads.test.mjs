@@ -67,6 +67,16 @@ test('PDF byte serving uses application/pdf and preserves range responses from o
   assert.equal(r.status, 206); assert.equal(r.headers.get('content-type'), 'application/pdf'); assert.equal(r.headers.get('content-range'), 'bytes 0-4/40'); assert.equal(gotRange, 'bytes=0-4'); assert.equal(await r.text(), '%PDF-');
 });
 
+// A sound or film this machine's file server sends untyped (an .ogg there is octet-stream) is named from its file, as a PDF is, so the
+// player takes it; a page or picture's type and sandbox are untouched.
+test('a sound sent untyped by the file server is typed by its name, so it plays; its range is kept', async (t) => {
+  const cfg = { roots: { media: '/synthetic' } };
+  const bridge = filesBridge(cfg, 1, async () => new Response('OggS', { status: 206, headers: { 'content-type': 'application/octet-stream', 'content-range': 'bytes 0-3/40', 'accept-ranges': 'bytes' } }));
+  const s = http.createServer((req, res) => bridge(req, res, new URL(req.url, 'http://fixture'))); await new Promise(r => s.listen(0, '127.0.0.1', r)); t.after(() => s.close());
+  const r = await fetch(`http://127.0.0.1:${s.address().port}/api/studio/files/raw?root=media&path=take.ogg`, { headers: { range: 'bytes=0-3' } });
+  assert.equal(r.status, 206); assert.equal(r.headers.get('content-type'), 'audio/ogg'); assert.equal(r.headers.get('content-range'), 'bytes 0-3/40');
+});
+
 async function decidedFixture(t, rows, details, failList = false, transitions = () => []) {
   const { handle } = await import('../server/places/needs.mjs');
   const { _closeStores, _resetAgents } = await import('../server/places/lib/context.mjs');

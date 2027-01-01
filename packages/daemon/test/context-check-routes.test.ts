@@ -306,7 +306,7 @@ describe("/api/context", () => {
     const failingDb = {
       prepare(sql: string) {
         if (sql.includes("FROM sessions")) {
-          return { get() { throw new Error("SQLITE_BUSY: database is locked"); } };
+          throw new Error("SQLITE_BUSY: database is locked");
         }
         return db.prepare(sql);
       },
@@ -317,7 +317,7 @@ describe("/api/context", () => {
     const missingTableDb = {
       prepare(sql: string) {
         if (sql.includes("FROM sessions")) {
-          return { get() { throw new Error("no such table: sessions"); } };
+          throw new Error("no such table: sessions");
         }
         return db.prepare(sql);
       },

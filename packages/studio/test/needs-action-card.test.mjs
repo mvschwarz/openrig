@@ -25,7 +25,10 @@ const cardHtml = (html) => html.split('data-action-card=')[1]?.split('</article>
 test('an open action card: from the agent it speaks for, its words, its one action and Later; nothing to answer or refuse', async () => {
   const c = cardHtml(await draw([card()]));
   assert.match(c, /Connect a chat so you can talk to me/);
-  assert.match(c, /from your Advisor/, 'from the Advisor, never from the network hub');
+  // The network raises this card in its Studio, where studio-box is another computer: its Advisor reads with its place (#5330's kernel
+  // names), never "your Advisor", and its address is the name's title.
+  assert.match(c, /from <span title="advisor-lead@kernel@studio-box">Advisor · studio-box<\/span>/, 'from the Advisor, never from the network hub');
+  assert.doesNotMatch(c, /your Advisor/);
   assert.doesNotMatch(c, /network-hub/);
   assert.match(c, /I'm on Studio box with Operator and builder\./);
   assert.match(c, /<a class="or-btn small primary" data-card-action href="\/account\?n=net1&amp;connect=add">Connect a chat<\/a>/);

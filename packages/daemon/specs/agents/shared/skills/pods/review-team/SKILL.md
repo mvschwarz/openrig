@@ -47,6 +47,8 @@ Read the context this change needs before forming a position. Don't review cold.
 3. The relevant planning or spec docs, if they exist
 4. The domain vocabulary and the invariants the change could break
 
+When a first impression matters, look at the work once and note what you see or understand before reading the maker’s change notes, then use the full context to reach a verdict.
+
 Preparing context is part of the review, not a gate before it. Name the consequential unknowns with your findings and investigate them within scope. A genuinely missing decision goes to its owner; keep reviewing what it doesn't affect.
 
 ## Everyday review discipline

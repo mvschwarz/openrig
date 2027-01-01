@@ -96,6 +96,18 @@ describe("activity-relay occupant generation carry (W2a producer)", () => {
   });
 });
 
+describe("activity-relay: a sub-agent's SessionStart names its agent", () => {
+  const identity = { OPENRIG_SESSION_NAME: "dev-impl@r", OPENRIG_RUNTIME: "claude-code", OPENRIG_OCCUPANT_GENERATION: "gen-1" };
+  const at = () => new Date("2026-12-31T18:00:00.000Z");
+
+  it("a SessionStart(compact) inside a sub-agent carries its agent id; the seat's own carries null", () => {
+    expect(relay.buildOpenRigPayload({ hook_event_name: "SessionStart", source: "compact", session_id: "s-1", agent_id: "agent-1" }, identity, at))
+      .toMatchObject({ hookEvent: "SessionStart", subtype: "compact", hookAgentId: "agent-1" });
+    expect(relay.buildOpenRigPayload({ hook_event_name: "SessionStart", source: "compact", session_id: "s-1" }, identity, at))
+      .toMatchObject({ hookEvent: "SessionStart", subtype: "compact", hookAgentId: null });
+  });
+});
+
 describe("activity-relay prompt fingerprint at UserPromptSubmit", () => {
   const identity = { OPENRIG_SESSION_NAME: "dev-impl@r", OPENRIG_RUNTIME: "claude-code", OPENRIG_OCCUPANT_GENERATION: "gen-1" };
   const at = () => new Date("2026-11-11T03:00:00.000Z");
