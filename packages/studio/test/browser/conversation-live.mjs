@@ -216,9 +216,11 @@ window.harness.run = async () => {
   await h.reload();
   check("held: maybe filed, still there after a reload, still with no button", !!unknownBubble() && !unknownBubble()?.querySelector("button"), h.cv().innerHTML.slice(-400));
   H.requestUnknown = false; H.heldAbout = null;
-  // It goes once its copy is in the record (here, as if the agent had written it back), so later sections start clean.
+  // A retired conversion has no native copy: identical recorded text cannot confirm its queue outcome.
   H.messages = [...H.messages, { from: "me", by: "you", text: "maybe filed", at: new Date().toISOString() }]; await tick();
-  check("held: maybe filed, gone once the record has it", !unknownBubble(), h.cv().innerHTML.slice(-300));
+  check("held: an identical native copy preserves the uncertain queue outcome", !!unknownBubble() && /couldn't confirm it went in the queue/.test(unknownBubble().textContent), h.cv().innerHTML.slice(-300));
+  // Later independent scenarios use another conversation, rather than relying on that warning disappearing.
+  h.leave(); agent.id = "followups@team"; await h.open();
   // The host's answer to an older conversion whose refusal came after a newer one started (which may have filed it): couldn't confirm.
   // That tab keeps the words with no way to send them again, never Not sent with a Retry.
   sendText("older tab"); await h.wait(300);
