@@ -292,9 +292,15 @@ function daemonAddress(status: Pick<DaemonStatus, "host" | "port">): string {
   return `${formatDaemonHostForUrl(status.host ?? DEFAULT_HOST)}:${status.port ?? DEFAULT_PORT}`;
 }
 
-/** How to run this home's own daemon beside one that holds its port: another port, then a start. */
+/** How to run this home's own daemon beside one that holds its port: another port (the next one, or the one below at the top
+ *  of the range), then a start. This shell's OPENRIG_PORT (or RIGGED_PORT) wins over daemon.port, so when one is set, it's
+ *  the one to change. */
 function ownPortStep(port: number | undefined): string {
-  return `rig config set daemon.port ${(port ?? DEFAULT_PORT) + 1}, then rig daemon start`;
+  const current = port ?? DEFAULT_PORT;
+  const next = current < 65535 ? current + 1 : current - 1;
+  const variable = ["OPENRIG_PORT", "RIGGED_PORT"].find((name) => readOpenRigEnv(name) !== undefined);
+  return variable ? `change ${variable} to ${next} (it overrides daemon.port), then rig daemon start`
+    : `rig config set daemon.port ${next}, then rig daemon start`;
 }
 
 /** What `rig daemon status` and the first command to use the daemon say when whose daemon it is couldn't be checked. */
