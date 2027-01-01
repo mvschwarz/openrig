@@ -449,6 +449,36 @@ describe("case 2: the other home is named only when its own database holds the i
     } finally { chmodSync(locked, 0o700); }
   });
 
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a home whose config.json links into a folder that can't be looked into can't be told, so its leftover default database holding the id names no home", async () => {
+    // Home c's config.json is a link to a file in a folder this user can't search, so its db.path can't be read (it isn't
+    // shown to be missing). It has no daemon.json, and its old default file holds the id of the daemon that answers, which
+    // belongs to a home that isn't beside this one.
+    const locked = join(scratch, "locked");
+    mkdirSync(locked, { recursive: true });
+    writeFileSync(join(locked, "c-config.json"), JSON.stringify({ db: { path: join(scratch, "data", "c.sqlite") } }));
+    seed(join(scratch, "data", "c.sqlite"), "host-c3c3c3c3");
+    seed(join(HOMES, ".openrig-c", "openrig.sqlite"), OTHER_ID);
+    symlinkSync(join(locked, "c-config.json"), join(HOMES, ".openrig-c", "config.json"));
+    const sideDeps = beside([[".openrig-c"]]);
+    chmodSync(locked, 0o000);
+    try {
+      const status = await getDaemonStatus({ ...deps(OTHER_ID), ...sideDeps });
+      expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
+      expect(status.otherHome?.home).toBeUndefined();
+      expect(statusGuardMessage(status).action).toContain("set OPENRIG_HOME to its folder");
+    } finally { chmodSync(locked, 0o700); }
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    ["has no config.json", () => {}],
+    ["has a config.json that links to a file that isn't there", () => symlinkSync(join(scratch, "nowhere", "config.json"), join(OTHER_HOME, "config.json"))],
+  ])("a home that %s has no configured db.path, so it's read at its default database, which holds the id, and named", async (_why, arrange) => {
+    seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
+    arrange();
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-a"]]) });
+    expect(status.otherHome?.home).toBe(OTHER_HOME);
+  });
+
   it.skipIf(process.platform === "win32")("a home whose database is a FIFO isn't opened (the open would block), so no home is named, and the status read returns", async () => {
     mkdirSync(join(HOMES, ".openrig-f"), { recursive: true });
     execFileSync("mkfifo", [join(HOMES, ".openrig-f", "openrig.sqlite")]);
