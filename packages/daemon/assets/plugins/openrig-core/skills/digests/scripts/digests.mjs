@@ -26,7 +26,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, netWords, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf, readDay, keepDraft, keptDraft, rigOf as rigOfAuthor } from "./press-pieces.mjs";
+import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, netWords, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf, readDay, keepDraft, keptDraft, hasPost, rigOfPost, rigOf as rigOfAuthor } from "./press-pieces.mjs";
 
 const RIG = process.env.RIG_BIN || "rig";
 export const SCHEMA = "openrig.studio-briefing.v1";
@@ -645,13 +645,14 @@ const namedId = (rig, pod) => {
  *  this machine can share a pod name, so each then names its rig as <rig>--<pod>, and one that has keeps it. "--" is in no pod's own id
  *  (slugOf collapses it), so that never lands on another pod. `rig`: the team's rig; `teams`: postingTeams' answer (null when
  *  unreadable). `own`: posts under the bare pod name by that rig; `also`: the <rig>-<pod> id another rig's team filed under before. */
-export function filedAs(t, { rig, teams = null, records = null }) {
+export function filedAs(t, { rig, teams = null, records = null, pressDir = null }) {
   const id = teamIdOf(t);
   if (t.host || t.pod === WHOLE_RIG || !rig) return { id, own: null };
   const bare = slugOf(t.pod), named = namedId(rig, t.pod);
   const local = (teams ?? []).filter((x) => !x.host).map((x) => ({ pod: x.pod, rig: x.rig ?? x.readRig }));
   const shared = local.some((x) => x.pod === t.pod && x.rig && x.rig !== rig);
-  const kept = !!records && fs.existsSync(path.join(records, `${named}.json`));
+  // With no data folder there are no daily records: a post already filed under the rig-named id says the same.
+  const kept = records ? fs.existsSync(path.join(records, `${named}.json`)) : hasPost(pressDir, named);
   // A pod of this rig literally named <rig>-<pod> owns that id: its posts are never this team's.
   const also = t.rig && !local.some((x) => x.rig === rig && slugOf(x.pod) === id) ? id : null;
   const own = { slug: bare, rig, also, shared: shared || kept };
@@ -813,7 +814,7 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
     if (!all) { couldnt.push(`the work of ${nameOf(t)} since its last post${causeFor(t)}`); continue; }
     const seats = t.pod === WHOLE_RIG ? [...all.values()].flatMap((x) => x.seats) : all.get(t.pod)?.seats ?? [];
     if (!seats.length) { couldnt.push(`the work of ${nameOf(t)} (no seats found)`); continue; }
-    const { id, own: ownPosts } = filedAs(t, { rig: rigOf(t), teams, records });
+    const { id, own: ownPosts } = filedAs(t, { rig: rigOf(t), teams, records, pressDir });
     // No previous post: the band's start (a 25-hour day's band starts an hour before the last 24 hours do).
     const u = unpostedSince(pressDir, { team: id, own: ownPosts, now: until, timeZone, records }, press), since = u.from === "day" ? from : Math.max(u.since, from);
     if (since >= until) continue;
@@ -860,8 +861,16 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
       if (d.lines.length) sinceLastPost.push({ team: teamIdOf({ pod, rig }), label: (await label(p.rigId ?? null, pod)) ?? name, since: new Date(from).toISOString(), noPost: true, lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
     }
   }
-  const posting = new Set(teams.flatMap((t) => { const f = filedAs(t, { rig: rigOf(t), teams, records }); return [f.id, f.own?.slug, f.own?.also]; }));
-  const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).map((r) => r.team).filter((x) => !posting.has(x)));
+  // A bare pod name is a reminder's only for its own rig's posts: another rig's pod of that name doesn't cover it.
+  const posting = new Set(), bare = [];
+  for (const t of teams) {
+    const f = filedAs(t, { rig: rigOf(t), teams, records, pressDir });
+    if (f.id === slugOf(t.pod)) bare.push({ slug: f.id, rig: rigOf(t) }); else posting.add(f.id);
+    if (f.own) bare.push({ slug: f.own.slug, rig: f.own.rig });
+    if (f.own?.also) posting.add(f.own.also);
+  }
+  const reminded = (r) => { if (posting.has(r.team)) return true; const by = rigOfPost(pressDir, r.post, press); return bare.some((b) => b.slug === r.team && (!by || !b.rig || b.rig === by)); };
+  const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).filter((r) => !reminded(r)).map((r) => r.team));
   for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && (stopped.has(slugOf(pod)) || (!!myRig && stopped.has(namedId(myRig, pod))))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
   // sharedUnread: that read failed (not a whole page): the front page names it when the band's own figures were read, so the two agree.
   return { sinceLastPost, couldnt, ...(rows === null && !wholePage ? { sharedUnread: true } : {}) };
@@ -1199,7 +1208,7 @@ async function main(argv) {
       // The post's window: the work since the end of this team's previous daily post (else the last 24 hours), so the 05:00 post
       // leaves nothing between two posts; another post written in the day doesn't cut it short. An explicit --date keeps that owner day.
       const tz = zoneOf(flags, cfg), nowMs = nowOf(), teamRig = other ? rig : p.myRig ?? rigOfSession(p.me);
-      const filed = filedAs(other ? { pod: p.pod, rig, host } : { pod: p.pod }, { rig: teamRig, teams: postingTeams(rigRun), records });
+      const filed = filedAs(other ? { pod: p.pod, rig, host } : { pod: p.pod }, { rig: teamRig, teams: postingTeams(rigRun), records, pressDir: pf.dir });
       const own = filed.own, mine = (x) => x.slug === filed.id || (!!own && (x.slug === own.also || (x.slug === own.slug && rigOfAuthor(x.author) === own.rig)));
       // The post's day from the same clock its window ends at, read after the seat read (whose retries can cross midnight).
       // An explicit --date keeps its day.
@@ -1235,7 +1244,7 @@ async function main(argv) {
       // This pod's post reminder stays at 05:00 in the owner's zone (a reminder registered at another time moves there on its next post).
       // Another rig's team: its reminder (naming it whole) reminds the writer, so the writer's own reminder for it is the one settled.
       try { if (p.me && (other || p.me === leadOf(p))) settlePost({ run: rigRun, update: (id, secs) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--json"]), pod: p.pod, lead: p.me, tz, now: nowMs, ...(other ? { rig, host } : {}) }); } catch { /* next time */ }
-      if (since != null) { try { keepDraft(records, { team: teamId, pod: slugOf(p.pod), date: postDate, author: p.me, since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() }); } catch { /* the draft's own `daily` still records it */ } }
+      if (since != null) { try { keepDraft(records, { team: teamId, pod: slugOf(p.pod), rig: teamRig, date: postDate, author: p.me, since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() }); } catch { /* the draft's own `daily` still records it */ } }
       return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", ...rest, rules: POST_RULES, ...(label ? { label } : {}),
         ...(other ? { rig } : {}), ...(host ? { host } : {}),
         // daily: this is the team's daily post and the window it covers; write post records it in Studio's data folder, so the next window starts there.
@@ -1255,8 +1264,9 @@ async function main(argv) {
       // it, and its id comes from its title, so a second post the same day is a post of its own, never a new version of the first.
       // A daily draft rewritten without its `daily` block: the window draft post kept is its window, under its team's id and day.
       if (!draft.daily) {
-        const raw = press && press.SLUG.test(draft.id ?? "") ? draft.id : slugOf(draft.id) ?? slugOf(draft.team);
-        const kept = raw ? keptDraft(records, { id: raw, date: String(draft.date ?? "").trim() || null, author: String(draft.author ?? "").trim() || me(), now: nowOf() }) : null;
+        // `team` is a pod's name, not a post's id: another rig can have a pod of that name.
+        const id = press && press.SLUG.test(draft.id ?? "") ? draft.id : slugOf(draft.id);
+        const kept = keptDraft(records, { id, pod: id ? null : slugOf(draft.team), rig: draft.rig ?? null, date: String(draft.date ?? "").trim() || null, author: String(draft.author ?? "").trim() || me(), now: nowOf() });
         if (kept) {
           Object.assign(draft, { daily: { since: kept.since, until: kept.until }, id: kept.team, date: kept.date, author: kept.author });
           console.error(`digests: this draft had no "daily" block; using the window its draft gathered, ${kept.since} to ${kept.until}.`);

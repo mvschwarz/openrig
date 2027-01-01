@@ -449,7 +449,7 @@ function draftsKept(records) {
 
 /** Keep a daily draft's window. A second draft of the same day keeps the first one's: whichever of the two is posted, nothing is skipped.
  *  Another day's draft never replaces it (the earlier one may still be unposted); this writer's month-old ones are cleared. */
-export function keepDraft(records, { team, pod, date, author, since, until }) {
+export function keepDraft(records, { team, pod, rig, date, author, since, until }) {
   // A digest of the exact address: seats may differ only in "_", "-" or case, and each keeps its own.
   const who = author ? createHash("sha256").update(String(author)).digest("hex").slice(0, 16) : "";
   if (!records || !who || !/^\d{4}-\d{2}-\d{2}$/.test(date ?? "") || typeof team !== "string" || !TEAM.test(team)) return;
@@ -457,7 +457,7 @@ export function keepDraft(records, { team, pod, date, author, since, until }) {
   const had = draftsKept(records).find((d) => d.team === team && d.author === author && d.date === date);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ team, pod, date, author, since: had?.since ?? since, until: had?.until ?? until }) + "\n");
+  fs.writeFileSync(tmp, JSON.stringify({ team, pod, ...(rig ? { rig } : {}), date, author, since: had?.since ?? since, until: had?.until ?? until }) + "\n");
   fs.renameSync(tmp, file);
   for (const n of fs.readdirSync(dir)) {
     const day = n.startsWith(`${team}.${who}.`) ? Date.parse(n.slice(team.length + who.length + 2, -".json".length)) : NaN;
@@ -467,21 +467,34 @@ export function keepDraft(records, { team, pod, date, author, since, until }) {
 
 /** The window of a post with no `daily` block that is a kept draft's: this writer's, under the team's id (or its bare pod name, when only
  *  one team fits), gathered in the last 7 days. A post that says its day gets that day's. One that doesn't could be any draft not yet
- *  posted, so it takes the newest one's day and the earliest one's window: work is told twice rather than never. null: some other post. */
-export function keptDraft(records, { id, date, author, now }) {
-  if (!records || !id) return null;
+ *  posted, so it takes the newest one's day and the earliest one's window: work is told twice rather than never. With none left unposted,
+ *  only a post that says its day is a draft's (a correction). `pod`: the post named only its team's pod (and perhaps its `rig`), which
+ *  fits only when one team does. null: some other post. */
+export function keptDraft(records, { id = null, pod = null, rig = null, date, author, now }) {
+  if (!records || !(id || pod)) return null;
   const mine = draftsKept(records).filter((d) => d.author === author && (!date || d.date === date) && Date.parse(d.until) > now - 7 * DAY_MS)
     .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
-  let fits = mine.filter((d) => d.team === id);
-  if (!fits.length) { fits = mine.filter((d) => d.pod === id); if (new Set(fits.map((d) => d.team)).size > 1) return null; }
+  let fits = id ? mine.filter((d) => d.team === id) : [];
+  if (!fits.length) {
+    fits = mine.filter((d) => d.pod === (id ?? pod) && (!rig || d.rig === rig));
+    if (new Set(fits.map((d) => d.team)).size > 1) return null;
+  }
   if (!fits.length) return null;
   const posted = Math.max(0, ...teamRecords(path.join(records, `${fits[0].team}.json`)).map((r) => Date.parse(r.until ?? "") || 0));
   const open = fits.filter((d) => Date.parse(d.until) > posted);
+  if (!date && !open.length) return null;
   return { ...(open[0] ?? fits.at(-1)), date: fits.at(-1).date };
 }
 
 /** The daily posts' records in a window (since, until] of their own `until`, each whose post is still in the Press: [{ team, post, since,
  *  until }], oldest first. No records folder, or none readable: []. */
+/** Whether any day holds a post filed under this id (or a correction of it). */
+export function hasPost(pressDir, id) {
+  if (!pressDir) return false;
+  let days = []; try { days = fs.readdirSync(pressDir); } catch { return false; }
+  return days.some((day) => { let names = []; try { names = fs.readdirSync(path.join(pressDir, day, "posts")); } catch { return false; }
+    return names.some((n) => n === `${id}.md` || (n.startsWith(`${id}.r`) && /^\d+\.md$/.test(n.slice(id.length + 2)))); });
+}
 export function dailyPosts(pressDir, { since, until, records = null }) {
   if (!records) return [];
   let names = []; try { names = fs.readdirSync(records).filter((n) => n.endsWith(".json")); } catch { return []; }
@@ -496,7 +509,7 @@ export function dailyPosts(pressDir, { since, until, records = null }) {
 
 /** The rig of a seat's address (member@rig), and of the seat that wrote a filed post (null when the file can't be read). */
 export const rigOf = (seat) => String(seat ?? "").split("@")[1] ?? null;
-function rigOfPost(pressDir, rel, press) {
+export function rigOfPost(pressDir, rel, press) {
   try {
     const file = path.join(pressDir, rel), st = fs.statSync(file), got = press.parsePiece(rel, fs.readFileSync(file, "utf8"), { size: st.size, mtimeMs: st.mtimeMs });
     return got.ok ? rigOf(got.piece.author) : null;

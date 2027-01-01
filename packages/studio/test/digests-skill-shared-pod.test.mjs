@@ -24,7 +24,7 @@ const reminder = (rig) => ({ jobId: `post-${rig}`, policy: "periodic-reminder", 
 const row = (rig, id, at) => ({ qitemId: id, destinationSession: `dev-lead@${rig}`, sourceSession: `dev-lead@${rig}`, state: "done", closureReason: "no-follow-on", summary: `Work ${id}`, tags: [], tsUpdated: at });
 
 /** A fake `rig` on disk; TEST_SEAT_RIG says whose seat is calling. */
-function world(t, { rigs = ["starter", "build"], jobs, rows = [] } = {}) {
+function world(t, { rigs = ["starter", "build"], jobs, rows = [], noData = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shared-pod-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const data = path.join(dir, "rig.json"), bin = path.join(dir, "rig.mjs"), pressDir = path.join(dir, "press"), cfg = path.join(dir, "studio.json");
@@ -50,7 +50,7 @@ else if (a[0] === "config") out = "1";
 else { process.stderr.write("unexpected " + a.join(" ")); process.exit(1); }
 console.log(JSON.stringify(out));
 `, { mode: 0o700 });
-  fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data"), pressDuties: false }));
+  fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, ...(noData ? {} : { dataDir: path.join(dir, "data") }), pressDuties: false }));
   const where = ["--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--folder", path.join(dir, "editions"), "--tz", "UTC"];
   const env = (rig, now) => ({ ...process.env, RIG_BIN: bin, TEST_RIG: data, TEST_SEAT_RIG: rig, HOME: dir, OPENRIG_PORT: "1", OPENRIG_DIGESTS_NOW: now });
   const out = path.join(dir, "draft.json");
@@ -295,4 +295,41 @@ test("a same-named team's draft whose seat read is retried across midnight is th
   // The same day again corrects that post (its start stays); the next day starts where it ended.
   assert.equal((await w.draft("starter", `${D1}T13:00:00.000Z`)).since, EDGE);
   assert.equal((await w.draft("starter", `2030-01-16T05:00:00.000Z`)).since, AFTER);
+});
+
+test("with no data folder, a team that filed under its rig keeps that name after the other rig stops posting", { skip }, async (t) => {
+  const w = world(t, { noData: true });
+  await w.post("starter", `${D0}T05:00:00Z`);
+  await w.post("build", `${D0}T05:01:00Z`);
+  assert.deepEqual(w.posts(D0), ["build--dev.md", "starter--dev.md"]);
+  w.fx.jobs = [reminder("starter")]; w.save();
+  assert.equal((await w.draft("starter", `${D1}T06:00:00Z`)).id, "starter--dev");
+});
+
+test("another rig's reminder for a same-named team doesn't hide that this rig's stopped", { skip }, async (t) => {
+  const other = { ...reminder("build"), specYaml: reminder("build").specYaml.replace("--pod dev", "--pod dev --rig build") };
+  const w = world(t, { jobs: [other] });
+  w.oldPost("starter", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
+  const fp = await w.draft("starter", `${D0}T07:00:00Z`, "front-page");
+  assert.match(JSON.stringify(fp), /dev's next daily post \(its reminder isn't running\)/);
+});
+
+test("a draft that lost its id never takes another rig's same-named draft window", { skip }, async (t) => {
+  const w = world(t), records = path.join(w.dir, "data", "press-daily"), author = "dev-lead@starter";
+  keepDraft(records, { team: "dev", pod: "dev", rig: "starter", date: D0, author, since: "2030-01-13T05:00:00.000Z", until: `${D0}T05:00:00.000Z` });
+  await w.write("starter", { team: "dev", rig: "build", author, title: "Build news", summary: "Done.", lines: [{ who: "dev-lead@build", what: "Work finished.", links: [] }] }, `${D0}T09:00:00Z`);
+  assert.ok(!fs.existsSync(path.join(records, "dev.json")), "starter's window isn't recorded as published");
+  keepDraft(records, { team: "build--dev", pod: "dev", rig: "build", date: D0, author, since: "2030-01-13T06:00:00.000Z", until: `${D0}T06:00:00.000Z` });
+  const now = Date.parse(`${D0}T20:00:00Z`);
+  assert.equal(keptDraft(records, { pod: "dev", rig: "build", author, now })?.team, "build--dev");
+  assert.equal(keptDraft(records, { pod: "dev", author, now }), null, "two teams fit the pod name");
+});
+
+test("an undated post after the day's draft was posted is a new post, not a correction of it", { skip }, async (t) => {
+  const w = world(t, { rigs: ["starter"] });
+  await w.post("starter", `${D0}T05:00:00Z`);
+  const first = fs.readFileSync(path.join(w.pressDir, D0, "posts", "dev.md"), "utf8");
+  await w.write("starter", { id: "dev", title: "Later news", summary: "Done.", lines: [{ who: "dev-lead@starter", what: "More work finished.", links: [] }] }, `${D1}T09:00:00Z`);
+  assert.deepEqual([w.posts(D0), w.posts(D1)], [["dev.md"], ["dev.md"]]);
+  assert.equal(fs.readFileSync(path.join(w.pressDir, D0, "posts", "dev.md"), "utf8"), first);
 });
