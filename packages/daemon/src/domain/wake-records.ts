@@ -448,6 +448,23 @@ export interface ProviderHoldRow {
   checks: number;
 }
 
+/** A seat's hold in force, as the network is told it (network-installations.ts refreshRuntimes). */
+export interface ProviderHoldShown {
+  kind: ProviderHoldKind;
+  /** The hold's date: the stated reset, or the next time to look again. Never open-ended. */
+  until: string;
+  /** When the hold was opened. */
+  since: string;
+  /** Whether the provider stated `until` (a reset time), rather than OpenRig choosing when to look again. */
+  resetStated: boolean;
+}
+
+/** The reader the network's holds report uses (network-installations.ts providerHold, wired in startup.ts): a seat's hold for
+ *  its current occupant as the session registry names it (null when it can't), as `shown` reads it. */
+export function providerHoldReader(holds: ProviderHoldsStore, generationOf: (nodeId: string) => string | null) {
+  return (nodeId: string, now: Date) => holds.shown({ nodeId, sessionName: "", generation: generationOf(nodeId) }, now);
+}
+
 export class ProviderHoldsStore {
   private readonly available: boolean;
   private readonly hasRecoveries: boolean;
@@ -490,6 +507,26 @@ export class ProviderHoldsStore {
       if (!best || row.hold_until > best.holdUntil) best = { holdId: row.hold_id, kind: row.kind, holdUntil: row.hold_until };
     }
     return best;
+  }
+
+  /** The hold in force for this seat now (the one `active` picks), as the network is told it: its kind, its date, since
+   *  when it has held, and whether the provider stated that date. null is a clear, said only when Core can say so: the seat's
+   *  occupant is known and no hold in date applies to it (a predecessor's hold isn't its). "unknown" when Core can't: the
+   *  ledger can't name the occupant, or a hold still in date names no occupant (its sender couldn't be told). The wake
+   *  decision's own rule is unchanged: unknown never holds a wake (active). */
+  shown(seat: WakeSeat, now: Date): ProviderHoldShown | null | "unknown" {
+    const hold = this.active(seat, now);
+    if (hold) {
+      const row = this.db.prepare("SELECT created_at, reset_stated FROM seat_provider_holds WHERE hold_id = ?")
+        .get(hold.holdId) as { created_at: string; reset_stated: number } | undefined;
+      if (row) return { kind: hold.kind, until: hold.holdUntil, since: row.created_at, resetStated: row.reset_stated === 1 };
+    }
+    if (seat.generation === null) return "unknown";
+    if (!this.available) return null;
+    const unattributed = this.db.prepare(
+      "SELECT hold_until FROM seat_provider_holds WHERE node_id = ? AND cleared_at IS NULL AND generation IS NULL",
+    ).all(seat.nodeId) as Array<{ hold_until: string }>;
+    return unattributed.some((row) => Date.parse(row.hold_until) > now.getTime()) ? "unknown" : null;
   }
 
   open(seat: WakeSeat): ProviderHoldRow[] {
