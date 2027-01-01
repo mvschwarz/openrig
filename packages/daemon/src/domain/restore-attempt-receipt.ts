@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import type {
   RestoreExcludedNode,
+  RestoreLeftInPlaceNode,
   RestoreNodeResult,
   RestoreResult,
   RestoreRigResult,
@@ -27,6 +28,9 @@ export interface RestoreAttemptReceipt {
     createdAt: string;
   }>;
   currentNodes: RestoreNodeResult[];
+  /** Seats the restore left in place (their session was live): their own outcome, outside `currentNodes` and the unresolved
+   *  seats, so never read as failed. */
+  leftInPlace: RestoreLeftInPlaceNode[];
   unresolvedIntendedSeats: RestoreNodeResult[];
   currentIntendedSetVerdict: RestoreRigResult;
 }
@@ -88,7 +92,10 @@ export function deriveRestoreAttemptReceipt(
     // #3395: a seat pool agent the restore kept down (drained) has no outcome on purpose; it is not an unrecorded failure.
     // Restore matches it by logical id, as it launches seats, so the receipt does too.
     const keptDown = new Set((originalResult.keptDown ?? []).map((node) => node.logicalId));
-    const currentNodes = intendedRoster.filter((intended) => !keptDown.has(intended.logicalId)).map((intended) => {
+    // A seat left in place (its session was live) has no node result on purpose too: its own outcome, not a failure.
+    const leftInPlace = originalResult.leftInPlace ?? [];
+    const untouched = new Set([...keptDown, ...leftInPlace.map((node) => node.logicalId)]);
+    const currentNodes = intendedRoster.filter((intended) => !untouched.has(intended.logicalId)).map((intended) => {
       const node = originalByNode.get(intended.nodeId) ?? {
         nodeId: intended.nodeId,
         logicalId: intended.logicalId,
@@ -111,10 +118,11 @@ export function deriveRestoreAttemptReceipt(
       originalResult,
       reconciliations,
       currentNodes,
+      leftInPlace,
       unresolvedIntendedSeats,
-      // Every intended seat kept down leaves no node to roll up (the empty rollup is `failed`): the attempt's own verdict
-      // stands, a restore that launched nothing on purpose or one that failed before any seat (a service boot).
-      currentIntendedSetVerdict: currentNodes.length === 0 && keptDown.size > 0 ? originalResult.rigResult
+      // Every intended seat kept down or left in place leaves no node to roll up (the empty rollup is `failed`): the attempt's
+      // own verdict stands, a restore that launched nothing on purpose or one that failed before any seat (a service boot).
+      currentIntendedSetVerdict: currentNodes.length === 0 && untouched.size > 0 ? originalResult.rigResult
         : rollupRestoreRigResult(currentNodes),
     };
   } catch (error) {

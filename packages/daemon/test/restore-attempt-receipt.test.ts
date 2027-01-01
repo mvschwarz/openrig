@@ -158,4 +158,34 @@ describe("deriveRestoreAttemptReceipt", () => {
     },
   );
 
+
+  // A seat a restore left in place (its session was live) has its own outcome: not launched on purpose, so not a failure.
+  // The receipt keeps it out of the current nodes and the unresolved seats, and names it.
+  describe("a seat left in place", () => {
+    const leftInPlace = [{ nodeId: "n1", logicalId: "lead", sessionName: "lead@fixture", reason: "its session is live, so restore left it as it is" }];
+    it("beside a resumed peer: the peer's outcome is the verdict, and the seat isn't unresolved", () => {
+      const started = events.emit({ type: "restore.started", rigId: "rig-1", snapshotId: "s1",
+        intendedRoster: [{ nodeId: "n1", logicalId: "lead" }, { nodeId: "n2", logicalId: "worker" }] });
+      events.emit({ type: "restore.completed", rigId: "rig-1", snapshotId: "s1", result: { snapshotId: "s1", preRestoreSnapshotId: "pre",
+        rigResult: "fully_restored", nodes: [{ nodeId: "n2", logicalId: "worker", status: "resumed" }], warnings: [], leftInPlace } });
+      const receipt = deriveRestoreAttemptReceipt(db, "rig-1", started.seq);
+      expect(receipt.ok).toBe(true);
+      if (!receipt.ok) return;
+      expect(receipt.currentNodes.map((node) => node.logicalId)).toEqual(["worker"]);
+      expect(receipt.unresolvedIntendedSeats).toEqual([]);
+      expect(receipt.currentIntendedSetVerdict).toBe("fully_restored");
+      expect(receipt.leftInPlace).toEqual(leftInPlace);
+    });
+    it("when every seat was left in place: the attempt's own verdict stands, nothing unresolved", () => {
+      const started = events.emit({ type: "restore.started", rigId: "rig-1", snapshotId: "s1", intendedRoster: [{ nodeId: "n1", logicalId: "lead" }] });
+      events.emit({ type: "restore.completed", rigId: "rig-1", snapshotId: "s1", result: { snapshotId: "s1", preRestoreSnapshotId: "pre",
+        rigResult: "fully_restored", nodes: [], warnings: ["Restore: nothing needed restoring: every seat has a live session, left as it is."], leftInPlace } });
+      const receipt = deriveRestoreAttemptReceipt(db, "rig-1", started.seq);
+      expect(receipt.ok).toBe(true);
+      if (!receipt.ok) return;
+      expect(receipt.currentNodes).toEqual([]);
+      expect(receipt.unresolvedIntendedSeats).toEqual([]);
+      expect(receipt.currentIntendedSetVerdict).toBe("fully_restored");
+    });
+  });
 });

@@ -148,6 +148,23 @@ describe("Restore CLI (L3)", () => {
     }
   });
 
+  // A seat left in place reads as its own outcome in restore status, never as failed or unresolved.
+  it.each([false, true])("status names a seat left in place as left in place, not failed (JSON=%s)", async json => {
+    const leftInPlace = [{ nodeId: "n1", logicalId: "lead", sessionName: "lead@fixture", reason: "its session is live, so restore left it as it is" }];
+    routeResponse = { status: 200, body: { ok: true, attemptId: 43, intendedRoster: [{ logicalId: "lead" }, { logicalId: "worker" }],
+      originalResult: { rigResult: "fully_restored", nodes: [{ logicalId: "worker", status: "resumed" }], leftInPlace, warnings: [] },
+      leftInPlace, currentIntendedSetVerdict: "fully_restored", unresolvedIntendedSeats: [] } };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "restore", "status", "43", "--rig", "rig-1", ...(json ? ["--json"] : [])]));
+    expect(exitCode).toBeUndefined();
+    if (json) expect(JSON.parse(logs.join("\n")).leftInPlace).toEqual(leftInPlace);
+    else {
+      const out = logs.join("\n");
+      expect(out).toContain("  lead: left in place — its session is live, so restore left it as it is (lead@fixture)");
+      expect(out).toContain("left in place: 1; unresolved: 0");
+      expect(out).not.toMatch(/lead: failed/);
+    }
+  });
+
   it("#729: restore status renders the original and current intended-set verdicts", async () => {
     routeResponse = {
       status: 200,

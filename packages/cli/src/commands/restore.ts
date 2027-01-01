@@ -185,6 +185,7 @@ export function restoreCommand(depsOverride?: StatusDeps): Command {
         attemptId?: number;
         snapshotSelection?: { snapshotId: string; mode: string; kind: string; ageMs: number; rationale: string } | null;
         originalResult?: { rigResult: string; warnings?: string[]; keptDown?: Array<{ logicalId: string; reason: string }> };
+        leftInPlace?: Array<{ logicalId: string; reason: string; sessionName?: string }>;
         currentIntendedSetVerdict?: string;
         intendedRoster?: unknown[];
         excludedNodes?: Array<{ logicalId?: string; reason?: string }>;
@@ -214,7 +215,11 @@ export function restoreCommand(depsOverride?: StatusDeps): Command {
       // A current seat outside the snapshot's roster (claimed after the topology was recorded) was skipped, not historical.
       const excluded = res.data.excludedNodes ?? [];
       const skipped = excluded.filter((node) => node.reason === "current_seat_not_in_intended_roster");
-      console.log(`Intended: ${res.data.intendedRoster?.length ?? 0}; excluded historical: ${excluded.length - skipped.length}; skipped current seats: ${skipped.length}; unresolved: ${res.data.unresolvedIntendedSeats?.length ?? 0}`);
+      // A seat left in place (its session was live) is its own outcome, not a failure.
+      const leftInPlace = res.data.leftInPlace ?? [];
+      console.log(`Intended: ${res.data.intendedRoster?.length ?? 0}; excluded historical: ${excluded.length - skipped.length}; skipped current seats: ${skipped.length}; `
+        + `${leftInPlace.length ? `left in place: ${leftInPlace.length}; ` : ""}unresolved: ${res.data.unresolvedIntendedSeats?.length ?? 0}`);
+      for (const node of leftInPlace) console.log(`  ${node.logicalId}: left in place — ${node.reason}${node.sessionName ? ` (${node.sessionName})` : ""}`);
       for (const node of skipped) console.log(`  ${node.logicalId ?? "unknown"}: skipped — not in this restore's roster`);
       for (const node of res.data.unresolvedIntendedSeats ?? []) console.log(`  ${node.logicalId}: ${node.status}`);
     });
