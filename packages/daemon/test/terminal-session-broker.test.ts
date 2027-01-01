@@ -172,6 +172,20 @@ describe("TerminalSessionBroker", () => {
     expect(writes).toEqual(["C-e C-u", "/e"]);
   });
 
+  // Each write is recorded with the viewer it came from, so Talk's cleanup can tell that another viewer wrote to the pane after its mark,
+  // whether or not that edit is on the screen yet.
+  it("records who wrote: another viewer's write after a mark, and when one last wrote", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));
+    const mark = broker.writeMark();
+    await broker.input({ type: "text", text: "a" }, undefined, "viewer-a");
+    expect(broker.foreignWriteSince("viewer-a", mark)).toBe(false);
+    expect(broker.lastForeignWriteAt("viewer-a")).toBeNull();
+    await broker.input({ type: "text", text: "b" }, undefined, "viewer-b");
+    expect(broker.foreignWriteSince("viewer-a", mark)).toBe(true);
+    expect(broker.lastForeignWriteAt("viewer-a")).not.toBeNull();
+    expect(broker.foreignWriteSince("viewer-b", broker.writeMark())).toBe(false);
+  });
+
   it("test 3b: serializes rapid input before calling tmux (ordering preserved)", async () => {
     const order: string[] = [];
     const sendText = vi.fn(async (_n: string, t: string) => {

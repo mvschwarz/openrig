@@ -363,14 +363,32 @@ export class TerminalSessionBroker {
 
   /** Forward client input to tmux, serialized so rapid input keeps order (FR-3). On native Windows a failed text
    *  cancels the input queued behind it: `generation`, taken when the input was queued, is older than its failure. */
-  async input(msg: TerminalInputMessage, generation = this.failedTexts): Promise<void> {
-    await this.inputIf(msg, null, generation);
+  async input(msg: TerminalInputMessage, generation = this.failedTexts, source?: string): Promise<void> {
+    await this.inputIf(msg, null, generation, source);
+  }
+
+  /** Each write to the pane, counted, with the last one from each writer (`source`, a viewer's socket): Talk's cleanup stops when another
+   *  viewer wrote after its mark, drawn yet or not (a write succeeds before the harness redraws it). */
+  private writeSeq = 0;
+  private lastWrite = new Map<string, { seq: number; at: number }>();
+  /** The count of writes so far: a mark for foreignWriteSince. */
+  writeMark(): number { return this.writeSeq; }
+  /** Whether a writer other than `source` wrote to the pane after `mark` (a write with no source counts as another writer's). */
+  foreignWriteSince(source: string, mark: number): boolean {
+    for (const [who, w] of this.lastWrite) if (who !== source && w.seq > mark) return true;
+    return false;
+  }
+  /** When a writer other than `source` last wrote to the pane (ms since epoch), or null when none has. */
+  lastForeignWriteAt(source: string): number | null {
+    let at: number | null = null;
+    for (const [who, w] of this.lastWrite) if (who !== source && (at === null || w.at > at)) at = w.at;
+    return at;
   }
 
   /** input(), sent only when `check` still says yes in the input's own queue slot: nothing else queued on this pane is written between the
    *  check and the write. Talk's cleanup binds each key to the pane's input still holding the refused line this way; another viewer's
    *  keystroke queued meanwhile waits for this one write, as it waits for any write. false: the check said no, and nothing was written. */
-  async inputIf(msg: TerminalInputMessage, check: (() => Promise<boolean>) | null, generation = this.failedTexts): Promise<boolean> {
+  async inputIf(msg: TerminalInputMessage, check: (() => Promise<boolean>) | null, generation = this.failedTexts, source = ""): Promise<boolean> {
     if (this.torndown) return false;
     let written = false;
     await this.enqueueInput(async () => {
@@ -392,6 +410,7 @@ export class TerminalSessionBroker {
         if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
         else await write();
         written = true;
+        this.lastWrite.set(source, { seq: ++this.writeSeq, at: Date.now() });
       } catch (error) {
         if (!this.tmux.isNativeWindows || msg.type !== "text") throw error;
         // The text may be partly in the console, where a queued Enter could run it in the pane's shell.

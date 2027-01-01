@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { OutputClock, TalkGate, TALK_WORDS, clearLine, talkLine, type TalkProbe } from "../src/terminal/talk-gate.js";
+import { OutputClock, TalkGate, TALK_WORDS, brokerCleanupSend, clearLine, talkLine, type TalkProbe } from "../src/terminal/talk-gate.js";
+import { TerminalSessionBroker } from "../src/terminal/TerminalSessionBroker.js";
 import { composerShellMode } from "../src/domain/composer-prompts.js";
 import { inspectComposerInput } from "../src/domain/session-transport.js";
 import { readTerminalMode, writeTerminalMode } from "../src/domain/terminal/terminal-mode.js";
@@ -156,6 +157,12 @@ describe("TalkGate", () => {
     const q = new TalkGate({ foreground: async () => "claude", screen: async () => quoted(), composer: async () => ({ text: draft, at: draft.length }) });
     for (const ch of "please explain that example") { expect(await q.admit({ type: "text", text: ch })).toEqual({ ok: true }); draft += ch; }
     expect(await q.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+    // R3-F2: a quoted menu row inside a several-line draft is the draft's own words, between the box's rules: no menu is open, and Enter goes.
+    const insideBox = ["  ● Done.", "", RULE, "❯ Please explain this example:", "  ❯ /exit    Exit the CLI", RULE, "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n");
+    const inside = new TalkGate({ foreground: async () => "claude", screen: async () => insideBox,
+      composer: async () => ({ text: "Please explain this example:\n❯ /exit    Exit the CLI", at: 50 }) });
+    await inside.admit({ type: "keys", keys: ["Up"] });
+    expect(await inside.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
     // With the menu open on an ordinary line, Enter passes.
     const ok = new TalkGate({ foreground: async () => "claude", screen: async () => menu.replace("❯ /exit", "❯ /help"), composer: async () => null });
     await ok.admit({ type: "keys", keys: ["Up"] });
@@ -373,6 +380,55 @@ describe("TalkGate", () => {
     expect(text()).toBe("");
     expect(checked.length).toBeGreaterThan(0);
     expect(checked.every(Boolean)).toBe(true);
+  });
+
+  // R3-F1: a broker write isn't on the screen until the harness redraws it, so a screen read can't acknowledge another viewer's edit.
+  // Cleanup's authority ends when any other viewer writes to the pane after the refusal, whether or not that edit is drawn yet. Here B's
+  // "!" goes through the pane's input queue and completes while the capture still shows the frame from before it; the pane consumes its
+  // input in order afterwards. No cleanup key follows B's edit, and the clear is said as stopped.
+  describe("cleanup through the pane's input queue (the real broker)", () => {
+    const rig = () => {
+      let frame = "/exit";
+      const writes: string[] = [];
+      const tmux = {
+        hasSession: async () => true, setWindowOption: async () => ({ ok: true }), startPipePane: async () => ({ ok: true }),
+        stopPipePane: async () => ({ ok: true }), resizeWindow: async () => ({ ok: true }), capturePaneContent: async () => composer(`❯ ${frame}`),
+        sendKeys: async (_n: string, keys: string[]) => { writes.push(keys.join(" ")); return { ok: true as const }; },
+        sendText: async (_n: string, text: string) => { writes.push(text); return { ok: true as const }; },
+      };
+      const broker = new TerminalSessionBroker("dev@rig", tmux as never, { pollMs: 1000 });
+      const gate = new TalkGate({ foreground: async () => "claude", screen: async () => composer(`❯ ${frame}`), composer: async () => ({ text: frame, at: frame.length }) });
+      return { broker, gate, writes, setFrame: (f: string) => { frame = f; } };
+    };
+    it("another viewer's write after the refusal, not yet drawn: no cleanup key follows it, and the clear is said as stopped", async () => {
+      const { broker, gate, writes } = rig();
+      for (const ch of "/exit") await gate.admit({ type: "text", text: ch });
+      expect(await gate.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit", clear: true });
+      const mark = broker.writeMark();
+      await broker.input({ type: "text", text: "!" }, undefined, "viewer-b");   // written; the capture still shows "/exit"
+      const c = await gate.clear(brokerCleanupSend(broker, "viewer-a", mark), { settleMs: 0 });
+      expect(writes).toEqual(["!"]);
+      expect(c).toEqual({ cleared: false, left: "interrupted", text: "/exit" });
+      expect(clearLine(c)).toBe(`Someone else typed into the agent's input while Talk was clearing that line, so Talk stopped: it may still hold "/exit". Clear it (Ctrl-U) before anything else is sent.`);
+    });
+    it("another viewer's write just before the refusal, within the echo window: cleanup doesn't start", async () => {
+      const { broker, gate, writes } = rig();
+      for (const ch of "/exit") await gate.admit({ type: "text", text: ch });
+      await broker.input({ type: "text", text: "x" }, undefined, "viewer-b");
+      expect(await gate.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit", clear: true });
+      const c = await gate.clear(brokerCleanupSend(broker, "viewer-a", broker.writeMark()), { settleMs: 0 });
+      expect(writes).toEqual(["x"]);
+      expect(c).toMatchObject({ cleared: false, left: "interrupted" });
+    });
+    it("control: with no other viewer writing, cleanup's keys go through the queue and the line is cleared", async () => {
+      const { broker, gate, writes, setFrame } = rig();
+      for (const ch of "/exit") await gate.admit({ type: "text", text: ch });
+      expect(await gate.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit", clear: true });
+      const send = brokerCleanupSend(broker, "viewer-a", broker.writeMark());
+      const c = await gate.clear(async (keys, stillOurs) => { const w = await send(keys, stillOurs); if (w === true && keys.includes("C-u")) setFrame(""); return w; }, { settleMs: 0 });
+      expect(writes).toEqual(["C-e C-u"]);
+      expect(c).toEqual({ cleared: true, text: "/exit" });
+    });
   });
 
   it("clear() stops when the input can't be read after a partial clear: nothing more is sent, and it isn't said as cleared", async () => {

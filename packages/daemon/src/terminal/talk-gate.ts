@@ -32,6 +32,8 @@ export const TALK_WORDS = Object.freeze({
   cleared: (text: string) => `That line is cleared from the agent's input: "${quoteLine(text)}". If you meant it as a message, send it again from Full terminal.`,
   notCleared: (text: string | null) => `That line may still be in the agent's input${text ? `: "${quoteLine(text)}"` : ""}, and the next message would be added to it. Clear it (Ctrl-U) before anything else is sent.`,
   changed: (text: string | null) => `The agent's input holds something else now${text ? `: "${quoteLine(text)}"` : ""}, so Talk left it as it is. The next message would be added to it.`,
+  // Another viewer wrote to the pane during the cleanup (or just before it): Talk stopped rather than clear over their input.
+  interrupted: (text: string | null) => `Someone else typed into the agent's input while Talk was clearing that line, so Talk stopped${text ? `: it may still hold "${quoteLine(text)}"` : ""}. Clear it (Ctrl-U) before anything else is sent.`,
   // The refused line was read from the agent's input, not typed here (a reconnect, history, another viewer, shell mode): never cleared.
   untyped: (text: string | null) => `The agent's input holds a line that wasn't typed here${text ? `: "${quoteLine(text)}"` : ""}, so Talk left it as it is. The next message would be added to it.`,
 });
@@ -39,10 +41,11 @@ export const TALK_WORDS = Object.freeze({
 const quoteLine = (text: string): string => { const one = text.replace(/\s*\n\s*/g, " / ").trim(); return one.length > 120 ? `${one.slice(0, 119)}…` : one; };
 /** What clear() did: cleared (the input read empty after it, with what was removed), or left as it is and why: the input couldn't be read
  *  ("unread"), or it held something other than the refused line ("changed"). */
-export type TalkClear = { cleared: true; text: string } | { cleared: false; left: "unread" | "changed"; text: string | null; untyped?: true };
+export type TalkClear = { cleared: true; text: string } | { cleared: false; left: "unread" | "changed" | "interrupted"; text: string | null; untyped?: true };
 /** The sentence a clear adds to its refusal. */
 export const clearLine = (c: TalkClear): string => c.cleared ? TALK_WORDS.cleared(c.text)
-  : c.left === "changed" ? (c.untyped ? TALK_WORDS.untyped(c.text) : TALK_WORDS.changed(c.text)) : TALK_WORDS.notCleared(c.text);
+  : c.left === "changed" ? (c.untyped ? TALK_WORDS.untyped(c.text) : TALK_WORDS.changed(c.text))
+  : c.left === "interrupted" ? TALK_WORDS.interrupted(c.text) : TALK_WORDS.notCleared(c.text);
 /** The line a refusal shows in the viewer's terminal. */
 export const talkLine = (d: { why: TalkWhy; key?: string }, machine: string): string =>
   d.why === "bang" ? TALK_WORDS.bang(machine) : d.why === "leave" ? TALK_WORDS.leave(d.key ?? "that key") : TALK_WORDS[d.why];
@@ -100,6 +103,26 @@ const WRITING_MS = 1500;
  *  draft, a scroll or the seed at open), not the agent writing. */
 const ECHO_MS = 500;
 
+/** clear()'s send through the pane's input queue (TerminalSessionBroker.inputIf), for the viewer `source`, from `mark` (the broker's write
+ *  count at the refusal). Each key is written only while no other viewer has written to the pane since the mark, and none did within the
+ *  echo window before it (ECHO_MS): a write succeeds before the harness redraws it, so the screen can't say another viewer's edit is there.
+ *  Then it checks the input still holds what's being removed, in the key's own queue slot. Another viewer's write ends the cleanup
+ *  ("interrupted"): Talk stops rather than clear over their input, and holds nobody's typing. */
+export function brokerCleanupSend(broker: { inputIf(msg: { type: "keys"; keys: string[] }, check: (() => Promise<boolean>) | null, generation?: number, source?: string): Promise<boolean>;
+  foreignWriteSince(source: string, mark: number): boolean; lastForeignWriteAt(source: string): number | null }, source: string, mark: number,
+  generation?: number, now: () => number = Date.now): (keys: string[], stillOurs?: () => Promise<boolean>) => Promise<boolean | "interrupted"> {
+  const markedAt = now();
+  const foreign = () => broker.foreignWriteSince(source, mark) || (() => { const at = broker.lastForeignWriteAt(source); return at !== null && markedAt - at < ECHO_MS; })();
+  return async (keys, stillOurs) => {
+    let interrupted = false;
+    const written = await broker.inputIf({ type: "keys", keys }, async () => {
+      if (foreign()) { interrupted = true; return false; }
+      return stillOurs ? stillOurs() : true;
+    }, generation, source);
+    return interrupted ? "interrupted" : written;
+  };
+}
+
 /** When the pane last wrote on its own, for TalkProbe.lastOutputAt: output that isn't within ECHO_MS of this viewer's own input. Another
  *  viewer's typing still counts as writing; that only lets a Ctrl-C through, as before this check. */
 export class OutputClock {
@@ -140,7 +163,12 @@ function menuPick(screen: string | null): string | null {
   let input = -1;
   for (let i = lines.length - 1; i >= 0; i--) if (/^[❯›](\s|$)/.test(lines[i]!)) { input = i; break; }
   if (input < 0) return null;
-  for (const l of lines.slice(input + 1, input + 21)) {
+  // The menu is under the box, past its closing rule: the rows between the prompt row and that rule are the draft's own lines (a quoted
+  // "❯ /exit" in a draft of several lines is words). No closing rule drawn: no menu is read, and Enter takes the ordinary path.
+  let close = -1;
+  for (let i = input + 1; i < lines.length; i++) if (/^\s*─{8,}\s*$/.test(lines[i]!)) { close = i; break; }
+  if (close < 0) return null;
+  for (const l of lines.slice(close + 1, close + 21)) {
     const m = /^\s{2,}❯\s+(\/\S+)/.exec(l);
     if (m) return m[1]!;
   }
@@ -281,7 +309,7 @@ export class TalkGate {
    * runs that check in the key's own slot of the pane's input queue and returns false when it said no (nothing written). settleMs: the
    * pane's redraw after each send.
    */
-  async clear(send: (keys: string[], stillOurs?: () => Promise<boolean>) => Promise<boolean | void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<TalkClear> {
+  async clear(send: (keys: string[], stillOurs?: () => Promise<boolean>) => Promise<boolean | "interrupted" | void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<TalkClear> {
     const refused = this.refused?.trim() ?? null, typedHere = !this.refusedFromInput;
     this.refused = null; this.refusedFromInput = false; this.held = false;
     const settle = () => (settleMs > 0 ? new Promise<void>((r) => setTimeout(r, settleMs)) : Promise.resolve());
@@ -300,14 +328,16 @@ export class TalkGate {
       // Only what the keys sent so far can have left: the refused line with whole lines taken from its end (End then Ctrl-U takes the
       // last line; Backspace the break before it, and Claude Code's "\\" continuation with it). Any other text, a prefix included, isn't
       // Talk's.
-      const at = stages.findIndex((stage, i) => i >= stage0 && (t === stage || t === stage.replace(/\\$/, "")));
-      if (at < 0) return { is: "changed", text: t };
-      stage0 = at;
-      return { is: "part" };
+      for (let i = stage0; i <= lines.length; i++) {
+        const stage = stageText(i);
+        if (t === stage || t === stage.replace(/\\$/, "")) { stage0 = i; return { is: "part" }; }
+      }
+      return { is: "changed", text: t };
     };
-    // The refused line as cleanup removes it, whole line by whole line from its end: stages[0] is the whole line, the last is empty.
+    // The refused line as cleanup removes it, whole line by whole line from its end: stage 0 is the whole line, stage lines.length is empty.
+    // Each stage's text is made only when it's compared.
     const lines = refused === null ? [] : refused.split("\n");
-    const stages = lines.map((_, i) => lines.slice(0, lines.length - i).join("\n").trim()).concat([""]);
+    const stageText = (i: number): string => lines.slice(0, Math.max(0, lines.length - i)).join("\n").trim();
     let stage0 = 0;
     // Each key is sent only while the input still holds exactly what cleanup is removing: checked in the same slot of the pane's input
     // queue as the key (send's caller runs it there), so another viewer's edit that lands between this read and the key is seen, and the
@@ -316,7 +346,7 @@ export class TalkGate {
       const r = await this.composerRead();
       if (r === null) return false;
       const t = r.text.trim();
-      const stage = stages[stage0] ?? "";
+      const stage = stageText(stage0);
       return t === stage || t === stage.replace(/\\$/, "");
     };
     const first = now === "" ? await look() : refused !== null && now === refused ? { is: "part" as const } : { is: "changed" as const, text: now };
@@ -325,8 +355,11 @@ export class TalkGate {
     if (first.is === "changed" || !typedHere) { this.line = null; return { cleared: false, left: "changed", text: first.is === "changed" ? first.text : null, ...(typedHere ? {} : { untyped: true as const }) }; }
     for (let round = 0; round < 4; round++) {
       for (const keys of [["C-e", "C-u"], ["BSpace"]]) {
+        const sent = await send(keys, stillOurs);
+        // Another viewer wrote to the pane since the refusal: Talk's authority over the input ended there, drawn yet or not. Nothing sent.
+        if (sent === "interrupted") { this.line = null; return { cleared: false, left: "interrupted", text: refused }; }
         // Not sent: the input no longer held what cleanup is removing at the key's turn. Read it to say what's there.
-        if (await send(keys, stillOurs) === false) {
+        if (sent === false) {
           const at = await look();
           this.line = null;
           if (at.is === "empty") return { cleared: true, text: refused ?? "" };

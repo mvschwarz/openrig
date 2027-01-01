@@ -12,7 +12,8 @@ import {
   type TerminalSubscriber,
   type TerminalInputMessage,
 } from "../terminal/TerminalSessionBroker.js";
-import { OutputClock, TalkGate, clearLine, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { OutputClock, TalkGate, brokerCleanupSend, clearLine, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { randomUUID } from "node:crypto";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { thisMachineName } from "../domain/hosts/machine-name.js";
 import { readTerminalMode } from "../domain/terminal/terminal-mode.js";
@@ -239,6 +240,8 @@ export function registerTerminalWs(
       let earlyFrameBytes = 0;
       // This viewer's Talk gate (talk-gate.ts), made when the socket opens with the daemon's tmux adapter; its lines name this machine.
       let talk: TalkGate | null = null;
+      // This viewer, as the pane's input queue records its writes: Talk's cleanup stops when another viewer writes to the pane.
+      const viewerId = randomUUID();
       // The seat's delivery lease (SeatDeliveryGuard.exclusive, the one typed deliveries take), when its adapter has a guard for this seat:
       // Talk clears a refused line under it. Set when the socket opens.
       let seatLease: (<T>(fn: () => Promise<T>) => Promise<T>) | null = null;
@@ -280,8 +283,10 @@ export function registerTerminalWs(
                 // Under the seat's delivery lease (SeatDeliveryGuard.exclusive, the one typed deliveries take): a delivery arriving meanwhile
                 // waits until the input is clear, never typed into it while it's cleared (its words wiped, its Enter submitting the rest).
                 const gate = talk;
-                // Each key's check (the input still holds the refused line) runs in that key's own slot of the pane's input queue.
-                const clearNow = () => gate.clear((keys, stillOurs) => target.inputIf({ type: "keys", keys }, stillOurs ?? null, generation));
+                // From the refusal on, another viewer's write to the pane ends the cleanup (drawn yet or not); each key's own check (the input
+                // still holds the refused line) runs in that key's slot of the pane's input queue.
+                const send = brokerCleanupSend(target, viewerId, target.writeMark(), generation);
+                const clearNow = () => gate.clear(send);
                 const done = await (seatLease ? seatLease(clearNow) : clearNow()).catch(() => ({ cleared: false as const, left: "unread" as const, text: null }));
                 line = `${line} ${clearLine(done)}`;
               }
@@ -295,9 +300,9 @@ export function registerTerminalWs(
             talk.bypassed();
           }
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
-            await target.input({ type: "keys", keys: msg.keys as string[] }, generation);
+            await target.input({ type: "keys", keys: msg.keys as string[] }, generation, viewerId);
           } else if (msg.type === "text" && typeof msg.text === "string") {
-            await target.input({ type: "text", text: msg.text }, generation);
+            await target.input({ type: "text", text: msg.text }, generation, viewerId);
           } else if (msg.type === "scroll" && typeof msg.offset === "number") {
             // OPR.0.4.0.39: per-subscriber scroll-back (tmux capture-pane window).
             // offset = lines above the live bottom; 0 = live. Per-connection so each
