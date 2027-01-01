@@ -28,7 +28,8 @@ node <this skill's folder>/scripts/digests.mjs draft post --out <absolute path>/
 
 Its reminder comes at 05:00 in the owner's time zone, so your post tells the night and that morning's front page reads it. The draft covers the work
 since your team's previous daily post (`since`), so nothing falls between two posts; another post written in the day doesn't cut it
-short. Keep the draft's `daily` as it is: `write post` records it, so the next window starts where this one ends. Keep its `id` too: it names your rig and pod, so a pod of the same name in another rig on this machine keeps its own posts, window and reminder. It has one line per
+short. Keep the draft's `daily` as it is: `write post` records it, so the next window starts where this one ends (if a rewritten
+draft lost it, `write post` uses the window `draft post` kept and says so). Keep its `id` too: it names your rig and pod, so a pod of the same name in another rig on this machine keeps its own posts, window and reminder. It has one line per
 piece of work your team's seats finished or moved in that time:
 - who and when;
 - the links the records hold: the change a delivery shipped, a pull request, a preview, a test run, a decision, a file the work made in Studio's Files.
@@ -44,6 +45,9 @@ piece of work your team's seats finished or moved in that time:
 line, "A quiet day: nothing new since yesterday.", titled the same. Then, only if any decisions wait on the person, "2 decisions are
 waiting on you:", linking each one's Needs you card. Then, only when you know it, when work picks up ("Work picks up again when you answer
 the beta question."). Never a new question or reminder: the questions stay in Needs you. A missing post reads as broken.
+
+**Two rigs with a team of the same name** on this machine each file under their rig and pod (`<rig>--<pod>`), so neither post hides the
+other and each window starts at that team's own last post. The draft's `id` is that name: keep it.
 
 `otherPosts` lists what other agents posted in that time: link each one that matters in a line, by its `link`.
 
