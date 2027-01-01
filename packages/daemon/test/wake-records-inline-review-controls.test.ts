@@ -155,6 +155,58 @@ describe("wake records: inline review controls", () => {
     }
   });
 
+  it("a reopened deposit keeps its place after 10,000 later decisions, so its own end still settles it (R2-C-F1)", async () => {
+    db = cloneAllMigrationsTestDb();
+    let clock = 0;
+    const attempts = new WakeAttemptsStore(db, { deferWrites: true });
+    const gate = gateFor(() => seat("g1"), attempts, () => at(clock));
+    const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+    const first = gate.consider(ask).attemptId;
+    gate.complete(first, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    clock = 5;
+    gate.bridgeEnded({ outboxId: "o-1", kind: "typed" });
+    const second = gate.consider({ ...ask, explicit: true }).attemptId;
+    gate.complete(second, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    await eventTurn();
+    // Unrelated decisions, written as they go: more than the store keeps decision places for.
+    for (let i = 0; i < 10_001; i++) {
+      gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: `filler-${i}`, evidenceKey: "e" });
+      if (i % 1000 === 999) await eventTurn();
+    }
+    await eventTurn();
+    const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+    expect(attempts.latest(decideWake({ seat: seat("g1"), ...ask, now: at(7) }, reader).attemptKey)?.fact).toBe("queued-not-started");
+    clock = 8;
+    gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+    await eventTurn();
+    expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id IN (?, ?) ORDER BY rowid").all(first, second))
+      .toEqual([{ fact: "unknown" }, { fact: "accepted" }]);
+  }, 60_000);
+
+  it("an entry forgotten whole after 10,000 other entries leaves its reopened deposit for its own end, never the earlier one (R2-C-F1)", async () => {
+    db = cloneAllMigrationsTestDb();
+    let clock = 0;
+    const attempts = new WakeAttemptsStore(db, { deferWrites: true });
+    const gate = gateFor(() => seat("g1"), attempts, () => at(clock));
+    const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+    const first = gate.consider(ask).attemptId;
+    gate.complete(first, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    clock = 5;
+    gate.bridgeEnded({ outboxId: "o-1", kind: "typed" });
+    const second = gate.consider({ ...ask, explicit: true }).attemptId;
+    gate.complete(second, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    await eventTurn();
+    for (let i = 0; i < 10_001; i++) gate.bridgeEnded({ outboxId: `other-${i}`, kind: "not-delivered" });
+    await eventTurn();
+    const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+    expect(attempts.latest(decideWake({ seat: seat("g1"), ...ask, now: at(7) }, reader).attemptKey)?.fact).toBe("queued-not-started");
+    clock = 8;
+    gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+    await eventTurn();
+    expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id IN (?, ?) ORDER BY rowid").all(first, second))
+      .toEqual([{ fact: "unknown" }, { fact: "accepted" }]);
+  }, 60_000);
+
   it("a deposit and its own bridge end in the same millisecond settle, whichever receipt lands first (R1-C-F1)", async () => {
     for (const [deferWrites, receiptFirst] of [[false, true], [true, true], [false, false], [true, false]] as const) {
       db = cloneAllMigrationsTestDb();
