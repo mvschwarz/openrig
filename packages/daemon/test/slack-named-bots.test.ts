@@ -98,6 +98,13 @@ describe("named-bot delivery at the gateway boundary", () => {
     expect(h.senders).toEqual([]); // the person registry is never consulted for a bot
   });
 
+  it("decodes Slack escapes once in a bot's summary and quoted post", async () => {
+    const h = harness();
+    await h.deliver(botPost({ text: "A &amp; B &lt; C, literal &amp;lt;" }));
+    expect(h.rows[0]!.summary).toContain("A & B < C, literal &lt;");
+    expect(h.rows[0]!.body).toContain("A & B < C, literal &lt;");
+  });
+
   it("never answers or closes a decision, even replying in the decision's thread", async () => {
     const h = harness();
     await h.deliver(botPost({ thread_ts: DECISION_THREAD, text: "approve" }));

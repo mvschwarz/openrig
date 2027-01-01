@@ -16,7 +16,7 @@ import type { SeenStore, DeadLetterStore, DeadLetterEntry } from "./state-store.
 import type { InboundQueuePort } from "./queue-access.js";
 import { createHash } from "node:crypto";
 import { ADMITTED_EVENT_TYPES } from "./capabilities.js";
-import { escapeSlackText, parseQuestionAction, redactSecrets } from "./message.js";
+import { escapeSlackText, parseQuestionAction, redactSecrets, unescapeSlackText } from "./message.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type RecordHumanAnswerResult } from "@openrig/work-rules/human-questions";
 import { BotLimiter, DEFAULT_MAX_PER_HOUR, DEFAULT_COOLDOWN_MINUTES, type BotLookup, type NamedBot } from "./bot-inbox.js";
 import { envelopeChannel, type EnvelopeForwarder } from "./forwarding.js";
@@ -263,8 +263,8 @@ export class InboundRouter {
   }
 
   /** The row's summary names the person who actually wrote (their registered address); its tags stay as they were. */
-  private summaryOf(ev: SlackEvent, sender: string, transfer?: InboundFileResult | null, correlationQitemId?: string, envelope?: string): { summary: string; body: string; attachments?: string } {
-    const text = String(ev.text ?? "");
+  private summaryOf(ev: SlackEvent, sender: string, transfer?: InboundFileResult | null, correlationQitemId?: string, envelope?: string): { text: string; summary: string; body: string; attachments?: string } {
+    const text = unescapeSlackText(String(ev.text ?? ""));
     const meta = `slack channel=${ev.channel} user=${ev.user} ts=${ev.ts}`;
     // OPR.0.5.6.2 — attachments ride the row BODY by LOCAL path (Slack owns
     // nothing; the media file is OUR copy). Failures are per-file and named:
@@ -296,6 +296,7 @@ export class InboundRouter {
     const firstFileName = transfer?.stored[0]?.name ?? transfer?.failed[0]?.name;
     const headline = text.trim() ? text : firstFileName ? `[file] ${firstFileName}` : text;
     return {
+      text,
       summary: `${ev.recoveredAfterGap ? "[Recovered after gap] " : ""}${sender} via Slack: ${headline.slice(0, 90)}`,
       body: `${sections.filter((s) => s.length > 0).join("\n\n")}\n\n---\nSource: ${meta}${correlationQitemId ? `\nIn reply to: ${correlationQitemId}` : ""}\nRouted by openrig slack-inbound. Default destination per config; re-route via queue as needed.`,
       ...(attachments ? { attachments } : {}),
@@ -374,7 +375,7 @@ export class InboundRouter {
       if (!isCurrent()) return { landed: false, reason: "inactive" };
       // S10 — deterministic route (thread map) when wired; static destination otherwise.
       const route = this.deps.resolveRoute?.(ev) ?? { destination: this.deps.destination };
-      const { summary, body: incomingBody, attachments } = this.summaryOf(ev, who.source, transfer, route.correlationQitemId, who.sharedChannel?.envelope);
+      const { text, summary, body: incomingBody, attachments } = this.summaryOf(ev, who.source, transfer, route.correlationQitemId, who.sharedChannel?.envelope);
       // A person's top-level message (not a reply in a thread) becomes the root its answer lands under.
       const mintsRoot = Boolean(this.deps.mintThread && ev.channel && (!ev.thread_ts || ev.thread_ts === ev.ts));
       const correlated = route.correlationQitemId ? this.deps.queue.getQitem?.(route.correlationQitemId) : null;
@@ -396,12 +397,12 @@ export class InboundRouter {
       // words for whoever it reached.
       const settles = route.correlationQitemId === undefined || this.deps.queue.routesToAsker?.(route.correlationQitemId, route.destination) !== false;
       const answerable = !ev.recoveredThreadReply && !asChannel && route.correlationQitemId !== undefined && settles;
-      if (answerable && route.correlationQitemId && correlated?.relayedAnswers && ev.text?.trim() && this.deps.queue.answerRelayedAsk) {
-        const selection = /^question:([^\s]+)(?:\r?\n|$)/.exec(ev.text);
-        const questionId = selection && ev.text.slice(selection[0].length).trim() ? selection[1] : undefined;
+      if (answerable && route.correlationQitemId && correlated?.relayedAnswers && text.trim() && this.deps.queue.answerRelayedAsk) {
+        const selection = /^question:([^\s]+)(?:\r?\n|$)/.exec(text);
+        const questionId = selection && text.slice(selection[0].length).trim() ? selection[1] : undefined;
         try {
           const correction = this.deps.queue.answerRelayedAsk({ qitemId: route.correlationQitemId, actorSession: who.source,
-            identityProvenance: "gateway:slack:v1", identityPrincipal: who.entityId, direct: { text: ev.text, eventId, questionId,
+            identityProvenance: "gateway:slack:v1", identityPrincipal: who.entityId, direct: { text, eventId, questionId,
               recovering: recovering || Boolean(selection && !questionId)
                 || this.deps.deadLetter.readAll().some(entry => this.inboundEventId(entry.ev) === eventId),
               ...(attachments ? { attachments: { body: attachments, tag: `${SLACK_ATTACHMENTS_TAG_PREFIX}${attachments.length}` } } : {}) } });
@@ -473,7 +474,7 @@ export class InboundRouter {
           replyResolution = await this.deps.resolveHumanReply({
             qitemId: route.correlationQitemId,
             actorSession: who.source,
-            decision: earlierAnswer ? humanAnswerText(earlierAnswer.body) : String(ev.text ?? "").trim() || "[file reply]",
+            decision: earlierAnswer ? humanAnswerText(earlierAnswer.body) : text.trim() || "[file reply]",
             messageTs: ev.ts,
             typedReply: true,
             ...(who.entityId ? { identityPrincipal: who.entityId } : {}),
@@ -829,7 +830,7 @@ export class InboundRouter {
     // A new post only: edits, deletions and joins are not delivered.
     if (ev.subtype && ev.subtype !== "bot_message") return { status: "ignored", reason: "subtype" };
     const files = Array.isArray(ev.files) ? ev.files : [];
-    const text = String(ev.text ?? "");
+    const text = unescapeSlackText(String(ev.text ?? ""));
     if (!text.trim() && files.length === 0) return { status: "ignored", reason: "empty-text" };
     const eventId = this.inboundEventId(ev);
     if (!ev.ts || this.deps.seen.load().has(eventId)) return { status: "ignored", reason: "dup" };

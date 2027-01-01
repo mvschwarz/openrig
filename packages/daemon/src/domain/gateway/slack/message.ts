@@ -261,6 +261,11 @@ export function escapeSlackText(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
+/** Decode Slack's three text escapes once. A literal "&lt;" arrives as "&amp;lt;". */
+export function unescapeSlackText(text: string): string {
+  return text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+}
+
 /** The untrusted-field pipeline: secrets redacted, then Slack control syntax neutralized. */
 function inert(text: string): string {
   return escapeSlackText(redactSecrets(text));
