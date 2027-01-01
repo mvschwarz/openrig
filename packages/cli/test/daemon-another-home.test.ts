@@ -242,6 +242,25 @@ describe("case 2: another home's daemon on 7433, with no daemon.json and no OPEN
     } finally { server.close(); }
   });
 
+  it("the port check names no one when the other home's daemon answered at another host than the one being started", async () => {
+    // The configured address (127.0.0.9, a loopback address) answered as another home's daemon; this start asks for
+    // 127.0.0.1 at the same port, where some other process listens.
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    try {
+      const preflight = new SystemPreflight({
+        exec: async (cmd: string) => (cmd.includes("tmux") ? "tmux 3.6a" : ""),
+        configStore: new ConfigStore(join(scratch, "config.json")),
+        getDaemonStatus: async () => ({ state: "unverified", host: "127.0.0.9", port,
+          otherHome: { resolvedHome: THIS_HOME, hostId: OTHER_ID, ownHostId: THIS_ID, pid: OTHER_PID, home: OTHER_HOME } }),
+        riggedHome: scratch,
+      });
+      const check = (await preflight.run({ port, host: "127.0.0.1" })).checks.find((c) => c.name === "port_available");
+      expect(check).toMatchObject({ ok: false, error: `Port ${port} is already in use on 127.0.0.1.` });
+    } finally { server.close(); }
+  });
+
   it("a start that skips that check keeps its refusal to start over a daemon it has no record of, and says whose it is", async () => {
     const d = deps(OTHER_ID, true);
     await expect(startDaemon({ port: 7433 }, d)).rejects.toThrow(

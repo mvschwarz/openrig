@@ -197,10 +197,8 @@ export class SystemPreflight {
 
     // 4. Daemon port availability
     const status = await this.deps.getDaemonStatus();
-    const daemonOnSameEndpoint =
-      status.state === "running" &&
-      (status.host ?? "127.0.0.1") === effectiveHost &&
-      status.port === effectivePort;
+    const sameEndpoint = (status.host ?? "127.0.0.1") === effectiveHost && status.port === effectivePort;
+    const daemonOnSameEndpoint = status.state === "running" && sameEndpoint;
 
     if (daemonOnSameEndpoint && isBlockedConnectionCode(status.probeErrorCode)) {
       checks.push({ name: "port_available", ok: true, warning: `Port availability could not be checked: the connection was blocked (${status.probeErrorCode}). A daemon may still be running.` });
@@ -223,8 +221,8 @@ export class SystemPreflight {
           : {
             name: "port_available",
             ok: false,
-            // A daemon this home has no record of, shown to be another home's, is named as whose it is.
-            error: `Port ${effectivePort} is already in use on ${effectiveHost}${status.otherHome && status.port === effectivePort
+            // A daemon this home has no record of, shown to be another home's at this same host and port, is named as whose it is.
+            error: `Port ${effectivePort} is already in use on ${effectiveHost}${status.otherHome && sameEndpoint
               ? `, by another OpenRig home's daemon (${status.otherHome.pid !== undefined ? `pid ${status.otherHome.pid}, ` : ""}`
                 + `${status.otherHome.home ?? "a home this one doesn't know"})` : ""}.`,
             reason: "The daemon cannot bind to a port that is already occupied.",
