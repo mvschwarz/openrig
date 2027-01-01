@@ -11,7 +11,7 @@ import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
-import { startupSubmissionEvidence } from "../src/domain/startup-submission-evidence.js";
+import { startupSubmissionEvidence, waitForClaudeInputBox } from "../src/domain/startup-submission-evidence.js";
 import { COMMUNITY_FIRST_INPUT_BUDGET_BYTES, StartupOrchestrator, startupProofHeldBackWarning, type StartupInput } from "../src/domain/startup-orchestrator.js";
 import { STARTUP_PROOF_INSTRUCTION_LINE } from "../src/domain/startup-proof.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
@@ -1053,5 +1053,23 @@ describe("startupProofHeldBackWarning (#1623)", () => {
   });
   it("still reads as a held-back line when no specific reason was recorded", () => {
     expect(startupProofHeldBackWarning(undefined)).toMatch(/could not be confirmed: it was not observed submitted\.$/);
+  });
+});
+
+// Claude Code 2.1.356 draws a mail banner above its input box at start. The wait before a fresh seat's startup paste still
+// reads the box through it: it waits while Claude is still drawing, and returns once the box is there. The screen's shape is
+// the one seen on a real seat; its folder and seat names here are invented.
+describe("the input-box wait on Claude Code 2.1.356's start screen", () => {
+  const starting = ["$ ( . '/tmp/openrig-tmux-send-acme.txt' )", " ▐▛███▛█   Claude Code v2.1.356", "▝▜██████▀  Haiku 5.5 · Claude subscription",
+    " ▝▝   ▝▝   ~/work/acme/ws"].join("\n");
+  const drawn = [starting, "", "  ✉ You've got mail · a letter from the Claude Code team · /letter to open", "",
+    "─".repeat(67) + " worker@acme ─", "❯ ", "─".repeat(80), "  ⏵⏵ bypass permissions on (shift+tab to cycle)"].join("\n");
+  it("waits while Claude is still drawing and returns once the box is drawn under the banner", async () => {
+    const screens = [starting, starting, drawn];
+    const read = vi.fn(async () => screens.shift() ?? drawn);
+    const sleep = vi.fn(async () => {});
+    await waitForClaudeInputBox(read, sleep);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(sleep).toHaveBeenCalledTimes(2);
   });
 });
