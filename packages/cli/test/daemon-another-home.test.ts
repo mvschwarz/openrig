@@ -9,7 +9,7 @@
 // 3. It can't be told (no id from the daemon, or none readable here): used as before, with a warning that says so.
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -388,7 +388,7 @@ describe("case 2: the other home is named only when its own database holds the i
     expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
   });
 
-  it("a home whose daemon.json is a FIFO isn't read (the read would block), so no home is named, and the status read returns", async () => {
+  it.skipIf(process.platform === "win32")("a home whose daemon.json is a FIFO isn't read (the read would block), so no home is named, and the status read returns", async () => {
     mkdirSync(join(HOMES, ".openrig-f"), { recursive: true });
     execFileSync("mkfifo", [join(HOMES, ".openrig-f", "daemon.json")]);
     seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
@@ -432,6 +432,30 @@ describe("case 2: the other home is named only when its own database holds the i
     expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
     expect(status.otherHome?.home).toBeUndefined();
     expect(statusGuardMessage(status).action).toContain("set OPENRIG_HOME to its folder");
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a home whose database's folder can't be looked into can't be told, so a copy that holds the id isn't named", async () => {
+    // Home a's db.path is in a folder this user can't search, so whether the file is there can't be told (it isn't shown
+    // to be missing); a copy of home a still holds that id.
+    const locked = join(scratch, "locked");
+    seed(join(locked, "a.sqlite"), OTHER_ID);
+    seed(join(HOMES, ".openrig-copy", "openrig.sqlite"), OTHER_ID);
+    const sideDeps = beside([[".openrig-a", { config: { db: { path: join(locked, "a.sqlite") } } }], [".openrig-copy"]]);
+    chmodSync(locked, 0o000);
+    try {
+      const status = await getDaemonStatus({ ...deps(OTHER_ID), ...sideDeps });
+      expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
+      expect(status.otherHome?.home).toBeUndefined();
+    } finally { chmodSync(locked, 0o700); }
+  });
+
+  it.skipIf(process.platform === "win32")("a home whose database is a FIFO isn't opened (the open would block), so no home is named, and the status read returns", async () => {
+    mkdirSync(join(HOMES, ".openrig-f"), { recursive: true });
+    execFileSync("mkfifo", [join(HOMES, ".openrig-f", "openrig.sqlite")]);
+    seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-f"], [".openrig-a"]]) });
+    expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
+    expect(status.otherHome?.home).toBeUndefined();
   });
 
   it("a folder beside this one with no database at all holds no id, so the home whose database holds it is still named", async () => {
