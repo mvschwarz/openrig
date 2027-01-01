@@ -666,7 +666,9 @@ export const UNCONFIRMED_KEPT = 5;
 /** A kept unconfirmed message is let go after six hours (by then it has arrived, or the person has written again). */
 export const UNCONFIRMED_MAX_MS = 6 * 60 * 60_000;
 // Conversion uncertainty starts when the held message is retired, independently of its original matching time.
-const unconfirmedAt = (e) => e.phase === "queueUnknown" && Number.isFinite(e.queueUnknownAt) ? e.queueUnknownAt : e.at;
+// A sleeping agent's queue request counts from when it was filed (queuedAt), never the first send's time: one filed from a bubble hours old
+// would be gone at the next draw (CodeRabbit on #5747).
+const unconfirmedAt = (e) => (e.queue === true && Number.isFinite(e.queuedAt) ? e.queuedAt : e.phase === "queueUnknown" && Number.isFinite(e.queueUnknownAt) ? e.queueUnknownAt : e.at);
 // A network message whose delivery isn't known (the network module's unknown answer): said under the box, and kept with it across a reload.
 const NET_UNCONFIRMED = "Delivery isn’t confirmed. Check this conversation before sending again.";
 let echoIds = 0;
@@ -682,7 +684,9 @@ const retainedEchoes = (echoes) => {
 // again: its id and its whole context line (the host's 4,000-character bound, never a shorter cut that dropped a long proposal's reference).
 const wakeId = (/** @type {any} */ e) => typeof e.wid === "string" && /^[a-f0-9]{16,40}$/.test(e.wid);
 const wakeLine = (/** @type {any} */ e) => (typeof e.line === "string" ? e.line.slice(0, 4000) : "");
-const wakeQ = (/** @type {any} */ e) => ((e.queue === true || e.phase === "queued") && wakeId(e) ? { queue: true, wid: e.wid, line: wakeLine(e) } : {});
+const wakeQ = (/** @type {any} */ e) => ((e.queue === true || e.phase === "queued") && wakeId(e) ? { queue: true, wid: e.wid, line: wakeLine(e),
+  // Never also a chat copy (retired when it was filed), and its own filed time: both kept across a reload.
+  ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}), ...(Number.isFinite(e.queuedAt) ? { queuedAt: e.queuedAt } : {}) } : {});
 const restoredEchoes = (saved) => {
   const echoes = retainedEchoes((Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - unconfirmedAt(e) < UNCONFIRMED_MAX_MS))).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "", about: keptAbout(e.about),
           ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}), ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}),
@@ -697,7 +701,8 @@ const restoredEchoes = (saved) => {
   return echoes;
 };
 const keepEchoes = (drafts, key, echoes) => { const u = retainedEchoes(echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed"))
-    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, noNativeCopy, about: ab, noWake, wid, queue }) => { const q = queue === true && typeof wid === "string" ? { queue: true, wid, line: line ?? "" } : {};
+    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, noNativeCopy, about: ab, noWake, wid, queue, queuedAt }) => { const q = queue === true && typeof wid === "string"
+      ? { queue: true, wid, line: line ?? "", ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(Number.isFinite(queuedAt) ? { queuedAt } : {}) } : {};
       return phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}), ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(noWake ? { noWake: true, wid, line: line ?? "" } : {}), ...q }
       : phase === "queued" ? { text, at, before, phase, wid, ...q }
       : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null, ...(noNativeCopy ? { noNativeCopy: true } : {}) } : phase === "queueUnknown" ? { text, at, before, phase, queueUnknownAt: Number.isFinite(queueUnknownAt) ? queueUnknownAt : at, noNativeCopy: true } : { text, at, before, ...q }; });
@@ -776,6 +781,9 @@ export const echoArrived = (messages, echo) => !echo.noNativeCopy && !(echo.phas
 export const echoSlide = (messages, echo) => { if (echo.noNativeCopy) return false; const n = echoCount(messages, echo.text); if (n >= echo.before) return false; echo.before = n; return true; };
 /** A confirmed retirement removes one expected native copy, once, even if its queue outcome stays visible.
  * @param {any[]} echoes @param {any} retired */
+/** Tests: the echo helpers, as the Conversation uses them. */
+export const _echoes = { restoredEchoes: (/** @type {any} */ x) => restoredEchoes(x), keepEchoes: (/** @type {any} */ d, /** @type {string} */ k, /** @type {any[]} */ e) => keepEchoes(d, k, e),
+  unconfirmedAt: (/** @type {any} */ e) => unconfirmedAt(e), retireEcho: (/** @type {any[]} */ es, /** @type {any} */ e) => retireEcho(es, e) };
 function retireEcho(echoes, retired) {
   if (retired.noNativeCopy) return;
   const after = echoes.indexOf(retired) + 1;
@@ -2195,13 +2203,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // (CodeRabbit on #5747); only the drawing waits for the page.
   const fileQueue = (/** @type {any} */ w) => {
     if (!api.wakeRequest || w.busy || typeof w.wid !== "string") return;
-    w.busy = true; w.queue = true;
+    // Filed as a queue request, it's never also a chat copy: a later identical message counts only its own (CodeRabbit on #5747).
+    w.busy = true; w.queue = true; retireEcho(state.echoes, w);
     (async () => {
       const r = await Promise.resolve(api.wakeRequest((w.line ?? "") + w.text, w.wid)).catch(() => null);
       w.busy = false;
       // Filed: the words stay, in its queue, until the agent picks it up. No answer (or a 5xx): maybe filed, kept, still a queue request.
-      if (r?.ok === true) { w.phase = "queued"; delete w.noWake; w.durable = true; state.status = HELD_WORDS.queued(a.name); }
-      else if (r?.unknown || r?.ok === false && (r.status === 0 || r.status >= 500)) { w.phase = "unconfirmed"; delete w.noWake; w.durable = true; state.status = ""; }
+      if (r?.ok === true) { w.phase = "queued"; delete w.noWake; w.durable = true; w.queuedAt = Date.now(); state.status = HELD_WORDS.queued(a.name); }
+      else if (r?.unknown || r?.ok === false && (r.status === 0 || r.status >= 500)) { w.phase = "unconfirmed"; delete w.noWake; w.durable = true; w.queuedAt = Date.now(); state.status = ""; }
       else state.status = r?.why || "It couldn't be put in the queue just now. Try again.";
       keepUnconfirmed();
       if (signal.aborted) return;

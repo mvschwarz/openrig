@@ -69,7 +69,7 @@ async function ownDecided(c, daemon, cfg, rows, countOnly) {
         else { recordedUnread++; unread = true; detail = row; }   // known choices kept if a detail read fails
       }
       if (!detail) { decidedKnown.set(keyOf(row), false); continue; }
-      let it = c.item(detail), waiting = false;
+      let it = await viewedItem(c, daemon, detail), waiting = false;
       if (it && !decided(it) && !unread) {
         const req = copies.get(row.qitemId);
         let copy = null; if (req) { try { copy = await daemon(`/api/queue/${encodeURIComponent(req)}`); } catch { copy = null; } }
@@ -677,6 +677,16 @@ function teamItem(c, a, row, routedTo) {
 /** A held reply to a request row (held-for:<row id>): its asker is that row's sender, read once (a few per list), and the card names them
  *  ("Approve Ada's answer to Ana?"). A chat one already names its asker (held-for:chat:<address>). A row that can't be read leaves the title
  *  naming the agent alone. @param {any} daemon @param {any} it @param {any} who @param {{ left: number, rows: Map<string, string | null> }} reads */
+/** An item as a viewer reads it, from one row, with a request row's held reply resolved to its asker before it's hidden from them (one
+ *  read; the fail-open of hideHeld stays for an asker that can't be read). As the list and a write's answer take it (CodeRabbit on #5747:
+ *  History and the find read showed the asker the held words). @param {any} c @param {any} daemon @param {any} row */
+export async function viewedItem(c, daemon, row) {
+  const raw = (c.rawItem ?? c.item)(row);
+  if (!raw?.heldReply || raw.heldReply.asker || !c.rawItem) return c.rawItem ? c.hideHeld(raw) : raw;
+  const copy = { ...raw, heldReply: { ...raw.heldReply } };
+  await heldAsker(daemon, copy, c.who, { left: 1, rows: new Map() }).catch(() => {});
+  return c.hideHeld(copy);
+}
 export async function heldAsker(daemon, it, who, reads) {
   const h = it?.heldReply;
   if (!h || h.asker || !h.for) return;
@@ -1145,7 +1155,7 @@ export async function handle(req, res, args) {
       const tr = await daemon(`/api/queue/${encodeURIComponent(row.qitemId)}/transitions`).catch(() => null);
       const hist = tr?.status === 200 ? (Array.isArray(tr.body) ? tr.body : Array.isArray(tr.body?.transitions) ? tr.body.transitions : []) : [];
       const resolved = [...hist].reverse().find((t) => t?.ownerNotificationKind === "human-decision-resolved" && typeof t.transitionNote === "string");
-      const it = resolved ? c.item(row) : null;
+      const it = resolved ? await viewedItem(c, daemon, row) : null;
       if (it && resolved) {
         const words = resolved.transitionNote.replace(/; by [^;]*, on [^;]*'s (?:ask|update)$/, "").trim();   // only Core's own tail (asActor)
         const done = !OPEN.has(row.state), result = done && typeof row.resolution === "string" && row.resolution.trim() ? row.resolution.trim().slice(0, 600) : null;
@@ -1160,7 +1170,7 @@ export async function handle(req, res, args) {
       return json(res, 200, { found: false });
     }
     if (OPEN.has(row.state)) return json(res, 200, { found: true, open: true, id: row.qitemId });
-    const it = c.item(row);
+    const it = await viewedItem(c, daemon, row);
     const decided = it && (it.ask?.recorded || it.delegatedDecision || (it.ask?.answers && Object.keys(it.ask.answers).length));
     if (decided) return json(res, 200, { found: true, item: { ...label(it), layer: "decided", readOnly: true, stream: c.stream(it.workstream) } });
     return json(res, 200, { found: true, closed: { at: typeof row.tsUpdated === "string" ? row.tsUpdated : null, state: row.state } });

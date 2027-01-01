@@ -115,13 +115,17 @@ test("someone admitted with no person of their own asks too: as the viewed perso
 });
 
 // A sleeping agent's queue request (the Conversation's "Send as a queue request"): one row to this computer's own seat, in exactly its shape.
-test("host.mjs lets a sleeping agent's queue request through only in its own shape: qitem-wake id, studio-ask alone, no hostId", () => {
+test("host.mjs lets a sleeping agent's queue request through only in its own shape: qitem-wake id, studio-ask and at most one valid acted-by, no hostId", () => {
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   const def = src.slice(src.indexOf("const WAKE_ASK_FIELDS"), src.indexOf("const studioAsk"));
-  const wakeAsk = new Function(`${def}; return wakeAsk;`)();
+  const identity = src.slice(src.indexOf("export const isPrincipal"), src.indexOf("const DOOR_WORDS")).replaceAll("export const ", "const ");
+  const wakeAsk = new Function(`const ASK_TAG = "studio-ask";\n${identity}\n${def}; return wakeAsk;`)();
   const ok = { body: "Are you there?", destinationSession: "lead@team", nudge: true, qitemId: "qitem-wake-0123456789abcdef01234567", sourceSession: "maya@external", summary: "Are you there?", tags: ["studio-ask"] };
   assert.equal(wakeAsk("/api/queue/create", ok), true);
-  for (const bad of [{ ...ok, hostId: "box2" }, { ...ok, qitemId: "qitem-held-0123456789abcdef" }, { ...ok, tags: ["studio-ask", "acted-by:x"] }, { ...ok, nudge: false }, { ...ok, body: "" }])
+  // Who acted, beside the terminal's person, for someone admitted with no person of their own (CodeRabbit on #5747), as a held conversion.
+  assert.equal(wakeAsk("/api/queue/create", { ...ok, sourceSession: "human@host", tags: ["studio-ask", "acted-by:guest@example.test"] }), true);
+  for (const bad of [{ ...ok, hostId: "box2" }, { ...ok, qitemId: "qitem-held-0123456789abcdef" }, { ...ok, tags: ["studio-ask", "acted-by:two words"] },
+    { ...ok, tags: ["studio-ask", "acted-by:a@b.test", "extra"] }, { ...ok, tags: ["other"] }, { ...ok, nudge: false }, { ...ok, body: "" }])
     assert.equal(wakeAsk("/api/queue/create", bad), false, JSON.stringify(bad).slice(0, 80));
   assert.equal(wakeAsk("/api/queue/update", ok), false);
 });

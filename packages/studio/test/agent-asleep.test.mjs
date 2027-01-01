@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { aboutOf } from "../server/host.mjs";
 import { agentOf } from "../server/places/machines.mjs";
 import { rowOf, stateLine } from "../web/places/agents/everything.mjs";
+import { seatSleepOf } from "../web/kit/agent-state.mjs";
 import { stateOf, buildModel, needsLook, quietOffline, inFilter } from "../web/places/agents/locations.mjs";
 import { headState } from "../web/places/agents/agent-page.mjs";
 
@@ -66,4 +67,14 @@ test("on the agent's own page, when it last woke goes beside its state, never in
     const s = stateOf({ kind: "exited", sleep: { state, reason: null, lastWokeAt, wakeStartedAt: null }, page: true }, now);
     assert.match(s.detail ?? s.words, words, `${state}: the state stays`); assert.match(s.detail ?? "", /1 h ago/, `${state}: and when it last woke`);
   }
+});
+
+test("Core's wake fields (wakeState, wakeReason beside standbyStopped) are read: a failed wake is Stuck, never plain asleep", () => {
+  const failed = seatSleepOf({ standbyStopped: true, wakeState: "wake_failed", wakeReason: "the runtime didn't start", lastWokeAt: "2027-01-01T10:00:00Z" });
+  assert.deepEqual([failed?.state, failed?.reason], ["wake_failed", "the runtime didn't start"], "Core's own field names (standby-send.ts SeatWake)");
+  assert.equal(seatSleepOf({ standbyStopped: true, wakeState: "waking", wakeStartedAt: "2027-01-01T10:01:00Z" })?.state, "waking");
+  assert.equal(seatSleepOf({ standbyStopped: true, wakeState: "waiting_for_capacity" })?.state, "waiting_for_capacity");
+  assert.equal(seatSleepOf({ standbyStopped: true })?.state, "asleep", "no wake under way: asleep");
+  const row = rowOf(local({ ...reaped, wakeState: "wake_failed" }), where);
+  assert.equal(row.kind, "wake_failed"); assert.equal(row.stuck, true, "a failed wake needs a look");
 });

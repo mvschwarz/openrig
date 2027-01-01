@@ -191,7 +191,27 @@ test("an answer's response is the per-viewer copy: a stale or accepted write fro
   const card = (await w.call("items", SAM)).body.items.find((i) => i.id === id);
   assert.ok(hidden(card));
   const stale = await w.call("answer", SAM, { method: "POST", body: { id, revision: "r0-stale", operationId: "op-held-0201", viewKey: "sam", choices: { send: "approve" } } });
+  assert.equal(stale.code, 409, "the stale answer is refused");
   assert.ok(!JSON.stringify(stale.body).includes(SECRET), `a ${stale.code} answer to the asker: ${JSON.stringify(stale.body).slice(0, 200)}`);
   const ok = await w.call("answer", SAM, { method: "POST", body: { id, revision: card.revision, operationId: "op-held-0202", viewKey: "sam", choices: { send: "approve" } } });
+  // The accepted write is really accepted (CodeRabbit on #5747: a second refusal would also have passed), and its item is the wait.
+  assert.equal(ok.code, 200, JSON.stringify(ok.body).slice(0, 200)); assert.equal(ok.body.outcome, "recorded");
+  assert.ok(actions(w.posts).some((p) => p[1].verb === "answer"), "an answer went to the agent");
+  assert.ok(hidden(ok.body.item), `the accepted answer's item is the wait: ${JSON.stringify(ok.body.item).slice(0, 200)}`);
   assert.ok(!JSON.stringify(ok.body).includes(SECRET), `a ${ok.code} answer to the asker: ${JSON.stringify(ok.body).slice(0, 200)}`);
+});
+
+// CodeRabbit on #5747: History and the find read take an item as every other read does, with a request row's held reply resolved to its
+// asker first, so the asker finds only the wait there too (their unresolved asker failed open and showed the words).
+test("a request row's held reply, once answered: its asker finds only the wait, by its id and in the History of the owner they view as", async (t) => {
+  const w = world(t); const id = seed(w.rows, `held-for:${REQ}`);
+  const card = (await w.call("items", MAYA)).body.items.find((i) => i.id === id);
+  const a = await w.call("answer", MAYA, { method: "POST", body: { id, revision: card.revision, operationId: "op-held-0301", viewKey: "maya", choices: { send: "approve" } } });
+  assert.equal(a.code, 200, JSON.stringify(a.body));
+  const found = await w.call("find", SAM, { url: `http://x/api/places/needs/find?ref=${id}` });
+  assert.equal(found.body.found, true, JSON.stringify(found.body).slice(0, 200));
+  assert.ok(!JSON.stringify(found.body).includes(SECRET), `find: ${JSON.stringify(found.body).slice(0, 300)}`);
+  const asMaya = { entityId: "maya", name: "Maya", actorEntityId: "sam", actorLocal: false };
+  const hist = await w.call("items", asMaya, { url: "http://x/api/places/needs/items?layer=decided" });
+  assert.ok(!JSON.stringify(hist.body).includes(SECRET), `History: ${JSON.stringify(hist.body).slice(0, 300)}`);
 });

@@ -1549,10 +1549,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // non-local hostId, nudge on, and no other field (no park, no route, no repo, no classes).
   const ASK_FIELDS = ["body", "destinationSession", "hostId", "nudge", "sourceSession", "summary", "tags"];
   // A sleeping agent's queue request (the Conversation's "Send as a queue request"): one row to this computer's own seat, in exactly this
-  // shape: tag studio-ask alone, nudge on, no hostId (it stays here), its id from the page's (qitem-wake-<hex>, so a retry files the same).
+  // shape: tag studio-ask with the existing optional acted-by metadata (as a held message's conversion), nudge on, no hostId (it stays here), its id from the page's (qitem-wake-<hex>, so a retry files the same).
   const WAKE_ASK_FIELDS = ["body", "destinationSession", "nudge", "qitemId", "sourceSession", "summary", "tags"];
   const wakeAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(WAKE_ASK_FIELDS)
-    && typeof b.qitemId === "string" && /^qitem-wake-[a-f0-9]{16,40}$/.test(b.qitemId) && Array.isArray(b.tags) && b.tags.length === 1 && b.tags[0] === "studio-ask" && b.nudge === true
+    && typeof b.qitemId === "string" && /^qitem-wake-[a-f0-9]{16,40}$/.test(b.qitemId) && Array.isArray(b.tags) && b.tags[0] === ASK_TAG
+    && (b.tags.length === 1 || (b.tags.length === 2 && actedByMetadata(b.tags[1]))) && b.nudge === true
     && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
     && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)
     && typeof b.body === "string" && b.body.length >= 1 && b.body.length <= 4000 && typeof b.summary === "string" && b.summary.length <= 120;
@@ -4981,10 +4982,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
           const text = String(b?.text ?? "").trim(), rid = String(b?.id ?? "");
           if (!text || text.length > 4000 || !/^[a-f0-9]{16,40}$/.test(rid)) return json(res, 400, { ok: false, why: "That message can't go in the queue." });
-          const actor = (await actorOf(req).catch(() => null))?.id ?? null;
+          // Recorded as the person acting here, as a held message's conversion is: someone admitted with no person of their own goes as the
+          // terminal's person, with who acted beside it (door.md; CodeRabbit on #5747).
+          const acting = await actingAs(req);
+          const who = askActorOf({ ...acting, entityId: acting.viewId, unattributed: acting.unregistered && acting.viewId === UNATTRIBUTED_VIEW });
+          const actedBy = actedByOf(acting, who);
           const qitemId = `qitem-wake-${rid}`;
-          const q = await daemonPost("/api/queue/create", { body: text, destinationSession: a.seat, sourceSession: actor ? `${actor}@external` : UNATTRIBUTED_PERSON, qitemId,
-            summary: text.split("\n")[0].slice(0, 120), nudge: true, tags: ["studio-ask"] }).catch(() => ({ status: 0, body: null }));
+          const q = await daemonPost("/api/queue/create", { body: text, destinationSession: a.seat, sourceSession: who, qitemId,
+            summary: text.split("\n")[0].slice(0, 120), nudge: true, tags: [ASK_TAG, ...(actedBy ? [actedByTag(actedBy)] : [])] }).catch(() => ({ status: 0, body: null }));
           // A retry with the same id from the same person to the same seat gets Core's stored row back (200/201): filed once. Core's 409 for a
           // repeated id is another party's, so it's never a delivery (CodeRabbit on #5747).
           if (q.status === 200 || q.status === 201) return json(res, 200, { ok: true, request: qitemId });
