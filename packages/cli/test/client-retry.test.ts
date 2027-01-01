@@ -216,3 +216,21 @@ it("ends a call that names no timeout at the client's default, with one closing 
   expect(await result).toBeInstanceOf(DaemonTimeoutError);
   expect(stderr.mock.calls.map(([line]) => line)).toEqual(["[openrig] Gave up after 1 attempt over 5s; the last error follows.\n"]);
 });
+
+it("says so when the deadline ends during the wait before an announced attempt", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  configure({ retryBaseMs: 1000, retryCapMs: 1000, retryAttempts: 6 });
+  vi.spyOn(Math, "random").mockReturnValue(0.99);
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(refused());
+  const result = new DaemonClient(url, { fetchImpl }).get("/read", { timeoutMs: 100 }).catch((err: unknown) => err);
+
+  await vi.advanceTimersByTimeAsync(150);
+
+  expect(await result).toBeInstanceOf(DaemonConnectionError);
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+  expect(stderr.mock.calls.map(([line]) => line)).toEqual([
+    expect.stringContaining("attempt 2/6, waiting"),
+    expect.stringMatching(/^\[openrig\] Gave up after 1 attempt over \d+(\.\d+)?s: the deadline ended before attempt 2; the last error follows\.\n$/),
+  ]);
+});
