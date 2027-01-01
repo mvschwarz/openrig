@@ -447,6 +447,22 @@ test("finding Studio: a --config path ends at the next --flag, as host.mjs reads
     { dir: "/opt/ui", config: "/tmp/Team Space/studio.json", pid: "11" }, "a spaced config, then a flag");
 });
 
+test("finding Studio: a code folder with a space in it is the one the person named, or the one that holds the host; never a guess", () => {
+  const LINE = " 12 node /opt/Team Space/ui/server/host.mjs --config /opt/Team Space/studio-ui.json\n";
+  const held = (p) => p === "/opt/Team Space/ui/server/host.mjs", at = () => "/home/me";
+  const want = { dir: "/opt/Team Space/ui", config: "/opt/Team Space/studio-ui.json", pid: "12" };
+  assert.deepEqual(findStudio({ flags: { studio: "/opt/Team Space/ui" }, env: {}, uid: 1, cwdOf: at, exists: held, ps: () => LINE }), want, "--studio with a spaced folder");
+  assert.deepEqual(findStudio({ flags: { studio: "/opt/Team Space/ui" }, env: {}, uid: 1, cwdOf: at, exists: () => false, ps: () => LINE }), want, "the named folder, even when the files can't tell");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: at, exists: held, ps: () => LINE }), want, "nothing chosen: the reading that holds the host");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: at, exists: () => false, ps: () => LINE }), { dir: null, config: "/opt/Team Space/studio-ui.json", pid: "12" }, "nothing chosen and nothing tells: unknown, not Space/ui");
+  // Core's own launch form, with a spaced folder, a spaced config and a flag after it.
+  const CORE = " 13 /usr/bin/node --import /opt/Team Space/ui/lifecycle.mjs /opt/Team Space/ui/server/host.mjs --config /opt/Team Space/rt/studio-ui.json --port 9440\n";
+  assert.deepEqual(findStudio({ flags: { config: "/opt/Team Space/rt/studio-ui.json" }, env: {}, uid: 1, cwdOf: at, exists: held, ps: () => CORE }),
+    { dir: "/opt/Team Space/ui", config: "/opt/Team Space/rt/studio-ui.json", pid: "13" }, "Core's launch, chosen by its config");
+  // Still strict: a folder that's only part of the path, or another one, is no host's.
+  for (const other of ["/opt/Team", "/opt/Other Space/ui"]) assert.match(findStudio({ flags: { studio: other }, env: {}, uid: 1, cwdOf: at, exists: held, ps: () => LINE }).why ?? "", /no Studio running here uses /, other);
+});
+
 // Studio's workstream registry as Studio writes it: each workstream lists its slices.
 function registryDir(streams, raw) {
   const d = tmp();

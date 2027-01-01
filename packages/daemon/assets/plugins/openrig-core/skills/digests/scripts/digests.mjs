@@ -96,11 +96,11 @@ function cwdOf(pid) {
  * shared machine another user's Studio is never picked. Relative paths are resolved against that process's working folder. When this
  * user runs more than one Studio, it doesn't guess: it says so, and --studio/--config (or the env) choose.
  */
-/** A Studio UI host in `ps -o pid=,args=`, whatever its flags: its pid, its folder (before server/host.mjs) and its --config, or none (npm
- *  start's `node server/host.mjs` reads studio-ui.json in its working folder). ps joins the arguments with spaces, so a space inside a path
- *  looks like a separator: the config runs to the next ` --flag` or the line's end (host.mjs reads the one argument after --config and
- *  ignores the rest, and Core passes --config last). */
-const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s(?:.*?\s)?--config\s+(.*?\S)(?=\s+--[A-Za-z]|\s*$))?(?:\s.*)?$/;
+/** A Studio UI host in `ps -o pid=,args=`, whatever its flags: its pid, what comes before server/host.mjs (node's options, then its folder)
+ *  and its --config, or none (npm start's `node server/host.mjs` reads studio-ui.json in its working folder). ps joins the arguments with
+ *  spaces, so a space inside a path looks like a separator: the config runs to the next ` --flag` or the line's end (host.mjs reads the one
+ *  argument after --config and ignores the rest, and Core passes --config last); the folder is read in findStudio. */
+const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+((?:.*\s)?\S*?)server\/host\.mjs(?:\s(?:.*?\s)?--config\s+(.*?\S)(?=\s+--[A-Za-z]|\s*$))?(?:\s.*)?$/;
 /** How many Studio hosts this user runs, every one whatever its flags (counted even when flags or the environment name the Studio). Exactly
  *  one means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
 export function studioHostsRunning({ uid = process.getuid?.(), ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
@@ -124,29 +124,38 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   if (dir && config) return { dir, config };
   let out = "", listWhy = "";
   try { out = uid === undefined ? "" : ps(); } catch (e) { listWhy = `this user's running processes couldn't be read (${(/** @type {any} */ (e))?.code ?? (/** @type {any} */ (e))?.message ?? "unknown"})`; }
-  const found = [];
+  const found = [], readings = new Map();   // readings: each host's possible folders, which a chosen folder is matched against
   let seen = 0;   // Studio hosts running at all, including one whose folder can't be read
   for (const line of out.split("\n")) {
     const m = STUDIO_HOST_LINE.exec(line);
     if (!m) continue;
     seen++;
     const conf = m[3] ?? "studio-ui.json";   // no --config: host.mjs's own default, in its working folder
-    const rel = !m[2].startsWith("/") || !conf.startsWith("/"), base = rel ? cwd(m[1]) : "/";
-    if (!base) continue;   // relative paths and no way to read where it runs: not this one
-    const d = path.resolve(base, m[2] || "."), c = path.resolve(base, conf);
+    // The folder is the last word before server/host.mjs, unless that word is relative and an argument starting with "/" comes before it:
+    // then it may be a folder with a space in it (/opt/Team Space/ui), and each reading is kept. The host's own folder is the one reading
+    // that holds server/host.mjs; with none or several it's unknown (null), never a guess. A chosen folder is matched against every reading.
+    const before = m[2], word = before.slice(before.search(/\S*$/));
+    const longer = [...before.matchAll(/(^|\s)(?=\/)/g)].map((x) => before.slice(x.index + x[1].length));
+    const spaced = word !== "" && !word.startsWith("/") && longer.length > 0;
+    const base = !word.startsWith("/") || !conf.startsWith("/") ? cwd(m[1]) : "/";
+    if (!conf.startsWith("/") && !base) continue;   // a relative config and no way to read where it runs: not this one
+    const all = [...(spaced ? longer : []), ...(base ? [path.resolve(base, word || ".")] : [])].map((r) => path.resolve(r));
+    if (!all.length) continue;   // a relative folder and no way to read where it runs: not this one
+    const held = spaced ? all.filter((r) => exists(path.join(r, "server", "host.mjs"))) : all;
+    const d = held.length === 1 ? held[0] : null, c = path.resolve(base || "/", conf);
     // pid: the host's, so its working folder can be read when its config names a relative folder (hostCwd).
-    if (!found.some((f) => f.dir === d && f.config === c)) found.push({ dir: d, config: c, pid: m[1] });
+    if (!found.some((f) => f.dir === d && f.config === c)) { const f = { dir: d, config: c, pid: m[1] }; found.push(f); readings.set(f, all); }
   }
   // Several Studios and none named: the one OpenRig itself runs (its config is in OpenRig's own Studio folder, the one Core names to its
   // seats) is this machine's Studio; another (a test copy, an older UI) is chosen only by name.
   if (found.length > 1 && !(dir || config)) {
     const mine = found.filter((f) => f.config === coreStudioConfig(env));
     if (mine.length === 1) return mine[0];
-    return { dir: null, config: null, why: `This user runs ${found.length} Studios (${found.map((f) => f.dir).join(", ")}); choose one with --studio and --config.` };
+    return { dir: null, config: null, why: `This user runs ${found.length} Studios (${found.map((f) => f.dir ?? "a folder whose name couldn't be told").join(", ")}); choose one with --studio and --config.` };
   }
   // The one running Studio is taken only when nothing chose one: a chosen config (or folder) takes only the host running THAT one, never
   // another instance's code with this config.
-  const pick = found.find((f) => (!dir || same(dir, f.dir)) && (!config || same(config, f.config))) ?? (found.length === 1 && !dir && !config ? found[0] : null);
+  const pick = found.find((f) => (!dir || (readings.get(f) ?? []).some((r) => same(dir, r))) && (!config || same(config, f.config))) ?? (found.length === 1 && !dir && !config ? found[0] : null);
   // A choice that found no running host to complete it says what was looked for, never "the validator is missing".
   const miss = !pick && (dir ? !config : !!config) ? `no Studio running here uses ${config ?? dir}${listWhy ? ` (${listWhy})` : ""}; pass both --studio <its code folder> and --config <its studio-ui.json>.`
     : !pick && !dir && !config && listWhy ? `${listWhy}, so the running Studio wasn't found; pass --studio and --config.` : "";
