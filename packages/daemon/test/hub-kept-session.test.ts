@@ -20,6 +20,13 @@ beforeEach(() => { fixture.connects = 0; fixture.closes = 0; fixture.calls = [];
 afterEach(() => vi.restoreAllMocks());
 
 /** A fake kept-session opener: counts opens and closes, and lets a test make one call fail. */
+/** One pass as the connector makes it: connect, a call, then end() in a finally. */
+async function pass(connect: (url: string, token: string) => Promise<HubSession>, url: string, token: string) {
+  const hub = await connect(url, token);
+  try { return await hub.listOwned("pending", 5); } finally { await hub.end(); }
+}
+const settle = () => new Promise((r) => setTimeout(r, 0));
+
 function fakes() {
   const state = { opens: 0, closes: 0, next: null as Error | null };
   const session = (): HubSession => ({ listOwned: async () => { if (state.next) { const e = state.next; state.next = null; throw e; } return []; }, end: async () => {} } as unknown as HubSession);
@@ -41,17 +48,18 @@ it("a call that finds the hub unreachable or the credential refused drops the se
   const { state, open } = fakes(), connect = keptHubConnect({ open });
   const url = "https://hub.example/n/a/mcp";
   state.next = new HubError("refused", "out of scope");
-  await expect((await connect(url, "t")).listOwned("pending", 5)).rejects.toMatchObject({ kind: "refused" });
-  await connect(url, "t");
+  await expect(pass(connect, url, "t")).rejects.toMatchObject({ kind: "refused" });
+  await pass(connect, url, "t");
   expect(state.opens).toBe(1);
   state.next = new HubError("unavailable", "The hub couldn't be reached");
-  await expect((await connect(url, "t")).listOwned("pending", 5)).rejects.toMatchObject({ kind: "unavailable" });
+  await expect(pass(connect, url, "t")).rejects.toMatchObject({ kind: "unavailable" });
+  await settle();
   expect(state.closes).toBe(1);
-  await connect(url, "t");
+  await pass(connect, url, "t");
   expect(state.opens).toBe(2);
   state.next = new HubError("revoked", "refused this credential");
-  await expect((await connect(url, "t")).listOwned("pending", 5)).rejects.toMatchObject({ kind: "revoked" });
-  await connect(url, "t");
+  await expect(pass(connect, url, "t")).rejects.toMatchObject({ kind: "revoked" });
+  await pass(connect, url, "t");
   expect(state.opens).toBe(3);
 });
 
@@ -69,12 +77,13 @@ it("a call its own caller aborted (a deadline, a look a pass cut short) leaves t
 it("a session older than its age is closed and a fresh one opened (the tool list is read again); a failed open isn't kept", async () => {
   let t = 1_000_000;
   const { state, open } = fakes(), connect = keptHubConnect({ open, now: () => t });
-  await connect("https://hub.example/n/a/mcp", "t");
+  await pass(connect, "https://hub.example/n/a/mcp", "t");
   t += KEPT_HUB_SESSION_MS - 1;
-  await connect("https://hub.example/n/a/mcp", "t");
+  await pass(connect, "https://hub.example/n/a/mcp", "t");
   expect(state.opens).toBe(1);
   t += 1;
-  await connect("https://hub.example/n/a/mcp", "t");
+  await pass(connect, "https://hub.example/n/a/mcp", "t");
+  await settle();
   expect(state.opens).toBe(2); expect(state.closes).toBe(1);
   let opens = 0;
   const flaky = keptHubConnect({ open: async () => { if (opens++ === 0) throw new HubError("unavailable", "down"); return { lease: () => ({ end: async () => {} } as unknown as HubSession), close: async () => {} }; } });
@@ -93,4 +102,19 @@ it("through the real client: one MCP connect for many passes, each call carrying
   expect(fixture.closes).toBe(0);
   await connect.closeAll();
   expect(fixture.closes).toBe(1);
+});
+
+it("a session dropped while a look still reads it is closed only when that look ends", async () => {
+  let t = 0;
+  const { state, open } = fakes(), connect = keptHubConnect({ open, now: () => t });
+  const look = await connect("https://hub.example/n/a/mcp", "t");
+  t += KEPT_HUB_SESSION_MS;
+  const pass = await connect("https://hub.example/n/a/mcp", "t");
+  expect(state.opens).toBe(2);
+  expect(state.closes).toBe(0);
+  await look.end(); await look.end();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(state.closes).toBe(1);
+  await pass.end();
+  expect(state.closes).toBe(1);
 });

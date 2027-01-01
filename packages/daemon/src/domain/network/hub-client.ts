@@ -614,13 +614,16 @@ export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; op
   : HubConnect & { closeAll(): Promise<void>; size(): number } {
   const maxAgeMs = opts.maxAgeMs ?? KEPT_HUB_SESSION_MS, now = opts.now ?? Date.now;
   const open = opts.open ?? ((hubUrl: string, token: string, signal?: AbortSignal) => openMcpHub(hubUrl, token, signal, true));
-  type Entry = { session: Promise<KeptHubSession>; openedAt: number };
+  // users: the views not yet ended. A dropped session is closed once its last view ends, so a look still reading it isn't cut off.
+  type Entry = { session: Promise<KeptHubSession>; openedAt: number; users: number; dropped: boolean };
   const kept = new Map<string, Entry>();
   const keyOf = (hubUrl: string, token: string) => `${hubUrl}\n${token}`;
+  const closeOf = (entry: Entry) => { void entry.session.then((s) => s.close()).catch(() => {}); };
   const drop = (key: string, entry: Entry) => {
-    if (kept.get(key) !== entry) return;
-    kept.delete(key);
-    void entry.session.then((s) => s.close()).catch(() => {});
+    if (entry.dropped) return;
+    entry.dropped = true;
+    if (kept.get(key) === entry) kept.delete(key);
+    if (entry.users === 0) closeOf(entry);
   };
   const connect = (async (hubUrl: string, token: string, signal?: AbortSignal): Promise<HubSession> => {
     const at = now();
@@ -628,13 +631,15 @@ export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; op
     const key = keyOf(hubUrl, token);
     let entry = kept.get(key);
     if (!entry) {
-      entry = { session: open(hubUrl, token, signal), openedAt: at };
+      entry = { session: open(hubUrl, token, signal), openedAt: at, users: 0, dropped: false };
       kept.set(key, entry);
     }
     const mine = entry;
     let session: KeptHubSession;
     try { session = await mine.session; } catch (error) { drop(key, mine); throw error; }
     const view = session.lease(signal);
+    mine.users++;
+    let ended = false;
     // Every call of the view: a failure that says the session or its credential is gone drops it, so the next connect opens anew.
     const guard = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
       try { return await fn(...args); } catch (error) {
@@ -645,12 +650,18 @@ export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; op
     };
     const guarded = Object.fromEntries(Object.entries(view).map(([name, fn]) =>
       [name, typeof fn === "function" && name !== "end" ? guard(fn as (...args: unknown[]) => Promise<unknown>) : fn])) as unknown as HubSession;
+    guarded.end = async () => {
+      if (ended) return;
+      ended = true;
+      mine.users--;
+      if (mine.dropped && mine.users === 0) closeOf(mine);
+    };
     return guarded;
   }) as HubConnect & { closeAll(): Promise<void>; size(): number };
   connect.closeAll = async () => {
     const all = [...kept.values()];
     kept.clear();
-    await Promise.all(all.map((e) => e.session.then((s) => s.close()).catch(() => {})));
+    await Promise.all(all.map((e) => { e.dropped = true; return e.session.then((s) => s.close()).catch(() => {}); }));
   };
   connect.size = () => kept.size;
   return connect;
