@@ -688,3 +688,25 @@ test("the notes keep a Needs you ref that only the day before's in-band correcti
   assert.deepEqual(fp.journals.map((j) => [j.id, j.date]), [["core", today]], "today's journal is the one shown");
   assert.deepEqual(fp.needs.map((n) => n.ref), ["ND-0141"], "the correction's ref still reaches the notes, though it isn't open");
 });
+
+test("a post only the day before's set-aside correction drew on is still another post: the used posts come from the journals the notes show", { skip }, () => {
+  const dir = tmp(), today = "2030-01-15";
+  const J = (date, at, title, drewOn) => page({ kind: "journal", date, author: "core-lead@demo", workstream: "core", title, summary: title, at, drewOn });
+  const post = (d) => fileNext(d, { kind: "post", date: DAY, slug: "app-team" }, renderPost(draft(), { press, at: new Date(`${DAY}T15:30:00Z`) }), press);
+  // Yesterday's page closed at 15:00Z (07:00 in Los Angeles). A post filed after it, and yesterday's journal corrected after that, drawing on
+  // it: both fall in today's band. Today's journal starts after that correction, so it never reads the post.
+  post(dir);
+  assert.ok(filePage(dir, J(DAY, `${DAY}T14:00:00Z`, "Core: all clear", []), "journal", press).file);
+  assert.ok(filePage(dir, J(DAY, `${DAY}T16:00:00Z`, "Core: all clear, corrected", ["app-team"]), "journal", press).file);
+  assert.ok(filePage(dir, J(today, `${today}T14:50:00Z`, "Core: one warning", []), "journal", press).file);
+  const fp = draftFrontPage(dir, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:00:00Z`) }, press);
+  assert.deepEqual(fp.journals.map((j) => [j.id, j.date]), [["core", today]], "one journal for the core desk: today's");
+  assert.deepEqual(fp.otherPosts.map((p) => [p.date, p.id]), [[DAY, "app-team"]], "the post the set-aside correction told is told here, or nowhere");
+  // Today's journal drawing on it (as <that day>/<id>, where Studio reads that) tells it, so it isn't repeated.
+  if (typeof press.dayBeforeId !== "function") return;
+  const told = tmp();
+  post(told);
+  assert.ok(filePage(told, J(DAY, `${DAY}T16:00:00Z`, "Core: all clear, corrected", ["app-team"]), "journal", press).file);
+  assert.ok(filePage(told, J(today, `${today}T14:50:00Z`, "Core: one warning", [`${DAY}/app-team`]), "journal", press).file);
+  assert.deepEqual(draftFrontPage(told, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:00:00Z`) }, press).otherPosts, []);
+});
