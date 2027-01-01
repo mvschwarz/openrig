@@ -120,9 +120,10 @@ function metadataId(text, schema) {
   if (!String(text ?? "").split(/\r?\n/).some((l) => l.replace(/\s+#.*$/, "").trim().replace(/["']/g, "") === `schema: ${schema}`)) return null;
   // A project may declare `id` at the top level: Core reads that first, then metadata.id, so Work does too.
   if (schema === "openrig.project/v0alpha1") {
-    const own = text.split(/\r?\n/).filter((l) => /^id:(\s|$)/.test(l));
+    // The key may be quoted: `"id": garden` is the same field.
+    const own = text.split(/\r?\n/).flatMap((l) => { const m = /^(?:id|"id"|'id')[ \t]*:(?=\s|$)/.exec(l); return m ? [l.slice(m[0].length)] : []; });
     if (own.length > 1) return null;
-    const scalar = own[0]?.slice(3).replace(/(^|\s)#.*$/, "").trim() ?? "";
+    const scalar = own[0]?.replace(/(^|\s)#.*$/, "").trim() ?? "";
     // YAML tags and anchors before the value are not part of it; `!!str` alone makes the word null a name.
     const [, props = "", value = ""] = /^((?:(?:!!str|!!null|&[^\s]+)(?:\s+|$))*)(.*)$/.exec(scalar) ?? [];
     // An empty or null value is no id to Core (`id ?? metadata.id`), so metadata's is read below.

@@ -45,3 +45,15 @@ test('YAML hex escapes decode, and a tagged or anchored null is still null, as C
     assert.equal(await projectDirOf({work:root},metadata),dir,id);
   }
 });
+
+test('a quoted top-level id key owns the mission and its work, as Core reads it',async()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'top-level-id-'));dirs.push(root);
+  const dir=path.join(root,'projects','plot');fs.mkdirSync(dir,{recursive:true});
+  for(const key of ['"id"',"'id'",'id ']){
+    assert.equal(metadataId(`${head}${key}: garden\nmetadata:\n  id: shed\n`,PROJECT),'garden',key);
+  }
+  assert.equal(metadataId(`${head}id: garden\n"id": shed\n`,PROJECT),null,'two ids are no identity');
+  fs.writeFileSync(path.join(dir,'project.yaml'),`${head}"id": garden\nmetadata:\n  id: shed\n`);
+  assert.equal(await projectDirOf({work:root},'garden'),dir);
+  assert.equal(await projectDirOf({work:root},'shed'),null);
+});
