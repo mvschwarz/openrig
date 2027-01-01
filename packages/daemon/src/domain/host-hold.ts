@@ -12,8 +12,8 @@ import { sessionRigOf } from "./session-name.js";
  * { "reason": "disk", "message": "…" }; the message is what a refused launch says, followed by where the hold comes
  * from and how to lift it. Unset, the hold never applies.
  *
- * The file is read off the event loop, at most once every ten seconds: `current()` answers from the last read and
- * starts the next one when it is due. Only a regular file of at most MAX_CONTENT_BYTES is read for its words; any
+ * The file is read off the event loop, every ten seconds once started (and when `current()` finds the last read
+ * older than that): `current()` answers from the last read and never waits. Only a regular file of at most MAX_CONTENT_BYTES is read for its words; any
  * other file that exists (too large, a folder, a pipe) still holds, with the default words. When the daemon can't tell
  * whether the file exists (the folder can't be searched, or a part of the path isn't a folder), it holds and says
  * exactly that, and how to lift it.
@@ -36,8 +36,22 @@ export const liftWords = (path: string) => `(Held by ${HOST_HOLD_FILE_ENV} at ${
 export class HostHoldFile {
   private cached: { at: number; hold: HostHold | null } | null = null;
   private pending: Promise<HostHold | null> | null = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
   constructor(readonly path: string | null, private readonly now: () => number = () => Date.now(),
     private readonly readEveryMs = READ_EVERY_MS) {}
+
+  /** Keeps the answer fresh in the background: a read every interval, on a timer that never keeps the process alive, so
+   *  `current()` is at most one interval old. The daemon starts it after its first read. */
+  start(): void {
+    if (!this.path || this.timer) return;
+    this.timer = setInterval(() => { void this.read(); }, this.readEveryMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
 
   /** The hold as last read, or null (none yet read, or none). Starts the next read when one is due; never waits. */
   current(): HostHold | null {

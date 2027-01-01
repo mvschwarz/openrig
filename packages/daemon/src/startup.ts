@@ -694,7 +694,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // A machine out of room holds new automatic delivery to its agents outside the kernel (host-hold.ts).
   const hostHold = hostHoldFromEnv();
   // Read once before anything launches or delivers, so a machine that starts held is held from its first launch.
-  if (hostHold.path) await hostHold.refresh();
+  if (hostHold.path) { await hostHold.refresh(); hostHold.start(); }
   if (hostHold.path) {
     queueRepoInstance.deliveryDrains.attachHostHold(session => hostHold.holdsSession(session), () => hostHold.current() !== null);
   }

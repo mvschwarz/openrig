@@ -73,6 +73,19 @@ describe("the machine's own hold file", () => {
     expect(hold.current()).not.toBeNull();
   });
 
+  it("once started, reads in the background every interval, so its answer is never more than one interval old", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const hold = new HostHoldFile(file, () => Date.now(), 10_000);
+      await hold.refresh();
+      hold.start();
+      fs.writeFileSync(file, "");
+      vi.advanceTimersByTime(10_000);
+      await vi.waitFor(() => expect(hold.current()).not.toBeNull());
+      hold.stop();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("never holds the kernel's seats or a person's address", async () => {
     fs.writeFileSync(file, "");
     const hold = new HostHoldFile(file, () => 0, 60_000);
