@@ -291,6 +291,16 @@ cited here by number with the code that carries them):
   `rig launch <rig> <seat> --snapshot-id <id>` names it.
 - `rig up <rig-name> --plan` is a read-only restore preview that never
   captures a snapshot (`routes/up.ts:127`).
+- For a tokenless Pi seat with no written session file, the preview and
+  restore-check add the seat's conversation record to their text
+  (`domain/pi-conversation-record.ts`). It reads `unused` only when the final
+  record was written by the runner of the launch the sidecar names, for the
+  node's current occupant and this session row, with no session file in the
+  seat's sessions folder, no stored token, no open account switch and that
+  runner gone. Anything it can't confirm reads `unknown`. Restore itself does
+  not ask: such a seat stops as before. One known limit: a runner started by
+  hand, whose every sidecar write fails, leaves the earlier launch's record in
+  place.
 - If no usable snapshot exists, or the chosen one names an older occupant
   (`snapshotMatchesCurrentOccupants`, `routes/up.ts:110`), `rig up` captures
   an `auto-rehydrate` snapshot of current DB state when that state is

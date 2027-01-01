@@ -24,6 +24,7 @@ import { createHash } from "node:crypto";
 import { dutiesOf, handledOf } from "./lib/duties.mjs";   // a service's schedule: its duties' reminders, and what it handled in the last day
 import { parseSpec, parseProof, readMissionYaml, missionShape, workshapeOf, deliveredRef, parseDelivered, releasePhases, missionEnded, projectTitle, parseSliceYaml, derive, layout, requirementRows, markMissingEvidence, evidenceTarget, frontmatter, unquote, noteLinks, flowMap, sourcesStatus } from "./lib/planproof.mjs";
 import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef, displaySummary } from "./lib/items.mjs";
+import { aliasMap, foldingAliases } from "./lib/project-alias.mjs";
 import { windowOf, windowed } from "./lib/window.mjs";
 import { coversAny } from "./lib/workstreams.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
@@ -117,6 +118,22 @@ async function recordedIdsOf(roots, dir, folder) {
 }
 function metadataId(text, schema) {
   if (!String(text ?? "").split(/\r?\n/).some((l) => l.replace(/\s+#.*$/, "").trim().replace(/["']/g, "") === `schema: ${schema}`)) return null;
+  // A project may declare `id` at the top level: Core reads that first, then metadata.id, so Work does too.
+  if (schema === "openrig.project/v0alpha1") {
+    // The key may be quoted: `"id": garden` is the same field.
+    const own = text.split(/\r?\n/).flatMap((l) => { const m = /^(?:id|"id"|'id')[ \t]*:(?=\s|$)/.exec(l); return m ? [l.slice(m[0].length)] : []; });
+    if (own.length > 1) return null;
+    const scalar = own[0]?.replace(/(^|\s)#.*$/, "").trim() ?? "";
+    // YAML tags and anchors before the value are not part of it; `!!str` alone makes the word null a name.
+    const [, props = "", value = ""] = /^((?:(?:!!str|!!null|&[^\s]+)(?:\s+|$))*)(.*)$/.exec(scalar) ?? [];
+    // An empty or null value is no id to Core (`id ?? metadata.id`), so metadata's is read below.
+    if (value && !props.includes("!!null") && (props.includes("!!str") || !/^(null|Null|NULL|~)$/.test(value))) {
+      // The numbered escapes of a double-quoted value; any other backslash leaves text that is no id.
+      const id = /^".*"$/.test(value) ? value.slice(1, -1).replace(/\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))/g,
+        (all, x, u, U) => { const code = parseInt(x ?? u ?? U, 16); return code <= 0x10ffff ? String.fromCodePoint(code) : all; }) : value.replace(/^'(.*)'$/, "$1");
+      return DIR.test(id) ? id : null;
+    }
+  }
   // Only metadata's OWN id field (its direct child), never an id nested under another metadata field. A second
   // metadata block or a second direct id is an anomaly: no identity (Not known), never a choice.
   let inside = false, seen = false, childIndent = null; const ids = [];
@@ -917,6 +934,8 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   const projectId = found.projectUnverified ? null : metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
   // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions), and
   // whether its Operator is down (only for this machine's library: a paired machine's Operator isn't in this Core's catalog).
+  // The folder records this id now, whatever the shared look at the folders' ids still says: its rows are never read as an alias's.
+  if (projectId) c.readIds?.add(projectId);
   const shown = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
   const library = onMachine ? shown : await withOperatorDown(daemon, shown, projectId);
   const aliases = [...new Set([nodePath.basename(mdir.real), ...(missionId ? [missionId] : [])])];
@@ -1235,6 +1254,34 @@ export async function servedMissions(key, read, now = Date.now(), { join = false
 }
 /** Tests: forget the served missions. */
 export const _forgetMissions = () => missionsServed.clear();
+/** The ids the project folders under these roots record as their own. */
+async function folderIds(roots) {
+  const ids = new Set();
+  for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base))
+    ids.add(metadataId((await readText(roots, nodePath.join(d, "project.yaml"))).text, "openrig.project/v0alpha1"));
+  return ids;
+}
+// Every queue view needs those ids, so they share one look: answered at once while one refresh runs, and only a first look (or one
+// unused for MISSIONS_KEEP_MS) is waited for. The views that show only queue rows wait FOLDER_IDS_WAIT_MS for it at most.
+export let FOLDER_IDS_WAIT_MS = 2_000;
+/** Tests: a shorter wait. @param {number} ms */
+export const setFolderIdsWait = (ms) => { FOLDER_IDS_WAIT_MS = ms; };
+const within = (/** @type {Set<any> | Promise<Set<any>>} */ look, /** @type {number} */ ms) => {
+  let timer;
+  return Promise.race([look, new Promise((r) => { timer = setTimeout(r, ms, null); })]).finally(() => clearTimeout(timer));
+};
+const folderIdsKept = new Map();   // roots -> { at, ids, flight }
+function sharedFolderIds(roots) {
+  const key = JSON.stringify(roots ?? {});
+  let st = folderIdsKept.get(key);
+  if (!st) { if (folderIdsKept.size >= MISSIONS_KEPT_MAX) folderIdsKept.clear(); folderIdsKept.set(key, (st = { at: 0 })); }
+  const age = Date.now() - st.at;
+  if (st.ids && age < MISSIONS_FRESH_MS) return st.ids;
+  st.flight ??= folderIds(roots).then((ids) => { st.at = Date.now(); return (st.ids = ids); }).finally(() => { st.flight = null; });
+  if (!st.ids || age >= MISSIONS_KEEP_MS) return st.flight;
+  st.flight.catch(() => {});
+  return st.ids;
+}
 /** A project's missions from its OWN folder, so a planned mission with no work
  *  items is reachable. The project is found only by its recorded project.yaml metadata.id; each mission is read as its map would be. */
 async function projectMissions(c, daemon, roots, project) {
@@ -1578,11 +1625,26 @@ export const unreadMachines = () => machinesUnread().map((u) => ({ id: u.machine
 /** Tests: age the kept folder list (each machine's last good folders stay). */
 export const expireMachineRoots = () => { machineRootsKept = null; };
 /** Tests: forget the kept machine folders. */
-export const forgetMachineRoots = () => { machineRootsKept = null; machineRootsFlight = null; machineFolders.clear(); machineNames.clear(); forgetReads(); foundMissions.clear(); keptRows.clear(); forgetScopes(); scopesUnrelayed.clear(); };
+export const forgetMachineRoots = () => { machineRootsKept = null; machineRootsFlight = null; machineFolders.clear(); machineNames.clear(); forgetReads(); foundMissions.clear(); keptRows.clear(); forgetScopes(); scopesUnrelayed.clear(); folderIdsKept.clear(); };
 
 export async function handle(req, res, args) {
-  const { path, viewer, daemon, json, cfg } = normalize(args);
+  const { path, viewer, daemon: core, json, cfg } = normalize(args);
   if (req.method !== "GET") return false;
+  // A row tagged with a project's alias is that project's work, in every list, tree, count and plan Work reads.
+  // A name a folder here records is that folder's project, whatever this machine's Core calls an alias: neither a link nor a row is moved off it.
+  let recorded = null;
+  const recordedIds = () => (recorded ??= sharedFolderIds(roots));
+  const readIds = new Set();   // ids a plan read from its own project record during this request
+  let waited = null;   // a queue-only view's one capped wait, shared by every queue read it makes
+  const daemon = foldingAliases(core, async () => {
+    await readCatalog(core);
+    const map = aliasMap(catalogEntries());
+    if (!map.size) return map;
+    const ids = /^\/(tree|latest|item\/)/.test(path) ? await (waited ??= within(recordedIds(), FOLDER_IDS_WAIT_MS)) : await recordedIds();
+    // Not in yet: no row is moved on a guess. The look goes on, and a later read has it.
+    if (!ids) return new Map();
+    return new Map([...map].filter(([alias]) => !ids.has(alias) && !readIds.has(alias)));
+  });
   let roots = await workRoots(cfg, daemon);
   if (Object.keys(cfg?.roots ?? {}).length) await readCatalog(daemon);   // projects Core registered deeper inside a Files root
   // A paired machine Work couldn't read just now: said with the answer (its projects as of when), and a plan it can't find names that
@@ -1596,6 +1658,7 @@ export async function handle(req, res, args) {
   };
   const withUnread = (/** @type {any} */ x) => { const out = unreadOut(); if (!out.machinesUnread || !x || typeof x !== "object") return x; return x.ok === false && x.notFound ? { ...x, why: unreadWhy(), ...out } : { ...x, ...out }; };
   const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netId: args?.netId, netAddress: args?.netAddress });
+  /** @type {any} */ (c).readIds = readIds;
   /** @type {Promise<{ of: (row: any) => any, known: boolean }> | null} */ let judged = null;
   /** @type {any} */ (c).judge = () => (judged ??= sharedStuck(args));
   const url = new URL(req.url, "http://x");
@@ -1604,10 +1667,30 @@ export async function handle(req, res, args) {
   // that machine's copy. A duplicate inside one machine still says it's in more than one folder. The key rides every link the pages
   // already build from their project, so nothing else carries the machine.
   const asked = url.searchParams.get("project") ?? "", at = asked.lastIndexOf("@");
-  if (at > 0 && !Object.keys(cfg?.roots ?? {}).length && HOST_ID.test(asked.slice(at + 1))) {
+  const onOneMachine = at > 0 && !Object.keys(cfg?.roots ?? {}).length && HOST_ID.test(asked.slice(at + 1));
+  if (onOneMachine) {
     const pre = `m:${asked.slice(at + 1)}:`;
     roots = Object.fromEntries(Object.entries(roots ?? {}).filter(([k]) => k.startsWith(pre)));
     url.searchParams.set("project", asked.slice(0, at));
+  }
+  // A link that names a project by its alias is that project's. Not one that names a paired machine's copy, and not a name a folder
+  // here records: that folder's project is asked for, whatever this machine's Core calls an alias.
+  // Looking through the folders for that name is part of a bounded missions read, so it is done there, within that read's wait.
+  const boundedMissions = path === "/plan" && ["missions", "bounded"].every((k) => url.searchParams.get(k) === "1") && !url.searchParams.get("mission") && !url.searchParams.get("slice");
+  const projectOf = async (/** @type {string} */ name) => {
+    const id = aliasMap(catalogEntries()).get(name);
+    if (!id || (await recordedIds()).has(name)) return name;
+    // The shared look can be behind a folder's new id, so look again before a link is moved off the name it asked for.
+    if (!(await folderIds(roots)).has(name)) return id;
+    readIds.add(name);
+    return name;
+  };
+  if (!onOneMachine && url.searchParams.get("project")) {
+    await readCatalog(core);
+    const named = url.searchParams.get("project") ?? "";
+    if (!boundedMissions) url.searchParams.set("project", await projectOf(named));
+    // A name no folder can have (`old:site`) needs no look through the folders: it is read as its project before the name is checked.
+    else if (!DIR.test(named)) url.searchParams.set("project", aliasMap(catalogEntries()).get(named) ?? named);
   }
   const [kind, ...rest] = path.replace(/^\/+/, "").split("/").map((s) => { try { return decodeURIComponent(s); } catch { return "\u0000"; } });
   const arg = rest.join("/");
@@ -1777,7 +1860,12 @@ export async function handle(req, res, args) {
       // its way (the sidebar's, opened together with the overview), never a second read beside it, and never an answer already back.
       // (Separate reads from the overview and the sidebar would share one machine's six read slots, and some would end
       // "couldn't be read".)
-      const key = JSON.stringify([project, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), read = () => projectMissions(c, daemon, roots, project);
+      const keyOf = (/** @type {string} */ p) => JSON.stringify([p, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), key = keyOf(project);
+      // A bounded read asked by an alias shares the project's own read.
+      const read = async () => {
+        const name = boundedMissions && !onOneMachine ? await projectOf(project) : project;
+        return name === project ? projectMissions(c, daemon, roots, project) : servedMissions(keyOf(name), () => projectMissions(c, daemon, roots, name), Date.now(), { readNow: true });
+      };
       const served = url.searchParams.get("served") === "1", join = url.searchParams.get("join") === "1";
       // A page's ask again after "still reading" (join=1) takes the read it started, or its answer if that just came back.
       const asked = servedMissions(key, read, Date.now(), served || join ? { join } : { readNow: true });

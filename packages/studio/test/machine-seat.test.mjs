@@ -111,6 +111,13 @@ test("Talk's words: delivered (then the reply is read); unknown keeps the words 
   assert.equal(talkWords({ ok: false, outcome: "older" }, w).words, "Talk needs a newer OpenRig on this machine. Open Build box's own Studio to talk to lead.", "never ask the seat Talk can't reach");
   assert.equal(talkWords({ ok: false, outcome: "unavailable" }, w).words, "Build box couldn't be reached just now. Nothing was sent.");
   assert.equal(talkWords({ ok: false, outcome: "refused" }, w).words, SWORDS.failed);
+  // Held by the agent's typing guard there: never "Delivered", never "failed". Waiting for its own input: it goes by itself, the box clears.
+  assert.deepEqual(talkWords({ ok: false, outcome: "held", waits: true, code: "draft_input_busy" }, w), { words: "lead's terminal input on Build box is busy, so this is waiting. It goes once the input is clear and activity settles.", keepText: false, poll: false });
+  // Not known to be a half-typed message: OpenRig couldn't read its input (or Core named no reason), or it waits behind an earlier one.
+  for (const code of ["draft_input_unknown", undefined]) assert.equal(talkWords({ ok: false, outcome: "held", waits: true, code }, w).words, "OpenRig couldn't confirm lead's input on Build box is free, so this is waiting. It goes once it is.", String(code));
+  assert.equal(talkWords({ ok: false, outcome: "held", waits: true, code: "draft_held_behind_earlier" }, w).words, "An earlier message to lead on Build box is still waiting, so this one waits too. It goes after that one.");
+  const kept = talkWords({ ok: false, outcome: "held", waits: false }, w);
+  assert.deepEqual([kept.keepText, kept.poll], [true, false]); assert.match(kept.words, /won't type it by itself/);
 });
 
 test("Resolve only where Core settles it; a closed row takes no action; each refusal says what's true", () => {
@@ -431,6 +438,33 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "avery@example.com").byName, AT_THIS_COMPUTER);
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, null).byName, AT_THIS_COMPUTER, "typedAs unknown: still never the address");
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
+});
+
+test("a Talk send held on that machine for the agent's half-typed message is the held bubble, never Not sent with Retry (a retry would be typed too)", async () => {
+  const sendWith = async (a) => pairedConversationApi(pairedCtx([[/\/talk$/, a]]), pairedWho).send({ text: "hi", about: null });
+  const waits = await sendWith({ ok: false, outcome: "held", waits: true, code: "draft_input_busy" });
+  assert.deepEqual([waits.ok, waits.held, waits.waits, waits.heldId, waits.code], [false, true, true, undefined, "draft_input_busy"], "no held id: another machine's held message can't be cancelled from here");
+  assert.match(waits.why, /terminal input on .* is busy/);
+  assert.match(waits.heldLine, /terminal input on .* is busy/, "the held bubble's line names the machine");
+  const unknown = await sendWith({ ok: false, outcome: "held", waits: true, code: "draft_input_unknown" });
+  assert.equal(unknown.code, "draft_input_unknown", "the reason reaches the held bubble"); assert.doesNotMatch(unknown.why, /half-typed/);
+  const notReplayed = await sendWith({ ok: false, outcome: "held", waits: false });
+  assert.deepEqual([notReplayed.ok, notReplayed.held], [false, undefined], "held for anything else: nothing replays it, so it's Not sent, with Retry");
+});
+
+// A paired agent's read that never reached this Studio (status 0, a restart to add an
+// app) or that a gateway answered for (unreached) says so, as a local agent's does, so the Conversation's line stays blank under the band.
+test("pairedConversationApi read: a no-answer or an unreached answer is forwarded as one; another failure keeps its words only", async () => {
+  const { readLine } = await import("../web/places/agents/index.mjs");
+  const typing = [/only=typing/, { typing: "on" }];
+  const down = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, status: 0, why: "This machine isn't answering." }], typing]), pairedWho).read({});
+  assert.deepEqual(down, { ok: false, why: "This machine isn't answering.", status: 0, unreached: false });
+  assert.equal(readLine(down), "", "the band says it; the line doesn't");
+  const gw = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, status: 502, unreached: true, why: "Studio isn't answering." }], typing]), pairedWho).read({});
+  assert.deepEqual([gw.status, gw.unreached, readLine(gw)], [502, true, ""]);
+  const refused = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, status: 409, why: "Build VM refused the read." }], typing]), pairedWho).read({});
+  assert.deepEqual(refused, { ok: false, why: "Build VM refused the read." }, "a paired machine that answered, and refused: its reason, as before");
+  assert.equal(readLine(refused), "The conversation couldn't be read: Build VM refused the read.");
 });
 
 test("a paired conversation read too slow for the link passes box-chat's code on, and names its machine for the page's words", async () => {

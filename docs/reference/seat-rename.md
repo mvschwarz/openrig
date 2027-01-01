@@ -111,8 +111,14 @@ If an open notice about waiting work can no longer be read as a list and its rec
 the sweep rebuilds its list from pending unclaimed work at that destination. A mixed-creator list goes through
 the existing recovery/operator route before the creator-only notice closes.
 
-An MCP token-file request already in flight keeps the seat name it resolved before the rename. The updated grant
-applies to later requests; it does not rebind a request already running under the earlier name.
+A node-aware MCP call carries its pinned caller node, including a chosen `as` seat. Local queue create and update
+resolve its current name immediately before writing; an own-inbox wait follows that node through later reads, its
+returned address and both start and final listening check-ins. Calls without a node and older daemons keep their earlier behavior;
+a node disappearing after admission introduces no new refusal.
+
+Other operations already in flight, including send, broadcast and cross-host forwarding, can still retain the earlier
+caller name. Their transport, envelope and outbox work are outside this change. Re-run `rig_join` after a rename for
+later requests, including for unchanged peers; previously issued handles are not remapped.
 
 A restore that maps a saved seat onto a different node after a rename can use the saved seat's skill-storage identity.
 Inspect the mapped seat's skill loadout before using it; rename does not reconcile that cross-node mapping.

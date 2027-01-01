@@ -13,6 +13,7 @@ const ROSTER = [agent("advisor-lead", KERNEL_RIG, "advisor"), agent("operator-ag
 const ctx = { lead: "dev-build@starter", href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}` : "/"), has: () => false, store: { get: (_k, d) => d, set() {} } };
 
 test("the words", () => {
+  // One name per team: the kernel team is "Kernel (Manager)" wherever a person reads it.
   assert.equal(LWORDS.kernelGroup, "Kernel (Manager)");
   assert.equal(LWORDS.kernelTeach, "They come with OpenRig. Add more agents, or whole teams, any time.");
   assert.equal(LWORDS.talkTo("workshop-lead", "General team"), "Talk to workshop-lead, your General team's lead →");

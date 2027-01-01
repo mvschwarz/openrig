@@ -33,16 +33,19 @@ import { startNotify, promptsOf, loadMirrored } from "./places/needs-notify.mjs"
 import { promptCommandOf, promptProgramOf } from "./places/lib/prompt-command.mjs";
 /** Core's person at the terminal, unattributed (human@host), and the view Studio reads Needs you under when no one is registered. */
 const UNATTRIBUTED_PERSON = "human@host", UNATTRIBUTED_VIEW = "human";
+/** The id Core gives a message an agent's typing guard holds (draft-aware delivery: guard-send-<uuid>). */
+const HELD_ID = /^guard-send-[A-Za-z0-9-]{8,80}$/;
 import createCoreNetwork, { ADDRESS as NETWORK_ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { readNetworkMessages } from "./places/lib/network-messages.mjs";   // a network agent's direct messages, for its Conversation
 import { readNetworkRequests } from "./places/lib/network-requests.mjs";   // its requests with other agents and people, beside them
+import { actorOf as askActorOf, actedByOf, actedByTag, ASK_TAG } from "./places/machineask.mjs";   // attribution shared with held-message queue conversion
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network agent can sit in
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
 import { mergeBoard } from "../web/places/apps/annotations-host.mjs";
-import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf, nodeState, seatState, standbyOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -493,6 +496,10 @@ export const isPrincipal = (p) => p !== null && typeof p === "object";
 export const principalPerson = (p) => (isPrincipal(p) && typeof p.person === "string" && p.person.length <= 160 && /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(p.person) ? p.person : null);
 /** The person a principal names, for acting as them: its email (contract: optional), trimmed and lowercased, or null. */
 export const principalEmail = (p) => (isPrincipal(p) && typeof p.email === "string" && /^[^\s@]{1,200}@[^\s@]{1,200}$/.test(p.email.trim()) ? p.email.trim().toLowerCase() : null);
+// Keep existing short attribution tags and the display fallback, while admitting the full normalized email shape the door accepts.
+const actedByMetadata = (/** @type {unknown} */ tag) => typeof tag === "string" && (
+  /^acted-by:[^\s,]{1,200}$/.test(tag) || tag === "acted-by:Someone signed in to this Studio"
+  || (tag.startsWith("acted-by:") && principalEmail({ email: tag.slice("acted-by:".length) }) === tag.slice("acted-by:".length)));
 const DOOR_WORDS = { 403: "This machine isn't open to you.", 503: "This machine's sign-in isn't answering just now. Try again in a moment." };
 const doorRefusal = (req, res, code) => {
   res.setHeader("x-openrig-refused", "door");
@@ -937,7 +944,9 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
   // Older Cores sent [model, source, at] or { model, source, at }, an unknown one with its reason as the source; both still read.
   const o = node.modelObservation;
   const obs = Array.isArray(o) ? { model: o[0], source: o[1], at: o[2] } : o && typeof o === "object" ? o : null;
-  const startup = startupOf(node);
+  // Core keeps the sign-in a seat waited on after it ends. Nothing waits on one that was stopped or let go on purpose; a crashed one still
+  // needs it before a Restart can help (recoveryOf).
+  const st = nodeState(node), startup = st === "released" || (st === "stopped" && !standbyOf(node).standby) ? null : startupOf(node);
   return { ...base, logicalId: str(node.logicalId) ?? base.logicalId, rigName: str(node.rigName), runtime: str(node.runtime, 40), model: str(node.model, 120),
     modelObservation: obs ? { model: str(obs.model, 120), source: str(obs.source, 80), at: iso(obs.observedAt ?? obs.at),
       ...(str(obs.status, 20) ? { status: str(obs.status, 20) } : {}), ...(str(obs.reason, 80) ? { reason: str(obs.reason, 80) } : {}) } : null,
@@ -1502,6 +1511,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // a browser on this same computer (herdrDesktop below).
   // And Core's open of ONE view (a rig: view rig:<id>), for a group's 'Open all terminals' in Everything, under the same rule.
   const DAEMON_WRITES = new Set(["/api/mission-control/action", "/api/terminal/open-all", "/api/terminal/open", "/api/stream/emit", "/api/terminal/mode"]);
+  // Cancelling a message an agent's typing guard holds (the conversation's "Cancel it"): Core's retire of one held message, by its
+  // guard-send id, with a reason and nothing else.
+  const retireHeld = (p, b) => /^\/api\/seat\/retire-held-message\/[^/\s]{1,240}\/guard-send-[A-Za-z0-9-]{8,80}$/.test(p) && !!b && typeof b === "object"
+    && JSON.stringify(Object.keys(b)) === JSON.stringify(["reason"]) && typeof b.reason === "string" && b.reason.length >= 1 && b.reason.length <= 200;
+  // "Send as a queue request instead" for a held message (the conversation's held bubble): one queue row to this computer's own seat, in exactly
+  // this shape: tag studio-ask with the existing optional acted-by metadata, nudge on, no hostId (it stays here), its id made from the held message's (qitem-held-<id>, so a second
+  // press, another tab, or a retry after a timeout gets the same row, never a second one), and no other field.
+  const HELD_ASK_FIELDS = ["body", "destinationSession", "nudge", "qitemId", "sourceSession", "summary", "tags"];
+  const heldAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object"
+    && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(HELD_ASK_FIELDS) && typeof b.qitemId === "string" && /^qitem-held-[A-Za-z0-9-]{8,80}$/.test(b.qitemId)
+    && Array.isArray(b.tags) && b.tags[0] === ASK_TAG && (b.tags.length === 1 || (b.tags.length === 2 && actedByMetadata(b.tags[1]))) && b.nudge === true
+    && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
+    && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)
+    && typeof b.body === "string" && b.body.length >= 1 && b.body.length <= 4000 && typeof b.summary === "string" && b.summary.length <= 120;
   // Decisions you can point to: a decision is a Core stream item. Besides emitting one, the host links it to its source row
   // (act, which also keeps it from retention) and archives it (retire, or the old one after a change), on decision ids only. Emit itself
   // is checked by the decisions module, which writes only a valid record.
@@ -1517,7 +1540,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const ASK_FIELDS = ["body", "destinationSession", "hostId", "nudge", "sourceSession", "summary", "tags"];
   const studioAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(ASK_FIELDS)
-    && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && typeof b.tags[1] === "string" && (/^acted-by:[^\s,]{1,200}$/.test(b.tags[1]) || b.tags[1] === "acted-by:Someone signed in to this Studio"))) && b.nudge === true
+    && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && actedByMetadata(b.tags[1]))) && b.nudge === true
     && typeof b.hostId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(b.hostId) && b.hostId !== "local"
     && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
     && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)
@@ -1634,6 +1657,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && typeof b.seat === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.seat);
   const contextPropose = (p, b) => /^\/api\/context\/repairs\/[0-9a-f]{16}\/propose$/.test(p) && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b)) === JSON.stringify(["person"]) && typeof b.person === "string" && /^[^\s,]{1,200}$/.test(b.person);
+  // Held messages whose latest conversion to a queue request this Studio saw refused (not filed, and settled): only then does another tab's
+  // Cancel, finding no request, say it wasn't queued (its Retry files that same request again, never an ordinary send). A new conversion of the
+  // same message clears it, and while one is on its way from this Studio (heldConverting) a Cancel reads "not confirmed". Bounded; lost on a
+  // restart (then that Cancel reads "not confirmed").
+  // heldLatest: each held message's latest conversion from here, so an older one's answer arriving late never overwrites a newer state.
+  const heldRefused = new Set(), heldConverting = new Map(), heldLatest = new Map();
+  let heldAttempts = 0;
+  const markRefused = (/** @type {string} */ id) => { if (heldRefused.size >= 500) heldRefused.clear(); heldRefused.add(id); };
   // An app's id as Core's enable route takes it (server.ts /api/studio/apps/enable).
   const APP_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
   // Apps (places/apps): turn on one app this Studio's release ships, exactly { id, wait: false } with a plain app id. Core restarts the
@@ -1647,7 +1678,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && typeof b.by === "string" && b.by.length <= 200;
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !appTurnOn(p, body) && !appAgentSet(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !retireHeld(p, body) && !heldAsk(p, body) && !appTurnOn(p, body) && !appAgentSet(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -2104,6 +2135,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     }
     return { val, at: d.at, complete };
   };
+  // Which session each seat of box-chat's roster is about (Core's sessionStartedAt): its discovery holds the nodes the roster was built from,
+  // however old. Empty for an older Apps or a single rig, which don't say.
+  const rosterSessions = () => {
+    let d = null; try { d = chat?.discovery?.(); } catch { /* not said */ }
+    return new Map((d?.rigs ?? []).flatMap((/** @type {any} */ r) => (Array.isArray(r?.nodes) ? r.nodes : [])).map((/** @type {any} */ n) => [n?.canonicalSessionName, n?.sessionStartedAt]));
+  };
   // mark: whether this read records its rig set's completeness (nodesReadOk, which the agents answer reads). A read outside the agents
   // answer (the lead's runtime) never does, so it can't overwrite the roster's own reading of the same set (CodeRabbit 5031633557).
   // fresh: a read that skips the recent copy and the shared discovery (the shell's own seat check), so it answers from Core now.
@@ -2355,6 +2392,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return actorOf(req);
   };
   const personId = async (req) => (await personOf(req)).id;
+  /** Who a write from this request is recorded as, and the view it reads under: the places' rule, shared with the agent routes' own
+   *  writes (a held message sent as a queue request). A request with no person to record is this machine's owner on its own page: it's
+   *  recorded as the configured customer seat, never refused (a local Studio needs no account). No one registered (the person declined it
+   *  at setup; Core's list read and empty, never unread): the machine's owner views as Core's unattributed person. With no one registered
+   *  Core's every view shows everything, so Needs you lists the team's asks (the operator sends them to human@host then), and an answer is
+   *  recorded as human@host, never refused for want of a person to choose. */
+  const actingAs = async (req) => {
+    const entityId = await personId(req), actorEntityId = await actorId(req), people = await humans();
+    const unregistered = Array.isArray(people) && people.length === 0 && !entityId;
+    const configured = configuredCustomer(cfg.customer, people, removedHere);
+    const actorSession = theDoor ? null : !actorEntityId && configured ? configured : unregistered && !actorEntityId ? UNATTRIBUTED_PERSON : null;
+    const admittedEmail = theDoor ? principalEmail(req.openrigPrincipal) : null;
+    const viewId = entityId ?? (unregistered ? UNATTRIBUTED_VIEW : null);
+    return { entityId, actorEntityId, people, unregistered, actorSession, viewId, actorLocal: !theDoor, ...(admittedEmail ? { admittedEmail } : {}) };
+  };
   // Live's viewer ("waiting on you" is the person looking): their person address and every person's name by address, so a
   // request to someone else reads "waiting on Maya". With no one registered, this machine's one person is the viewer of every person
   // request (Core's unattributed view); with people registered but none resolved for this browser, the viewer is unknown: neutral words.
@@ -2573,7 +2625,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       pod: Object.prototype.hasOwnProperty.call(a, "pod") ? (typeof a.pod === "string" ? a.pod : "") : a.logicalId?.split(".")[0] ?? "",
       ...(stale.has(a.seat.split("@")[1]) ? { readAt: stale.get(a.seat.split("@")[1]) } : {}),
       // Core's "attached" is a running session someone has attached to (node-inventory sessionStatus): running, not unknown.
-      state: a.state === "attached" ? "running" : ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown",
+      state: a.state === "attached" ? "running" : ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : a.state === "failed" ? "exited" : "unknown",
       // Agents wall: Core's terminal needs only the seat's session, not a Chat record, so a running agent without one
       // (Pi) still has its own Terminal. #5102: a Conversation is offered only for a runtime whose conversation box-chat can
       // read (CHAT_RUNTIMES): a Pi seat carries a resume token, but a token alone doesn't make its conversation readable here,
@@ -2634,7 +2686,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const agentsBody = async (viewer, signin = undefined) => {
         // The bindings read starts with the roster; the nodes read as soon as the roster names the rigs. Both waits overlap (<= 1.5 s together).
         const boundP = cfg.lead ? bindingsLast(cfg.lead, async () => { const x = await daemon("/api/network/bindings"); return x.status === 200 ? x : null; }) : null;
-        const r = await roster(viewer);
+        const r = await roster(viewer), sessions = rosterSessions();
         const rigs = [...new Set(r.agents.map((a) => a.rig))].sort();
         // A team started outside Studio (rig up) gets its Press duties now, not at the next 10-minute check. Only a complete read says what's
         // there (a failed read listed none, so the next good one made every rig 'new' and re-ran the check); a rig box-chat
@@ -2687,7 +2739,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
-          return { ...a, ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          // A node kept from before a failed read can be about an earlier session. Where the sessions aren't known, only a recent node counts.
+          const session = sessions.get(a.id), same = session && node?.sessionStartedAt ? session === node.sessionStartedAt : !!node && now() - (nodeReadAt.get(node) ?? 0) < ENRICH_ALL_MS;
+          const state = seatState(a.state, node, same);
+          // Its team's readable name, where its rig's spec gives one: Core's rigLabel on the node (beside its rigName), which both roster
+          // paths carry (box-chat's shared discovery hands over Core's raw nodes), so it costs no read of its own. Agents' tree and the
+          // agent's page read the team by it; a Core without it leaves every team its rig name.
+          const rigLabel = typeof node?.rigLabel === "string" ? str(node.rigLabel.trim(), 80) : null;
+          return { ...a, state, ...(state === "stopped" ? standbyOf(node) : {}), ...(name ? { name, seatName: a.name } : {}), ...(rigLabel ? { rigLabel } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.
@@ -3140,11 +3199,16 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const id = (await actorOf(req).catch(() => null))?.id;
     return id ? `person:${id}` : null;
   };
-  const labelsFor = async (key) => {
+  const labelsFor = async (key, req = null) => {
     let hs = null; try { hs = await humans(); } catch {}
     // A person's name by the address their sends are made as: Core's own address for them, or <entityId>@external.
     const nameOf = (addr) => { const a = String(addr), [id, dom] = a.split("@"); return (hs ?? []).find((h) => h.address === a || (dom === "external" && h.id === id))?.name ?? null; };
-    return { mine: key ? sendsAs.get(key) ?? null : null, nameOf };
+    // With no sign-in, everyone at this port acts as the configured person or Core's only person (actorOf), so that person's sends are this
+    // viewer's "You" even when box-chat named no binding for the viewer: a fresh Core's installing person read as their login name
+    // ("jdoe"). With several people and no configured one, nobody is assumed: each reads as their name, as before.
+    let mine = key ? sendsAs.get(key) ?? null : null;
+    if (!mine && req) { const act = await actorOf(req); if (act.id) mine = (hs ?? []).find((h) => h.id === act.id)?.address ?? `${act.id}@external`; }
+    return { mine, nameOf };
   };
 
   // The Agents wall's batched read (in this host over box-chat's
@@ -3871,20 +3935,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const handle = await placeFor(pm[1]);
         if (!handle) return json(res, 404, { ok: false, why: "That place has no server here." });
         // The view (the pick may set it) and the verified actor, both passed; a place's writes act only as the actor.
-        const entityId = await personId(req), actorEntityId = await actorId(req), people = await humans();
-        // A request with no person to record is this machine's owner on its own page: it's recorded as the configured customer seat, never
-        // refused (a local Studio needs no account).
-        // No one registered (the person declined it at setup; Core's list read and empty, never unread): the machine's owner views as Core's
-        // unattributed person. With no one registered Core's every view shows everything, so Needs you lists the team's asks (the operator
-        // sends them to human@host then), and an answer is recorded as human@host, never refused for want of a person to choose.
-        const unregistered = Array.isArray(people) && people.length === 0 && !entityId;
-        // A configured customer who is a person Core no longer lists (removed here) records nothing: Core would refuse them.
-        const configured = configuredCustomer(cfg.customer, people, removedHere);
-        // Behind a door, who acts is the admitted person or no one: never the configured seat or Core's unattributed person instead.
-        const actorSession = theDoor ? null : !actorEntityId && configured ? configured : unregistered && !actorEntityId ? UNATTRIBUTED_PERSON : null;
-        const admittedEmail = theDoor ? principalEmail(req.openrigPrincipal) : null;
-        const viewId = entityId ?? (unregistered ? UNATTRIBUTED_VIEW : null);
-        const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal: !theDoor, ...(admittedEmail ? { admittedEmail } : {}), name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),
+        const { entityId, actorEntityId, people, unregistered, actorSession, viewId, actorLocal, admittedEmail } = await actingAs(req);
+        const v = { ...viewer, ownerName: cfg.owner?.name ? String(cfg.owner.name) : null, entityId: viewId, viewEntityId: viewId, ...(unregistered && viewId === UNATTRIBUTED_VIEW ? { unattributed: true } : {}), actorEntityId, actorSession, actorLocal, ...(admittedEmail ? { admittedEmail } : {}), name: people?.find((h) => h.id === viewId)?.name ?? null, people: (people ?? []).map(({ id, name }) => ({ id, name })),
           // People the config hides from the people read (routing-only entities): a place that lists people to choose drops them too.
           ...(cfg.hiddenPeople?.length ? { hiddenPeople: [...cfg.hiddenPeople] } : {}) };
         // A network agent's listed name for Work's titles, never its address. With the connection Core's row records (its requester's or
@@ -3912,6 +3964,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
             obj = { ...obj, ...networkRelationships(addresses) };
           }
+          // The person THIS request resolved to, in /api/studio/info's own person.id space (null for nobody chosen) - never
+          // the view-only UNATTRIBUTED_VIEW sentinel. A browser's own cookie is shared by every tab of that browser, but each
+          // tab's in-memory copy of who it's viewing updates only on its own click; naming the resolved person on every items
+          // read lets a tab key and save under who the read was actually for, not its own possibly-stale copy.
+          if (pm[1] === "needs" && pm[2] === "/items" && obj && typeof obj === "object" && !("resolvedPersonId" in obj)) obj = { ...obj, resolvedPersonId: entityId ?? null };
           return json(res, code, obj);
         }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, filesRoots: { ...localFilesRoots(cfg) }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
         if (!done && !res.headersSent) return json(res, 404, { ok: false, why: "Not a route of that place." });
@@ -4024,7 +4081,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // 'herdr' is never offered: the multi-pane view @openrig/studio-apps 0.3.0-pre.4 bundles under that id isn't Herdr (herdr.dev's app,
         // which people install themselves); a later Apps release folds it into Terminal. One already turned on stays in the Apps list.
         if (r.status === 200 && Array.isArray(r.body?.apps)) return json(res, 200, { apps: r.body.apps.filter((a) => typeof a?.id === "string" && APP_ID.test(a.id) && a.id !== "herdr")
-          .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true })) });
+          // Each app's own one line (its manifest's summary, as Core reads it), for Apps' "Ready to turn on" rows: text, at most 200 characters.
+          .map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id, on: a.on === true,
+            ...(typeof a.summary === "string" && a.summary.trim() ? { summary: a.summary.trim().slice(0, 200) } : {}) })) });
         return json(res, 200, { apps: [], why: typeof r.body?.message === "string" && r.body.message ? r.body.message : "The apps this Studio ships couldn't be read just now." });
       }
       if (p === "/api/studio/apps/turn-on" && req.method === "POST") {
@@ -4183,7 +4242,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const ids = list("ids").map((x) => { try { return decodeURIComponent(x).trim(); } catch { return ""; } }).filter((x) => /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(x));
         if (!ids.length) return json(res, 400, { ok: false, why: "No agents were asked for." });
         // The wall's reads are shared by every view; "You" and names are this viewer's labels, applied per request.
-        const body = await latestRead(viewer, ids, list("c").map((x) => { try { return decodeURIComponent(x); } catch { return ""; } }), await labelsFor(await viewerKey(req)));
+        const body = await latestRead(viewer, ids, list("c").map((x) => { try { return decodeURIComponent(x); } catch { return ""; } }), await labelsFor(await viewerKey(req), req));
         res.setHeader("server-timing", `latest;dur=${(performance.now() - t0).toFixed(1)};desc="${ids.length} agents"`);
         return json(res, 200, body);
       }
@@ -4206,7 +4265,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const r = await daemon("/api/terminal/mode");
         const ok = r.status === 200 && r.body?.ok === true && (r.body.mode === "talk" || r.body.mode === "full");
         const by = typeof r.body?.by === "string" ? r.body.by : null;
-        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by, byName: await personName(by), at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true }
+        // talk: false where this Core has no Talk to turn on (its terminals are all Full terminal): the page shows no switch.
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by, byName: await personName(by), at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true, talk: r.body.talk !== false }
           : { ok: false, why: "This machine's terminal mode couldn't be read just now." });
       }
       if (p === "/api/studio/terminal/mode" && req.method === "POST") {
@@ -4217,7 +4277,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const by = (await actorOf(req)).id;
         const r = await daemonPost("/api/terminal/mode", { mode: b.mode, by: by ?? null });
         const ok = r.status === 200 && r.body?.ok === true;
-        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, byName: await personName(r.body.by ?? null), at: r.body.at ?? null, canChange: true }
+        if (r.status === 409 && r.body?.code === "talk_unavailable") return json(res, 409, { ok: false, why: "Talk isn't available in this release. Terminals stay Full terminal." });
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, byName: await personName(r.body.by ?? null), at: r.body.at ?? null, canChange: true, talk: r.body.talk !== false }
           : { ok: false, why: "The terminal mode couldn't be changed just now." });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
@@ -4518,7 +4579,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { watch: true, type: typingNow === "on", ...(typingNow === "on" ? {} : { typing: typingNow }),
           ws: `/api/studio/machines/${encodeURIComponent(t.machine.id)}/agents/${encodeURIComponent(t.seat)}/terminal/ws`, session: t.seat, text: "" });
       }
-      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|terminal|terminal-size|typing|work|knows|told|check|propose|sessions|earlier)$/);
+      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|held|terminal|terminal-size|typing|work|knows|told|check|propose|sessions|earlier)$/);
       if (m) {
         const id = decodeURIComponent(m[1]), what = m[2];
         if (what === "work") {
@@ -4643,10 +4704,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // A page back's answer is the earlier routes' shape: its refusal keeps the code (the page tells a change from a passing failure),
           // and it carries no Send facts (the thread's own read does).
           if (look) return json(res, 200, searchAnswer(code, c));
-          if (fwd) return json(res, 200, forwardAnswer(code, c, await labelsFor(await viewerKey(req)), back));
+          if (fwd) return json(res, 200, forwardAnswer(code, c, await labelsFor(await viewerKey(req), req), back));
           if (back.before !== undefined) return json(res, 200, code !== 200 ? { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...codeOf(c) }
-            : !confirmsPage(back, c) ? (noToken(c) ? unconfirmedPage(markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req))))) : { ...UNCONFIRMED_PAGE })
-            : { ok: true, ...windowFacts(c), messages: markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req)))) });
+            : !confirmsPage(back, c) ? (noToken(c) ? unconfirmedPage(markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req), req)))) : { ...UNCONFIRMED_PAGE })
+            : { ok: true, ...windowFacts(c), messages: markKnown(chatMessages(c.messages, await labelsFor(await viewerKey(req), req))) });
           // box-chat's can't-confirm answer carries terminal:true: its reason is the whole sentence, and the page offers the
           // agent's Terminal.
           if (code !== 200) return json(res, code, { ok: false, why: c?.reason ?? "The conversation couldn't be read.", ...(c?.terminal === true ? { terminal: true } : {}) });
@@ -4655,7 +4716,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const key = await viewerKey(req), va = typeof c?.viewer?.address === "string" ? c.viewer.address : "";
           const trusted = !!va && !!c.viewer.human?.address && c.viewer.human.address === va;
           if (key) { if (trusted) sendsAs.set(key, va); else sendsAs.delete(key); }
-          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), ...windowFacts(c), messages: await markNotices(chatMessages(c.messages, await labelsFor(key))) });
+          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), ...windowFacts(c), messages: await markNotices(chatMessages(c.messages, await labelsFor(key, req))) });
         }
         // Conversation continuity (Core's reads through box-chat): the boundary facts for this agent's Conversation, and
         // one earlier session's messages, read on request and kept apart from the current thread (the page's send matching never sees them).
@@ -4671,6 +4732,89 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (!back) return json(res, 400, { ok: false, why: PLACE_UNREADABLE });
           const [code, c] = await call(viewer, `${a.key}/earlier/${sid}`, { ...named(a), ...back });
           return json(res, 200, look ? searchAnswer(code, c) : fwd ? forwardAnswer(code, c, null, back) : earlierAnswer(code, c, back));
+        }
+        // A message the agent's typing guard is holding (before it was typed): Cancel retires it, and it's never sent. "Send as a queue
+        // request instead" ({ as: "request", text }) retires it first, so it can't also be typed later, then files the same words as one queue row
+        // to this seat, which the agent picks up from its queue even while its input holds a draft. Core retires only a message it still
+        // holds: 404 is not this seat's (or gone); 409 is any other refusal, so the message's own record says what became of it.
+        if (what === "held" && req.method === "POST") {
+          let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
+          const heldId = String(b?.heldId ?? ""), asRequest = b?.as === "request", text = String(b?.text ?? "").trim();
+          if (!HELD_ID.test(heldId)) return json(res, 400, { ok: false, why: "That isn't a held message." });
+          if (asRequest && (!text || text.length > 4000)) return json(res, 400, { ok: false, why: "That message can't go in the queue." });
+          if (asRequest && !cfg.writes) return json(res, 403, { ok: false, why: "Sending to agents isn't enabled on this machine yet." });
+          // Recorded as the person acting here (the places' rule), in the request and in the retire's reason.
+          const acting = await actingAs(req);
+          const who = askActorOf({ ...acting, entityId: acting.viewId, unattributed: acting.unregistered && acting.viewId === UNATTRIBUTED_VIEW });
+          const actedBy = actedByOf(acting, who);
+          const reason = (asRequest ? `Sent as a queue request instead, from Studio, by ${who}.` : `Cancelled in Studio before it was typed, by ${who}.`).slice(0, 200);
+          const r = await daemonPost(`/api/seat/retire-held-message/${encodeURIComponent(a.seat)}/${heldId}`, { reason });
+          const requestId = `qitem-held-${heldId.slice("guard-send-".length)}`;
+          // Core's own 404 names the held message; a Core without the route answers a bare 404, which isn't "gone".
+          if (r.status === 404 && typeof r.body?.error === "string") return json(res, 404, { ok: false, why: "It's no longer waiting." });
+          if (r.status === 404) return json(res, 502, { ok: false, why: "This computer's OpenRig can't do that for a held message yet." });
+          // 409 is any retire Core refused (a message no longer held, or a target it can't resolve), not only one that went: its own state
+          // says which, and otherwise Core's own reason is kept.
+          // Core's own words go to this host's log, never the page: the page says what the record shows. Only delivered is final: Core's own held
+          // retry moves a message through pending, sending and failed and back to retained, so those (and a record that can't be read) keep the
+          // bubble, Waiting. Indeterminate (a send whose landing isn't known) may be on its way.
+          if (r.status === 409) {
+            const e = await daemon(`/api/seat/held-messages/${encodeURIComponent(a.seat)}?id=${encodeURIComponent(heldId)}`).catch(() => null);
+            const state = e?.status === 200 ? String(e.body?.entry?.deliveryState ?? "") : "";
+            console.error(`studio-ui held: ${heldId} on ${a.seat} wasn't retired (Core: ${String(r.body?.error ?? r.status).slice(0, 200)}); its record says ${state || "nothing readable"}`);
+            if (state === "delivered") return json(res, 409, { ok: false, went: true });
+            if (state === "indeterminate") return json(res, 409, { ok: false, onWay: true });
+            return json(res, 409, { ok: false, unknown: true });
+          }
+          // A retire that timed out may have happened: trying again is safe (Core answers an already-retired message the same, and the request's
+          // id comes from the held message's).
+          if (r.status !== 200) return json(res, 502, { ok: false, why: asRequest ? "It couldn't be put in the queue just now." : "It couldn't be cancelled just now." });
+          // Core answers a message retired before this (by another tab, a conversion whose answer was lost, or the CLI) with that earlier
+          // retirement unchanged: its reason says what happened, so a Cancel never says "cancelled" for one that was sent as a queue request.
+          const earlier = String(r.body?.entry?.retirementReason ?? "");
+          if (!asRequest) {
+            const q = await daemon(`/api/queue/${requestId}`).catch(() => null);
+            if (q?.status === 200) return json(res, 200, { ok: true, converted: true, request: requestId });
+            if (q?.status !== 404 || q.body?.error !== "qitem_not_found" || heldConverting.has(heldId))
+              return json(res, 502, { ok: false, retired: true, unknown: true });
+            if (earlier.startsWith("Sent as a queue request instead")) {
+              if (heldRefused.has(heldId)) return json(res, 502, { ok: false, retired: true });
+              return json(res, 502, { ok: false, retired: true, unknown: true });
+            }
+            if (!earlier || earlier === reason) return json(res, 200, { ok: true });
+            return json(res, 200, { ok: true, taken: true });
+          }
+          // This attempt is the one that counts now: an earlier refusal no longer settles a Cancel, and one on its way keeps it "not confirmed".
+          heldRefused.delete(heldId); heldConverting.set(heldId, (heldConverting.get(heldId) ?? 0) + 1);
+          const attempt = ++heldAttempts;
+          if (heldLatest.size >= 500 && !heldLatest.has(heldId)) heldLatest.clear();
+          heldLatest.set(heldId, attempt);
+          let q;
+          try {
+            q = await daemonPost("/api/queue/create", { body: text, destinationSession: a.seat, sourceSession: who, qitemId: requestId,
+              summary: text.split("\n")[0].slice(0, 120), nudge: true, tags: [ASK_TAG, ...(actedBy ? [actedByTag(actedBy)] : [])] });
+          } finally {
+            const n = (heldConverting.get(heldId) ?? 1) - 1;
+            if (n > 0) heldConverting.set(heldId, n); else heldConverting.delete(heldId);
+          }
+          const qid = typeof q.body?.qitemId === "string" ? q.body.qitemId : typeof q.body?.qitem?.qitemId === "string" ? q.body.qitem.qitemId : null;
+          if (q.status === 200 || q.status === 201) return json(res, 200, { ok: true, request: qid });
+          // Already filed for this held message by someone else (another person's tab): it's in the queue.
+          if (q.status === 409 && (q.body?.error === "qitem_id_reuse" || q.body?.code === "qitem_id_reuse")) return json(res, 200, { ok: true, request: requestId });
+          // A timeout or a 5xx may still have filed it: never "sent", never words back (a second try could file it twice).
+          if (!q.status || q.status >= 500) {
+            heldRefused.delete(heldId);   // maybe filed: no earlier refusal settles it any more
+            return json(res, 502, { ok: false, retired: true, unknown: true, why: "We couldn't confirm it went in the queue. Check its queue in Work before you send it again." });
+          }
+          // Retired but refused: it won't be typed and no request exists, so the page keeps the words, Not sent, with a Retry that files this same
+          // request again. Recorded (unless another conversion from here is still on its way), so a Cancel from another tab can tell this settled
+          // refusal from a request still being filed.
+          // Only the latest conversion's refusal, with none other on its way, settles it. An older one answering after a newer one started (which
+          // may have filed it, or timed out and so is "couldn't confirm") records nothing, and its own tab reads "couldn't confirm" too.
+          if (heldConverting.has(heldId) || heldLatest.get(heldId) !== attempt)
+            return json(res, 502, { ok: false, retired: true, unknown: true, why: "We couldn't confirm it went in the queue. Check its queue in Work before you send it again." });
+          markRefused(heldId);
+          return json(res, 502, { ok: false, retired: true, why: "It wasn't put in the queue." });
         }
         if (what === "send" && req.method === "POST") {
           // Attribution (asSender): this computer's owner on its own page (the configured customer caller), or behind a door the admitted
@@ -4692,6 +4836,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const [code, s] = await call(viewer, a.key, { method: "POST", body: { text: line + text, request_id: randomUUID().replace(/-/g, ""), conversation: a.conversation ?? null }, ...named(a) });   // null, never dropped by JSON: a first send names no conversation
           if (code === 200) return json(res, 200, { delivered: s.delivery === "delivered" || s.delivery === "verified", outcome: s.delivery });
           if (code === 503 && s?.result === "unknown") return json(res, 200, { delivered: false, unknown: true, why: s.reason });
+          // Held by the agent's typing guard (box-chat's 409 held): why, whether Core types it by itself once the agent's input clears
+          // (waits), and the held message's id, so the page can say so instead of "Not sent", and let the person cancel it.
+          if (code === 409 && s?.result === "held") {
+            return json(res, 409, { ok: false, held: true, why: s.reason ?? "Not sent.", waits: s.waits === true, ...(line ? { about: line } : {}),
+              ...(typeof s.code === "string" ? { code: s.code } : {}), ...(typeof s.heldId === "string" && HELD_ID.test(s.heldId) ? { heldId: s.heldId } : {}) });
+          }
           await fresher(code);   // nothing was sent; the next Send uses the refreshed binding
           // Core refuses a send while the seat is at its own prompt (needs-input, e.g. a selection_prompt). The page says
           // where to answer it instead of only "waiting for input".

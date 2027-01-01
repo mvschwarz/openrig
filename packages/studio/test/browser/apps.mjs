@@ -233,6 +233,14 @@ window.harness.run = async () => {
   check("off apps: each shipped app that's off, by name, with Turn on; an app that's on isn't listed", offRows() === "observatory:Observatory:Turn on,notes:Notes:Turn on"
     && main.querySelector(".ap-card[data-app=\"files\"]") && /Ready to turn on/.test(main.querySelector("[data-apps-off]")?.textContent ?? ""), offRows());
   check("off apps: there's no Turn off anywhere", !/Turn off/i.test(main.textContent));
+  // Each row says what the app is, in the app's own one line (its manifest's summary); none, no line.
+  H.shipped = { apps: SHIP.apps.map((x) => (x.id === "observatory" ? { ...x, summary: "Watch a team of agents work, live." } : x)) };
+  main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  const sumOf = (/** @type {string} */ id) => main.querySelector(`[data-app-off="${id}"] .ap-offsum`)?.textContent ?? null;
+  check("off apps: each row's one line, under its name; an app with no summary has no line", sumOf("observatory") === "Watch a team of agents work, live." && sumOf("notes") === null
+    && offRows() === "observatory:Observatory:Turn on,notes:Notes:Turn on", `${sumOf("observatory")}|${sumOf("notes")}|${offRows()}`);
+  H.shipped = { apps: [{ id: "x", name: "X", summary: XSS, on: false }] }; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
+  check("off apps: markup in a summary is text", !main.querySelector("img") && main.querySelector("[data-app-off] .ap-offsum")?.textContent === XSS);
   H.shipped = { ok: false, status: 409, why: "This Studio has no installed release, so it ships no apps to turn on." }; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf(reg), sig());
   check("off apps: nothing shipped to read, no section and no error on the page", !main.querySelector("[data-apps-off]") && main.querySelectorAll(".ap-card").length === 1);
   H.shipped = SHIP; main = fresh("main"); await apps.main(main, { app: "" }, ctxOf({ apps: [], archive: { state: "available" } }), sig());

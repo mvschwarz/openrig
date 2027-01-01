@@ -126,6 +126,7 @@ import { parseSessionName, isHumanSeatSessionRef } from "./session-name.js";
 import { isEpisodeRelay, isIssuedConversationAddress, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RELAY_TAG, splitRoute } from "./return-route.js";
 import { isSelfRoutedAddress } from "./issued-conversation-address.js";
 import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, nativeWordsForConversation, plainYesOrNo, runnerAnswerPassedNoticeId, runnerPermissionOrigin, stagedSuccessorGeneration, WORDS_PASSED_NOTE } from "./runner-permissions.js";
+import { TEXT_PROVENANCE } from "./gateway/text-route-store.js";
 import { isHostPairingAsk } from "./hosts/pairing-ask.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { renderRelayedAnswers, askStillAsks, type DirectAnswer, type RelayJournal, type RelayAnswerWrite, type RelayedAnswerReceipt, type ReturnedRelayAnswer } from "./relayed-answers.js";
@@ -979,6 +980,8 @@ export interface QueueCreateInput {
    *  destination's wake window. Set only by that route, never taken from a request; any other create wakes at once. */
   wakeWindow?: boolean;
   qitemId?: string;
+  /** Internal: the route's admitted caller, only for an existing row's retry comparison; never a request-body field. */
+  admittedSourceSession?: string;
   sourceSession: string;
   destinationSession: string;
   body: string;
@@ -2151,7 +2154,7 @@ export class QueueRepository {
   /** Startup wires this after queue/watchdog composition. Tests may also call
    * it after reconstruction; it only reconciles queue-owned repeating timers. */
   reconcileWaitReminders(changedQitem?: string, proofChanged = false): void {
-    refreshQueueWaits(this.db, this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db), changedQitem, proofChanged);
+    refreshQueueWaits(this.db, this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db), changedQitem, proofChanged, id => this.isPersonAddress(id));
   }
 
   /** Observe committed queue changes; callbacks should schedule work, not perform it inline. */
@@ -4123,9 +4126,11 @@ export class QueueRepository {
         committedOutboxIds, trigger, recheckMembers, explicit);
     }
     let transportAttemptId: string | null = null;
+    let inputRouteCalled = false;
     const sent: { result: Awaited<ReturnType<QueueNudgeTransport["send"]>> | null } = { result: null };
     return this.performWakeSendRoute(qitemId, destinationSession, sourceSession, bodyOverride, prebuiltText,
-      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; }, (res) => { sent.result = res; }).then((outcome) => {
+      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; }, (res) => { sent.result = res; },
+      () => { inputRouteCalled = true; }).then((outcome) => {
       // The entry the bridge holds, when the caller didn't name one (a plain nudge): the one the send itself returned, so
       // the bridge's end joins this attempt. A grouped deposit is named by its first entry.
       const outboxId = committedOutboxIds?.[0] ?? sent.result?.outboxIds?.[0] ?? null;
@@ -4139,15 +4144,19 @@ export class QueueRepository {
       }
       const read = readWakeOutcome(outcome.nudgeResult);
       if (read) {
-        gate.complete(attemptId, { fact: read.fact, reporter: read.reporter, renderVerified: read.renderVerified,
+        // A terminal send that threw after the input route was called left no result of its own, and the route folds the
+        // error into `failed:`: input may still have been written, so the attempt is uncertain, never not delivered.
+        const threwAfterInput = inputRouteCalled && read.route === "terminal" && read.fact === "not-delivered";
+        gate.complete(attemptId, { fact: threwAfterInput ? "failed-effect-unknown" : read.fact, reporter: read.reporter, renderVerified: read.renderVerified,
           outboxId, transportAttemptId,
           route: outcome.classified === "bridged" ? "hook-bridge" : read.route === "none" ? null : read.route });
       }
       return outcome;
     }, (err: unknown) => {
-      // The route threw (a standby preflight's read, for one) instead of returning an outcome. As the watchdog's record
-      // does, the attempt is completed as uncertain, never as not delivered, and the original error goes on to the caller.
-      gate.complete(attemptId, { fact: "failed-effect-unknown", reporter: "openrig-observed",
+      // The route threw (a standby preflight's read, for one) instead of returning an outcome. Before any input route was
+      // called nothing can have reached the seat: that is a positive not-delivered, so the wake is owed again. Once one
+      // was called the attempt is uncertain, never not delivered. The original error goes on to the caller either way.
+      gate.complete(attemptId, { fact: inputRouteCalled ? "failed-effect-unknown" : "not-delivered", reporter: "openrig-observed",
         outboxId: committedOutboxIds?.[0] ?? null, transportAttemptId });
       throw err;
     });
@@ -4167,6 +4176,8 @@ export class QueueRepository {
     onDeliveryEvidence?: (attemptId: string) => void,
     /** Told the terminal send's own result, before the queue classifies it. */
     onSendResult?: (result: Awaited<ReturnType<QueueNudgeTransport["send"]>>) => void,
+    /** Told just before a route that can put input into the seat is called (the terminal send, a hosted trigger). */
+    onInputRoute?: () => void,
   ): Promise<WakeAttemptOutcome> {
     const owed = () => {
       const row = this.getById(qitemId);
@@ -4198,10 +4209,14 @@ export class QueueRepository {
       const resolvedNote = destClass.via === "registry-alias" && destClass.resolvedHuman
         ? ` — the human registry resolves it to registered human '${destClass.resolvedHuman}'`
         : "";
+      // A person whose primary binding is a relay is reached through that relay's bridge, so the result names both.
+      const connector = destClass.primary?.kind === "relay"
+        ? `relay connector '${destClass.primary.connectorRef}', which hands it to that relay's bridge`
+        : "Slack connector";
       return {
         classified: "indeterminate",
         nudgeResult:
-          `gateway-owned: '${destinationSession}' is a virtual ${destClass.via === "registry-alias" ? "paneless human" : "@external"} destination${resolvedNote} — delivery rides the gateway subsystem (Slack connector), whose own ledger is the delivery record; tmux was not consulted (it can never hold this address class)`,
+          `gateway-owned: '${destinationSession}' is a virtual ${destClass.via === "registry-alias" ? "paneless human" : "@external"} destination${resolvedNote} — delivery rides the gateway subsystem (${connector}), whose own ledger is the delivery record; tmux was not consulted (it can never hold this address class)`,
       };
     }
     if (destClass.class === "unroutable") {
@@ -4213,6 +4228,7 @@ export class QueueRepository {
     // A hosted member with a trigger: ring it. Accepted is indeterminate, never verified: pickup is its claim.
     if (destClass.class === "hosted") {
       const row = this.getById(qitemId);
+      onInputRoute?.();
       return ringHostedWake({ qitemId, destination: destinationSession, summary: row?.summary ?? null, source: sourceSession ?? row?.sourceSession ?? null },
         destClass.wake, { fetchImpl: this.hostedWakeFetch });
     }
@@ -4259,6 +4275,7 @@ export class QueueRepository {
       // A holder's notice is checked once more at the write itself (every input route calls beforeWrite there): a scrub that blanked it after
       // the claim keeps its old text out of the pane, wherever the send waited (#4419).
       const noticeIds = (committedOutboxIds ?? []).filter((id) => id.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX));
+      onInputRoute?.();
       const res = await this.transport!.send(destinationSession, text, { verify: true, stampISO, actorSession: sourceSession, committedOutboxIds,
         ...(onDeliveryEvidence ? { onDeliveryEvidence } : {}),
         ...(noticeIds.length > 0 ? { beforeWrite: () => {
@@ -4471,6 +4488,24 @@ export class QueueRepository {
     return row?.sourceSession === actorSession ? row : null;
   }
 
+  /** Whether an ask is the kind that takes a relayed answer: an ordinary ask from an agent, not an update, a delegated decision,
+   *  a runner's permission request, a host pairing request or a prompt alert. A network mirror of a card uses the same rule, so a
+   *  card it copies is one whose answer can land. (Its destination is checked on its own.) */
+  takesRelayedAnswers(ask: QueueItem): boolean {
+    return !(this.isPersonAddress(ask.sourceSession)
+      || ask.humanIntent === "update" || ask.delegatedDecision || runnerPermissionOrigin(ask)
+      || isHostPairingAsk(ask) || ask.tags?.includes("runner-permission") || ask.tags?.includes(PROMPT_ALERT_TAG));
+  }
+
+  /** Several answer writes as one: they commit together or not at all, and their events and wakes go out only after that commit
+   *  (the envelope each write takes; mission control's answers use the same one). */
+  withAnswerEnvelope<T>(write: (envelope: { readonly register: NotifyRegister; readonly afterCommit: (wake: () => void) => void }) => T): T {
+    const wakes: Array<() => void> = [];
+    const result = this.eventBus.withNotifyEnvelope(register => write({ register, afterCommit: wake => { wakes.push(wake); } }));
+    for (const wake of wakes) wake();
+    return result;
+  }
+
   /** The history, linked return, close and wake intent commit together. */
   writeRelayedAnswer(input: RelayAnswerWrite, envelope?: {
     readonly register: NotifyRegister;
@@ -4481,11 +4516,7 @@ export class QueueRepository {
     const result = this.db.transaction(() => {
       const ask = this.getByIdOrThrow(input.qitemId);
       const refuse = (message: string): never => { throw new QueueRepositoryError("relayed_answer_refused", message); };
-      if (this.isPersonAddress(ask.sourceSession)
-        || ask.humanIntent === "update" || ask.delegatedDecision || runnerPermissionOrigin(ask)
-        || isHostPairingAsk(ask) || ask.tags?.includes("runner-permission") || ask.tags?.includes(PROMPT_ALERT_TAG)) {
-        refuse("Only ordinary asks to a person take relayed answers, not permission requests or host pairing.");
-      }
+      if (!this.takesRelayedAnswers(ask)) refuse("Only ordinary asks to a person take relayed answers, not permission requests or host pairing.");
       // An ordinary ask to an address that isn't a registered person takes no relayed answer. At a conversation's address
       // (the ones returnConversationClose returns a close from), that conversation's agent closes it with the person's
       // words, so the refusal names that close, last and unpunctuated so a copy keeps their words exact. The kinds above
@@ -4545,13 +4576,21 @@ export class QueueRepository {
         const relay = input.relay;
         const questionId = named?.id ?? null;
         const prior = journal.relays.find(answer => answer.questionId === questionId);
-        if (parseSessionName(input.actorSession).kind !== "canonical" || !this.answersAsk(ask, relay.attributedTo)
-          || !this.isPersonAddress(relay.attributedTo) || this.isSharedChannel(relay.attributedTo)) {
+        // Core's network record goes only with the channel "network"; a relayer's channel is its own label.
+        if (relay.network !== undefined && relay.channel.trim().toLowerCase() !== "network") {
+          refuse("OpenRig's network record of an answer goes only with the channel \"network\".");
+        }
+        // A network answer from someone who isn't a person registered here is recorded as the seat that recorded it, with the
+        // network's name for who answered beside it: never credited to the asked person.
+        const seatForNetwork = relay.network !== undefined && relay.attributedTo === input.actorSession;
+        if (parseSessionName(input.actorSession).kind !== "canonical" || (!seatForNetwork && (!this.answersAsk(ask, relay.attributedTo)
+          || !this.isPersonAddress(relay.attributedTo) || this.isSharedChannel(relay.attributedTo)))) {
           refuse("Record as an agent seat and attribute the answer to a person's address (a human seat or @external person), never a shared channel.");
         }
         if (prior) {
           if (prior.recordedBy === input.actorSession && prior.by === relay.attributedTo && prior.text === relay.text
-            && prior.channel === relay.channel && prior.optionId === relay.optionId && prior.answeredAt === relay.answeredAt) return receipt();
+            && prior.channel === relay.channel && prior.optionId === relay.optionId && prior.answeredAt === relay.answeredAt
+            && JSON.stringify(prior.network ?? null) === JSON.stringify(relay.network ?? null)) return receipt();
           refuse("This question already has a relay; a direct answer can correct it.");
         }
         // A kept answer (its source's rig wasn't known) is the ask's committed answer, as a returned answer's row is.
@@ -4584,7 +4623,8 @@ export class QueueRepository {
         }
         journal = { ...journal, relays: [...journal.relays, { kind: "relayed-answer", by: relay.attributedTo, at,
           recordedBy: input.actorSession, questionId, channel: relay.channel, text: relay.text,
-          ...(relay.optionId !== undefined ? { optionId: relay.optionId } : {}), ...(relay.answeredAt ? { answeredAt: relay.answeredAt } : {}) }] };
+          ...(relay.optionId !== undefined ? { optionId: relay.optionId } : {}), ...(relay.answeredAt ? { answeredAt: relay.answeredAt } : {}),
+          ...(relay.network ? { network: { hubQitemId: relay.network.hubQitemId, answeredByName: relay.network.answeredByName } } : {}) }] };
       } else {
         if (!ask.relayedAnswers || this.isSharedChannel(input.actorSession)
           || (!input.direct.primaryUser && !this.answersAsk(ask, input.actorSession))) refuse("Only a direct human answer can correct a relay.");
@@ -4685,6 +4725,13 @@ export class QueueRepository {
           : completed ? "RELAYED answer set returned to the asking seat" : correctionId ? "Direct correction to a RELAYED answer" : unplacedId ? "Direct reply returned without placing it" : "relay" in input ? "RELAYED answer recorded" : "Direct answer recorded",
         ...(completed ? { state: "done", closureReason: "relayed-answer", resolution: `${closingWords}${renderRelayedAnswers(journal, questions, direct)}` } : {}),
       }, completed ? "complete" : "record").persistedEvents);
+      if (completed && (closedByWords || journal.wholeReplyClose)) {
+        const { wholeReplyClose: _priorClose, ...answers } = journal;
+        const closing = closedByWords ? this.closingTransition(ask.qitemId, "done") : null;
+        journal = closing ? { ...answers, wholeReplyClose: { transitionId: closing.transitionId,
+          directAnswerIndex: (journal.directAnswers?.length ?? 0) - 1, correctionsAtClose: journal.corrections.length } } : answers;
+        this.db.prepare("UPDATE queue_items SET relayed_answers = ? WHERE qitem_id = ?").run(JSON.stringify(journal), ask.qitemId);
+      }
       return unplacedId ? receipt(unplacedId, "unplaced") : correctionId ? receipt(correctionId, "corrected") : receipt();
     })();
     this.announceAnswerRows(events, wakes, envelope);
@@ -4922,8 +4969,9 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
           // The shared rule for a create that repeats an id: the same source and destination get the stored row (with a
           // warning when the body differs), and any other party is refused. Decided at the actual key conflict, rather
           // than by comparing a fresh create's post-nudge readback.
+          const retrySource = existing.sourceSession === input.admittedSourceSession ? existing.sourceSession : input.sourceSession;
           const repeat = decideCreate({ id: input.qitemId, body: input.body, existing: workItemOf(existing), retired: false,
-            sameRequest: (stored) => stored.destination === input.destinationSession && stored.source === input.sourceSession });
+            sameRequest: (stored) => stored.destination === input.destinationSession && stored.source === retrySource });
           if (repeat.kind === "refused" && repeat.refusal) {
             throw new QueueRepositoryError(repeat.refusal.code, repeat.refusal.message, {
               qitemId: input.qitemId,
@@ -4932,7 +4980,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
             });
           }
           if (repeat.kind === "existing") {
-            checkAnswerQuestionRetry(this.db, existing.qitemId, input);
+            checkAnswerQuestionRetry(this.db, existing.qitemId, { ...input, sourceSession: retrySource });
             const late = this.lateAnswerRecord("question_id", existing.qitemId);
             if (input.lateAnswerRecipient !== undefined && (late?.principal !== input.identityPrincipal
               || late?.recipient !== input.lateAnswerRecipient)) {
@@ -7341,7 +7389,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
         evidence: input.wakeProgressEvidence,
         initialSeconds: input.wakeAfterSeconds, maxSeconds: input.wakeMaxSeconds,
         message: input.wakeMessage ?? `Resume parked qitem ${input.qitemId} and inspect current evidence.`,
-        owner: qitem.destinationSession, actor: input.actorSession,
+        owner: qitem.destinationSession, actor: input.actorSession, isPersonAddress: id => this.isPersonAddress(id),
       });
       parkWake = { kind: "timer", ref: job.jobId };
     } else if (input.wakeAfterSeconds != null) {
@@ -7888,7 +7936,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       // A queue-wait timer (--wake-after with --wake-max) follows the blocker to its successor. A plain --wake-after reminder is about
       // this row, not its blocker: while it's live it stays as it is, due when the person asked for it.
       const timerJob = oldWake?.kind === "timer" ? jobs.getById(oldWake.ref) : null;
-      const retainedTimer = !!timerJob && (retargetQueueWait(this.db, jobs, timerJob.jobId, input.rebindTo)
+      const retainedTimer = !!timerJob && (retargetQueueWait(this.db, jobs, timerJob.jobId, input.rebindTo, id => this.isPersonAddress(id))
         || (timerJob.state === "active" && !isQueueWait(timerJob.specYaml)));
       if (!input.keepBackstop) {
         if (!retainedTimer) this.retireParkGeneratedTimer(r.qitem_id, "blocker_custody_moved");
@@ -8406,7 +8454,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
    *  (a choice, or their words) stays on the ask, and the ask is handed to that agent to decide, never closed with it. The
    *  runner reads pending until the agent decides (`rig seat decide-permission`), or the person uses a direct control.
    *  Null when this doesn't apply (no decider, or another person's answer settles it), and the ask closes as before. */
-  private passRunnerAnswerToDecider(input: { qitemId: string; actorSession: string; decision: string; primaryUser?: boolean }): boolean | null {
+  private passRunnerAnswerToDecider(input: { qitemId: string; actorSession: string; decision: string; primaryUser?: boolean; identityProvenance?: string | null }): boolean | null {
     const item = this.getById(input.qitemId);
     if (!this.permissionDecider || item?.state !== "pending" || !runnerPermissionOrigin(item) || item.humanIntent === "update"
       || (!this.answersAsk(item, input.actorSession) && !input.primaryUser) || !this.isPersonAddress(item.destinationSession)
@@ -8414,7 +8462,9 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     // A seat's own native prompt (slice 15): a pick of an offered option, or a plain yes or no, is the person's own answer to
     // it, relayed as they gave it, with no agent in between; it closes the ask as theirs (the direct reply below). Only their
     // words go on to the receiving agent, to judge against the exact action.
-    if (nativePermissionHook(item)) {
+    // Words that came by text are the exception: a text is easily mistyped or autocorrected, so even a plain yes goes to
+    // the receiving agent to judge (or is kept on the ask); the prompt stays open until someone decides explicitly.
+    if (nativePermissionHook(item) && input.identityProvenance !== TEXT_PROVENANCE) {
       const picked = item.humanAnswers?.[(this.permissionQuestionsFor(item) ?? [])[0]?.id ?? "permission"];
       const offered = (this.permissionQuestionsFor(item) ?? [])[0]?.options.map((option) => option.id) ?? [];
       if ((typeof picked === "string" && offered.includes(picked)) || plainYesOrNo(input.decision) !== null) return null;
@@ -11809,7 +11859,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       const value = wait as NetworkWait;
       if (typeof value.observedAt !== "string") return null;
       if (value.kind === "outside-unavailable") return typeof value.message === "string" ? value : null;
-      return ["requester-question", "another-request"].includes(value.kind) ? value : null;
+      return ["requester-question", "another-request", "not-taken"].includes(value.kind) ? value : null;
     } catch { return null; }
   }
 
@@ -11818,9 +11868,14 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     const inHand = listed?.row && listed.row.qitem_id === qitemId ? listed.row : undefined;
     const reads = listed?.reads && inHand ? { ...listed.reads, row: inHand } : listed?.reads;
     const view = readWaitingView(this.db, qitemId, listed?.reads?.activity ?? this.activityReader, target => this.acceptsDestination(target), reads);
-    if (view?.blocker?.owner === OPENRIG_SENDER) {
-      const networkWait = this.networkWaitFor(view.blocker.ref);
-      if (networkWait) view.blocker.networkWait = networkWait;
+    if (view?.blocker) {
+      // The network request itself and work waiting on it share the connector's observed state.
+      const networkId = view.owner === OPENRIG_SENDER ? qitemId : view.blocker.owner === OPENRIG_SENDER ? view.blocker.ref : null;
+      const networkWait = networkId ? this.networkWaitFor(networkId) : null;
+      if (networkWait) {
+        view.blocker.networkWait = networkWait;
+        if (networkWait.kind === "not-taken") view.blocker.state = networkWait.blockerState;
+      }
     }
     // A blocker on another host's item: what this daemon last read of it. Its state and owner only when it was read.
     const remoteRef = view?.blocker ? parseHostBlockerRef(view.blocker.ref) : null;
