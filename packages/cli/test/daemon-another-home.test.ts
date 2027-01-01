@@ -3,8 +3,8 @@
 // asks whose daemon answered, with the rule DaemonClient.localInstanceId uses: the daemon's /healthz host id against the
 // one in this home's database.
 // 1. This home's own daemon (the same id): used as before, with nothing new said.
-// 2. Another home's (a different id): still used, and the first command to use it warns, once, whose it is and how to
-//    reach this home's own daemon. `rig up` doesn't try to start a second daemon on the taken port, and rig daemon status
+// 2. Another home's (a different id): still used, and the first command that checks the daemon (as most do) warns, once,
+//    whose it is and how to reach this home's own daemon. `rig up` doesn't try to start a second daemon on the taken port, and rig daemon status
 //    and rig daemon start's port check say whose daemon holds it.
 // 3. It can't be told (no id from the daemon, or none readable here): used as before, with a warning that says so.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
