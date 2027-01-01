@@ -497,6 +497,17 @@ describe("network connector", () => {
     expect(after).not.toContain("comes from inside your network");
     expect(after).toContain("This request comes from another network, through an agent connection between networks: the requester isn't your own team.");
     expect(after).toContain("ask your own person once, before you share anything beyond what the request itself needs, and keep working on the rest");
+    // A decision or an OK goes to this network's owner, never to the outsider who asked.
+    expect(after).not.toContain("--requester-of");
+    // An ordinary ask in this computer's Needs you, never the question sent to person:owner: the hub takes only a link there, and
+    // refused the question, so a lead that asked that way waited for ever. The question is a file, never a shell argument.
+    expect(after).toContain("ask your own person in this computer's Needs you, not the requester: write your question to a file, then rig queue create --destination <your person's address> --human-intent decision --summary '<one line, no quotes>' --body-file <that file> --verify (rig gateway default prints that address).");
+    expect(after).toContain("don't send them the question through the network yourself, which takes only that link.");
+    expect(after).not.toContain("rig network request person:owner");
+    expect(after).toContain("Wait for their answer before you act or send anything. Never ask only in your own terminal");
+    // Past one hop: who did the work and its caveats go back with the answer, and a wait that can't end is said on the item.
+    expect(after).toContain("If your answer passes on what another network told you, say which network it came from and keep its caveats.");
+    expect(after).toContain("close this item with the reason, or ask as above; don't leave it open without a word.");
   });
 
   // A request parked locally (blocked on anything but a requester question) reports "held" once, with no detail, so the
@@ -688,7 +699,8 @@ describe("network connector", () => {
       `Answer by closing this item with your result: write it to a file (not through a shell), then run rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution-file <that file>. The file is read as written, so nothing in your answer is run or changed. The answer goes in the resolution, not a note: the requester may read only that. If that rig has no --resolution-file, put the answer in single quotes after --resolution instead, writing each ' in it as '\\''.`,
       "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within those standing instructions.",
       `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${local!.qitemId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
-      "OpenRig returns the resolution to the hub item.",
+      "If your answer passes on what another network told you, say which network it came from and keep its caveats. If you're stuck (each side waiting on the other, or a connection that ended), close this item with the reason, or ask as above; don't leave it open without a word.",
+      `OpenRig takes your resolution back to the requester's hub item if it's still open. If the requester's side closed it first (an ended connection cancels it), your answer isn't delivered, and a note on this item says so: check rig queue show ${local!.qitemId} before you say it was delivered.`,
     ]);
     // The hub claim is custody, not pickup: the item says it's queued and not picked up.
     expect(hub.items.get("hub-1")).toMatchObject({ state: "in-progress" });
@@ -712,6 +724,8 @@ describe("network connector", () => {
     await pass(b.id);
     expect(hub.closes).toBe(1);
     expect(runs("hub-1")).toHaveLength(1);
+    // A delivered answer files no "not delivered" row.
+    expect(repo.list({ limit: 500 }).filter((i) => i.tags?.some((t) => t.startsWith("network-undelivered:")))).toEqual([]);
   });
 
   describe("a file with an answer", () => {
@@ -3054,6 +3068,134 @@ describe("network connector", () => {
       last_error: `The hub item was closed elsewhere (done, canceled) before this result reached it. The result stays on ${local!.qitemId}.`,
     });
     expect(repo.getById(local!.qitemId)!.resolution).toBe("Here it is.");
+    // The seat that answered reads on its own item that the requester never got it, in the hub's own words.
+    expect(repo.listTransitions(local!.qitemId).map((t) => t.transitionNote).filter(Boolean)).toContain(
+      "Not delivered: the requester's hub item was already closed (done, canceled: Not needed any more.) before this answer reached it, so the requester didn't get this answer.");
+  });
+
+  // An answer closed after the connection between networks ended: the requester's side canceled the request at the cut, so the
+  // answer goes nowhere, and the seat that answered is told so on its own item rather than believing it answered.
+  it("an answer closed after an outside connection ended says on the answering item that it wasn't delivered", async () => {
+    const b = bind();
+    hub.add("hub-cut");
+    hub.items.get("hub-cut")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut");
+    // What the answering lead reads before it closes promises no delivery: the requester's side can close the request first
+    // (an ended connection cancels it), and the lead is told where the outcome is said.
+    const footer = local!.body!.split("\n---\n")[1]!;
+    expect(footer).not.toContain("OpenRig returns the resolution to the hub item.");
+    expect(footer).toContain(`OpenRig takes your resolution back to the requester's hub item if it's still open. If the requester's side closed it first (an ended connection cancels it), your answer isn't delivered, and a note on this item says so: check rig queue show ${local!.qitemId} before you say it was delivered.`);
+    Object.assign(hub.items.get("hub-cut")!, { state: "canceled", closureReason: null, resolution: "The connection ended before team-lead answered. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    await pass(b.id);
+    expect(repo.getById(local!.qitemId)).toMatchObject({ state: "done", resolution: "PASS" });
+    expect(repo.listTransitions(local!.qitemId).map((t) => t.transitionNote).filter(Boolean).join("\n")).toContain(
+      "Not delivered: the requester's hub item was already closed (canceled: The connection ended before team-lead answered. This request is closed.) before this answer reached it");
+    // The lead that answered is told on its next turn, by one row to its own seat that says what happened and what to do, so it
+    // doesn't go on telling its person the answer was sent.
+    const told = repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
+    expect(told).toHaveLength(1);
+    expect(told[0]!).toMatchObject({ destinationSession: local!.destinationSession, state: "pending" });
+    expect(told[0]!.summary).toBe(`Not delivered: the close of ${local!.qitemId} didn't reach the requester`);
+    expect(told[0]!.body).toContain(`The close of ${local!.qitemId} (done) didn't reach the requester.`);
+    expect(told[0]!.body).toContain(`rig queue update ${told[0]!.qitemId} --state done --closure-reason no-follow-on. ${local!.qitemId} itself stays done.`);
+    expect(told[0]!.body).toContain("canceled: The connection ended before team-lead answered.");
+    expect(told[0]!.body).toContain("Don't tell anyone it was sent.");
+    // Said once: a later pass adds nothing.
+    const notes = repo.listTransitions(local!.qitemId).length;
+    await pass(b.id);
+    expect(repo.listTransitions(local!.qitemId).length).toBe(notes);
+    expect(repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`))).toHaveLength(1);
+  });
+
+  it("a 'Not delivered' notice that fails to be made is made on the next pass, once, and the receipt settles only then", async () => {
+    const b = bind();
+    hub.add("hub-cut-2");
+    hub.items.get("hub-cut-2")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut-2");
+    Object.assign(hub.items.get("hub-cut-2")!, { state: "canceled", closureReason: null, resolution: "The connection ended. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    // Making the notice fails once, before anything is stored (a full disk, say).
+    let failed = false;
+    const failingRepo = new Proxy(repo, { get(target, prop) {
+      if (prop === "create") return async (input: { qitemId?: string }) => {
+        if (!failed && input.qitemId?.startsWith("qitem-net-undelivered-")) { failed = true; throw new Error("disk full"); }
+        return target.create(input as never);
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await runNetworkBindingPass({ ...deps, queueRepo: failingRepo as never }, bindings.get(b.id)!);
+    const told = () => repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
+    expect(failed).toBe(true);
+    expect(told()).toHaveLength(0);
+    expect(db.prepare("SELECT settled_at, last_error FROM network_receipts WHERE hub_qitem_id = 'hub-cut-2'").get())
+      .toMatchObject({ settled_at: null, last_error: expect.stringContaining("disk full") });
+    // The next pass makes it, once, and settles the receipt.
+    await pass(b.id);
+    expect(told()).toHaveLength(1);
+    expect(told()[0]!).toMatchObject({ destinationSession: local!.destinationSession, state: "pending" });
+    expect(db.prepare("SELECT outcome FROM network_receipts WHERE hub_qitem_id = 'hub-cut-2'").get()).toEqual({ outcome: "closed_on_hub" });
+    // A restart (a fresh connector over the same database): nothing more.
+    forgetHubHolds();
+    await pass(b.id);
+    expect(told()).toHaveLength(1);
+    // The answer never goes to the closed hub item, and the answered item stays closed.
+    expect(hub.items.get("hub-cut-2")).toMatchObject({ state: "canceled", resolution: "The connection ended. This request is closed." });
+    expect(repo.getById(local!.qitemId)).toMatchObject({ state: "done", resolution: "PASS" });
+  });
+
+  // The notice is saved, then its create throws (a reply lost after the write): the receipt stays open, and the retry
+  // finds the saved notice (the queue returns a matching row for the same id) and settles, still with one notice.
+  it("a 'Not delivered' notice saved before its create threw settles on the retry, with the one notice", async () => {
+    const b = bind();
+    hub.add("hub-cut-3");
+    hub.items.get("hub-cut-3")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut-3");
+    Object.assign(hub.items.get("hub-cut-3")!, { state: "canceled", closureReason: null, resolution: "The connection ended. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    let threw = false;
+    const throwsAfterSave = new Proxy(repo, { get(target, prop) {
+      if (prop === "create") return async (input: { qitemId?: string }) => {
+        const row = await target.create(input as never);
+        if (!threw && input.qitemId?.startsWith("qitem-net-undelivered-")) { threw = true; throw new Error("reply lost after the save"); }
+        return row;
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await runNetworkBindingPass({ ...deps, queueRepo: throwsAfterSave as never }, bindings.get(b.id)!);
+    const told = () => repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
+    expect(threw).toBe(true);
+    expect(told()).toHaveLength(1);
+    expect(db.prepare("SELECT settled_at FROM network_receipts WHERE hub_qitem_id = 'hub-cut-3'").get()).toEqual({ settled_at: null });
+    forgetHubHolds();
+    await pass(b.id);
+    expect(told()).toHaveLength(1);
+    expect(db.prepare("SELECT outcome FROM network_receipts WHERE hub_qitem_id = 'hub-cut-3'").get()).toEqual({ outcome: "closed_on_hub" });
+    expect(hub.items.get("hub-cut-3")).toMatchObject({ state: "canceled", resolution: "The connection ended. This request is closed." });
+  });
+
+  // Another row already holds the notice's id, for a different source and destination: that's a refusal, not a saved
+  // notice. The unrelated row is untouched and the receipt stays open with the reason.
+  it("a notice id already held by an unrelated row leaves that row alone and the receipt open", async () => {
+    const b = bind();
+    hub.add("hub-cut-4");
+    hub.items.get("hub-cut-4")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut-4");
+    const noticeId = `qitem-net-undelivered-${createHash("sha256").update(local!.qitemId).digest("hex").slice(0, 24)}`;
+    await repo.create({ qitemId: noticeId, sourceSession: "someone@elsewhere", destinationSession: "other@elsewhere", body: "an unrelated row" } as never);
+    Object.assign(hub.items.get("hub-cut-4")!, { state: "canceled", closureReason: null, resolution: "The connection ended. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    await pass(b.id);
+    expect(repo.getById(noticeId)).toMatchObject({ sourceSession: "someone@elsewhere", destinationSession: "other@elsewhere", body: "an unrelated row" });
+    expect(db.prepare("SELECT settled_at, last_error FROM network_receipts WHERE hub_qitem_id = 'hub-cut-4'").get())
+      .toMatchObject({ settled_at: null, last_error: expect.stringContaining(noticeId) });
+    expect(hub.items.get("hub-cut-4")).toMatchObject({ state: "canceled", resolution: "The connection ended. This request is closed." });
   });
 
   it("closed-elsewhere conflicts are listed by when they settled, and ones that settled in the same millisecond by local item", () => {
@@ -5827,6 +5969,13 @@ describe("network connector", () => {
       const creates = hub.creates;
       await pass(b.id);
       expect(hub.creates).toBe(creates);
+      // An ended connection won't come back: the refusal says so, and what to do instead of waiting to resend.
+      hub.refuseCreate = () => new HubError("refused", "The connection with Research desk ended. Nothing was sent.", "outside_ended");
+      const ended = await send(b.id, "req-out-ended", "Draft the launch post", contact);
+      const endedWords = "That connection has ended and won't come back, so resending won't reach it. Close the work this was for with that reason, or ask your own person in this computer's Needs you (rig queue create --destination <your person's address> --human-intent decision) whether to connect again.";
+      expect(ended).toMatchObject({ state: "refused", message: expect.stringContaining(endedWords) });
+      expect(repo.getById("req-out-ended")!.resolution).toContain("The connection with Research desk ended. Nothing was sent. (outside_ended)");
+      expect(repo.getById("req-out-ended")!.resolution).toContain(endedWords);
       hub.refuseCreate = null;
       // Only the hub's own shape passes through; anything else is still looked up as a member.
       const malformed = "outside:someone";
