@@ -1769,13 +1769,20 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const groups = r.layer === "current" ? waitingGroups(page, { streams: [...(d.workstreams ?? []), ...(d.unregistered ?? []).map((/** @type {any} */ u) => ({ id: u.id, name: u.id }))], chosen: r.stream }) : [[null, page]];
       const keysNow = groups.flatMap(([, xs]) => xs).map((i) => keyOf(i));
       // Each view keeps its own: looking at Saved for later (where the saved card is listed) never moves Current's line.
-      const placed = ((state.placed ??= {})[r.layer] ??= { slots: new Map(), order: /** @type {string[] | null} */ (null) });
+      const placed = ((state.placed ??= {})[r.layer] ??= { slots: new Map(), order: /** @type {string[] | null} */ (null), heads: new Map() });
+      // Each card's group as drawn (its heading's words; "" ungrouped), so a line stays in the group its card was in.
+      const headsNow = new Map(groups.flatMap(([h, xs]) => xs.map((i) => [keyOf(i), String(h ?? "")])));
       for (const k of [...placed.slots.keys()]) if (keysNow.includes(k)) placed.slots.delete(k);   // back in the list (Undo, Bring back): its old place is gone
       if (lineKey && !keysNow.includes(lineKey) && !placed.slots.has(lineKey) && Array.isArray(placed.order) && placed.order.includes(lineKey))
-        placed.slots.set(lineKey, placed.order.slice(placed.order.indexOf(lineKey) + 1));
-      const after = lineKey && !keysNow.includes(lineKey) ? placed.slots.get(lineKey) : undefined;
-      const slotAt = Array.isArray(after) ? after.find((k) => keysNow.includes(k)) ?? null : undefined;
-      placed.order = keysNow;
+        placed.slots.set(lineKey, { after: placed.order.slice(placed.order.indexOf(lineKey) + 1), head: placed.heads?.get(lineKey) ?? "" });
+      const slot = lineKey && !keysNow.includes(lineKey) ? placed.slots.get(lineKey) : undefined;
+      const next = slot ? slot.after.find((k) => keysNow.includes(k)) ?? null : undefined;
+      // The last card of its group answered: the next card still listed is another group's, so the line ends its own group instead,
+      // never under the next group's heading (with no card after it, the list's end is its group's end already) (Alpha [A1, A2], Beta [B1]: A2's line stays in Alpha). endOf: that group's heading words.
+      const endOf = slot && groups.some(([h]) => String(h ?? "") === slot.head) && typeof next === "string" && headsNow.get(next) !== slot.head ? slot.head : undefined;
+      // slotAt: undefined, no line in the list; a card's key, the line before it; null, after every card; false, at the end of group endOf.
+      const slotAt = endOf !== undefined ? false : next;
+      placed.order = keysNow; placed.heads = headsNow;
       const inPlace = slotAt === undefined ? nothing : html`<article class="ask-card nd-doneat" data-line-for=${lineKey}>${doneLine}</article>`;
       // The page's parties (each card's asker, assignee, answerer and closer), named by Live's one rule: two with one short name read apart.
       const named = needsNames(page); pageNamed = named;
@@ -1793,7 +1800,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         keyed(notSent, ([id]) => id, ([, n]) => html`<article class="ask-card" data-not-sent><div class="hd"><div><b>${n.title ?? "(no summary)"}</b>${n.outcome === "ended" ? endedLine(n, ctx) : html`<p class="warn" role="status">${n.why}</p>`}${n.typed ? html`<blockquote class="nd-unsent">${n.typed}</blockquote><button class="or-link" type="button" data-copy=${n.typed}>${NWORDS.copyAnswer}</button>` : nothing}${wordsOffHtml(n.wordsOff)}</div></div></article>`)}${
         trusted(windowLine(d.window))}${   // the shared words; a [data-window] click keeps the window in the URL
         page.length ? groups.map(([head, xs]) => html`${head ? html`<h3 class="nd-grouph" data-needs-group>${head} · ${xs.length}</h3>` : nothing}${
-          keyed(xs, (i) => keyOf(i), (i) => html`${slotAt === keyOf(i) ? inPlace : nothing}${itemCard(i, r, ctx, d, { ...state, named }, i === opened ? rendered : null, i === opened ? evidenceHtml : "")}`)}`)
+          keyed(xs, (i) => keyOf(i), (i) => html`${slotAt === keyOf(i) ? inPlace : nothing}${itemCard(i, r, ctx, d, { ...state, named }, i === opened ? rendered : null, i === opened ? evidenceHtml : "")}`)}${
+          endOf !== undefined && endOf === String(head ?? "") ? inPlace : nothing}`)
           : on.length && base.length ? html`<p class="muted">${NWORDS.noMatch}${otherView.q === q && otherView.n ? html` <a class="lnk" data-elsewhere href=${needsHref(ctx, { layer: otherView.layer, q })}>${NWORDS.elsewhere(otherView.n, VIEW_NAMES[/** @type {keyof typeof VIEW_NAMES} */ (otherView.layer)])}</a>` : nothing} <button class="or-act main" type="button" data-clear>${NWORDS.clear}</button></p>` : sessionDone(items) ?? html`<p class="muted">${empty}</p>`}${
         slotAt === null ? inPlace : nothing}${
         page.length < shown.length ? html`<button class="nd-more" type="button" data-more-cards>${NWORDS.more(shown.length - page.length, (r.sort ?? "newest") === "newest")}</button>` : nothing}</div>${
@@ -1810,7 +1818,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (focusChoiceFor && r.open === focusChoiceFor) {
         const head = el.querySelector?.(`.hd[data-open="${globalThis.CSS?.escape ? CSS.escape(focusChoiceFor) : focusChoiceFor}"]`);
         const card = head?.closest?.(".ask-card");
-        const first = /** @type {HTMLElement | null} */ (card?.querySelector?.("[data-press]") ?? card?.querySelector?.(".opts button, [data-done], textarea") ?? null);
+        const first = /** @type {HTMLElement | null} */ (card?.querySelector?.("[data-press]:not([disabled])") ?? card?.querySelector?.(".opts button:not([disabled]), [data-done], textarea") ?? null);
         if (first) { focusChoiceFor = ""; first.focus?.({ preventScroll: true }); }
       }
       // An open Standing Decide card reads its names once, then draws its 'Applies to' line.
@@ -2354,8 +2362,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Refused: the card stays in Saved for later, so its line stays, saying why. Undo is there to try again only while the save it
         // describes is still the record: it names that save (ifSavedAt), so when it's gone or changed (brought back, saved again or declined,
         // elsewhere), Studio refuses it as changed (409) and this Undo ends; a retry after a passing failure never undoes a newer save.
-        if (res?.ok === false) { const ended = res.status === 404 || res.status === 409; notes.set("saved:last", { ...sv, refused: res.why || NWORDS.undoRefused, ended }); t.disabled = ended; draw(); return; }
-        notes.delete("saved:last"); viewState(d.viewKey).away?.delete(sv.key); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {});
+        // A newer save while this Undo was out has its own line now: this answer never replaces or clears it (an older 503 over a newer
+        // save's line, CodeRabbit on #5662). The card this Undo brought back still comes back.
+        const still = notes.get("saved:last") === sv;
+        if (res?.ok === false) { const ended = res.status === 404 || res.status === 409; if (still) { notes.set("saved:last", { ...sv, refused: res.why || NWORDS.undoRefused, ended }); t.disabled = ended; draw(); } return; }
+        if (still) notes.delete("saved:last");
+        viewState(d.viewKey).away?.delete(sv.key); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {});
         ctx.go(location.pathname + location.search, { replace: true }); return;
       }
       if (ds.sort) { filterTo({ sort: ds.sort === "important" ? "important" : "" }); return; }

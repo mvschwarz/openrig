@@ -55,7 +55,8 @@ const baseCtx = {
       : /layer=/.test(path) ? { ...clone(data), items: [] } : clone(data);   // FYI, History and Your replies: none here
     if (path === "/api/places/needs/layer") {
       await wait(layerDelays.shift() ?? 0);
-      if (layerRefuseOnce) { const r = layerRefuseOnce; layerRefuseOnce = null; return { ok: false, ...r }; }
+      // A refusal for one card (forId) waits for that card's request; any other goes through.
+      if (layerRefuseOnce && (!layerRefuseOnce.forId || layerRefuseOnce.forId === opts.body.id)) { const { forId: _f, ...r } = layerRefuseOnce; layerRefuseOnce = null; return { ok: false, ...r }; }
       // As Studio does: an Undo names its save (ifSavedAt), and a newer save is another record.
       if (opts.body.layer === "current" && typeof opts.body.ifSavedAt === "string" && savedAt.get(opts.body.id) !== opts.body.ifSavedAt)
         return { ok: false, status: 409, outcome: "changed", why: "It was saved again or moved since, so this Undo did nothing." };
@@ -144,6 +145,19 @@ window.harness.run = async () => {
     line1?.textContent ?? "no line");
 
   scene();
+  // 3b. Undo of A still out (it comes back 503) when the person saves B: B's line stays, never replaced by A's older answer.
+  data.items = [card("qitem-uo-a", 1), card("qitem-uo-b", 2), card("qitem-uo-c", 3)];
+  await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+  host().querySelector('[data-layer="later"][data-id="qitem-uo-a"]')?.click(); await wait(1200);
+  layerDelays.push(1500); layerRefuseOnce = { status: 503, why: "Core is busy; try again in a moment.", forId: "qitem-uo-a" };
+  host().querySelector('[data-unlater="qitem-uo-a"]')?.click(); await wait(200);
+  host().querySelector('[data-layer="later"][data-id="qitem-uo-b"]')?.click(); await wait(2200);
+  const lineUo = host().querySelector("[data-saved-line]");
+  check("an older Undo's refusal never replaces a newer save's line", !!lineUo && !!lineUo.querySelector('[data-unlater="qitem-uo-b"]') && !/Core is busy/.test(lineUo.textContent ?? ""),
+    lineUo?.textContent ?? "no line");
+  layerRefuseOnce = null;
+
+  scene();
   // 4. Grouped by workstream: drawn A1, A2 | B1 (newest first is A1, B1, A2).
   data.workstreams = [{ id: "wa", name: "Alpha" }, { id: "wb", name: "Beta" }];
   data.items = [card("qitem-g-a1", 1, { workstream: "wa" }), card("qitem-g-b1", 2, { workstream: "wb" }), card("qitem-g-a2", 3, { workstream: "wa" })];
@@ -154,6 +168,16 @@ window.harness.run = async () => {
   let next = lineAt?.nextElementSibling; while (next && !next.querySelector?.(".hd[data-open]")) next = next.nextElementSibling;
   check("grouped: a card answered by click leaves its line where it was, before the next card of its own group",
     !!lineAt && next?.querySelector(".hd[data-open]")?.getAttribute("data-open") === "qitem-g-a2", `${!!lineAt}; next ${next?.querySelector(".hd[data-open]")?.getAttribute("data-open")}; before ${before}; drawn ${[...host().querySelectorAll(".hd[data-open], [data-line-for], .nd-group, h2, h3")].map((e) => e.getAttribute("data-open") ?? e.getAttribute("data-line-for") ?? `[${e.textContent?.trim().slice(0, 12)}]`).join(",")}`);
+  // 4b. The last card of its group answered while its group keeps another (Alpha [A1, A2], Beta [B1]; A2 answered): its line ends Alpha,
+  // never under Beta's heading.
+  scene();
+  data.items = [card("qitem-g2-a1", 1, { workstream: "wa" }), card("qitem-g2-b1", 2, { workstream: "wb" }), card("qitem-g2-a2", 3, { workstream: "wa" })];
+  await open({ layer: "current", stream: "all", open: "qitem-g2-a2" }); await wait(800);
+  await byClick("qitem-g2-a2", "b", 150); await wait(1500);
+  const lineA2 = host().querySelector('[data-line-for="qitem-g2-a2"]');
+  let nextA2 = lineA2?.nextElementSibling; while (nextA2 && !nextA2.matches?.("h3") && !nextA2.querySelector?.(".hd[data-open]")) nextA2 = nextA2.nextElementSibling;
+  check("grouped: the last card of its group answered, its line stays in that group, before the next group's heading",
+    !!lineA2 && !!nextA2?.matches?.("h3") && /Beta/.test(nextA2?.textContent ?? ""), `${!!lineA2}; next ${nextA2?.tagName} ${nextA2?.textContent?.trim().slice(0, 20)}; drawn ${[...host().querySelectorAll(".hd[data-open], [data-line-for], h3")].map((e) => e.getAttribute("data-open") ?? e.getAttribute("data-line-for") ?? `[${e.textContent?.trim().slice(0, 12)}]`).join(",")}`);
   data.workstreams = [];
 
   scene();
