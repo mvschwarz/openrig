@@ -1,3 +1,4 @@
+import { readClaudeDenyInsteadOfPromptingForLaunch } from "./domain/claude-permission-rules.js";
 import { withClaudeSeatFolder } from "./adapters/claude-settings-transport.js";
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
 import { applySeatRenameConfigMove } from "./domain/seat-rename-config.js";
@@ -1081,7 +1082,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const relay = claudeActivityRelayPath(OPENRIG_HOME);
   const readHookAssets = { exists: fs.existsSync, readFile: (file: string) => fs.readFileSync(file, "utf8") };
   const claudeLaunchTelemetry: ClaudeLaunchTelemetry = async (input) => {
+    const denyInsteadOfPrompting = readClaudeDenyInsteadOfPromptingForLaunch(db, input.nodeId, input.warnings);
     if (input.args.includes("--bare") || input.args.includes("--safe-mode")) {
+      if (denyInsteadOfPrompting !== undefined) input.warnings.push("Claude launch settings are disabled; the saved denyInsteadOfPrompting choice was not passed.");
       input.onStatusLineDecision?.({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
       return withClaudeSeatFolder(input.args, undefined, { openrigHome: OPENRIG_HOME, session: input.session },
         input.cwd, input.warnings, { onSeatFolderAdded: input.onSeatFolderAdded });
@@ -1132,7 +1135,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     if (!collector) input.warnings.push("OpenRig could not stage its Claude context collector in instance state.");
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events, seatFolder: input.seatFolder,
-      throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
+      throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId), denyInsteadOfPrompting,
       onStatusLineDecision: input.onStatusLineDecision, onSeatFolderAdded: input.onSeatFolderAdded,
       prepareLocalCleanup: collector && !input.keepProjectSettings
         ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
