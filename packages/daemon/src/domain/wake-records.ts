@@ -80,8 +80,8 @@ export class WakeAttemptsStore {
    *  forgotten whole, so no remembered end can outlive the place of a deposit decided after it. */
   private readonly bridgeEntries = new Map<string, BridgeEntry>();
   /** The order decisions and bridge ends happened in, in this process: a clock can't order two in the same millisecond.
-   *  A recorded attempt's place is kept here until its deposit receipt lands (bounded as the buffers are); a deposit's
-   *  place then moves to its entry. */
+   *  A recorded attempt's place is kept here until its receipt lands (bounded as the buffers are): a deposit's place then
+   *  moves to its entry, and any other receipt lets it go. */
   private sequence = 0;
   private readonly decisionSeq = new Map<string, number>();
   private flushScheduled = false;
@@ -122,6 +122,9 @@ export class WakeAttemptsStore {
       receipt = { ...receipt, fact: "unknown" };
       depositOf = null;
     }
+    // Only a deposit is ever ordered against bridge ends; any other receipt lets its decision's place go now, whether the
+    // decision is still buffered or already written.
+    if (!depositOf) this.decisionSeq.delete(attemptId);
     if (row) {
       if (row.completed_at !== null) return this.written();
       if (depositOf) this.placeDeposit(depositOf, attemptId);
@@ -296,9 +299,6 @@ export class WakeAttemptsStore {
       })();
       // A deposit's place is let go once its settlement is written: reads until then still need it.
       for (const [outboxId, attemptId] of settled) this.bridgeEntries.get(outboxId)?.deposits.delete(attemptId);
-      for (const row of this.unwritten.values()) {
-        if (row.fact !== null && row.fact !== "queued-not-started") this.decisionSeq.delete(row.attempt_id);
-      }
       this.unwritten.clear();
       this.unwrittenReceipts.clear();
       this.unwrittenSettlements.clear();

@@ -183,6 +183,27 @@ describe("wake records: inline review controls", () => {
       .toEqual([{ fact: "unknown" }, { fact: "accepted" }]);
   }, 60_000);
 
+  it("a completed send lets its decision's place go, even when its receipt lands after the decision was written", async () => {
+    db = cloneAllMigrationsTestDb();
+    const attempts = new WakeAttemptsStore(db, { deferWrites: true });
+    const gate = gateFor(() => seat("g1"), attempts, () => at(1));
+    const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+    const waiting = gate.consider(ask).attemptId;
+    await eventTurn();
+    // 10,001 other sends, each decision written before its own (terminal) receipt lands, a thousand at a time.
+    for (let batch = 0; batch < 11; batch++) {
+      const ids = Array.from({ length: batch === 10 ? 1 : 1000 }, (_, i) =>
+        gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: `other-${batch}-${i}`, evidenceKey: "e" }).attemptId);
+      await eventTurn();
+      for (const id of ids) gate.complete(id, { fact: "accepted", reporter: "openrig-observed", route: "terminal" });
+      await eventTurn();
+    }
+    gate.complete(waiting, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+    await eventTurn();
+    expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(waiting)).toEqual({ fact: "accepted" });
+  }, 120_000);
+
   it("a deposit whose decision's place expired before its receipt reads unknown, never an end by guess (R3-C-F1)", async () => {
     for (const deferWrites of [false, true]) {
       db = cloneAllMigrationsTestDb();
