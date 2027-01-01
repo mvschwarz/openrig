@@ -63,6 +63,10 @@ export class WakeAttemptsStore {
   private readonly unwrittenReceipts = new Map<string, { receipt: WakeReceipt; at: string }>();
   /** Bridge ends for deposits already written, by outbox entry: written by the next flush like any receipt. */
   private readonly unwrittenSettlements = new Map<string, { receipt: WakeReceipt; at: string }>();
+  /** Every recent bridge end, by outbox entry, kept after it is written: an entry is deposited at most once (the bridge
+   *  never queues an entry it has ended again), so its end is its deposit's settlement whenever the deposit's receipt
+   *  arrives, before the end or after it was written. Bounded: the oldest are forgotten past MAX_UNWRITTEN. */
+  private readonly endedDeposits = new Map<string, { receipt: WakeReceipt; at: string }>();
   private flushScheduled = false;
   private busyRetries = 0;
   constructor(private readonly db: Database.Database, opts: { deferWrites?: boolean } = {}) {
@@ -91,6 +95,7 @@ export class WakeAttemptsStore {
   /** What the route said happened. Written once; a later receipt for the same attempt doesn't overwrite it. */
   complete(attemptId: string | null, receipt: WakeReceipt, at: Date): void {
     if (!this.available || !attemptId) return;
+    receipt = this.settledReceipt(receipt);
     const row = this.unwritten.get(attemptId);
     if (row) {
       if (row.completed_at === null) applyReceipt(row, receipt, at.toISOString());
@@ -109,6 +114,10 @@ export class WakeAttemptsStore {
   settleBridgeDeposit(outboxId: string, receipt: WakeReceipt, at: Date): void {
     if (!this.available) return;
     const iso = at.toISOString();
+    if (!this.endedDeposits.has(outboxId)) {
+      this.endedDeposits.set(outboxId, { receipt, at: iso });
+      if (this.endedDeposits.size > MAX_UNWRITTEN) this.endedDeposits.delete(this.endedDeposits.keys().next().value!);
+    }
     const deposit = (fact: DeliveryFact | null, route: string | null) => fact === "queued-not-started" && route === "hook-bridge";
     for (const row of this.unwritten.values()) {
       if (row.outbox_id === outboxId && deposit(row.fact, row.route)) {
@@ -127,6 +136,15 @@ export class WakeAttemptsStore {
     this.written();
   }
 
+  /** A deposit's receipt with its entry's bridge end applied, when the bridge already ended it; any other receipt as is. */
+  private settledReceipt(receipt: WakeReceipt): WakeReceipt {
+    if (receipt.fact !== "queued-not-started" || receipt.route !== "hook-bridge" || !receipt.outboxId) return receipt;
+    const end = this.endedDeposits.get(receipt.outboxId);
+    if (!end) return receipt;
+    return { ...receipt, ...end.receipt, outboxId: receipt.outboxId, route: end.receipt.route ?? "hook-bridge",
+      transportAttemptId: end.receipt.transportAttemptId ?? receipt.transportAttemptId ?? null };
+  }
+
   /** A written attempt's fact with the receipts and bridge settlements not yet written applied: what it will read as. A late
    *  receipt that is itself a deposit is settled too, as the flush settles it right after writing that receipt. */
   private pendingFact(row: { attempt_id: string; fact: DeliveryFact | null; route: string | null; outbox_id: string | null; decided_at: string }): DeliveryFact | null {
@@ -138,12 +156,12 @@ export class WakeAttemptsStore {
     return this.settledFact(row);
   }
 
-  /** A deposit's fact with a bridge end not yet written applied: the flush's settle UPDATE (a deposit of that entry, decided at
-   *  or before the end), read early, so a settlement is visible at once whichever arrived first. */
+  /** A deposit's fact with its entry's bridge end applied: the flush's settle UPDATE, read early, so a settlement is
+   *  visible at once whichever arrived first. */
   private settledFact(row: { fact: DeliveryFact | null; route: string | null; outbox_id: string | null; decided_at: string }): DeliveryFact | null {
     const settled = row.fact === "queued-not-started" && row.route === "hook-bridge" && row.outbox_id !== null
-      ? this.unwrittenSettlements.get(row.outbox_id) : undefined;
-    return settled && row.decided_at <= settled.at ? settled.receipt.fact : row.fact;
+      ? this.endedDeposits.get(row.outbox_id) : undefined;
+    return settled ? settled.receipt.fact : row.fact;
   }
 
   /** Writes everything waiting, in one transaction. A failure is logged and the rows wait for the next try; past
@@ -159,6 +177,7 @@ export class WakeAttemptsStore {
       this.unwritten.clear();
       this.unwrittenReceipts.clear();
       this.unwrittenSettlements.clear();
+      this.endedDeposits.clear();
       return;
     }
     const busyTimeout = this.deferWrites ? Number(this.db.pragma("busy_timeout", { simple: true })) : null;
@@ -176,12 +195,11 @@ export class WakeAttemptsStore {
         `UPDATE wake_attempts SET fact = ?, reporter = ?, render_verified = ?, outbox_id = ?, route = COALESCE(?, route),
            transport_attempt_id = ?, completed_at = ? WHERE attempt_id = ? AND completed_at IS NULL`,
       );
-      // A bridge end settles the written deposits of its entry decided before it ended (decided_at <= its time), not a
-      // later attempt at the same entry. Decision time, not receipt time: a send's receipt can be stamped after the
-      // bridge already ended its deposit.
+      // A bridge end settles every written deposit of its entry: the entry is deposited once, so whenever an attempt was
+      // decided, a deposit receipt naming that entry is the deposit this end ended.
       const settle = this.unwrittenSettlements.size === 0 ? null : this.db.prepare(
         `UPDATE wake_attempts SET fact = ?, reporter = ?, render_verified = ?, route = COALESCE(?, route), completed_at = ?
-          WHERE outbox_id = ? AND fact = 'queued-not-started' AND route = 'hook-bridge' AND decided_at <= ?`,
+          WHERE outbox_id = ? AND fact = 'queued-not-started' AND route = 'hook-bridge'`,
       );
       this.db.transaction(() => {
         for (const row of this.unwritten.values()) insert.run(row);
@@ -191,7 +209,7 @@ export class WakeAttemptsStore {
         }
         for (const [outboxId, { receipt, at }] of this.unwrittenSettlements) {
           settle!.run(receipt.fact, receipt.reporter, receipt.renderVerified === undefined ? null : receipt.renderVerified ? 1 : 0,
-            receipt.route ?? null, at, outboxId, at);
+            receipt.route ?? null, at, outboxId);
         }
       })();
       this.unwritten.clear();
