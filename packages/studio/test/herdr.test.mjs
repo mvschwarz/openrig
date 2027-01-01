@@ -351,9 +351,9 @@ test("Herdr in Studio, Herdr not running: the open starts Herdr's server and say
   assert.equal((await w.open(away, JSON.stringify({ rig: "team" }))).status, 409);
   assert.equal(w.seen.filter((x) => x.method === "POST" && x.url === "/api/terminal/herdr/server").length, 1);
   // Core can't start it (the binary changed): its words come through, and nothing opens.
-  const changed = await desk(t, { herdr: { available: true, alive: false }, extra: { sdkRuntime: "http://127.0.0.1:9" }, server: { start: { ok: false, code: "herdr_changed", why: "Herdr changed on this computer since Studio started, so Studio didn't start it. Start it with herdr." } } });
+  const changed = await desk(t, { herdr: { available: true, alive: false }, extra: { sdkRuntime: "http://127.0.0.1:9" }, server: { start: { ok: false, code: "herdr_changed", why: "Studio could not use the Herdr binary it found when it started. Check your Herdr installation, then restart Studio." } } });
   const c = await changed.open(away, JSON.stringify({ rig: "team", inStudio: true }));
-  assert.equal(c.status, 409); assert.match(c.body.why, /Herdr changed on this computer/); assert.equal(c.body.kind, undefined);
+  assert.equal(c.status, 409); assert.equal(c.body.why, "Studio could not use the Herdr binary it found when it started. Check your Herdr installation, then restart Studio."); assert.equal(c.body.kind, undefined);
   // This computer's Studio has no Herdr: no team, so no Herdr in Studio.
   const none = await desk(t, { extra: { sdkRuntime: "http://127.0.0.1:9" }, server: { available: false } });
   const n = await (await fetch(`http://127.0.0.1:${none.cfg.port}/api/studio/terminal/herdr`)).json();

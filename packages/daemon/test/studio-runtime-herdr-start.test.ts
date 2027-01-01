@@ -99,7 +99,7 @@ it("asked again while Herdr is still coming up (a retry, a second viewer): one s
 it("a Herdr binary that changed since Studio started isn't run", async () => {
   const s = await studio({ digest: "0".repeat(64) });
   const r = await s.runtime.herdr.start();
-  expect(r).toMatchObject({ ok: false, code: "herdr_changed" });
+  expect(r).toEqual({ ok: false, code: "herdr_changed", why: "Studio could not use the Herdr binary it found when it started. Check your Herdr installation, then restart Studio." });
   await delay(500);
   expect(await s.herdrRuns()).toEqual([]);
 }, 30_000);

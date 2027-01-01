@@ -28,7 +28,7 @@ describe("the Herdr server route", () => {
     const r = await post(a);
     expect(r.status).toBe(200); expect(await r.json()).toEqual({ ok: true, started: true });
     expect(calls).toBe(1);
-    const changed = await post(app({ state: () => ({ available: true, running: false }), start: async () => ({ ok: false, code: "herdr_changed", why: "Herdr changed on this computer since Studio started, so Studio didn't start it. Start it with herdr." }) }));
+    const changed = await post(app({ state: () => ({ available: true, running: false }), start: async () => ({ ok: false, code: "herdr_changed", why: "Studio could not use the Herdr binary it found when it started. Check your Herdr installation, then restart Studio." }) }));
     expect(changed.status).toBe(409);
     expect((await changed.json()).code).toBe("herdr_changed");
     expect((await post(app())).status).toBe(404);

@@ -395,8 +395,8 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
         if (herdrPending) return { ok: true, started: false };
         herdrPending = true;
         const bin = team.environment.STUDIO_HERDR_BIN, digest = team.environment.STUDIO_HERDR_SHA256;
-        // The same Herdr the team plan found and checked: a binary that changed since isn't run.
-        if (!bin || !digest || (await sha256(bin).catch(() => "")) !== digest) { herdrPending = false; return { ok: false, code: "herdr_changed", why: "Herdr changed on this computer since Studio started, so Studio didn't start it. Start it with herdr." }; }
+        // The same Herdr the team plan found and checked: one that changed since, or can't be read, isn't run (Root's words for it).
+        if (!bin || !digest || (await sha256(bin).catch(() => "")) !== digest) { herdrPending = false; return { ok: false, code: "herdr_changed", why: "Studio could not use the Herdr binary it found when it started. Check your Herdr installation, then restart Studio." }; }
         try {
           // Herdr's own server, on its own: it outlives Studio and Core, as if the person had started it.
           const child = spawn(bin, ["server"], { env: herdrServerEnv(options.environment, team.herdrSocket), cwd: options.environment.HOME || undefined, detached: true, stdio: "ignore" });
