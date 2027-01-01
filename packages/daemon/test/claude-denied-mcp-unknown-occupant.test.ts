@@ -35,7 +35,8 @@ describe("a kept pane's relaunch when the occupant generation is unknown", () =>
     const restore = Object.assign(Object.create(RestoreOrchestrator.prototype), { tmuxAdapter: {}, sessionRegistry: sessions,
       appliedLaunchStore: new AppliedLaunchObservationStore(db), readExecutablePaths: async () => new Map(),
       readProcessLaunch: async () => null });
-    const continuation = await restore.claudeContinuationExecutable("%1", true, undefined, node.id);
+    const continuation = await restore.claudeContinuationExecutable("%1", true, true, undefined, node.id);
+    expect(continuation?.launch?.args).toEqual(running);
     const sent = resumedClaudeArguments(continuation.launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], undefined, null);
     expect(sent.includes(running[1]!)).toBe(unknown);
     db.close();
