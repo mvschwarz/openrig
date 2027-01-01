@@ -26,3 +26,8 @@ test('the id is read the way Core reads it',()=>{
   assert.equal(metadataId(`${head}scope:\n  id: nested\n`,PROJECT),null,'only the top level');
   assert.equal(metadataId('schema: openrig.mission/v0alpha1\nid: m1\n','openrig.mission/v0alpha1'),null,'other records keep metadata.id');
 });
+
+test('an id written with a YAML tag, anchor or escape is read as the value Core reads',()=>{
+  for(const id of ['!!str garden','&identity garden','"gar\\u0064en"','&identity !!str "garden"'])
+    assert.equal(metadataId(`${head}id: ${id}\nmetadata:\n  id: garden\n`,PROJECT),'garden',id);
+});

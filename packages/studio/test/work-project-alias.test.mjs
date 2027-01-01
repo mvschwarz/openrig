@@ -84,3 +84,31 @@ test("a row two reads both answer keeps its newest copy, whichever read holds it
     assert.deepEqual(body.map((r) => [r.state, r.tsUpdated]), [["done", newer.tsUpdated]]);
   }
 });
+
+const aliasOldToSite = async () => new Map([["old", "site"]]);
+
+test("another machine's queue reads are left as recorded: this machine's aliases aren't that machine's", async () => {
+  const asked = [], remote = { qitemId: "qitem-1", tags: ["project:old"] };
+  const read = foldingAliases(async (u) => { asked.push(u); return { status: 200, body: [remote] }; }, aliasOldToSite);
+  for (const url of ["/api/queue/list?tag=project%3Aold&host=m1", "/api/queue/list?tag=project%3Asite&host=m1"]) {
+    asked.length = 0;
+    const { body } = await read(url);
+    assert.deepEqual(body, [remote], url);
+    assert.deepEqual(asked, [url]);
+  }
+});
+
+test("a workstream that covers the tag a row was written with still holds it", async () => {
+  const { streamsOf, factsOf } = await import("../server/places/lib/workstreams.mjs");
+  const read = foldingAliases(async () => ({ status: 200, body: [{ qitemId: "qitem-1", tags: ["project:old"] }] }), aliasOldToSite);
+  const [held] = (await read("/api/queue/list")).body;
+  for (const tag of ["project:old", "project:site"])
+    assert.equal(streamsOf(factsOf(held), [{ id: "plot", tags: [tag] }]).workstream, "plot", tag);
+});
+
+test("a folder that records the asked-for name keeps it, though this machine's Core calls it another project's alias", async () => {
+  const { get } = setup({ rows: [row("qitem-1", "example.com", "2026-01-02T00:00:00Z")], projects: [{ id: "elsewhere", aliases: ["site"] }] });
+  const plan = await get("/plan", "project=site&mission=launch");
+  assert.equal(plan.ok, true, plan.why);
+  assert.equal(plan.mission.project, "site");
+});

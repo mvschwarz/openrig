@@ -14,7 +14,8 @@ const TAG = "project:";
 function asRecorded(row, map) {
   if (!Array.isArray(row?.tags)) return row;
   const tags = row.tags.map((t) => (typeof t === "string" && t.startsWith(TAG) && map.has(t.slice(TAG.length)) ? TAG + map.get(t.slice(TAG.length)) : t));
-  return tags.some((t, i) => t !== row.tags[i]) ? { ...row, tags: [...new Set(tags)] } : row;
+  // The tags as written ride along: a workstream may cover the alias tag itself.
+  return tags.some((t, i) => t !== row.tags[i]) ? { ...row, tags: [...new Set(tags)], tagsAsWritten: row.tags } : row;
 }
 
 /** The daemon reader, with queue reads folded by alias. `aliases` answers the current map.
@@ -22,6 +23,8 @@ function asRecorded(row, map) {
 export function foldingAliases(daemon, aliases) {
   const read = async (/** @type {string} */ path, /** @type {any[]} */ ...rest) => {
     if (!path.startsWith("/api/queue/")) return daemon(path, ...rest);
+    // Another machine's rows (?host=): these aliases are this machine's, so that read is left as recorded.
+    if (new URL(path, "http://core").searchParams.has("host")) return daemon(path, ...rest);
     const map = await aliases();
     if (!map.size) return daemon(path, ...rest);
     const url = new URL(path, "http://core"), asked = url.searchParams.getAll("tag");

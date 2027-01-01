@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { handle, forgetMachineRoots, expireMachineRoots, workRoots, unreadMachines, forgetKeptRows, PAGE, _forgetMissions, setMissionsWait } from "../server/places/work.mjs";
+import { handle, forgetMachineRoots, expireMachineRoots, workRoots, unreadMachines, forgetKeptRows, forgetCatalog, PAGE, _forgetMissions, setMissionsWait } from "../server/places/work.mjs";
 import hostfs, { machineBase, machinePathOf, setMachineReads, expireReads, machineDown, setReadMs, HUNG_MS, forgetReads, PER_MACHINE, throttle, keptTexts, TEXT_KEEP_MAX } from "../server/places/lib/hostfs.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 
@@ -639,4 +639,17 @@ test("a kept text is bounded: a file over TEXT_KEEP_MAX is read again every time
     assert.equal(reads("SMALL.md"), 1, "small and unchanged: read once");
     assert.deepEqual(keptTexts(), { n: 1, bytes: small.length });
   } finally { setMachineReads(null); forgetReads(); }
+});
+
+test("a paired machine's project keeps its id though this machine's Core calls that id another project's alias", async () => {
+  forgetCatalog();   // earlier tests leave an empty catalog read
+  const { daemon } = core();
+  const aliasing = async (/** @type {string} */ u) => u.startsWith("/api/scopes/projects") && !/[?&]host=/.test(u)
+    ? { status: 200, body: { projects: [{ id: "site", aliases: ["ops"] }] } } : daemon(u);
+  const cfg = { daemon: "http://invented", dataDir: data(), daemonId: "fleet-alias", roots: {} };
+  for (const name of ["ops@station-b", "ops"]) {
+    const ms = await get(cfg, aliasing, "/plan", `project=${name}&missions=1`);
+    assert.equal(ms.ok, true, `${name}: ${ms.why}`); assert.equal(ms.title, "Shop Ops", name);
+  }
+  forgetCatalog();
 });

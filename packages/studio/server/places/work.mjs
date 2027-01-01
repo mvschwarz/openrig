@@ -125,7 +125,10 @@ function metadataId(text, schema) {
     const value = own[0]?.slice(3).replace(/(^|\s)#.*$/, "").trim();
     // An empty or null value is no id to Core (`id ?? metadata.id`), so metadata's is read below.
     if (value && !/^(null|Null|NULL|~)$/.test(value)) {
-      const id = value.replace(/^(["'])(.*)\1$/, "$2");
+      // A YAML tag or anchor before the value, and a double-quoted escape, are not part of the id Core reads.
+      let id = value.replace(/^(?:(?:!!str|&[^\s]+)\s+)+/, "");
+      if (/^".*"$/.test(id)) { try { id = JSON.parse(id); } catch { return null; } }
+      else id = id.replace(/^'(.*)'$/, "$1");
       return DIR.test(id) ? id : null;
     }
   }
@@ -1247,6 +1250,12 @@ export async function servedMissions(key, read, now = Date.now(), { join = false
 }
 /** Tests: forget the served missions. */
 export const _forgetMissions = () => missionsServed.clear();
+/** Whether some project folder under these roots records `id` as its own. */
+async function anyFolderRecords(roots, id) {
+  for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base))
+    if (metadataId((await readText(roots, nodePath.join(d, "project.yaml"))).text, "openrig.project/v0alpha1") === id) return true;
+  return false;
+}
 /** A project's missions from its OWN folder, so a planned mission with no work
  *  items is reachable. The project is found only by its recorded project.yaml metadata.id; each mission is read as its map would be. */
 async function projectMissions(c, daemon, roots, project) {
@@ -1618,16 +1627,18 @@ export async function handle(req, res, args) {
   // that machine's copy. A duplicate inside one machine still says it's in more than one folder. The key rides every link the pages
   // already build from their project, so nothing else carries the machine.
   const asked = url.searchParams.get("project") ?? "", at = asked.lastIndexOf("@");
-  if (at > 0 && !Object.keys(cfg?.roots ?? {}).length && HOST_ID.test(asked.slice(at + 1))) {
+  const onOneMachine = at > 0 && !Object.keys(cfg?.roots ?? {}).length && HOST_ID.test(asked.slice(at + 1));
+  if (onOneMachine) {
     const pre = `m:${asked.slice(at + 1)}:`;
     roots = Object.fromEntries(Object.entries(roots ?? {}).filter(([k]) => k.startsWith(pre)));
     url.searchParams.set("project", asked.slice(0, at));
   }
-  // A link that names a project by its alias is that project's.
-  if (url.searchParams.get("project")) {
+  // A link that names a project by its alias is that project's. Not one that names a paired machine's copy, and not a name a folder
+  // here records: that folder's project is asked for, whatever this machine's Core calls an alias.
+  if (!onOneMachine && url.searchParams.get("project")) {
     await readCatalog(core);
-    const id = aliasMap(catalogEntries()).get(url.searchParams.get("project") ?? "");
-    if (id) url.searchParams.set("project", id);
+    const name = url.searchParams.get("project") ?? "", id = aliasMap(catalogEntries()).get(name);
+    if (id && !(await anyFolderRecords(roots, name))) url.searchParams.set("project", id);
   }
   const [kind, ...rest] = path.replace(/^\/+/, "").split("/").map((s) => { try { return decodeURIComponent(s); } catch { return "\u0000"; } });
   const arg = rest.join("/");
