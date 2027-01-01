@@ -82,8 +82,8 @@ const LEAVE_CHARS = new Map([["\x04", "Ctrl-D"], ["\x1a", "Ctrl-Z"], ["\x1c", "C
 const LEAVE_LINES = ["/exit", "/quit"];
 /**
  * The leave command a line would run at Enter, or null: the whole line is /exit or /quit, nothing else. A message that starts with one
- * ("/exit is broken, look at…", "/e see above", "/q about the build") is a person's words and goes. Claude Code's slash menu can still
- * complete a bare prefix ("/exi" + Enter) to /exit; that's left to the harness rather than refusing the person's line.
+ * ("/exit is broken, look at…", "/e see above", "/q about the build") is a person's words and goes. A bare prefix ("/exi") goes too,
+ * except where Claude Code's slash menu has /exit or /quit highlighted under the box: Enter runs that row, so it's refused (menuPick).
  */
 export function leaveCommand(text: string): string | null {
   // Spelled any case, or with a full-width slash, it's the same command to a person (and maybe to a harness).
@@ -132,8 +132,15 @@ function promptRowText(screen: string | null): string | null {
  *  over what was typed ("/exi"). null when no menu row is highlighted. */
 function menuPick(screen: string | null): string | null {
   if (!screen) return null;
-  // Its rows sit indented under the box; the prompt row ("❯ /exi") starts at the margin, so it's never taken for one.
-  for (const l of screen.replace(/\s+$/, "").split("\n").slice(-20)) {
+  // Its rows sit indented under the current box, below its prompt row ("❯ /exi", at the margin, so it's never taken for one). Only that
+  // region counts: an indented "❯ /exit" in the agent's output above the box (an answer quoting the menu) isn't a live menu.
+  const lines = screen.replace(/\s+$/, "").split("\n");
+  // The box's prompt row is the last one at the margin (the menu's own rows are indented, so findComposerInputLineIndex, which trims, would
+  // take the highlighted one for it).
+  let input = -1;
+  for (let i = lines.length - 1; i >= 0; i--) if (/^[❯›](\s|$)/.test(lines[i]!)) { input = i; break; }
+  if (input < 0) return null;
+  for (const l of lines.slice(input + 1, input + 21)) {
     const m = /^\s{2,}❯\s+(\/\S+)/.exec(l);
     if (m) return m[1]!;
   }
@@ -265,13 +272,16 @@ export class TalkGate {
   /**
    * After a refusal at Enter (decision.clear): remove the refused line from the agent's input, and only that line, and only one typed here.
    * A line read from the input (a reconnect, history, another viewer, shell mode) is never cleared: it's left as it is and said ("changed",
-   * untyped). The input is read whole with Core's composer reader (a prompt row alone isn't the whole input) before every key sent:
+   * untyped). The input is read whole with Core's composer reader (a prompt row alone isn't the whole input) before the next key batch:
    * unreadable, nothing more is sent ("unread"); holding anything but what's left of the refused line (another viewer's new draft, text typed
    * outside Talk), it's left as it is ("changed"). Each round: End then Ctrl-U (Ctrl-U deletes only to the cursor's left), then Backspace
    * (it joins a draft's line before, or leaves an empty shell mode), at most four rounds. Cleared only when the reader reads it empty and the
-   * screen shows no shell mode. send: the keys to the pane, past Talk. settleMs: the pane's redraw after each send.
+   * screen shows no shell mode. "What's left" is exact: the refused line with whole lines taken from its end, never a prefix of it.
+   * send: the keys to the pane, past Talk, with `stillOurs`, the check that the input still holds exactly what's being removed; its caller
+   * runs that check in the key's own slot of the pane's input queue and returns false when it said no (nothing written). settleMs: the
+   * pane's redraw after each send.
    */
-  async clear(send: (keys: string[]) => Promise<void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<TalkClear> {
+  async clear(send: (keys: string[], stillOurs?: () => Promise<boolean>) => Promise<boolean | void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<TalkClear> {
     const refused = this.refused?.trim() ?? null, typedHere = !this.refusedFromInput;
     this.refused = null; this.refusedFromInput = false; this.held = false;
     const settle = () => (settleMs > 0 ? new Promise<void>((r) => setTimeout(r, settleMs)) : Promise.resolve());
@@ -287,7 +297,27 @@ export class TalkGate {
       if (r === null || !screen) return { is: "unread" };
       const t = r.text.trim();
       if (t === "") return composerShellMode(screen) ? { is: "part" } : { is: "empty" };
-      return refused !== null && refused.startsWith(t) ? { is: "part" } : { is: "changed", text: t };
+      // Only what the keys sent so far can have left: the refused line with whole lines taken from its end (End then Ctrl-U takes the
+      // last line; Backspace the break before it, and Claude Code's "\\" continuation with it). Any other text, a prefix included, isn't
+      // Talk's.
+      const at = stages.findIndex((stage, i) => i >= stage0 && (t === stage || t === stage.replace(/\\$/, "")));
+      if (at < 0) return { is: "changed", text: t };
+      stage0 = at;
+      return { is: "part" };
+    };
+    // The refused line as cleanup removes it, whole line by whole line from its end: stages[0] is the whole line, the last is empty.
+    const lines = refused === null ? [] : refused.split("\n");
+    const stages = lines.map((_, i) => lines.slice(0, lines.length - i).join("\n").trim()).concat([""]);
+    let stage0 = 0;
+    // Each key is sent only while the input still holds exactly what cleanup is removing: checked in the same slot of the pane's input
+    // queue as the key (send's caller runs it there), so another viewer's edit that lands between this read and the key is seen, and the
+    // key isn't sent. The check holds no one's typing: an edit queued meanwhile waits only for this one key, as any write waits.
+    const stillOurs = async (): Promise<boolean> => {
+      const r = await this.composerRead();
+      if (r === null) return false;
+      const t = r.text.trim();
+      const stage = stages[stage0] ?? "";
+      return t === stage || t === stage.replace(/\\$/, "");
     };
     const first = now === "" ? await look() : refused !== null && now === refused ? { is: "part" as const } : { is: "changed" as const, text: now };
     if (first.is === "empty") { this.line = ""; return { cleared: true, text: refused ?? "" }; }
@@ -295,7 +325,14 @@ export class TalkGate {
     if (first.is === "changed" || !typedHere) { this.line = null; return { cleared: false, left: "changed", text: first.is === "changed" ? first.text : null, ...(typedHere ? {} : { untyped: true as const }) }; }
     for (let round = 0; round < 4; round++) {
       for (const keys of [["C-e", "C-u"], ["BSpace"]]) {
-        await send(keys); await settle();
+        // Not sent: the input no longer held what cleanup is removing at the key's turn. Read it to say what's there.
+        if (await send(keys, stillOurs) === false) {
+          const at = await look();
+          this.line = null;
+          if (at.is === "empty") return { cleared: true, text: refused ?? "" };
+          return at.is === "changed" ? { cleared: false, left: "changed", text: at.text } : { cleared: false, left: "unread", text: refused };
+        }
+        await settle();
         // Read again before anything else is sent: a person may have typed meanwhile, and their words are never taken for Talk's line.
         const at = await look();
         if (at.is === "empty") { this.line = ""; return { cleared: true, text: refused ?? "" }; }

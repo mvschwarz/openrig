@@ -364,7 +364,15 @@ export class TerminalSessionBroker {
   /** Forward client input to tmux, serialized so rapid input keeps order (FR-3). On native Windows a failed text
    *  cancels the input queued behind it: `generation`, taken when the input was queued, is older than its failure. */
   async input(msg: TerminalInputMessage, generation = this.failedTexts): Promise<void> {
-    if (this.torndown) return;
+    await this.inputIf(msg, null, generation);
+  }
+
+  /** input(), sent only when `check` still says yes in the input's own queue slot: nothing else queued on this pane is written between the
+   *  check and the write. Talk's cleanup binds each key to the pane's input still holding the refused line this way; another viewer's
+   *  keystroke queued meanwhile waits for this one write, as it waits for any write. false: the check said no, and nothing was written. */
+  async inputIf(msg: TerminalInputMessage, check: (() => Promise<boolean>) | null, generation = this.failedTexts): Promise<boolean> {
+    if (this.torndown) return false;
+    let written = false;
     await this.enqueueInput(async () => {
       // A caller may have queued this write while an earlier input was in
       // flight. Drop it if the last subscriber detached before its turn;
@@ -373,6 +381,7 @@ export class TerminalSessionBroker {
       if (generation !== this.failedTexts) {
         throw Object.assign(new Error("Earlier terminal text failed."), { code: "terminal_input_cancelled" });
       }
+      if (check && !(await check())) return;
       const write = async () => {
         const result = msg.type === "keys"
           ? await this.tmux.sendKeys(this.sessionName, msg.keys)
@@ -382,6 +391,7 @@ export class TerminalSessionBroker {
       try {
         if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
         else await write();
+        written = true;
       } catch (error) {
         if (!this.tmux.isNativeWindows || msg.type !== "text") throw error;
         // The text may be partly in the console, where a queued Enter could run it in the pane's shell.
@@ -389,6 +399,7 @@ export class TerminalSessionBroker {
         throw Object.assign(error instanceof Error ? error : new Error("Terminal text failed."), { cancelQueued: true });
       }
     });
+    return written;
   }
 
   /**

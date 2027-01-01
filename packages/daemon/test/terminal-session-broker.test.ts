@@ -151,6 +151,27 @@ describe("TerminalSessionBroker", () => {
     expect(sendKeys).toHaveBeenCalledWith("dev@rig", ["Enter"]);
   });
 
+  // Talk's cleanup binds each key to the input still holding the refused line: inputIf runs its check and the write in one slot of the
+  // pane's input queue. Another viewer's input queued while the check runs is written after the key, never between the check and the key;
+  // a check that says no writes nothing.
+  it("inputIf checks and writes in one input slot: input queued during the check lands after the key; a no writes nothing", async () => {
+    const writes: string[] = [];
+    const sendKeys = vi.fn(async (_s: string, keys: string[]) => { writes.push(keys.join(" ")); return { ok: true as const }; });
+    const sendText = vi.fn(async (_s: string, text: string) => { writes.push(text); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys, sendText }), { pollMs: 10 }));
+    let other: Promise<void> | undefined;
+    const written = await broker.inputIf({ type: "keys", keys: ["C-e", "C-u"] }, async () => {
+      other = broker.input({ type: "text", text: "/e" });
+      await new Promise((r) => setTimeout(r, 5));
+      return true;
+    });
+    await other;
+    expect(written).toBe(true);
+    expect(writes).toEqual(["C-e C-u", "/e"]);
+    expect(await broker.inputIf({ type: "keys", keys: ["BSpace"] }, async () => false)).toBe(false);
+    expect(writes).toEqual(["C-e C-u", "/e"]);
+  });
+
   it("test 3b: serializes rapid input before calling tmux (ordering preserved)", async () => {
     const order: string[] = [];
     const sendText = vi.fn(async (_n: string, t: string) => {

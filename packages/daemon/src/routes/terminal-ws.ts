@@ -280,7 +280,8 @@ export function registerTerminalWs(
                 // Under the seat's delivery lease (SeatDeliveryGuard.exclusive, the one typed deliveries take): a delivery arriving meanwhile
                 // waits until the input is clear, never typed into it while it's cleared (its words wiped, its Enter submitting the rest).
                 const gate = talk;
-                const clearNow = () => gate.clear((keys) => target.input({ type: "keys", keys }, generation));
+                // Each key's check (the input still holds the refused line) runs in that key's own slot of the pane's input queue.
+                const clearNow = () => gate.clear((keys, stillOurs) => target.inputIf({ type: "keys", keys }, stillOurs ?? null, generation));
                 const done = await (seatLease ? seatLease(clearNow) : clearNow()).catch(() => ({ cleared: false as const, left: "unread" as const, text: null }));
                 line = `${line} ${clearLine(done)}`;
               }
