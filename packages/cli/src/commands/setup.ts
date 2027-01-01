@@ -1210,12 +1210,19 @@ function providerChoiceLines(reader: "agent" | "person" | "unknown", choices: Se
   ];
 }
 
+/** As shipped, starter has a Claude Code builder and a Codex reviewer: with one provider, the Operator adapts it. */
+function starterAdaptationLine(provider: SetupProvider): string {
+  const seat = provider === "claude" ? "reviewer" : "builder";
+  return `Then, for a first team, ask your Operator in Studio to adapt starter to ${PROVIDER_LABELS[provider]}: as shipped, starter's ${seat} `
+    + `runs on ${PROVIDER_LABELS[otherProvider(provider)]}, so rig up starter alone would stop at it.`;
+}
+
 /** The person's ending: the outcome, each item still open with its Fix (listed in full above, under "Some steps need
  *  attention"), and on a ready setup their next step, last. Each item is its first line only, so a long diagnostic can't
  *  push the installing agent's reminder out of the tail when both are printed. A run with no --providers that found only
- *  one provider ready leads with that provider's route. */
+ *  one provider ready leads with that provider's route; a setup for one provider ends with how to get a first team for it. */
 function setupClosingLines(ready: boolean, dryRun: boolean, open: Array<{ name: string; message: string; fix?: string }>,
-  route: { onlyReady?: SetupProvider; again?: string } = {}): string[] {
+  route: { onlyReady?: SetupProvider; single?: SetupProvider; again?: string } = {}): string[] {
   if (dryRun) return ["Plan only: no setup changes were made. Next: run the same command without --dry-run to apply it."];
   const firstLine = (text: string) => text.split("\n", 1)[0]!;
   const items = open.map((item) => `  ${item.name}: ${firstLine(item.fix ?? item.message)}`);
@@ -1225,7 +1232,8 @@ function setupClosingLines(ready: boolean, dryRun: boolean, open: Array<{ name: 
       + `and ${other} then reads not selected instead of failed.`, "Still to fix (details above):", ...items];
   }
   if (!ready) return ["Setup isn't complete. Still to fix (details above):", ...items];
-  return ["Setup complete.", ...(items.length ? ["Also worth fixing (details above):", ...items] : []), SETUP_PERSON_NEXT];
+  return ["Setup complete.", ...(items.length ? ["Also worth fixing (details above):", ...items] : []), SETUP_PERSON_NEXT,
+    ...(route.single ? [starterAdaptationLine(route.single)] : [])];
 }
 
 /**
@@ -1463,7 +1471,8 @@ tmux scrollback:
         const open = [...result.steps.filter(step => step.status === "fail").map(step => ({ name: step.id, message: step.message, fix: step.fixHint })),
           ...doctorAttention];
         console.log("");
-        const route = { onlyReady, ...(onlyReady ? { again: setupAgain({ ...choices, providers: [onlyReady] }, "").trimEnd() } : {}) };
+        const single = providers?.length === 1 ? providers[0] : undefined;
+        const route = { onlyReady, single, ...(onlyReady ? { again: setupAgain({ ...choices, providers: [onlyReady] }, "").trimEnd() } : {}) };
         for (const line of setupClosingLines(result.ready, opts.dryRun === true, open, route)) console.log(line);
       }
       // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
