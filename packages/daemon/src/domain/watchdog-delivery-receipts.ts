@@ -118,12 +118,16 @@ export function laterDutyDelivery(db: Database.Database, jobId: string, occurren
     .get(jobId, PREFIX, PREFIX.slice(0, -1) + ".", PREFIX + occurrenceId) as { id: string; dueAt: string | null; at: string | null } | undefined;
   return row ? { occurrenceId: row.id.slice(PREFIX.length), dueAt: row.dueAt, at: row.at } : null;
 }
+/** The outbox entries whose receipt still owes a duty report. Migration 245's partial index has this same condition, byte for
+ *  byte, which is what lets SQLite use it. A receipt that isn't valid JSON can't say what it owes, so it isn't one of them. */
+export const OWED_MISSED_DUTY_ROWS = "json_valid(guard_delivery) AND json_extract(guard_delivery,'$.watchdog.notice') IS NOT NULL";
+/** The occurrence receipts with a report still owed, oldest first. Bound to the occurrence receipts' key range. */
+export const OWED_MISSED_DUTY_REPORTS_SQL = `SELECT o.audit_pointer AS jobId, o.destination_session AS seat, o.guard_delivery AS gd, j.registered_by_session AS registeredBy
+    FROM outbox_entries o LEFT JOIN watchdog_jobs j ON j.job_id = o.audit_pointer
+    WHERE o.outbox_id >= ? AND o.outbox_id < ? AND ${OWED_MISSED_DUTY_ROWS} ORDER BY o.rowid`;
 /** Duty reports no notice has recorded yet, oldest first: their job, seat, the duty's registrant and its message. */
 export function owedMissedDutyReports(db: Database.Database): Array<{ jobId: string; seat: string; registeredBy?: string; message: string; duty: MissedDutyPhase }> {
-  // The occurrence receipts are one key range of the outbox, so this reads them, not every outbox entry.
-  const rows = db.prepare(`SELECT o.audit_pointer AS jobId, o.destination_session AS seat, o.guard_delivery AS gd, j.registered_by_session AS registeredBy
-    FROM outbox_entries o LEFT JOIN watchdog_jobs j ON j.job_id = o.audit_pointer
-    WHERE o.outbox_id >= ? AND o.outbox_id < ? AND json_extract(o.guard_delivery,'$.watchdog.notice') IS NOT NULL ORDER BY o.rowid`)
+  const rows = db.prepare(OWED_MISSED_DUTY_REPORTS_SQL)
     .all(PREFIX, PREFIX.slice(0, -1) + ".") as Array<{ jobId: string | null; seat: string; gd: string; registeredBy: string | null }>;
   return rows.flatMap((row) => {
     const receipt = JSON.parse(row.gd).watchdog as Receipt;

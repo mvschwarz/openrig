@@ -17,6 +17,10 @@ export interface StudioEnvironment {
   port?: number;
   /** Extra https origins the UI accepts as Host and Origin, each exactly `https://host[:port]`. */
   origins: string[];
+  /** The UI's preview slots (1 to 8, distinct ports from 1024 to 65535, never the UI's own), in place of the ones Core places beside the
+   *  UI port: each a port, and optionally the https origin a preview on it is reached at (a door's own name for it, through
+   *  its tunnel); without one, a slot opens at its loopback address or the owner's Serve address. */
+  previews?: Array<{ port: number; origin?: string }>;
   /** Passed into the UI's config as the UI reads them (host.mjs accountLink, machinePageOf, network). Behind a door the shell
    *  Terminal is always off (environmentFileUiConfig), so there's no setting for it. */
   account?: { url: string; workspace?: string };
@@ -24,7 +28,7 @@ export interface StudioEnvironment {
   network?: false | { module: string; binding?: string };
 }
 
-export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "account", "machinePage", "network"] as const;
+export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "previews", "account", "machinePage", "network"] as const;
 const MAX_FILE_BYTES = 64 * 1024;
 const UNSET = 'rig config set studio.environment_file ""';
 
@@ -101,6 +105,26 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
       if (!origin) throw off(`has an origin that isn't exactly https://host[:port] (${JSON.stringify(o)})`);
       if (!env.origins.includes(origin)) env.origins.push(origin);
     }
+  }
+  if (raw.previews !== undefined) {
+    // Each slot: a port, or { port, origin } with the https origin a preview on it is reached at (exactly https://host[:port]).
+    const given = raw.previews;
+    const port = (p: unknown) => Number.isInteger(p) && (p as number) >= 1024 && (p as number) <= 65535;
+    const slot = (v: unknown): { port: number; origin?: string } | null => {
+      if (port(v)) return { port: v as number };
+      if (!isObject(v) || !port(v.port)) return null;
+      if (v.origin === undefined) return { port: v.port as number };
+      const origin = httpsOrigin(v.origin);
+      return origin ? { port: v.port as number, origin } : null;
+    };
+    const slots = Array.isArray(given) ? given.map(slot) : [];
+    if (!Array.isArray(given) || given.length < 1 || given.length > 8 || slots.some((s) => s === null)) {
+      throw off("has previews that aren't a list of 1 to 8 slots, each a port from 1024 to 65535 or { port, origin } with an https origin");
+    }
+    const ports = slots.map((s) => s!.port);
+    if (new Set(ports).size !== ports.length) throw off("lists a preview port more than once");
+    if (env.port !== undefined && ports.includes(env.port)) throw off(`lists the UI's own port ${env.port} among its previews`);
+    env.previews = slots as Array<{ port: number; origin?: string }>;
   }
   if (raw.account !== undefined) {
     const a = raw.account;

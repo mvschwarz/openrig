@@ -7,8 +7,11 @@
 //   signed out       a next check: 15 min, doubling, at most 4 h
 //   billing stop     as signed out
 //
-// A hold is never open-ended: it ends at its date unless a newer report re-dates it. A running turn from the seat, or
-// Codex's "limit cleared", ends the holds its report is newer than. Anything this can't read creates nothing.
+// A hold is never open-ended: it ends at its date unless a newer report re-dates it. A turn that went on (providerRecovery:
+// a tool call, a question, a finished turn), or Codex's "limit cleared", ends the holds its report is newer than; a
+// prompt that only started a turn doesn't, so the re-check a hold's end allows meets the stop again and the backoff grows.
+// A report that comes more than the schedule's cap after the last hold ended starts the backoff again. Anything this
+// can't read creates nothing.
 //
 // Reports are read by who sent them and when, not by when they arrive, as the activity store's own reads do: a report
 // carries the occupant generation that sent it, so one from a predecessor (or one whose sender can't be told, while the
@@ -17,6 +20,7 @@
 
 import type Database from "better-sqlite3";
 import type { AgentActivity, RigEvent } from "./types.js";
+import { providerRecovery } from "./agent-activity-store.js";
 import type { ProviderHoldKind } from "./wake-decision.js";
 import type { ProviderHoldsStore } from "./wake-records.js";
 
@@ -38,11 +42,6 @@ function holdKind(activity: AgentActivity): ProviderHoldKind | null {
     case "provider_error": return "provider_error";
     default: return null;
   }
-}
-
-function clears(activity: AgentActivity): boolean {
-  return activity.state === "running"
-    || (activity.rawEvent === "Notification" && activity.rawSubtype === "usage_limit_cleared");
 }
 
 export interface ProviderHoldReconcilerDeps {
@@ -166,10 +165,11 @@ export class ProviderHoldReconciler {
     if (!Number.isFinite(observedMs)) return;
     const observedAt = new Date(Math.min(observedMs, now.getTime()));
     const seat = { nodeId: input.nodeId, generation, sessionName: input.sessionName };
-    if (clears(activity)) {
-      const running = activity.state === "running";
-      this.deps.holds.clear(input.nodeId, running ? "seat-running" : "limit-cleared", now,
-        { kind: running ? undefined : "usage_limit", observedAt, generation });
+    const recovery = providerRecovery(activity);
+    if (recovery) {
+      const any = recovery === "any";
+      this.deps.holds.clear(input.nodeId, any ? "seat-running" : "limit-cleared", now,
+        { kind: any ? undefined : "usage_limit", observedAt, generation });
       return;
     }
     const kind = holdKind(activity);
@@ -179,6 +179,7 @@ export class ProviderHoldReconciler {
     const resetMs = kind === "usage_limit" && activity.resetsAt ? Date.parse(activity.resetsAt) : NaN;
     let holdUntil: Date;
     let resetStated = false;
+    let restartChecks = false;
     if (Number.isFinite(resetMs)) {
       // A stated reset is the provider's own date: once it has passed (with the most jitter this would add), the limit
       // is over and holds nothing. Backoff is only for a limit with no usable reset.
@@ -190,7 +191,10 @@ export class ProviderHoldReconciler {
     } else {
       const schedule = kind === "usage_limit" ? UNSTATED_LIMIT : NEXT_CHECK[kind];
       // Only this occupant's checks of this kind: a predecessor's repeated errors aren't this occupant's.
-      const checks = this.deps.holds.open(seat).find((h) => h.kind === kind && h.generation === generation)?.checks ?? -1;
+      const prior = this.deps.holds.open(seat).find((h) => h.kind === kind && h.generation === generation);
+      // A stop long after the last hold ended (more than the schedule's cap) is a new episode, not a repeat.
+      restartChecks = !!prior && observedAt.getTime() - Date.parse(prior.holdUntil) > schedule.capMs;
+      const checks = prior && !restartChecks ? prior.checks : -1;
       const delay = Math.min(schedule.capMs, schedule.baseMs * 2 ** Math.max(0, checks + 1));
       holdUntil = new Date(observedAt.getTime() + delay);
       if (holdUntil.getTime() <= now.getTime()) return; // too old to hold anything now
@@ -204,6 +208,7 @@ export class ProviderHoldReconciler {
       observedAt,
       holdUntil,
       resetStated,
+      restartChecks,
     }, now);
   }
 }

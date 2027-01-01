@@ -507,13 +507,17 @@ describe("rig setup", () => {
     expect(out.indexOf("Installing agent: the person's own setup steps")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
   });
 
-  it("prints the installing agent's reminder as setup's last lines, after the router line and the permission menu", async () => {
+  it("prints the installing agent's reminder as setup's last lines, after the router line, the permission menu and the person's closing line", async () => {
     // CodeRabbit on #4123: the router line and the menu printed after the golden path, so `rig setup | tail` missed the reminder.
+    // When setup can't tell who reads (no terminal, no agent marker), the person's closing line comes just before it.
     const program = new Command();
-    program.addCommand(setupCommand(makeDeps()));
+    program.addCommand(setupCommand(makeDeps({ env: {}, isTTY: false })));
     const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "setup", "--dry-run"]));
     const out = logs.join("\n").split("\n");
-    expect(out.filter((l) => l.trim()).slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
+    const said = out.filter((l) => l.trim());
+    expect(said.slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
+    expect(said.at(-installingAgentReminderLines().length - 1))
+      .toBe("Plan only: no setup changes were made. Next: run the same command without --dry-run to apply it.");
     const at = (s: string) => out.findIndex((l) => l.includes(s));
     const reminders = out.flatMap((l, i) => (l.includes("Installing agent: the person's own setup steps") ? [i] : []));
     expect(reminders).toHaveLength(2);
