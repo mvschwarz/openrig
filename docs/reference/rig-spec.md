@@ -1624,7 +1624,7 @@ without that managed configuration, or omit the opt-out to use the managed set.
 A Claude seat's MCP servers come from several places at once: Claude Code's own configuration, its plugins, the
 claude.ai connectors of the account the seat signs in with, and any role MCP resources its profile selects
 ([One MCP declaration for a role](agent-spec.md#one-mcp-declaration-for-a-role)). OpenRig adds the role's servers at
-launch and leaves the other sources as they are. `claude_mcp: none` is the separate, all-or-nothing choice above.
+launch and leaves the other sources as they are.
 
 An app-facing connector is a different kind of server from one chosen for a seat. It's how a person's chat app reaches
 OpenRig, and it's written for that app: its instructions can tell the client to send every turn to a set recipient.
