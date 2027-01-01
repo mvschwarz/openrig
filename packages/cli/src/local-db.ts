@@ -7,22 +7,36 @@ import { getOpenRigHome } from "./openrig-compat.js";
 
 /** An explicit configured DB wins; otherwise retain the last launch's --db selection. Either is returned as written,
  *  never normalized, so a symlink followed by ".." names the file the OS opens. Another home's choice is read the same
- *  way, with that home and its own configured path passed in (resolveHomeDb). */
-export function resolveLocalDbOverride(home = getOpenRigHome(), configuredIn?: { source: string; value: unknown }): string | undefined {
+ *  way, with that home, its own configured path and its launch record's --db passed in (resolveHomeDb). */
+export function resolveLocalDbOverride(home = getOpenRigHome(), configuredIn?: { source: string; value: unknown },
+  launchDb: () => string | undefined = () => launchRecordDb(home) ?? undefined): string | undefined {
   const configured = configuredIn ?? new ConfigStore().resolveWithSource("db.path");
   if (configured.source !== "default" && typeof configured.value === "string") return configured.value;
+  // No launch record, or one that can't be read: this home uses its default, never searching other homes.
+  return launchDb();
+}
+
+/** The --db a home's last launch recorded in its daemon.json, as written: undefined when there's no daemon.json or it
+ *  records none, and null when which one it records can't be told (the file is there but can't be read or parsed, or
+ *  its db isn't a file name). */
+function launchRecordDb(home: string): string | undefined | null {
+  let state: unknown;
   try {
-    const state = JSON.parse(readFileSync(join(home, "daemon.json"), "utf8"));
-    if (typeof state?.db === "string" && state.db.length > 0) return state.db;
-  } catch { /* No launch record: use this home's default, never search other homes. */ }
-  return undefined;
+    state = JSON.parse(readFileSync(join(home, "daemon.json"), "utf8"));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? undefined : null;
+  }
+  const db = typeof state === "object" && state !== null ? (state as { db?: unknown }).db : null;
+  if (db === undefined) return undefined;
+  return typeof db === "string" && db.length > 0 ? db : null;
 }
 
 /** Another home's database, chosen as that home chooses its own (resolveLocalDbOverride): its config.json's db.path
  *  (that file, not this shell's environment), else its daemon.json's --db, else its default. Undefined when it can't be
  *  told from here: a path that isn't absolute (a relative one, which its daemon opened from whatever folder it started in,
- *  or an in-memory one), a config.json that can't be read, or either file there but not a plain file (a FIFO would block
- *  the read). */
+ *  or an in-memory one), a config.json that can't be read, a daemon.json that's there but can't be read or parsed (it
+ *  may name a database elsewhere), or either file there but not a plain file (a FIFO would block the read). */
 export function resolveHomeDb(home: string): string | undefined {
   let value: unknown;
   try {
@@ -33,8 +47,10 @@ export function resolveHomeDb(home: string): string | undefined {
   } catch {
     return undefined;
   }
+  const recorded = launchRecordDb(home);
+  if (recorded === null) return undefined;
   const configured = { source: typeof value === "string" && value.length > 0 ? "file" : "default", value };
-  const selected = resolveLocalDbOverride(home, configured) ?? join(home, "openrig.sqlite");
+  const selected = resolveLocalDbOverride(home, configured, () => recorded) ?? join(home, "openrig.sqlite");
   return isAbsolute(selected) ? selected : undefined;
 }
 

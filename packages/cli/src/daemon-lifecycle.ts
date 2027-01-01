@@ -2397,8 +2397,8 @@ async function noRecordOwner(deps: LifecycleDeps, ev: { selfHostId?: string; pid
  *  home, shown by the same identity read as this home's own, and not by a PID that a stale daemon.json may still name.
  *  Each home's database is the one it chooses for itself (resolveHomeDb: its configured db.path, else its last launch's
  *  --db, else its default), opened at the path as written. None is named when two or more homes hold the id (a copied
- *  home, or a shared host.name), or when a home's database can't be told from here, since that home might be the one.
- *  Never throws: a failed read just names none. */
+ *  home, or a shared host.name), or when a home's database can't be told from here or is there but can't be read, since
+ *  that home might be the one. Never throws: a failed read just names none. */
 async function siblingHomeWithId(deps: LifecycleDeps, hostId: string): Promise<string | undefined> {
   if (!deps.listDir) return undefined;
   try {
@@ -2409,7 +2409,9 @@ async function siblingHomeWithId(deps: LifecycleDeps, hostId: string): Promise<s
     const homes = deps.listDir(parent).filter((entry) => entry.startsWith(".openrig") && entry !== path.basename(home))
       .map((entry) => ({ home: path.join(parent, entry), db: resolveHomeDb(path.join(parent, entry)) }));
     if (homes.some(({ db }) => db === undefined)) return undefined;
-    const holders = homes.filter(({ db }) => readOriginAt(db!) === hostId);
+    const ids = homes.map(({ db }) => readOriginAt(db!));
+    if (ids.includes(null)) return undefined;
+    const holders = homes.filter((_, i) => ids[i] === hostId);
     return holders.length === 1 ? holders[0]!.home : undefined;
   } catch {
     return undefined;

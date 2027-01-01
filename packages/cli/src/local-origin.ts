@@ -1,18 +1,21 @@
+import { existsSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { validateHostRegistry } from "./host-registry.js";
 import { openDbReadonlyAt, openLocalDbReadonly } from "./local-db.js";
 
 /** Read the boot-minted identity without requiring the local daemon or minting a replacement. */
 export function readLocalOrigin(): string | undefined {
-  return readOrigin(openLocalDbReadonly);
+  return readOrigin(openLocalDbReadonly, undefined);
 }
 
-/** The same identity from the database at `dbPath`, another home's: read-only, and undefined when there's none. */
-export function readOriginAt(dbPath: string): string | undefined {
-  return readOrigin(() => openDbReadonlyAt(dbPath));
+/** The same identity from the database at `dbPath`, another home's, read-only: undefined when there's no file there or
+ *  it holds none, and null when the file is there but can't be opened or queried, so whether it holds one can't be told. */
+export function readOriginAt(dbPath: string): string | undefined | null {
+  return existsSync(dbPath) ? readOrigin(() => openDbReadonlyAt(dbPath), null) : undefined;
 }
 
-function readOrigin(open: () => Database.Database): string | undefined {
+/** The identity `open`'s database holds (undefined for none), or `unread` when it can't be opened or queried. */
+function readOrigin<Unread extends undefined | null>(open: () => Database.Database, unread: Unread): string | undefined | Unread {
   let db: Database.Database | undefined;
   try {
     db = open();
@@ -22,7 +25,7 @@ function readOrigin(open: () => Database.Database): string | undefined {
     const valid = validateHostRegistry({ hosts: [{ id, transport: "ssh", target: "identity-validation" }] }, "<local-origin>");
     return valid.ok ? id : undefined;
   } catch {
-    return undefined;
+    return unread;
   } finally {
     db?.close();
   }
