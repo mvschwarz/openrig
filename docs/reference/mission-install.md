@@ -103,7 +103,8 @@ the mission file first; the slice may narrow or override mission defaults.
 The reusable component catalog is repo
 `docs/reference/product-journey-sdlc.md` and installed
 `$OPENRIG_HOME/reference/product-journey-sdlc.md`. A catalog with
-`root: repository` resolves from `git rev-parse --show-toplevel`; use the
+`root: repository` resolves from the Git root of the repository that holds the
+YAML declaring the catalog, which may not be the code checkout; use the
 `loading-addressable-markdown` skill for addressed H2/H3 sections.
 
 Before the installee claims work, require one readiness statement naming:
@@ -176,7 +177,9 @@ The layers compose from surfaces that already exist; no new mechanism is require
 
 - Pieces and contract: one `--mission` grant spans the mission and its slices —
   `rig context profile <pack-ref> --situation <fresh|handover|post-compaction> --mission <mission>`
-  composes addressed sections with per-piece provenance and content hashes. The
+  composes addressed sections with per-piece provenance and content hashes. A pack
+  that declares no `project:` or `mission:` atoms refuses `--mission` alone
+  (`slice_required`). The
   `--situation` flag is required and is a SEPARATE input from the depth profile:
   situation says which composition menu applies (fresh boot, occupant handover,
   post-compaction restore); FULL vs HIGH-ALTITUDE says how much of each layer the

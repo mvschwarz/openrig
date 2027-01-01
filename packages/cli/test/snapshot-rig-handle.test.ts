@@ -74,8 +74,10 @@ describe("snapshot rig identities", () => {
     const get = vi.spyOn(client, "get").mockResolvedValue({ status: 200, data: [] });
     expect(await snapshotRigIds(client, "gone")).toEqual({ ids: ["gone"], known: false });
     get.mockResolvedValue({ status: 503, data: {} });
-    expect(await snapshotRigIds(client, "gone")).toEqual({ ids: ["gone"], known: true });
+    expect(await snapshotRigIds(client, "gone")).toEqual({ ids: ["gone"], known: true, summaryUnreadable: "the rig list could not be read (HTTP 503)" });
+    get.mockResolvedValue({ status: 200, data: {} });
+    expect(await snapshotRigIds(client, "gone")).toEqual({ ids: ["gone"], known: true, summaryUnreadable: "the rig list could not be read (expected a list of rigs)" });
     get.mockRejectedValue(new Error("connection refused"));
-    expect(await snapshotRigIds(client, "gone")).toEqual({ ids: ["gone"], known: true });
+    expect(await snapshotRigIds(client, "gone")).toEqual({ ids: ["gone"], known: true, summaryUnreadable: "the rig list could not be read (connection refused)" });
   });
 });

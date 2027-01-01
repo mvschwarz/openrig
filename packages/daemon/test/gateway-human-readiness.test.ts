@@ -12,6 +12,7 @@ import {
   type HumanFragment,
 } from "../src/domain/gateway/human-registry.js";
 import type { SlackConnectorConfig } from "../src/domain/gateway/slack/config.js";
+import { healthHumanReadiness } from "../src/domain/health-context.js";
 
 const human: HumanFragment = {
   entityId: "founder",
@@ -75,6 +76,22 @@ describe("registered human primary-binding readiness", () => {
       ok: true,
       readiness: { state: "ready", configured: true, enabled: true, active: true, ready: true },
     });
+  });
+
+  it("names a Slack config file that isn't valid JSON instead of calling Slack not set up, in the route and in health", async () => {
+    const home = mkdtempSync(join(tmpdir(), "readiness-config-"));
+    try {
+      expect(addHumanFragment(human, home).ok).toBe(true);
+      const file = join(home, "slack-connector.json");
+      writeFileSync(file, "{ broken");
+      const reason = expect.stringContaining(`Slack config file at ${file} is malformed: `);
+      const response = await gatewayRoutes({ home }).request("/human/founder/readiness");
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, readiness: { state: "not-ready", ready: false, reason, nextAction: "rig slack status --json" } });
+      expect(await healthHumanReadiness(home, "founder@external", true)).toEqual({ ready: false, reason });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("names disabled configuration without probing the connector", async () => {

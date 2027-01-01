@@ -37,11 +37,11 @@ help.
 
 The reference documents beside this file describe the version they were installed with. GitHub's default branch can
 contain changes that haven't reached your user's version. After an upgrade, start with the short note on what changed
-in the installed version: `rig context get reference/whats-new.md`. For full release notes and known limitations, open
-`https://github.com/mvschwarz/openrig/blob/v<version>/docs/releases/v<version>.md`, using the version number from
-`rig --version` (without the commit it may show in parentheses). When that file doesn't exist, use the version's
-section of `https://github.com/mvschwarz/openrig/blob/v<version>/CHANGELOG.md`. If neither is available, say so
-rather than treating a newer command as installed.
+in the installed version: `rig context get reference/whats-new.md`. For full release notes and known issues, open
+the version's GitHub Release, `https://github.com/mvschwarz/openrig/releases/tag/v<version>`, using the version number
+from `rig --version` (without the commit it may show in parentheses). For an older version without one, use the
+version's section of `https://github.com/mvschwarz/openrig/blob/v<version>/CHANGELOG.md`. If neither is available,
+say so rather than treating a newer command as installed.
 
 ## Find your next step
 
@@ -50,10 +50,10 @@ rather than treating a newer command as installed.
 Supported platforms are macOS and Linux, and WSL2 on Windows; native Windows isn't supported. OpenRig's automated tests
 don't run on WSL2 yet; one user's [reported working setup](getting-started.md#wsl2-a-reported-working-setup) lists what
 mattered. OpenRig needs
-Node.js 22 or 24 and tmux. A Linux distribution's own Node.js can be older; check `node --version`. With npm 11 or
-later, an `npm warn install-scripts` line for `@openrig/cli` means only the postinstall Node.js and SQLite check was
-skipped; `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"` runs it. A WSL error needs its actual versions,
-commands and error text; don't assume a Windows-related pull request fixes it.
+Node.js 22 (22.14.0 or later) or 24, and tmux. A Linux distribution's own Node.js can be older; check
+`node --version`. With npm 11 or later, an `npm warn install-scripts` line for `@openrig/cli` means only the
+postinstall Node.js and SQLite check was skipped; `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"` runs it.
+A WSL error needs its actual versions, commands and error text; don't assume a Windows-related pull request fixes it.
 
 The one-command install ([getting-started](getting-started.md#install-and-sign-in)) prints its plan with
 `--dry-run` and changes nothing. When a step fails it prints `FAILED [n/4] <command or check> (exit <code>)` and

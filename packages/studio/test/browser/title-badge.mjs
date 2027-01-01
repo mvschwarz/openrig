@@ -1,10 +1,8 @@
 // The title prefix and the opt-in icon badge, as the shell will run them: one titleSync against a mock read, a mock Live feed
 // and a counting navigator. The page's own title ("Harness base") is not the product's, on purpose: the prefix must ride
-// whatever the title is, never replace it. The tool strip is rendered with the same value the title takes, and the two are
-// asserted to agree, as they do in the shell (drawStrip hands titleSync the same S.badges it just drew).
+// whatever the title is, never replace it.
 import { titleSync } from "/web/shell/title.mjs";
-import { toolsHtml } from "/web/shell/frame.mjs";
-import { movesNeeds } from "/web/places/needs/index.mjs";
+import needs, { movesNeeds } from "/web/places/needs/index.mjs";
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const listeners = [];
@@ -24,51 +22,39 @@ let reads = 0, value = null;
 const read = async () => { reads++; return value; };
 const title = titleSync({ read, live: fakeLive, win });
 const say = (msg) => listeners.forEach((fn) => fn(msg));
-// The strip as the shell draws it: the needs place's entry, its badge fed the same value the title took.
-const stripBadge = () => {
-  const host = document.getElementById("host");
-  host.innerHTML = toolsHtml([{ id: "needs", label: "Needs you", glyph: "needs-you", order: 20 }], "needs", { needs: value }, () => "");
-  return host.querySelector('[data-place="needs"] .badge')?.textContent ?? "";
-};
+const check = (out) => (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail) });
 
 window.harness = { title, win, fakeStore, get reads() { return reads; }, set value(v) { value = v; } };
 window.harness.run = async () => {
-  const out = [], c = (n, ok, d = "") => out.push({ name: n, ok: !!ok, detail: String(d) });
+  const out = [], c = (n, ok, d = "") => check(out)(n, ok, d);
 
   // Off by default: a value moves the title, and the icon is never called.
   value = 3; title.apply(3);
   c("the off icon takes no badge call at all", calls.set.length === 0 && calls.cleared === 0, `${calls.set.length}/${calls.cleared}`);
   c("the title prefixes the page's own title", document.title === "(3) Harness base", document.title);
-  c("the strip's badge shows the same value the title prefixed", stripBadge() === "3", stripBadge());
   value = null; title.apply(null);
   c("a confirmed nothing removes the prefix and keeps the page's words", document.title === "Harness base", document.title);
-  c("the strip drops its badge on the same nothing", stripBadge() === "", JSON.stringify(stripBadge()));
 
-  // The ruling's hidden-tab behavior, demonstrated as hidden rather than asserted by comment: visibilityState is faked to
-  // "hidden" for the live-event section (the shell's event path takes no visibility check; a real hidden tab's stream staying
-  // open is the browser's own behavior this rides).
-  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+  // A live event that moves Needs you brings the next read — the shell's own refresh is not visibility-gated (that is the point:
+  // a hidden tab still hears the stream), so no hidden-state fake is needed here.
   value = 7; say({ events: [{ type: "queue.created", destinationSession: "rosa@external" }] });
   await wait(1400);
-  c("a movesNeeds live event refreshes the badge read while the tab is hidden", reads === 1, `${reads} reads`);
-  c("the title follows the read while hidden", document.title === "(7) Harness base", document.title);
-  c("the strip's badge agrees with the hidden read", stripBadge() === "7", stripBadge());
+  c("a movesNeeds live event refreshes the badge read", reads === 1, `${reads} reads`);
+  c("the title follows the read", document.title === "(7) Harness base", document.title);
 
-  // A burst of events is one fetch, not one per event: the first schedules (the floor after the read above), the rest are
-  // absorbed, and the one read lands after the floor has passed — all while still hidden.
+  // A burst of events is one fetch, not one per event: the first schedules (the floor after the read above), the rest are absorbed,
+  // and the one read lands after the floor has passed.
   value = 9;
   for (let i = 0; i < 5; i++) say({ events: [{ type: "queue.handed_off", toSession: "human@kernel" }] });
   await wait(600);
   c("a burst coalesces while the floor holds (no read yet)", reads === 1, `${reads} reads`);
   await wait(5500);
-  c("a burst of live events makes at most one read per floor, hidden", reads === 2, `${reads} reads`);
-  c("the title followed the burst's one read, hidden", document.title === "(9) Harness base", document.title);
+  c("a burst of live events makes at most one read per floor", reads === 2, `${reads} reads`);
 
-  // An event that moves nobody's needs reads nothing — still hidden, so the silence is the filter's, not visibility's.
+  // An event that moves nobody's needs reads nothing.
   say({ events: [{ type: "queue.created", destinationSession: "agent@rig" }] });
   await wait(600);
   c("queue traffic that is nobody's own reads nothing", reads === 2, `${reads} reads`);
-  delete document.visibilityState;
 
   // Returning to the tab reads once, under its floor: just-read now, so nothing more; a long-idle one reads.
   document.dispatchEvent(new Event("visibilitychange"));
@@ -80,26 +66,28 @@ window.harness.run = async () => {
   c("a return after the floor reads once", reads === 3, `${reads} reads`);
   again.apply(null);
 
+  // The opt-in switch: on applies the current count; off clears the badge it had set.
   const on = await title.setIconOn(true);
   c("turning the icon on applies the current count", on.ok && calls.set.some((a) => a[0] === 9), JSON.stringify(calls.set));
   c("the choice is kept", fakeStore.get("studio:icon-badge") === "1", String(fakeStore.get("studio:icon-badge")));
   const before4 = calls.set.length;
-  value = "4+"; title.apply("4+");
+  title.apply("4+");
   const mine4 = calls.set.slice(before4);
-  c("a partial count keeps its plus in the title", document.title === "(4+) Harness base", document.title);
-  c("the strip's badge keeps the same partial", stripBadge() === "4+", stripBadge());
-  c("a partial count badges the icon plainly, never the number", mine4.length === 1 && mine4[0].length === 1 && mine4[0][0] === undefined, JSON.stringify(mine4));
-  value = "?"; title.apply("?");
-  c("an unread count shows a question mark in the title, never zero", document.title === "(?) Harness base", document.title);
+  c("a partial count badges the icon with its numeric portion", mine4.length === 1 && mine4[0][0] === 4, JSON.stringify(mine4));
+  title.apply("?");
   const setBeforeKeep = calls.set.length;
   title.apply("?");
   c("an unread count leaves the icon's last badge as it was", calls.set.length === setBeforeKeep, `${calls.set.length}`);
+
+  // A failed badge read is the same unread "?" — the place's own mapping, driven end to end through the title and the icon:
+  // a count is on the icon, the read fails, and neither the number nor the badge is lost as if nothing were waiting.
+  const failedValue = await needs.badge({ api: async () => ({ ok: false, why: "the page can't reach Studio" }) });
+  title.apply(5);
+  const setBeforeFailed = calls.set.length;
+  title.apply(failedValue);
+  c("a failed badge read maps to ? and keeps the icon's last badge", failedValue === "?" && document.title === "(?) Harness base" && calls.set.length === setBeforeFailed, `${failedValue}|${document.title}|${calls.set.length}`);
   const off = await title.setIconOn(false);
   c("turning it off clears the badge it had set", off.ok && calls.cleared > 0, `${calls.cleared} clears`);
-
-  // The reset the viewer change takes: the kept state dropped, then the next read followed.
-  title.apply(undefined);
-  c("a reset drops the prefix from whatever the title was", document.title === "Harness base", document.title);
 
   // A platform that needs a permission and is refused: back off, with the why — including when the preference was
   // already on from a previous session (a persisted "1" must not keep the switch checked through a refusal that

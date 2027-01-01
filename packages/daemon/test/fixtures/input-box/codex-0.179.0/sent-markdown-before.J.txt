@@ -1,0 +1,40 @@
+
+  >_ OpenAI Codex (v0.179.0)
+     ~\AppData\Local\OpenRig-native\demo-trio
+
+
+› ## From: orch-lead@sample-rig
+  To: dev-impl@sample-rig
+  Sent: 12-18 20:10Z
+
+  ## Reply with the word OK only.
+
+  ↩ Reply: rig send orch-lead@sample-rig "..."
+
+
+• I’ll send the requested reply through rig.
+    ▸ 2 tool calls · Ran rig list; rig whoami (exit 1)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+• Working (27s • esc to interrupt)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  GPT-6.3-Astra low · ~\AppData\Local\OpenRig-native\demo-trio · Reply OK to orch-lead
+  ← for agents · ? for shortcuts

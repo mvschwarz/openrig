@@ -683,7 +683,9 @@ export function tmuxControlExec(fallback: ArgvExecFn, options: TmuxControlOption
     }
   };
 
-  const exec = async (argvIn: string[]): Promise<string> => {
+  // A call's options (a shorter deadline, an early end) reach the spawned client that runs it; a call routed to the
+  // control client is bounded by its reply timeout instead.
+  const exec = async (argvIn: string[], options?: Parameters<ArgvExecFn>[1]): Promise<string> => {
     const [bin, ...argsIn] = argvIn;
     // Only the leading global server pair is a selection: capture-pane's own -S is a scrollback bound.
     // A different server (or any other global flags) belongs to a spawned client, unchanged.
@@ -698,7 +700,7 @@ export function tmuxControlExec(fallback: ArgvExecFn, options: TmuxControlOption
     if (loadable) {
       // With a buffer hook set, the load stays spawned: as set-buffer it would run the other hook (#2636 review).
       const c = await connected();
-      if (!c || await bufferHooked(c)) return fallback(argvIn);
+      if (!c || await bufferHooked(c)) return fallback(argvIn, options);
     }
     const asSet = loadable ? await bufferLoadAsSet(loadArgs, readBufferFile) : null;
     const args = asSet ?? argsIn.slice(prefix.length);
@@ -715,7 +717,7 @@ export function tmuxControlExec(fallback: ArgvExecFn, options: TmuxControlOption
     const argv = marked ? [bin, ...prefix, ...commandArgs] : argvIn;
     const own = (text: string): string => marked ? withoutOwnRows(text, tag) : text;
     const target = routable ? await connected() : null;
-    if (!target) return own(await fallback(argv));
+    if (!target) return own(await fallback(argv, options));
     target.users++;
     try {
       const commands = commandsOf(commandArgs);
@@ -731,7 +733,7 @@ export function tmuxControlExec(fallback: ArgvExecFn, options: TmuxControlOption
           // so the call fails, and the commands before this one are not run again.
           const written = commands.slice(0, err === NOT_WRITTEN ? index : index + 1);
           if (written.some((c) => !READS.has(c[0]!))) throw await failedWrite(command, err as Error);
-          return own(await fallback(argv));
+          return own(await fallback(argv, options));
         }
         const output = reply.lines.length > 0 ? `${reply.lines.join("\n")}\n` : "";
         const text = LISTINGS.has(command[0]!) ? own(output) : output;

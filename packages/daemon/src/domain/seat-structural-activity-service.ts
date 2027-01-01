@@ -5,8 +5,11 @@ import { communityHarnessOf } from "./built-in-runtimes.js";
 import { detectCodexLimitBanner, type CodexLimitBanner } from "./provider/codex-limit-banner.js";
 import { IDLE_FULL_CAPTURE_MS, windowSnapshot } from "./transcript-rotation.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
+import { codexBoxTop } from "./codex-pane-patterns.js";
 import { looksLikeCodexHookReviewPrompt } from "./native-resume-probe.js";
+import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import { currentCodexCommandApproval } from "./codex-command-approval.js";
+import { codexEmptyBoxPromptRow } from "./session-transport.js";
 
 /** A cached STRUCTURAL pane observation: the classifyPaneActivity verdict plus WHEN the pane was read
  *  as motion. observedAt is a LIVENESS timestamp (last time we saw the pane), NOT a hook-arrival age —
@@ -55,7 +58,7 @@ export function codexIdleEvidence(content: string, sessionName?: string): boolea
   const lines = content.split("\n").map((row) => row.trimEnd());
   let composer = -1;
   for (let i = lines.length - 1; i >= 0; i--) if (/^›(?:\s|$)/.test(lines[i]!)) { composer = i; break; }
-  let row = composer - 1;
+  let row = codexBoxTop(lines, composer) - 1;
   while (row >= 0 && lines[row]!.trim() === "") row--;
   // A notice cell wraps onto two-space-indented continuation rows; its first row leads with the marker.
   while (row >= 0 && /^ {2}\S/.test(lines[row]!)) row--;
@@ -170,11 +173,20 @@ export class SeatStructuralActivityService {
       return null;
     }
     // A community seat's screen is read as its runtime's, as `rig send` reads it, so an answered dialog in its scrollback
-    // is history here too. Only Codex's hook-review menu and command approval change the built-in structural classification.
-    const c = communityHarnessPaneActivity(classifyPaneActivity(content,
-      communityHarness ? { runtime: communityHarness }
-        : runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null)
-          ? { runtime } : {}), communityHarness, content);
+    // is history here too. Only Codex's hook-review menu and command approval change the built-in structural classification,
+    // and Claude's MCP approval prompt on a Codex, Pi or OMP seat, which is that agent's output, as `rig send` reads it.
+    // Otherwise the seat's known runtime goes as seatRuntime, which only Claude-only readings (its held message) consult.
+    const runtimeRead = communityHarness ? { runtime: communityHarness }
+      : (runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null))
+        || ((runtime === "codex" || runtime === "pi" || runtime === "omp" || runtime === "omp-tui") && currentClaudeMcpMenu(content) !== null)
+        ? { runtime } : null;
+    let read = classifyPaneActivity(content, runtimeRead ?? { seatRuntime: runtime });
+    // An empty Codex input box is read as `rig send` reads it too, so a tall footer can't hide it, unless the plain read
+    // finds a question: Codex's read doesn't count a numbered menu drawn above the box as one.
+    if (!runtimeRead && runtime === "codex" && read.state !== "attention" && codexEmptyBoxPromptRow(content) !== undefined) {
+      read = classifyPaneActivity(content, { runtime });
+    }
+    const c = communityHarnessPaneActivity(read, communityHarness, content);
     // Redraws from an unrecorded Codex layout cannot establish work or completed idle.
     // Keep positive work and attention visible; native hooks are resolved separately by the activity fold.
     const unrecognizedVersion = runtime === "codex" && c.state !== "attention" && c.state !== "agent_active" && namesAnotherClientVersion(content, "codex");
@@ -310,7 +322,11 @@ export class SeatStructuralActivityService {
     if (this.timer) return; // idempotent
     this.pollDb = db;
     this.pollIntervalMs = intervalMs;
-    this.timer = setInterval(() => { void this.pollAllRunningTmuxSeats(db); }, intervalMs);
+    this.timer = setInterval(() => {
+      void this.pollAllRunningTmuxSeats(db).catch((error) => {
+        console.error("[seat-structural-activity] poll failed", error);
+      });
+    }, intervalMs);
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();
     }

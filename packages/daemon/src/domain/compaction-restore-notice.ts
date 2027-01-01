@@ -2,13 +2,16 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type Database from "better-sqlite3";
-import { COMPACTION_RECORD_FILE, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
+import { COMPACTION_RECORD_FILE, formatPendingDuration, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeSettled, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
 import type { EventBus } from "./event-bus.js";
-import type { QueueItem, QueueRepository } from "./queue-repository.js";
+import { isBlockerLive, REOPEN_GUARDED_STATES, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { defaultResolveOrchestrator } from "./queue-owner.js";
+import { resolveEscalationOwner } from "./escalation-owner.js";
+import { isBoundTerminalSeat } from "./terminal-seat.js";
 import { describeDefaultReceiver, resolveDefaultReceiver } from "./default-receiver.js";
 import { WorkflowHumanDestinationError, workflowHumanDestination } from "./workflow-human-destination.js";
 import { physicalSessionName } from "./session-registry.js";
+import { isHumanSeatSessionRef } from "./session-name.js";
 import { resolveRegisteredHumanAddress } from "./gateway/human-registry.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 
@@ -48,6 +51,8 @@ function recoveryRecipient(db: Database.Database, queue: QueueRepository, sessio
     const humans = queue.humanRegistry();
     if (humans.ok && resolveRegisteredHumanAddress(candidate, humans.entities))
       return `${candidate}, the receiving address, resolves to a registered person rather than an independent agent`;
+    if (isBoundTerminalSeat(db, candidate))
+      return `${candidate}, the receiving address, is a bound terminal seat rather than an agent that can act on it`;
     if (!queue.acceptsDestination(candidate)) return `${candidate} cannot hold this notice in its destination rig`;
     return null;
   };
@@ -70,10 +75,38 @@ function recoveryRecipient(db: Database.Database, queue: QueueRepository, sessio
     const receiver = resolveDefaultReceiver(db, () => parent);
     return { session: parent, kind: "agent", note: `Recovery owner: delegating parent ${parent}; recorded state ${receiver.state}${receiver.recorded && receiver.recorded !== receiver.state ? ` (${receiver.recorded})` : ""}. Notices may wait; ownership does not establish delivery or pickup.` };
   }
+  // A declared escalates_to edge can cross rigs where delegates_to cannot. Honor it like the stuck-sweep and
+  // parked-owner paths before falling through to the person. The opt-in lets a single declared parent that this
+  // capability filter rejected also yield to the escalation leg; every other outcome keeps the existing route.
+  let escalationDetail = "";
+  try {
+    const escalation = resolveEscalationOwner(db, session,
+      (candidate) => queue.acceptsDestination(candidate),
+      { escalateAfterRejectedParent: true });
+    if (escalation.owner && escalation.outcome === "routed" && capable(escalation.owner)) {
+      return { session: escalation.owner, kind: "agent",
+        note: `Recovery owner: ${escalation.reason}. Notices may wait; ownership does not establish delivery or pickup.` };
+    }
+    if (escalation.outcome === "routed" && escalation.owner) {
+      // The routed owner was rejected by capable(); its precise reason is already in `reasons`.
+      escalationDetail = `the escalated owner ${escalation.owner} could not take the notice`;
+    } else if (escalation.reason.startsWith("escalates_to")) {
+      // Only a declared escalates_to leg's failure is escalation detail. A multi-delegates ambiguity reason is a
+      // pre-existing parent condition and must not alter the note when no escalates_to edge exists.
+      escalationDetail = escalation.reason.replace(/; existing fallback retained$/, "");
+    }
+  } catch (error) {
+    // why: a topology or human-registry read failure here must not bypass the established person route.
+    console.warn("[compaction] escalation owner resolution failed; using the person route", {
+      session, error: error instanceof Error ? error.message : String(error),
+    });
+    escalationDetail = "escalation owner lookup failed and was skipped";
+  }
   let person: string;
   try { person = workflowHumanDestination(); }
   catch (error) {
     reasons.push(`The registered person could not be resolved: ${error instanceof Error ? error.message : String(error)}`);
+    if (escalationDetail) reasons.push(escalationDetail);
     let receiver = resolveDefaultReceiver(db);
     if (receiver.session && !capable(receiver.session)) {
       const first = receiver.session;
@@ -86,8 +119,12 @@ function recoveryRecipient(db: Database.Database, queue: QueueRepository, sessio
       note: `No capable recovery recipient could be established: ${reasons.join("; ")}. This notice stays addressed to ${unableAgent} only so it remains visible. That is not acceptance: nobody able to act on it has been reached.` };
     throw error;
   }
+  const parentClause = parentUnable()
+    ? `The delegating parent ${parent} can't act now`
+    : "No eligible independent delegating parent could be resolved";
+  const escalationClause = escalationDetail ? `; ${escalationDetail}` : "";
   return { session: person, kind: "human",
-    note: `${reasons.length ? `${reasons.join("; ")}. ` : ""}${parentUnable() ? `The delegating parent ${parent} can't act now` : "No eligible independent delegating parent could be resolved"}, so this notice goes to the registered person.` };
+    note: `${reasons.length ? `${reasons.join("; ")}. ` : ""}${parentClause}${escalationClause}, so this notice goes to the registered person.` };
 }
 
 /** The newest restore map under the seat's preparation folder that ends with its own attempt's completion marker (from
@@ -111,59 +148,147 @@ export function newestCompleteMap(attemptMapPath: string, sessionName: string): 
   return newest && { mapPath: newest.mapPath, attemptId: newest.attemptId, writtenAt: newest.writtenAt };
 }
 
-/** One existing diagnostic queue item per compaction attempt, also across restarts. */
+const RESTORE_THRESHOLD_TAG = "restore-threshold";
+
+/** One existing diagnostic queue item per compaction attempt, also across restarts.
+ *  An early busy-stage threshold notice uses its own item (`qitem-compaction-restore-threshold-<attemptId>`) when no
+ *  delivery-failure item exists yet, so closing that early warning cannot suppress a later real delivery failure. */
 export async function reportRestoreDeliveryFailure(db: Database.Database, queue: QueueRepository, failure: RestoreDeliveryFailure, options?: { completed?: boolean; unable?: RecoveryInability }): Promise<void> {
   const { sessionName, attemptId, lastDelivery } = failure;
-  const qitemId = `qitem-compaction-restore-${attemptId}`;
+  const failureId = `qitem-compaction-restore-${attemptId}`;
+  const thresholdId = `qitem-compaction-restore-threshold-${attemptId}`;
   const reason = [lastDelivery.reason, lastDelivery.activity?.reason, lastDelivery.errorClass].filter(Boolean).join("; ");
-  const summary = `Managed restore for ${sessionName}: ${lastDelivery.stage} ${lastDelivery.ok ? "delivered over an unreadable pane" : `undeliverable (${reason})`}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`;
+  const delivered = lastDelivery.ok && lastDelivery.outcome !== "retained";
+  const awaitingFallback = lastDelivery.reason === "target_activity_unknown" && !lastDelivery.unknownAllowed;
+  const escalatedFailure = !delivered && lastDelivery.failures >= 2 && !awaitingFallback;
+  const rawThreshold = !delivered ? failure.pendingOverThreshold : undefined;
+  const existingFailure = queue.getById(failureId);
+  const existingThreshold = queue.getById(thresholdId);
+
+  if (options?.completed && delivered && lastDelivery.stage === "compliance_prompt") {
+    const caveat = lastDelivery.reason === "delivered_over_unreadable_pane" ? " over an unreadable pane"
+      : lastDelivery.reason === "delivered_over_unreadable_input_box" ? " over an unreadable input box" : "";
+    const completed = `Managed restore for ${sessionName}: ${lastDelivery.stage} delivered at ${lastDelivery.at}${caveat}; current restore sequence delivered`;
+    for (const item of [existingFailure, existingThreshold]) {
+      if (!item || !OPEN_NOTICE_STATES.includes(item.state)) continue;
+      const note = `${completed}. This records delivery, not proof the seat read it. A late compaction report can owe another sequence for this attempt. Previous notice: ${item.summary ?? "restore delivery was owed"}`;
+      queue.update({ qitemId: item.qitemId, actorSession: "system:compaction", state: "done", closureReason: "no-follow-on",
+        summary: completed, resolution: note, transitionNote: note });
+    }
+    return;
+  }
+
+  const sequenceThresholdTag = rawThreshold?.sequenceSince
+    ? `${RESTORE_THRESHOLD_TAG}:${rawThreshold.sequenceSince}`
+    : RESTORE_THRESHOLD_TAG;
+  const hasSequenceThreshold = (item: QueueItem | null | undefined) =>
+    !!rawThreshold && (item?.tags ?? []).includes(sequenceThresholdTag);
+  const thresholdTagsToAdd = (item: QueueItem | null | undefined): string[] => {
+    const current = new Set(item?.tags ?? []);
+    const toAdd: string[] = [];
+    if (!current.has(RESTORE_THRESHOLD_TAG)) toAdd.push(RESTORE_THRESHOLD_TAG);
+    if (sequenceThresholdTag !== RESTORE_THRESHOLD_TAG && !current.has(sequenceThresholdTag)) {
+      toAdd.push(sequenceThresholdTag);
+    }
+    return toAdd;
+  };
+
+  const failureClosedBySystemDone = !!existingFailure
+    && existingFailure.state === "done" && existingFailure.closureReason === "no-follow-on"
+    && queue.closingTransition(failureId, existingFailure.state)?.actorSession === "system:compaction";
+  const failureClosedByOwnerWithoutThreshold = !!existingFailure
+    && !OPEN_NOTICE_STATES.includes(existingFailure.state)
+    && !hasSequenceThreshold(existingFailure)
+    && !failureClosedBySystemDone;
+  const failureCanCarryThreshold = !!existingFailure
+    && (OPEN_NOTICE_STATES.includes(existingFailure.state) || hasSequenceThreshold(existingFailure));
+  const targetId = rawThreshold && (failureClosedByOwnerWithoutThreshold || (!escalatedFailure && !failureCanCarryThreshold))
+    ? thresholdId : failureId;
+  const existing = targetId === thresholdId ? existingThreshold : existingFailure;
+  const alreadyHasThresholdTag = hasSequenceThreshold(existing);
+  const existingClosedBySystem = !!existing && !OPEN_NOTICE_STATES.includes(existing.state)
+    && !delivered && existing.state === "done"
+    && queue.closingTransition(targetId, existing.state)?.actorSession === "system:compaction";
+  const reopenedFromSystemDone = existingClosedBySystem && (
+    existing.closureReason === "no-follow-on"
+    || (targetId === thresholdId && !!rawThreshold && !alreadyHasThresholdTag
+      && existing.closureReason === "superseded" && failureClosedBySystemDone)
+  );
+  const duplicateThreshold = !!rawThreshold && !!existing && OPEN_NOTICE_STATES.includes(existing.state) && alreadyHasThresholdTag;
+  if (duplicateThreshold && !escalatedFailure) return;
+  const threshold = duplicateThreshold ? undefined : rawThreshold;
+  const pendingText = threshold ? formatPendingDuration(threshold.pendingMs) : "";
+  const thresholdSummary = threshold
+    ? `${threshold.stage} pending for ${pendingText} with context at ${threshold.usedPercentage}% (threshold ${threshold.thresholdPercent}%)`
+    : "";
+  const summary = threshold
+    ? escalatedFailure
+      ? `Managed restore for ${sessionName}: ${lastDelivery.stage} undeliverable (${reason}); ${thresholdSummary}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`
+      : `Managed restore for ${sessionName}: ${thresholdSummary}${reason ? ` (${reason})` : ""}`
+    : `Managed restore for ${sessionName}: ${lastDelivery.stage} ${delivered ? "delivered over an unreadable pane" : `undeliverable (${reason})`}${lastDelivery.reason === "conversation_identity_unknown" ? "; confirm the conversation before manual restore" : ""}`;
+  const thresholdNote = threshold
+    ? `This step has been pending for ${pendingText} (since ${threshold.pendingSince}), and a fresh reading from the same conversation shows context at ${threshold.usedPercentage}% against the ${threshold.thresholdPercent}% compaction threshold (sampled ${threshold.sampledAt}). No new automatic compaction starts while this restore step is pending, and OpenRig keeps retrying it on its existing polls without dropping the restore. `
+    : "";
   const possibleWriteHold = lastDelivery.reason === "input_box_not_empty"
     ? "This step waits because this attempt's /compact may be waiting unsubmitted in the input box, where Enter could submit it; inspect the pane and clear or submit that text so the next poll can retry this restore step. If the box can't be read, cancel and restore by hand using the route below. "
     : "";
   const identityRecovery = "If the latest reason is conversation_identity_unknown, first confirm that the current conversation is the one the restore map or packet belongs to. Do not reuse that map or packet without this match. ";
-  const existing = queue.getById(qitemId);
+
+  const settleSupersededThreshold = () => {
+    if (targetId === failureId && existingThreshold && OPEN_NOTICE_STATES.includes(existingThreshold.state)) {
+      closeNotice(queue, existingThreshold, "superseded", `restore delivery failed and opened ${failureId}`);
+    }
+  };
+
   if (existing) {
     // A system completion settles the current sequence; a late compaction report may owe it again.
     // Preserve owner dispositions, using the actual closing transition rather than a later receipt/note.
-    if (!["pending", "in-progress", "blocked"].includes(existing.state)) {
-      if (!lastDelivery.ok && existing.state === "done" && existing.closureReason === "no-follow-on"
-        && queue.closingTransition(qitemId, existing.state)?.actorSession === "system:compaction") {
-        queue.update({ qitemId, actorSession: "system:compaction", state: "pending", reopen: true, summary,
-          transitionNote: `${summary}. A re-owed sequence failed after this attempt's automatic completion; its earlier completion remains in the history.` });
+    if (!OPEN_NOTICE_STATES.includes(existing.state)) {
+      if (reopenedFromSystemDone) {
+        queue.update({ qitemId: targetId, actorSession: "system:compaction", state: "pending", reopen: true, summary,
+          transitionNote: `${summary}. ${thresholdNote}A re-owed sequence ${threshold && !escalatedFailure ? "crossed the compaction threshold" : "failed"} after this attempt's automatic completion; its earlier completion remains in the history.` });
+        if (threshold) {
+          const tags = thresholdTagsToAdd(existing);
+          if (tags.length > 0) queue.addTags({ qitemId: targetId, actorSession: "system:compaction", tags });
+        }
+        settleSupersededThreshold();
       }
-      return;
-    }
-    if (options?.completed && lastDelivery.ok && lastDelivery.stage === "compliance_prompt") {
-      const caveat = lastDelivery.reason === "delivered_over_unreadable_pane" ? " over an unreadable pane"
-        : lastDelivery.reason === "delivered_over_unreadable_input_box" ? " over an unreadable input box" : "";
-      const completed = `Managed restore for ${sessionName}: ${lastDelivery.stage} delivered at ${lastDelivery.at}${caveat}; current restore sequence delivered`;
-      const note = `${completed}. This records delivery, not proof the seat read it. A late compaction report can owe another sequence for this attempt. Previous notice: ${existing.summary ?? "restore delivery was owed"}`;
-      queue.update({ qitemId, actorSession: "system:compaction", state: "done", closureReason: "no-follow-on",
-        summary: completed, resolution: note, transitionNote: note });
       return;
     }
     // Changed evidence updates the same row without another wake.
     const kept = existing.summary?.endsWith(NO_CAPABLE_RECIPIENT) ? `${summary}${NO_CAPABLE_RECIPIENT}` : summary;
     if (existing.summary !== kept) {
-      queue.update({ qitemId, actorSession: "system:compaction", summary: kept,
-        transitionNote: `${kept}. ${possibleWriteHold}${lastDelivery.reason === "conversation_identity_unknown" ? identityRecovery : ""}`.trim() });
+      queue.update({ qitemId: targetId, actorSession: "system:compaction", summary: kept,
+        transitionNote: `${kept}. ${thresholdNote}${possibleWriteHold}${lastDelivery.reason === "conversation_identity_unknown" ? identityRecovery : ""}`.trim() });
     }
+    if (threshold) {
+      const tags = thresholdTagsToAdd(existing);
+      if (tags.length > 0) queue.addTags({ qitemId: targetId, actorSession: "system:compaction", tags });
+    }
+    settleSupersededThreshold();
     return;
   }
   // A successful fallback updates an existing diagnostic; it never starts a new owner wake.
-  if (lastDelivery.ok) return;
+  if (delivered) return;
   const recipient = recoveryRecipient(db, queue, sessionName, options?.unable);
   const seat = shellQuote(sessionName);
+  const humanLead = threshold
+    ? `${thresholdNote}This does not prove the compaction finished. On the OpenRig host, rig compact ${seat} --state shows the stage, how long it has been pending, why it waits and, when this compaction has one, its restore map.`
+    : `OpenRig still owes this stage after repeated delivery failures, and its existing poll keeps retrying. This does not prove the compaction finished. On the OpenRig host, rig compact ${seat} --state shows the stage, why it waits and, when this compaction has one, its restore map.`;
+  const agentLead = threshold
+    ? `${thresholdNote}Please inspect the seat and decide whether intervention is needed. This does not prove native compaction finished.`
+    : "OpenRig still owes this stage after repeated delivery failures. Please inspect the seat and decide whether intervention is needed. This does not prove native compaction finished. The existing poll retries with its delivery checks.";
   await queue.create({
-    qitemId, sourceSession: sessionName,
+    qitemId: targetId, sourceSession: sessionName,
     destinationSession: recipient.session,
     summary: recipient.unresolved ? `${summary}${NO_CAPABLE_RECIPIENT}` : summary, wakeTrigger: "openrig",
-    tags: ["compaction", "restore-delivery", `attempt:${attemptId}`],
+    tags: ["compaction", "restore-delivery", ...(threshold ? thresholdTagsToAdd(null) : []), `attempt:${attemptId}`],
     evidenceRef: recipient.kind === "agent" ? failure.mapPath : null,
     body: recipient.kind === "human"
-      ? `${summary}. ${recipient.note} OpenRig still owes this stage after repeated delivery failures, and its existing poll keeps retrying. This does not prove the compaction finished. On the OpenRig host, rig compact ${seat} --state shows the stage, why it waits and, when this compaction has one, its restore map. rig seat status ${seat} shows the seat. Do not issue another /compact. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: read rig compact ${seat} --state first, then run rig compact ${seat} --cancel so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land). Then send the seat a restore request naming the restore map --state showed. If it showed none, because this compaction skipped its map, ask the seat to restore from its restore-pending marker, or from its own transcript if the marker is missing.`
-      : `${summary}. ${recipient.note} OpenRig still owes this stage after repeated delivery failures. Please inspect the seat and decide whether intervention is needed. This does not prove native compaction finished. The existing poll retries with its delivery checks. Inspect rig compact ${shellQuote(sessionName)} --state --json and rig seat status ${shellQuote(sessionName)} before acting. Do not issue another /compact. Restore map: ${failure.mapPath}. The latest reason is in this item's summary and transition notes. Restore input follows ordinary delivery defaults: a draft can receive and submit the restore text unless the operator enabled draft protection. The seat's draft-aware mode and transport.draft_delivery=refuse keep their existing protections. A lost /compact result is not replayed. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: first run rig compact ${shellQuote(sessionName)} --cancel, so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land), then send the seat a restore request naming the restore map${failure.markerPath ? `, its restore-pending marker ${failure.markerPath}` : ""} and the packet the marker names.`,
+      ? `${summary}. ${recipient.note} ${humanLead} rig seat status ${seat} shows the seat. Do not issue another /compact. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: read rig compact ${seat} --state first, then run rig compact ${seat} --cancel so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land). Then send the seat a restore request naming the restore map --state showed. If it showed none, because this compaction skipped its map, ask the seat to restore from its restore-pending marker, or from its own transcript if the marker is missing.`
+      : `${summary}. ${recipient.note} ${agentLead} Inspect rig compact ${shellQuote(sessionName)} --state --json and rig seat status ${shellQuote(sessionName)} before acting. Do not issue another /compact. Restore map: ${failure.mapPath}. The latest reason is in this item's summary and transition notes. Restore input follows ordinary delivery defaults: a draft can receive and submit the restore text unless the operator enabled draft protection. The seat's draft-aware mode and transport.draft_delivery=refuse keep their existing protections. A lost /compact result is not replayed. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: first run rig compact ${shellQuote(sessionName)} --cancel, so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land), then send the seat a restore request naming the restore map${failure.markerPath ? `, its restore-pending marker ${failure.markerPath}` : ""} and the packet the marker names.`,
   });
+  settleSupersededThreshold();
 }
 
 /** One notice per attempt, also across restarts: its restore was delivered, but the seat's RESTORED note never appeared. */
@@ -185,6 +310,53 @@ export async function reportRestoreUptakeUnknown(db: Database.Database, queue: Q
       ? `${summary}. ${recipient.note} ${what} Check the seat with rig seat status ${seat} and rig capture ${seat} on the OpenRig host. If it's still at the boundary, ask it to restore from its newest restore map.`
       : `${summary}. ${recipient.note} ${what} Check the seat with rig seat status ${seat} and rig capture ${seat}. If it's still at the boundary, send it a restore request naming this map: ${mapPath}.`,
   });
+}
+
+/** Whether anyone other than OpenRig's own compaction bookkeeping has reopened this row: a transition into an open
+ *  state (pending/in-progress/blocked) that immediately follows a terminal one, whose actor isn't `system:compaction`.
+ *  OpenRig's own reopen after its own no-follow-on close (reportRestoreDeliveryFailure's re-owed-sequence branch)
+ *  doesn't count - it's bookkeeping, not an owner looking at the row again - so a later debt-ended signal can still
+ *  close the notice. A missing/empty actor fails toward "owner reopened": never override a person on ambiguity. */
+function ownerReopened(queue: QueueRepository, qitemId: string): boolean {
+  const transitions = queue.listTransitions(qitemId);
+  for (let i = 1; i < transitions.length; i++) {
+    const previous = transitions[i - 1]!;
+    const current = transitions[i]!;
+    if ((REOPEN_GUARDED_STATES as readonly string[]).includes(previous.state) && isBlockerLive(current.state as QueueItem["state"])
+      && current.actorSession !== "system:compaction") return true;
+  }
+  return false;
+}
+
+/** A RESTORED note the wait missed settles the attempt's open uptake notice: the seat did take up the restore. No notice
+ *  recorded (the note arrived in time, or before the wait), or one an owner already closed, leaves nothing to settle. */
+export async function settleRestoreUptakeNotice(queue: QueueRepository, settled: RestoreUptakeSettled): Promise<void> {
+  const qitemId = `qitem-compaction-uptake-${settled.attemptId}`;
+  const item = queue.getById(qitemId);
+  if (!item || !OPEN_NOTICE_STATES.includes(item.state)) return;
+  // Provably this attempt's own uptake notice, not a foreign row that happens to occupy the id: the same
+  // "restore-uptake" + "attempt:<id>" tag pair reportRestoreUptakeUnknown always writes when it creates this
+  // row (its own occupied-id skip at creation checks only presence, same as the old check here did).
+  if (!item.tags?.includes("restore-uptake") || !item.tags.includes(`attempt:${settled.attemptId}`)) return;
+  // An owner's own reopen on a row now back in an open state is the owner's own disposition, not a resumed
+  // watch's gap to fill: that disposition stands, the same way a claimed/moved/closed row's does below.
+  if (ownerReopened(queue, qitemId)) return;
+  const summary = `Managed restore for ${item.sourceSession}: uptake confirmed (the restore note appeared beside its map after the notice)`;
+  // A human recipient's notice names no local path, as the other notices to a person don't (CWE-497): an unreadable
+  // registry (recipient class unknown) fails the same way, toward omitting the path rather than risking a leak. A
+  // human-SHAPED destination (@external) stays human-class even when the registry lookup finds no match - the
+  // person may have since been removed from the registry, but the address itself never becomes agent-owned.
+  const humans = queue.humanRegistry();
+  const toPerson = !humans.ok || isHumanSeatSessionRef(item.destinationSession) ||
+    resolveRegisteredHumanAddress(item.destinationSession, humans.entities) !== null;
+  const note = `${noticeKind(item)!.label} for ${item.sourceSession}: no longer owed: the seat's restore note appeared beside its map${toPerson ? "" : ` (${settled.notePath})`}, so the uptake this notice asked about is confirmed. This settles the notice; it doesn't reopen anything.`;
+  try {
+    queue.update({ qitemId, actorSession: "system:compaction", expectState: item.state, state: "done",
+      closureReason: "canceled", summary, resolution: note, transitionNote: note });
+  } catch (error) {
+    // Claimed, moved or closed since it was read: the owner's disposition stands.
+    if ((error as { code?: unknown }).code !== "qitem_state_changed") throw error;
+  }
 }
 
 /** One diagnostic per seat/occupant: an owner's disposition stands across automatic attempt IDs and restarts. It carries
@@ -322,6 +494,7 @@ function preparationNoticeId(sessionName: string, occupantGeneration: string): s
 
 const OPEN_NOTICE_STATES: QueueItem["state"][] = ["pending", "in-progress", "blocked"];
 const NOTICE_KINDS = [
+  { prefix: "qitem-compaction-restore-threshold-", kind: "restore", label: "Managed restore" },
   { prefix: "qitem-compaction-restore-", kind: "restore", label: "Managed restore" },
   { prefix: "qitem-compaction-uptake-", kind: "uptake", label: "Restore uptake check" },
   { prefix: "qitem-compaction-preparation-", kind: "preparation", label: "Managed preparation" },
@@ -346,6 +519,9 @@ function openNotices(queue: QueueRepository, sourceSession?: string): QueueItem[
  *  closures stay out of #3415's reopen branch, which only reopens its own `no-follow-on` close. A row the owner moved
  *  meanwhile keeps the owner's disposition. */
 function closeNotice(queue: QueueRepository, item: QueueItem, closureReason: "canceled" | "superseded", why: string): void {
+  // An owner's own reopen on a row now back in an open state is the owner's own disposition, not a debt-ended
+  // signal to act on: that disposition stands, the same guard settleRestoreUptakeNotice uses.
+  if (ownerReopened(queue, item.qitemId)) return;
   const note = `${noticeKind(item)!.label} for ${item.sourceSession}: no longer owed: ${why}`;
   try {
     queue.update({ qitemId: item.qitemId, actorSession: "system:compaction", expectState: item.state, state: "done",

@@ -60,7 +60,7 @@ describe("ObservationPass", () => {
     expect(await pass.lister(two)()).toEqual(table(2));
   });
 
-  it("a failed shared listing is never reused: each waiting agent reads for itself", async () => {
+  it("a failed shared listing is never reused: its waiting agents share one read begun after the failure", async () => {
     let calls = 0;
     const base = vi.fn(async () => {
       calls++;
@@ -70,12 +70,12 @@ describe("ObservationPass", () => {
     const pass = new ObservationPass({ now: () => 0 });
     const [a, b] = [pass.lister(base), pass.lister(base)];
     const [ra, rb] = await Promise.all([a(), b()]);
-    // The shared read failed once; both agents then read for themselves instead of seeing a failure as an empty table.
-    expect(ra).not.toEqual([]);
-    expect(rb).not.toEqual([]);
-    expect(base).toHaveBeenCalledTimes(3);
+    // The shared read failed once; both agents then share one new read instead of seeing a failure as an empty table.
+    expect(ra).toEqual(table(2));
+    expect(rb).toEqual(table(2));
+    expect(base).toHaveBeenCalledTimes(2);
     // The failed read left nothing behind for the next agent to reuse.
-    expect(await pass.lister(base)()).toEqual(table(4));
+    expect(await pass.lister(base)()).toEqual(table(3));
   });
 
   it("after a failed shared listing each agent reads through its own fallback lister, not the shared one", async () => {

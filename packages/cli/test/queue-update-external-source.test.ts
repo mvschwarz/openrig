@@ -3,6 +3,9 @@
 // talks over LOOPBACK HTTP to the real queueRoutes + QueueRepository on a fully migrated test DB, so the recorded
 // transition (actor + provenance) is read back from the store, not from a stubbed response.
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
@@ -228,21 +231,97 @@ describe("#2866 rig queue update --source <name>@external (note only, external a
     ["--wake-after", ["--wake-after", "15m"]],
     ["--summary", ["--summary", "new subject"]],
     ["--evidence-ref", ["--evidence-ref", "/proof.md"]],
-  ] as const)("refuses --source with %s: it records a note only; nothing is sent", async (_label, extra) => {
+  ] as const)("refuses --source with %s: it records a note, or withdraws its own row, and nothing else; nothing is sent", async (_label, extra) => {
     const before = repo.getByIdOrThrow(id);
     const beforeTxns = transitions(id).length;
     const { out, exit } = await runCli(["update", id, "--source", "routine-nightly@external", "--note", "x", ...extra]);
     expect(exit).toBe(1);
-    expect(out).toContain("--source records a note only");
+    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row");
     expect(seenHeaders).toEqual([]);
     expect(transitions(id).length).toBe(beforeTxns);
     expect(repo.getByIdOrThrow(id)).toEqual(before);
   });
 
+  // An outside routine that asked a person something (a bridge from another tool) can take its own ask back once it's
+  // settled there: the row closes as canceled, recorded as that routine (claimed:v1), never a seat.
+  it("withdraws a row the routine created itself: closed as canceled, recorded as the routine", async () => {
+    const own = (await repo.create({ sourceSession: "t3-bridge@external", destinationSession: "dev-x@rig", body: "Approve the ship?" })).qitemId;
+    const { out, exit } = await runCli(["update", own, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled",
+      "--note", "Answered in T3 Code first.", "--json"]);
+    expect(exit, out).toBeFalsy();
+    expect(repo.getByIdOrThrow(own)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(transitions(own).at(-1)).toMatchObject({ actor_session: "t3-bridge@external", identity_provenance: "claimed:v1", transition_note: "Answered in T3 Code first." });
+    expect(seenHeaders.every((h) => h === undefined)).toBe(true);
+  });
+
+  // Any row, as the daemon itself allows: an ask a seat created on the routine's behalf is withdrawn the same way.
+  it("withdraws a row another sender created too", async () => {
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled"]);
+    expect(exit, out).toBeFalsy();
+    expect(repo.getByIdOrThrow(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+  });
+
+  // A withdraw is the close and a note, nothing else: a resolution, inline or from a file, isn't part of it.
+  it.each([
+    ["--resolution", ["--resolution", "answered"]],
+    ["--resolution-file", ["--resolution-file", "__FILE__"]],
+  ] as const)("refuses a withdraw that also sends %s; nothing is written", async (_label, extra) => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "withdraw-")), "resolution.txt");
+    fs.writeFileSync(file, "answered");
+    const before = repo.getByIdOrThrow(id);
+    const beforeTxns = transitions(id).length;
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled",
+      ...extra.map((a) => (a === "__FILE__" ? file : a))]);
+    expect(exit).toBe(1);
+    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row");
+    expect(transitions(id).length).toBe(beforeTxns);
+    expect(repo.getByIdOrThrow(id)).toEqual(before);
+  });
+
+  // The order the bridge exists for, the other way round: the person answered in Needs you first, then the bridge withdraws.
+  // The person's close stands; the withdraw writes nothing and says how the row closed.
+  it("leaves a row that's already closed as it is, and says how it closed", async () => {
+    repo.update({ qitemId: id, actorSession: "dev-x@rig", state: "done", closureReason: "no-follow-on", resolution: "Ship" });
+    const before = repo.getByIdOrThrow(id);
+    const beforeTxns = transitions(id).length;
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled",
+      "--note", "Answered in T3 Code first."]);
+    expect(exit).toBe(1);
+    expect(out).toContain(`${id} is already closed (done, no-follow-on): nothing to withdraw. Nothing was sent.`);
+    expect(transitions(id).length).toBe(beforeTxns);
+    expect(repo.getByIdOrThrow(id)).toEqual(before);
+  });
+
+  // Any closing state, not only done: a seat's "couldn't do it" (failed), or a row already canceled, is left as it is too.
+  it.each([
+    ["failed", { state: "failed" }],
+    ["canceled", { state: "canceled" }],
+  ] as const)("leaves a row closed as %s as it is, and says how it closed", async (_label, close) => {
+    repo.update({ qitemId: id, actorSession: "dev-x@rig", ...close } as never);
+    const before = repo.getByIdOrThrow(id);
+    const beforeTxns = transitions(id).length;
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled"]);
+    expect(exit).toBe(1);
+    expect(out).toContain(`${id} is already closed (${before.state}${before.closureReason ? `, ${before.closureReason}` : ""}): nothing to withdraw. Nothing was sent.`);
+    expect(transitions(id).length).toBe(beforeTxns);
+    expect(repo.getByIdOrThrow(id)).toEqual(before);
+  });
+
+  // The state it read is what a withdraw expects: a caller's --expect-state stands in only when that read fails, so an
+  // expectation of a closing state can't let it relabel a row that closes meanwhile.
+  it("withdraws a pending row from pending when --expect-state names another state; the state read wins", async () => {
+    expect(repo.getByIdOrThrow(id).state).toBe("pending");
+    const { out, exit } = await runCli(["update", id, "--source", "t3-bridge@external", "--state", "done", "--closure-reason", "canceled",
+      "--expect-state", "failed"]);
+    expect(exit, out).toBeFalsy();
+    expect(repo.getByIdOrThrow(id)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(transitions(id).at(-1)).toMatchObject({ actor_session: "t3-bridge@external" });
+  });
+
   it("refuses --source without --note; nothing is sent", async () => {
     const { out, exit } = await runCli(["update", id, "--source", "routine-nightly@external"]);
     expect(exit).toBe(1);
-    expect(out).toContain("--source records a note only");
+    expect(out).toContain("--source records a note (--note or --note-file), or withdraws a row");
     expect(seenHeaders).toEqual([]);
   });
 

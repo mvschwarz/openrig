@@ -1,3 +1,4 @@
+import { CLI_VERSION } from "../src/version.js";
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { mcpCommand } from "../src/commands/mcp.js";
@@ -80,7 +81,7 @@ describe("rig mcp serve before the daemon is running", () => {
     expect(err.mock.calls.map(([line]) => line)).toEqual([
       "Error: Daemon not running.",
       "  This command needs a running daemon.",
-      "  Run 'rig up' (it auto-starts the daemon), or 'rig daemon start'.",
+      `  Run 'rig up' (it auto-starts the daemon), or 'rig daemon start': either starts this install's daemon, ${CLI_VERSION}. If OpenRig is being upgraded right now, let the upgrade start its daemon instead.`,
       "rig mcp serve: serving anyway. Tool calls go to the daemon at http://127.0.0.1:8124 and fail until it answers there.",
     ]);
   });

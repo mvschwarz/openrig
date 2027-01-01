@@ -16,6 +16,7 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
   let gen = 0;                 // bumped by every write and reset: a read that started before it is never stored
   let seq = 0;                 // each read's start order: an answer never replaces one from a read that STARTED later:
                                // a slow read behind finishing after a newer poll must not put back the older answer and redraw it
+  const invalidate = () => { gen++; good.clear(); flying.clear(); };
   const isGet = (init) => !init?.method || String(init.method).toUpperCase() === "GET";
   const keep = (path, body, g, s) => {
     if (g !== gen || !body || typeof body !== "object" || body.ok === false) return false;
@@ -29,22 +30,25 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
     if (flying.has(path)) return flying.get(path);
     const g = gen, s = ++seq;
     const p = Promise.resolve(api(path, {})).then((body) => { if (keep(path, body, g, s)) onChange(path); }, () => {})
-      .finally(() => flying.delete(path));
+      .finally(() => { if (flying.get(path) === p) flying.delete(path); });
     flying.set(path, p);
     return p;
   }
-  /** One render's reader: remembers which urls this render has read, so a second read of one goes to the host. */
-  function reader() {
+  /** One render's reader: remembers which urls this render has read, so a second read of one goes to the host.
+   *  opts.fresh makes every read of this reader bypass hits - for a publisher that must never answer from a hit; the
+   *  answer still lands in the cache through keep(), so the shared readers see it instead of replaying an older one. */
+  function reader(opts = {}) {
+    const alwaysFresh = opts.fresh === true;
     const seen = new Set();
     const read = async (path, init = {}) => {
       if (!isGet(init)) {
-        gen++; good.clear();
+        invalidate();
         const r = await api(path, init);
-        gen++; good.clear();   // and anything that started reading while the write ran
+        invalidate();   // and anything that started reading while the write ran
         return r;
       }
       const hit = good.get(path);
-      if (hit && !seen.has(path) && !init.fresh) {
+      if (hit && !seen.has(path) && !alwaysFresh && !init.fresh) {
         seen.add(path);
         if (now() - hit.at >= minAgeMs) behind(path);
         return JSON.parse(hit.text);
@@ -61,7 +65,7 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
     read.seen = seen; read.missed = 0;
     return read;
   }
-  return { reader, reset() { gen++; good.clear(); }, has: (path) => good.has(path), size: () => good.size, gen: () => gen };   // gen: the write generation, for readers that must reject answers predating a write
+  return { reader, reset: invalidate, has: (path) => good.has(path), size: () => good.size, gen: () => gen };   // gen: the write generation, for readers that must reject answers predating a write
 }
 
 /** True while the person is typing in the view, or has an unsent draft there: a redraw would lose it. */

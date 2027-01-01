@@ -66,6 +66,14 @@ interface CompatibilityFailure {
   description: string;
 }
 
+/** A launch door's words for one version shortfall: the declared minimum, the installed version, that compatibility isn't assured,
+ *  and how to meet it. It never says what the request did (a plan, a failed or blocked launch get it too): the result says that,
+ *  and it never calls a launch checked-compatible. */
+function versionShortfallWarning(f: CompatibilityFailure): string {
+  const which = f.reason === "cli_version_mismatch" ? "CLI" : "daemon";
+  return `This bundle declares a minimum OpenRig ${which} version of ${f.required}, and this ${which} is ${f.actual}, so compatibility isn't assured. This version shortfall does not block this request. To meet it, upgrade OpenRig to ${f.required} or later (npm i -g @openrig/cli@latest), then restart the daemon (rig daemon stop, then rig daemon start).`;
+}
+
 /**
  * Run the install-time compatibility check (Item 2 Checkpoint 3.3). Returns
  * an array of failures (one per kind), or null if all checks pass. Missing
@@ -425,7 +433,7 @@ function bundleAuditPath(): string {
  * audit is a side-channel record). bundleManifest is optional; when present,
  * provenance.source_host is mirrored into the record.
  */
-function writeInstallAudit(opts: {
+export function writeInstallAudit(opts: {
   bundlePath: string;
   outcome: "success" | "failed" | "partial";
   targetRigId?: string;
@@ -456,6 +464,106 @@ function writeInstallAudit(opts: {
     // Audit-write failure is side-channel; never fail the install response.
     // Future enhancement: surface via eventBus (out of scope this commit).
   }
+}
+
+/**
+ * The checks every door that installs a .rigbundle runs before it launches anything: the manifest's safety
+ * validation (always), the compatibility check (unless skipVersionCheck) and the running-rig conflict check (unless force).
+ * POST /api/bundles/install and POST /api/up (a .rigbundle source, so `rig up <file>`, `rig up --host` and MCP rig_up)
+ * both call it. rigName is the name the launch will take when it isn't the bundle's own (`rig up --name`).
+ */
+export async function bundleInstallChecks(bundlePath: string, opts: {
+  skipVersionCheck?: boolean;
+  /** A bundle whose declared minimum version is above the installed one: `refuse` (rig bundle install's contract, with its
+   *  --skip-version-check override) or `warn` (the doors that launch a .rigbundle directly: rig up of a local bundle, MCP rig_up,
+   *  /api/up and /api/bootstrap/apply, which launch with a warning that names both versions). */
+  onVersionShortfall?: "refuse" | "warn";
+  force?: boolean;
+  cliVersion?: string;
+  rigRepo?: RigRepository;
+  rigName?: string;
+}): Promise<
+  | { ok: true; installMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined; warnings?: string[] } }
+  | { ok: false; status: 400; body: Record<string, unknown> }
+> {
+  // Item 2 + Item 3 / slice-05: single safe extract pass yields both the
+  // bundle manifest (for compat check) and the rig name (for conflict check).
+  // This pass also runs the manifest SAFETY validation — the first place
+  // rig_spec/project fields are validated on the install path; the bundle
+  // source resolver validates them again later — so it runs unconditionally:
+  // --skip-version-check and --force override the Item-2 compat check and
+  // the Item-3 conflict check, not the safety validation.
+  let installMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined; warnings?: string[] };
+  try {
+    installMeta = await extractInstallTimeMetadata(bundlePath);
+  } catch (err) {
+    return { ok: false, status: 400, body: {
+      error: "Bundle install pre-check could not run (extraction failed)",
+      detail: (err as Error).message,
+      resolutions: [
+        "confirm the bundle path is correct and the archive is readable",
+        "--skip-version-check and --force skip the compatibility and conflict checks; the manifest safety check always runs",
+      ],
+    } };
+  }
+
+  if (!opts.skipVersionCheck && installMeta) {
+    const compatibility = normalizeCompatibilityBlock(installMeta.bundleManifest["compatibility"]);
+    const failures = checkBundleCompatibility(compatibility, getDaemonVersion(), opts.cliVersion);
+    if (failures && opts.onVersionShortfall === "warn") {
+      installMeta = { ...installMeta, warnings: [...(installMeta.warnings ?? []), ...failures.map(versionShortfallWarning)] };
+    } else if (failures) {
+      return { ok: false, status: 400, body: {
+        error: "Bundle compatibility check failed",
+        failures,
+        resolutions: [
+          "upgrade the affected runtime to the required version (recommended)",
+          "use a bundle with relaxed minimum requirements",
+          "pass --skip-version-check (rig bundle install, rig bootstrap, rig up of a GitHub bundle link) or skipVersionCheck: true (POST /api/bundles/install) to bypass for an operator-explicit override (NOT recommended for routine use)",
+        ],
+      } };
+    }
+  }
+
+  // Item 3 / slice-05 Checkpoint 4.2: install-time conflict check
+  // Runs AFTER the compat check + BEFORE bootstrap delegation. Mismatch
+  // returns a 400 with the 3-part error shape (error + conflicts[] +
+  // resolutions[]). Operator override via --force (request body force=true).
+  // The check fails CLOSED on extraction failure (handled above) and
+  // fail-OPEN on missing rig name in the bundle (no rig name to compare).
+  const rigName = opts.rigName ?? installMeta.rigName ?? "";
+  if (!opts.force && installMeta && opts.rigRepo) {
+    const context = bundleInstallContext(opts.rigRepo.db, rigName, {
+      name: String(installMeta.bundleManifest.name ?? installMeta.rigName ?? ""),
+      version: typeof installMeta.bundleManifest.version === "string" ? installMeta.bundleManifest.version : null,
+      source: bundlePath,
+    });
+    const runningRigs = context.existing.filter(rig => rig.state === "running");
+    const report = detectBundleConflicts({
+      bundleRigName: rigName,
+      runningRigs,
+    });
+    if (report.hasConflicts) {
+      return { ok: false, status: 400, body: {
+        error: "Bundle install conflict check failed",
+        status: "not_attempted",
+        detail: bundleInstallContextLines(context).slice(0, context.existing.length + 1).join("\n"),
+        bundleInstall: context,
+        conflicts: report.conflicts,
+        resolutions: context.resolutions,
+      } };
+    }
+  }
+  // A minimum version OpenRig can't read (not dotted numbers, such as "v0.9" or "latest") compares as 0 and so never
+  // refuses. That stays fail-open, but the launch says so instead of passing it silently.
+  const compat = normalizeCompatibilityBlock(installMeta.bundleManifest["compatibility"]);
+  const unreadable = ([["min_daemon_version", compat?.minDaemonVersion], ["min_cli_version", compat?.minCliVersion]] as const)
+    .filter(([, v]) => typeof v === "string" && v.length > 0 && !/^\d+(?:\.\d+)*$/.test(v.trim()))
+    .map(([key, v]) => `bundle.yaml compatibility.${key} '${v}' isn't a version OpenRig can read (dotted numbers, such as 0.8.4), so it wasn't checked. It does not block this request.`);
+  if (unreadable.length > 0 && !opts.skipVersionCheck) {
+    return { ok: true, installMeta: { ...installMeta, warnings: [...(installMeta.warnings ?? []), ...unreadable] } };
+  }
+  return { ok: true, installMeta };
 }
 
 /**
@@ -1175,71 +1283,11 @@ bundleRoutes.post("/install", async (c) => {
   }
 
   try {
-  // Item 2 + Item 3 / slice-05: single safe extract pass yields both the
-  // bundle manifest (for compat check) and the rig name (for conflict check).
-  // This pass also runs the manifest SAFETY validation — the first place
-  // rig_spec/project fields are validated on the install path; the bundle
-  // source resolver validates them again later — so it runs unconditionally:
-  // --skip-version-check and --force override the Item-2 compat check and
-  // the Item-3 conflict check, not the safety validation.
-  let installMeta: { bundleManifest: Record<string, unknown>; rigName: string | undefined; warnings?: string[] };
-  try {
-    installMeta = await extractInstallTimeMetadata(bundlePath);
-  } catch (err) {
-    return c.json({
-      error: "Bundle install pre-check could not run (extraction failed)",
-      detail: (err as Error).message,
-      resolutions: [
-        "confirm the bundle path is correct and the archive is readable",
-        "--skip-version-check and --force skip the compatibility and conflict checks; the manifest safety check always runs",
-      ],
-    }, 400);
-  }
-
-  if (!skipVersionCheck && installMeta) {
-    const compatibility = normalizeCompatibilityBlock(installMeta.bundleManifest["compatibility"]);
-    const failures = checkBundleCompatibility(compatibility, getDaemonVersion(), clientCliVersion);
-    if (failures) {
-      return c.json({
-        error: "Bundle compatibility check failed",
-        failures,
-        resolutions: [
-          "upgrade the affected runtime to the required version (recommended)",
-          "use a bundle with relaxed minimum requirements",
-          "pass --skip-version-check to bypass for an operator-explicit override (NOT recommended for routine use)",
-        ],
-      }, 400);
-    }
-  }
-
-  // Item 3 / slice-05 Checkpoint 4.2: install-time conflict check
-  // Runs AFTER the compat check + BEFORE bootstrap delegation. Mismatch
-  // returns a 400 with the 3-part error shape (error + conflicts[] +
-  // resolutions[]). Operator override via --force (request body force=true).
-  // The check fails CLOSED on extraction failure (handled above) and
-  // fail-OPEN on missing rig name in the bundle (no rig name to compare).
-  if (!force && installMeta && rigRepo) {
-    const context = bundleInstallContext(rigRepo.db, installMeta.rigName ?? "", {
-      name: String(installMeta.bundleManifest.name ?? installMeta.rigName ?? ""),
-      version: typeof installMeta.bundleManifest.version === "string" ? installMeta.bundleManifest.version : null,
-      source: bundlePath,
-    });
-    const runningRigs = context.existing.filter(rig => rig.state === "running");
-    const report = detectBundleConflicts({
-      bundleRigName: installMeta.rigName ?? "",
-      runningRigs,
-    });
-    if (report.hasConflicts) {
-      return c.json({
-        error: "Bundle install conflict check failed",
-        status: "not_attempted",
-        detail: bundleInstallContextLines(context).slice(0, context.existing.length + 1).join("\n"),
-        bundleInstall: context,
-        conflicts: report.conflicts,
-        resolutions: context.resolutions,
-      }, 400);
-    }
-  }
+  // The install-time checks (manifest safety, compatibility, running-rig conflict). POST /api/up runs the same ones for a
+  // .rigbundle, so every door that installs a bundle checks it the same way.
+  const checked = await bundleInstallChecks(bundlePath, { skipVersionCheck, force, cliVersion: clientCliVersion, rigRepo });
+  if (!checked.ok) return c.json(checked.body, checked.status);
+  const installMeta = checked.installMeta;
 
   if (plan) {
     // Plan mode: no run lifecycle

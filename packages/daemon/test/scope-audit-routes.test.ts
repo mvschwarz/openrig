@@ -248,6 +248,29 @@ describe("GET /api/scope/audit", () => {
     expect(body.slices.find((s) => s.name === "02-only-here")!.findings.some((f) => f.kind === "slice_name_shared")).toBe(false);
   });
 
+  it("names the slices of one mission that share an ID, closed/ included", async () => {
+    const missionDir = path.join(missionsRoot, "alpha");
+    // A valid ID and a PROGRESS.md each, so the audit succeeds apart from the shared ID.
+    for (const [folder, id] of [
+      [".", "OPR.0.3.2"],
+      ["slices/01-login", "OPR.0.3.2.1"],
+      ["slices/02-logout", "OPR.0.3.2.2"],
+      ["closed/03-signup", "OPR.0.3.2.1"],
+    ]) {
+      fs.mkdirSync(path.join(missionDir, folder!), { recursive: true });
+      fs.writeFileSync(path.join(missionDir, folder!, "SPEC.md"), `---\nid: ${id}\n---\n# node\n`, "utf8");
+      fs.writeFileSync(path.join(missionDir, folder!, "PROGRESS.md"), "# progress\n", "utf8");
+    }
+    const res = await app.request("/api/scope/audit?mission=alpha");
+    expect(res.status).toBe(200);
+    const body = await res.json() as { ok: boolean; mission: { findings: Array<{ kind: string; severity: string; message: string }> } };
+    expect(body.ok).toBe(true);
+    expect(body.mission.findings.filter((f) => f.kind === "slice_id_shared")).toEqual([expect.objectContaining({
+      severity: "low",
+      message: 'Slices closed/03-signup, slices/01-login share the ID "OPR.0.3.2.1".',
+    })]);
+  });
+
   it("says nothing about a node that has only ONE authored file", async () => {
     const missionDir = path.join(missionsRoot, "single-mission");
     fs.mkdirSync(missionDir, { recursive: true });
@@ -481,6 +504,83 @@ describe("GET /api/scope/audit", () => {
       path: path.join(sliceDir, "PROOF.md"),
     });
     expect(body.totalFindings).toBe(1);
+  });
+
+  it("counts dot-prefixed markdown proof artifacts toward populated proof/ while still ignoring hidden non-markdown metadata", async () => {
+    const missionDir = path.join(missionsRoot, "dotdot-proof-mission");
+    fs.mkdirSync(missionDir, { recursive: true });
+    fs.writeFileSync(path.join(missionDir, "SPEC.md"), "---\nid: OPR.99.0.6\n---\n# mission\n", "utf8");
+    fs.writeFileSync(path.join(missionDir, "PROGRESS.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(missionDir, "NOTES.md"), "# Notes\n", "utf8");
+
+    const dotdotSlice = path.join(missionDir, "slices", "01-dotdot-proof");
+    fs.mkdirSync(path.join(dotdotSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(dotdotSlice, "SPEC.md"), validSliceReadme("---\nid: OPR.99.0.6.1\nstatus: done\n---", "dotdot"), "utf8");
+    fs.writeFileSync(path.join(dotdotSlice, "PROGRESS.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(dotdotSlice, "PROOF.md"), "# Proof\n", "utf8");
+    fs.writeFileSync(
+      path.join(dotdotSlice, "proof", "..notes.md"),
+      "---\nslice: OPR.99.0.6.1\ncandidate_sha: abc1234\nartifact_type: qa\nverdict: CLEAR\nmoney_evidence: verified\n---\nbody\n",
+      "utf8",
+    );
+
+    const dsStoreSlice = path.join(missionDir, "slices", "02-hidden-only");
+    fs.mkdirSync(path.join(dsStoreSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(dsStoreSlice, "SPEC.md"), validSliceReadme("---\nid: OPR.99.0.6.2\nstatus: done\n---", "hidden"), "utf8");
+    fs.writeFileSync(path.join(dsStoreSlice, "PROGRESS.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(dsStoreSlice, "PROOF.md"), "# Proof\n", "utf8");
+    fs.writeFileSync(path.join(dsStoreSlice, "proof", ".DS_Store"), "finder metadata", "utf8");
+
+    const res = await app.request("/api/scope/audit?mission=dotdot-proof-mission");
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      slices: Array<{ name: string; findings: Array<{ kind: string }> }>;
+    };
+    const dotdot = body.slices.find((s) => s.name === "01-dotdot-proof");
+    const hidden = body.slices.find((s) => s.name === "02-hidden-only");
+    expect(dotdot?.findings.some((f) => f.kind === "missing_proof")).toBe(false);
+    expect(dotdot?.findings.some((f) => f.kind === "proof_artifact_c1_invalid")).toBe(false);
+    expect(hidden?.findings.some((f) => f.kind === "missing_proof")).toBe(true);
+  });
+
+  it("counts readable '..notes.md' toward populated proof/ even beside a dangling hidden markdown sibling", async () => {
+    const missionDir = path.join(missionsRoot, "dotdot-dangling-mission");
+    fs.mkdirSync(missionDir, { recursive: true });
+    fs.writeFileSync(path.join(missionDir, "SPEC.md"), "---\nid: OPR.99.0.7\n---\n# mission\n", "utf8");
+    fs.writeFileSync(path.join(missionDir, "PROGRESS.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(missionDir, "NOTES.md"), "# Notes\n", "utf8");
+
+    const dotdotSlice = path.join(missionDir, "slices", "01-dotdot-dangling");
+    fs.mkdirSync(path.join(dotdotSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(dotdotSlice, "SPEC.md"), validSliceReadme("---\nid: OPR.99.0.7.1\nstatus: done\n---", "dotdot"), "utf8");
+    fs.writeFileSync(path.join(dotdotSlice, "PROGRESS.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(dotdotSlice, "PROOF.md"), "# Proof\n", "utf8");
+    fs.writeFileSync(
+      path.join(dotdotSlice, "proof", "..notes.md"),
+      "---\nslice: OPR.99.0.7.1\ncandidate_sha: abc1234\nartifact_type: qa\nverdict: CLEAR\nmoney_evidence: verified\n---\nbody\n",
+      "utf8",
+    );
+    fs.symlinkSync(
+      path.join(missionDir, "does-not-exist.md"),
+      path.join(dotdotSlice, "proof", "..dangling.md"),
+    );
+
+    const dsStoreSlice = path.join(missionDir, "slices", "02-hidden-only");
+    fs.mkdirSync(path.join(dsStoreSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(dsStoreSlice, "SPEC.md"), validSliceReadme("---\nid: OPR.99.0.7.2\nstatus: done\n---", "hidden"), "utf8");
+    fs.writeFileSync(path.join(dsStoreSlice, "PROGRESS.md"), "# Progress\n", "utf8");
+    fs.writeFileSync(path.join(dsStoreSlice, "PROOF.md"), "# Proof\n", "utf8");
+    fs.writeFileSync(path.join(dsStoreSlice, "proof", ".DS_Store"), "finder metadata", "utf8");
+
+    const res = await app.request("/api/scope/audit?mission=dotdot-dangling-mission");
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      slices: Array<{ name: string; findings: Array<{ kind: string }> }>;
+    };
+    const dotdot = body.slices.find((s) => s.name === "01-dotdot-dangling");
+    const hidden = body.slices.find((s) => s.name === "02-hidden-only");
+    expect(dotdot?.findings.some((f) => f.kind === "missing_proof")).toBe(false);
+    expect(hidden?.findings.some((f) => f.kind === "missing_proof")).toBe(true);
   });
 });
 

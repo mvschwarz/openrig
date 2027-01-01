@@ -246,6 +246,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         : err.code === "destination_required" ? 400
         : err.code === "annotation_required" ? 400
         : err.code === "decision_required" ? 400
+        : err.code === "signal_required" ? 400
         : err.code === "qitem_not_leg1_parked" ? 409
         : err.code === "answer_not_closed" ? 409
         : err.code === "answer_not_recorded" ? 400
@@ -326,6 +327,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         destinationSession?: string;
         body?: string;
         annotation?: string;
+        signal?: string;
         reason?: string;
         decision?: string;
         questionId?: string;
@@ -438,6 +440,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         destinationSession: body.destinationSession,
         body: body.body,
         annotation: body.annotation,
+        signal: typeof body.signal === "string" ? body.signal : undefined,
         reason: body.reason,
         decision: body.decision,
         ...(typeof body.questionId === "string" ? { questionId: body.questionId } : {}),

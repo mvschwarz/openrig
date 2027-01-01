@@ -49,6 +49,7 @@ vi.mock("node:child_process", async (importOriginal) => ({
 }));
 
 const UPDATE_OFF = "'-c' 'check_for_update_on_startup=false'";
+const REVIEWER = "-c 'approvals_reviewer=\"user\"'";
 const HIDE_NOTICES = "'-c' 'notice.hide_full_access_warning=true' '-c' 'notice.hide_gpt5_1_migration_prompt=true'";
 
 const workspaceEnvelope: CodexMemberPermissions = {
@@ -229,7 +230,7 @@ describe("Issue #2989 — native-resume-probe Codex show-and-label builder", () 
 
     // Plain floor: ambient OPENRIG_YOLO=1 must NOT leak -s danger-full-access.
     expect(buildNativeResumeCommand("codex", "tok-floor")).toBe(
-      `codex -s workspace-write ${UPDATE_OFF} resume 'tok-floor'`,
+      `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-floor'`,
     );
 
     // Explicit full_bypass + nonInterruptive: emits -s danger-full-access -a never plus notice flags.
@@ -324,7 +325,7 @@ describe("Issue #2989 — native-resume-probe Codex show-and-label builder", () 
         },
       }),
     ).toEqual({
-      command: `codex -s workspace-write ${UPDATE_OFF} resume 'tok-hist-ww-floor'`,
+      command: `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-hist-ww-floor'`,
       status: "recorded_uncertain",
       label: "launched with -s workspace-write (approval unrecorded); a resume now uses -s workspace-write",
     });
@@ -335,7 +336,7 @@ describe("Issue #2989 — native-resume-probe Codex show-and-label builder", () 
         recordedLaunch: observeCodexSandbox("-s workspace-write"),
       }),
     ).toEqual({
-      command: `codex -s workspace-write ${UPDATE_OFF} resume 'tok-1'`,
+      command: `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-1'`,
       status: "recorded_uncertain",
       label: "launched with -s workspace-write (approval unrecorded); a resume now uses -s workspace-write",
     });
@@ -346,7 +347,7 @@ describe("Issue #2989 — native-resume-probe Codex show-and-label builder", () 
       recordedLaunch: observeCodexSandbox("-s danger-full-access -a never"),
     });
     expect(fullToFloor).toEqual({
-      command: `codex -s workspace-write ${UPDATE_OFF} resume 'tok-diff'`,
+      command: `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-diff'`,
       status: "recorded_difference",
       label: "launched with -s danger-full-access -a never; a resume now uses -s workspace-write",
     });
@@ -383,7 +384,7 @@ describe("Issue #2989 — native-resume-probe Codex show-and-label builder", () 
       },
     });
     expect(historicalReadOnlyNull).toEqual({
-      command: `codex -s read-only -a on-request ${UPDATE_OFF} resume 'tok-hist-ro'`,
+      command: `codex -s read-only -a on-request ${UPDATE_OFF} ${REVIEWER} resume 'tok-hist-ro'`,
       status: "recorded_difference",
       label: "launched with -s read-only (approval unrecorded); a resume now uses -s read-only -a on-request",
     });
@@ -406,7 +407,7 @@ describe("Issue #2989 — native-resume-probe Codex show-and-label builder", () 
 
     // 3. No recorded launch: absent observation or unresolved named-profile observation.
     expect(buildCodexResumeDisplay("tok-none", { resolvedPosture: "floor" })).toEqual({
-      command: `codex -s workspace-write ${UPDATE_OFF} resume 'tok-none'`,
+      command: `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-none'`,
       status: "no_recorded_launch",
       label: "flags from current settings",
     });
@@ -685,7 +686,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     // Case 3a: No recorded launch initially -> "flags from current settings" while keeping command visible.
     let entry = getNodeInventory(db, rig.id)[0]!;
     let detail = getNodeDetail(db, rig.id, "dev.worker")!;
-    expect(entry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'sess-789'`);
+    expect(entry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'sess-789'`);
     expect(entry.resumeCommandLabel).toBe("flags from current settings");
     expect(detail.resumeCommandLabel).toBe("flags from current settings");
     expect(detail.recoveryGuidance?.commands[0]).toBe(entry.resumeCommand);
@@ -725,7 +726,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     // Case 1: Recorded match -> command visible, resumeCommandLabel is null, no drift/unrecorded label in notes.
     entry = getNodeInventory(db, rig.id)[0]!;
     detail = getNodeDetail(db, rig.id, "dev.worker")!;
-    expect(entry.resumeCommand).toBe(`codex -s read-only -a on-request ${UPDATE_OFF} resume 'sess-789'`);
+    expect(entry.resumeCommand).toBe(`codex -s read-only -a on-request ${UPDATE_OFF} ${REVIEWER} resume 'sess-789'`);
     expect(entry.resumeCommandLabel).toBeNull();
     expect(detail.recoveryGuidance?.notes).not.toContain("flags from current settings");
     expect(detail.recoveryGuidance?.notes.some((n) => n.startsWith("launched with "))).toBe(false);
@@ -760,7 +761,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     });
     entry = getNodeInventory(db, rig.id)[0]!;
     detail = getNodeDetail(db, rig.id, "dev.worker")!;
-    expect(entry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'sess-789'`);
+    expect(entry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'sess-789'`);
     expect(entry.resumeCommandLabel).toBe(
       "launched with -s danger-full-access -a never; a resume now uses -s workspace-write",
     );
@@ -801,7 +802,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     expect(entry.resumeCommandLabel).toBeNull();
     expect(detail.recoveryGuidance?.commands).toEqual([
       "cd /work/notoken",
-      `codex -s workspace-write ${UPDATE_OFF} resume --last`,
+      `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume --last`,
     ]);
     expect(detail.recoveryGuidance?.notes).toContain("flags from current settings");
 
@@ -886,11 +887,11 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       `codex -s danger-full-access -a never ${UPDATE_OFF} ${HIDE_NOTICES} resume 'tok-root'`,
     );
     expect(new Map(getNodeInventory(db, teamRig.id).map((e) => [e.logicalId, e])).get("dev.team")?.resumeCommand).toBe(
-      `codex -s workspace-write ${UPDATE_OFF} resume 'tok-team'`,
+      `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-team'`,
     );
     expect(getNodeDetail(db, teamRig.id, "dev.notoken")?.recoveryGuidance?.commands).toEqual([
       "cd /work/notoken",
-      `codex -s workspace-write ${UPDATE_OFF} resume --last`,
+      `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume --last`,
     ]);
 
     // 3. Unavailable table (failed SQLite read): inventory & detail stay readable without throwing, real launchOverride /
@@ -971,7 +972,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
 
     const legacyNodeEntry = getNodeInventory(db, legacyNodeRig.id)[0]!;
     const legacyNodeDetail = getNodeDetail(db, legacyNodeRig.id, "dev.legacy")!;
-    expect(legacyNodeEntry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-legacy-node'`);
+    expect(legacyNodeEntry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-legacy-node'`);
     expect(legacyNodeEntry.resumeCommand).toBe(
       await runRealRestoreResolvedResume(restoreOrchestrator, legacyNode.id, legacyNodeRig.id, "tok-legacy-node"),
     );
@@ -997,7 +998,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     registry.updateResumeToken(sLegacyRig.id, "codex_id", "tok-legacy-rig", "hook");
 
     const legacyRigEntry = getNodeInventory(db, legacyRig.id)[0]!;
-    expect(legacyRigEntry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-legacy-rig'`);
+    expect(legacyRigEntry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-legacy-rig'`);
     expect(legacyRigEntry.resumeCommand).toBe(
       await runRealRestoreResolvedResume(restoreOrchestrator, legacyRigNode.id, legacyRig.id, "tok-legacy-rig"),
     );
@@ -1024,7 +1025,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
 
     const precEntries = new Map(getNodeInventory(db, precRig.id).map((e) => [e.logicalId, e]));
     expect(precEntries.get("dev.locked")?.resumeCommand).toBe(
-      `codex -s workspace-write ${UPDATE_OFF} resume 'tok-locked'`,
+      `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-locked'`,
     );
     expect(precEntries.get("dev.locked")?.resumeCommand).toBe(
       await runRealRestoreResolvedResume(restoreOrchestrator, floorOverYolo.id, precRig.id, "tok-locked"),
@@ -1047,7 +1048,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     ).run(kernelLegacyNode.id);
 
     const klEntry = getNodeInventory(db, kernelLegacyRig.id)[0]!;
-    expect(klEntry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-kl'`);
+    expect(klEntry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-kl'`);
     expect(klEntry.resumeCommand).toBe(
       await runRealRestoreResolvedResume(restoreOrchestrator, kernelLegacyNode.id, kernelLegacyRig.id, "tok-kl"),
     );
@@ -1110,7 +1111,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       );
 
       expect(entries.get("dev.rigcustom")?.resumeCommand).toBe(
-        `codex -s workspace-write ${UPDATE_OFF} resume 'tok-rig-custom'`,
+        `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-rig-custom'`,
       );
       expect(entries.get("dev.rigcustom")?.resumeCommand).toBe(
         await runRealRestoreResolvedResume(restoreOrchestrator, rigCustomNode.id, rig.id, "tok-rig-custom"),
@@ -1137,7 +1138,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
         await runRealRestoreResolvedResume(restoreOrchestrator, rigCustomNode.id, rig.id, "tok-rig-custom"),
       );
       expect(entries.get("dev.nodecustom")?.resumeCommand).toBe(
-        `codex -s workspace-write ${UPDATE_OFF} resume 'tok-node-custom'`,
+        `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-node-custom'`,
       );
       expect(entries.get("dev.nodecustom")?.resumeCommand).toBe(
         await runRealRestoreResolvedResume(restoreOrchestrator, nodeCustom.id, rig.id, "tok-node-custom"),
@@ -1210,7 +1211,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       // Recorded match -> label is null in both projections; command uses independent expected literal flags.
       let entry = getNodeInventory(db, rig.id)[0]!;
       let detail = getNodeDetail(db, rig.id, "dev.envseat")!;
-      expect(entry.resumeCommand).toBe(`codex -s read-only -a ${approval} ${UPDATE_OFF} resume 'tok-${approval}'`);
+      expect(entry.resumeCommand).toBe(`codex -s read-only -a ${approval} ${UPDATE_OFF}${approval === "on-request" ? ` ${REVIEWER}` : ""} resume 'tok-${approval}'`);
       expect(entry.resumeCommandLabel).toBeNull();
       expect(detail.resumeCommandLabel).toBeNull();
       expect(detail.recoveryGuidance?.commands[0]).toBe(entry.resumeCommand);
@@ -1226,7 +1227,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       entry = getNodeInventory(db, rig.id)[0]!;
       detail = getNodeDetail(db, rig.id, "dev.envseat")!;
       const expectedLabel = `launched with -s read-only -a ${approval}; a resume now uses -s workspace-write`;
-      expect(entry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-${approval}'`);
+      expect(entry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-${approval}'`);
       expect(entry.resumeCommandLabel).toBe(expectedLabel);
       expect(detail.resumeCommandLabel).toBe(expectedLabel);
       expect(detail.recoveryGuidance?.notes).toContain(expectedLabel);
@@ -1337,7 +1338,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     ] as const) {
       const entry = byLogicalId.get(logicalId)!;
       const detail = getNodeDetail(db, rig.id, logicalId)!;
-      const expectedCmd = `codex -s workspace-write ${UPDATE_OFF} resume '${token}'`;
+      const expectedCmd = `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume '${token}'`;
       expect(entry.resumeCommand).toBe(expectedCmd);
       expect(entry.resumeCommandLabel).toBe(expectedUncertainLabel);
       expect(detail.resumeCommand).toBe(expectedCmd);
@@ -1353,7 +1354,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     expect(tokenlessEntry.resumeCommandLabel).toBeNull();
     expect(tokenlessDetail.recoveryGuidance?.commands).toEqual([
       "cd /work/tokenless",
-      `codex -s workspace-write ${UPDATE_OFF} resume --last`,
+      `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume --last`,
     ]);
     expect(tokenlessDetail.recoveryGuidance?.notes).toContain(expectedUncertainLabel);
 
@@ -1371,7 +1372,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
 
     const roMatchEntry = byLogicalId.get("dev.known-ro-match")!;
     const roMatchDetail = getNodeDetail(db, rig.id, "dev.known-ro-match")!;
-    expect(roMatchEntry.resumeCommand).toBe(`codex -s read-only -a on-request ${UPDATE_OFF} resume 'tok-j01-ro-match'`);
+    expect(roMatchEntry.resumeCommand).toBe(`codex -s read-only -a on-request ${UPDATE_OFF} ${REVIEWER} resume 'tok-j01-ro-match'`);
     expect(roMatchEntry.resumeCommandLabel).toBeNull();
     expect(roMatchDetail.resumeCommandLabel).toBeNull();
     expect(roMatchDetail.recoveryGuidance?.notes).not.toContain(expectedWorkspaceOptionsLabel);
@@ -1455,7 +1456,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       const unknownCodexPosture = restoreOrchestrator.resolveRestorePosture(unknownCodex.id, rig.id) as string;
       expect(unknownCodexPosture).toBe("legacy_custom_posture");
       const unknownCodexEntryBefore = new Map(getNodeInventory(db, rig.id).map((e) => [e.logicalId, e])).get("dev.unknown-codex")!;
-      expect(unknownCodexEntryBefore.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-m2-ux'`);
+      expect(unknownCodexEntryBefore.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-m2-ux'`);
       expect(unknownCodexEntryBefore.resumeCommandLabel).toBe("flags from current settings");
       codexSent.length = 0;
       const uxRes = await callAttemptResume(
@@ -1499,7 +1500,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       ).run(emptyCodex.id);
       registry.updateResumeToken(registry.registerSession(emptyCodex.id, "dev-empty-codex@m2").id, "codex_id", "tok-m2-ex", "hook");
 
-      const expectedEmptyCodexCmd = `codex -s workspace-write ${UPDATE_OFF} resume 'tok-m2-ex'`;
+      const expectedEmptyCodexCmd = `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-m2-ex'`;
       const expectedEmptyUnrecordedLabel =
         "saved posture empty, showing fallback -s workspace-write (managed resume posture unknown)";
       const expectedEmptyRecordedLabel =
@@ -1619,7 +1620,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       const expectedWrappedEmptyLabel =
         `${expectedEmptyUnrecordedLabel}; omits launch_wrapper (managed resume uses the wrapper)`;
       expect(getNodeInventory(db, emptyRig.id)[0]?.resumeCommand).toBe(
-        `codex -s workspace-write ${UPDATE_OFF} resume 'tok-m2-rew'`,
+        `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-m2-rew'`,
       );
 
       // Assert all 4 M2 empty-posture combinations (inventory/detail x unrecorded/recorded) plus wrapped rig-empty composition,
@@ -1675,7 +1676,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       registry.updateResumeToken(registry.registerSession(rigSeat.id, "dev-rig-raw@m2").id, "codex_id", "tok-m2-rr", "hook");
       expect(restoreOrchestrator.resolveRestorePosture(rigSeat.id, unknownRig.id) as string).toBe("rig_custom_raw");
       expect(getNodeInventory(db, unknownRig.id)[0]?.resumeCommand).toBe(
-        `codex -s workspace-write ${UPDATE_OFF} resume 'tok-m2-rr'`,
+        `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-m2-rr'`,
       );
       expect(getNodeInventory(db, unknownRig.id)[0]?.resumeCommandLabel).toBe("flags from current settings");
 
@@ -1849,9 +1850,9 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
 
       expect(realNodeYoloCmd).toBe(`codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-f01-node-yolo'`);
       expect(realInhYoloCmd).toBe(`codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-f01-inh-yolo'`);
-      expect(realNodeNoneCmd).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-f01-node-none'`);
+      expect(realNodeNoneCmd).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-f01-node-none'`);
       expect(realRigYoloCmd).toBe(`codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-f01-rig-yolo'`);
-      expect(realRigNoneCmd).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-f01-rig-none'`);
+      expect(realRigNoneCmd).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-f01-rig-none'`);
 
       // Genuine custom seat and rig policies agree between display and real RestoreOrchestrator.
       const nodeEntries = new Map(getNodeInventory(db, nodeRig.id).map((e) => [e.logicalId, e]));
@@ -1862,7 +1863,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
         await runRealRestoreResolvedResume(restoreOrchestrator, genuineSeatNode.id, nodeRig.id, "tok-f01-genuine-seat"),
       );
       expect(getNodeInventory(db, genuineRig.id)[0]?.resumeCommand).toBe(
-        `codex -s workspace-write ${UPDATE_OFF} resume 'tok-f01-genuine-rig'`,
+        `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-f01-genuine-rig'`,
       );
       expect(getNodeInventory(db, genuineRig.id)[0]?.resumeCommand).toBe(
         await runRealRestoreResolvedResume(restoreOrchestrator, genuineRigSeat.id, genuineRig.id, "tok-f01-genuine-rig"),
@@ -1885,12 +1886,12 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
         staleNodeYoloDetail: `codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-f01-node-yolo'`,
         staleInheritedYoloInventory: `codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-f01-inh-yolo'`,
         staleInheritedYoloDetail: `codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-f01-inh-yolo'`,
-        staleNodeNoneInventory: `codex -s workspace-write ${UPDATE_OFF} resume 'tok-f01-node-none'`,
-        staleNodeNoneDetail: `codex -s workspace-write ${UPDATE_OFF} resume 'tok-f01-node-none'`,
+        staleNodeNoneInventory: `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-f01-node-none'`,
+        staleNodeNoneDetail: `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-f01-node-none'`,
         staleRigYoloInventory: `codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-f01-rig-yolo'`,
         staleRigYoloDetail: `codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-f01-rig-yolo'`,
-        staleRigNoneInventory: `codex -s workspace-write ${UPDATE_OFF} resume 'tok-f01-rig-none'`,
-        staleRigNoneDetail: `codex -s workspace-write ${UPDATE_OFF} resume 'tok-f01-rig-none'`,
+        staleRigNoneInventory: `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-f01-rig-none'`,
+        staleRigNoneDetail: `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-f01-rig-none'`,
       });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1993,10 +1994,10 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
 
         // Display checks statSync().isFile() and NEVER calls readFileSync on FIFO paths.
         expect(entries.get("dev.fifo-node")?.resumeCommand).toBe(
-          `codex -s workspace-write ${UPDATE_OFF} resume 'tok-f02-fifo-node'`,
+          `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-f02-fifo-node'`,
         );
         expect(fifoNodeDetail.recoveryGuidance?.commands[0]).toBe(
-          `codex -s workspace-write ${UPDATE_OFF} resume 'tok-f02-fifo-node'`,
+          `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-f02-fifo-node'`,
         );
         expect(entries.get("dev.fifo-rig")?.resumeCommand).toBe(
           `codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-f02-fifo-rig'`,
@@ -2139,7 +2140,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       launchWrapper: wrapper,
     });
     expect(matchedWrapped).toEqual({
-      command: `codex -s read-only -a on-request ${UPDATE_OFF} resume 'tok-wrap-direct'`,
+      command: `codex -s read-only -a on-request ${UPDATE_OFF} ${REVIEWER} resume 'tok-wrap-direct'`,
       status: "recorded_match",
       label: expectedOmission,
     });
@@ -2148,7 +2149,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       launchWrapper: wrapper,
     });
     expect(unrecordedWrapped).toEqual({
-      command: `codex -s workspace-write ${UPDATE_OFF} resume 'tok-wrap-unrec'`,
+      command: `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-wrap-unrec'`,
       status: "no_recorded_launch",
       label: `flags from current settings; ${expectedOmission}`,
     });
@@ -2175,7 +2176,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
       },
     );
     expect(diffWrapped).toEqual({
-      command: `codex --no-daemon -s workspace-write ${UPDATE_OFF} resume 'tok-wrap-diff'`,
+      command: `codex --no-daemon -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-wrap-diff'`,
       status: "recorded_difference",
       label: `launched with -s danger-full-access -a never; a resume now uses -s workspace-write; ${expectedOmission}`,
     });
@@ -2237,7 +2238,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
 
     const matchEntry = byLogical.get("dev.wrap-match")!;
     const matchDetail = getNodeDetail(db, rig.id, "dev.wrap-match")!;
-    const expectedMatchCmd = `codex -s read-only -a on-request ${UPDATE_OFF} resume 'tok-wrap-match'`;
+    const expectedMatchCmd = `codex -s read-only -a on-request ${UPDATE_OFF} ${REVIEWER} resume 'tok-wrap-match'`;
     expect(matchEntry.resumeCommand).toBe(expectedMatchCmd);
     expect(matchEntry.resumeCommandLabel).toBe(expectedOmission);
     expect(matchDetail.resumeCommand).toBe(expectedMatchCmd);
@@ -2249,7 +2250,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     const uncertainDetail = getNodeDetail(db, rig.id, "dev.wrap-uncertain")!;
     const expectedUncertainWrapped =
       `launched with -s workspace-write (approval unrecorded); a resume now uses -s workspace-write; ${expectedOmission}`;
-    expect(uncertainEntry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-wrap-uncertain'`);
+    expect(uncertainEntry.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-wrap-uncertain'`);
     expect(uncertainEntry.resumeCommandLabel).toBe(expectedUncertainWrapped);
     expect(uncertainDetail.resumeCommandLabel).toBe(expectedUncertainWrapped);
     expect(uncertainDetail.recoveryGuidance?.notes).toContain(expectedUncertainWrapped);
@@ -2260,7 +2261,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
     expect(tokenlessEntry.resumeCommandLabel).toBeNull();
     expect(tokenlessDetail.recoveryGuidance?.commands).toEqual([
       "cd /work/wrap-tokenless",
-      `codex -s workspace-write ${UPDATE_OFF} resume --last`,
+      `codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume --last`,
     ]);
     expect(tokenlessDetail.recoveryGuidance?.notes).toContain(`flags from current settings; ${expectedOmission}`);
 
@@ -2368,8 +2369,8 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
         expect(statCounts.get(modeOnlyPath) ?? 0).toBe(0);
         expect(invA.get("dev.shared-a")?.resumeCommand).toBe(`codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-m4-a'`);
         expect(invA.get("dev.shared-b")?.resumeCommand).toBe(`codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-m4-b'`);
-        expect(invA.get("dev.rig-inh-1")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-m4-r1'`);
-        expect(invA.get("dev.rig-inh-2")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-m4-r2'`);
+        expect(invA.get("dev.rig-inh-1")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-m4-r1'`);
+        expect(invA.get("dev.rig-inh-2")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-m4-r2'`);
         expect(invA.get("dev.mode-override")?.resumeCommand).toBe(`codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-m4-mode'`);
 
         // 2. All-rigs inventory build reads sharedNodePath ONCE across rigA + rigB.
@@ -2387,8 +2388,8 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
         readCounts.clear();
         const invAfterEdit = new Map(getNodeInventory(db, rigA.id).map((e) => [e.logicalId, e]));
         expect(readCounts.get(sharedNodePath)).toBe(1);
-        expect(invAfterEdit.get("dev.shared-a")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-m4-a'`);
-        expect(invAfterEdit.get("dev.shared-b")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-m4-b'`);
+        expect(invAfterEdit.get("dev.shared-a")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-m4-a'`);
+        expect(invAfterEdit.get("dev.shared-b")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-m4-b'`);
 
         // 4. Unreadable shared target: probed ONCE per build, and each seat falls back to its OWN persisted posture.
         fs.unlinkSync(sharedNodePath);
@@ -2397,7 +2398,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
         const invAfterUnlink = new Map(getNodeInventory(db, rigA.id).map((e) => [e.logicalId, e]));
         expect(statCounts.get(sharedNodePath)).toBe(1);
         expect(readCounts.get(sharedNodePath) ?? 0).toBe(0);
-        expect(invAfterUnlink.get("dev.shared-a")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-m4-a'`);
+        expect(invAfterUnlink.get("dev.shared-a")?.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-m4-a'`);
         expect(invAfterUnlink.get("dev.shared-b")?.resumeCommand).toBe(
           `codex -s danger-full-access -a never ${UPDATE_OFF} resume 'tok-m4-b'`,
         );
@@ -2498,7 +2499,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
           codexPermissions: readOnlyOnRequestEnvelope,
           recordedLaunch: recordedWorkspaceLaunch,
         },
-        expectedCommand: `codex -s read-only -a on-request ${UPDATE_OFF} resume 'tok-ws-opt'`,
+        expectedCommand: `codex -s read-only -a on-request ${UPDATE_OFF} ${REVIEWER} resume 'tok-ws-opt'`,
         expectedStatus: "recorded_difference",
         expectedLabel: "launched with -s workspace-write -a never; a resume now uses -s read-only -a on-request",
       },
@@ -2508,7 +2509,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
           codexPermissions: readOnlyOnRequestEnvelope,
           recordedLaunch: recordedReadOnlyLaunch,
         },
-        expectedCommand: `codex -s read-only -a on-request ${UPDATE_OFF} resume 'tok-ws-opt'`,
+        expectedCommand: `codex -s read-only -a on-request ${UPDATE_OFF} ${REVIEWER} resume 'tok-ws-opt'`,
         expectedStatus: "recorded_match",
         expectedLabel: null,
       },
@@ -2519,7 +2520,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
           recordedLaunch: recordedReadOnlyLaunch,
           launchWrapper: wrapper,
         },
-        expectedCommand: `codex -s read-only -a on-request ${UPDATE_OFF} resume 'tok-ws-opt'`,
+        expectedCommand: `codex -s read-only -a on-request ${UPDATE_OFF} ${REVIEWER} resume 'tok-ws-opt'`,
         expectedStatus: "recorded_match",
         expectedLabel: "omits launch_wrapper (managed resume uses the wrapper)",
       },
@@ -2690,7 +2691,7 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
 
     const roEntry = byLogical.get("dev.ro-control")!;
     const roDetail = getNodeDetail(db, rig.id, "dev.ro-control")!;
-    expect(roEntry.resumeCommand).toBe(`codex -s read-only -a on-request ${UPDATE_OFF} resume 'tok-ro-control'`);
+    expect(roEntry.resumeCommand).toBe(`codex -s read-only -a on-request ${UPDATE_OFF} ${REVIEWER} resume 'tok-ro-control'`);
     expect(roEntry.resumeCommandLabel).toBeNull();
     expect(roDetail.resumeCommandLabel).toBeNull();
   });

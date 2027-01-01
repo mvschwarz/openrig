@@ -36,7 +36,8 @@ it.each([false, true])("exercises real isolated tmux without an agent provider (
         if (!file) throw Error("missing executable");
         return (await exec(file, args, { timeout: 10_000 })).stdout;
       }, ["-L", socket]);
-    const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name)); tmux.deliveryGuard = guard;
+    const guard = new SeatDeliveryGuard(f.db, name => resolveGuardTarget(f.db, name)); tmux.deliveryGuard = guard; // the adapter attaches its own input reader; the test reads an empty composer instead
+    guard.attachInputInspection(async () => ({ state: "empty" }) as never, async () => false);
     const lifecycle = new SeatLifecycleService({ db: f.db, rigRepo: new RigRepository(f.db), sessionRegistry: new SessionRegistry(f.db), eventBus: f.bus, tmuxAdapter: tmux });
     let at = 0;
     const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at });
@@ -47,7 +48,7 @@ it.each([false, true])("exercises real isolated tmux without an agent provider (
     expect((await run("display-message", "-p", "-t", pane, "#{pane_id}:#{pane_dead}")).trim()).toBe(`${pane}:${observe ? 0 : 1}`);
     expect(new SessionRegistry(f.db).getBindingForNode("a")?.tmuxPane).toBe(pane);
     expect(getNodeInventory(f.db, "r")[0]?.standbyStopped).toBe(observe ? undefined : true);
-    expect(f.db.prepare("SELECT resume_token FROM sessions WHERE id='s'").get()).toEqual({ resume_token: "/fixture/session.jsonl" });
+    expect(f.db.prepare("SELECT resume_token FROM sessions WHERE id='s'").get()).toEqual({ resume_token: f.sessionFile });
     expect(f.db.prepare("SELECT count(*) AS count FROM sessions").get()).toEqual({ count: 1 });
     expect(f.events().at(-1)).toMatchObject(observe ? { decision: "would-reap-observe" } : { phase: "effect", result: { ok: true } });
   } finally {

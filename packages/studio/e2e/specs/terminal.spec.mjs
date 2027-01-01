@@ -1,6 +1,6 @@
 // What an agent's Terminal tab looks like, as screenshots. Each test draws one scenario with the harness
 // (test/browser/terminal.mjs: a fake ctx and a scripted terminal socket, no daemon) and screenshots the tab. The checks behind these
-// pictures (rows, font, wrap columns, the link) run in harnesses.spec.mjs; this file is only the look.
+// pictures (rows, font, wrap columns, the link) run in harnesses.spec.mjs; this file is the look, and the keys that leave the terminal.
 import { test, expect } from "@playwright/test";
 
 const C = { g: "\x1b[32m", y: "\x1b[33m", b: "\x1b[34m", m: "\x1b[35m", c: "\x1b[36m", r: "\x1b[31m", d: "\x1b[2m", B: "\x1b[1m", x: "\x1b[0m" };
@@ -74,3 +74,12 @@ test("Open all terminals: the link, where Herdr can be carried", async ({ page }
   await expect(main).toHaveScreenshot("open-all-terminals.png");
 });
 
+// Here, not in the harness: a scripted key event never moves focus, only a real key press does.
+for (const key of ["Tab", "Shift+Tab"]) test(`Watch: ${key} moves focus out of the terminal`, async ({ page }) => {
+  await draw(page, { s: { stream: SHELL } });
+  const input = page.getByRole("textbox", { name: "Terminal input" });
+  await input.focus();
+  await expect(input).toBeFocused();
+  await page.keyboard.press(key);
+  await expect(page.locator(".xterm :focus")).toHaveCount(0);
+});

@@ -93,7 +93,7 @@ it("refuses a relay to an ordinary ask at an agent's own address by naming it an
   expect(refused.message).toMatch(new RegExp(`^This ask is addressed to ${conversation}, not to a registered person, so it takes no `
     + `relayed answer\\. If you aren't the agent at that address, give the person's words to that agent\\. If you are, record their `
     + `answer by closing it: OPENRIG_SESSION_NAME='${conversation}' rig queue update '${question.qitemId}' --state done `
-    + `--closure-reason no-follow-on --resolution '<their words>'$`));
+    + `--closure-reason no-follow-on --resolution-file <a file holding their words>$`));
   expect(refused.message).not.toContain("permission requests or host pairing");
   // An agent's ordinary seat isn't a conversation: the refusal says so without a close to copy.
   const seatAsk = await f.repo.create({ sourceSession: asker, destinationSession: "dev-build@team", summary: "Plan?",
@@ -463,4 +463,40 @@ it("returns a changed direct answer to the asker after a reopen, without duplica
   const after2 = f.db.prepare("SELECT qitem_id FROM queue_items WHERE destination_session = ? AND body LIKE ?")
     .all(asker, "%changed after reopen%");
   expect(after2.map(r => r.qitem_id)).toEqual(rows.map(r => r.qitem_id));
+});
+
+// A relay may say what it saw (expect: the ask's summary and questions as the caller read them). Core compares them inside the write: an ask
+// reworded since is refused with 409 subject_changed and nothing is written, so an answer never lands on a question its person didn't see.
+// A caller that sends no expect writes as before.
+it("a relay that says what it saw is refused when the ask was reworded since; one that doesn't is unchanged", async () => {
+  const f = await fixture();
+  const seen = { summary: "Synthetic ask", humanQuestions: [] };
+  f.db.prepare("UPDATE queue_items SET summary = ? WHERE qitem_id = ?").run("Synthetic ask, reworded", f.ask.qitemId);
+  const refused = await f.relay({ expect: seen });
+  expect(refused.status).toBe(409);
+  expect((await refused.json()).error).toBe("subject_changed");
+  expect(f.history()).toEqual([]);
+  // Without expect, as every caller before this: written.
+  expect((await f.relay()).status).toBe(200);
+});
+
+it("a relay whose expect matches the ask is written; a changed choice is a changed question too", async () => {
+  const f = await fixture(true);
+  const seen = { summary: "Synthetic ask", humanQuestions: questions.map(q => ({ question: q.question, options: q.options.map(o => ({ label: o.label })) })) };
+  const ok = await f.relay({ questionId: "first", optionId: "yes", text: "Yes", expect: seen });
+  expect(ok.status).toBe(200);
+  const g = await fixture(true);
+  const relabelled = questions.map(q => q.id === "second" ? { ...q, options: [{ id: "yes", label: "Yes, ship it" }, q.options[1]] } : q);
+  g.db.prepare("UPDATE queue_items SET human_questions = ? WHERE qitem_id = ?").run(JSON.stringify(relabelled), g.ask.qitemId);
+  const refused = await g.relay({ questionId: "first", optionId: "yes", text: "Yes", expect: seen });
+  expect(refused.status).toBe(409);
+  expect((await refused.json()).error).toBe("subject_changed");
+});
+
+it("a malformed expect is the caller's: 400, nothing written", async () => {
+  const f = await fixture();
+  for (const expectField of [{ summary: 3 }, { summary: "x", humanQuestions: "no" }, "seen"]) {
+    expect((await f.relay({ expect: expectField })).status).toBe(400);
+  }
+  expect(f.history()).toEqual([]);
 });

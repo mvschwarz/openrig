@@ -35,14 +35,28 @@ export interface KernelSignIn {
   confirmed: string[];
   /** Claude seats with neither a finished turn nor a recorded sign-in failure: OpenRig can't tell. Sorted as `confirmed` is. */
   unconfirmed: string[];
-  /** Claude seats (also in `attention`) whose current served activity is a Claude authentication failure: the seats the fresh
-   *  launch is for. A question, a held message, a billing failure or a startup error isn't one. */
+  /** Claude seats (also in `attention`) whose current served activity is a Claude authentication failure, or whose resumed
+   *  conversation's latest reply is Claude's login refusal: the seats the fresh launch is for. A question, a held message, a billing
+   *  failure or a startup error isn't one. */
   signedOut: string[];
 }
 
-/** The seat's served activity is a current Claude authentication failure (a StopFailure the daemon still counts, not stale). */
+/** The daemon's report, in a restored seat's recorded error, that its resumed Claude conversation's latest reply is Claude's login
+ *  refusal: the sentence that names it, with Claude's quoted refusal. The rest of that error says to run /login in the seat. */
+const RESUMED_LOGIN_REFUSAL = /The resumed Claude conversation's latest reply is Claude's login refusal(?: \("[^"]*"\))?/;
+
+/** Why the seat's Claude sign-in failed: a current Claude authentication failure the daemon serves as its activity (a StopFailure it
+ *  still counts, not stale), or a resumed conversation whose latest reply is Claude's login refusal, with no finished turn since.
+ *  null for anything else. */
+function claudeSignInFailure(node: NodeEntry): string | null {
+  if (node.runtime !== "claude-code") return null;
+  const served = providerFailureReason(node);
+  if (served?.split(" ")[0] === "provider_auth_error") return served;
+  return finishedClaudeTurn(node) ? null : node.latestError?.match(RESUMED_LOGIN_REFUSAL)?.[0] ?? null;
+}
+
 function claudeSignInFailed(node: NodeEntry): boolean {
-  return node.runtime === "claude-code" && providerFailureReason(node)?.split(" ")[0] === "provider_auth_error";
+  return claudeSignInFailure(node) !== null;
 }
 
 /** #5275: the kernel's Claude sign-in, when its status says the daemon couldn't confirm it: the daemon's note and the kernel's
@@ -147,13 +161,13 @@ export async function checkSeatAttention(client: DaemonClient, seats: readonly s
         }
         const question = servesQuestion(node);
         // A live question names its own reason. An older recorded error would describe something else.
-        // #5275: while the kernel's sign-in is unconfirmed, a Claude seat whose turn failed on its sign-in gets one recovery, the fresh
-        // launch (attentionLines). Its reason is that failure, not a recorded startup error that says to continue the seat: continuing
-        // keeps its old terminal, which a token exported in the shell's startup files since never reaches. Every other seat keeps its own
-        // reason and advice.
+        // #5275: while the kernel's sign-in is unconfirmed, a Claude seat whose sign-in failed (its turn, or its resumed conversation's
+        // latest reply) gets one recovery, the fresh launch (attentionLines). Its reason is that failure, not a recorded error that says
+        // to continue the seat or run /login in it: its old terminal never gets a token exported in the shell's startup files since.
+        // Every other seat keeps its own reason and advice.
         const signedOut = !question && !!check.signIn?.seats.includes(seat) && claudeSignInFailed(node);
         check.attention.push({ seat, reason: question ? questionReason(node) ?? "reason unavailable"
-          : signedOut ? providerFailureReason(node)! : attentionReason(node), waitingOnPerson: question });
+          : signedOut ? claudeSignInFailure(node)! : attentionReason(node), waitingOnPerson: question });
         if (signedOut) check.signIn!.signedOut.push(seat);
       }
     }
@@ -209,14 +223,15 @@ export function withoutContinueAdvice(text: string, seats: readonly string[]): s
 }
 
 /** `rig ps`'s nodes, with each kernel Claude seat whose sign-in failed while the kernel's sign-in is unconfirmed showing that
- *  failure and its fresh launch in place of a recorded startup error that says to continue it (the rule checkSeatAttention
- *  applies). The kernel's status is read only when a listed seat could be one; an unreadable status leaves every seat as recorded.
- *  `host` names the registered host the nodes were read from, when it isn't this machine's daemon: `rig seat launch` acts on the
- *  daemon of the shell it runs in, so the recovery says to run it on that host. */
+ *  failure and its fresh launch in place of a recorded error that says to continue it, or to run /login in it (the rule
+ *  checkSeatAttention applies). The kernel's status is read only when a listed seat could be one; an unreadable status leaves
+ *  every seat as recorded. `host` names the registered host the nodes were read from, when it isn't this machine's daemon:
+ *  `rig seat launch` acts on the daemon of the shell it runs in, so the recovery says to run it on that host. */
 export async function withKernelSignInRecovery(client: DaemonClient, nodes: NodeEntry[],
   options?: Parameters<DaemonClient["get"]>[1], host?: string): Promise<{ nodes: NodeEntry[]; signedOut: Set<string> }> {
   const signedOut = new Set<string>();
-  const candidate = (node: NodeEntry) => signInFailureCandidate(node) && !!node.latestError?.includes("rig seat continue");
+  const candidate = (node: NodeEntry) => signInFailureCandidate(node)
+    && (!!node.latestError?.includes("rig seat continue") || RESUMED_LOGIN_REFUSAL.test(node.latestError ?? ""));
   if (!nodes.some(candidate)) return { nodes, signedOut };
   const kernel = await readKernelSignIn(client, options);
   if (!kernel) return { nodes, signedOut };
@@ -225,7 +240,7 @@ export async function withKernelSignInRecovery(client: DaemonClient, nodes: Node
       const seat = node.canonicalSessionName;
       if (!seat || !candidate(node) || !kernel.claudeSeats.has(seat)) return node;
       signedOut.add(seat);
-      return { ...node, latestError: `${providerFailureReason(node)}. ${signInRecoverySentence([seat])} `
+      return { ...node, latestError: `${claudeSignInFailure(node)}. ${signInRecoverySentence([seat])} `
         + `${host ? `On host ${host}, start it with` : "Start it with"}: ${signInLaunchCommand(seat)}` };
     }),
     signedOut,

@@ -82,6 +82,14 @@ export async function defaultOpenCodexDatabaseHomeByPid(pid: number,
   return homes.size === 1 ? [...homes][0] : undefined;
 }
 
+/** {@link CodexThreadIdResolver.openDatabaseHome}'s answers, module-wide because the generation-record read builds a
+ *  resolver per call and is polled: without it every poll runs lsof again (macOS). Keyed by pid and start time, so a
+ *  reused pid misses. One home is kept; no answer (none, several, failed, timed out), or one read inside the start
+ *  second, only until the retry delay passes. */
+const openHomes = new Map<string, { home: Promise<string | undefined>; until: number }>();
+const MAX_OPEN_HOMES = 256;
+const OPEN_HOME_RETRY_MS = 30_000;
+
 function sameDirectory(a: string, b: string): boolean {
   try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return nodePath.resolve(a) === nodePath.resolve(b); }
 }
@@ -187,7 +195,7 @@ export class CodexThreadIdResolver {
     // Absence is established by the same home read again with discovery and readability recorded (the first may be incremental).
     const declared = await this.resolveWithReadability(pid, identity);
     if (declared.thread || declared.reason !== "no_log_row" || !declared.fullyReadable) return {};
-    const open = await this.openDatabaseHome(pid);
+    const open = await this.openDatabaseHome(pid, identity);
     if (!open || sameDirectory(open, this.opts.codexHome)) return {};
     // A lone joined conversation isn't the one when a database there went unread or unfound: it could hold another.
     const readability: Readability = { complete: true, unreadable: false };
@@ -196,9 +204,27 @@ export class CodexThreadIdResolver {
   }
 
   /** The one directory whose Codex logs or state databases `pid` holds open, or undefined when there's none, several,
-   *  or the OS can't say. */
-  async openDatabaseHome(pid: number): Promise<string | undefined> {
-    try { return await (this.opts.openDatabaseHomeByPid ?? defaultOpenCodexDatabaseHomeByPid)(pid); } catch { return undefined; }
+   *  or the OS can't say. With the process's `identity`, the OS's answer is cached ({@link openHomes}); an injected
+   *  reader is asked every time. */
+  async openDatabaseHome(pid: number, identity?: string): Promise<string | undefined> {
+    const read = async () => {
+      try { return await (this.opts.openDatabaseHomeByPid ?? defaultOpenCodexDatabaseHomeByPid)(pid); } catch { return undefined; }
+    };
+    if (!identity || this.opts.openDatabaseHomeByPid) return read();
+    const now = this.opts.now ?? Date.now;
+    const key = `${pid}|${identity}`;
+    const cached = openHomes.get(key);
+    if (cached && now() < cached.until) return cached.home;
+    const minTs = lstartToMinTs(identity);
+    const settled = minTs !== undefined && now() >= (minTs + 1) * 1000;
+    // Stored before it answers, so reads made meanwhile share the one scan.
+    const entry = { home: read(), until: Infinity };
+    openHomes.delete(key);
+    if (openHomes.size >= MAX_OPEN_HOMES) openHomes.delete(openHomes.keys().next().value!);
+    openHomes.set(key, entry);
+    const home = await entry.home;
+    if (!home || !settled) entry.until = now() + OPEN_HOME_RETRY_MS;
+    return home;
   }
 
   /**

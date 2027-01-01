@@ -108,6 +108,47 @@ const stateChipOf = (i) => { const w = i.stateWords ?? i.state ?? ""; const k = 
   return w ? html`<span class="chip ${k}">${w}</span>` : ""; };
 const itemLink = (i, ctx) => html`<a href="${ctx.href({ item: i.id })}"><b style="font-weight:500">${i.title ?? "(no summary)"}</b></a>`;
 
+/** A time as the viewer reads a schedule: "Fri 9:00 AM" this week, "Tue 6 Jan 9:00 AM" further out. */
+export function nextWords(iso, now = Date.now()) {
+  const d = new Date(iso ?? ""); if (Number.isNaN(d.getTime())) return "";
+  const far = d.getTime() - now > 6 * 86_400_000;
+  return d.toLocaleString([], { weekday: "short", ...(far ? { day: "numeric", month: "short" } : {}), hour: "numeric", minute: "2-digit" });
+}
+export const SCHEDULE_WORDS = Object.freeze({
+  head: "Schedule",
+  duty: (every) => `${every} duty`.toUpperCase(),
+  next: (when) => `next ${when}`,
+  state: { "on-schedule": "On schedule", late: "Late", stopped: "Stopped", missing: "Reminder not found", unknown: "Its schedule couldn't be read", unnamed: "No reminder named on its line", paced: "Paced by its wake window" },
+  pacedBy: (w) => `at most ${w}`,
+  specUnread: "Its schedule couldn't be read: Studio couldn't read this service's SPEC.md.",
+  handledUnknown: "What it handled in the last day couldn't be counted: the work couldn't be read completely.",
+  more: (n) => `${n} more ${n === 1 ? "duty isn't" : "duties aren't"} shown here.`,
+  elsewhere: (machine) => `This service's schedule shows in ${machine}'s Studio.`,
+  lateSince: (when) => `due ${when}`,
+  unread: "Its reminder couldn't be read just now.",
+  handled: (h) => `${h.day} handled in the last day · ${h.forYou} for you`,
+  none: "No standing duty here names its reminder yet. A duty on a schedule shows here once its SPEC.md line names its reminder's id.",
+  noneShown: "None of the duties shown here names its reminder yet. A duty on a schedule shows its clock once its SPEC.md line names its reminder's id.",
+});
+/** The service's schedule: each standing duty's clock (its reminder's), then what it handled in the last day. Exported for the tests. */
+export function scheduleHtml(s, now = Date.now()) {
+  const duties = Array.isArray(s?.duties) ? s.duties : null;
+  if (!duties && !s?.handled && !s?.scheduleUnread && !s?.handledUnknown && !s?.scheduleOn) return "";
+  const chip = (/** @type {any} */ d) => d.state === "on-schedule" ? "ok" : d.state === "late" || d.state === "missing" ? "bad" : "";
+  const row = (/** @type {any} */ d) => html`<div class="wduty" data-duty-state=${d.known ? d.state : "unknown"}><span class="sub">${SCHEDULE_WORDS.duty(d.every ?? "Standing")}</span>
+    <b style="font-weight:500">${d.words}</b>${d.known === false ? html`<span class="sub">${SCHEDULE_WORDS.unread}</span>`
+      : html`${d.next && d.state === "on-schedule" ? html` <span class="sub">${SCHEDULE_WORDS.next(nextWords(d.next, now))}</span>` : ""}${
+        d.state === "late" ? html` <span class="sub">${SCHEDULE_WORDS.lateSince(nextWords(d.lateSince, now))}</span>` : ""}${
+        d.state === "paced" && d.pacedBy ? html` <span class="sub">${SCHEDULE_WORDS.pacedBy(d.pacedBy)}</span>` : ""} <span class="chip ${chip(d)}">${SCHEDULE_WORDS.state[d.state] ?? d.state}</span>`}</div>`;
+  // Every duty is listed (or counted past the first twelve), named or not; the setup note is added when none shown names a reminder.
+  const named = duties?.some((d) => d.state !== "unnamed");
+  return html`<h3 class="h3s">${SCHEDULE_WORDS.head}</h3>${s.scheduleOn ? html`<p class="sub">${SCHEDULE_WORDS.elsewhere(s.scheduleOn)}</p>`
+      : s.scheduleUnread ? html`<p class="sub" role="note">${SCHEDULE_WORDS.specUnread}</p>`
+      : duties ? html`${duties.length ? html`<div class="wduties">${duties.map(row)}</div>` : ""}${
+        s.dutiesMore ? html`<p class="sub">${SCHEDULE_WORDS.more(s.dutiesMore)}</p>` : ""}${!named ? html`<p class="sub">${s.dutiesMore ? SCHEDULE_WORDS.noneShown : SCHEDULE_WORDS.none}</p>` : ""}` : ""}${
+    s.handled ? html`<p class="sub" data-handled>${SCHEDULE_WORDS.handled(s.handled)}</p>` : s.handledUnknown ? html`<p class="sub" role="note">${SCHEDULE_WORDS.handledUnknown}</p>` : ""}`;
+}
+
 /** A service's health view. `plan`: the mission plan (its `service` and `slices`). */
 export function servicePage(plan, ctx) {
   const m = plan.mission, s = m.service ?? { known: false }, project = m.project ?? null;
@@ -137,6 +178,7 @@ export function servicePage(plan, ctx) {
     s.known === false ? html`<p class="sub" role="note">${plan.itemsWhy || "The work couldn't be read, so the numbers aren't shown."}</p>`
       : summary([["Open items", String(s.open ?? 0)], ["Oldest open", s.oldest ? age(s.oldest) : "—", isDays(age(s.oldest)) ? "old" : ""], ["Need you", String(s.needsYou ?? 0), s.needsYou ? "hot" : ""], ["Last activity", s.last ? luCell(s.last.at) : "—", "small"]]),
     s.known !== false && s.stuckKnown === false ? html`<p class="sub" role="note">${STUCK_UNKNOWN}</p>` : "", noProjectNote(s, "service"),
+    scheduleHtml(s),
     attention.length ? html`<h3 class="h3s">Needs you</h3><div class="wasks">${asks}</div>${s.attentionMore ? html`<p class="sub">${`And ${s.attentionMore} more.`}</p>` : ""}` : "",
     html`<h3 class="h3s">Areas</h3>${servicesTable(rows, "Area")}`,
     html`<h3 class="h3s">Lately</h3>${recent.length ? html`<div class="card tblw"><table class="tbl wsvc"><thead><tr><th>When</th><th>Where</th><th>What</th><th>State</th></tr></thead><tbody>${lately}</tbody></table></div>`

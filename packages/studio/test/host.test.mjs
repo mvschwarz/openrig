@@ -45,7 +45,7 @@ test("the local page needs no sign-in; a foreign Host or Origin is still refused
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   // A Studio whose Core has no network bindings route (this fake, or an older Core): its network is unknown, never "No network".
   // home: false: this host has no Files root, so no folder for the Press, and Home stays hidden (network-only).
-  assert.deepEqual(withCommit(await (await get("/api/studio/info")).json()), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
+  assert.deepEqual(withCommit(await (await get("/api/studio/info")).json()), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, localOnly: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
   assert.equal((await get("/api/studio/agents")).status, 200);
   assert.equal((await get("/api/studio/agents/lead%40team/send", { method: "POST", body: "{}", headers: { origin: "https://evil.example" } })).status, 403);
 });
@@ -60,7 +60,7 @@ test("info names the team's saved time zone, and nothing when none is set or it 
 test("agents and their capabilities come from the backend: no conversation for an agent that isn't running", async (t) => {
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   const info = await (await get("/api/studio/info")).json();
-  assert.deepEqual(withCommit(info), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
+  assert.deepEqual(withCommit(info), { ui: "@openrig/studio-ui", uiVersion: "0.0.1", uiCommit: "unknown", uiSchema: 1, carry: 1, workspace: "Northwind", lead: "lead@team", owner: true, localOnly: true, me: { name: "Maya" }, person: null, choosable: false, home: false, networkUnknown: true, rigs: true });   // rigs: a local Studio (Add a rig); owner: a label (the account menu says Owner), never a gate
   const { agents } = await (await get("/api/studio/agents")).json();
   assert.deepEqual(agents.map((a) => [a.id, a.capabilities.conversation, a.capabilities.terminal]), [["lead@team", true, true], ["dev-qa@team", false, false]]);
   assert.deepEqual(agents.map((a) => a.conversationWhy ?? null), [null, "not-running"], "no conversation says why, so the tab can");
@@ -96,6 +96,48 @@ test("a person's answer handed to an agent reads You, their name or Someone in t
   assert.deepEqual(shown, [["you", "You answered: Choose the cover"], ["Sam", "Sam answered: Choose the review format"],
     ["Someone", "Someone answered: Choose how quotation approval appears"], ["workshop-build", "Pick up the zine"]]);
   assert.ok(!JSON.stringify(shown).includes("cus-example0000002"), "the customer id never reaches the page");
+  // An agent's (a member's) address goes with its name, for its tooltip (CodeRabbit on #5734); a person's @external id never does.
+  const all = (await (await get("/api/studio/agents/lead%40team/conversation")).json()).messages;
+  assert.deepEqual(all.map((m) => m.address ?? null), [null, null, null, "workshop-build@team"]);
+  // A person's address in its relayed form (name@external@<host>, PERSON_FROM's) never reaches the page either (CodeRabbit on #5734).
+  const relayed = { from: "user", text: env("maya@external@host-home", "A note from home"), at: "t5" };
+  const chat2 = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { viewer: { address: "maya@external" }, messages: [...MSGS, relayed].map((m) => ({ ...m })) }] };
+  const get2 = await serve(t, CFG, { boxChat: chat2, fetchImpl });
+  const withRelayed = (await (await get2("/api/studio/agents/lead%40team/conversation")).json()).messages;
+  assert.ok(!JSON.stringify(withRelayed.map((m) => m.address ?? "")).includes("@external"), "no person form, relayed or not");
+  assert.ok(!JSON.stringify(all.map((m) => m.address ?? "")).includes("@external"));
+});
+
+test("a Studio with one person (no sign-in, no Viewing as pick): that person's own sends read 'You', never their login name", async (t) => {
+  // A fresh Core registers its installing person as owner, named by the login when the account has no full name ("jdoe"). With no
+  // sign-in everyone at this port acts as Core's only person, so that person's sends are this viewer's, even when box-chat named no binding.
+  const MSGS = [{ from: "user", text: "Turn on Observatory.", at: "t1", by: "owner@external" }, { from: "agent", text: "On.", at: "t2" }];
+  const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { viewer: { address: "maya@team" }, messages: MSGS.map((m) => ({ ...m })) }] };
+  const one = async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: [{ entityId: "owner", displayName: "jdoe", address: "owner@external" }] }) : new Response("{}", { status: 404 });
+  const get = await serve(t, CFG, { boxChat: chat, fetchImpl: one });
+  assert.deepEqual((await (await get("/api/studio/agents/lead%40team/conversation")).json()).messages.map((m) => [m.text, m.by ?? m.byName ?? null]),
+    [["Turn on Observatory.", "you"], ["On.", null]]);
+  // The configured person stands for this port's owner the same way.
+  const two = async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: [{ entityId: "owner", displayName: "jdoe", address: "owner@external" }, { entityId: "sam", displayName: "Sam" }] }) : new Response("{}", { status: 404 });
+  const get2 = await serve(t, { ...CFG, person: "owner" }, { boxChat: chat, fetchImpl: two });
+  assert.deepEqual((await (await get2("/api/studio/agents/lead%40team/conversation")).json()).messages.map((m) => m.by ?? m.byName ?? null), ["you", null]);
+});
+
+test("that one person's sends read 'You' in every page of a conversation: the newest window, a page back with or without its token, a page forward", async (t) => {
+  const GEN = "0123456789abcdef";
+  const MSGS = [{ from: "user", text: "Turn on Observatory.", at: "t1", by: "owner@external" }, { from: "agent", text: "On.", at: "t2" }];
+  const chat = (token) => ({ handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
+    : [200, { viewer: { address: "maya@team" }, ...(token ? { generation: GEN } : {}), messages: MSGS.map((m) => ({ ...m })) }] });
+  const one = async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: [{ entityId: "owner", displayName: "jdoe", address: "owner@external" }] }) : new Response("{}", { status: 404 });
+  const who = async (get, q) => ((await (await get(`/api/studio/agents/lead%40team/conversation${q}`)).json()).messages ?? []).map((m) => m.by ?? m.byName ?? null);
+  const get = await serve(t, CFG, { boxChat: chat(true), fetchImpl: one });
+  for (const q of ["", `?before=9000&generation=${GEN}`, `?forward=10&generation=${GEN}`]) assert.deepEqual(await who(get, q), ["you", null], q || "newest");
+  const tokenless = await serve(t, CFG, { boxChat: chat(false), fetchImpl: one });
+  for (const q of ["?before=9000", "?forward=10"]) assert.deepEqual(await who(tokenless, q), ["you", null], `${q} without a token`);
+  // Several people and none chosen: nobody is assumed in any page; each send reads as its person's name.
+  const two = async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: [{ entityId: "owner", displayName: "jdoe", address: "owner@external" }, { entityId: "sam", displayName: "Sam" }] }) : new Response("{}", { status: 404 });
+  const many = await serve(t, CFG, { boxChat: chat(true), fetchImpl: two });
+  for (const q of ["", `?before=9000&generation=${GEN}`, `?forward=10&generation=${GEN}`]) assert.deepEqual(await who(many, q), ["jdoe", null], q || "newest");
 });
 
 test("box-chat's own-send marks: 'You' only from this viewer's own human binding; names for people; the customer seat is nobody's 'You'", async (t) => {
@@ -579,4 +621,36 @@ test("this Studio has no sign-in of its own, so it offers no OpenRig sign-out", 
   const get = await serve(t, CFG, { boxChat: fakeChat() });
   const info = await (await get("/api/studio/info")).json();
   assert.equal(info.signOut, undefined);
+});
+
+// #5102: a runtime whose conversation Studio can't read (Pi) says so instead of trying. A resume token alone doesn't make the
+// conversation readable: no Conversation capability is offered (the tab opens on the Terminal, with the no-record line), and no
+// conversation read is attempted for it, so the generation-record 409 never happens.
+test("#5102: a Pi seat with a resume token gets no Conversation read — the tab's no-record state, and no read attempted", async (t) => {
+  const pi = { key: "agent-ccc", seat: "build@team", runtime: "pi", logicalId: "build.impl", available: true, conversation: "conv-pi", state: "running" };
+  const log = [];
+  const chat = { handle: async (req, verb) => {
+    log.push({ verb, method: req.method });
+    if (!req.viewer?.owner) return [403, { reason: "no" }];
+    if (verb === "roster") return [200, { groups: [{ agents: [...AGENTS, pi] }] }];
+    if (req.method === "POST") return [200, { result: "accepted", delivery: "delivered" }];
+    return [200, { messages: [{ from: "user", text: "hi", at: "t1" }] }];
+  } };
+  const get = await serve(t, CFG, { boxChat: chat });
+  const { agents } = await (await get("/api/studio/agents")).json();
+  const row = agents.find((a) => a.id === "build@team");
+  assert.ok(row, "the Pi seat is on the wall");
+  assert.equal(row.capabilities.conversation, false, "a resume token alone doesn't make a Pi conversation readable");
+  assert.equal(row.capabilities.terminal, true, "Core's terminal needs no Chat record");
+  assert.equal(row.app, "pi");
+  assert.equal(row.conversationWhy, "no-record");
+  const leadRow = agents.find((a) => a.id === "lead@team");
+  assert.equal(leadRow.capabilities.conversation, true, "a chat runtime's conversation is still offered");
+  assert.equal(leadRow.conversationWhy, undefined);
+  // The wall's batch read: the Pi seat comes back as no-chat-record and no conversation read was made of it.
+  const latest = await (await get("/api/studio/agents/latest?ids=lead@team,build@team")).json();
+  const piChat = (latest.agents ?? []).find((a) => a.id === "build@team")?.chat;
+  assert.deepEqual(piChat, { cursor: null, changed: false, messages: null, unavailable: "no-chat-record" });
+  assert.ok(log.some((e) => e.verb === "agent-aaa"), "the chat runtime's conversation was read");
+  assert.ok(!log.some((e) => e.verb === "agent-ccc"), "no conversation read was attempted for the Pi seat");
 });

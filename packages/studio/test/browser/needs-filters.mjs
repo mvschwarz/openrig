@@ -43,6 +43,22 @@ window.harness = { run: async () => {
     await needs.main($('#main'), { layer: 'current', stream: 'all', open: '' }, partial, ctrl.signal); await wait();
     const counts = $$('.nd-rows .or-chip-count').map(text);
     check('partial browser counts are lower bounds or unknown', counts.length > 0 && counts.every(x => /^\d+\+$|^\?$/.test(x)), counts.join(','));
+    // Another machine's card, opened while that machine couldn't be reached: its evidence link is plain text then, and the card's next
+    // drawing looks it up again (as its body does), so the link comes once the machine answers.
+    ctrl.abort(); ctrl = new AbortController();
+    let up = false; const resolves = [];
+    const ev = rows.map(i => i.id === 'b' ? { ...i, evidence: '/home/team/work/report.md' } : i);
+    const reach = { ...ctx, href: t => t.file ? `#/files/${t.file.root}/${t.file.path}` : '/needs' + needs.href(t.needs ?? {}), api: async path => {
+      if (path.startsWith('/api/places/machinefiles/north/resolve?')) { resolves.push(path); return up ? { ok: true, file: { root: 'm:north:work', path: 'report.md' } } : { ok: false, status: 503, why: "Northbrook couldn't be reached just now." }; }
+      return path === '/api/studio/agents' ? { agents: [] } : { known: true, viewKey: 'qa', canWrite: true, canAnswer: true, layersKnown: true, items: structuredClone(ev), workstreams: streams, counts: { current: 5 }, none: 1 }; } };
+    await needs.main($('#main'), { layer: 'current', stream: 'all', open: 'north/b' }, reach, ctrl.signal); await wait();
+    const evidence = () => $('.why.evidence');
+    check('another machine unreachable: the evidence reads as its words, not a link', !!evidence() && /report\.md/.test(text(evidence())) && !evidence().querySelector('a') && resolves.length > 0, evidence()?.innerHTML ?? 'no evidence line');
+    up = true; const askedBefore = resolves.length;
+    const find = $('.nd-searchbar input'); find.value = 'WEB-0002'; find.dispatchEvent(new Event('input', { bubbles: true }));
+    for (let n = 0; n < 50 && !evidence()?.querySelector('a'); n++) await wait();
+    check("the card's next drawing looks the evidence up again, and links it once that machine answers", resolves.length > askedBefore && evidence()?.querySelector('a')?.getAttribute('href') === '#/files/m:north:work/report.md',
+      `${askedBefore} -> ${resolves.length}: ${evidence()?.innerHTML ?? 'no evidence line'}`);
   } finally { ctrl?.abort(); history.replaceState(null, '', old); }
   return result;
 } };
