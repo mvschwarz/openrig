@@ -294,7 +294,10 @@ test("pairedConversationApi read: its current session through home's Core, the p
 
   {
     const off = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, { ok: true, typing: "off" }]]), pairedWho);
-    assert.equal((await off.read({})).canSend, false, "off: request-only");
+    const offRead = await off.read({});
+    assert.equal(offRead.canSend, false, "off: request-only");
+    // Why it's request-only goes with the read, so the locked box can say it (its machine doesn't let Studio type).
+    assert.equal(offRead.typing, "off"); assert.equal(typeof offRead.machine, "string");
     const unknown = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, { ok: true, typing: "unknown" }]]), pairedWho);
     assert.equal("canSend" in await unknown.read({}), false, "unknown: left unknown, so Send stays open (fail open)");
   }
@@ -307,7 +310,7 @@ test("pairedConversationApi read: its current session through home's Core, the p
 test("pairedConversationApi read: a failed /current read is the Conversation's failure line", async () => {
   const typing = [/only=typing/, { typing: "on" }];
   assert.deepEqual(await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, why: "Build VM refused the read." }], typing]), pairedWho).read({}),
-    { ok: false, why: "Build VM refused the read." }, "the server's own words");
+    { ok: false, why: "Build VM refused the read." }, "the server's own words (a failed read never decides Send: it fails open)");
   for (const a of [null, new Error("down"), { ok: false }]) {
     assert.deepEqual(await pairedConversationApi(pairedCtx([[/\/current$/, a], typing]), pairedWho).read({}),
       { ok: false, why: TWORDS.currentCant("work-builder", "Build VM") }, String(a?.message ?? JSON.stringify(a)));
@@ -449,6 +452,14 @@ test("a paired agent's refresh: a sleep or a limit the fresh read leaves out is 
   assert.equal(a.state, "running"); assert.equal("sleep" in a, false, "woken: no sleep kept"); assert.equal("usageLimit" in a, false);
   takeFresh(a, { seat: "s@r", state: "exited", sleep: { state: "wake_failed" } });
   assert.deepEqual(a.sleep, { state: "wake_failed" }, "a fresh sleep is kept");
+});
+
+test("a locked request box's tooltip says why: its machine doesn't let Studio type, or can't be checked; else none", async () => {
+  const { requestOnlyHint, CWORDS } = await import("../web/places/agents/index.mjs");
+  assert.equal(requestOnlyHint("off", "lead", "Build VM"), CWORDS.requestOnlyOff("lead", "Build VM"));
+  assert.match(requestOnlyHint("off", "lead", "Build VM"), /^Build VM doesn't let Studio type to its agents, so this goes as a queue request\. lead picks it up/);
+  assert.match(requestOnlyHint("unknown", "lead", "Build VM"), /^Studio can't check Build VM right now, so this goes as a queue request\./);
+  assert.equal(requestOnlyHint(null, "lead", "Build VM"), "", "not locked for a reason: no tooltip");
 });
 
 test("a Talk send held on that machine for the agent's half-typed message is the held bubble, never Not sent with Retry (a retry would be typed too)", async () => {

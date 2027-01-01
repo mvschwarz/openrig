@@ -4,6 +4,9 @@
 // the account answers each entry by the key it was sent with: its address at this machine's id, its connection, a bearer
 // for a newly listed seat, and the network. A connection left out of the list is revoked there.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import type { ProviderHoldShown } from "../src/domain/wake-records.js";
+import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -77,6 +80,7 @@ class FakeAccount {
   holdsAck: "none" | "echo" | string = "none";
   /** An account that takes runtimes only with a participant list: a call without one is refused. */
   needsParticipants = false;
+  seatStatesSupported = false;
   /** Another answer to a call without a participant list (a refusal of those runtimes, say), as it comes. */
   runtimesAnswer: { status: number; body: unknown } | null = null;
   /** Another answer to a participant list, as it comes: an account on an earlier hub refusing this version's names, say. */
@@ -141,7 +145,7 @@ class FakeAccount {
         if (this.needsParticipants) return reply(400, { error: "bad_names" });
         const ack = holds && this.holdsAck !== "none"
           ? { providerHolds: { accepted: true, observedAt: this.holdsAck === "echo" ? holds.observedAt : this.holdsAck } } : {};
-        return reply(200, { runtimes: Object.keys(body.runtimes ?? {}).length, ...ack });
+        return reply(200, { runtimes: Object.keys(body.runtimes ?? {}).length, ...ack, ...(this.seatStatesSupported ? { seatStates: { accepted: true, refreshSeconds: 60, staleAfterSeconds: 180 } } : {}) });
       }
       if (this.participantsAnswer) return reply(this.participantsAnswer.status, this.participantsAnswer.body);
       const list = body.participants!;
@@ -1108,6 +1112,329 @@ it("an enrollment replaced with another network: the old binding's disconnect an
   const named = ended.data.network?.network ?? null;
   expect(named === null || named.id === own).toBe(true);
   expect(JSON.stringify(ended.data)).not.toContain("Beta");
+});
+
+
+describe("connected seats' execution metadata", () => {
+  async function prepared(providerHold?: (nodeId: string, now: Date) => ProviderHoldShown | null | "unknown") {
+    const nodeId = seat("dev", "a");
+    await enroll(); await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home); let now = Date.now() + 1000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let activity: ArbitratedSeatState | null = { seatNodeId: nodeId, activity: "unknown", needsInput: { count: 0, reason: null }, needsInputEvidence: { rung: "self-report", observedAt: new Date(now).toISOString() },
+      usageLimit: { rung: "lifecycle-hooks", observedAt: new Date(now - 1000).toISOString(), resetsAt: new Date(now + 3_600_000).toISOString() },
+      decidedBy: "lifecycle-hooks", seq: 1, changedAt: new Date(now).toISOString(), rungs: [], lastSwap: null };
+    let stopped = false, unread = false;
+    const store = new NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => hostId, timeoutMs: 1000, now: () => new Date(now),
+      seatState: () => { if (unread) throw new Error("unread cached state"); return { stopped, activity }; }, providerHold });
+    const inst = store.setInventorySharing(store.list()[0]!.id, "off"); account.seatStatesSupported = true;
+    return { store, bindings, inst, nodeId, clock, advance: (ms: number) => { now += ms;
+      // Model the next canonical source observation, not merely a later getter of an older clear.
+      if (activity?.needsInputEvidence) activity = { ...activity, needsInputEvidence: { ...activity.needsInputEvidence, observedAt: new Date(now).toISOString() } };
+    }, set: (next: Partial<ArbitratedSeatState>) => { activity = { ...activity!, ...next }; },
+      unread: () => { unread = true; }, stop: () => { stopped = true; }, refresh: () => store.refreshRuntimes(bindings, store.list().find(i => i.id === inst.id)!) };
+  }
+  const shownHold = (until = Date.now() + 60_000): ProviderHoldShown => ({ kind: "usage_limit", until: new Date(until).toISOString(), since: new Date(Date.now() - 1000).toISOString(), resetStated: true });
+  function timestampedState(w: Awaited<ReturnType<typeof prepared>>, kind: "prompt" | "limit") {
+    const reset = new Date(Date.now() + 3_600_000).toISOString();
+    const observe = () => w.set(kind === "prompt"
+      ? { activity: "idle-at-prompt", usageLimit: null, needsInput: { count: 1, reason: "permission_prompt" },
+        needsInputEvidence: { rung: "needs-input-chrome", observedAt: new Date(Date.now()).toISOString() } }
+      : { activity: "unknown", needsInput: { count: 0, reason: null },
+        usageLimit: { rung: "lifecycle-hooks", observedAt: new Date(Date.now()).toISOString(), resetsAt: reset } });
+    observe();
+    return { observe, field: kind === "prompt" ? "prompt" : "usageLimit" };
+  }
+  it.each(["prompt", "limit"] as const)("nested observation timestamps alone keep %s reports coalesced for sixty seconds", async kind => {
+    const w = await prepared();
+    try {
+      const s = timestampedState(w, kind);
+      await w.refresh();
+      const first = (account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"][s.field].observedAt;
+      const count = account.runtimeOnly.length;
+      w.advance(15_000); s.observe();
+      expect(await w.refresh()).toBe("unchanged");
+      expect(account.runtimeOnly).toHaveLength(count);
+      w.advance(45_000); s.observe();
+      expect(await w.refresh()).toBe("sent");
+      const sent = (account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"];
+      expect(sent[s.field].observedAt).not.toBe(first);
+      expect(sent[s.field].observedAt).toBe(new Date(Date.now()).toISOString());
+    } finally { w.clock.mockRestore(); }
+  });
+  it.each(["prompt", "limit"] as const)("nested observation timestamps alone preserve the %s transient retry delay", async kind => {
+    const w = await prepared();
+    try {
+      const s = timestampedState(w, kind);
+      account.runtimesAnswer = { status: 503, body: { error: "unavailable" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "account_unavailable" });
+      const count = account.runtimeOnly.length;
+      w.advance(15_000); s.observe();
+      const outcome = await w.refresh().catch((error: { code: string }) => error.code);
+      expect({ outcome, calls: account.runtimeOnly.length - count }).toEqual({ outcome: "unchanged", calls: 0 });
+      w.advance(285_000); s.observe(); account.runtimesAnswer = null;
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly).toHaveLength(count + 1);
+    } finally { w.clock.mockRestore(); }
+  });
+  it.each(["prompt", "limit"] as const)("a real %s change still retries immediately after a transient failure", async kind => {
+    const w = await prepared();
+    try {
+      const s = timestampedState(w, kind);
+      account.runtimesAnswer = { status: 503, body: { error: "unavailable" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "account_unavailable" });
+      w.advance(15_000); s.observe(); account.runtimesAnswer = null;
+      if (kind === "prompt") w.set({ needsInput: { count: 1, reason: "selection_prompt" } });
+      else w.set({ usageLimit: { rung: "lifecycle-hooks", observedAt: new Date(Date.now()).toISOString(),
+        resetsAt: new Date(Date.now() + 7_200_000).toISOString() } });
+      expect(await w.refresh()).toBe("sent");
+      const sent = (account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"];
+      if (kind === "prompt") expect(sent.prompt.reason).toBe("selection_prompt");
+      else expect(sent.usageLimit.resetsAt).toBe(new Date(Date.now() + 7_200_000).toISOString());
+    } finally { w.clock.mockRestore(); }
+  });
+  it("omits an unread usage limit beneath a recognized prompt on the actual identities refresh", async () => {
+    const w = await prepared(() => null);
+    try {
+      account.holdsAck = "echo";
+      w.set({ activity: "unknown", decidedBy: null, usageLimit: null,
+        needsInput: { count: 1, reason: "permission_prompt" } });
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      expect(await w.refresh()).toBe("sent");
+      const sent = account.runtimeOnly.at(-1)! as any;
+      expect(sent).not.toHaveProperty("seatStates");
+      expect(sent.providerHolds.seats).toEqual({ "dev-a@lab": null });
+      expect(sent.runtimes).toEqual({ "dev-a@lab": "codex" });
+    } finally { w.clock.mockRestore(); }
+  });
+  it.each([403, 429])("keeps a runtime-only refusal's hour across a readable status change (%i)", async status => {
+    const w = await prepared();
+    try {
+      w.set({ activity: "unknown", usageLimit: null, needsInputEvidence: null });
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      account.runtimesAnswer = { status, body: { error: "runtime_denied" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "runtime_denied" });
+      expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      const count = account.runtimeOnly.length;
+      w.set({ activity: "working", needsInputEvidence: { rung: "self-report", observedAt: new Date(Date.now()).toISOString() } });
+      const outcomes = [await w.refresh().catch((error: { code: string }) => error.code)];
+      w.advance(15_000);
+      outcomes.push(await w.refresh().catch((error: { code: string }) => error.code));
+      expect({ outcomes, calls: account.runtimeOnly.length - count }).toEqual({ outcomes: ["unchanged", "unchanged"], calls: 0 });
+      w.advance(3_600_000 - 15_000); account.runtimesAnswer = null;
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly).toHaveLength(count + 1);
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("a runtime-only refusal still permits genuinely changed runtimes with newly readable status", async () => {
+    const w = await prepared();
+    try {
+      w.set({ activity: "unknown", usageLimit: null, needsInputEvidence: null });
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      account.runtimesAnswer = { status: 403, body: { error: "runtime_denied" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "runtime_denied" });
+      w.set({ activity: "working", needsInputEvidence: { rung: "self-report", observedAt: new Date(Date.now()).toISOString() } });
+      db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(w.nodeId); account.runtimesAnswer = null;
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly.at(-1)).toMatchObject({ runtimes: { "dev-a@lab": "pi" } });
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("composed refresh carries provider holds and observed seat state in one metadata-only call", async () => {
+    let hold: ProviderHoldShown | null = null;
+    const w = await prepared(() => hold);
+    try {
+      hold = shownHold(); account.holdsAck = "echo";
+      const calls = account.runtimeOnly.length, lists = account.puts.length, minted = account.minted, before = w.bindings.list();
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly).toHaveLength(calls + 1);
+      const sent = account.runtimeOnly.at(-1)! as any;
+      expect(sent.providerHolds.seats["dev-a@lab"]).toEqual(hold);
+      expect(sent.seatStates["dev-a@lab"].usageLimit).not.toBeNull();
+      expect(sent).not.toHaveProperty("participants");
+      expect(account.puts.length).toBe(lists); expect(account.minted).toBe(minted); expect(w.bindings.list()).toEqual(before);
+      expect(await w.refresh()).toBe("unchanged");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("composed refresh clears an expired wake hold without clearing the observed usage limit after its reset", async () => {
+    let hold: ProviderHoldShown | null = null;
+    const w = await prepared((_id, now) => hold && Date.parse(hold.until) > now.getTime() ? hold : null);
+    try {
+      hold = shownHold(Date.now() + 1000); account.holdsAck = "echo";
+      w.set({ usageLimit: { rung: "lifecycle-hooks", observedAt: new Date(Date.now() - 1000).toISOString(), resetsAt: hold.until } });
+      await w.refresh(); w.advance(60_000);
+      expect(await w.refresh()).toBe("sent");
+      const sent = account.runtimeOnly.at(-1)! as any;
+      expect(sent.providerHolds.seats["dev-a@lab"]).toBeNull();
+      expect(sent.seatStates["dev-a@lab"].usageLimit).not.toBeNull();
+    } finally { w.clock.mockRestore(); }
+  });
+  it("composed refresh omits an unknown observation without adding a provider wake refusal", async () => {
+    const w = await prepared(() => null);
+    try {
+      account.holdsAck = "echo"; w.unread();
+      expect(await w.refresh()).toBe("sent");
+      const sent = account.runtimeOnly.at(-1)! as any;
+      expect(sent).not.toHaveProperty("seatStates");
+      expect(sent.providerHolds.seats).toEqual({ "dev-a@lab": null });
+    } finally { w.clock.mockRestore(); }
+  });
+  it("composed refresh retries both runtimes and provider holds after status-only 4xx while status backs off", async () => {
+    let hold: ProviderHoldShown | null = null;
+    const w = await prepared(() => hold);
+    try {
+      hold = shownHold(); account.holdsAck = "echo";
+      account.runtimesAnswer = { status: 422, body: { error: "status_not_supported" } };
+      const lists = account.puts.length;
+      await expect(w.refresh()).rejects.toMatchObject({ code: "status_not_supported" });
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("providerHolds");
+      account.runtimesAnswer = null; w.advance(1000);
+      expect(await w.refresh()).toBe("sent");
+      const retried = account.runtimeOnly.at(-1)! as any;
+      expect(retried).not.toHaveProperty("seatStates");
+      expect(retried.providerHolds.seats["dev-a@lab"]).toEqual(hold);
+      expect(retried.runtimes).toEqual({ "dev-a@lab": "claude-code" });
+      expect(account.puts.length).toBe(lists);
+    } finally { w.clock.mockRestore(); }
+  });
+  it("composed refresh keeps acknowledged provider holds fresh while unacknowledged status waits its hour", async () => {
+    const w = await prepared(() => null);
+    try {
+      account.holdsAck = "echo"; account.seatStatesSupported = false;
+      await w.refresh(); w.advance(60_000);
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("providerHolds");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("publishes only existing connected seats with inventory off, without changing membership or credentials", async () => {
+    const w = await prepared();
+    try {
+      const before = w.bindings.list(), puts = account.puts.length, minted = account.minted;
+      expect(await w.refresh()).toBe("sent");
+      const body = account.runtimeOnly.at(-1)! as { seatStates: Record<string, { keyHash: string; connection: string; usageLimit: unknown }> };
+      const binding = before[0]!;
+      expect(body.seatStates["dev-a@lab"]).toMatchObject({ version: 1, connection: binding.connectionId, activity: "unknown", prompt: null });
+      expect(body.seatStates["dev-a@lab"]!.keyHash).toBe(createHash("sha256").update(readNetworkCredential(home, binding.id, binding.credentialRevision)).digest("hex"));
+      expect(JSON.stringify(body)).not.toContain('"token"');
+      expect(w.store.list().find(i => i.id === w.inst.id)!.inventorySharing).toBe("off");
+      expect(w.bindings.list()).toEqual(before); expect(account.puts.length).toBe(puts); expect(account.minted).toBe(minted);
+      expect(body).not.toHaveProperty("participants");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("coalesces unchanged facts for sixty seconds, sends prompt/clear changes next round and keeps a limit past reset", async () => {
+    const w = await prepared();
+    try {
+      await w.refresh(); const first = account.runtimeOnly.at(-1)!;
+      w.advance(15_000); expect(await w.refresh()).toBe("unchanged");
+      w.advance(45_000); expect(await w.refresh()).toBe("sent");
+      expect((account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"].observedAt).not.toBe((first as any).seatStates["dev-a@lab"].observedAt);
+      w.advance(3_600_000); expect(await w.refresh()).toBe("sent");
+      expect((account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"].usageLimit).not.toBeNull();
+      w.set({ usageLimit: null, activity: "idle-at-prompt" });
+      expect(await w.refresh()).toBe("sent");
+      expect((account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"]).toMatchObject({ activity: "idle", usageLimit: null, prompt: null });
+      w.set({ needsInput: { count: 1, reason: "selection_prompt" }, needsInputEvidence: { rung: "self-report", observedAt: new Date(Date.now()).toISOString() } });
+      expect(await w.refresh()).toBe("sent");
+      expect((account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"]).toMatchObject({ activity: "needs-input", prompt: { reason: "selection_prompt" } });
+    } finally { w.clock.mockRestore(); }
+  });
+  it("does not turn unread/unknown state into a clear, or publish ended or waiting-for-rekey bindings", async () => {
+    const w = await prepared();
+    try {
+      await w.refresh(); const count = account.runtimeOnly.length;
+      w.unread(); w.advance(60_000); expect(await w.refresh()).toBe("unchanged"); expect(account.runtimeOnly.length).toBe(count);
+      w.bindings.disconnect(w.bindings.list()[0]!.id, "test");
+      expect(await w.refresh()).toBe("unchanged"); expect(account.runtimeOnly.length).toBe(count);
+    } finally { w.clock.mockRestore(); }
+  });
+  it("a binding waiting for its owner to reconnect cannot report a fresh state", async () => {
+    const w = await prepared();
+    try {
+      await w.refresh(); const count = account.runtimeOnly.length;
+      w.bindings.awaitReconnect(w.bindings.list()[0]!.id, "test refused credential");
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged");
+      expect(account.runtimeOnly.length).toBe(count);
+    } finally { w.clock.mockRestore(); }
+  });
+  it.each([400, 422])("a %i refusal of optional status retries runtimes alone next round, without holding them for an hour", async status => {
+    const w = await prepared();
+    try {
+      const before = w.bindings.list(), puts = account.puts.length;
+      account.runtimesAnswer = { status, body: { error: "seat_states_unsupported" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "seat_states_unsupported" });
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+      account.runtimesAnswer = null;
+      w.advance(15_000);
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly.at(-1)).toMatchObject({ runtimes: { "dev-a@lab": "codex" } });
+      expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      w.advance(3_600_000);
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+      expect(account.puts.length).toBe(puts);
+      expect(w.bindings.list()).toEqual(before);
+    } finally { w.clock.mockRestore(); }
+  });
+  it("an older Cloud acknowledgement suppresses unsupported metadata, still sends changed runtimes, and never sends a participant-list fallback", async () => {
+    const w = await prepared();
+    try {
+      account.seatStatesSupported = false; const puts = account.puts.length;
+      expect(await w.refresh()).toBe("sent");
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged");
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      expect(await w.refresh()).toBe("sent"); expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      w.advance(3_600_000); account.seatStatesSupported = true;
+      expect(await w.refresh()).toBe("sent"); expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates"); expect(account.puts.length).toBe(puts);
+    } finally { w.clock.mockRestore(); }
+  });
+  it("keeps the status capability backoff across an explicit full participant resync", async () => {
+    const w = await prepared();
+    try {
+      account.seatStatesSupported = false;
+      expect(await w.refresh()).toBe("sent"); const count = account.runtimeOnly.length, puts = account.puts.length;
+      expect(await w.store.resync(w.bindings)).toMatchObject({ problems: [] });
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged"); expect(account.runtimeOnly.length).toBe(count);
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      expect(await w.refresh()).toBe("sent"); expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      w.advance(3_600_000); account.seatStatesSupported = true;
+      expect(await w.refresh()).toBe("sent"); expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+      expect(account.puts.length).toBe(puts + 1, "only the explicit resync sent a participant list");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("replaces past unsupported flags when the later send has only a transient failure", async () => {
+    const w = await prepared();
+    try {
+      account.runtimesAnswer = { status: 400, body: { error: "bad_names" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "bad_names" });
+      w.advance(3_600_000); account.runtimesAnswer = { status: 503, body: { error: "unavailable" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "account_unavailable" });
+      w.set({ activity: "working", usageLimit: null }); account.runtimesAnswer = null;
+      expect(await w.refresh()).toBe("sent", "a changed observation retains the existing early retry after a transient failure");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("transient and permanent metadata refusals retain the existing bounded retry without changing a binding", async () => {
+    const w = await prepared();
+    try {
+      const before = w.bindings.list(), puts = account.puts.length;
+      account.runtimesAnswer = { status: 503, body: { error: "unavailable" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "account_unavailable" });
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged");
+      w.advance(240_000); account.runtimesAnswer = null; expect(await w.refresh()).toBe("sent");
+      w.set({ usageLimit: null, activity: "working" }); account.runtimesAnswer = { status: 400, body: { error: "bad_names" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "bad_names" });
+      w.advance(15_000);
+      await expect(w.refresh()).rejects.toMatchObject({ code: "bad_names" });
+      expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates", "the retry isolates a refusal of runtimes themselves");
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged");
+      expect(w.bindings.list()).toEqual(before); expect(account.puts.length).toBe(puts);
+    } finally { w.clock.mockRestore(); }
+  });
 });
 
 describe("each listed seat's provider hold", () => {

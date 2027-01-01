@@ -71,7 +71,7 @@ interface SeatStatusResponse {
     desiredMode?: string; effectiveMode?: string; desiredLevel?: string; effectiveLevel?: string; };
   terminalPolicy?: {
     state: string; label?: string; source?: string; actor?: string | null; instruction?: string;
-    helpers?: string[]; rules?: Record<string, Record<string, string>>;
+    helpers?: string[]; rules?: Record<string, Record<string, string>>; ownTeamOnly?: boolean;
     rigDefault?: { config: unknown; appliesTo: string };
     supported?: { compaction: string; model: string }; limits?: string; error?: string;
   };
@@ -82,6 +82,11 @@ interface SeatStatusResponse {
     /** The mode Claude itself last reported from this occupant's hooks ("default" is Manual). */
     claudeModeNow?: { mode: string; observedAt: string | null };
     nativeEffect: "unverified";
+    claudeDenyInsteadOfPrompting?: {
+      saved: { state: string; value?: boolean; error?: string };
+      lastLaunch: { state: string; value?: boolean; reason?: string };
+      matchesLastLaunch: boolean | null; notes: string[];
+    };
     claudeAutoMode?: {
       saved: { state: "recorded"; block: Record<string, unknown> } | { state: "none" } | { state: "unavailable"; error: string };
       lastLaunch: { state: "sent" | "none" | "unknown"; block?: Record<string, unknown>; reason?: "settings_file" };
@@ -308,6 +313,12 @@ function terminalJson(value: unknown, space?: number): string {
     character => character.split("").map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""));
 }
 
+function printClaudePromptChoice(m: NonNullable<NonNullable<SeatStatusResponse["permissions"]>["claudeDenyInsteadOfPrompting"]>): void {
+  console.log(`Claude deny instead of prompting: saved=${m.saved.state === "recorded" ? m.saved.value : m.saved.state === "none" ? "inherit" : "unavailable"}; last launch=${m.lastLaunch.state === "sent" ? m.lastLaunch.value : m.lastLaunch.state}`);
+  if (m.saved.error) console.log(`  ${m.saved.error}`);
+  for (const note of m.notes) console.log(`  ${note}`);
+}
+
 type SeatAutoModeStatus = NonNullable<NonNullable<SeatStatusResponse["permissions"]>["claudeAutoMode"]>;
 
 function autoModeCounts(block: Record<string, unknown>): string {
@@ -509,6 +520,7 @@ function printHuman(status: SeatStatusResponse): void {
     if (a.openRigAdds.claudeDeny) console.log(`  Claude member rules (planned): ${a.openRigAdds.claudeDeny.length} denies; exact lists are in --json.`);
     if (a.openRigAdds.claudeAllow.length) console.log("  The exact allowance and ask lists are in --json, under permissions.account.openRigAdds.");
     if (p.claudeAutoMode) printClaudeAutoMode(p.claudeAutoMode);
+    if (p.claudeDenyInsteadOfPrompting) printClaudePromptChoice(p.claudeDenyInsteadOfPrompting);
     console.log(`  Last launch arguments (observed): ${p.lastLaunchArguments?.value ?? "unknown"}${p.lastLaunchArguments?.approvalPolicy ? `; approval=${p.lastLaunchArguments.approvalPolicy}` : ""}`);
     for (const item of a.unknown) console.log(`  Unknown: ${item}`);
     if (a.controls.length) {
@@ -537,6 +549,7 @@ function printHuman(status: SeatStatusResponse): void {
     console.log("Native permission effect: unverified by this status read");
     if (p.error) console.log(`Permission selection unavailable: ${p.error}`);
     if (p.claudeAutoMode) printClaudeAutoMode(p.claudeAutoMode);
+    if (p.claudeDenyInsteadOfPrompting) printClaudePromptChoice(p.claudeDenyInsteadOfPrompting);
   }
   // What Claude itself last reported from this occupant's hooks, with or without a planned account (every managed seat has one);
   // "default" is the mode Claude labels Manual.
@@ -548,10 +561,12 @@ function printHuman(status: SeatStatusResponse): void {
     for (const [scope, rules] of Object.entries(p.rules ?? {}))
       console.log(`  ${scope}: compaction=${rules.compaction}; model/effort=${rules.model}`);
     if (p.helpers?.length) console.log(`  Named helpers: ${p.helpers.join(", ")}`);
+    if (p.ownTeamOnly !== undefined) console.log(`  Caller's team starts/stops: ${p.ownTeamOnly ? "own team only" : "unrestricted (default)"}`);
     if (p.instruction) console.log(`  Instruction: ${p.instruction}${p.actor ? ` (recorded by ${p.actor})` : ""}`);
     if (p.rigDefault) console.log(`  Rig default (${p.rigDefault.appliesTo}): ${JSON.stringify(p.rigDefault.config)}`);
     if (p.supported) console.log(`  Compaction: ${p.supported.compaction}; model/effort: ${p.supported.model}`);
     console.log("  Enforced: managed compaction and saved model/effort changes. Other interventions: guidance-only.");
+    if (p.ownTeamOnly !== undefined) console.log("  Team scope: whole-team starts, stops and fleet restore. Single-agent start, stop and restart in another team are not covered.");
     if (p.limits) console.log(`  ${p.limits}`);
     if (p.error) console.log(`  Unknown: ${p.error}`);
   }
@@ -1307,6 +1322,11 @@ identity remains unverified; a version number alone cannot clear it.
       res = { ...res, status: 502, data: { ...res.data, ok: false, code: "scope_cleanup_unreported",
         message: "The daemon did not report scope cleanup; the session may have stopped. Upgrade the daemon before using --stop-scopes." } };
     }
+    if (path === "set-terminal-policy" && body["ownTeamOnly"] === true && res.status < 400
+      && (res.data["config"] as { ownTeamOnly?: unknown } | undefined)?.ownTeamOnly !== true) {
+      res = { ...res, status: 502, data: { ...res.data, ok: false, code: "team_scope_unconfirmed",
+        message: "The daemon did not confirm the own-team restriction; other terminal policy choices may have been saved. Upgrade and restart the daemon, then read rig seat status before relying on this choice." } };
+    }
     // #5036: a JSON 404 from an older daemon's missing CAS route is the same unsupported signal as a thrown 404.
     // A current daemon also answers 404 for a business error (seat_not_found) with a body code; that must surface as the
     // real error rather than being misreported as a missing route. Only a 404 without a business code means the route is absent.
@@ -1365,11 +1385,12 @@ identity remains unverified; a version number alone cannot clear it.
     .requiredOption("--preset <preset>", "no-peer-interventions, help-within-instructions, full-control")
     .option("--helper <addresses...>", "Named helpers covered by the delegated instruction")
     .option("--rig-default", "Set this rig's default for newly added seats only, leaving existing seats unchanged")
+    .option("--own-team-only", "Limit this caller's team starts and stops to its own team", false)
     .requiredOption("--reason <text>", "Delegating instruction and audit reason")
     .option("--operator <address>", "Audit attribution outside a managed seat")
     .option("--json", "JSON output for agents")
-    .description("Choose terminal interventions; managed compaction and saved model/effort changes are checked")
-    .addHelpText("after", "\nReplaces the complete choice. Exceptions take allow or deny; model covers effort too.\nPeer presets never change self/OpenRig authority unless its exception is supplied. No native permissions or interruption levels change.\nOther interventions are guidance-only. The existing dangerous send override and its guards are unchanged.");
+    .description("Choose terminal interventions and the caller's team start/stop scope")
+    .addHelpText("after", "\nReplaces the complete choice. Exceptions take allow or deny; model covers effort too.\nPeer presets never change self/OpenRig authority unless its exception is supplied. No native permissions or interruption levels change.\n--own-team-only is off when omitted. It checks this caller's whole-team starts/stops and fleet restore by team ID; fresh generations are outside its own team.\nSingle-agent start, stop and restart in another team are not covered. Other interventions are guidance-only. The existing dangerous send override and its guards are unchanged.");
   for (const scope of ["peer", "self", "openrig"]) for (const action of ["compaction", "model"])
     terminalPolicy.option(`--${scope}-${action} <decision>`, `Explicit ${scope} ${action} exception: allow or deny`);
   terminalPolicy.action(async (seat: string, opts: Record<string, unknown> & { json?: boolean }) => {
@@ -1379,7 +1400,7 @@ identity remains unverified; a version number alone cannot clear it.
       if (value !== undefined) (exceptions[scope] ??= {})[action] = value;
     }
     await runLifecycleVerb("set-terminal-policy", seat, { preset: opts.preset, helpers: opts.helper ?? [],
-      exceptions, rigDefault: opts.rigDefault === true, reason: opts.reason, operator: opts.operator }, opts,
+      exceptions, ownTeamOnly: opts.ownTeamOnly === true, rigDefault: opts.rigDefault === true, reason: opts.reason, operator: opts.operator }, opts,
       data => { console.log(String(data["effect"])); console.log(`Read the account: rig seat status ${shellQuote(seat)}`); });
   });
 
@@ -1491,6 +1512,7 @@ identity remains unverified; a version number alone cannot clear it.
     .option("--mode <mode>", "floor, full_bypass, inherit, or a Claude mode supported by the bound managed launch context")
     .option("--rules <file>", "JSON allow/ask/deny lists for this Claude seat; replaces its recorded rules without changing its mode")
     .option("--auto-mode <file>", "JSON Claude autoMode block for this seat; replaces its recorded block without changing its mode")
+    .option("--deny-instead-of-prompting <true|false|inherit>", "Claude prompt handling at the next managed launch; inherit clears only this seat's choice")
     .option("--clear-auto-mode", "Clear this Claude seat's recorded autoMode block")
     .option("--codex-permissions <file>", "JSON sandbox/approval envelope, or filesystem policy, for this Codex seat; replaces its recorded mode")
     .option("--codex-profile <name>", "Codex config profile for this seat, or inherit to clear it; approval stays with the envelope or session")
@@ -1498,10 +1520,13 @@ identity remains unverified; a version number alone cannot clear it.
     .option("--operator <address>", "Operator recorded on the audit event when no session identity is present")
     .option("--json", "JSON output for agents")
     .description("Select native permissions for future managed launches; no relaunch or work-posture change")
-    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\nClaude --mode changes apply at the next managed launch, including a restore that resumes the conversation. In-place restart --keep-conversation uses the launch-time arguments, even with --restart-anyway: permission flags apply again; with none, Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.\n--rules takes a JSON object with allow, ask and deny lists only; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request, or untrusted on Codex before 0.149.0), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.")
-    .action(async (seat: string, opts: { mode?: string; rules?: string; autoMode?: string; clearAutoMode?: boolean; codexPermissions?: string; codexProfile?: string; reason: string; operator?: string; json?: boolean }) => {
-      if ([opts.mode, opts.rules, opts.autoMode, opts.clearAutoMode, opts.codexPermissions, opts.codexProfile].filter(value => value !== undefined).length !== 1) {
-        console.error("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --codex-permissions <file> or --codex-profile <name>."); process.exitCode = 1; return;
+    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\nClaude --mode changes apply at the next managed launch, including a restore that resumes the conversation. In-place restart --keep-conversation uses the launch-time arguments, even with --restart-anyway: permission flags apply again; with none, Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.\n--deny-instead-of-prompting true|false|inherit records only this Claude seat's choice for its next launch. Claude 2.1.319+ honors true from any user, managed or --settings source; false and inherit cannot cancel another true.\n--rules takes a JSON object with allow, ask and deny lists; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request, or untrusted on Codex before 0.149.0), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.")
+    .action(async (seat: string, opts: { mode?: string; rules?: string; autoMode?: string; clearAutoMode?: boolean; denyInsteadOfPrompting?: string; codexPermissions?: string; codexProfile?: string; reason: string; operator?: string; json?: boolean }) => {
+      if ([opts.mode, opts.rules, opts.autoMode, opts.clearAutoMode, opts.denyInsteadOfPrompting, opts.codexPermissions, opts.codexProfile].filter(value => value !== undefined).length !== 1) {
+        console.error("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --deny-instead-of-prompting <true|false|inherit>, --codex-permissions <file> or --codex-profile <name>."); process.exitCode = 1; return;
+      }
+      if (opts.denyInsteadOfPrompting !== undefined && !["true", "false", "inherit"].includes(opts.denyInsteadOfPrompting)) {
+        console.error("--deny-instead-of-prompting must be true, false or inherit."); process.exitCode = 1; return;
       }
       let autoMode: unknown;
       if (opts.autoMode !== undefined) {
@@ -1519,9 +1544,14 @@ identity remains unverified; a version number alone cannot clear it.
         catch { console.error(`Cannot read JSON from ${opts.codexPermissions}; provide a sandbox/approval or filesystem mapping.`); process.exitCode = 1; return; }
       }
       const choice = opts.rules !== undefined ? { rules } : opts.autoMode !== undefined ? { autoMode } : opts.clearAutoMode ? { autoMode: null }
+        : opts.denyInsteadOfPrompting !== undefined ? { denyInsteadOfPrompting: opts.denyInsteadOfPrompting === "inherit" ? null : opts.denyInsteadOfPrompting === "true" }
         : codexPermissions !== undefined ? { codexPermissions }
         : opts.codexProfile !== undefined ? { codexProfile: opts.codexProfile } : { mode: opts.mode };
       await runLifecycleVerb("set-permissions", seat, { ...choice, reason: opts.reason, operator: opts.operator }, opts, data => {
+        if (opts.denyInsteadOfPrompting !== undefined) {
+          console.log(`Claude prompt choice ${data["changed"] === false ? "unchanged" : "recorded and audited"}: ${opts.denyInsteadOfPrompting}.`);
+          console.log(String(data["effect"])); return;
+        }
         if (opts.rules !== undefined) {
           console.log(`Claude tool rules ${data["changed"] === false ? "unchanged" : "recorded and audited"}.`);
           console.log(String(data["effect"])); return;
@@ -2255,6 +2285,13 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       if (data["dryRun"]) {
         console.log("Costs:");
         for (const cost of (data["costs"] as string[] | undefined) ?? []) console.log(`  - ${cost}`);
+        const children = data["retiringChildProcesses"] as Array<{ pid: number; name: string }> | null | undefined;
+        if (children === null) console.log("Child processes could not be verified. Retiring the old occupant can stop running work.");
+        else if (children?.length === 0) console.log("No child processes were observed under the verified occupant.");
+        else if (children?.length) {
+          console.log("Retiring the old occupant can stop these child processes:");
+          for (const child of children) console.log(`  - ${child.name} (PID ${child.pid})`);
+        }
       } else {
         for (const line of switchOutcomeLines(data)) console.log(line);
       }

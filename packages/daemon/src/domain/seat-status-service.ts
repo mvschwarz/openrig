@@ -1,3 +1,4 @@
+import { claudeDenyInsteadOfPromptingStatus, type ClaudeDenyInsteadOfPromptingStatus } from "./claude-permission-rules.js";
 import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-mode.js";
 import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
@@ -23,6 +24,7 @@ import { latestClaudePermissionMode, type AgentActivityStore } from "./agent-act
 import { readRefocusRecord, type RefocusRecord } from "./refocus-record.js";
 import { readGuidanceProjection, type GuidanceProjection, type GuidanceSession } from "./guidance-projection.js";
 import { readNodeStartupSnapshot, seatGuidanceFile } from "./restore-guidance.js";
+import { resolveOpenRigHome } from "../openrig-compat.js";
 
 const SEAT_LOOKUP_GUIDANCE = "List seats with: rig ps --nodes";
 
@@ -122,6 +124,7 @@ export interface SeatStatus {
     account?: PermissionAccount;
     /** A Claude seat's autoMode block, saved against the last launch's; absent when neither has one. */
     claudeAutoMode?: ClaudeAutoModeStatus;
+    claudeDenyInsteadOfPrompting?: ClaudeDenyInsteadOfPromptingStatus;
   };
 }
 
@@ -352,8 +355,8 @@ export class SeatStatusService {
 
   private refocusStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "refocus"> {
     if ((entry.runtime !== "claude-code" && entry.runtime !== "codex") || !entry.canonicalSessionName) return {};
-    // The same home the hook resolves (refocus.cjs).
-    const home = this.env.OPENRIG_HOME || path.join(this.env.HOME || "/tmp", ".openrig");
+    // The same home the hook resolves (refocus.cjs), by the shared rule.
+    const home = resolveOpenRigHome(this.env);
     return { refocus: readRefocusRecord(home, entry.canonicalSessionName, entry.resumeToken ?? null) };
   }
 
@@ -444,7 +447,8 @@ export class SeatStatusService {
     const autoModeStatus = (account?: PermissionAccount) => {
       const status = runtime === "claude-code" ? claudeAutoModeStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeAutoMode,
         account ? /--permission-mode auto\b/.test(account.nativeArgument ?? "") : undefined) : undefined;
-      return status ? { claudeAutoMode: status } : {};
+      const prompts = runtime === "claude-code" ? claudeDenyInsteadOfPromptingStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeDenyInsteadOfPrompting) : undefined;
+      return { ...(status ? { claudeAutoMode: status } : {}), ...(prompts ? { claudeDenyInsteadOfPrompting: prompts } : {}) };
     };
     // Each fact is read on its own, so one that can't be read doesn't hide the others.
     const store = new NativePermissionStore(this.rigRepo.db);

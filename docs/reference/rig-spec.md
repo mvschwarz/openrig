@@ -254,7 +254,7 @@ claude_permissions:
   deny: ["Read(./private/**)"]
 ```
 
-This field accepts only `allow`, `ask` and `deny` lists of native Claude rule strings. It is
+This field accepts `allow`, `ask` and `deny` lists of native Claude rule strings. It is
 also supported on legacy flat Claude nodes. `ask` goes into Claude's native `permissions.ask`:
 Claude checks deny rules, then ask rules, then allow rules, so a matching ask rule prompts even
 when an allow rule also matches. Which modes prompt for an ask rule, and which deny it, is
@@ -323,6 +323,13 @@ intended rules and establish equivalent native restrictions before using an olde
 managed-launch path. Other version pairs and native enforcement need their own checks.
 The launch still uses inline JSON, subject to the operating system's argument-size
 limits.
+
+### Refuse unanswered Claude permission prompts
+
+On [Claude Code 2.1.319+](https://code.claude.com/docs/en/settings-reference#permissions-denyinsteadofprompting), `rig seat set-permissions <seat> --deny-instead-of-prompting true|false|inherit --reason "<why>"` saves the choice for its next launch without restarting it: `true` refuses calls that would prompt, and `inherit` clears only this seat's choice.
+`false` and `inherit` cannot cancel `true` in user, managed or authored `--settings`; the rig-file key is `claude_deny_instead_of_prompting`.
+`rig seat status` shows saved versus last-passed values, not proof of native enforcement; unreadable launch settings stay unchanged with a warning, and OpenRig adds no hook or refusal journal.
+An in-place restart plan shows this choice and includes it in its fingerprint, but does not compare the composed settings to decide a restart is needed. To apply it now while keeping the conversation, use `rig seat restart <seat> --keep-conversation --restart-anyway --reason "<why>"`; Claude's native true precedence still applies. A running Claude's `--bare` or `--safe-mode` is retained on restart: the saved choice is not passed and a warning explains why. An unobserved last-passed value is listed under unknown only when a true or false choice is saved, not for inherit or an unavailable saved value.
 
 ### Per-member Claude auto mode settings
 
@@ -1507,7 +1514,7 @@ watchdogs:
 | `env` | map | no | — | Launch environment for this seat, laid over the rig's `env`. Same rules as the rig-level field. Valid on terminal members too. See "Launch environment" below. |
 | `agent_file` | string | no | — | Claude members only. A Claude agent definition (a `.md` file with `name` in its frontmatter) for this seat. It's copied into the seat's own storage and launched as `--agent openrig:<name>`. A path beside the spec: no `..`, not absolute. |
 | `append_system_prompt_file` | string | no | — | Claude members only. A prompt file appended to Claude's system prompt for this seat. It's copied into the seat's own storage and passed as `--append-system-prompt-file`. A path beside the spec. |
-| `plugin_dirs` | list | no | — | Claude members only. Claude plugin folders for this seat, each copied into the seat's own storage and loaded through `CLAUDE_CODE_PLUGIN_DIRS`. Paths beside the spec. Each is copied under its folder name, so two folders with the same name are refused; an empty list is none. A missing file or folder fails that seat's launch by name. `rig bundle create` carries all three; `rig export` names a seat whose additions it doesn't carry. |
+| `plugin_dirs` | list | no | — | Claude members only. Claude plugin folders for this seat, each copied into the seat's own storage and loaded through `CLAUDE_CODE_PLUGIN_DIRS`. Paths beside the spec. Each is copied under its folder name, so two folders with the same name are refused; an empty list is none. A missing file or folder fails that seat's launch by name. `rig bundle create` carries all three; `rig export` names a seat whose additions it doesn't carry. With `launch.claude_sideload` off, these folders and an `agent_file` aren't loaded, and each launch names them ([refocus-channel.md](refocus-channel.md)). |
 | `plugin_channels` | list | no | — | Claude members only. Plugin channels this agent registers for, as `plugin:<name>@<marketplace>` entries, passed as one `--channels` on every launch; see [Claude plugin channels](#claude-plugin-channels-runtime-claude-code). |
 | `role` | string | no | — | The seat's role, letters, digits, `_`, `.` and `-`. Not valid on terminal members. |
 | `restore_policy` | string | no | the AgentSpec's | Restore behavior. One of: `resume_if_possible`, `relaunch_fresh`, `checkpoint_only`. The default comes from the AgentSpec's `defaults.lifecycle` (else `resume_if_possible`) as narrowed by its profile; a member value may only narrow it further, in that order. |

@@ -5,6 +5,8 @@
 - **A failed wake reads as one again (`agent-state.mjs` seatSleepOf):** Core reports a sleeping seat's wake beside `standbyStopped` in
   `wakeState` and `wakeReason`; the kit read only `lifecycleState`, so a failed wake showed as plain "Asleep" and dropped out of Stuck and
   Needs a look. Core's wake fields are read first, and an older Core's lifecycle fields are the fallback.
+- **Also in this release, from main since 1.40.2 (#5464, #5473):** text field borders are visible and text no longer fades behind an open
+  card (`tokens.css`, `components.css`, `components.mjs`); keyboard focus stays in place around confirmations and redraws (`confirm.mjs`).
 
 ## 1.40.2 (2026-12-31)
 

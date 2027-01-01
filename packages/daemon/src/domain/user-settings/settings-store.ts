@@ -18,17 +18,17 @@
 import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, lstatSync, readlinkSync, realpathSync, statSync, chmodSync, chownSync, openSync, closeSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import * as os from "node:os";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, validateQueueWaitCeiling } from "../../queue-wait-settings.js";
 import { isIP } from "node:net";
+import { getOpenRigHome, userHome } from "../../openrig-compat.js";
 
 const DEFAULT_CONFIG_PATH = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "config.json",
 );
 
 const DEFAULT_WORKSPACE_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "workspace",
 );
 
@@ -36,18 +36,18 @@ const DEFAULT_WORKSPACE_ROOT = path.join(
 // altitude is the TOP of this root: <root>/<CHAIN>.md, then
 // <root>/rigs/<rig>/<CHAIN>.md, then <root>/rigs/<rig>/seats/<seat>/<CHAIN>.md.
 const DEFAULT_TOPOLOGY_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "topology",
 );
 
 // OPR.0.5.9.5 Wave B — canonical addressable context library.
 const DEFAULT_CONTEXT_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "context",
 );
 
 const DEFAULT_SKILLS_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "skills",
 );
 
@@ -61,7 +61,7 @@ const DEFAULT_SKILLS_ROOT = path.join(
  *  fallback and must emit the named advisory when a read resolves here. */
 export function resolveLegacyTopologyRigsRoot(): string {
   const sharedDocsRoot = process.env["OPENRIG_SHARED_DOCS_ROOT"]?.trim()
-    || path.join(os.homedir(), ".openrig", "shared-docs");
+    || path.join(userHome(), ".openrig", "shared-docs");
   return path.join(sharedDocsRoot, "rigs");
 }
 
@@ -130,6 +130,9 @@ export const SETTINGS_VALID_KEYS = [
   "onboarding.default_pack.enabled",
   "launch.non_interruptive",
   "launch.codex_login_shell",
+  // #3245: off for a Claude login whose managed settings set disableSideloadFlags. A Claude seat then starts without
+  // CLAUDE_CODE_PLUGIN_DIRS, which that setting refuses; read at each launch. Twin of the CLI key.
+  "launch.claude_sideload",
   "health.context_pressure.warning_percent",
   "health.context_pressure.critical_percent",
   "files.allowlist",
@@ -356,6 +359,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "onboarding.default_pack.enabled": { primary: "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED" },
   "launch.non_interruptive": { primary: "OPENRIG_LAUNCH_NON_INTERRUPTIVE" },
   "launch.codex_login_shell": { primary: "OPENRIG_LAUNCH_CODEX_LOGIN_SHELL" },
+  "launch.claude_sideload": { primary: "OPENRIG_LAUNCH_CLAUDE_SIDELOAD" },
   "health.context_pressure.warning_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_WARNING_PERCENT" },
   "health.context_pressure.critical_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_CRITICAL_PERCENT" },
   "files.allowlist": { primary: "OPENRIG_FILES_ALLOWLIST" },
@@ -501,6 +505,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "onboarding.default_pack.enabled": ["onboarding", "defaultPack", "enabled"],
   "launch.non_interruptive": ["launch", "nonInterruptive"],
   "launch.codex_login_shell": ["launch", "codexLoginShell"],
+  "launch.claude_sideload": ["launch", "claudeSideload"],
   "health.context_pressure.warning_percent": ["health", "contextPressure", "warningPercent"],
   "health.context_pressure.critical_percent": ["health", "contextPressure", "criticalPercent"],
   "files.allowlist": ["files", "allowlist"],
@@ -904,6 +909,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "onboarding.default_pack.enabled": return true;
     case "launch.non_interruptive": return false;
     case "launch.codex_login_shell": return false;
+    case "launch.claude_sideload": return true;
     case "health.context_pressure.warning_percent": return 95;
     case "health.context_pressure.critical_percent": return 99;
     case "files.studio_socket": return ""; // unset: no Studio Files service; every root is Core's own

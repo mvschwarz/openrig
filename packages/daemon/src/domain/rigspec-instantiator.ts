@@ -147,6 +147,7 @@ export class RigInstantiator {
             advisor: specNode.advisor,
             claudePermissions: specNode.claudePermissions,
             claudeAutoMode: specNode.claudeAutoMode,
+            claudeDenyInsteadOfPrompting: specNode.claudeDenyInsteadOfPrompting,
             claudeTokenRef: specNode.claudeTokenRef,
             claudeMcp: specNode.claudeMcp,
             codexPermissions: specNode.codexPermissions,
@@ -1467,7 +1468,7 @@ export class PodRigInstantiator {
     const initialRefusal = eligible();
     if (initialRefusal) return refuse(initialRefusal);
 
-    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
+    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_deny_instead_of_prompting", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
     if (Object.keys(memberFragment).some(key => !retainedFields.has(key))) return refuse("Retry accepts only retained member fields; topology and startup overrides require a separate change.");
     const rawSpec = { version: "0.2", name: rig.rig.name, pods: [{ id: podRow.namespace, label: podRow.label, members: [memberFragment], edges: [] }], edges: [] };
     const validation = PodRigSpecSchema.validate(rawSpec);
@@ -1873,6 +1874,7 @@ export class PodRigInstantiator {
             permissionPolicy: member.permissionPolicy,
             claudePermissions: member.claudePermissions,
             claudeAutoMode: member.claudeAutoMode,
+            claudeDenyInsteadOfPrompting: member.claudeDenyInsteadOfPrompting,
             claudeTokenRef: member.claudeTokenRef,
             claudeMcp: member.claudeMcp,
             codexPermissions: member.codexPermissions,
@@ -2264,6 +2266,7 @@ export class PodRigInstantiator {
       permissionPolicy: input.member.permissionPolicy,
       claudePermissions: input.member.claudePermissions,
       claudeAutoMode: input.member.claudeAutoMode,
+      claudeDenyInsteadOfPrompting: input.member.claudeDenyInsteadOfPrompting,
       claudeTokenRef: input.member.claudeTokenRef,
       claudeMcp: input.member.claudeMcp,
       codexPermissions: input.member.codexPermissions,
@@ -3092,7 +3095,8 @@ export class PodRigInstantiator {
     // replay nothing. The startup orchestrator rebuilds the file after this launch's projection.
     // OPR.0.7.0.13: the compatibility limit, named rather than silent, whichever writer puts a skill in a Claude seat's
     // storage (its loadout, a profile skill, a startup skill file). Nothing falls back to the project.
-    const versionNote = claudeSeatSkillsRoot
+    // #3245: with launch.claude_sideload off the skills don't go through that variable (the start sends their catalog).
+    const versionNote = claudeSeatSkillsRoot && launchResult.claudeSideload
       ? claudeSeatSkillsNote({ loadoutReceipts, planEntries: planResult.plan.entries, startupFiles: protectedFiltered }) : undefined;
     if (versionNote) (launchResult.warnings ??= []).push(`${canonicalSessionName}: ${versionNote}`);
     // OPR.0.7.0.13 (router, R1.1): the one-line seat-skills bootstrap is part of a seat's saved startup files whenever it
@@ -3258,6 +3262,7 @@ export class PodRigInstantiator {
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
       binding: claudeManagedBlockFile ? { ...binding, claudeManagedBlockFile } : binding,
+      claudeSideload: launchResult.claudeSideload,
       adapter,
       plan: planResult.plan,
       resolvedStartupFiles: finalResolvedStartupFiles,
@@ -3458,6 +3463,7 @@ export class PodRigInstantiator {
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
       binding,
+      claudeSideload: launchResult.claudeSideload,
       adapter,
       plan: emptyPlan as any,
       resolvedStartupFiles: resolvedFiles,
