@@ -3147,6 +3147,57 @@ describe("network connector", () => {
     expect(repo.getById(local!.qitemId)).toMatchObject({ state: "done", resolution: "PASS" });
   });
 
+  // The notice is saved, then its create throws (a reply lost after the write): the receipt stays open, and the retry
+  // finds the saved notice (the queue returns a matching row for the same id) and settles, still with one notice.
+  it("a 'Not delivered' notice saved before its create threw settles on the retry, with the one notice", async () => {
+    const b = bind();
+    hub.add("hub-cut-3");
+    hub.items.get("hub-cut-3")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut-3");
+    Object.assign(hub.items.get("hub-cut-3")!, { state: "canceled", closureReason: null, resolution: "The connection ended. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    let threw = false;
+    const throwsAfterSave = new Proxy(repo, { get(target, prop) {
+      if (prop === "create") return async (input: { qitemId?: string }) => {
+        const row = await target.create(input as never);
+        if (!threw && input.qitemId?.startsWith("qitem-net-undelivered-")) { threw = true; throw new Error("reply lost after the save"); }
+        return row;
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await runNetworkBindingPass({ ...deps, queueRepo: throwsAfterSave as never }, bindings.get(b.id)!);
+    const told = () => repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
+    expect(threw).toBe(true);
+    expect(told()).toHaveLength(1);
+    expect(db.prepare("SELECT settled_at FROM network_receipts WHERE hub_qitem_id = 'hub-cut-3'").get()).toEqual({ settled_at: null });
+    forgetHubHolds();
+    await pass(b.id);
+    expect(told()).toHaveLength(1);
+    expect(db.prepare("SELECT outcome FROM network_receipts WHERE hub_qitem_id = 'hub-cut-3'").get()).toEqual({ outcome: "closed_on_hub" });
+    expect(hub.items.get("hub-cut-3")).toMatchObject({ state: "canceled", resolution: "The connection ended. This request is closed." });
+  });
+
+  // Another row already holds the notice's id, for a different source and destination: that's a refusal, not a saved
+  // notice. The unrelated row is untouched and the receipt stays open with the reason.
+  it("a notice id already held by an unrelated row leaves that row alone and the receipt open", async () => {
+    const b = bind();
+    hub.add("hub-cut-4");
+    hub.items.get("hub-cut-4")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut-4");
+    const noticeId = `qitem-net-undelivered-${createHash("sha256").update(local!.qitemId).digest("hex").slice(0, 24)}`;
+    await repo.create({ qitemId: noticeId, sourceSession: "someone@elsewhere", destinationSession: "other@elsewhere", body: "an unrelated row" } as never);
+    Object.assign(hub.items.get("hub-cut-4")!, { state: "canceled", closureReason: null, resolution: "The connection ended. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    await pass(b.id);
+    expect(repo.getById(noticeId)).toMatchObject({ sourceSession: "someone@elsewhere", destinationSession: "other@elsewhere", body: "an unrelated row" });
+    expect(db.prepare("SELECT settled_at, last_error FROM network_receipts WHERE hub_qitem_id = 'hub-cut-4'").get())
+      .toMatchObject({ settled_at: null, last_error: expect.stringContaining(noticeId) });
+    expect(hub.items.get("hub-cut-4")).toMatchObject({ state: "canceled", resolution: "The connection ended. This request is closed." });
+  });
+
   it("closed-elsewhere conflicts are listed by when they settled, and ones that settled in the same millisecond by local item", () => {
     const add = db.prepare(`INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, settled_at, outcome)
       VALUES (?, 'netb-order', ?, '2026-11-11T19:00:00.000Z', ?, 'closed_on_hub')`);
