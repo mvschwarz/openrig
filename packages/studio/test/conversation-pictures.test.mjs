@@ -192,20 +192,45 @@ test("a lost or unreadable terminal-picture response stays unconfirmed after Cor
   assert.equal(issued, 2);
 });
 
-test("recorded picture associations require a new native occurrence in the send's own conversation", () => {
-  const at = Date.parse("2026-01-01T12:00:00Z"), scope = "conversation-one";
-  const row = (id, text = "[Image #1] Look") => ({ id, from: "me", text, at: new Date(at + 100).toISOString() });
-  const sent = (names = ["a.png"], extra = {}) => ({ scope, text: "Look", names, at, seen: ["old"], after: "old", phase: "sent", ...extra });
-  const first = sent(), rows = [row("old"), row("one")];
-  const a = bindPictureRecords(rows, [first], scope, []);
-  assert.deepEqual(a, [{ scope, id: "one", names: ["a.png"] }]);
-  const second = sent(["b.png"], { seen: ["old", "one"], after: "one" });
-  const b = bindPictureRecords([...rows, row("two")], [first, second], scope, a);
-  assert.deepEqual(b.map((x) => [x.id, x.names]), [["one", ["a.png"]], ["two", ["b.png"]]], "same caption, different native occurrences");
-  assert.deepEqual(bindPictureRecords([...rows, row("two")], [sent(["refused.png"], { phase: "failed" })], scope, a), a);
-  assert.deepEqual(bindPictureRecords(rows, [sent()], "other-record", []), [], "record scope is part of identity");
-  for (const unknown of [[row(undefined)], [row("old")], [row("other"), row("one")], [...rows, row("two")]])
-    assert.deepEqual(bindPictureRecords(unknown, [sent()], scope, []), [], "missing boundary/id or ambiguous new records never borrow a picture");
-  assert.deepEqual(bindPictureRecords(rows, [sent(), sent(["b.png"])], scope, []), [], "two pending sends cannot claim one native row");
-  assert.deepEqual(bindPictureRecords([row("old"), row("alone", "[Image #1]")], [sent(["alone.png"], { text: P1 })], scope, []).map((x) => x.id), ["alone"]);
+test("recorded picture associations require shared file identity in the native record", () => {
+  const scope = "conversation-one", names1 = picturesOf(P1).names, names2 = picturesOf(P2).names;
+  const row = (id, text) => ({ id, from: "me", text });
+  const send = (path, phase = "sent", place = scope) => ({ scope: place, names: picturesOf(path).names, text: withPictures("Look", [path]), phase });
+  const one = row("one", withPictures("Look", [P1])), two = row("two", withPictures("Look", [P2]));
+  const a = bindPictureRecords([one], [send(P1)], scope, []);
+  assert.deepEqual(a, [{ scope, id: "one", names: names1, recordPath: true }]);
+  const b = bindPictureRecords([one, two], [send(P1), send(P2)], scope, a);
+  assert.deepEqual(b.map((x) => [x.id, x.names]), [["one", names1], ["two", names2]], "same caption, each actual file identity");
+  assert.deepEqual(bindPictureRecords([two], [send(P2, "failed")], scope, a), a, "refused sends don't establish a binding");
+  assert.deepEqual(bindPictureRecords([two], [send(P2)], "other-record", []), [], "record scope is part of identity");
+  assert.deepEqual(bindPictureRecords([row("same-basename", P1.replace("/home/ana/", "/other/"))], [send(P1)], scope, []), [], "the full saved path must match, not just its basename");
+  assert.deepEqual(bindPictureRecords([row(undefined, P1)], [send(P1)], scope, []), [], "no stable native id");
+  assert.deepEqual(bindPictureRecords([row("unknown", "[Image #1] Look")], [send(P1)], scope, []), [], "caption and tokens are not file identity");
+  assert.deepEqual(bindPictureRecords([row("one", "[Image #1] Look")], [send(P1)], scope, a), a, "an existing proven native occurrence stays its own");
+  assert.deepEqual(bindPictureRecords([row("alone", P1)], [send(P1)], scope, []).map((x) => x.id), ["alone"], "image-only records with their own path");
+});
+
+test("a competing origin's same-caption picture cannot acquire an unconfirmed send's image", () => {
+  const scope = "one-record", at = Date.parse("2027-01-01T10:00:00Z");
+  const own = { scope, text: withPictures("Look", [P1]), names: picturesOf(P1).names, at, seen: ["old"], after: "old", phase: "unconfirmed" };
+  const old = { id: "old", from: "agent", text: "Ready", at: new Date(at - 1000).toISOString() };
+  // This person's terminal/other tab sent B. Nothing in its token-only row identifies A's saved file.
+  const other = { id: "native-B", from: "me", text: "[Image #1] Look", at: new Date(at + 2000).toISOString() };
+  const bindings = bindPictureRecords([old, other], [own], scope, []);
+  assert.equal(bindings.some((b) => b.id === other.id), false, "B must remain Picture, never A");
+  assert.deepEqual(bindPictureRecords([old, other], [own], scope, [{ scope, id: other.id, names: own.names }]), [], "a previous inferred binding is not trusted after return");
+});
+
+test("an accepted send's delayed record never establishes ownership of an earlier competing row", () => {
+  const scope = "one-record", at = Date.parse("2027-01-01T10:00:00Z");
+  const own = { scope, text: withPictures("Look", [P1]), names: picturesOf(P1).names, at, seen: ["old"], after: "old", phase: "sent" };
+  const old = { id: "old", from: "agent", text: "Ready", at: new Date(at - 1000).toISOString() };
+  const other = { id: "native-B", from: "me", text: "[Image #1] Look", at: new Date(at + 2000).toISOString() };
+  const first = bindPictureRecords([old, other], [own], scope, []);
+  assert.deepEqual(first, [], "acceptance is not the native record's shared identity");
+  const later = { id: "native-A", from: "me", text: "[Image #1] Look", at: new Date(at + 3000).toISOString() };
+  assert.deepEqual(bindPictureRecords([old, other, later], [own], scope, first), [], "a later read cannot cement a guess");
+  const proven = bindPictureRecords([old, other, { ...later, text: own.text }], [own], scope, first);
+  assert.deepEqual(proven, [{ scope, id: later.id, names: own.names, recordPath: true }], "its own path establishes A, never B");
+  assert.deepEqual(bindPictureRecords([old, other, later], [own], scope, proven), proven, "the proven occurrence survives later token-only reading");
 });

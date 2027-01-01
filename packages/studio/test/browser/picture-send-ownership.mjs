@@ -32,11 +32,11 @@ export async function run() {
     await open();
     type(root, "Look"); pick(root, png("c.png")); submit(root); await until(() => sends.length === 3); await wait(150);
     await open();
-    check("equal captions keep distinct pictures across return", images().length === 3 && new Set(images()).size === 3, JSON.stringify(images()));
+    check("token-only equal captions stay Picture across return", images().length === 0 && root.querySelectorAll("[data-msg-pic-word]").length === 3, JSON.stringify(images()));
     refuse = true; type(root, "Look"); pick(root, png("refused.png")); submit(root); await until(() => sends.length === 4); await wait(150);
-    await open(); check("a refused equal caption never replaces a recorded picture", new Set(images().slice(0, 3)).size === 3 && images()[1]?.includes("120002") && images()[2]?.includes("120003"), JSON.stringify(images()));
+    await open(); check("a refused equal caption never supplies a token-only record image", images().length === 0 && root.querySelectorAll("[data-msg-pic-word]").length === 3, JSON.stringify(images()));
     refuse = false; type(root, ""); pick(root, png("alone.png")); submit(root); await until(() => sends.length === 5); await wait(150); await open();
-    check("an image-only native occurrence keeps its image", images().some((x) => x.includes("120005")), JSON.stringify(images()));
+    check("an unresolved image-only record stays Picture", images().length === 0 && root.querySelectorAll("[data-msg-pic-word]").length === 4, JSON.stringify(images()));
     sendHold = hold(); type(root, "Repeat"); submit(root); await until(() => sends.length === 6);
     type(root, "Repeat"); sendHold.release(); sendHold = null; await wait(150);
     check("a new draft equal to sent words survives the delayed answer", root.querySelector("textarea").value === "Repeat", root.querySelector("textarea").value);
@@ -64,11 +64,11 @@ export async function run() {
     check("reattached retry preserves newer words", el.querySelector("textarea").value === "New draft", el.querySelector("textarea").value);
     conversionHold = hold(); responseHold = hold(); conversions = 0;
     pick(el, png("slow.png"), true); type(el, "Original"); submit(el); await until(() => conversions > 0);
-    type(el, "Second"); submit(el); conversionHold.release(); conversionHold = null;
+    type(el, "Original Second"); submit(el); conversionHold.release(); conversionHold = null;
     await until(() => posts.length === 3); pick(el, png("next.png"), true);
     responseHold.release(); responseHold = null; await wait(200);
     check("network conversion owns one send, not a second submit", posts.length === 3 && conversions === 1, `${posts.length}/${conversions}`);
-    check("network delayed conversion keeps later draft", el.querySelector("textarea").value === "Second", el.querySelector("textarea").value);
+    check("network conversion consumes its sent prefix and keeps appended words", el.querySelector("textarea").value === "Second", el.querySelector("textarea").value);
     check("network delayed response keeps replacement picture", el.querySelector("[data-pics] img")?.alt === "next.png", el.querySelector("[data-pics] img")?.alt);
     // Retrying an old failure must not clear a separately picked next picture.
     netAnswer = "refused"; type(el, "Old failure"); submit(el); await until(() => el.querySelector("[data-net-retry]"));

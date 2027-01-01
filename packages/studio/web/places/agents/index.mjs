@@ -1118,7 +1118,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   let pictureVersion = 0;
   let pictureScope = "", pictureSends = /** @type {any[]} */ ([]), pictureBindings = /** @type {any[]} */ ([]);
   try { const saved = JSON.parse(drafts.get(picsKey, "") || "[]");
-    if (Array.isArray(saved)) pictureBindings = saved.filter((b) => typeof b?.scope === "string" && typeof b.id === "string" && Array.isArray(b.names) && b.names.every((n) => typeof n === "string"));
+    if (Array.isArray(saved)) pictureBindings = saved.filter((b) => b?.recordPath === true && typeof b.scope === "string" && typeof b.id === "string" && Array.isArray(b.names) && b.names.every((n) => typeof n === "string"));
   } catch { /* unavailable browser storage: the native record still has its plain picture marker */ }
   const pictureScopes = new WeakMap();
   const sentPictures = (/** @type {any} */ m) => pictureBindings.find((b) => b.scope === pictureScopes.get(m) && b.id === m.id)?.names ?? null;
@@ -1896,8 +1896,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const sentDraft = fromBox ? boxWas ?? form.text.value : null;
     let consumedDraft = false;
     const pictures = picturesOf(text);
-    const pictureSend = pictures.names.length && pictureScope ? { text, names: pictures.names, scope: pictureScope, at: Date.now(),
-      seen: shown.map((m) => m.id).filter((id) => typeof id === "string"), after: shown.length ? shown.at(-1)?.id : null, phase: "sending" } : null;
+    const pictureSend = pictures.names.length && pictureScope ? { text, names: pictures.names, scope: pictureScope, phase: "sending" } : null;
     if (pictureSend) pictureSends = [...pictureSends, pictureSend].slice(-30);
     // A Retry of a refused message sends it again as itself (the same bubble), from the start.
     if (again?.phase === "failed") { again.why = ""; }
@@ -3065,7 +3064,14 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       // On its way: never kept (a reload cannot offer Retry for a message that may land).
       if (again) { again.phase = "sending"; again.why = ""; if (pic) netPics.set(again.key, { picture: pic, sourceId }); keepUnsent(); }
       else send.echo = { text, phase: "sending" };
-      if (sentDraft !== null) { if (readDraft() === sentDraft) saveDraft(""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
+      if (sentDraft !== null) {
+        const current = readDraft();
+        if (current === sentDraft) saveDraft("");
+        else if (sentDraft && current.startsWith(sentDraft)) saveDraft(current.slice(sentDraft.length).replace(/^\s+/, ""));
+        if (f.text.value === sentDraft) f.text.value = "";
+        else if (sentDraft && f.text.value.startsWith(sentDraft)) f.text.value = f.text.value.slice(sentDraft.length).replace(/^\s+/, "");
+        opts.onDraft?.();
+      }
       controls(); paint(); toThreadEnd(history);
       const sentAt = Date.now();
       // An absent/lost request response stays unconfirmed; no automatic resend.

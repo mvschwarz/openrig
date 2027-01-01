@@ -65,28 +65,24 @@ export const imageTokens = (text) => (String(text ?? "").match(TOKEN_RE) ?? []).
  */
 export const recordedWords = (text) => picturesOf(String(text ?? "")).words.replace(TOKEN_RE, " ").replace(/\s+/g, " ").trim();   // pictures first: Codex's tag holds a token
 
-/** Associate this browser's accepted send with a new, stable native occurrence in the same record. A caption is only a
- * consistency check: the read boundary, native id and record scope identify the occurrence. Ambiguous/missing identities stay unknown.
- * Exact paths in the record need no browser association at all.
+/** Remember a native occurrence only when its record contains the saved file identity carried by this send. Caption, token count,
+ * a new id and proximity cannot distinguish this tab's send from a terminal/other-tab send. Token-only rows stay Picture unless that
+ * same native id in this record already carried the exact file. Old inferred bindings are deliberately not trusted.
  * @param {any[]} messages @param {any[]} sends @param {string} scope @param {any[]} bindings
  * @returns {any[]} */
 export function bindPictureRecords(messages, sends, scope, bindings) {
-  const ids = new Set(bindings.filter((b) => b.scope === scope).map((b) => b.id));
-  const rows = messages.filter((m) => m.from === "me" && typeof m.id === "string" && m.id && imageTokens(m.text) && !picturesOf(m.text).names.length && !ids.has(m.id));
-  const offers = sends.filter((s) => s.scope === scope && s.phase !== "sending" && s.phase !== "failed" && !s.bound).map((s) => {
-    const after = s.after === null ? -1 : messages.findIndex((m) => m.id === s.after);
-    const matches = s.after !== null && after < 0 ? [] : rows.filter((m) => !s.seen.includes(m.id) && messages.indexOf(m) > after
-      && recordedWords(m.text) === recordedWords(s.text) && imageTokens(m.text) === s.names.length
-      && Number.isFinite(Date.parse(m.at)) && Date.parse(m.at) >= s.at - 1000);
-    return { s, matches };
-  });
-  const added = [];
-  for (const { s, matches } of offers) {
-    if (matches.length !== 1 || offers.filter((o) => o.matches.some((m) => m.id === matches[0].id)).length !== 1) continue;
-    s.bound = matches[0].id;
-    added.push({ scope, id: s.bound, names: s.names });
+  let known = bindings.filter((b) => b.recordPath === true);
+  const ownPaths = (/** @type {string} */ text) => [...String(text ?? "").matchAll(PATH_RE)].map((m) => m[1]);
+  const offeredPaths = new Set(sends.filter((s) => s.scope === scope && (s.phase === "sent" || s.phase === "unconfirmed"))
+    .map((s) => JSON.stringify(ownPaths(s.text))));
+  for (const m of messages) {
+    if (m.from !== "me" || typeof m.id !== "string" || !m.id) continue;
+    const paths = ownPaths(m.text), names = picturesOf(m.text).names;
+    if (!paths.length || paths.length !== names.length || !offeredPaths.has(JSON.stringify(paths))) continue;
+    known = known.filter((b) => b.scope !== scope || b.id !== m.id);
+    known.push({ scope, id: m.id, names, recordPath: true });
   }
-  return [...bindings, ...added].slice(-30);
+  return known.slice(-30);
 }
 
 /** The message that goes: the person's words, then each picture's path on its own line. @param {string} words @param {string[]} paths */
