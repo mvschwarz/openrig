@@ -46,6 +46,13 @@ it("writeNewText creates a file but never replaces one, even a dangling link", (
   expect(() => writeNewText(link, "name: second\n")).toThrow(expect.objectContaining({ code: "EEXIST" }));
   expect(fs.existsSync(join(dir, "missing.yaml"))).toBe(false);
 });
+it.skipIf(process.platform === "win32")("creates a new file owner-only by default", () => {
+  dir = fs.mkdtempSync(join(tmpdir(), "export-atomic-"));
+  const target = join(dir, "rig.yaml");
+  writeTextAtomically(target, "name: new\n", "export");
+  expect(fs.readFileSync(target, "utf8")).toBe("name: new\n");
+  expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+});
 it("writeNewText leaves nothing behind after a failed write", () => {
   dir = fs.mkdtempSync(join(tmpdir(), "export-atomic-"));
   failure.active = true;

@@ -54,7 +54,10 @@ export function writeTextAtomically(path: string, content: string, label = "file
       }
     }
     // chown may clear permission bits, so apply the final mode afterward.
-    chmodSync(temporary, existing ? existing.mode & 0o777 : 0o666 & ~process.umask());
+    // New files default to owner-only, still under the process umask so a caller
+    // that deliberately masked out owner write stays read-only; replacing an
+    // existing file preserves its mode exactly.
+    chmodSync(temporary, existing ? existing.mode & 0o777 : 0o600 & ~process.umask());
     if (existing && process.platform === "win32") {
       // A native replacement preserves the target DACL and other metadata.
       // Its failure may have changed names: never retry by truncating target.
@@ -77,8 +80,10 @@ export function writeTextAtomically(path: string, content: string, label = "file
     const code = (error as NodeJS.ErrnoException).code;
     if (canFallBack && (code === "EACCES" || code === "EPERM" || code === "EBUSY")) {
       // Preserve setups that permit writing the file but not replacing it,
-      // such as an unwritable parent or a single-file bind mount.
-      writeFileSync(target, content, "utf-8");
+      // such as an unwritable parent or a single-file bind mount. The mode only
+      // takes effect when this fallback creates the target; an existing file
+      // keeps its mode, matching the staged path above.
+      writeFileSync(target, content, { encoding: "utf-8", mode: 0o600 });
       return;
     }
     throw error;
@@ -90,7 +95,7 @@ export function writeTextAtomically(path: string, content: string, label = "file
 
 /** Create a file, failing with EEXIST rather than replacing anything already at the path, even a dangling link. */
 export function writeNewText(path: string, content: string): void {
-  const fd = openSync(path, "wx", 0o666);
+  const fd = openSync(path, "wx", 0o600);
   try {
     writeFileSync(fd, content, "utf-8");
   } catch (error) {
