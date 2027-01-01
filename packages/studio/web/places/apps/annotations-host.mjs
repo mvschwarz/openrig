@@ -118,6 +118,15 @@ export function annotationStore(ctx, signal) {
   // A board whose latest save failed holds marks only the layer has (drawn while the board couldn't be read): until a save or a load of
   // it works, the poll never reloads over them.
   /** @type {Set<string>} */ const unsaved = new Set();
+  // The board the layer's list is now: the one whose load began last and has answered. Until a new board's load answers, the layer still
+  // holds the board it came from (the SDK moves its scope before its read replaces its list), so a save naming any other board is refused:
+  // it would write one board's marks into another (KpHtb). A poll's reload of the same board leaves it as it is.
+  /** @type {string | null} */ let current = null;
+  let loads = 0;
+  // Saves this page made to a board (each accepted save counts), so a load begun before one knows it answers an older board (KpHtY); and
+  // the list of the latest save that failed, the page's own marks the board doesn't have yet.
+  /** @type {Map<string, number>} */ const edits = new Map();
+  /** @type {Map<string, unknown[]>} */ const mineUnsaved = new Map();
   /** The stored board, or null when it couldn't be read. */
   const read = async (/** @type {string} */ scope, /** @type {AbortSignal} */ sig = signal) => {
     const r = await ctx.api(`/api/annotations?scope=${encodeURIComponent(scope)}`, { fresh: true, ...(sig ? { signal: sig } : {}) });
@@ -128,20 +137,35 @@ export function annotationStore(ctx, signal) {
       // A read that failed isn't an empty board: the marks this page last held for it stay shown, and stay its base. Only an answer that
       // says the board is empty is one; a board never read stays without a base.
       loading++;
+      const mine = ++loads, since = edits.get(scope) ?? 0;
       const records = await read(scope).finally(() => { loading--; });
-      if (!records) return copy(held.get(scope) ?? []);
-      unsaved.delete(scope);
+      // The newest load started is the one the layer's list becomes (an older one answering late doesn't move it back).
+      if (mine === loads) current = scope;
+      // What the page holds that this read can't know: the list of a save that failed (only the page has it), else the last one it saved.
+      const newer = () => copy((unsaved.has(scope) ? mineUnsaved.get(scope) : null) ?? held.get(scope) ?? []);
+      if (!records) return unsaved.has(scope) ? newer() : copy(held.get(scope) ?? []);
+      // A save was made since this read began: the board as read is still the base, but the page's newer list stands, and so does its
+      // unsaved state (KpHtY: returning the older board made the layer drop a mark whose save had just failed).
+      if ((edits.get(scope) ?? 0) !== since) {
+        if (unsaved.has(scope)) { held.set(scope, copy(records)); return newer(); }
+        return newer();
+      }
+      unsaved.delete(scope); mineUnsaved.delete(scope);
       held.set(scope, copy(records));
       return records;
     },
     // One board's saves go one after another, so each carries the baseline the save before it left: two at once from the same base would
     // bring back a mark the second removed after the first added it.
     save: (/** @type {string} */ scope, /** @type {unknown[]} */ records) => {
+      // Not the board the layer's list is (another board's load answered last, and this one's is still on its way): refused, never written,
+      // and not an unsaved save either, since the list it carries is another board's. A page that has loaded nothing holds no other board.
+      if (current !== null && scope !== current) return Promise.reject(new Error("This board is still loading: draw again once its marks show."));
+      edits.set(scope, (edits.get(scope) ?? 0) + 1);
       saving++;
       const run = (saves.get(scope) ?? Promise.resolve()).then(async () => {
         const r = await ctx.api("/api/annotations", { method: "POST", body: { scope, base: held.get(scope) ?? [], records } });
-        if (r?.ok !== true) { unsaved.add(scope); throw new Error(r?.why || r?.error || "annotations save failed"); }
-        held.set(scope, copy(records)); unsaved.delete(scope);
+        if (r?.ok !== true) { unsaved.add(scope); mineUnsaved.set(scope, copy(records)); throw new Error(r?.why || r?.error || "annotations save failed"); }
+        held.set(scope, copy(records)); unsaved.delete(scope); mineUnsaved.delete(scope);
       }).finally(() => { saving--; });
       const tail = run.catch(() => {}); saves.set(scope, tail); void tail.then(() => { if (saves.get(scope) === tail) saves.delete(scope); });
       return run;
@@ -401,7 +425,14 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
       if (t === "open-markup") { setMarkup(data.on !== false); return true; }
       // Re-measure without reloading the board or touching undo.
       if (t === "annotation-refresh") { each(refreshListeners); return true; }
-      if (declare(id, frame, data)) each(surfaceListeners, id);
+      const before = shell.scope();
+      if (declare(id, frame, data)) {
+        // Another board (a new context): the same event as a new app. The same board (a new target only): the guarded reload a new
+        // document gets (KpHtl): it waits for a quiet poll while the person draws, and over a board whose save failed it only re-measures.
+        if (shell.scope() !== before) each(surfaceListeners, id);
+        else if (!quiet()) loadedWhileBusy = true;
+        else reloadFor(id);
+      }
       return true;
     },
     destroy() {

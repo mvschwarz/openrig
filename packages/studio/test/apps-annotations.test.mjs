@@ -280,6 +280,26 @@ test("annotation-context picks the board: a new key and a reload; the same conte
   assert.equal(s.layer.seen.shell.scope(), "board", "only the open app declares");
 });
 
+// KpHtl: a new target keeps the same board, so it's the guarded reload a new document is: never while the person is drawing (it waits for
+// a quiet poll), and over a board whose save failed only a re-measure, so the unsaved mark stays.
+test("a same-board target change waits while the person draws, and over an unsaved board only re-measures", async () => {
+  const inner = { getElementById: (id) => (id === "artifactFrame" ? { tagName: "IFRAME", contentDocument: { id: "in" }, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }) } : null) };
+  const s = await setup({ inner, api: { saveOk: false } }), src = s.frames.board.contentWindow;
+  await s.advance(0);
+  s.stage.children[0].fire("pointerdown", {});                                  // the person is drawing
+  s.handle.message({ t: "annotation-target", frame: "artifactFrame" }, src);
+  assert.deepEqual(s.layer.seen.surfaces, [], "not while they draw");
+  s.win.fire("pointerup", {});
+  await s.advance(2000); await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "once they've stopped, at a quiet poll");
+  // A board whose latest save failed: a target change re-measures and keeps the unsaved mark.
+  await assert.rejects(s.layer.seen.opts.store.save("board", [{ id: "mine" }]));
+  const refreshes = s.layer.seen.refreshes;
+  s.handle.message({ t: "annotation-target", frame: null }, src);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "no reload over the unsaved mark");
+  assert.equal(s.layer.seen.refreshes, refreshes + 1, "only a re-measure");
+});
+
 test("annotation-target: the layer looks inside the named same-origin frame, offsets added; cross-origin is spatial only; null goes back", async () => {
   const innerDoc = { id: "inner" }, nested = { tagName: "IFRAME", contentDocument: innerDoc, getBoundingClientRect: () => ({ left: 10, top: 20, width: 300, height: 200 }) };
   const outerDoc = { getElementById: (id) => (id === "artifactFrame" ? nested : null) };
@@ -719,4 +739,74 @@ test("a new document loaded while the person is drawing tells the layer only onc
   await s.advance(2000);
   assert.deepEqual(s.layer.seen.surfaces, ["board"], "once");
   s.handle.destroy();
+});
+
+// A store whose board reads wait until the test answers them (each read is a deferred, answered in order), and whose saves answer as `saves`
+// says. For the load/save races: a read begun before a save, answered after it.
+function heldApi({ boards = {}, saveOk = true } = {}) {
+  const held = new Map(Object.entries(boards)), pending = [], writes = [];
+  const copy = (v) => JSON.parse(JSON.stringify(v));
+  const fn = async (p, init = {}) => {
+    if (p.startsWith("/api/annotations?scope=")) {
+      const scope = decodeURIComponent(p.split("=")[1]);
+      let answer; const gate = new Promise((r) => { answer = r; });
+      pending.push({ scope, answer: (records = held.get(scope) ?? []) => answer({ ok: true, scope, records: copy(records) }) });
+      return gate;
+    }
+    if (p === "/api/annotations") {
+      writes.push(copy(init.body));
+      if (!saveOk) return { ok: false, status: 502, why: "The apps runtime isn't answering." };
+      const { mergeBoard } = await host();
+      held.set(init.body.scope, copy(mergeBoard(held.get(init.body.scope) ?? [], init.body.base, init.body.records)));
+      return { ok: true };
+    }
+    return { ok: false, status: 404 };
+  };
+  return { fn, pending, writes, board: (scope) => held.get(scope), next: () => pending.shift(), setSaveOk: (v) => { saveOk = v; } };
+}
+
+// KpHtY: a load begun before the person drew, answered after that mark's save failed, must not hand back the older board: the layer would
+// replace its list with it and the unsaved mark would be gone from the page (the board never had it).
+test("a load begun before a failed save, answered after it, keeps the page's newer unsaved marks and their unsaved state", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "kept" }, drawn = { id: "new", note: "drawn meanwhile" };
+  const a = heldApi({ boards: { board: [old] }, saveOk: false }), store = annotationStore(/** @type {any} */ ({ api: a.fn }));
+  const first = store.load("board"); await flush(); a.next().answer(); assert.deepEqual(await first, [old]);
+  const reload = store.load("board"); await flush();                       // a poll's reload, still being read
+  await assert.rejects(store.save("board", [old, drawn]));                   // the person draws; the save fails
+  assert.equal(store.unsaved("board"), true);
+  a.next().answer();                                                           // the older read answers now
+  assert.deepEqual(await reload, [old, drawn], "the page's newer marks, not the older board");
+  assert.equal(store.unsaved("board"), true, "still unsaved: the board doesn't have the new mark");
+  assert.deepEqual(store.held("board"), [old], "the board as read stays the base for the next save");
+  // A save that worked after the read began: the load answers the saved list, the newer one.
+  a.setSaveOk(true);
+  const again = store.load("board"); await flush();
+  await store.save("board", [old, drawn]);
+  a.next().answer([old]);
+  assert.deepEqual(await again, [old, drawn], "the saved list, newer than the read");
+  assert.equal(store.unsaved("board"), false);
+});
+
+// KpHtb (Major): while the layer moves to another board (a new context), its list is still the old board's. A save in that moment would
+// write the old board's marks into the new one, so it's refused: the page saves a board only once that board's own marks are its list.
+test("a save for a board whose load hasn't answered yet is refused, so the old board's marks never land in the new one", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "on the first page" }, drawn = { id: "new", note: "drawn during the switch" };
+  const a = heldApi({ boards: { board: [old], "board\u0000page-2": [] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn }));
+  const first = store.load("board"); await flush(); a.next().answer(); await first;
+  const switching = store.load("board\u0000page-2"); await flush();          // the context changed; its board is still being read
+  await assert.rejects(store.save("board\u0000page-2", [old, drawn]), /still loading/);
+  assert.equal(a.writes.length, 0, "nothing was written");
+  assert.equal(store.unsaved("board\u0000page-2"), false, "a refused save isn't an unsaved one: the layer's list was the old board's");
+  a.next().answer();
+  assert.deepEqual(await switching, [], "the new board's own marks (none), not the old board's");
+  await store.save("board\u0000page-2", [drawn]);
+  assert.deepEqual(a.board("board\u0000page-2"), [drawn], "once loaded, a save lands as drawn");
+  assert.deepEqual(a.board("board"), [old], "the first board is untouched");
+  // Back to a board this page read before: until its load answers, the list is still the other board's.
+  const back = store.load("board"); await flush();
+  await assert.rejects(store.save("board", [drawn]), /still loading/);
+  a.next().answer(); assert.deepEqual(await back, [old]);
+  assert.deepEqual(a.board("board"), [old], "no copy of the other board's mark");
 });

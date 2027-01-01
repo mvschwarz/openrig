@@ -128,6 +128,18 @@ describe("rig studio drive|focus|annotate", () => {
     expect([err.at(-1), process.exitCode, f.calls.length]).toEqual(["--scope is for a read; a write names its scope in its body.", 1, 2]);
   });
 
+  // A contextual board's key is the app's id, a NUL, then its context: no process argument can carry a NUL, so --context builds it here.
+  it("annotate --context reads the app's contextual board (its key built here, NUL and all); beside a body or --scope it's refused", async () => {
+    const f = fake({ status: 200, data: { ok: true, scope: "files\u0000plan.md", records: [] } });
+    await run(f.client, "annotate", "files", "--context", "plan.md");
+    expect(f.calls).toEqual([{ method: "GET", path: "/api/studio/apps/files/annotations?scope=files%00plan.md" }]);
+    await run(f.client, "annotate", "files", '{"scope":"a","records":[]}', "--context", "plan.md");
+    expect([err.at(-1), process.exitCode, f.calls.length]).toEqual(["--context is for a read; a write names its scope in its body.", 1, 1]);
+    process.exitCode = undefined;
+    await run(f.client, "annotate", "files", "--scope", "files", "--context", "plan.md");
+    expect([err.at(-1), process.exitCode, f.calls.length]).toEqual(["Give --scope or --context, not both: --context reads this app's board for that context.", 1, 1]);
+  });
+
   it("says a refusal in Studio's words and fails", async () => {
     await run(fake({ status: 403, data: { ok: false, why: "That isn't a live agent on this machine." } }).client, "drive", "quickstart", "{}");
     expect([err.at(-1), process.exitCode]).toEqual(["That isn't a live agent on this machine.", 1]);
