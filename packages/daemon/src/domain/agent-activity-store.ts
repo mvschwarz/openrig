@@ -1,5 +1,5 @@
 import { FRESHNESS_THRESHOLD_MS } from "./context-usage-store.js";
-import { recordClaudeCompactionReading } from "./compaction-observations.js";
+import { recordClaudeCompactionReading, SUBAGENT_REPORT_EXCLUDED } from "./compaction-observations.js";
 import { ActivityGrantStore, type ActivityGrant } from "./activity-grants.js";
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
@@ -339,8 +339,12 @@ export class AgentActivityStore {
     if (input.sourceSequence) activity.sourceSequence = input.sourceSequence;
     if (input.livenessSeconds) activity.livenessSeconds = input.livenessSeconds;
     // #4219: a Claude SessionStart(compact) keeps the session it came from and whether that was the seat's own when it was
-    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later.
-    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact";
+    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later. A sub-agent's
+    // compaction runs the seat's hooks with the seat's own session id and names its agent (hookAgentId): it isn't the seat's,
+    // so it makes no reading, and the count and the enforcer's read skip it (SUBAGENT_REPORT_EXCLUDED). With no agent named
+    // (null, or a relay that doesn't send it), it's read as the seat's, as before.
+    const subAgent = typeof input.hookAgentId === "string" && input.hookAgentId.trim() !== "";
+    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact" && !subAgent;
     const ownership = compactReport ? this.compactReportOwnership(session.node_id, input.sessionId) : null;
     if (compactReport && ownership) {
       activity.hookSessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim() : null;
@@ -454,6 +458,7 @@ export class AgentActivityStore {
                             ORDER BY seq DESC LIMIT 1), 0)
         AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart'
         AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
+        AND ${SUBAGENT_REPORT_EXCLUDED}
         AND json_extract(payload, '$.activity.generation') IS NOT NULL
         AND json_extract(payload, '$.activity.eventAt') >= ?
       ORDER BY seq DESC LIMIT 200`).all(nodeId, nodeId, recordedBefore, new Date(input.sinceMs).toISOString()) as EventPayloadRow[];

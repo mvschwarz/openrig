@@ -57,6 +57,10 @@ export { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, instructionsWords,
 import { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, instructionsWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
 /** A socket path asking Core for the pane's size frames (?geometry=1), kept beside any query it already has. @param {string} p */
 const withGeometry = (p) => `${p}${p.includes("?") ? "&" : "?"}geometry=1`;
+/** The conversation read's line under the thread. A read that never reached Studio (status 0, or a gateway answering for it) says nothing:
+ *  the shell's one band says what's happening (a restart to add an app, an update, Studio away), and the thread stays as it was. */
+export const readLine = (/** @type {any} */ r, /** @type {string | undefined} */ machine = undefined, /** @type {number | null} */ since = null, now = Date.now()) =>
+  r?.ok === false ? (r.status === 0 || r.unreached === true ? "" : readFailWords(r, machine, since, now)) : r?.why || "";
 /** This machine's terminal socket asks for Talk's lines as frames (Core routes/terminal-ws.ts ?talk=1; Studio's host passes the flag). */
 const withTalk = (p) => `${p}${p.includes("?") ? "&" : "?"}talk=1`;
 /** How long a Talk refusal stays in the hint box. */
@@ -1727,7 +1731,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // Terminal, where its work shows. The link only where the agent HAS a Terminal tab (tabsFor); otherwise the sentence alone.
     render(r.ok === false && r.terminal === true
       ? html`${r.why}${a.capabilities?.terminal ? html` <a class="lnk" href=${ctx.href({ agent: a.id, tab: "term" })}>Terminal →</a>` : nothing}`
-      : (r.ok === false ? readFailWords(r, api.machineName, slowSince, Date.now()) : r.why || ""), readStatus);
+      : readLine(r, api.machineName, slowSince, Date.now()), readStatus);
     }
     controls();
     if (r.ok === false) { if (previous === null && !opts.seedHtml) { unread = true; unreadView(); } return; }
