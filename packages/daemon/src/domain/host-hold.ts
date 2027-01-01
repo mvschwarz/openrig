@@ -3,14 +3,20 @@ import { sessionRigOf } from "./session-name.js";
 
 /**
  * A hold the machine itself asks for, when it is running out of room: while the file named by
- * OPENRIG_HOST_HOLD_FILE exists, new agents don't start and no new work is delivered to agents, so nothing new fills
- * the last of the disk. The kernel (the Advisor and the Operator) keeps starting and receiving work, a person's own
- * messages still go through, and agents already running keep going; nothing is stopped or deleted.
+ * OPENRIG_HOST_HOLD_FILE exists, new agents don't start and no new work is delivered to agents, so nothing new this
+ * daemon starts takes the last of the room. The kernel (the Advisor and the Operator) keeps starting and receiving
+ * work, a person's own messages still go through, and agents already running keep going; nothing is stopped or
+ * deleted.
  *
- * Whatever manages the machine writes the file (ideally owned by another user, so an agent can't remove it) and removes
- * it once there is room again. Its content is optional JSON: { "reason": "disk", "message": "…" }; the message is
- * what a refused launch says. Unset, the hold never applies. An unreadable file (other than a missing one) or one that
- * can't be parsed still holds: it exists, so the machine asked.
+ * Whatever manages the machine writes the file and removes it once there is room again. Its content is optional JSON:
+ * { "reason": "disk", "message": "…" }; the message is what a refused launch says, followed by where the hold comes
+ * from and how to lift it. Unset, the hold never applies.
+ *
+ * The file is read off the event loop, at most once every ten seconds: `current()` answers from the last read and
+ * starts the next one when it is due. Only a regular file of at most MAX_CONTENT_BYTES is read for its words; any
+ * other file that exists (too large, a folder, a pipe) still holds, with the default words. When the daemon can't tell
+ * whether the file exists (the folder can't be searched, or a part of the path isn't a folder), it holds and says
+ * exactly that, and how to lift it.
  */
 export interface HostHold {
   reason: string;
@@ -22,20 +28,41 @@ export const HOST_HOLD_FILE_ENV = "OPENRIG_HOST_HOLD_FILE";
 const DEFAULT_MESSAGE = "This machine is nearly out of room, so new agents and new work wait until there is room again. "
   + "The Advisor and Needs you still work.";
 const READ_EVERY_MS = 10_000;
+export const MAX_CONTENT_BYTES = 4096;
+
+/** Where the hold comes from and how to lift it, said after every hold's words. */
+export const liftWords = (path: string) => `(Held by ${HOST_HOLD_FILE_ENV} at ${path}; removing that file lifts it.)`;
 
 export class HostHoldFile {
   private cached: { at: number; hold: HostHold | null } | null = null;
+  private pending: Promise<HostHold | null> | null = null;
   constructor(readonly path: string | null, private readonly now: () => number = () => Date.now(),
     private readonly readEveryMs = READ_EVERY_MS) {}
 
-  /** The hold in force, or null. Read at most once every ten seconds. */
+  /** The hold as last read, or null (none yet read, or none). Starts the next read when one is due; never waits. */
   current(): HostHold | null {
     if (!this.path) return null;
-    const at = this.now();
-    if (this.cached && at - this.cached.at < this.readEveryMs) return this.cached.hold;
-    const hold = readHold(this.path);
-    this.cached = { at, hold };
-    return hold;
+    if (!this.cached || this.now() - this.cached.at >= this.readEveryMs) void this.read();
+    return this.cached?.hold ?? null;
+  }
+
+  /** Reads the file now and keeps the answer: a read already under way (begun before this call, so possibly before a
+   *  change it should see) is waited for, then a new one made. Never rejects. */
+  refresh(): Promise<HostHold | null> {
+    if (!this.path) return Promise.resolve(null);
+    if (this.pending) return this.pending.then(() => this.refresh());
+    return this.read();
+  }
+
+  private read(): Promise<HostHold | null> {
+    if (!this.path) return Promise.resolve(null);
+    if (this.pending) return this.pending;
+    const path = this.path;
+    this.pending = readHold(path)
+      .catch((): HostHold => cannotTell(path, "unknown"))
+      .then((hold) => { this.cached = { at: this.now(), hold }; return hold; })
+      .finally(() => { this.pending = null; });
+    return this.pending;
   }
 
   /** Whether automatic delivery to this session waits. The kernel's seats, and addresses that aren't a rig's seat
@@ -46,24 +73,32 @@ export class HostHoldFile {
   }
 }
 
-function readHold(path: string): HostHold | null {
-  let text: string;
-  let since: string | null = null;
+function cannotTell(path: string, code: string): HostHold {
+  return { reason: "unknown", since: null,
+    message: `This daemon can't tell whether the machine's hold is set (${HOST_HOLD_FILE_ENV} at ${path}: ${code}), so new agents and `
+      + `new work wait. Let the daemon read that folder, or remove the setting and restart the daemon, to lift it.` };
+}
+
+async function readHold(path: string): Promise<HostHold | null> {
+  let stat: fs.Stats;
   try {
-    since = fs.statSync(path).mtime.toISOString();
-    text = fs.readFileSync(path, "utf8");
+    stat = await fs.promises.stat(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    return { reason: "host", message: DEFAULT_MESSAGE, since };
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+    if (code === "ENOENT") return null;
+    return cannotTell(path, code);
   }
+  const since = stat.mtime.toISOString();
   let reason = "host";
   let message = DEFAULT_MESSAGE;
-  try {
-    const parsed = JSON.parse(text) as { reason?: unknown; message?: unknown };
-    if (typeof parsed?.reason === "string" && parsed.reason.trim()) reason = parsed.reason.trim().slice(0, 40);
-    if (typeof parsed?.message === "string" && parsed.message.trim()) message = parsed.message.trim().slice(0, 500);
-  } catch { /* an empty or partial file still holds, with the default words */ }
-  return { reason, message, since };
+  if (stat.isFile() && stat.size <= MAX_CONTENT_BYTES) {
+    try {
+      const parsed = JSON.parse(await fs.promises.readFile(path, "utf8")) as { reason?: unknown; message?: unknown };
+      if (typeof parsed?.reason === "string" && parsed.reason.trim()) reason = parsed.reason.trim().slice(0, 40);
+      if (typeof parsed?.message === "string" && parsed.message.trim()) message = parsed.message.trim().slice(0, 500);
+    } catch { /* an empty, partial or vanished file keeps the default words; it existed, so the machine asked */ }
+  }
+  return { reason, message: `${message} ${liftWords(path)}`, since };
 }
 
 export function hostHoldFromEnv(env: NodeJS.ProcessEnv = process.env): HostHoldFile {

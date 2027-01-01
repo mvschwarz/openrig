@@ -16,6 +16,7 @@ import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import type { HostHold } from "../src/domain/host-hold.js";
 
 // #3392: a fresh launch without --stop ends a failed start's shell only while the shell is still empty at the stop. The
 // real guarded adapter reads the pane, the session's identity and its seat marker, then detaches and kills; the pane's
@@ -31,6 +32,7 @@ describe("a fresh launch without --stop, through the guarded tmux adapter", () =
   let named: string | undefined;
   let onIdentity: (() => void) | undefined;
   let onDetach: (() => void) | undefined;
+  let hold: HostHold | null;
   const shell: NativeProcessRow = { pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "zsh", command: "-zsh", argv: ["-zsh"],
     startedAt: "Sat Jan  1 12:00:00 2000" };
   const claude: NativeProcessRow = { pid: 5000, ppid: 4242, pgid: 5000, tpgid: 4242, executableName: "claude", command: "claude",
@@ -47,6 +49,7 @@ describe("a fresh launch without --stop, through the guarded tmux adapter", () =
     processes = [shell];
     named = undefined;
     onIdentity = onDetach = undefined;
+    hold = null;
     const adapter = new TmuxAdapter(async command => {
       commands.push(command);
       if (command.includes("has-session")) return "";
@@ -73,7 +76,7 @@ describe("a fresh launch without --stop, through the guarded tmux adapter", () =
     service = new SeatLifecycleService({
       db, rigRepo: repo, sessionRegistry: registry, eventBus: bus, tmuxAdapter: adapter,
       listProcesses: async () => processes,
-      nodeLauncher: new NodeLauncher({ db, rigRepo: repo, sessionRegistry: registry, eventBus: bus, tmuxAdapter: adapter }),
+      nodeLauncher: new NodeLauncher({ db, rigRepo: repo, sessionRegistry: registry, eventBus: bus, tmuxAdapter: adapter, hostHold: () => hold }),
       startupOrchestrator: new StartupOrchestrator({ db, sessionRegistry: registry, eventBus: bus, tmuxAdapter: adapter, sleep: async () => undefined }),
       runtimeAdapters: { "claude-code": runtime },
     });
@@ -152,5 +155,21 @@ describe("a fresh launch without --stop, through the guarded tmux adapter", () =
       expect((db.prepare("SELECT status FROM sessions WHERE id=?").get(seat.session.id) as { status: string }).status).toBe("running");
       expect(registry.getBindingForNode(seat.node.id)?.tmuxPane).toBe("%1");
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("a held machine refuses a fresh replacement before stopping or cleaning the seat it has, and the preview says so", async () => {
+    const seat = failedStartSeat();
+    hold = { reason: "disk", message: "The disk is nearly full. (Held by OPENRIG_HOST_HOLD_FILE at /run/hold.json; removing that file lifts it.)", since: null };
+    expect(await service.planFresh({ seatRef: seat.name, fresh: true, stop: true })).toMatchObject({ launchable: false,
+      blockers: expect.arrayContaining([expect.objectContaining({ code: "host_hold" })]) });
+    for (const stop of [true, false]) {
+      const result = await service.launchFresh({ seatRef: seat.name, fresh: true, stop, reason: "replace" });
+      expect(result).toEqual({ ok: false, code: "host_hold", retryable: true,
+        message: "Nothing was stopped or cleaned: The disk is nearly full. (Held by OPENRIG_HOST_HOLD_FILE at /run/hold.json; removing that file lifts it.)" });
+    }
+    expect(killIssued()).toBe(false);
+    expect(detachIssued()).toBe(false);
+    expect((db.prepare("SELECT status FROM sessions WHERE id=?").get(seat.session.id) as { status: string }).status).toBe("running");
+    expect(registry.getBindingForNode(seat.node.id)?.tmuxPane).toBe("%1");
   });
 });

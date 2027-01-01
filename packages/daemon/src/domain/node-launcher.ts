@@ -172,6 +172,14 @@ export class NodeLauncher {
   private onSeatRenameConfigMove?: (move: SeatRenameConfigMove, from: string, to: string) => void;
   private onSeatRenameBeforeMove?: (from: string) => void;
 
+  /** The machine's own hold, as a refusal for a new agent in this rig (host-hold.ts), or null. The kernel is never held.
+   *  Callers that stop or clean anything before launching ask first, so a held machine keeps what it has. */
+  hostHoldRefusal(rigName: string): { ok: false; code: "host_hold"; message: string; retryable: true } | null {
+    if (rigName === "kernel") return null;
+    const hold = this.hostHold?.() ?? null;
+    return hold ? { ok: false, code: "host_hold", message: hold.message, retryable: true } : null;
+  }
+
   constructor(deps: NodeLauncherDeps) {
     // Hard runtime invariant: all domain services must share the same db handle.
     // Without this, db.transaction() in launchNode cannot span all writes atomically.
@@ -229,8 +237,8 @@ export class NodeLauncher {
     }
     // A machine out of room starts no new agent. The kernel (the Advisor and the Operator) still starts, and a restore
     // or resume brings back an agent that was already there.
-    const hold = rig.rig.name !== "kernel" && opts?.processLimitsMode !== "recovery" ? this.hostHold?.() ?? null : null;
-    if (hold) return { ok: false, code: "host_hold", message: hold.message, retryable: true };
+    const hold = opts?.processLimitsMode !== "recovery" ? this.hostHoldRefusal(rig.rig.name) : null;
+    if (hold) return hold;
     const selectedRegistrationAllowed = () => !opts?.expectedNodeId || (
       !!this.rigRepo.getRig(rigId)?.nodes.some(current => current.id === node.id && current.logicalId === logicalId)
       && !!opts.beforeEffect?.() && !!opts.beforeRegistration?.()
