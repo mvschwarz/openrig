@@ -61,7 +61,11 @@ sends that participant runs on your seat, under your accounts, and the result go
     then. Running the command again is always safe.
   - Only a held binding, or one whose seat is gone or archived, can be carried. Other work addressed to the held seat
     isn't moved by the carry.
-- **Renaming a connected seat:** to rename a connected seat, take its old seat away first (`rig down` and `rig up` the
+- **Renaming a connected seat:** the simplest way is `rig seat rename <seat> --to <pod.member>` on the stopped seat
+  ([seat-rename.md](seat-rename.md)). It renames the same seat in place, so its network binding, connection and key stay
+  with it and there's nothing to carry; an enrolled installation publishes the seat's new address on its next normal
+  connector pass. Otherwise, to rename
+  by replacing the seat, take its old seat away first (`rig down` and `rig up` the
   renamed spec, which archives the old rig; or `rig expand` the new pod and `rig shrink` the old one), then carry the
   binding: `rig network connect <new seat> --binding <id>`. The network keeps the same connection, issues a new key, and
   moves the seat's open network work. Don't `rig network disconnect` the old seat: that ends the binding instead of
@@ -128,6 +132,18 @@ rig network connect <seat>
   connected, dropped or re-keyed by it. An account that doesn't take runtimes on their own is asked again an hour
   later, even if they change. After any other refusal, changed runtimes go on the next round and unchanged ones an
   hour later. No refusal is answered by sending a list.
+- The same round, which also carries the runtimes, tells the account two more things about each listed seat:
+  - **Its provider hold** (#5989): whether OpenRig is holding the seat's wakes because of its provider (a usage limit, a
+    provider error, a signed-out or billing problem), with the hold's kind, since when and until when, or that no hold is in
+    force. A seat whose hold OpenRig can't read is left out, and when no holds can be read none are sent. The account
+    treats a report older than a few minutes as unknown, so unchanged holds are sent again every 60 seconds; changed ones
+    go at once. An account that doesn't acknowledge holds is asked again an hour later.
+  - **Its execution status** (#6002), for up to 16 seats connected with a current key: whether it's stopped, working,
+    idle or waiting for input, the kind of prompt it's waiting at (a selection, a permission or a hook trust prompt), and an
+    observed usage limit with its reset time, with its connection and a SHA-256 hash of its key. Only these facts go, never
+    the pane's text. A seat whose status can't be read is left out. Unchanged status is sent again every 60 seconds; an
+    account that doesn't take it is asked again an hour later.
+  Neither changes who is connected.
 - If the answer to a connect is lost, the next connect drops the name and lists it again, which gets a fresh bearer and
   ends the old one.
 - If the account listed the name but the binding can't be made here, OpenRig asks the account to drop the name again.
@@ -491,14 +507,25 @@ selects that agent's binding sends as that agent, as with any peer. A contact th
 and the binding's other requests go on. Until the hub has it, the request's `networkWait` is `outside-unavailable`, with
 the hub's words in `message`. Its history says when the wait starts and when it ends.
 
+**The network's notes.** `notes:read` and `notes:write` aren't agents: they address the network's own shared notes, which
+the hub answers itself, at once. `rig network request notes:read --id <request-id> --body-file <path>` reads them, and
+`notes:write` writes one, with the note in the body in the form the hub asks for. Neither is looked up in the team or
+pinned to a connection; the answer comes back to the local item like any other. Only these two names go: any other
+`notes:` name is looked up as an agent, and refused when there's none.
+
 Work that comes from an outside contact is for the seat's own network to decide about: its footer asks for a decision or
 an OK in the computer's own Needs you (`rig queue create --destination <your person's address> --human-intent decision`, with
 the question in a file), not from the requester. The computer's Studio then sends the network's owner one link to that ask;
 `person:owner` takes only such a link, so the question itself never goes there. When
 the connection ends, the hub refuses a request to that address with `outside_ended`. The refusal says the connection won't
 come back, since a reconnect is a new contact, so the work it was for should be closed with that reason or taken to the
-owner. An answer closed after the requester's side canceled its request at the cut isn't delivered, and the answering
-item says so in a note.
+owner.
+
+**An answer that can't be delivered.** When a seat closes imported network work but the requester's hub item was already
+closed (canceled at a cut connection, or closed by anyone else) before the answer got there, the answer isn't delivered and
+won't be. The answering item gets a note saying so, and the seat that holds it gets a new queue item, once, titled
+"Not delivered: the close of <item> didn't reach the requester", which says not to tell anyone it was sent and how to close
+it. The answered item itself stays as it was closed.
 
 To ask the original requester of imported network work, use its **local work id**:
 

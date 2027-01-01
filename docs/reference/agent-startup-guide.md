@@ -538,7 +538,7 @@ Each startup file and action specifies when it applies:
 - `restore` — delivered when a seat is restored without its earlier conversation: a restore whose resume falls back to a fresh conversation, or a retried start
 - Default: `[fresh_start, restore]` (both)
 
-**An exact resume delivers neither.** When a restore reopens the seat's saved conversation (`rig up <rig> --existing` with a resume token), OpenRig types no startup actions and delivers no startup files, `restore` ones included: the conversation already has them, and typing them again would add turns to it. The one exception: the guidance file's managed blocks are brought up to date before the harness starts. A missing block is put back, except on an eligible Codex resume, where it goes with the resume instead (see [Codex guidance at launch](#codex-guidance-at-launch)), and a stale one is refreshed (see below).
+**An exact resume delivers neither.** When a restore reopens the seat's saved conversation (`rig up <rig> --existing` with a resume token), OpenRig types no startup actions and delivers no startup files, `restore` ones included: the conversation already has them, and typing them again would add turns to it. It does type one short resume notice once the seat is ready, and that input starts a turn: it says the conversation has resumed, when OpenRig recorded the seat stopping (or last heard from it), and to check current work, holds and owners before acting on an earlier plan. If messages are waiting for the seat, the held-message notice goes in that same input. A retry of the same resume isn't told again, and a fresh start, a fork or a rebuilt seat gets no resume notice. Besides that notice, the one exception: the guidance file's managed blocks are brought up to date before the harness starts. A missing block is put back, except on an eligible Codex resume, where it goes with the resume instead (see [Codex guidance at launch](#codex-guidance-at-launch)), and a stale one is refreshed (see below).
 
 **A seat handover does the same put-back.** Before a fresh, fork or rebuild successor starts, the handover puts the seat's missing managed guidance blocks back in its guidance file from the saved startup context. That's the rig's Claude file (`CLAUDE.md`, or `CLAUDE.local.md` when the rig uses it) for Claude, and `AGENTS.md` for Codex, Pi and omp. So a seat rebuilt into a new working directory keeps its guidance.
 
@@ -974,7 +974,11 @@ transcript extracts under `packets/`, copied restore instructions and full saved
 These files can contain private text or credentials. Each compaction can add tens of MB,
 and the packets stay until they're removed. Seats sharing a launch project can read that project's restore material.
 
-The folder's `.gitignore` protects against ordinary Git tracking, not Docker build contexts,
+Leave `.openrig/uploads` out of build contexts, folder sync and archives too. Pictures pasted or uploaded to a seat
+(from Studio, for example) are saved there, in the seat's working folder, one file per picture, and they can be private
+screenshots. They stay until you remove them.
+
+Each folder's `.gitignore` protects against ordinary Git tracking, not Docker build contexts,
 folder sync or archives. OpenRig does not edit your Docker, sync or archive exclusions.
 For a project at the root or nested below the copied folder, use the appropriate tool's rules:
 
@@ -982,22 +986,23 @@ For a project at the root or nested below the copied folder, use the appropriate
 
   ```text
   **/.openrig/compaction
+  **/.openrig/uploads
   ```
 
   A Dockerfile-specific ignore file takes precedence over the root file; add the rule there
   when you use one. Check that later negation rules do not re-include the files.
   See [Docker's ignore-file rules](https://docs.docker.com/build/concepts/context/#dockerignore-files).
-- **rsync:** exclude the directory and its descendants at any depth:
+- **rsync:** exclude the directories and their descendants at any depth:
 
   ```sh
-  rsync -a --exclude='.openrig/compaction' project/ destination/
+  rsync -a --exclude='.openrig/compaction' --exclude='.openrig/uploads' project/ destination/
   ```
 
   See [rsync's pattern-matching rules](https://download.samba.org/pub/rsync/rsync.1#PATTERN_MATCHING_RULES).
-- **GNU tar:** exclude the directory when creating an archive:
+- **GNU tar:** exclude the directories when creating an archive:
 
   ```sh
-  tar --exclude='.openrig/compaction' -czf project.tar.gz -C project .
+  tar --exclude='.openrig/compaction' --exclude='.openrig/uploads' -czf project.tar.gz -C project .
   ```
 
   GNU tar's exclusion patterns are unanchored by default, so this also excludes nested projects.

@@ -175,6 +175,12 @@ unseen — which makes messages the one delivery channel that never gets skipped
   `target_needs_input` instead of landing in the approval. Since 0.7.29 a send is also refused with
   `target_needs_input` and `sent: false` when OpenRig's own earlier message is still in the seat's
   input box and Enter doesn't submit it.
+  A plain single-seat `rig send` from a seat OpenRig can name that stops at an approval or question
+  prompt before anything is typed isn't refused, though: it's kept as one queue row for that seat,
+  which the queue delivers at the seat's next turn. It prints `Kept as queue row <id>` and exits 0;
+  nothing answers the prompt, and kept is not read. A send from a plain shell with no seat, each
+  recipient of `--to`, `--pod` or `--rig`, and a send with `--force`, `--raw` or `--wait-for-idle` is
+  still refused there (exit 1), so `--force` is not a no-op: it takes that keep-as-row path away.
   Claude's `AskUserQuestion` dialog is the exception: a `rig send` while it's open can become its
   answer, so capture the seat first.
   **Since 0.7.28 a plain `rig send` to a team seat says it created no task and no return route**,
@@ -2902,10 +2908,13 @@ your circumstances is configuration, and the ones that are not, another agent ca
   schedules once the first team starts) and anything waiting on the person; Needs you holds the team's
   questions and seats' permission prompts; Work shows each mission with who is on it; each agent has
   a page with its own terminal; and Sign-ins signs this computer's agents in. Claude and Codex
-  sign-ins need Python 3, and a shell in Studio's Terminal app needs `ttyd`. Herdr in the browser:
-  when Studio is opened from another computer, the Agents page's **Open all terminals** and an agent
-  page's Herdr button open the team's Herdr session in a browser tab; it needs `ttyd` and Herdr on
-  the computer that runs OpenRig, and a Herdr session someone has already started there. Since
+  sign-ins need Python 3, and a shell in Studio's Terminal app needs `ttyd`. Herdr buttons show only
+  while Herdr runs on the computer that runs OpenRig. On that computer, this computer's and a rig's
+  pages on the Agents page have **Open in Herdr** and **Open the rig in Herdr**, and an agent's page
+  has an **Open in ▾** menu with **Herdr on <computer>**; they open the Herdr app there. From another
+  computer, only this computer's page has **Open in Herdr**, a link that opens the team's Herdr
+  session in a browser tab at `/team/`; it needs `ttyd` and Herdr on the computer that runs OpenRig,
+  and a Herdr session someone has already started there. Since
   0.8.1 Home's Ask goes to the kernel's Advisor when it's listed and isn't offline, else to the team's
   lead; Home becomes ready on the page already open; an agent stopped by a provider's usage limit says
   when it resumes; and the session viewer opens Codex sessions too. Studio listens only on this

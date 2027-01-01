@@ -1634,16 +1634,16 @@ For anything that watches the daemon, and for a script that starts it with
     `unknown`.
 
   When the daemon is already known not to answer, the command stops before it
-  sends anything. `rig ps --json`, and the commands that already report that as
-  JSON (such as `rig archive --json`), print the same shape with outcome
-  `not_delivered`:
+  sends anything. A command run with `--json` (or `-o json`, `--output json`,
+  `--format json`) prints the same shape on stdout, with outcome `not_delivered`:
   - `daemon_not_running`: stopped, or its record is stale;
   - `daemon_starting`: a start is in progress and nothing listens yet;
   - `daemon_connection_blocked`: this machine blocked the health check;
   - `daemon_unreachable`: no connection.
 
-  Other commands print that check's message on stderr and exit 1, with nothing on
-  stdout. Branch on `code`, and on the exit status: a missing result is not an empty
+  Without `--json`, the command prints that check's message on stderr and exits 1,
+  with nothing on stdout. A hint that `OPENRIG_HOME` may point at the wrong home
+  goes to stderr either way. Branch on `code`, and on the exit status: a missing result is not an empty
   fleet, and a timeout isn't proof the daemon is down.
 - **A request that never reached the daemon is sent again.** By default the CLI
   sends a request again when it never reached the daemon (for example, the

@@ -1239,12 +1239,17 @@ contextUsage.percent, contextUsage.state (with --nodes). Other keys are rejected
 activeCount, usageLimitCount, activeAtUsageLimitCount, hasWorkCount, attentionCount, status, lifecycleState, uptime,
 latestSnapshot.
 --fields accepts (node-level, with --nodes): rigId, rigName, logicalId, podId,
-podNamespace, hostSelfId, canonicalSessionName, nodeKind, runtime, configuredAccount, communityHarness, launchWrapper, model, sessionStatus,
-intentionallyStopped, standbyStopped, startupStatus, restoreOutcome, lifecycleState, tmuxAttachCommand,
-resumeCommand, resumeCommandLabel, latestError, terminalActive, hasAssignedWork,
-assignedWorkCount, pendingWorkCount, inProgressWorkCount, blockedWorkCount,
-agentActivity, activityState, needsAttention, arbitratedNeedsInput, needsInputEvidence,
-contextUsage, heldReason, startedWithoutRequired, inputHolds, storedSessionStatus, identityVerdict.
+podNamespace, hostSelfId, canonicalSessionName, nodeKind, runtime,
+configuredAccount, communityHarness, launchWrapper, model, modelObservation,
+turnResults, remoteControl, sessionStatus, intentionallyStopped, standbyStopped,
+onDemand, wakeState, wakeReason, wakeStartedAt, lastWokeAt, keepAlive,
+keepAliveIncident, startupStatus, restoreOutcome, oriented, lifecycleState,
+tmuxAttachCommand, resumeCommand, resumeCommandLabel, latestError,
+terminalActive, hasAssignedWork, assignedWorkCount, pendingWorkCount,
+inProgressWorkCount, blockedWorkCount, agentActivity, activityState,
+needsAttention, arbitratedNeedsInput, needsInputEvidence, contextUsage,
+statusLineDecision, heldReason, startedWithoutRequired, inputHolds,
+storedSessionStatus, identityVerdict, agentSummary, label, seatRig.
 
 --host runs on a remote host declared in ~/.openrig/hosts.yaml (no current-rig
 default applied; the remote host's rigs are shown).
@@ -1810,7 +1815,7 @@ async function handleNodes(
           : n.conversationUnverified ? "conversation unverified"
           : n.latestError ? truncate(n.latestError, 40) : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 40)
           : n.agentActivity?.reason ?? "—")
-        : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—");
+        : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? (n.agentLiveness?.state === "exited" ? "agent exited" : "agent not verified") : n.conversationUnverified ? "conversation unverified" : "—");
       console.log(padCompactNodeRow(
         n.rigName,
         n.canonicalSessionName ?? "—",
@@ -1852,7 +1857,7 @@ async function handleNodes(
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
           : n.inputHolds ? truncate(n.inputHolds, 30)
           : n.activityState?.usageLimit && (n.agentActivity?.reason === "provider_auth_error" || n.agentActivity?.reason === "provider_billing_error") ? n.agentActivity.reason
-          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—")),
+          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? (n.agentLiveness?.state === "exited" ? "agent exited" : "agent not verified") : n.conversationUnverified ? "conversation unverified" : "—")),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
     }

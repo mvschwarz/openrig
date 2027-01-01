@@ -30,6 +30,26 @@ back on and restarting sets the reminders up again, without duplicates; one you 
 Turning Studio itself off (`ui.enabled false`) stops no reminder and removes no one: change `press.enabled` while Studio is on if you
 want the reminders stopped.
 
+## Turning off the Needs you notes reminder
+
+When it starts, Studio makes sure one daily reminder keeps each person's Needs you notes up to date. It is a watchdog reminder, every 24
+hours, to the seat `agents.operator_session` names, which runs the packaged `needs-notes` skill. Studio registers it only when none is
+active, and never registers a second one.
+
+To turn it off on this computer, stop that reminder with no reason, and it stays off, across restarts too:
+
+```bash
+rig watchdog list            # find the needs-notes reminder's job id
+rig watchdog stop <jobId>
+```
+
+Studio reads a reminder stopped that way as the person's choice and doesn't register it again. A stop with `--reason` doesn't count
+as that choice, so Studio registers a new one at its next start.
+
+A Studio started with its own config file (`--config <file>`) also takes `"needsNotes": false` in that file: Studio then doesn't
+register the reminder at all. That doesn't stop one already registered; stop it as above. The Studio that OpenRig starts writes its own
+config at every start and has no setting for this yet, so on that Studio use `rig watchdog stop`.
+
 ## What Studio needs
 
 Studio runs on the Node.js that runs OpenRig. Three parts of it need more on this computer: Sign-ins needs Python 3 to sign agents in to Claude and Codex, the Terminal app's Shell tab needs ttyd, and Herdr in the browser needs ttyd and Herdr. A later release moves the Claude and Codex sign-ins to Node, so Studio won't need Python 3. Each is described below.
@@ -51,9 +71,12 @@ Studio finds ttyd on the PATH the daemon starts with, or at the absolute path th
 
 ### Herdr in the browser needs ttyd and Herdr
 
-When you open Studio from another computer, through Tailscale Serve for example, **Open all terminals ↗** on the Agents page and **<rig> rig in Herdr ↗** on an agent's page open your team's [Herdr](https://herdr.dev) session in a new browser tab, at `/team/` on Studio's address. On the computer that runs OpenRig, the same buttons open the Herdr app, as before.
+Studio shows its [Herdr](https://herdr.dev) buttons only while Herdr is installed and running on the computer that runs OpenRig, and never on a phone-width screen. Which ones you see depends on where your browser is:
 
-This needs two programs on the PATH the daemon starts with, ttyd (installed as above) and `herdr`, and a Herdr session that is already running: the one `HERDR_SESSION` names, or Herdr's default session. If `HERDR_SOCKET_PATH` points anywhere other than Herdr's own location for that session, the buttons aren't offered, and the daemon's log says why. Studio picks up a Herdr session started later within about 15 seconds. It doesn't create a session or start an agent. Without ttyd or `herdr`, the buttons aren't offered, and the daemon's log says which one is missing, for example "Herdr in the browser: ttyd isn't installed on this computer." After installing either, start Studio again by restarting the daemon: `rig daemon stop && rig daemon start`. Until then, `/team/` opened directly answers 503 and names `STUDIO_TEAM_SOCKET`; OpenRig sets that for you, so there's nothing to set by hand.
+- **On the computer that runs OpenRig**, they open the Herdr app there. On the Agents page, this computer's page has **Open in Herdr ↗** (every agent's terminal side by side) and a rig's page has **Open the rig in Herdr ↗** (that rig's agents). An agent's page has an **Open in ▾** menu with **Terminal** (here, in Studio) and **Herdr on <computer>** (that agent in a space of its own, or brought to the front if Herdr already shows it).
+- **From another computer**, through Tailscale Serve for example, only this computer's page on the Agents page has **Open in Herdr ↗**. It's a link that opens your team's Herdr session in a new browser tab, at `/team/` on Studio's address. A rig's page and an agent's page show no Herdr button there; an agent's page keeps its Terminal tab.
+
+The link from another computer needs two programs on the PATH the daemon starts with, ttyd (installed as above) and `herdr`, and a Herdr session that is already running: the one `HERDR_SESSION` names, or Herdr's default session. If `HERDR_SOCKET_PATH` points anywhere other than Herdr's own location for that session, the link isn't offered, and the daemon's log says why. Studio picks up a Herdr session started later within about 15 seconds. It doesn't create a session or start an agent. Without ttyd or `herdr`, the link isn't offered, and the daemon's log says which one is missing, for example "Herdr in the browser: ttyd isn't installed on this computer." After installing either, start Studio again by restarting the daemon: `rig daemon stop && rig daemon start`. Until then, `/team/` opened directly answers 503 and names `STUDIO_TEAM_SOCKET`; OpenRig sets that for you, so there's nothing to set by hand.
 
 To install Herdr, run `curl -fsSL https://herdr.dev/install.sh | sh`, which `rig setup` also runs by default unless you pass `--no-herdr`. Herdr in the browser works on Linux and macOS, not Windows.
 

@@ -1683,7 +1683,8 @@ function resolveUpdateActor(source: string | undefined, opts: Record<string, unk
     : "OPENRIG_SESSION_NAME is not set, so there's no seat to act as, and reconciled tmux pane metadata does not resolve one. Run this from a managed seat, or set " +
       "OPENRIG_SESSION_NAME to the seat's session name (for example dev-impl@my-rig). --actor is ignored: the actor is " +
       "the seat's own identity. Changing a row needs a seat, and notes need a seat; an external routine can pass " +
-      "--source <name>@external for a note only. A person answering an ask addressed to them (a host pairing approval, " +
+      "--source <name>@external to record a note (--note or --note-file) or to withdraw a row (--state done " +
+      "--closure-reason canceled), and for nothing else. A person answering an ask addressed to them (a host pairing approval, " +
       "say) does it in the TUI (rig tui, then attention) or in Steering, not with this command.");
 }
 

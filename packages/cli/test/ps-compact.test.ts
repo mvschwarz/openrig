@@ -1059,6 +1059,10 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
           + "To bring it back on its conversation: run rig snapshot openrig-build now, while this seat is still recorded running, and use the id it prints: that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). Just before the stop, check that rig seat status ops-codex@openrig-build still says its agent exited; if an agent is running there again, don't stop it. Then rig seat stop ops-codex@openrig-build --reason \"<why>\", and rig launch openrig-build ops.codex --snapshot-id <that id> resumes the conversation it records where the seat's restore policy allows, or says what it would do instead (a seat set to relaunch_fresh starts a new one).");
         expect(out).not.toContain("rig seat restart");
         expect(out).not.toContain("An adopted seat");
+        // Its REASON names the proven state, as its Liveness line does: "agent exited", not "agent not verified".
+        const row = out.split("\n").find((line) => line.includes("ops-codex@openrig-build") && !line.startsWith("Liveness"));
+        expect(row, out).toContain("agent exited");
+        expect(out).not.toContain("agent not verified");
       }
     } finally {
       RIG_A_NODES.splice(RIG_A_NODES.length - 1);

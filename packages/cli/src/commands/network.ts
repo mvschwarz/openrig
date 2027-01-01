@@ -600,6 +600,11 @@ later never receives it. Use the full address when a short form matches more
 than one peer. The binding defaults to your own seat; name [binding-or-seat]
 before the peer to select it explicitly, or when outside a seat.
 
+The network's own shared notes take two peer names that no agent holds:
+notes:read reads them and notes:write writes one (the note in the body file,
+in the form the hub asks for). The hub answers them itself, at once, with no
+team lookup.
+
 Before sending a new request, OpenRig creates one waiting task for the local seat
 selected by the binding. Its id is continuationQitemId in JSON. That seat can end
 its turn. OpenRig attempts to wake it when the local request finishes; a full

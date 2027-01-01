@@ -86,9 +86,12 @@ export default async function install(ctx) {
 - **Every request** goes through admission, static files and API included, with two exceptions. `GET`/`HEAD /healthz`
   is answered first, because a supervisor must always be able to ask. An agent's drive, focus or annotation request
   (`rig studio drive`, `focus` and `annotate`) that this machine's OpenRig carries, with the key it gave Studio at start,
-  is taken before the door. Your door never sees it or the key. It is still refused when a Funnel relayed it or while
-  the machine is exposed. The apps still ask your door when Studio passes the request on, without the key, so for now a
-  door that admits only signed-in people stops it there.
+  is taken before the door when its key matches the one this Studio was started with: the UI host doesn't ask your door
+  about it, and the key never reaches your door. It is still refused when a Funnel relayed it or while the machine is
+  exposed. The apps runtime still asks your door when Studio passes the request on, without the key and without any
+  sign-in cookie, so for now a door that admits only signed-in people stops it there. A request whose key doesn't match
+  (a wrong or stale key, or a Studio started without one) isn't taken early: it goes to your door like any other request,
+  with its `x-openrig-daemon-key` header, so a door that logs request headers can record that value.
 - **Cookies and renewal are yours.** Studio keeps no session of its own. Headers you set on `res` before calling
   `next` stay on the answer the UI host sends, so set or renew your cookie there.
 - **Check that a change came from your own pages.** Server hooks replace the SDK's loopback gate, so a door that admits

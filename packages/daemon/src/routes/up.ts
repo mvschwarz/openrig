@@ -293,7 +293,7 @@ upRoutes.post("/", async (c) => {
       }
       if (rigs.length > 1) {
         const ids = rigs.map((r) => r.id).join(", ");
-        return c.json({ error: `Multiple rigs named "${sourceRef}" found (IDs: ${ids}). Use rig restore --rig <rigId> with a specific rig ID.`, code: "ambiguous_name" }, 409);
+        return c.json({ error: `Multiple rigs named "${sourceRef}" found (IDs: ${ids}). To restore one of them, find a snapshot with rig snapshot list <rigId>, then run rig restore <snapshotId> --rig <rigId>.`, code: "ambiguous_name" }, 409);
       }
       const freshLogicalIds = Array.isArray(body["freshLogicalIds"])
         ? (body["freshLogicalIds"] as unknown[]).filter((v): v is string => typeof v === "string")

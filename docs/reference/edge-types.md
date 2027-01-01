@@ -106,8 +106,10 @@ edges:
     to: review-advisor@coord
 ```
 
-The target is a canonical same-daemon seat address (`pod-member@rig`), or an existing local member using the usual
-edge syntax. Named targets are stored without requiring the other rig to exist and resolved when needed. A matching
+The target is an existing local member using the usual edge syntax, or a canonical seat address: a seat on this
+daemon (`pod-member@rig`) or a seat on another host (`pod-member@rig@host`). An address naming this host's own id is
+read as the same-daemon address. Named targets are stored without requiring the other rig (or host) to exist and
+resolved when needed. A matching
 physical session name takes precedence over a derived canonical address. Deferred declarations survive export and
 snapshots; they don't constrain launch order or make the rigs depend on each other's lifecycle.
 
@@ -116,9 +118,15 @@ does not forward the recovery again. A missing or stopped destination, multiple 
 or declared cycle preserves the existing fallback: the wake ladder proceeds to its operator rung; the sweep retains
 its existing owner fallback. The recovery body/transition explains the result. Cycle inspection includes stopped
 seats and delegation parents; an unresolved downstream endpoint is reported as unknown, never as proof of no cycle.
-Queue address admission is unchanged. Cross-host and synthetic destinations are not supported.
+Queue address admission is unchanged. Synthetic destinations are not supported.
 
-On an existing rig, use `rig edge add <rig> work.lead review-advisor@coord --kind escalates_to`; `--plan` writes nothing.
+A seat on another host is used only by what can deliver there: today that is the
+[idle lead notice](keeping-a-watch.md#telling-a-lead-when-a-seat-sits-idle), which creates its row on that host through
+the queue's cross-host create (as `rig queue create --host` does) and can't read that seat's liveness. The wake ladder
+and stuck sweep treat a seat on another host as unavailable and keep their existing fallback.
+
+On an existing rig, use `rig edge add <rig> work.lead review-advisor@coord --kind escalates_to` (or
+`plan-lead@plan@host-b` for a seat on another host); `--plan` writes nothing.
 The receipt's target node ID is null for a deferred address. Remove it with the exact edge ID returned by add.
 A rig-local graph omits deferred targets, since those seats are outside that graph; the raw topology and export retain them.
 
