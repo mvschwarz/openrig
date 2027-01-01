@@ -16,7 +16,7 @@ import { currentClaudeResumePicker, looksLikeCodexHookReviewPrompt } from "./nat
 import stringWidth from "string-width";
 import { CODEX_LIVE_WORKING_FRAME_PATTERN, CODEX_TURN_STATUS_PATTERN } from "./codex-pane-patterns.js";
 import { createHash, randomUUID } from "node:crypto";
-import { CLAUDE_CLEAR_HINT, CLAUDE_NOT_STATUS_LINE_ROW, CLAUDE_REMOTE_CONTROL_ROWS, CLAUDE_STATUS_DECORATIONS, CLAUDE_STATUS_WARNINGS, COLLAPSED_PASTE, composerRegion, isComposerFooter, isClaudePasteHint, inspectStartupStagedText, QUEUED_PLACEHOLDER, startupLonePasteLabel, startupNoInputLine, startupOwnCollapsedPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, type StartupSubmissionEvidence } from "./startup-submission-evidence.js";
+import { CLAUDE_CLEAR_HINT, CLAUDE_NOT_STATUS_LINE_ROW, CLAUDE_REMOTE_CONTROL_ROWS, CLAUDE_STATUS_DECORATIONS, CLAUDE_STATUS_WARNINGS, CLAUDE_TRY_SUGGESTION, COLLAPSED_PASTE, composerRegion, isComposerFooter, isClaudePasteHint, inspectStartupStagedText, QUEUED_PLACEHOLDER, startupLonePasteLabel, startupNoInputLine, startupOwnCollapsedPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, type StartupSubmissionEvidence } from "./startup-submission-evidence.js";
 import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch.js";
 import {
   composerContainsOwnedText,
@@ -2153,10 +2153,6 @@ function claudeTurnRunning(pane: string): boolean {
   return findClaudeComposer(pane, { timerlessStatusIsLive: true })?.liveStatus != null;
 }
 
-// Claude's faint `Try "…"` suggestion in an empty box. The capture is unstyled, so it is read as other text and
-// never as the sent text, even when the text is the suggestion itself.
-const CLAUDE_TRY_SUGGESTION = /^Try"[^"]*"$/;
-
 // Codex 0.160 lists messages waiting for a running turn above its input box under one of these headers, with
 // `↳ <text>` rows (tui/src/bottom_pane/pending_input_preview.rs). Like Claude's queued label, such a row is generic:
 // it says a message waits, not which one.
@@ -2487,6 +2483,9 @@ export interface SendOpts {
    *  id) with the admission it was queued with, taken back from the bridge under the seat's lease. Never accepted from the
    *  public transport route. */
   hookBridgeFallback?: { nodeId: string; reason: string; admission: AdmissionInput | null;
+    /** A plain message: not a queue wake (its ladder sends it again) nor a watchdog duty (its own receipt retries it). Its
+     *  sender already has the bridge's receipt, so one that wrote nothing is kept to be delivered once. */
+    plain?: boolean;
     /** Told the attempt's result while the seat's lease is still held: the fallback puts its row back there, so nothing
      *  queued behind it is claimed first. */
     whileLeased?: (result: SendResult) => void };
@@ -3885,17 +3884,17 @@ export class SessionTransport {
         // bridge already tries (its next turn boundary, or a later typed-fallback sweep), each typing nothing while the
         // prompt holds; the seat's loop stops at it (below), so nothing behind it overtakes it.
         let keptForBridge = false;
+        const plain = !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX);
         const keepForBridge = (attempt: SendResult) => {
           const why = attempt.reason === "tmux_unavailable" ? "the seat's tmux server didn't answer, so nothing was typed"
             : attempt.reason === "target_needs_input" ? "the seat is at a prompt or dialog, so nothing was typed" : null;
-          if (why && attempt.sent === false && attempt.inputPhase === "not_reached"
-            && !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)) {
+          if (why && attempt.sent === false && attempt.inputPhase === "not_reached" && plain) {
             keptForBridge = bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)
               || bridge.requeue(nodeId, entry.destinationSession, row, why);
           }
         };
         const result = await this.send(entry.destinationSession, entry.body, { committedOutboxIds: [outboxId],
-          hookBridgeFallback: { nodeId, reason, admission: row.admission, whileLeased: keepForBridge }, actorSession: entry.senderSession,
+          hookBridgeFallback: { nodeId, reason, admission: row.admission, plain, whileLeased: keepForBridge }, actorSession: entry.senderSession,
           wake: { decider: "hook-bridge-fallback", kind: "message", subject: outboxId, evidenceKey: "fallback" },
           ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
           ...(admitted ? { retryAdmission: () => admitted(entry.destinationSession) } : {}) });
