@@ -2319,7 +2319,7 @@ describe("RestoreOrchestrator", () => {
 
   // The leases a whole-rig restore takes, as the delivery guard grants them: a writing lease on a draft-aware seat whose input
   // isn't positively absent is refused (draft_aware_lifecycle); a custody lease, which records and never types, isn't.
-  function leaseGuard(draftAware: ReadonlySet<string>) {
+  function leaseGuard(draftAware: ReadonlySet<string>, opts: { namesRefusedSeat?: boolean } = {}) {
     const writing = new Set<string>(), custody = new Set<string>();
     const calls: Array<{ writing: string[]; custody: string[] }> = [];
     return {
@@ -2329,8 +2329,10 @@ describe("RestoreOrchestrator", () => {
       rebindLifecycle: () => {}, checkInput: () => {},
       lifecycle: async <T,>(ids: string[], fn: () => Promise<T>, custodyIds: readonly string[] = []): Promise<T> => {
         calls.push({ writing: [...ids].sort(), custody: [...custodyIds].sort() });
-        if (ids.some((id) => draftAware.has(id))) {
-          throw new DeliveryGuardError("draft_aware_lifecycle", "This active seat uses draft-aware delivery. Select off mode before a writing lifecycle operation; held messages are not replayed.");
+        const refused = [...ids].sort().find((id) => draftAware.has(id));
+        if (refused) {
+          throw new DeliveryGuardError("draft_aware_lifecycle", "This active seat uses draft-aware delivery. Select off mode before a writing lifecycle operation; held messages are not replayed.",
+            undefined, opts.namesRefusedSeat === false ? undefined : refused);
         }
         ids.forEach((id) => writing.add(id)); custodyIds.forEach((id) => custody.add(id));
         try { return await fn(); } finally { ids.forEach((id) => writing.delete(id)); custodyIds.forEach((id) => custody.delete(id)); }
@@ -2456,9 +2458,9 @@ describe("RestoreOrchestrator", () => {
     expect(result.result.leftInPlace).toBeUndefined();
   });
 
-  // The one positive evidence it's live: the guard refuses that writing lease (a draft-aware seat with input). Then it goes
-  // back to a custody lease, isn't launched, and is named; the rig isn't read as fully restored.
-  it("the same seat, when the guard refuses its writing lease as live, is named and not launched", async () => {
+  // What keeps it out: the guard refusing to write to it (draft-aware, its input present or unreadable). Then it goes back to
+  // a custody lease, isn't launched, and is named; the rig isn't read as fully restored.
+  it("the same seat, when the guard refuses to write to it (input present or unreadable), is named and not launched", async () => {
     const rig = rigRepo.createRig("unknown-draft-rig");
     const seat = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
     const lost = rigRepo.addNode(rig.id, "dev.qa", { role: "worker", runtime: "codex" });
@@ -2481,8 +2483,40 @@ describe("RestoreOrchestrator", () => {
     if (!result.ok) return;
     expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["dev.qa"]);
     expect(result.result.rigResult).toBe("partially_restored");
-    expect(result.result.warnings).toContain("Restore: dev.impl's liveness probe failed while this restore was starting (its session was live a moment before), so restore didn't start it or mark its session. Check it with rig ps, then restore the rig again.");
+    expect(result.result.warnings).toContain("Restore: dev.impl's liveness probe failed, and its delivery guard wouldn't let restore write to it (its input is present or couldn't be read), so restore didn't start it or mark its session. Check it with rig ps, then restore the rig again.");
     expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(seatSession.id)).toEqual({ status: "running" });
+  });
+
+  // The guard's refusal names its seat, and only that seat is kept out. Two seats whose probes fail, one of them protected,
+  // and one lost: the ordinary unknown seat and the lost one restore; the protected one is named.
+  it.each([true, false])("a refusal for one of two unknown seats keeps out only the seat it names (guard names it: %s)", async (names) => {
+    const rig = rigRepo.createRig(`two-unknown-${names}`);
+    const a = rigRepo.addNode(rig.id, "dev.a", { role: "worker", runtime: "claude-code" });
+    const b = rigRepo.addNode(rig.id, "dev.b", { role: "worker", runtime: "claude-code" });
+    const c = rigRepo.addNode(rig.id, "dev.c", { role: "worker", runtime: "codex" });
+    for (const [node, name] of [[a, "dev-a@two"], [b, "dev-b@two"], [c, "dev-c@two"]] as const) {
+      sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, name).id, "running");
+    }
+    const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
+    const guard = leaseGuard(new Set([b.id]), { namesRefusedSeat: names });
+    const tmux = { ...mockTmux(), hasSession: vi.fn(async (name: string) => {
+      if (name === "dev-c@two") return false;
+      throw new Error("error connecting to /tmp/tmux-501/default (Permission denied)");
+    }), deliveryGuard: guard } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    if (names) {
+      expect(result.result.nodes.map((n) => n.logicalId).sort()).toEqual(["dev.a", "dev.c"]);
+      expect(guard.calls.at(-1)).toEqual({ writing: [a.id, c.id].sort(), custody: [b.id] });
+    } else {
+      // An older guard that names no seat: every seat whose liveness couldn't be read is kept out, as before.
+      expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["dev.c"]);
+    }
+    expect(result.result.rigResult).toBe("partially_restored");
+    expect(result.result.warnings.join("\n")).toContain("Restore: dev.b's liveness probe failed, and its delivery guard wouldn't let restore write to it");
   });
 
   // Down when the leases were chosen, live by the time its writing lease is taken: the guard refuses that lease for a
