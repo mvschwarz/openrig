@@ -257,6 +257,28 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
         expect(seen.every(({ claude }) => !(claude as { pristine?: true }).pristine)).toBe(true);
       });
 
+      // A seat whose earlier session under its address has ended, and which runs now under its own tmux name at that location.
+      // The Claude lookup reads the seat's latest session. Red before: the address matched the earlier session's exact name,
+      // and the lookup read that ended session as the seat's, so the running seat read as not running.
+      it("the Claude lookup reads the seat's current session, not an earlier one under its address", async () => {
+        const team3 = rigs.createRig("team3");
+        const desk = rigs.addNode(team3.id, "lead.desk", { runtime: "claude-code" });
+        const sessions = new SessionRegistry(db);
+        sessions.updateStatus(sessions.registerSession(desk.id, "lead-desk@team3").id, "exited");
+        const LOCATED = "lead-desk@team3@box-self";
+        expect(await attach.attachToNode({ rigId: team3.id, logicalId: desk.logicalId, context: context(LOCATED) })).toMatchObject({ ok: true });
+        const seen: Array<{ seat: string; claude: unknown }> = [];
+        extra.providerService = {
+          precheck: async (input: { seat: string }, _restart: unknown, claude: { seat(seat: string): unknown }) => {
+            seen.push({ seat: input.seat, claude: claude.seat(input.seat) }); return { safe: true, reasons: [] };
+          },
+        };
+        expect((await read(`/api/provider/precheck?seat=${encodeURIComponent(LOCATED)}&toAccount=work`)).status).toBe(200);
+        expect((await read("/api/provider/precheck?seat=lead-desk%40team3&toAccount=work")).status).toBe(200);
+        const current = { seat: "lead-desk@team3", claude: expect.objectContaining({ nodeId: desk.id, rigName: "team3", logicalId: "lead.desk", running: true, pane: "%1" }) };
+        expect(seen).toEqual([current, current]);
+      });
+
       // A finished move keeps the names it was given. Its retry with the same move id names them the same way, so once the rig
       // is archived, and the address names no seat, the retry still gets the move's recorded result. Red before: the move kept
       // the address the name was read as, the retry was read as the name itself, and it answered seat_not_found.
