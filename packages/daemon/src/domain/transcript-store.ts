@@ -216,6 +216,8 @@ export class TranscriptStore {
     return this._enabled;
   }
 
+  get transcriptsRoot(): string { return this.root; }
+
   getTranscriptPath(rigName: string, sessionName: string): string {
     const resolved = join(this.root, rigName, `${sessionName}.log`);
     // Guard against path traversal from rig/session names containing "..".

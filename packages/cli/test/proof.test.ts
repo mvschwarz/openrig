@@ -5,6 +5,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Command } from "commander";
 import YAML from "yaml";
 import {
   proofCommand,
@@ -14,6 +15,7 @@ import {
   C1_ARTIFACT_TYPES,
   C1_VERDICTS,
 } from "../src/commands/proof.js";
+import { scopeCommand } from "../src/commands/scope.js";
 
 describe("validateC1Header (pure)", () => {
   const valid = {
@@ -450,6 +452,158 @@ describe("rig proof add --name traversal rejection (rev1-r2 fixback)", () => {
     await runAdd("qa-clear.md");
     expect(process.exitCode).toBeUndefined();
     expect(fs.existsSync(path.join(sliceDir, "proof", "qa-clear.md"))).toBe(true);
+  });
+
+  it.each(["..notes.md", "..qa-clear.MD", "..md"])(
+    "accepts valid bare '..'-prefixed Markdown filename %s inside proof/",
+    async (name) => {
+      const readmeBefore = fs.readFileSync(path.join(sliceDir, "README.md"), "utf8");
+      await runAdd(name);
+      expect(process.exitCode).toBeUndefined();
+      const proofDir = path.join(sliceDir, "proof");
+      const target = path.join(proofDir, name);
+      expect(fs.existsSync(target)).toBe(true);
+      expect(fs.readdirSync(proofDir)).toContain(name);
+      expect(fs.readFileSync(target, "utf8")).toContain("traversal attempt body");
+      expect(fs.readFileSync(path.join(sliceDir, "README.md"), "utf8")).toBe(readmeBefore);
+    },
+  );
+
+  it("rig scope audit recognizes a '..'-prefixed proof drop as populated proof/ while still ignoring .DS_Store", async () => {
+    fs.writeFileSync(path.join(workRoot, "missions", "release-x", "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "README.md"), "---\nid: OPR.X.19\nstatus: done\n---\n# done\n");
+    fs.writeFileSync(path.join(sliceDir, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "PROOF.md"), "# Proof\n");
+    await runAdd("..notes.md");
+    expect(process.exitCode).toBeUndefined();
+
+    const hiddenSlice = path.join(workRoot, "missions", "release-x", "slices", "20-hidden-only");
+    fs.mkdirSync(path.join(hiddenSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(hiddenSlice, "README.md"), "---\nid: OPR.X.20\nstatus: done\n---\n# hidden\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROOF.md"), "# Proof\n");
+    fs.writeFileSync(path.join(hiddenSlice, "proof", ".DS_Store"), "finder metadata");
+
+    const buf: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    const origExit = process.exit;
+    process.stdout.write = ((c: unknown) => { buf.push(String(c)); return true; }) as typeof process.stdout.write;
+    process.exit = ((code?: number) => { throw new Error(`__EXIT__${code ?? 0}`); }) as typeof process.exit;
+    const program = new Command();
+    program.addCommand(scopeCommand());
+    program.exitOverride();
+    try {
+      await program.parseAsync(["node", "rig", "scope", "audit", "--mission", "release-x", "--json", "--workspace", workRoot]);
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (!msg.startsWith("__EXIT__")) throw err;
+    } finally {
+      process.stdout.write = origWrite;
+      process.exit = origExit;
+    }
+    const out = buf.join("");
+    const report = JSON.parse(out.slice(out.indexOf("{"))) as {
+      slices: Array<{ name: string; findings: Array<{ kind: string }> }>;
+    };
+    const dotdot = report.slices.find((s) => s.name === "19-signal-layer");
+    const hidden = report.slices.find((s) => s.name === "20-hidden-only");
+    expect(dotdot?.findings.some((f) => f.kind === "missing_proof")).toBe(false);
+    expect(dotdot?.findings.some((f) => f.kind === "proof_artifact_c1_invalid")).toBe(false);
+    expect(hidden?.findings.some((f) => f.kind === "missing_proof")).toBe(true);
+  });
+
+  it("rig scope audit still counts readable '..notes.md' beside a dangling hidden markdown sibling", async () => {
+    fs.writeFileSync(path.join(workRoot, "missions", "release-x", "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "README.md"), "---\nid: OPR.X.19\nstatus: done\n---\n# done\n");
+    fs.writeFileSync(path.join(sliceDir, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "PROOF.md"), "# Proof\n");
+    await runAdd("..notes.md");
+    expect(process.exitCode).toBeUndefined();
+    fs.symlinkSync(
+      path.join(workRoot, "does-not-exist.md"),
+      path.join(sliceDir, "proof", "..dangling.md"),
+    );
+
+    const hiddenSlice = path.join(workRoot, "missions", "release-x", "slices", "20-hidden-only");
+    fs.mkdirSync(path.join(hiddenSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(hiddenSlice, "README.md"), "---\nid: OPR.X.20\nstatus: done\n---\n# hidden\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROOF.md"), "# Proof\n");
+    fs.writeFileSync(path.join(hiddenSlice, "proof", ".DS_Store"), "finder metadata");
+
+    const buf: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    const origExit = process.exit;
+    process.stdout.write = ((c: unknown) => { buf.push(String(c)); return true; }) as typeof process.stdout.write;
+    process.exit = ((code?: number) => { throw new Error(`__EXIT__${code ?? 0}`); }) as typeof process.exit;
+    const program = new Command();
+    program.addCommand(scopeCommand());
+    program.exitOverride();
+    try {
+      await program.parseAsync(["node", "rig", "scope", "audit", "--mission", "release-x", "--json", "--workspace", workRoot]);
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (!msg.startsWith("__EXIT__")) throw err;
+    } finally {
+      process.stdout.write = origWrite;
+      process.exit = origExit;
+    }
+    const out = buf.join("");
+    const report = JSON.parse(out.slice(out.indexOf("{"))) as {
+      slices: Array<{ name: string; findings: Array<{ kind: string }> }>;
+    };
+    const dotdot = report.slices.find((s) => s.name === "19-signal-layer");
+    const hidden = report.slices.find((s) => s.name === "20-hidden-only");
+    expect(dotdot?.findings.some((f) => f.kind === "missing_proof")).toBe(false);
+    expect(hidden?.findings.some((f) => f.kind === "missing_proof")).toBe(true);
+  });
+
+  it("accepts a --file source whose stem starts with '..' without --name", async () => {
+    const source = path.join(workRoot, "..notes.txt");
+    fs.writeFileSync(source, "dotdot stem evidence\n");
+    const cmd = proofCommand();
+    cmd.exitOverride();
+    await cmd.parseAsync([
+      "node", "proof", "--workspace", workRoot,
+      "add", "19-signal-layer", "--mission", "release-x",
+      "--artifact-type", "qa", "--verdict", "CLEAR",
+      "--candidate-sha", "abc1234", "--money-evidence", "m",
+      "--file", source,
+    ]);
+    expect(process.exitCode).toBeUndefined();
+    const target = path.join(sliceDir, "proof", "..notes.md");
+    expect(fs.existsSync(target)).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toContain("dotdot stem evidence");
+
+    fs.writeFileSync(source, "updated dotdot stem evidence\n");
+    const replaceCmd = proofCommand();
+    replaceCmd.exitOverride();
+    await replaceCmd.parseAsync([
+      "node", "proof", "--workspace", workRoot,
+      "add", "19-signal-layer", "--mission", "release-x",
+      "--artifact-type", "qa", "--verdict", "CLEAR",
+      "--candidate-sha", "abc1234", "--money-evidence", "m",
+      "--file", source, "--replace",
+    ]);
+    expect(process.exitCode).toBeUndefined();
+    expect(fs.readFileSync(target, "utf8")).toContain("updated dotdot stem evidence");
+  });
+
+  it("still rejects '.', '..', separators, absolute paths, and non-markdown '..'-prefixed names", async () => {
+    const proofDir = path.join(sliceDir, "proof");
+    for (const name of [".", "..", "../escape.md", "sub/note.md", "a\\b.md", path.join(workRoot, "abs.md")]) {
+      errs.length = 0;
+      process.exitCode = undefined;
+      await runAdd(name);
+      expect(process.exitCode, `name '${name}' must be rejected`).toBe(1);
+      expect(errs.join("\n"), `name '${name}' should report not a plain filename`).toContain("not a plain filename");
+    }
+    errs.length = 0;
+    process.exitCode = undefined;
+    await runAdd("..notes.txt");
+    expect(process.exitCode).toBe(1);
+    expect(errs.join("\n")).toContain("not a Markdown artifact filename");
+    expect(!fs.existsSync(proofDir) || fs.readdirSync(proofDir).length === 0).toBe(true);
   });
 });
 

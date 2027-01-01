@@ -149,6 +149,18 @@ Unreadable observations cannot revoke a grant. Confirmed exit/replacement or int
 For builtin Pi/OMP, a foreground shell proves exit only after a current-attempt runner sidecar is ready or exited.
 Missing, unreadable, stale or pending launch evidence retains the grant; this limits cleanup, not launch or report admission.
 
+The built-in Pi runner also ends a launch with a conversation record. On SIGHUP or SIGTERM, when its pane input ends or
+fails, or when Pi exits by itself, it ends Pi's input, waits up to five seconds for Pi to exit and close its output, and
+then writes `exited` and `final` to the sidecar as one synced write. `final` holds the launch id, the occupant
+generation, how the launch began (`fresh`, `resume` or `fork`), the outcome (`unused`, `used` or `unknown`), what began
+the stop, the runner's pid and the time. A repeated SIGTERM or a SIGINT ends the runner at once, and keeps a record
+already written. From the moment a stop begins, the runner replaces the sidecar only while it still holds this launch's
+id, and leaves a missing, unreadable or newer one as it is. An abort is not an input here: a launch whose only input was
+one still reads `unused`. A runner that is killed,
+can't confirm Pi's exit, or can't write leaves no `final`, and no input is ever held back for this record. An input Pi
+answered "handled", one it never answered and an automatically cancelled dialog read `unknown`. OMP and community
+harness runners write no such record.
+
 Core activates a pending credential after dispatch against its selected session, pane and recorded runner. A staged
 successor waits for the existing binding cutover; pending posts receive `activity_grant_pending` and must retry.
 An unreadable binding is `activity_grant_unverified` (409, retryable): it could not be verified now, not proven stale.

@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from "yaml";
 import type { RigRepository } from "./rig-repository.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
 import type { RigSpecWatchdog } from "./types.js";
@@ -67,6 +67,27 @@ function declaredTargetMember(specYaml: string): string | null {
 export function declaredTargetSession(target: string, rigName: string): string {
   const dot = target.indexOf(".");
   return deriveCanonicalSessionName(target.slice(0, dot), target.slice(dot + 1), rigName);
+}
+
+/** Rename updates both the declaration producer and its live/stopped job metadata in the caller's identity transaction.
+ * Historical terminal jobs and authored reminder text keep their original bytes. */
+export function renameDeclaredWatchdogTargets(rigId: string, before: string, after: string, deps: {
+  rigRepo: Pick<RigRepository, "getRigWatchdogs" | "setRigWatchdogs">;
+  jobsRepo: WatchdogJobsRepository;
+}): void {
+  const stored = deps.rigRepo.getRigWatchdogs(rigId);
+  if ("error" in stored) throw new Error(`Cannot rename stored watchdog declarations: ${stored.error}`);
+  if (stored.list.some(decl => decl.target === before)) {
+    deps.rigRepo.setRigWatchdogs(rigId, stored.list.map(decl => decl.target === before ? { ...decl, target: after } : decl));
+  }
+  for (const job of deps.jobsRepo.listDeclaredOwnedBy(rigId)) {
+    if (job.state === "terminal") continue;
+    const document = parseDocument(job.specYaml);
+    if (document.errors.length) throw new Error(`Cannot rename declared watchdog ${job.jobId}: unreadable spec`);
+    if (document.getIn(["context", "target_member"]) !== before) continue;
+    document.setIn(["context", "target_member"], after);
+    deps.jobsRepo.rewriteDeclared(job.jobId, document.toString(), job.intervalSeconds);
+  }
 }
 
 export class DeclaredWatchdogs {

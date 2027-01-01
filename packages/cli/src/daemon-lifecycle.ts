@@ -1,3 +1,4 @@
+import { CLI_VERSION } from "./version.js";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
@@ -288,7 +289,10 @@ export function daemonNotRunningError(): DaemonNotRunningError {
   return {
     fact: "Daemon not running.",
     consequence: "This command needs a running daemon.",
-    action: "Run 'rig up' (it auto-starts the daemon), or 'rig daemon start'.",
+    // Names the daemon a start runs: this install's. While OpenRig is being upgraded, the install a command runs from may be
+    // the one being replaced, and starting it leaves the older daemon running under the new CLI.
+    action: `Run 'rig up' (it auto-starts the daemon), or 'rig daemon start': either starts this install's daemon, ${CLI_VERSION}. `
+      + "If OpenRig is being upgraded right now, let the upgrade start its daemon instead.",
   };
 }
 
@@ -2593,6 +2597,20 @@ async function readHealthEvidence(
     // Body absent / not JSON — treat as plain healthy (res.ok already true).
   }
   return { healthy: true };
+}
+
+/** The build one recorded daemon reports, read from its own /healthz (its record's host and port), never the daemon an
+ *  OPENRIG_URL names: what blocked a start is described, whatever this shell's environment points at. One bounded read:
+ *  the build, or why there's none (it didn't answer or couldn't be read, or it answered with no version stamp). */
+export async function readRecordedDaemonBuild(deps: LifecycleDeps, state: Pick<DaemonState, "host" | "port">): Promise<
+  { build: DaemonBuild } | { unread: "unreachable" | "no_stamp" }> {
+  try {
+    const res = await fetchDaemonProbe(deps, `http://${formatDaemonHostForUrl(state.host ?? DEFAULT_HOST)}:${state.port}/healthz`, STATUS_PROBE_DEADLINE_MS);
+    if (!res.ok || !res.json) return { unread: "unreachable" };
+    const build = readDaemonBuild(await res.json());
+    // It answered, with no version stamp the CLI can read (an unstamped or older daemon, or one it doesn't recognize).
+    return build ? { build } : { unread: "no_stamp" };
+  } catch { return { unread: "unreachable" }; }
 }
 
 /** The /healthz build stamp, kept only when its semver and commit look like the daemon writes them (they're printed). */

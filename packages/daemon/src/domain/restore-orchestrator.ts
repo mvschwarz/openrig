@@ -11,7 +11,7 @@ import { assessSnapshotCurrentOccupants, followCurrentSeatSession, sameSessionMo
 import { nonInterruptiveNotice, nonInterruptiveSummary } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
-import { createHash } from "node:crypto";
+import { checkpointFileName } from "./seat-checkpoint-path.js";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { folderPresent, insideMissingFolder } from "./cwd-resolution.js";
@@ -79,6 +79,8 @@ import { SEAT_STARTUP_BLOCKERS, resumingConversationSeats, validatePreRestore } 
 import { describePartners, holdsRecordedConversation, pairableConversation } from "./shared-conversation.js";
 import { getNodeInventoryForRigs } from "./node-inventory.js";
 import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
+import { snapshotWithCurrentSeatNames } from "./seat-rename-snapshot.js";
+import { hasPendingSeatRenamePaths } from "./seat-rename-paths.js";
 
 // Codex 0.173.0 reports this bounded workspace-discovery failure out of account/read during TUI bootstrap.
 const CODEX_WORKSPACE_ROUTING_TIMEOUT = /^Error: account\/read failed(?: during TUI bootstrap)?: (?:account\/read failed: )?workspace routing discovery timed out \(code -32603\)[ \t\r]*$/m;
@@ -366,15 +368,17 @@ export interface RestoreOrchestratorDeps {
   /** Tells the resolved escalation owners which seats an attempt left with no agent running: bare shells, and seats whose
    *  failed resume was rolled back (noticeHarnessNotStarted). */
   harnessNotStartedNotice?: (input: { rigId: string; attempt: string; seats: Array<{ nodeId: string; logicalId: string; cause?: string; rolledBack?: true }> }) => Promise<HarnessNotStartedReport>;
-}
-
-/** A restored seat's checkpoint file in its working directory, named for the seat, so seats restored into one folder (a
- *  run's `--cwd`, or a saved folder they share) each keep their own: the session name made safe for a file name, then the
- *  first 8 hex of the SHA-256 of the exact name. Names that become the same safe text (`alpha beta`, `alpha-beta`) or
- *  differ only in case (on a case-insensitive filesystem) still get different files; no name is refused. */
-function checkpointFileName(sessionName: string): string {
-  const digest = createHash("sha256").update(sessionName).digest("hex").slice(0, 8);
-  return `.rigged-checkpoint-${sessionName.replace(/[^A-Za-z0-9._@-]/g, "-")}-${digest}.md`;
+  /** Tells a seat restored with its own conversation what OpenRig changed for it since it began (seat-freshness): the blocks
+   *  the repair before its launch refreshed or kept, and for a Codex seat the file of OpenRig's current blocks. Called once
+   *  the result is known; never awaited by the restore. */
+  seatFreshness?: (input: { rigId: string; nodeId: string; logicalId: string; storageKey?: string; runtime: string | null; sessionName: string;
+    startupCtx: NodeStartupSnapshot | null; cwd: string | null | undefined;
+    guidance?: { file: string; updated: string[]; kept: string[] };
+    /** Whether the person answered yes to the seat-skills line, as the restore's own guidance repair reads it. */
+    seatSkillsLineYes?: boolean;
+    /** The session the resume launched: its own launch record already names the daemon's CLI, so the seat's rig command
+     *  before the resume is the launch before it. */
+    launchedSessionId?: string }) => Promise<unknown>;
 }
 
 /** #4475 r2: startup's own final catalog scan ran and named each file once, so the early scan's notes, exactly as added
@@ -390,6 +394,8 @@ export class RestoreOrchestrator {
   /** #3039: per node, the guidance blocks its resumed launch carried, which the check after the launch doesn't look for in
    *  the repository file. */
   private launchGuidanceBlocks = new Map<string, Set<string>>();
+  /** Per node, what the guidance repair before its resumed launch did, for the seat's freshness notice after the launch. */
+  private guidanceRepairs = new Map<string, { file: string; updated: string[]; kept: string[] }>();
   private rigRepo: RigRepository;
   private sessionRegistry: SessionRegistry;
   private eventBus: EventBus;
@@ -416,6 +422,7 @@ export class RestoreOrchestrator {
   private getDesiredClaudeActivityHooks: RestoreOrchestratorDeps["getDesiredClaudeActivityHooks"];
   private appliedLaunchStore: AppliedLaunchObservationStore;
   private harnessNotStartedNotice: RestoreOrchestratorDeps["harnessNotStartedNotice"];
+  private seatFreshness: RestoreOrchestratorDeps["seatFreshness"];
   private awaitSeatPoolSettlements: RestoreOrchestratorDeps["awaitSeatPoolSettlements"];
 
   constructor(deps: RestoreOrchestratorDeps) {
@@ -467,6 +474,7 @@ export class RestoreOrchestrator {
     this.armContinuity = deps.armContinuity;
     this.getDesiredClaudeActivityHooks = deps.getDesiredClaudeActivityHooks;
     this.harnessNotStartedNotice = deps.harnessNotStartedNotice;
+    this.seatFreshness = deps.seatFreshness;
     this.routerLineSettings = deps.routerLineSettings;
     this.appliedLaunchStore = new AppliedLaunchObservationStore(deps.db);
   }
@@ -524,6 +532,7 @@ export class RestoreOrchestrator {
       return { ok: false, code: "snapshot_not_found", message: `Snapshot ${snapshotId} not found` };
     }
 
+    snapshot.data = snapshotWithCurrentSeatNames(this.db, snapshot.data);
     const rigId = snapshot.rigId;
     let rig = this.rigRepo.getRig(rigId);
     if (!rig) {
@@ -891,6 +900,7 @@ export class RestoreOrchestrator {
     if (!rig) return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
     const selected = this.snapshotRepo.selectRestoreUsable(rigId, opts?.snapshotId);
     if (!selected.ok) return selected;
+    selected.snapshot.data = snapshotWithCurrentSeatNames(this.db, selected.snapshot.data);
     const intendedNodes = resolveSnapshotRestoreTopology(selected.snapshot.data).intendedNodes;
     const targetNodes = intendedNodes.filter((node) => logicalIds.includes(node.logicalId) || logicalIds.includes(node.id));
     const targetIds = new Set(targetNodes.map((node) => node.logicalId));
@@ -1098,6 +1108,7 @@ export class RestoreOrchestrator {
     }
     if (!selected.ok) return selected;
     const { snapshot, selection: snapshotSelection } = selected;
+    snapshot.data = snapshotWithCurrentSeatNames(this.db, snapshot.data);
     const resumePeriodicCarry = opts.namedAgent === true && carriesDownSeatResumeSources(snapshot.kind)
       && snapshotSelection.mode === "automatic";
     // An explicit relaunch of a seat returns to its current conversation even when the automatic snapshot predates it.
@@ -2038,6 +2049,11 @@ export class RestoreOrchestrator {
       }
     }
 
+    // Recovery owns the old paths until its recorded moves finish. Complete it under the held lease before any effect.
+    try { if (hasPendingSeatRenamePaths(this.db, seatNodeId)) this.nodeLauncher.finishPendingSeatRename(seatNodeId); }
+    catch (error) { return { nodeId, logicalId: node.logicalId, status: "failed", notStarted: true,
+      error: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
+
     // All ordinary per-seat preflight decisions precede the destructive effect.
     const replacement = opts?.automaticReplacements?.find(target => target.nodeId === nodeId);
     if (replacement) {
@@ -2195,8 +2211,13 @@ export class RestoreOrchestrator {
     let seatRehydration: SeatSkillRehydration | undefined;
     let restoredSkillCatalog: string | undefined;
     if (node.runtime === "claude-code" || node.runtime === "codex") {
-      const seatSkills = seatSkillPaths({ rigId, logicalId: node.logicalId, runtime: node.runtime });
-      if (hasSeatSkillRecords(seatSkills)) {
+      const seatSkills = seatSkillPaths({ rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime: node.runtime });
+      const launchSkills = liveNode ? seatSkillPaths({ rigId, logicalId: liveNode.logicalId,
+        storageKey: liveNode.seatStorageKey, runtime: liveNode.runtime ?? node.runtime }) : seatSkills;
+      const savedSkills = hasSeatSkillRecords(seatSkills);
+      const sameStorage = seatSkills.root === launchSkills.root;
+      if (savedSkills && !sameStorage) warnings?.push(`Restore: saved skills for ${node.logicalId} were left out: the snapshot and current seat use different storage roots; no saved skill files were restored.`);
+      if (savedSkills && sameStorage) {
         let followsSources = hasFollowingSeatSkills(seatSkills);
         if (node.runtime === "claude-code") warnings?.push(...ensureSeatSkillPlugin(seatSkills).map((w) => `Restore: ${w}`));
         // Skills whose resource says `on_restore: follow_source` take today's bytes and today's selection, before the
@@ -2362,6 +2383,7 @@ export class RestoreOrchestrator {
       ...(keptPane ? { launchStarted: true as const } : {}),
       // #3253: the provisional shell's notice, unless a replacement retired it and reported its own (the key is set).
       ...(launchResult.processLimits && !("processLimits" in restored) ? { processLimits: launchResult.processLimits } : {}) };
+    this.tellSeatWhatChanged(checked, entry.node, rigId, launchResult.sessionName, data, launchResult.session.id);
     if (currentSession) {
       // The seat's current conversation was launched, not the selected snapshot's: say which, so a reader of the result
       // (not only its warnings) gets the identity that runs.
@@ -2573,6 +2595,23 @@ export class RestoreOrchestrator {
       + (insideMissingFolder(guidance.targetPath, guidanceCwd, folderPresent) ? `, because ${guidanceCwd} doesn't exist on this machine.` : ".");
     warnings?.push(`Restore: ${gap}`);
     return { ...noted, guidanceGaps: missing };
+  }
+
+  /** The seat's freshness notice (seat-freshness), once its restore's result is known: a seat restored with its own
+   *  conversation is told what OpenRig changed for it since it began. Not awaited, and it never changes the result. */
+  private tellSeatWhatChanged(result: RestoreNodeResult, node: SnapshotData["nodes"][number], rigId: string, sessionName: string, data: SnapshotData,
+    launchedSessionId?: string): void {
+    const guidance = this.guidanceRepairs.get(node.id);
+    this.guidanceRepairs.delete(node.id);
+    if (!this.seatFreshness || result.status !== "resumed") return;
+    const live = this.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === result.nodeId);
+    try {
+      void this.seatFreshness({ rigId, nodeId: result.nodeId, logicalId: node.logicalId, ...(live?.seatStorageKey ? { storageKey: live.seatStorageKey } : {}),
+        runtime: live?.runtime ?? node.runtime ?? null, sessionName,
+        startupCtx: data.nodeStartupContext?.[node.id] ?? null, cwd: node.cwd ?? live?.cwd, ...(guidance ? { guidance } : {}),
+        ...(launchedSessionId ? { launchedSessionId } : {}), seatSkillsLineYes: this.routerLineAnsweredYes() })
+        .catch(() => { /* a notice never fails a restore */ });
+    } catch { /* a notice never fails a restore */ }
   }
 
   /** #2456: a note for each block in the seat's guidance file that differs from its source and isn't OpenRig's last write. */
@@ -2951,6 +2990,7 @@ export class RestoreOrchestrator {
     // gets only #2456's refresh of blocks already there. A legacy resume starts its harness before startNode, so it can't.
     let launchCarriesGuidance = false;
     this.launchGuidanceBlocks.delete(node.id);
+    this.guidanceRepairs.delete(node.id);
     if (resumeRequested && resumeToken && launchResult && isPodAware && startupCtx && !startupCtx.guidanceFile) {
       launchCarriesGuidance = await this.resumeLaunchCarriesGuidance(seatAdapter(opts?.adapters, startupCtx.runtime, harnessSelection),
         { ...launchResult.binding, guidanceFile: null, cwd: launchCwd, codexConfigProfile: this.liveCodexProfile(rigId, node, selected?.nodeId) ?? undefined });
@@ -3030,6 +3070,7 @@ export class RestoreOrchestrator {
         }
         for (const kept of repair.kept) warnings?.push(`Restore guidance: ${node.logicalId}: ${kept}`);
         for (const gap of repair.gaps) warnings?.push(`Restore guidance: ${node.logicalId}: ${gap}`);
+        this.guidanceRepairs.set(node.id, { file: guidance.targetPath, updated: [...repair.refreshed, ...repair.restoredChanged], kept: repair.keptBehind });
         if (startupCtx?.runtime === "codex" && liveRuntime === "codex"
           && resolve(guidance.targetPath) === resolve(launchCwd, "AGENTS.md")) {
           recordCodexGuidanceWrite(opts?.codexGuidance, guidance.targetPath, repair.writtenBytes);

@@ -1,4 +1,5 @@
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
+import { applySeatRenameConfigMove } from "./domain/seat-rename-config.js";
 import { appSkillsOf } from "./domain/studio-app-skills.js";
 import { HookBridge } from "./domain/hook-bridge.js";
 import { roleMcpReader } from "./domain/role-mcp.js";
@@ -35,7 +36,7 @@ import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddre
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnersAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, permissionAlertDelayState, queueRecoveryOwnersAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -269,6 +270,8 @@ import { lstatLinkInfo } from "./domain/restore-guidance.js";
 import { managedBlockRecords } from "./domain/managed-block-records.js";
 import { noticeHarnessNotStarted } from "./domain/harness-not-started-notice.js";
 import { watchOperatorDown } from "./domain/operator-down-notice.js";
+import { seatFreshnessBeforeCompaction, seatFreshnessDelivered, tellRestoredSeat } from "./domain/seat-freshness.js";
+import { readFootprintAnswer } from "./domain/footprint-choice.js";
 import { noticeRosterReady } from "./domain/roster-ready-notice.js";
 import {
   getCompatibleOpenRigPath,
@@ -1032,6 +1035,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       : seatAccountHome(db, nodeId, runtime));
   const detectCodexVersion = createCodexVersionDetector({ seatLaunchEnvironment, launchPath: process.env.PATH, codexHome: configuredCodexHome });
   const nodeLauncher = new NodeLauncher({
+    onSeatRenameConfigMove: (move, from, to) => applySeatRenameConfigMove(move, from, to, entry => deps.gatewaySubsystem?.applySeatRenameMove(entry),
+      (from, resolved) => deps.missionControlReadLayer?.applySeatRenameMove(from, resolved)),
+    onSeatRenameBeforeMove: from => deps.compactionEnforcer?.invalidateOccupant(from),
+    onSeatRenameComplete: (from, to) => {
+      if (!deps.occupantInvalidator) throw new Error("Seat rename recovery needs the native occupant invalidator");
+      deps.occupantInvalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to });
+    },
     db,
     rigRepo,
     sessionRegistry,
@@ -1044,6 +1054,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     createFolder: (dir: string) => { fs.mkdirSync(dir, { recursive: true }); },
   });
 
+  rigRepo.recoverSeatRename = nodeId => nodeLauncher.finishPendingSeatRename(nodeId);
   const snapshotRepo = new SnapshotRepository(db);
   const checkpointStore = new CheckpointStore(db);
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
@@ -1271,6 +1282,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     resolveClaudeFragments,
     armContinuity: async (rigId, nodeId) => persistedArmSeatContinuity ? persistedArmSeatContinuity(rigId, nodeId) : null,
     harnessNotStartedNotice: (input) => noticeHarnessNotStarted(db, queueRepoInstance, input),
+    // A seat resumed with its own conversation is told once what OpenRig changed for it since it began (seat-freshness).
+    seatFreshness: (input) => tellRestoredSeat({ create: (row) => queueRepoInstance.create(row),
+      claudeLaunch: (nodeId, launchedSessionId) => sessionRegistry.latestClaudeLaunch(nodeId, launchedSessionId ? { excludeSessionId: launchedSessionId } : {}),
+      records: managedBlockRecords(db) }, input),
   });
 
   // #2829 slice 1 — queue-driven seat cold start: the queue's positive no-receiver
@@ -1657,6 +1672,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     await codexAdapter.ensureCodexCorePluginAtBoot(codexNodes.some(({ id }) => Boolean(seatCodexCorePluginDir({ id, runtime: "codex" }, db))));
   } catch (err) {
     console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
+  }
+
+  // The seat rig links OpenRig made in this home lead to this daemon's CLI from here on, so a seat kept running across an
+  // upgrade to an install in another folder runs it at its next rig call. A link someone changed is left as it is and named.
+  try {
+    const { pairedRigCliPath } = await import("./domain/seat-launch-environment.js");
+    const cli = pairedRigCliPath();
+    if (cli) {
+      const { pointSeatRigLinks, seatRigLinkLines } = await import("./domain/seat-rig-links.js");
+      for (const line of seatRigLinkLines(pointSeatRigLinks(nodePath.resolve(OPENRIG_HOME), cli))) console.log(`[openrig] seat rig links: ${line}`);
+    }
+  } catch (err) {
+    console.error(`[openrig] seat rig links warning: ${(err as Error).message}`);
   }
 
   recordStartupPhase(slowOpRecorder, endManagedPlugins());
@@ -2696,7 +2724,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       viewProjector: deps.viewProjector,
       streamStore: deps.streamStore,
       fleetCliCapability: mcFleetCliCapability,
-      defaultOperatorSession: runtimeSettings.workspaceOperatorSeatName,
+      defaultOperatorSession: String(new ContextPackSettingsStore().resolveOne("workspace.operator_seat_name").value),
     });
     deps.missionControlActionLog = mcActionLog;
     deps.missionControlWriteContract = mcWriteContract;
@@ -3419,7 +3447,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         (await import("./domain/policies/delivery-deferral.js")).makeDeliveryDeferralPolicy({
           jobsRepo: watchdogJobsRepoInstance,
           queueRepo: queueRepoInstance,
-          deliverInterrupt: async (qitemId: string, notificationKey: string) => {
+          deliverInterrupt: async (qitemId: string, notificationKey: string, opts?: { permissionAlertDelay?: { person: string } }) => {
             const dispatch = lateGatewayDispatch.fn;
             const row = queueRepoInstance.getById(qitemId);
             if (!dispatch || !row) return { ok: false };
@@ -3427,11 +3455,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             // the EPISODE key riding through to the Slice 14 receipt.
             const { buildDeferralFirePayload } = await import("./domain/gateway/operator-delivery-engine.js");
             const { OUTBOUND_OP } = await import("./domain/gateway/slack/outbound-driver.js");
-            const payload = buildDeferralFirePayload(row, notificationKey);
+            const payload = buildDeferralFirePayload(row, notificationKey, opts);
             // v3: durable episode-stable identity — replay and re-dispatch converge.
             const res = dispatch(OUTBOUND_OP, String(payload["destinationSession"] ?? ""), payload, { decisionId: `deferral:${notificationKey}` });
             return { ok: res.ok };
           },
+          // #5234: a person's permission-alert delay posts nothing when the ladder's record shows the prompt answered. A
+          // seat that reads clear at the delay's end waits up to one wake-retry interval (the ladder's pass) for that record.
+          permissionAlertState: (check) => permissionAlertDelayState(queueRepoInstance, check, (resolveWakeRetryIntervalSeconds() + 60) * 1000),
         }),
         (await import("./domain/policies/delivery-digest-flush.js")).makeDeliveryDigestFlushPolicy({
           queueRepo: queueRepoInstance,
@@ -3856,6 +3887,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
               watchdogHistoryLogInstance,
             );
           },
+          // Seat freshness: OpenRig's unedited blocks are refreshed just before /compact, and the restore request says once
+          // what changed, recorded as told when that request is delivered.
+          seatFreshnessBeforeCompact: (seat) => seatFreshnessBeforeCompaction({ db,
+            claudeManagedBlockFile: (rigId) => rigRepo.getRigClaudeManagedBlockFile(rigId),
+            seatSkillsLineYes: () => { try { return readFootprintAnswer(new ContextPackSettingsStore()).state === "yes"; } catch { return false; } },
+            claudeLaunch: (nodeId) => sessionRegistry.latestClaudeLaunch(nodeId) }, seat),
+          seatFreshnessDelivered: (seat, text) => seatFreshnessDelivered({ db }, seat, text),
         },
       )
     : undefined;

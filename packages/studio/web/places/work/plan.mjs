@@ -888,7 +888,7 @@ export function shippedPage(d, ctx) {
   const slices = (d.slices ?? []).filter((x) => !x.proposed), sliceKeys = uniqKeys(slices, (x) => x.key);
   const inIt = slices.length ? html`<h3 class="h3s">What's in it</h3><ul class="outl">${repeat(slices, (x, i) => sliceKeys[i], (x) => html`<li><a class="lnk" href="${missionHref(ctx, m, { slice: x.key })}">${x.title}</a></li>`)}</ul>` : "";
   const issues = !other && dl.knownIssues?.length ? html`<h3 class="h3s">Known issues</h3><ul class="outl">${dl.knownIssues.map((k) => html`<li>${k}</li>`)}</ul>` : "";
-  return html`<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id}</h2>${missionIntent(m, ctx)}<p class="row" style="gap:8px">${chip("Shipped", "ok")}${day ? html`<span class="sub" style="display:inline">${day}</span>` : ""}</p></div>${dl.file ? fileLink(ctx, dl.file, "Open the record →") : ""
+  return html`<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${plainTitle(m.title) || m.id}</h2>${missionIntent(m, ctx)}<p class="row" style="gap:8px">${chip("Shipped", "ok")}${day ? html`<span class="sub" style="display:inline">${day}</span>` : ""}</p></div>${dl.file ? fileLink(ctx, dl.file, "Open the record →") : ""
     }</div><div class="row sb"><h3 class="h3s">Promised and delivered</h3>${tally ? html`<span class="sub" style="margin-top:12px">${tally}</span>` : ""}</div>${note}${ledger}${cut
     }<p class="sub">Shipped means it went out, not that every promise was met. Each row is as recorded at the release.</p>${inIt}${issues}`;
 }
@@ -901,14 +901,14 @@ export function releasePage(d, ctx) {
   const k = sh.statusWords === "In progress" ? "hot" : "";
   if (sh.proposed) {   // A proposed release is a proposal: no steps, no totals; its actual open items are said
     const ask = ctx.lead ? (m.folder ? ctx.href({ agent: ctx.lead, folder: `${m.folder.root}:${m.folder.path}`, kind: "release", title: m.title ?? m.id }) : ctx.href({ agent: ctx.lead })) : null;
-    return html`<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id}</h2>${missionIntent(m, ctx)}<p>${chip("Proposed")
+    return html`<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${plainTitle(m.title) || m.id}</h2>${missionIntent(m, ctx)}<p>${chip("Proposed")
       }</p></div></div><p class="sub">${proposedWords({ by: sh.proposedBy })}${m.open ? ` ${proposedOpen({ open: m.open })}` : ""}</p>${
       ask ? html`<p><a class="btn ghost sm" href="${ask}">${askToPlan(ctx)}</a></p>` : html`<p class="sub">${askToPlan(ctx)}</p>`}<h3 class="h3s">Slices</h3>${missionMap(d, ctx)}`;
   }
   // 'No running lifecycle recorded' only after a successful scoped lookup found none; any lookup Studio can't make or read
   // (today: no confirmed Core route yet) says 'Lifecycle information isn't available here'.
   const phases = lc?.steps ? phaseStrip(lc, ctx) : lc?.conflict ? html`<p class="sub">More than one set of steps is recorded for this release (${lc.conflict.join(", ")}), so Studio doesn't pick one.</p>` : lc?.none ? html`<p class="sub">No steps are recorded for this release.</p>` : html`<p class="sub">This release's steps can't be read right now.</p>`;
-  return html`${endedBanner(m.ended)}<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id}</h2>${missionIntent(m, ctx)}${
+  return html`${endedBanner(m.ended)}<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${plainTitle(m.title) || m.id}</h2>${missionIntent(m, ctx)}${
     sh.statusWords ? html`<p>${chip(sh.statusWords, k)}</p>` : ""}</div></div>${progressHtml(d)}${phases}<h3 class="h3s">Slices</h3>${missionMap(d, ctx)}`;
 }
 /** How far a release has got, for its progress line: Core's execution view (the numbers the mission page's Progress draws too)

@@ -33,6 +33,23 @@ describe("Discovery API routes", () => {
     return rig;
   }
 
+  it.each(["bind", "adopt-node", "adopt-pod"])("reports a pending rename as a conflict through %s", async mode => {
+    const rig = seedRig();
+    const node = setup.rigRepo.addNode(rig.id, "dev.new", { runtime: "claude-code" });
+    db.prepare("INSERT INTO pods(id,rig_id,namespace,label) VALUES ('pending-pod',?,'ops','Ops')").run(rig.id);
+    const id = seedDiscovery("dev-new@test-rig");
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('rename-route',?,'dev.old','dev.new','dev-old@test-rig','dev-new@test-rig',?,'{"moves":[]}',1)`)
+      .run(node.id, JSON.stringify({ reason: "new role", actor: "owner@test-rig" }));
+    const body = mode === "bind" ? { rigId: rig.id, logicalId: "dev.new" } : { rigId: rig.id, target: mode === "adopt-node"
+      ? { kind: "node", logicalId: "dev.new" } : { kind: "pod", podId: "pending-pod", podNamespace: "ops", memberName: "imported" } };
+    const res = await app.request(`/api/discovery/${id}/${mode === "bind" ? "bind" : "adopt"}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    expect(res.status, await res.clone().text()).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "rename_committed_moves_pending", error: expect.stringMatching(/rename-route.*rig seat rename/s) });
+    expect(setup.rigRepo.getRig(rig.id)?.nodes).toHaveLength(1);
+  });
+
   // T1: POST /scan returns discovered sessions
   it("POST /api/discovery/scan returns sessions", async () => {
     // Scanner will find nothing (mock adapter returns empty), but route should work

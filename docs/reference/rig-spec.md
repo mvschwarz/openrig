@@ -1402,6 +1402,13 @@ before the setting changed keeps its file when its conversation is continued or
 resumed, including a restore from a snapshot taken after the change. A restore
 from a snapshot taken before the change uses the rig's current file.
 
+This setting decides only which file a fresh Claude Code launch writes OpenRig's
+blocks to. What those blocks hold is decided apart, from their current sources:
+wherever OpenRig writes its blocks, it refreshes the ones nobody edited and keeps
+a block someone edited. A resume, a restore that keeps the conversation and a
+managed compaction refresh the blocks in the file the seat already uses; only a
+fresh launch picks the file again.
+
 A rig that already wrote blocks into `CLAUDE.md` keeps them there after you
 switch. Until you remove them, `CLAUDE.md` stays modified and Claude Code loads
 both copies. Delete each `<!-- BEGIN OpenRig MANAGED BLOCK: … -->` …

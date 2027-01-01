@@ -376,7 +376,7 @@ describe("rig context recap-write — the seat folder every reader uses", () => 
     { logicalId: "custom", podNamespace: null, canonicalSessionName: "custom.name@web-studio" },
   ];
   const withSeats: StatusDeps = { lifecycleDeps: lifecycleDeps(4242), clientFactory: (() => ({
-    get: async (path: string) => path === "/api/ps" ? { status: 200, data: [{ rigId: "rig-1", name: "web-studio" }] }
+    get: async (path: string) => path === "/api/rigs" ? { status: 200, data: [{ id: "rig-1", name: "web-studio" }] }
       : path === "/api/rigs/rig-1/nodes" ? { status: 200, data: recorded } : { status: 404, data: {} },
   })) as never };
 
@@ -401,6 +401,44 @@ describe("rig context recap-write — the seat folder every reader uses", () => 
   }
   const folders = (seats: string) => readdirSync(seats).sort();
   const standard = ["custom.name", "dev-qa", "editorial-lead", "research-dev-qa", "ux-designer"];
+
+  it("resolves a seat through the rig list without building the ps projection", async () => {
+    await inTopology("editorial-lead@web-studio", async (_tmp, seats, recap) => {
+      const paths: string[] = [];
+      const deps: StatusDeps = { lifecycleDeps: lifecycleDeps(4242), clientFactory: (() => ({
+        get: async (path: string) => {
+          paths.push(path);
+          if (path === "/api/rigs") return { status: 200, data: [{ id: "rig-1", name: "web-studio" }] };
+          if (path === "/api/rigs/rig-1/nodes") return { status: 200, data: recorded };
+          return { status: 500, data: {} };
+        },
+      })) as never };
+      const res = await runRecapWrite(["recap-write", "--seat", "lead", "--file", recap], deps);
+      expect(res.exitCode ?? 0).toBe(0);
+      expect(existsSync(join(seats, "editorial-lead", "RECAP.md"))).toBe(true);
+      expect(existsSync(join(seats, "lead", "RECAP.md"))).toBe(false);
+      expect(paths).toEqual(["/api/rigs", "/api/rigs/rig-1/nodes"]);
+    });
+  });
+
+  it("does not guess a seat when two active rigs have the same name", async () => {
+    await inTopology("editorial-lead@web-studio", async (_tmp, seats, recap) => {
+      const paths: string[] = [];
+      const deps: StatusDeps = { lifecycleDeps: lifecycleDeps(4242), clientFactory: (() => ({
+        get: async (path: string) => {
+          paths.push(path);
+          return path === "/api/rigs"
+            ? { status: 200, data: [{ id: "rig-1", name: "web-studio" }, { id: "rig-2", name: "web-studio" }] }
+            : { status: 500, data: {} };
+        },
+      })) as never };
+      const res = await runRecapWrite(["recap-write", "--seat", "lead", "--file", recap], deps);
+      expect(res.exitCode ?? 0).toBe(0);
+      expect(existsSync(join(seats, "lead", "RECAP.md"))).toBe(true);
+      expect(res.errLogs.join("\n")).toContain("2 rigs are named web-studio");
+      expect(paths).toEqual(["/api/rigs"]);
+    });
+  });
 
   it.each([
     { name: "no --rig or --seat: this seat", args: [] as string[], note: undefined },

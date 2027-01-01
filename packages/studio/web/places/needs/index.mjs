@@ -215,18 +215,24 @@ export { withPaths };
 // Keyboard triage keeps your place in the pile: after L or A the next card is focused, even when
 // the decision re-enters the view. viewKey -> the index of the card header to focus on the next draw.
 const triageFocus = new Map();
-// History's count (a counter that visibly goes up): History's own read,
-// plus the answers made here since that read, so it goes up the moment a card is answered. A read that held its most is a floor ("200+").
-const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0 };
-const historyCountWords = () => (historyCount.n === null ? null : `${historyCount.n + historyCount.since}${historyCount.bounded ? "+" : ""}`);
-/** Takes History's count from a read of that view; true when it changed. @param {any} x */
-const noteHistory = (x) => {
+// Quick counts cover closed local items or mirrored local decision cards; only an opened History read counts all its cards.
+// Keep the scope beside the number so a partial local count is never labelled as the assembled History count.
+const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0, scope: "history", key: "" };
+const historyKey = (viewKey, days = 14) => `${viewKey ?? ""}\n${days}`;
+export const formatHistoryCount = (n, bounded, scope) => (n === null ? null : `${n}${bounded ? "+" : ""}${scope === "closed-items" ? " closed items" : scope === "local-cards" ? " local cards" : ""}`);
+const historyCountWords = () => formatHistoryCount(historyCount.n === null ? null : historyCount.n + historyCount.since, historyCount.bounded, historyCount.scope);
+/** Takes History's count from a read of that view; a late quick read cannot replace a full read. @param {any} x @param {string | null} [quickKey] */
+const noteHistory = (x, quickKey = null) => {
   if (!x?.known) return false;
+  const key = x.viewKey == null ? historyCount.key : historyKey(x.viewKey, x.window?.days ?? 14);
+  if (quickKey !== null && (historyCount.key !== quickKey || key !== quickKey || (historyCount.scope === "history" && historyCount.n !== null))) return false;
   const n = typeof x.count === "number" ? x.count : Array.isArray(x.items) ? x.items.length : null;
   if (n === null) return false;
   const was = historyCountWords();
   historyCount.n = n; historyCount.bounded = x.bounded === true; historyCount.since = 0;
-  if (Array.isArray(x.items) && x.items.length) historyRead = x;   // a count-only read has no cards to search
+  historyCount.scope = x.countScope === "closed-items" || x.countScope === "local-cards" ? x.countScope : "history";
+  historyCount.key = key;
+  if (quickKey === null && Array.isArray(x.items)) historyRead = x;   // a quick count never replaces the full list, even when that list is empty
   return historyCountWords() !== was;
 };
 let primingHistory = /** @type {Promise<boolean> | null} */ (null);
@@ -243,8 +249,11 @@ const primeReplies = (ctx) => (primingReplies ??= Promise.resolve(ctx.api("/api/
 // After an answer, Later or Decline on the open card, the next card opens and its first choice takes focus, never
 // the page: the key of that card until its choice is drawn.
 let focusChoiceFor = "";
-/** History's count without opening it: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
-const primeHistory = (ctx) => (primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x)));
+/** Closed local items without opening History: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
+const primeHistory = (ctx) => {
+  const key = historyCount.key;
+  return primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x, key));
+};
 const views = new Map();     // Transient selections/outcomes belong to one queue perspective, including in-flight callbacks.
 /** The mounted page's redraw for each perspective: a press answered after its page was left (and the page entered again) draws the page
  *  that's open now, never the one that was left. */
@@ -349,6 +358,14 @@ const SEARCH_ORDER = ["current", "later", "withdrawn", "fyi", "decided"];
  *  (incompleteRead), so a miss isn't "not waiting";
  *  null when the page moved on meanwhile. @param {any} ctx @param {any} r @param {any} d the view on screen, already read
  *  @param {(items: any[]) => any} match @param {AbortSignal} signal */
+/** A machine that isn't connected wasn't read, so a card that may be there isn't missing: one whose key names that machine, or a
+ *  bare id or reference (any machine's) while any machine is off. @param {any} x a view as read @param {string | null | undefined} open */
+export const offMayHold = (x, open) => {
+  const off = Array.isArray(x?.machinesOff) ? x.machinesOff : [];
+  if (!off.length) return false;
+  const at = typeof open === "string" && open.includes("/") ? open.slice(0, open.indexOf("/")) : null;
+  return at === null || off.some((/** @type {any} */ m) => m?.id === at);
+};
 export async function searchViews(ctx, r, d, match, signal) {
   let failed = false;
   for (const layer of [r.layer, ...SEARCH_ORDER.filter((l) => l !== r.layer)]) {
@@ -357,7 +374,7 @@ export async function searchViews(ctx, r, d, match, signal) {
     if (!x?.known) { failed = true; continue; }
     const item = match(x.items ?? []);
     if (item) return { layer, item };
-    if (incompleteRead(x)) failed = true;   // read, but it may be missing the card
+    if (incompleteRead(x) || offMayHold(x, r.open)) failed = true;   // read, but it may be missing the card
   }
   return { failed };
 }
@@ -1235,13 +1252,21 @@ export default /** @satisfies {import("../../types").Place} */ ({
   async sidebar(el, r, ctx, signal) {
     styles("/places/home/home.css"); styles("/places/needs/needs.css");
     const d = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
+    if (d?.known && !d.everyone) {
+      const key = historyKey(d.viewKey ?? historyCount.key.split("\n")[0], r.layer === "decided" ? r.window ?? 14 : 14);
+      if (historyCount.key !== key) {
+        historyCount.n = null; historyCount.bounded = false; historyCount.since = 0;
+        historyCount.scope = "history"; historyCount.key = key;
+        primingHistory = null; historyRead = null;
+      }
+    }
     const root = rootIn(el);
     const filters = filterOf(/** @type {any} */ (r));
     const row = (/** @type {string} */ key, /** @type {unknown} */ label, /** @type {unknown} */ count, /** @type {boolean} */ cur, /** @type {any} */ target, sub = "") =>
       html`<div class="or-tree-row" data-level="0" data-key=${key}><a class="or-tree-item" href=${ctx.href({ needs: target })} aria-current=${cur ? "page" : nothing}><span class="or-tree-label">${label}${
         sub ? html` <span class="or-tree-sub">${sub}</span>` : nothing}</span>${count === "?" ? html`<span class="or-tree-count" title=${NWORDS.countUnknownWhy}><span aria-hidden="true">–</span><span class="vh">${NWORDS.countUnknownWhy}</span></span>`
           : count !== null && count !== undefined && count !== "" ? html`<span class="or-tree-count">${count}</span>` : nothing}</a></div>`;
-    // History's count comes from its own read: asked once when there's none yet, and drawn when it lands.
+    // Before History opens, the one quick read labels its closed-local-item count; the opened list replaces it.
     if (r.layer === "decided") noteHistory(d);
     else if (historyCount.n === null && !d.everyone && d.known) primeHistory(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });
     if (repliesCount === null && !d.everyone && d.known) primeReplies(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });
@@ -1298,18 +1323,22 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // (cards can live on another machine of home's, keyed <machine>/<id>, so the bare id said "isn't waiting on you any more").
     // Not in this view: every view (searchViews), and in none of them, find's fallback as a ref's link has (older than History holds). Filters
     // are cleared, as a ref's link does. A view that couldn't be read says so, never "isn't waiting".
-    let viewsUnread = false, bareRef = "";
+    let viewsUnread = false, bareRef = "", bareViewsFailed = false;
     if (r.open && !String(r.open).includes("/") && d?.known && !(d.items ?? []).some((i) => keyOf(i) === r.open)) {
       const s = await searchViews(ctx, r, d, byOpenId(r.open), signal); if (!s) return;
       if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
-      if (s.failed) viewsUnread = true; else bareRef = r.open;
+      // Not in a view: this machine's own lookup (find) still runs, even when a view couldn't be read or a machine that isn't connected may
+      // hold it; with views not read whole, only find's card or its closed or ambiguous answer is definite, never its "not here".
+      bareRef = r.open; bareViewsFailed = s.failed;
     }
-    let refMiss = "", pinned = /** @type {any} */ (null);   // a card find supplied: kept through every reread while it's open
+    // pinned: a card find supplied, kept through every reread while it's open. refUnknown: a ref's lookup ended unknown ("couldn't be looked up").
+    let refMiss = "", pinned = /** @type {any} */ (null), refUnread = false, refUnknown = false;
     if ((r.ref && !r.open) || bareRef) {
       const want = bareRef || r.ref;
       if (!bareRef) {   // a bare id has searched the views already
         const s = await searchViews(ctx, r, d, (items) => findRef(items, want), signal); if (!s) return;
         if (s.item) { ctx.go(ctx.href({ needs: { layer: s.layer, open: keyOf(s.item) } }), { replace: true }); return; }
+        refUnread = s.failed;   // a view couldn't be read, or a machine that isn't connected may hold it: not "No card has the ref"
       }
       // Not in any view (Decided holds the newest 50 of 14 days): ask for that one item, at any age. Answered,
       // it opens alone as Decided shows it; closed without an answer, the view says when; nothing by that name, the view says so.
@@ -1332,10 +1361,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // waiting on you any more · See it in Work", or the unread note), never a dead-end "No card" (find only knows this person's rows on home).
         const definite = f?.found && f.closed ? NWORDS.closedOn(dayWords(f.closed.at)) : f?.ambiguous ? NWORDS.refAmbiguous(shown)
           : f && f.found === false && typeof f.why === "string" && f.why ? f.why : "";
-        if (bareRef) { if (definite) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false) viewsUnread = true; }
-        else refMiss = definite || (!f || f.ok === false ? NWORDS.refUnread(shown) : NWORDS.noRef(shown));
+        const sure = definite && !(bareViewsFailed && f?.found === false);
+        if (bareRef) { if (sure) { refMiss = definite; r = { ...r, open: "" }; } else if (!f || f.ok === false || bareViewsFailed) viewsUnread = true; }
+        else { refUnknown = !definite && (!f || f.ok === false || refUnread); refMiss = definite || (refUnknown ? NWORDS.refUnread(shown) : NWORDS.noRef(shown)); }
       }
     }
+    // A lookup that couldn't be told while this view wasn't read whole (a machine off or down, part of the list unread) is asked again once
+    // a read of it is (reread): the page enters itself again, so a card found then opens in its view, and one still unknown stays said.
+    let recheck = (viewsUnread || refUnknown) && (incompleteRead(d) || offMayHold(d, r.open));
     const url =`/api/places/needs/items${qs({ layer: r.layer === "current" ? "" : r.layer, window: r.window ?? "" })}`;
     // A list served from an earlier read asks again a few times while Core's read runs behind it. Each newer answer
     // is drawn in place (keyed cards), so it lands even while the person is typing, and their draft, choice and focus stay.
@@ -1569,7 +1602,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Decided's asks you answered for someone else: a failed or cut-short read is said, never silent.
         r.layer === "decided" && d.answeredForUnread && "Answers you gave for others couldn’t be read just now, so some may be missing.",
         r.layer === "decided" && d.answeredForBounded && "Some older answers you gave for others aren’t shown here.",
-        r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, d.referencesKnown === false && "Some references aren't available right now.", ...(d.notices ?? [])].filter(Boolean);
+        r.layer === "decided" && d.conversationUnread && NWORDS.conversationUnread, r.layer === "current" && teamsElsewhere(d, paired) && (machinesMissed(d, paired).length ? NWORDS.teamsOn(machinesMissed(d, paired)) : NWORDS.teamsElsewhere), r.layer === "current" && Array.isArray(d.machinesOff) && d.machinesOff.length > 0 && NWORDS.notConnected(d.machinesOff), r.layer === "decided" && d.conversationBounded && NWORDS.conversationBounded, d.referencesKnown === false && "Some references aren't available right now.", ...(d.notices ?? [])].filter(Boolean);
       // An item just answered here has left the list (lists()); the newest one's line is drawn above it.
       const { justDecided, line: doneLine, doneId } = lineOf(items);
       const q = String(r.q ?? "").trim();
@@ -1586,9 +1619,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         .map(([id, v]) => /** @type {[string, any[], any]} */ ([id.slice(4), v, notes.get(`offOf:${id.slice(4)}`)]))
         .filter(([k, , m]) => m && m.layer === r.layer && inStream(m) && !items.some((i) => keyOf(i) === k) && !receiptIds.has(k));
       // Never under a find notice (refMiss, e.g. a Press link's card not in the list yet): one line says where it stands.
-      const lost = r.open && !refMiss && !justDecided.length && notes.get("saved:last")?.key !== r.open && notes.get("declined:last")?.key !== r.open && notes.get("update:last")?.key !== r.open && !unconfirmed.some(([id]) => id === r.open) && !notSent.some(([id]) => id === r.open) && !elsewhere.some(([id]) => id === r.open) && !d.items.some((i) => keyOf(i) === r.open) ? (viewsUnread || incompleteRead(d)
+      const lost = r.open && !refMiss && !justDecided.length && notes.get("saved:last")?.key !== r.open && notes.get("declined:last")?.key !== r.open && notes.get("update:last")?.key !== r.open && !unconfirmed.some(([id]) => id === r.open) && !notSent.some(([id]) => id === r.open) && !elsewhere.some(([id]) => id === r.open) && !d.items.some((i) => keyOf(i) === r.open) ? (viewsUnread || incompleteRead(d) || offMayHold(d, r.open)
         // Any read that may be missing it (another machine unread, a partial or bounded list, items that couldn't be read, or a stale list
-        // whose refresh failed): the card may be there; never "not waiting" on a read that didn't reach it.
+        // whose refresh failed), or a machine link (lab/qitem-…) to a machine that isn't connected (offMayHold): the card may be there;
+        // never "not waiting" on a read that didn't reach it.
         ? html`<p class="sub" role="note" data-open-unread>${NEXT_WORDS.openUnread}</p>`
         : html`<p class="sub" role="note">That item isn't waiting on you any more.${String(r.open).includes("/") ? nothing : html` <a class="lnk" href=${ctx.href({ work: { item: r.open } })}>See it in Work →</a>`}</p>`) : nothing;   // Work is home's: another machine's item has no page there
       const empty = d.everyone ? (d.partial ? "Nothing is waiting in the part of the list that could be read." : NWORDS.everyoneNone) : r.layer === "decided" && d.recordedUnread ? "What you decided couldn’t be read." : { fyi: "Nothing for your information.", current: d.partial ? "Nothing is waiting in the part of the list that could be read." : d.conditionsRefreshing === true ? NWORDS.nothingSoFar : d.servedFrom ? `Nothing waiting on you, as of ${hhmm(d.servedFrom)}.${d.refresh === "failed" ? " The latest check failed, so there may be more now." : ""}` : r.stream === "all" ? "Nothing is waiting on you." : "Nothing waiting on you in this workstream.", later: "Nothing set aside here.", withdrawn: "Nothing withdrawn.", decided: "Nothing decided yet." }[r.layer];
@@ -1694,6 +1728,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       d = pinned && r.open === keyOf(pinned) && newer.known && !(newer.items ?? []).some((i) => keyOf(i) === keyOf(pinned)) ? { ...newer, items: [pinned, ...(newer.items ?? [])] } : newer; summary = null;
       holdNew();
       memo.set(ctx, { key: `${r.layer}|${r.window ?? ""}`, p: Promise.resolve(newer) });
+      if (recheck && newer.known && !incompleteRead(d) && !offMayHold(d, r.open)) { recheck = false; ctx.go(location.pathname + location.search, { replace: true }); return; }
       await redraw(); if (signal.aborted) return;
       if (d.ok !== false && d.known) badge(d);
       ctx.refreshSidebar?.()?.catch?.(() => {});
@@ -2019,7 +2054,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
-        historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
+        // Both quick scopes count local cards for the viewed person, not every card this team view can answer.
+        const person = d.viewAddress ?? `${d.viewKey}@external`;
+        const countedHere = !i.machine && i.assignee?.address === person && (!i.for || i.for.address === person);
+        const alreadyInHistory = historyCount.scope === "history" && historyRead?.viewKey === d.viewKey
+          && historyKey(historyRead.viewKey, historyRead.window?.days ?? 14) === historyCount.key
+          && historyRead.items?.some((card) => keyOf(card) === keyOf(i));
+        if (historyCount.key === historyKey(d.viewKey, 14) && !alreadyInHistory && (historyCount.scope === "history" || countedHere)) historyCount.since++;
+        ctx.refreshSidebar?.()?.catch?.(() => {});
         if (r.open === keyOf(i)) { nextOpen = after0 ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
       }   // only a confirmed answer retires the draft
@@ -2189,7 +2231,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
           // Words in its box can't go with a pick: said, and nothing sent (they stay, for Decide).
           if (wordsOn(it)) { notes.set(keyOf(it), { outcome: "refused", why: PICK_WORDS.prompt }); draw(); return; }
           pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
-        const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
+        // Pressing the picked option again clears it; with no pick left, there's nothing to ask which question the words are for.
+        const m = { ...(chosen.get(ds.opt) ?? {}) }; if (m[ds.q] === ds.o) delete m[ds.q]; else m[ds.q] = ds.o;
+        if (!Object.keys(m).length) notes.delete(`askFor:${ds.opt}`);
+        chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
       }
       // One press on an open card (onePressOf), or A there: pressAnswer.
       if (ds.press) { const it = find(ds.press); if (it) pressAnswer(it, ds.q ?? "", ds.o ?? ""); return; }
