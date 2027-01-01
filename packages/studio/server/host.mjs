@@ -19,6 +19,7 @@ import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypt
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { resolveFileReference, referenceKind, localFilesRoots } from "./file-reference.mjs";
+import { referenceName } from "./reference-name.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
 import { splitRosterName, listedName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
@@ -4852,10 +4853,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // No Files host: the roots read is an ordinary answer, 200 with the plain reason (no 503 in the browser console); the
       // Files place reads ok:false either way. Any other files route still refuses with 503.
       // A conversation's file mention ("index.html") is the agent's own: resolved from its working folder (Core's seat cwd), within the
-      // most specific Files root that holds it, never from the first root (a result read "(not
-      // available)"). The root's containment is checked as before; an unknown seat or a folder outside every root changes nothing.
+      // most specific Files root that holds it. A known folder outside Files must not fall back to another folder's same-named file;
+      // the page keeps that answer. An unknown folder still uses the existing fallback, and an explicit absolute path names itself.
       if (p === "/api/studio/files/resolve" && files && url.searchParams.get("seat") && !url.searchParams.get("root")) {
-        const at = seatFolder(localFilesRoots(cfg), await seatCwdOf(daemon, cfg, String(url.searchParams.get("seat"))).catch(() => null));
+        const folder = await seatCwdOf(daemon, cfg, String(url.searchParams.get("seat"))).catch(() => null);
+        const at = seatFolder(localFilesRoots(cfg), folder);
+        if (folder && !at && !referenceName(url.searchParams.get("target"))?.startsWith("/")) {
+          return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." });
+        }
         if (at) { url.searchParams.set("root", at.root); url.searchParams.set("path", at.path ? `${at.path}/.` : "."); }
       }
       // A paired machine's shared folder ("m:<machine>:<folder>") through the files bridge, used as this machine's own folders are: tree,
