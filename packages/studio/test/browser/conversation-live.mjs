@@ -518,10 +518,14 @@ window.harness.run = async () => {
   pending()?.querySelector("[data-resend]")?.click(); await h.wait(300);
   check("a lost Retry response replaces the old refusal with uncertainty and keeps reconciliation controls", !!pending()?.matches("[data-held]") && /couldn't confirm it went in the queue/.test(pending()?.textContent ?? "") && !/wasn't put in the queue/.test(pending()?.textContent ?? ""), pending()?.textContent);
   pending()?.querySelector("[data-request-held]")?.click(); await h.wait(300);
-  h.leave();
+  // This is a first message to a fresh agent, independent of retained recovery bubbles above.
+  h.leave(); agent.id = "first-message@team";
   const firstCtrl = new AbortController(), host = document.getElementById("host");
   firstSend(host, agent, ctx, firstCtrl.signal);
-  const firstForm = host.querySelector("[data-first-send]"), firstBox = firstForm.querySelector("textarea");
+  const firstForm = host.querySelector("[data-first-send]");
+  check("a fresh agent renders its first-message form", !!firstForm, host.textContent);
+  if (!firstForm) { firstCtrl.abort(); return out; }
+  const firstBox = firstForm.querySelector("textarea");
   let releaseFirst; H.sendHold = new Promise(r => { releaseFirst = r; });
   firstBox.value = "  first message  "; firstBox.dispatchEvent(new Event("input")); firstForm.requestSubmit(); await h.wait(20);
   firstBox.value = "my next draft"; firstBox.dispatchEvent(new Event("input")); releaseFirst(); await h.wait(100);
