@@ -3,6 +3,7 @@
 //      they're looking at stays where it is on the screen.
 //   2. Five answers in a row by clicking: each answered card stays where it was, as its answered line, and no other card opens or scrolls.
 //   3. An open from a link still brings its card into view.
+//   4. A list of recovery cards only: the one being read keeps its place as one above clears itself.
 import needs, { answerTiming, NEEDS_POLL_MS } from "/web/places/needs/index.mjs";
 
 const fx = await (await fetch("./needs-fixtures.json")).json();
@@ -255,6 +256,18 @@ window.harness.run = async () => {
   check("L, left, refused, back, then Later by click: it's set aside", !byId("qitem-still-lr-a"), `listed ${!!byId("qitem-still-lr-a")}`);
   check("L, left, refused, back, then Later by click: no other card opens", (!current.open || current.open === "qitem-still-lr-a")
     && !went.slice(goesL).some((u) => /"open":"qitem-still-(?!lr-a")[^"]+"/.test(decodeURIComponent(u))), `open: ${current.open}; went: ${went.slice(goesL).map(decodeURIComponent).join(" | ")}`);
+  // 4. A list of recovery cards only (agents that stopped, or wait on a sign-in): the one being read keeps its place as one above goes.
+  const recs = Array.from({ length: 8 }, (_, n) => ({ ...clone(proto), id: `qitem-rec-${n + 1}`, recovery: true, kind: "stopped", title: `Agent ${n + 1} stopped`,
+    note: "It stopped and needs starting again.", at: "2026-11-22T00:00:00Z", ask: undefined }));
+  const keep = data.items; data.items = recs.slice(); data.counts = { ...data.counts, current: data.items.length };
+  await within("a list of recovery cards", () => open({ layer: "current", stream: "all", open: "" })); await wait(500);
+  const recOf = (n) => [...host().querySelectorAll("article[data-recovery]")].find((a) => a.textContent.includes(`Agent ${n} stopped`)) ?? null;
+  vm().scrollTop += top(recOf(5)) - 60; await wait(100);
+  const rec0 = top(recOf(5));
+  data.items = data.items.filter((x) => x.id !== "qitem-rec-1");   // the one at the top clears itself
+  await wait(NEEDS_POLL_MS + 1500);
+  check("recovery cards only: one above clearing doesn't move the one being read", !!recOf(5) && !recOf(1) && Math.abs(top(recOf(5)) - rec0) <= 1, `${rec0} -> ${top(recOf(5))}`);
+  data.items = keep; data.counts = { ...data.counts, current: data.items.length };
   // 3. An open from a link still brings its card into view.
   vm().scrollTop = 0; await wait(50);
   data.items.push({ ...clone(proto), id: "qitem-still-link", title: "Linked card", revision: "rev-1", parked: false, inTerminal: false, readOnly: false, createdAt: "2026-11-01T00:00:00Z",

@@ -5,6 +5,7 @@
 //   3. Undo on "Saved for later" refused: the line stays, saying why, with Undo to try again.
 //   4. Grouped by workstream, a card answered by click leaves its line where the card was on the screen, inside its own group.
 //   5. A card opened on an earlier visit, opened again on a new one (after leaving Needs you), scrolls into view.
+//   5b. Needs you left partway down and visited again at once: the new visit starts at the top, not where the last one was.
 //   6. A card on another machine: its copied link, opened after the card was saved for later, opens it in Saved for later.
 //   7. Undo whose save is gone (brought back elsewhere): the line says why and offers no Undo, so a retry can't undo a newer save.
 //   8. On a team view a card saved for later can stay in the next read: its link, on this visit, opens it in Saved for later.
@@ -166,6 +167,21 @@ window.harness.run = async () => {
   } finally { hrefBase = ""; }
 
   scene();
+  // 5b. Needs you left partway down its list and visited again at once: the new visit starts at the top, as the shell starts it, never at
+  //     where the last visit was.
+  data.items = Array.from({ length: 9 }, (_, n) => card(`qitem-vt-${n + 1}`, n + 1));
+  hrefBase = "/needs-elsewhere";
+  try {
+    await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+    vm().scrollTop += top(head("qitem-vt-7")) - 40; await wait(100);
+    const was5b = vm().scrollTop;
+    ctrl?.abort(); await wait(100);   // left for another place, and back within a second
+    vm().scrollTop = 0; await wait(50);
+    await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+    check("Needs you visited again at once after leaving it partway down: the new visit starts at the top", vm().scrollTop < 2, `left at ${was5b}; now ${vm().scrollTop}`);
+  } finally { hrefBase = ""; }
+
+  scene();
   // 6. Another machine's card (keyed <machine>/<id>): its copied link still opens it after Later moved it.
   data.items = [card("qitem-m-a", 1, { machine: "studio2", reference: { ref: "ND-0077" } }), card("qitem-m-b", 2)]; setAside.length = 0;
   await open({ layer: "current", stream: "all", open: "" }); await wait(600);
@@ -268,11 +284,12 @@ window.harness.run = async () => {
     await open({ layer: "current", stream: "all", open: "qitem-dw-a" }); await wait(600);
     head("qitem-dw-a")?.focus(); head("qitem-dw-a")?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
     await wait(answerTiming.undoMs + 150);   // A sent and unknown; its check due in 600 ms
-    const g13 = went.length;
+    const g13 = went.length, sent13 = answersSent.length;
     host().querySelector('[data-opt="qitem-dw-a"][data-q="q1"][data-o="g"]')?.click(); await wait(50);
     host().querySelector('[data-decide="qitem-dw-a"]')?.click(); await wait(3000);   // the check comes due while Decide's write is out
-    check("Decide being sent when A's check comes due: the check doesn't run, and no other card opens", !byId("qitem-dw-a") && !opensOther(g13, "qitem-dw-a") && current.open !== "qitem-dw-b",
-      `listed ${!!byId("qitem-dw-a")}; open ${current.open}; went ${went.slice(g13).map(decodeURIComponent).join(" | ")}`);
+    const sentAfter13 = answersSent.slice(sent13).filter((x) => x.startsWith("qitem-dw-a:")).length;   // Decide's send only
+    check("Decide being sent when A's check comes due: the check doesn't run, and no other card opens", sentAfter13 === 1 && !byId("qitem-dw-a") && !opensOther(g13, "qitem-dw-a") && current.open !== "qitem-dw-b",
+      `sent ${sentAfter13}; listed ${!!byId("qitem-dw-a")}; open ${current.open}; went ${went.slice(g13).map(decodeURIComponent).join(" | ")}`);
   } finally { answerTiming.recheckMs = recheck0; answerDelays.length = 0; data.items = []; }
 
   scene();

@@ -282,10 +282,11 @@ const openSeen = new Map();
 const roomBelow = new Map();
 /** Leaving Needs you (from any of its views, Your replies included) ends the visit: what each view last scrolled to, and the room kept
  *  below its list, are forgotten. The shell has the new address before the page ends; moving within Needs you keeps the path. */
-const endVisitIfLeft = (/** @type {any} */ ctx) => {
+const leftNeedsYou = (/** @type {any} */ ctx) => {
   let p = ""; try { p = new URL(ctx.href({ needs: {} }), globalThis.location.href).pathname; } catch {}
-  if (p && globalThis.location?.pathname !== p) { openSeen.clear(); roomBelow.clear(); }
+  return !!p && globalThis.location?.pathname !== p;
 };
+const endVisitIfLeft = (/** @type {any} */ ctx) => { if (leftNeedsYou(ctx)) { openSeen.clear(); roomBelow.clear(); stillAt = null; } };
 /** A card the person set aside on this visit (away: key -> { at, gone }) stays out of Current only while the reads still show it as it was
  *  then (a team view, where Later is personal, or a read served from before). Once a complete read leaves it out (Studio has its Later),
  *  its coming back means something new: brought back elsewhere, or changed in Core after it was set aside (a fresh look, as Studio's own
@@ -303,6 +304,7 @@ const settleAway = (/** @type {any} */ x) => {
 // The views whose team check a read has finished (viewKey -> when): after that, the server's own checks again in the background don't
 // bring "Still checking…" back on each read (it came and went every 20-odd seconds on a busy team).
 const teamChecked = new Map();
+const checkedReads = new WeakSet();   // the reads already stamped there
 // The card header a person just opened or closed, so a redraw gives it focus back (Enter on a dimmed card left focus
 // on the page body at ~0.5 s, and the next Tab started again from the top).
 let refocus = /** @type {string | null} */ (null);
@@ -1016,7 +1018,7 @@ function recoveryCard(i) {
   // Every card's action is the kit's small button (the main one orange), never bare bold text beside a framed Later.
   const go = a ? html`<a class="or-btn small primary" data-recovery-go href=${a.href} target=${ext ? "_blank" : nothing} rel=${ext ? "noopener" : nothing}>${a.label}${ext ? " ↗" : ""}</a>` : nothing;
   const cleared = i.layer === "decided" && i.clearedAt;
-  return html`<article class="ask-card" data-recovery=${i.kind}><div class="hd"><div style="min-width:0"><div class="meta"><span class="chip ${cleared ? "" : "hot"}">${
+  return html`<article class="ask-card" data-recovery=${i.kind} data-still=${`recovery:${i.id}`}><div class="hd"><div style="min-width:0"><div class="meta"><span class="chip ${cleared ? "" : "hot"}">${
     cleared ? `${i.dismissed ? RECOVERY_WORDS.dismissed : RECOVERY_WORDS.cleared} · ${sinceClock(i.clearedAt)}` : RECOVERY_WORDS[i.kind === "signin" || i.kind === "prompt" ? i.kind : "stopped"]}</span>${
     i.where ? html`<span class="sub" style="display:inline">${i.where}</span>` : nothing}</div><b class="ttl"><span>${i.title ?? ""}${typeof i.command === "string" && i.command ? html` <code>${i.command}</code>` : typeof i.program === "string" && i.program ? html` <code>${i.program}</code> command` : nothing}</span></b>${
     !cleared && i.note ? html`<span class="sub">${i.note}</span>` : nothing}${
@@ -1631,8 +1633,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // (its head above the view), it's that card, so what grows below its top moves nothing. After the draw, the view scrolls by however far it moved. Browsers
     // that anchor scrolling themselves (not Safari on an iPhone) then have nothing left to do.
     const STILL = ".ask-card";
-    const stillKey = (/** @type {any} */ n) => n?.dataset?.lineFor ?? n?.querySelector?.(".hd[data-open]")?.dataset?.open ?? null;
-    const stillNode = (/** @type {string} */ k) => el.querySelector?.(`[data-line-for="${CSS.escape(k)}"]`)
+    // A recovery card has no head to open: its own key (data-still) keeps its place.
+    const stillKey = (/** @type {any} */ n) => n?.dataset?.still ?? n?.dataset?.lineFor ?? n?.querySelector?.(".hd[data-open]")?.dataset?.open ?? null;
+    const stillNode = (/** @type {string} */ k) => el.querySelector?.(`[data-still="${CSS.escape(k)}"]`) ?? el.querySelector?.(`[data-line-for="${CSS.escape(k)}"]`)
       ?? el.querySelector?.(`.ask-card .hd[data-open="${CSS.escape(k)}"]`)?.closest?.(".ask-card") ?? null;
     const placeOf = () => {
       const s = /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null);
@@ -1679,7 +1682,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Too little to filter: the cards alone (fewToFilter).
       const few = fewToFilter(d, r, F());
       sideDim(!!opened && shown.includes(opened));
-      if (d.conditionsRefreshing !== true) teamChecked.set(d.viewKey, Date.now());
+      // Stamped once per read that lands finished: a draw with no new read (a choice picked, the page entering itself again with its cached
+      // read) never moves when the check finished.
+      if (d.conditionsRefreshing !== true && !checkedReads.has(d)) { teamChecked.set(d.viewKey, Date.now()); checkedReads.add(d); }
       const checking = d.conditionsRefreshing === true && !(Date.now() - (teamChecked.get(d.viewKey) ?? -Infinity) < 30 * 60_000);
       const notices = [refMiss, r.layer === "current" && checking && NWORDS.checkingTeam, d.canAnswer === false && d.answerWhy && items.length && ["current", "later"].includes(r.layer) && d.answerWhy, !["decided", "withdrawn"].includes(r.layer) && !statusHurt(d) && needsServedLine(d), d.unreadable && `${d.unreadable} waiting item${d.unreadable === 1 ? "" : "s"} couldn't be read.`, d.listBounded && "Showing the newest 1,000.", d.bounded && !d.window && "Showing your most recent answers.",
         r.layer === "fyi" && d.updatesWhy, r.layer === "fyi" && d.updatesPoolBounded && "Some older updates from this week may not be shown.", r.layer === "fyi" && d.updatesBounded && "Showing your newest 50 updates.", d.recordedUnread && `${d.recordedUnread} recorded answer${d.recordedUnread === 1 ? "" : "s"} couldn’t be read.`,
@@ -1806,7 +1811,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // left, and given back when Back or Forward returns to that address.
     let here = needsHref(ctx, r);
     const scroller = () => /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null);
-    signal.addEventListener("abort", () => { if (!stillAt) { const was = placeOf(); if (was) stillAt = { was, at: Date.now() }; } }, { once: true });
+    // Carried only into this page entering itself again (a filter, the next card): a new visit starts at the top, as the shell starts it.
+    signal.addEventListener("abort", () => { if (!stillAt && !leftNeedsYou(ctx)) { const was = placeOf(); if (was) stillAt = { was, at: Date.now() }; } }, { once: true });
     signal.addEventListener("abort", () => { const s = scroller(); if (s && here) { scrolledAt.set(here, s.scrollTop); if (scrolledAt.size > 50) scrolledAt.delete(scrolledAt.keys().next().value); } }, { once: true });
     // Give the card header a person just opened or closed its focus back, whenever a draw left focus on nothing here.
     function keepFocus() {
@@ -2088,6 +2094,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const landed = !!heldBody;
       const words = already ? NWORDS.alreadyWords : allSteps ?? answerWords(i, heldBody ?? body, done);
       const closed = landed || (res.ok && (res.outcome === "recorded" || res.outcome === "already") && res.item?.open === false);
+      // A newer answer to this card went out while this one was on its way: its reply (or this one's own check) says what happened. This one
+      // decides nothing then, unless Core's closed item holds it (it landed first): the newer one's receipt, or its check, stays.
+      if (!step && latestAnswer.get(keyOf(i)) !== turn && !closed) return notes.get(keyOf(i))?.outcome;
       // Closed WITHOUT this answer (canceled, or someone else's answer): nothing was sent, and the item leaves the list, so the card would
       // go with the person's words. Its receipt stays in this view, with the words they can copy; an old item is never answered.
       // Answered already in the other place (the person's conversation, Studio, or elsewhere): said where and when, with the words

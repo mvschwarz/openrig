@@ -630,3 +630,59 @@ test("the Saves as line shows words with a pick at their question, as the Decisi
   const two = itemOf("ask-saves-two", { ask: { intent: "decision", questions: [q1, q2], answers: {} } });
   assert.equal(decisionOf(two, new Map([["own:ask-saves-two", "Only weekdays"]]), { q1: "yes" }).decision, "Yes");
 });
+
+// Two answers to one card in flight: an older one's reply that comes back last decides nothing unless it landed.
+async function lateAfterNewer(viewKey, late, newer) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const it = itemOf(viewKey, { ask: { intent: "decision", questions: [q1] } });
+  const e = el(), route = { layer: "current", stream: "all", open: it.id };
+  let n = 0;
+  const replies = [async () => ({ ok: false, status: 0, why: "This machine isn't answering." }), async () => { await sleep(150); return late(it); }, async () => newer(it)];
+  const ctx = { ...ctxOf(viewKey, [it], null), api: async (_u, o) => (o?.method === "POST" ? replies[Math.min(n++, replies.length - 1)]() : body(viewKey, [it])) };
+  await needs.main(e, route, ctx, signal);
+  await decideYes(e, it.id);   // Yes: not confirmed, so its own check goes out
+  await sleep(50);             // the check is still on its way when No is decided
+  await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "no" } }) } });
+  await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { decide: it.id } }) } });
+  await sleep(200);
+  await needs.main(e, route, ctx, signal);
+  return { html: e.innerHTML, posts: n };
+}
+const closedWith = (it, o, text) => ({ ...it, open: false, ask: { ...it.ask, answers: { q1: o }, recorded: { text, by: { kind: "you" }, provenance: null } } });
+
+test("an older answer's check that comes back unconfirmed after a newer answer was recorded leaves the newer answer's receipt", async () => {
+  const was = answerTiming.recheckMs; answerTiming.recheckMs = 20;
+  try {
+    const r = await lateAfterNewer("v-late-unknown", () => ({ ok: false, status: 0, why: "This machine isn't answering." }), (it) => ({ ok: true, outcome: "recorded", item: closedWith(it, "no", "No") }));
+    assert.equal(r.posts, 3);
+    assert.doesNotMatch(r.html, /Not confirmed/, "No was recorded; Yes's late check changes nothing");
+    assert.match(r.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), /No\. Answered as you/, "No's receipt stays, and the card stays answered");
+  } finally { answerTiming.recheckMs = was; }
+});
+
+test("an older answer's check that finds it landed still says so when a newer answer came back as not sent", async () => {
+  const was = answerTiming.recheckMs; answerTiming.recheckMs = 20;
+  try {
+    const r = await lateAfterNewer("v-late-landed", (it) => ({ ok: false, status: 409, outcome: "changed", why: "This is done now.", item: closedWith(it, "yes", "Yes") }),
+      (it) => ({ ok: false, status: 409, outcome: "changed", why: "This is closed now, so your answer wasn't sent.", item: closedWith(it, "yes", "Yes") }));
+    assert.equal(r.posts, 3);
+    assert.doesNotMatch(r.html, /wasn(?:&#39;|')t sent/, "Yes landed: never 'your answer wasn't sent'");
+    assert.match(r.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), /Yes\. Answered as you/, "Yes's own receipt");
+  } finally { answerTiming.recheckMs = was; }
+});
+
+test("'Still checking' comes back 30 minutes after the team check finished, however often the page is drawn in between", async () => {
+  const now0 = Date.now, T = Date.parse("2026-12-29T03:00:00Z");
+  try {
+    const it = itemOf("ask-check-window", { ask: { intent: "decision", questions: [q1] } });
+    const read = (over) => ({ ...ctxOf("v-check-window", [it], null), api: async () => ({ ...body("v-check-window", [it]), ...over }) });
+    const e = el(), route = { layer: "current", stream: "all", open: it.id };
+    Date.now = () => T;
+    await needs.main(e, route, read({}), signal);   // the team check is done
+    Date.now = () => T + 20 * 60_000;                 // a draw with no new read (a choice picked on the open card)
+    await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "yes" } }) } });
+    Date.now = () => T + 45 * 60_000;                 // the server checks again, and it's been 45 minutes since the check finished
+    await needs.main(e, route, read({ conditionsRefreshing: true }), signal);
+    assert.match(e.innerHTML, /Still checking whether any of your agents is stuck/);
+  } finally { Date.now = now0; }
+});
