@@ -31,7 +31,7 @@ const SESSION = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 // A Unix socket path is at most about 100 bytes; start-terminal.mjs refuses a longer one.
 const SOCKET_MAX_BYTES = 100;
 
-async function sha256(file: string): Promise<string> {
+export async function sha256(file: string): Promise<string> {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
   return hash.digest("hex");

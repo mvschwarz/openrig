@@ -353,10 +353,11 @@ export function herdrWhere(ctx) {
     // this browser (the owner's own computer, or /team/), every button alike. It never goes to Studio's app; a Studio Herdr app isn't
     // needed (current Studio Apps ship none: the Terminal app took its place), so app is reported but never decides.
     const app = h.app === true, running = h.running === true;
-    // inStudio: Herdr's shared session opens in Studio's Terminal app (the host carries /team/ and lists the app, and this place serves it).
+    // inStudio: Herdr's shared session opens in Studio's Terminal app: the host carries /team/ and this computer's Studio has Herdr, and
+    // either this place serves /team/ (Herdr runs) or the host can start Herdr on the person's ask (startable: installed, not running).
     const team = h.herdr === "forwarded" || h.team === true ? (await ctx.api("/api/studio/place").catch(() => null))?.team === "/team/" : false;
     const at = h.herdr === "desktop" ? "desktop" : h.herdr === "forwarded" && team ? "forwarded" : null;
-    return { at, app, show: running && at !== null, inStudio: h.team === true && team };
+    return { at, app, show: running && at !== null, inStudio: h.team === true && (team || h.startable === true) };
   })();
   herdrKept.set(ctx, { at: Date.now(), p });
   return p;

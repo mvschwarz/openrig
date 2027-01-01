@@ -1,9 +1,9 @@
-import { fork, type ChildProcess } from "node:child_process";
+import { fork, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { StudioTeamListener } from "./studio-team-terminal.js";
+import { sha256, type StudioTeamListener } from "./studio-team-terminal.js";
 import { containWindowsHelper, type WindowsHelperJob } from "./windows-studio-job.js";
 
 /** Internal launch contract. Packaging/configuration supplies pinned entry files and instance data. */
@@ -32,7 +32,14 @@ export interface StudioRuntime {
   sdkUrl: string;
   close(): Promise<void>;
   restartUi(): Promise<void>;
+  /** Herdr for "Herdr in Studio": whether this computer has it (the team plan found it) and it's running (its socket is there), and
+   *  start(): Herdr's own server, only when a person asks for Herdr in Studio and none runs. Core never starts Herdr by itself. */
+  herdr: { state(): StudioHerdrState; start(): Promise<StudioHerdrStart> };
 }
+export interface StudioHerdrState { available: boolean; running: boolean }
+export type StudioHerdrStart = { ok: true; started: boolean } | { ok: false; code: "herdr_unavailable" | "herdr_changed" | "herdr_not_started"; why: string };
+/** After Herdr's server is started, how often and how long the listener's start is looked at (its own timer is every 15 s). */
+const HERDR_START_CHECK_MS = 1000, HERDR_START_CHECKS = 20;
 
 /** Startup failed before a runtime could be returned; retain its owned cleanup for the lifecycle owner. */
 export class StudioCleanupPending extends Error {
@@ -365,7 +372,30 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
       teamTimer = setInterval(() => void startTeam(), options.teamCheckMs ?? 15_000);
       teamTimer.unref();
     }
-    return { uiUrl, sdkUrl, close, restartUi: () => {
+    const herdrRunning = (team: StudioTeamListener): boolean => { try { return fs.lstatSync(team.herdrSocket).isSocket(); } catch { return false; } };
+    const herdr = {
+      state: (): StudioHerdrState => ({ available: !!options.team, running: !!options.team && herdrRunning(options.team) }),
+      start: async (): Promise<StudioHerdrStart> => {
+        const team = options.team;
+        if (!team) return { ok: false, code: "herdr_unavailable", why: "Herdr isn't set up for Studio on this computer." };
+        if (herdrRunning(team)) { void startTeam(); return { ok: true, started: false }; }
+        const bin = team.environment.STUDIO_HERDR_BIN, digest = team.environment.STUDIO_HERDR_SHA256;
+        // The same Herdr the team plan found and checked: a binary that changed since isn't run.
+        if (!bin || !digest || (await sha256(bin).catch(() => "")) !== digest) return { ok: false, code: "herdr_changed", why: "Herdr changed on this computer since Studio started, so Studio didn't start it. Start it with herdr." };
+        try {
+          // Herdr's own server, on its own: it outlives Studio and Core, as if the person had started it.
+          const child = spawn(bin, ["server"], { env: team.environment, detached: true, stdio: "ignore" });
+          child.on("error", () => { /* said by the checks below: no socket comes */ });
+          child.unref();
+        } catch (error) {
+          return { ok: false, code: "herdr_not_started", why: `Herdr didn't start: ${(error as Error).message}` };
+        }
+        // The listener starts as soon as Herdr's socket is there, not at the next 15 s check.
+        void (async () => { for (let i = 0; i < HERDR_START_CHECKS && !closeRequested; i++) { await delay(HERDR_START_CHECK_MS); if (herdrRunning(team)) { await startTeam(); return; } } })();
+        return { ok: true, started: true };
+      },
+    };
+    return { uiUrl, sdkUrl, close, herdr, restartUi: () => {
       uiRefresh = uiRefresh.then(async () => {
         if (closeRequested || options.signal?.aborted) return;
         const previous = helpers.filter(helper => helper.name === "UI" && !helper.retiring);

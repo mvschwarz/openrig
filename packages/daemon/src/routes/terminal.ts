@@ -214,6 +214,18 @@ export function terminalRoutes(opts?: { bearerToken?: string | null }): Hono {
     return c.json(result, result.code ? statusForOpen(false, result.code) : 200);
   });
 
+  // Herdr for "Herdr in Studio": GET says whether this computer's Studio has Herdr (available) and whether it runs; POST starts Herdr's
+  // own server, only when a person asked for Herdr in Studio and none runs (Studio's host calls it then). Core never starts it by itself.
+  app.get("/herdr/server", (c) => {
+    const h = c.get("studioHerdr" as never) as { state(): { available: boolean; running: boolean } } | undefined;
+    return c.json({ ok: true, ...(h?.state() ?? { available: false, running: false }) });
+  });
+  app.post("/herdr/server", authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null, diagnosticContext: "terminal" }), async (c) => {
+    const h = c.get("studioHerdr" as never) as { start(): Promise<{ ok: boolean; started?: boolean; code?: string; why?: string }> } | undefined;
+    const r = h ? await h.start() : { ok: false, code: "herdr_unavailable", why: "Studio isn't running." };
+    return c.json(r, r.ok ? 200 : r.code === "herdr_unavailable" ? 404 : 409);
+  });
+
   // This machine's agent terminals: Talk (talk-gate.ts) or Full terminal, with who changed it and when. Anyone admitted reads it; a
   // change goes through the terminal's own bearer (the Studio sends who asked as `by`). `talk`: whether Talk can be turned on at all
   // (terminal-mode.ts: not in this release, so it's always Full terminal and the Studio shows no switch).

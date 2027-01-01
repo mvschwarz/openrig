@@ -528,6 +528,11 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // once after the first successful bind callback fires.
   const studioAbort = new AbortController();
   let studioRuntime: StudioRuntime | undefined;
+  // Herdr for "Herdr in Studio" (studio-runtime.ts herdr): what the Studio running now says, and its start on a person's ask.
+  deps.studioHerdr = {
+    state: () => studioRuntime?.herdr?.state() ?? { available: false, running: false },
+    start: async () => studioRuntime?.herdr ? studioRuntime.herdr.start() : { ok: false as const, code: "herdr_unavailable" as const, why: "Studio isn't running." },
+  };
   let studioStarting: Promise<void> | undefined;
   let studioPendingCleanup: (() => Promise<void>) | undefined;
   let studioStartupInterrupted = false;

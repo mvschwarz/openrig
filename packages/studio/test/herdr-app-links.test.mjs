@@ -61,6 +61,7 @@ test("Herdr in Studio: offered where the host carries /team/ to the Terminal app
   assert.deepEqual(await herdrWhere(ctx({ herdr: "forwarded", team: true, running: false }, { team: "/team/" })), { at: "forwarded", app: false, show: false, inStudio: true }, "Herdr not running yet: the app's attach starts it");
   assert.deepEqual(await herdrWhere(ctx({ herdr: "desktop", team: true, running: true }, { team: "/team/" })), { at: "desktop", app: false, show: true, inStudio: true }, "on this computer: both");
   assert.deepEqual(await herdrWhere(ctx({ herdr: "forwarded", team: true, running: true }, { team: null })), { at: null, app: false, show: false, inStudio: false }, "the place serves no /team/");
+  assert.deepEqual(await herdrWhere(ctx({ herdr: "forwarded", team: true, startable: true, running: false }, { team: null })), { at: null, app: false, show: false, inStudio: true }, "Herdr installed, not running: offered, and the ask starts it");
   assert.deepEqual(await herdrWhere(ctx({ herdr: "forwarded", running: true }, { team: "/team/" })), { at: "forwarded", app: false, show: true, inStudio: false }, "the host doesn't offer it (the Terminal app turned off)");
   assert.equal(herdrStudioHref({ rig: "team", seat: "lead@team" }), "/apps/terminal#herdr&rig=team&seat=lead%40team");
   assert.equal(herdrStudioHref({ rig: "research" }), "/apps/terminal#herdr&rig=research");
