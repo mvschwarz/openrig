@@ -761,6 +761,74 @@ function printSeatError(error: SeatStatusError, fallback: string): void {
   }
 }
 
+type SeatRuntimeSwitch = NonNullable<SeatStatusResponse["runtimeSwitch"]>;
+
+/** #5018: `rig seat set-runtime --recover` or `--confirm` with `--dry-run` reads the seat's status, as `rig seat status` does, and
+ *  says what the real command would meet. It sends no recovery and no confirmation. A status read that fails is a failure, not a
+ *  preview of "no switch". */
+async function previewRuntimeSwitchAction(client: ReturnType<SeatDeps["clientFactory"]>, seat: string, action: "recover" | "confirm",
+  opts: { confirm?: string; note?: string; json?: boolean }): Promise<void> {
+  const noAction = "No switch action was requested.";
+  const res = await client.get<SeatStatusResponse | SeatStatusError>(`/api/seat/status/${encodeURIComponent(seat)}`);
+  if (res.status >= 400) {
+    const error = res.data as SeatStatusError;
+    if (opts.json) {
+      // Only the error fields that say what went wrong; a state, switch or request field in an error body is not passed on.
+      console.log(terminalJson({ ok: false, code: error.code, message: error.message, error: error.error, guidance: error.guidance, matches: error.matches,
+        dryRun: true, action, switchRequested: false, httpStatus: res.status, notice: noAction }, 2));
+    } else {
+      printSeatError(error, `Seat status failed (HTTP ${res.status})`);
+      console.error(noAction);
+    }
+    process.exitCode = res.status >= 500 ? 2 : 1;
+    return;
+  }
+  const status = res.data as SeatStatusResponse;
+  const name = status.seat_ref;
+  // Status shows the newest switch, finished ones too. The daemon's rule for an open one: preparing, confirmed or committed, or holding attention.
+  const latest = status.runtimeSwitch;
+  const open: SeatRuntimeSwitch | null = latest && (["preparing", "confirmed", "committed"].includes(latest.phase) || typeof latest.attention === "string")
+    ? latest : null;
+  const described = (sw: SeatRuntimeSwitch) => `Switch ${sw.id} (${sw.from} -> ${sw.to}, phase ${sw.phase})`;
+  let state: string;
+  let lines: string[];
+  if (action === "recover") {
+    if (open) {
+      state = "would_recover";
+      lines = [`${described(open)} is open and ${open.committed ? "committed" : "not committed"}.`,
+        `Running it without --dry-run would ask the daemon to recover it. The daemon would ${open.committed
+          ? `try to finish the change to the ${open.to} successor`
+          : `try to keep or restore the ${open.from} occupant and retire the staged ${open.to} successor`}. Recovery is not promised to succeed.`];
+      if (open.attention) lines.push(`Needs attention: ${open.attention}`);
+      if (open.outcome) lines.push(`Outcome: ${open.outcome}`);
+    } else {
+      state = "nothing_to_recover";
+      lines = [`No runtime switch needs recovery for ${name}.`];
+    }
+  } else if (!open) {
+    state = "no_open_switch";
+    lines = [`${name} has no open runtime switch, so there is nothing to confirm (asked for switch ${terminalJson(opts.confirm)}).`];
+  } else if (open.id !== opts.confirm) {
+    state = "switch_id_mismatch";
+    lines = [`Asked to confirm switch ${terminalJson(opts.confirm)}, but the open switch of ${name} is ${open.id} (${open.from} -> ${open.to}, phase ${open.phase}). The ids do not match.`];
+  } else if (open.phase === "preparing" && !open.committed) {
+    state = "would_confirm";
+    lines = [`${described(open)} is waiting for a confirmation.`,
+      `Running it without --dry-run would send the confirmation with the note ${terminalJson(opts.note)}.`,
+      `The daemon accepts a confirmation only from the staged successor of ${name}. This preview does not check who is asking.`];
+  } else {
+    state = "not_awaiting_confirmation";
+    lines = [`${described(open)} is open but not waiting for a confirmation, so the daemon would refuse the confirmation.`];
+  }
+  lines.push(noAction);
+  if (opts.json) {
+    console.log(terminalJson({ ok: true, dryRun: true, action, switchRequested: false, state, message: lines.join(" "), switch: open,
+      ...(action === "confirm" ? { requestedSwitchId: opts.confirm, note: opts.note } : {}) }, 2));
+    return;
+  }
+  for (const line of lines) console.log(line);
+}
+
 /** Build seat lifecycle commands, requiring acknowledged plans before isolated account-home changes. */
 export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promise<string>; host?: RunOnHostDeps }): Command {
   const cmd = new Command("seat")
@@ -2187,6 +2255,11 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       const daemon = await getDaemonStatus(deps.lifecycleDeps);
       if (!daemonStatusGuard(daemon)) return;
       const client = deps.clientFactory(getDaemonUrl(daemon));
+      // A preview of --recover or --confirm reads the seat's status and sends no switch action (#5018).
+      if (opts.dryRun && (opts.confirm !== undefined || opts.recover)) {
+        await previewRuntimeSwitchAction(client, seat, opts.recover ? "recover" : "confirm", opts);
+        return;
+      }
       const base = `/api/seat/set-runtime/${encodeURIComponent(seat)}`;
       let res;
       let switchRequested = false;
