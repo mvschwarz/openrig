@@ -1137,8 +1137,9 @@ export class StartupOrchestrator {
             ? input.freshOnMissingConversation?.() : undefined;
           if (freshStart) {
             // A fresh start, never a restore: its actions run in the fresh-start context, non-idempotent ones included.
-            const fresh = await this.startNodeWithWarnings({ ...input, ...freshStart, resumeToken: undefined, resumeType: undefined,
-              isRestore: false, preserveStartupContext: false, freshOnMissingConversation: undefined }, warnings, scan);
+            // #3245: its binding is the seat's fresh-start one, so it gets launch.claude_sideload as startNode put it on this one.
+            const fresh = await this.startNodeWithWarnings({ ...input, ...freshStart, binding: { ...freshStart.binding, claudeSideload: input.claudeSideload },
+              resumeToken: undefined, resumeType: undefined, isRestore: false, preserveStartupContext: false, freshOnMissingConversation: undefined }, warnings, scan);
             if (fresh.ok) return { ...fresh, freshAfterMissingConversation: true as const };
             // The fresh start can fail at its launch or after it, so this says what was tried and what a running seat holds.
             warnings.push(`${input.sessionName ?? input.nodeId}: its runtime found no conversation to resume, so a fresh start was made instead, and it failed. If the seat is running, it's in a new conversation, not the old one.`);

@@ -3996,6 +3996,23 @@ describe("StartupOrchestrator", () => {
       expect(launch).toHaveBeenCalledOnce();
       expect(result).toMatchObject({ ok: false, missingConversation: true });
     });
+
+    // #3245: the fresh-start binding doesn't carry launch.claude_sideload, so the fresh launch gets the setting this start
+    // read, as the resume it replaces did: off, it launches without OpenRig's plugin folders.
+    it.each([false, true])("the fresh start launches with the launch.claude_sideload this start read (%s)", async (claudeSideload) => {
+      const seed = seedSession();
+      const launch = vi.fn<RuntimeAdapter["launchHarness"]>().mockResolvedValue({ ok: true });
+      launch.mockResolvedValueOnce(missing);
+      const result = await createOrchestrator().startNode(makeInput(seed, {
+        claudeSideload, isRestore: true, resumeToken: "assigned-id", resumeType: "claude_id", allowFreshFallback: false,
+        adapter: mockAdapter({ launchHarness: launch }), freshOnMissingConversation: freshInputs,
+      }));
+      expect(result).toMatchObject({ ok: true, freshAfterMissingConversation: true });
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(launch.mock.calls[0]![0].claudeSideload).toBe(claudeSideload);
+      expect(launch.mock.calls[1]![0].cwd).toBe("/seat/fresh");
+      expect(launch.mock.calls[1]![0].claudeSideload).toBe(claudeSideload);
+    });
   });
 
   // An agent that has exited to its shell would get startup input as shell commands. With tmux naming a shell in front and
