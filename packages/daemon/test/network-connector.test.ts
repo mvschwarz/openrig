@@ -25,7 +25,7 @@ import { NetworkBindingStore, networkCredentialFile, readNetworkCredential, type
 import { goneSeatWords, NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
+import { connectMcpHub, keptHubConnect, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { ReportWatch } from "../src/domain/network/report-watch.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
@@ -2889,6 +2889,18 @@ describe("network connector", () => {
         expect(requests.filter((r) => r.includes("tools/list"))).toHaveLength(0);
         expect(requests.filter((r) => r.startsWith("GET")).length).toBeLessThanOrEqual(1);
         expect(requests.length).toBeLessThanOrEqual(4);
+
+        // Kept across looks (the connector's kept session, keptHubConnect): ten more looks open no new session, so each is just its list call.
+        requests.length = 0;
+        const kept = keptHubConnect();
+        try {
+          for (let i = 0; i < 10; i++) expect(await checkNetworkInbound({ ...deps, connect: kept }, bindings.get(b.id)!)).toEqual({ pending: [], listed: 0 });
+          console.log(`[ten kept looks requests] ${requests.length}: ${requests.join(", ")}`);
+          expect(requests.filter((r) => r === "POST initialize")).toHaveLength(1);
+          expect(requests.filter((r) => r === "POST tools/call")).toHaveLength(10);
+          expect(requests.filter((r) => r.startsWith("GET")).length).toBeLessThanOrEqual(1);
+          expect(requests.length).toBeLessThanOrEqual(13);
+        } finally { await kept.closeAll(); }
       } finally {
         await new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); });
       }

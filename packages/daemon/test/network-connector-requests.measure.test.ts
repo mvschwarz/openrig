@@ -12,7 +12,6 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
-import { connectMcpHub } from "../src/domain/network/hub-client.js";
 import { NetworkConnectorService } from "../src/domain/network/network-connector.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -96,7 +95,8 @@ describe.skipIf(!process.env.CONNECTOR_MEASURE)("what the connector sends a hub 
       if (k > 0) for (let n = 0; n < 3; n++) hub.items.set(`q-${seat}-${n}`, { qitemId: `q-${seat}-${n}`, state: "pending", destinationConnection: conn,
         destinationSession: `${seat}@team@host-1a2b3c4d`, sourceSession: "asker@team@host-1a2b3c4d", claimedByConnection: null, body: "Long-open work.", tsUpdated: new Date().toISOString() });
     });
-    const service = new NetworkConnectorService({ db, queueRepo: repo, bindings, home, connect: connectMcpHub }, { intervalMs: PASS_MS, inboundCheckMs: LOOK_MS, random: () => 0.5 });
+    // No connect given: the service keeps its own hub sessions (keptHubConnect), as the daemon runs it.
+    const service = new NetworkConnectorService({ db, queueRepo: repo, bindings, home }, { intervalMs: PASS_MS, inboundCheckMs: LOOK_MS, random: () => 0.5 });
     service.start();
     try {
       // Let the long-open work be taken, then count from a clean start.
