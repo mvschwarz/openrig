@@ -370,12 +370,12 @@ describe("what a launch sends and records for denied MCP servers", () => {
   const HARD_LIMIT = 2_097_152;
   // Starts a seat through one adapter's real path, with the real composition of launch settings.
   const through = async (adapterName: "launch" | "resume", stateDir: string, input: { list: string[]; captured?: string[];
-    resume: boolean; relay?: string; events?: boolean; folder?: string }) => {
+    resume: boolean; relay?: string; events?: boolean; folder?: string; noComposer?: boolean }) => {
     const terminal = tmux(), composed: string[] = [];
     // Claude writes outside its working directory only where a listed folder grants it, so this launch gets one.
     const prepareSeatFolder = input.folder ? () => input.folder! : undefined;
     if (input.folder) fs.writeFileSync(path.join(stateDir, "settings.json"), JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } }));
-    const launchTelemetry: ClaudeLaunchTelemetry = async material => {
+    const launchTelemetry: ClaudeLaunchTelemetry | undefined = input.noComposer ? undefined : async material => {
       composed.push(material.args[material.args.lastIndexOf("--settings") + 1]!);
       return withClaudeLaunchTelemetry(material.args, {
         openrigHome: stateDir, session: material.session, cwd: material.cwd, configDir: stateDir, collector: undefined,
@@ -508,6 +508,20 @@ describe("what a launch sends and records for denied MCP servers", () => {
         }
       }));
   });
+
+  it.each(["launch", "resume"] as const)("A20.2 holds through the %s adapter with no telemetry composer", adapterName => inDirectory(async stateDir => {
+    const captured = ["--settings", JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } })];
+    const input = { captured, resume: true, folder: FOLDER, noComposer: true };
+    const probe = await through(adapterName, stateDir, { ...input, list: ["x"] });
+    const name = "x".repeat(HARD_LIMIT - fs.statSync(probe.staged[0]!).size + 2);
+    const { result, staged } = await through(adapterName, stateDir, { ...input, list: [name] });
+    expect(result.ok, result.warnings?.join(" ").slice(0, 500)).toBe(true);
+    expect(staged).toHaveLength(1);
+    expect(sentSettings(staged[0]!).permissions!.additionalDirectories).toEqual([FOLDER]);
+    expect(sentSettings(staged[0]!)).not.toHaveProperty("deniedMcpServers");
+    expect(result.appliedLaunch).toMatchObject({ claudeNotesFolder: FOLDER, claudeDeniedMcpServers: null,
+      claudeDeniedMcpNotApplied: { bytes: HARD_LIMIT + 1 } });
+  }));
 
   describe.each(["the launch adapter", "the resume adapter", "an in-place restart"])("a seat started with both, then continued by %s", how => {
     it("A20.5 still has the list and the folder, once", () => inDirectory(async stateDir => {
