@@ -90,13 +90,18 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
         .get(seat) as { id: string; rig_id: string; logical_id: string; runtime: string | null; name: string; status: string; tmux_pane: string | null } | undefined;
       if (row) return row.runtime === "claude-code"
         ? { nodeId: row.id, rigId: row.rig_id, rigName: row.name, logicalId: row.logical_id, running: row.status === "running", pane: row.tmux_pane ?? null } : null;
-      // A seat that has never launched has no session row: the seat-ref resolver finds its node by its canonical name
-      // (active rigs only; a name more than one seat has resolves to none).
+      // Any other name is read as seat status reads it (active rigs only; a name more than one seat has resolves to none):
+      // a seat's address when its own tmux session keeps another name (requestedSeat shortens a name at this machine's
+      // location to it), read by that seat's latest session as an exact name is; or a seat that has never launched, which
+      // has no session row.
       const resolved = new SeatStatusService({ rigRepo }).getStatus(seat);
       if (!resolved.ok || resolved.status.runtime !== "claude-code") return null;
       const node = rigRepo.db.prepare("SELECT n.id, n.rig_id, n.logical_id, r.name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.rig_id = ? AND n.logical_id = ?")
         .get(resolved.status.rig_id, resolved.status.logical_id) as { id: string; rig_id: string; logical_id: string; name: string } | undefined;
-      if (!node || rigRepo.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? LIMIT 1").get(node.id)) return null;
+      if (!node) return null;
+      const latest = rigRepo.db.prepare(`SELECT s.status, b.tmux_pane FROM sessions s LEFT JOIN bindings b ON b.node_id = s.node_id
+        WHERE s.node_id = ? ORDER BY s.id DESC LIMIT 1`).get(node.id) as { status: string; tmux_pane: string | null } | undefined;
+      if (latest) return { nodeId: node.id, rigId: node.rig_id, rigName: node.name, logicalId: node.logical_id, running: latest.status === "running", pane: latest.tmux_pane ?? null };
       return { nodeId: node.id, rigId: node.rig_id, rigName: node.name, logicalId: node.logical_id, running: false, pane: null, pristine: true };
     },
     tokenRef: (nodeId) => readClaudeSeatTokenRef(rigRepo.db, nodeId),
