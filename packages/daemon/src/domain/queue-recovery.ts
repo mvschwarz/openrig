@@ -43,12 +43,14 @@ function failedAttempt(db: Database.Database, qitemId: string): string | null {
   // the unclaimed baton's retry path.
   return (db.prepare("SELECT last_nudge_attempt AS at FROM queue_items WHERE qitem_id = ? AND (last_nudge_result LIKE 'failed:%' OR last_nudge_result LIKE 'retained:%')").get(qitemId) as { at: string | null } | undefined)?.at ?? null;
 }
-export function recoveryId(db: Database.Database, qitemId: string, overdueDeadline?: string, afterFolded?: string, loopSince?: string): string {
+export function recoveryId(db: Database.Database, qitemId: string, overdueDeadline?: string, afterFolded?: string, loopSince?: string, afterOwnerClosed?: string): string {
   const evidence: unknown[] = [qitemId, lastMeaningfulTransition(db, qitemId)?.id ?? null, failedAttempt(db, qitemId)];
   // Keep existing IDs byte-for-byte unless a newer deadline needs its own recovery episode.
   if (overdueDeadline !== undefined) evidence.push(["overdue-claim", overdueDeadline]);
   // #4712: a blocker loop that formed again downstream of an unchanged row is a new episode too.
   if (loopSince !== undefined) evidence.push(["blocker-loop", loopSince]);
+  // #5478: a finding its owner closed with the row unchanged took this id: the parent route's finding needs its own.
+  if (afterOwnerClosed !== undefined) evidence.push(["after-owner-closed", afterOwnerClosed]);
   // A folded finding (#2988) took this row's id without owning it: a new finding is a new episode.
   if (afterFolded !== undefined) evidence.push(["after-folded", afterFolded]);
   return `qitem-recovery-${createHash("sha256").update(JSON.stringify(evidence)).digest("hex").slice(0, 16)}`;
@@ -57,11 +59,11 @@ export function recoveryId(db: Database.Database, qitemId: string, overdueDeadli
  *  backlog notice (#2988). A fold holds its id without owning the row, and the same episode can be folded more than once
  *  (the route to the parent comes and goes), so each folded id chains one level further until an id is free. Every level
  *  exists only as a row that was created and folded, so the chain ends. */
-export function freshRecoveryId(db: Database.Database, qitemId: string, overdueDeadline?: string, loopSince?: string): string {
+export function freshRecoveryId(db: Database.Database, qitemId: string, overdueDeadline?: string, loopSince?: string, afterOwnerClosed?: string): string {
   const folded = db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ? AND json_valid(tags)
     AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`);
-  let id = recoveryId(db, qitemId, overdueDeadline, undefined, loopSince);
-  while (folded.get(id, BACKLOG_FOLDED_TAG)) id = recoveryId(db, qitemId, overdueDeadline, id, loopSince);
+  let id = recoveryId(db, qitemId, overdueDeadline, undefined, loopSince, afterOwnerClosed);
+  while (folded.get(id, BACKLOG_FOLDED_TAG)) id = recoveryId(db, qitemId, overdueDeadline, id, loopSince, afterOwnerClosed);
   return id;
 }
 /** Rows whose tag text could hold a recovery tag: valid JSON stores a string verbatim or with

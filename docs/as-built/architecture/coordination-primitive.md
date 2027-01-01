@@ -197,7 +197,9 @@ owner is waiting on input, when it is a seat stopped on purpose, and when it is 
 orchestrator, to the operator agent, the operator seat, then the row's creator). The finding
 tells the owner to answer on the task row itself and says who hears next. If the task remains unanswered for 30 min
 by default, its pending or claimed finding is handed once to that orchestrator; with none it stays with the owner.
-Claiming the finding alone does not answer the task. A meaningful queue change on the task restarts this answer window,
+Claiming the finding alone does not answer the task, and neither does closing it: when the owner closes it and the task
+has had no queue change since it opened, that orchestrator still gets one new finding at the same bound (with none, nothing
+is filed again). A finding anyone else closed covers the claim. A meaningful queue change on the task restarts this answer window,
 including when it lands between sweep passes. A note does not change an accepted closure deadline: an overdue task
 still needs to be parked, handed off or closed. The finding closes when its underlying condition ends.
 The answer window uses the existing wake-retry suppression bound (the greater of 30 min or twice
