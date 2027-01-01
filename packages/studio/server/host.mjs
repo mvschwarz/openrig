@@ -4214,7 +4214,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const r = await daemon("/api/terminal/mode");
         const ok = r.status === 200 && r.body?.ok === true && (r.body.mode === "talk" || r.body.mode === "full");
         const by = typeof r.body?.by === "string" ? r.body.by : null;
-        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by, byName: await personName(by), at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true }
+        // talk: false where this Core has no Talk to turn on (its terminals are all Full terminal): the page shows no switch.
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by, byName: await personName(by), at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true, talk: r.body.talk !== false }
           : { ok: false, why: "This machine's terminal mode couldn't be read just now." });
       }
       if (p === "/api/studio/terminal/mode" && req.method === "POST") {
@@ -4225,7 +4226,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const by = (await actorOf(req)).id;
         const r = await daemonPost("/api/terminal/mode", { mode: b.mode, by: by ?? null });
         const ok = r.status === 200 && r.body?.ok === true;
-        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, byName: await personName(r.body.by ?? null), at: r.body.at ?? null, canChange: true }
+        if (r.status === 409 && r.body?.code === "talk_unavailable") return json(res, 409, { ok: false, why: "Talk isn't available in this release. Terminals stay Full terminal." });
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, byName: await personName(r.body.by ?? null), at: r.body.at ?? null, canChange: true, talk: r.body.talk !== false }
           : { ok: false, why: "The terminal mode couldn't be changed just now." });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
