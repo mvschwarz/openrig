@@ -91,7 +91,7 @@ describe("hostReadThrough — ssh-registered host", () => {
     tmuxAttachCommand: SECRET, tmuxCommand: SECRET, tmuxServerArgs: [SECRET], launchWrapper: SECRET, latestError: SECRET,
     recoveryGuidance: { commands: [SECRET] }, currentQitems: [{ bodyExcerpt: SECRET }], conversationUnverified: { detail: SECRET },
     aFieldAddedLater: SECRET,
-    contextUsage: { availability: "known", usedPercentage: 40, sessionId: SECRET, transcriptPath: SECRET, sessionName: SECRET },
+    contextUsage: { availability: "known", usedPercentage: 40, fresh: false, compactionUsedPercentage: 62, sessionId: SECRET, transcriptPath: SECRET, sessionName: SECRET },
     activityState: { activity: "idle", display: "idle", decidedBy: "hook", needsInput: { count: 1, reason: SECRET },
       usageLimit: { rung: "hook", observedAt: "2026-01-01T00:00:00Z", resetsAt: null }, lastSwap: { generation: SECRET } },
     agentActivity: { state: "idle", reason: SECRET, evidence: SECRET, hookSessionId: SECRET },
@@ -114,7 +114,7 @@ describe("hostReadThrough — ssh-registered host", () => {
       runtime: "codex", model: "gpt-é", effort: "high", effortSource: "authored", sessionStatus: "running", startupStatus: "ready",
       lifecycleState: "running", terminalActive: true, attachmentType: "tmux", needsAttention: false, arbitratedNeedsInput: null,
       hasAssignedWork: true, assignedWorkCount: 2, pendingWorkCount: 1, inProgressWorkCount: 1, blockedWorkCount: 0,
-      contextUsage: { availability: "known", usedPercentage: 40 },
+      contextUsage: { availability: "known", usedPercentage: 40, fresh: false, compactionUsedPercentage: 62 },
       activityState: { activity: "idle", display: "idle", decidedBy: "hook", needsInput: { count: 1 }, usageLimit: { rung: "hook" } },
       agentActivity: { state: "idle" },
       identityVerdict: { verdict: "mismatch", reason: "process_identity_mismatch" },
@@ -192,6 +192,14 @@ describe("hostReadThrough — ssh-registered host", () => {
     const ssh = fakeSsh(null);
     const res = await makeApp(ssh.spawn).request("/api/rigs/r1/nodes?host=laptop", undefined, peer);
     expect(res.status).toBe(502);
+    expect(await res.json()).toMatchObject({ failureClass: "local-caller-only" });
+    expect(ssh.calls).toEqual([]);
+  });
+
+  // A proxy on this machine (tailscale serve, a tunnel) connects from loopback for someone else.
+  it.each(["x-forwarded-for", "forwarded", "x-real-ip", "via"])("a loopback caller carrying %s is refused and starts no ssh", async (header) => {
+    const ssh = fakeSsh(null);
+    const res = await makeApp(ssh.spawn).request("/api/rigs/r1/nodes?host=laptop", { headers: { [header]: "100.64.0.9" } });
     expect(await res.json()).toMatchObject({ failureClass: "local-caller-only" });
     expect(ssh.calls).toEqual([]);
   });

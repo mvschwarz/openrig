@@ -29,7 +29,7 @@
 // (FR-2 zero-regression negative).
 
 import type { Context, Next } from "hono";
-import { isDirectLoopbackPeer } from "../gateway/relay-inbound.js";
+import { fromThisComputer } from "../../routes/require-sender-identity.js";
 import { getSelfHostId, resolvesToLocalHost } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost } from "./hosts-registry-reader.js";
 import { remoteRawRequest, requestNeverConnected, type RemoteRawBytesResult, type RemoteRawResult } from "./remote-daemon-http.js";
@@ -270,8 +270,8 @@ export function hostReadThrough() {
     let sshFetch: typeof fetch | undefined;
     if (resolved.host.transport === "ssh" && !write && isSshReadThroughPath(path)) {
       // This daemon also answers the tailnet without a token, and the read spends its owner's ssh key.
-      const peer = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress;
-      if (!isDirectLoopbackPeer(peer)) {
+      // A forwarding header means a proxy on this machine is relaying someone else.
+      if (!fromThisComputer(c)) {
         return fail(`host '${hostId}' is SSH-declared; it is read over ssh only for callers on this daemon's own machine`, "local-caller-only");
       }
       host = { id: resolved.host.id, transport: "http", url: SSH_REMOTE_DAEMON_URL };

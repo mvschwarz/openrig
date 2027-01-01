@@ -13,7 +13,7 @@ const SEAT_FIELDS: FieldList = {
   sessionStatus: true, startupStatus: true, lifecycleState: true, terminalActive: true, attachmentType: true,
   needsAttention: true, arbitratedNeedsInput: true,
   hasAssignedWork: true, assignedWorkCount: true, pendingWorkCount: true, inProgressWorkCount: true, blockedWorkCount: true,
-  contextUsage: { availability: true, usedPercentage: true },
+  contextUsage: { availability: true, usedPercentage: true, fresh: true, compactionUsedPercentage: true },
   activityState: { activity: true, display: true, decidedBy: true, needsInput: { count: true }, usageLimit: { rung: true } },
   agentActivity: { state: true },
   identityVerdict: { verdict: true, reason: true },
