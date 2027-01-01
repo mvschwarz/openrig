@@ -823,6 +823,7 @@ function sdkLayer(store) {
     state,
     async loadSurface(scope) { const token = ++state.loading; state.scope = scope; state.records = JSON.parse(JSON.stringify(await store.load(scope))); return token === state.loading; },
     add(mark) { state.records.push(mark); return store.save(state.scope, JSON.parse(JSON.stringify(state.records))); },
+    remove(id) { state.records = state.records.filter((r) => r.id !== id); return store.save(state.scope, JSON.parse(JSON.stringify(state.records))); },
   };
 }
 
@@ -905,4 +906,31 @@ test("a switch with nothing new drawn writes nothing anywhere; a same-board refr
   const drawn = { id: "n", note: "on page 2" };
   await layer.add(drawn);
   assert.deepEqual(a.board("board\u0000page-2"), [drawn]);
+});
+
+// A mark drawn during the switch and then undone (or deleted) before the new board's read answers is gone: the layer's list is the
+// truth, so nothing of it is kept, shown or saved, and the person's saves settle.
+test("a mark drawn and then undone during a switch is neither shown nor saved once the new board's read answers", async () => {
+  const { annotationStore } = await host();
+  const old = { id: "old", note: "first page" }, drawn = { id: "new", note: "drawn, then undone" }, kept = { id: "kept", note: "drawn and kept" };
+  const a = heldApi({ boards: { board: [old], "board\u0000page-2": [] } }), store = annotationStore(/** @type {any} */ ({ api: a.fn })), layer = sdkLayer(store);
+  const first = layer.loadSurface("board"); await flush(); a.next().answer(); await first;
+  const switching = layer.loadSurface("board\u0000page-2"); await flush();
+  const drew = layer.add(drawn); await flush();
+  const undid = layer.remove("new"); await flush();                           // undone before the read answers
+  assert.deepEqual(store.pending("board\u0000page-2"), [], "nothing is waiting any more");
+  await drew; await undid;                                                     // both of the person's saves settle
+  a.next().answer(); await switching;
+  assert.deepEqual(layer.state.records, [], "the undone mark doesn't come back");
+  assert.equal(a.writes.length, 0, "and nothing is written");
+  assert.equal(store.unsaved("board\u0000page-2"), false);
+  // Two drawn, one removed: only the one still in the layer's list lands.
+  const back = layer.loadSurface("board"); await flush(); a.next().answer(); await back;
+  const again = layer.loadSurface("board\u0000page-2"); await flush();
+  const one = layer.add(drawn), two = layer.add(kept); await flush();
+  const three = layer.remove("new"); await flush();
+  a.next().answer(); await again; await Promise.all([one, two, three]);
+  assert.deepEqual(layer.state.records, [kept]);
+  assert.deepEqual(a.board("board\u0000page-2"), [kept], "only the mark still drawn is saved");
+  assert.deepEqual(a.board("board"), [old]);
 });

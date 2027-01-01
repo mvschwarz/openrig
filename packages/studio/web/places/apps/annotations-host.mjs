@@ -159,8 +159,15 @@ export function annotationStore(ctx, signal) {
       // The layer's list is still the board it came from: keep only what the person drew now, for the board it names (see `current`).
       const was = new Set([held.get(current), latest.get(current), mineUnsaved.get(current)].flatMap((l) => (l ?? []).map(markId)).filter((k) => k !== null));
       const drawn = records.filter((r) => { const k = markId(r); return k !== null && !was.has(k); });
-      if (!drawn.length) return Promise.resolve();   // nothing new of the person's: no mark goes anywhere
-      pending.set(scope, withMarks(pending.get(scope) ?? [], drawn));
+      // The layer saves its whole list, so its new marks NOW are what waits: a mark drawn and then undone or deleted is gone (never merged
+      // in, or it would come back and be saved). None left: nothing waits, and the saves that were waiting settle.
+      if (!drawn.length) {
+        pending.delete(scope);
+        if (!mineUnsaved.has(scope)) unsaved.delete(scope);
+        const w = waiting.get(scope) ?? []; waiting.delete(scope); for (const x of w) x.resolve();
+        return Promise.resolve();
+      }
+      pending.set(scope, copy(drawn));
       unsaved.add(scope);   // truthfully not on its board yet: no poll reloads over it
       return /** @type {Promise<void>} */ (new Promise((resolve, reject) => { const w = waiting.get(scope) ?? []; w.push({ resolve: () => resolve(undefined), reject }); waiting.set(scope, w); }));
     },
