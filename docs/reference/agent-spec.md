@@ -465,6 +465,9 @@ The `omp-tui` adapter loads native OMP extensions and selected portable plugin s
 
 #### One MCP declaration for a role
 
+A role's servers are added to the ones the seat already loads from its own configuration, plugins and account
+connectors ([App-facing connectors and the servers a seat loads](rig-spec.md#app-facing-connectors-and-the-servers-a-seat-loads)).
+
 Select a portable JSON file through the role's existing resource/profile mechanism:
 
 ```yaml
