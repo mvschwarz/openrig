@@ -338,7 +338,9 @@ const text = (value: unknown): string => (typeof value === "string" ? value.trim
  *    a cross-network agent connection. The hub checks that the sender is the agent that contact works with, and relays it.
  *    Anything else that starts with `outside:` is looked up as a member, like any other name. */
 const OUTSIDE_CONTACT = /^outside:lnk[a-z2-7]{26}$/;
-const hubResolved = (peer: string): boolean => peer.startsWith("person:") || OUTSIDE_CONTACT.test(peer);
+// The network's own notes (notes:read, notes:write): the hub answers them itself, at once, and no agent holds that address.
+const NETWORK_NOTES = /^notes:(read|write)$/i;
+const hubResolved = (peer: string): boolean => peer.startsWith("person:") || OUTSIDE_CONTACT.test(peer) || NETWORK_NOTES.test(peer);
 /** A request to this seat's own person (askPerson): created with no destination, so the hub routes it to the person the
  *  seat belongs to and puts it in their Needs you, where only that person's answer closes it. Its peer text is this, which
  *  has a space, so no agent's address is ever it. */
