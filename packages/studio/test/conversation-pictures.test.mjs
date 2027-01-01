@@ -49,7 +49,7 @@ test("the host saves a picture for the conversation through Core's image route (
   assert.equal((await fetch(`${base}/api/studio/agents/lead%40team/picture/..%2Fsecret.png`)).status, 404, "only a name Core's route makes");
 });
 
-test("recorded picture words are readable, but delivery confirmation needs its saved paths", async () => {
+test("a pathless Claude picture record retires its send by recorded words", async () => {
   const { recordedWords, imageTokens, withPictures } = await import("../web/places/agents/pictures.mjs");
   const { echoCount, echoArrived } = await import("../web/places/agents/index.mjs");
   const path = "/home/x/.openrig/uploads/lead@team/pasted-20260101T134522-qhvvjn.png";
@@ -59,7 +59,7 @@ test("recorded picture words are readable, but delivery confirmation needs its s
   assert.equal(imageTokens("[Image #2] [Image #3] hi"), 2);
   assert.equal(imageTokens("no pictures"), 0);
   const before = echoCount([], sent);
-  assert.equal(echoArrived([{ from: "me", text: "[Image #2] What does this picture show? One line." }], { text: sent, before }), false, "token count cannot confirm which picture went");
+  assert.equal(echoArrived([{ from: "me", text: "[Image #2] What does this picture show? One line." }], { text: sent, before }), true, "pathless Claude records retire the send by its words");
   assert.equal(echoArrived([{ from: "me", text: `What does this picture show?\nOne line.\n\n${path}` }], { text: sent, before }), true, "a runtime that keeps the path counts");
   assert.equal(echoArrived([{ from: "me", text: "something else" }], { text: sent, before }), false);
 });
@@ -126,7 +126,7 @@ test("a picture-only message is matched by its pictures, never by its empty word
   assert.equal(echoCount([mine("Hello there"), mine("Another message")], sent), 0, "words-only messages never count");
   assert.equal(echoCount([mine(P1)], sent), 1, "its own path: arrived");
   assert.equal(echoCount([mine(P2)], sent), 0, "another picture's path: not this one");
-  assert.equal(echoCount([mine("[Image #1]")], sent), 0, "a token alone cannot confirm which picture arrived");
+  assert.equal(echoCount([mine("[Image #1]")], sent), 1, "a pathless image-only copy retires its send");
   assert.equal(echoCount([mine("[Image #1] [Image #2]")], sent), 0, "a copy with two pictures isn't this one-picture message");
 });
 
@@ -236,12 +236,12 @@ test("an accepted send's delayed record never establishes ownership of an earlie
 });
 
 
-test("picture delivery confirmation requires its full paths, and cannot retire a refused send", async () => {
+test("path-bearing picture records must keep their saved paths; refused sends remain retryable", async () => {
   const { echoCount, echoArrived } = await import("../web/places/agents/index.mjs");
   const sent = withPictures("Same caption", [P1]);
   const other = withPictures("Same caption", [P2]);
   const elsewhere = withPictures("Same caption", [P1.replace("/home/ana", "/home/other")]);
-  for (const text of [other, elsewhere, "[Image #1] Same caption"]) {
+  for (const text of [other, elsewhere]) {
     assert.equal(echoCount([{ from: "me", text }], sent), 0, text);
     assert.equal(echoCount([{ from: "me", text: text.replace("Same caption", "") }], P1), 0);
   }
@@ -269,4 +269,19 @@ test("terminal image typing rechecks the no-shell policy before Core receives by
   assert.equal((await send()).status, 200); assert.equal(posted, 1);
   front = "zsh"; assert.equal((await send()).status, 409); assert.equal(posted, 1, "fresh pane check, without waiting for cache expiry");
   front = null; psKnown = false; assert.equal((await send()).status, 409); assert.equal(posted, 1, "unknown fails closed");
+});
+
+
+test("pathless records retire confirmed and unconfirmed picture echoes, keeping before and failed guards", async () => {
+  const { echoCount, echoArrived } = await import("../web/places/agents/index.mjs");
+  const sent = withPictures("Look", [P1]), row = { from: "me", text: "[Image #2] Look" };
+  for (const phase of ["sent", "unconfirmed"]) {
+    const before = echoCount([row], sent);
+    assert.equal(echoArrived([row], { text: sent, before, phase }), false, "an earlier copy alone cannot retire a new send");
+    assert.equal(echoArrived([row, { ...row, id: "new-copy" }], { text: sent, before, phase }), true, phase);
+    assert.equal(echoArrived([{ from: "me", text: withPictures("Look", [P2]) }], { text: sent, before: 0, phase }), false, "different saved paths never retire it");
+    assert.equal(echoArrived([{ from: "me", text: "[Image #1]" }], { text: P1, before: 0, phase }), true, "picture alone");
+    assert.equal(echoArrived([{ from: "me", text: "[Image #1] [Image #2]" }], { text: P1, before: 0, phase }), false, "different image count");
+  }
+  assert.equal(echoArrived([row], { text: sent, before: 0, phase: "failed" }), false);
 });

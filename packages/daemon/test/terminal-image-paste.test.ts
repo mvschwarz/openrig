@@ -75,3 +75,14 @@ it("keeps all accepted pictures when an exclusive new write fails at the retenti
     expect(fs.readdirSync(dir).sort().map((name) => [name, fs.readFileSync(path.join(dir, name)).toString("hex")])).toEqual(before);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+it("returns the completed new picture when an older matching entry has vanished", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-paste-vanished-"));
+  try {
+    fs.symlinkSync(path.join(dir, "missing-target"), path.join(dir, "pasted-20261224T210000-old.png"));
+    const file = writeImage(dir, PNG, "png", new Date("2026-12-24T22:00:00Z"), "fresh");
+    expect(fs.readFileSync(file)).toEqual(PNG);
+    expect(fs.existsSync(path.join(dir, "pasted-20261224T210000-old.png"))).toBe(false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

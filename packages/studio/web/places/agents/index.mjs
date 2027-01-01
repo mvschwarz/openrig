@@ -686,14 +686,15 @@ export function workingSign({ messages, echoes, a, now = Date.now() }) {
 }
 /** How many of the person's own messages carry this text (a sent message may lead with an 'About …' line, so its end is matched).
  *  @param {any[]} messages @param {string} text */
-// Words may carry an About prefix. A picture needs the same complete saved paths: equal captions, basenames or image tokens
-// cannot establish which send arrived.
+// Words may carry an About prefix. A record carrying saved paths must carry the same paths. Claude's pathless copy matches by
+// words (or token count for pictures alone), as text-only sends do; this never supplies a picture's displayed file identity.
 export const echoCount = (messages, text) => {
   const want = recordedWords(text), paths = picturePaths(text);
   if (!want && !paths.length) return 0;
   return (messages ?? []).filter((m) => m?.from === "me" && typeof m.text === "string"
-    && (paths.length ? JSON.stringify(picturePaths(m.text)) === JSON.stringify(paths) : true)
-    && (want ? recordedWords(m.text).endsWith(want) : recordedWords(m.text) === "")).length;
+    && (!paths.length || !picturePaths(m.text).length || JSON.stringify(picturePaths(m.text)) === JSON.stringify(paths))
+    && (want ? recordedWords(m.text).endsWith(want) : recordedWords(m.text) === ""
+      && (picturePaths(m.text).length > 0 || imageTokens(m.text) === paths.length))).length;
 };
 /** Does the record have the sent message yet? One more match than when it was sent (so an earlier identical message doesn't count).
  *  @param {any[]} messages @param {{ text: string, before: number, phase?: string }} echo */
@@ -1917,6 +1918,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     state.pending = true; state.status = "Sending…"; state.statusLink = false; controls();
     // Each bubble waits for its own copy: the record's matches now, plus the bubbles still waiting with the same words.
     const echo = again ?? { id: ++echoIds, text, before: echoCount(shown, text) + state.echoes.filter((e) => e.text === text).length };
+    // A retry owns a new attempt: a matching record already present cannot retire its bubble before this attempt answers.
+    if (again) echo.before = echoCount(shown, text) + state.echoes.filter((e) => e !== again && e.text === text).length;
     const wasFailed = again?.phase === "failed";
     Object.assign(echo, { at: Date.now(), phase: "sending" }); if (!again) state.echoes.push(echo);
     // A kept refused message stops being kept while its Retry is on its way: a reload then can't offer Retry for words that may have landed.
