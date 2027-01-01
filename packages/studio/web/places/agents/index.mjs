@@ -1082,7 +1082,7 @@ export function firstSend(el, a, ctx, signal) {
     // A newer draft stays in the composer; submitted words belong only to the held bubble.
     if (!uncertain && s.ok === false && s.held && s.waits) {
       const state = conversations.get(key), echoes = state?.echoes ?? restoredEchoes(drafts.get("unconfirmed:" + key, null));
-      echoes.push({ id: ++echoIds, text, at, before: echoes.filter((e) => e.text === text).length, phase: "held", durable: true,
+      echoes.push({ id: ++echoIds, text, at, before: echoes.filter((e) => !e.noNativeCopy && e.text === text).length, phase: "held", durable: true,
         heldId: typeof s.heldId === "string" ? s.heldId : null, code: s.code ?? null, line: "", about: null });
       if (state) state.echoes = echoes;
       keepEchoes(drafts, key, echoes);
