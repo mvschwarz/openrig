@@ -988,6 +988,8 @@ export function boundaryWords(n, current, t) {
 }
 /** A network message's picture: sent without it (an older Core), too big to make fit, or more than one. */
 const NET_PICTURE_NOT_SENT = "Sent, without the picture: this machine's OpenRig doesn't send pictures to the network yet.";
+const NET_PICTURE_REFUSED = "Sent, without the picture: the network didn't take it.";
+const NET_PICTURE_UNKNOWN = "Sent. Whether the picture went with it isn't known.";
 const NET_PICTURE_TOO_BIG = "That picture can't be made small enough to send (2 MB). Try a smaller one.";
 const NET_ONE_PICTURE = "One picture goes with a network message; the first one is kept.";
 /** A network send Core saved under one id while the hub didn't confirm it (status words, pinned by two tests). */
@@ -3240,7 +3242,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       else if (r.unknown || r.ok === false && (!r.status || r.status >= 500) || r.ok !== false && !(r.ok === true && r.id)) {
         send.echo = null; send.status = NET_UNCONFIRMED; settle("unconfirmed"); }
       else if (r.ok === false) failed(r.unreachable === true ? NWORDS.notSentUnreachable(networkName) : String(r.why ?? ""));
-      else { send.echo = null; send.status = r.pictureNotSent === true ? NET_PICTURE_NOT_SENT : "Waiting"; send.id = r.id; settle(null); }
+      else { send.echo = null; send.status = r.pictureNotSent === true ? (r.pictureWhy === "network" ? NET_PICTURE_REFUSED : NET_PICTURE_NOT_SENT)
+        : r.pictureUnknown === true ? NET_PICTURE_UNKNOWN : "Waiting"; send.id = r.id; settle(null); }
       if (!signal.aborted) await refresh().catch(() => null);
     } catch {
       // Preparation failed before the request: its own words and selected picture are still available.
