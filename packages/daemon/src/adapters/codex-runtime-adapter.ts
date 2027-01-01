@@ -4656,7 +4656,7 @@ function corePluginWait(input: { home: string; version: string; installed: strin
   if (input.homeUnreadable?.length) {
     const one = input.homeUnreadable.length === 1;
     parts.push(`${input.homeUnreadable.join(", ")} may run in another Codex home and still ${one ? "holds" : "hold"} this install until OpenRig can read ${one ? "its" : "each one's"} home or that Codex exits.`
-      + ` rig seat restart <seat> --keep-conversation reads the home the same way, so it refuses and stops nothing until that home can be read.`);
+      + ` rig seat restart <seat> --keep-conversation --reason "<why>" reads the home the same way, so it refuses and stops nothing until that home can be read.`);
   }
   if (input.unlisted) parts.push("OpenRig's records of its Codex seats couldn't be read, so a seat may be running there.");
   parts.push(`Until it installs, Codex seats there, new ones included, start with ${installed}.`
