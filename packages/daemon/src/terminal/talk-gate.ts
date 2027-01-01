@@ -1,4 +1,5 @@
 import { composerShellMode, findComposerInputLineIndex, readComposerPromptLine } from "../domain/composer-prompts.js";
+import { claudeFrameClose } from "../domain/session-transport.js";
 import type { TerminalInputMessage } from "./TerminalSessionBroker.js";
 
 // Talk: the agent terminal's default. A person types to the agent and it answers. What a terminal can do beyond that is the owner's
@@ -103,16 +104,16 @@ const WRITING_MS = 1500;
  *  draft, a scroll or the seed at open), not the agent writing. */
 const ECHO_MS = 500;
 
-/** clear()'s send through the pane's input queue (TerminalSessionBroker.inputIf), for the viewer `source`, from `mark` (the broker's write
- *  count at the refusal). Each key is written only while no other viewer has written to the pane since the mark, and none did within the
- *  echo window before it (ECHO_MS): a write succeeds before the harness redraws it, so the screen can't say another viewer's edit is there.
- *  Then it checks the input still holds what's being removed, in the key's own queue slot. Another viewer's write ends the cleanup
- *  ("interrupted"): Talk stops rather than clear over their input, and holds nobody's typing. */
+/** clear()'s send through the pane's input queue (TerminalSessionBroker.inputIf), for the viewer `source`, from `mark`: the broker's write
+ *  count when this viewer's refused line began, before its first keystroke. Cleanup's authority is that draft being this viewer's alone:
+ *  each key is written only while no other viewer has written to the pane since the mark, however long ago and whether or not it's drawn
+ *  (a write succeeds before the harness redraws it, so the screen can't say another viewer's edit is there; no timer decides it). Then it
+ *  checks the input still holds what's being removed, in the key's own queue slot. Another viewer's write ends the cleanup ("interrupted"):
+ *  Talk stops rather than clear over their input, and holds nobody's typing. */
 export function brokerCleanupSend(broker: { inputIf(msg: { type: "keys"; keys: string[] }, check: (() => Promise<boolean>) | null, generation?: number, source?: string): Promise<boolean>;
-  foreignWriteSince(source: string, mark: number): boolean; lastForeignWriteAt(source: string): number | null }, source: string, mark: number,
-  generation?: number, now: () => number = Date.now): (keys: string[], stillOurs?: () => Promise<boolean>) => Promise<boolean | "interrupted"> {
-  const markedAt = now();
-  const foreign = () => broker.foreignWriteSince(source, mark) || (() => { const at = broker.lastForeignWriteAt(source); return at !== null && markedAt - at < ECHO_MS; })();
+  foreignWriteSince(source: string, mark: number): boolean }, source: string, mark: number,
+  generation?: number): (keys: string[], stillOurs?: () => Promise<boolean>) => Promise<boolean | "interrupted"> {
+  const foreign = () => broker.foreignWriteSince(source, mark);
   return async (keys, stillOurs) => {
     let interrupted = false;
     const written = await broker.inputIf({ type: "keys", keys }, async () => {
@@ -164,9 +165,9 @@ function menuPick(screen: string | null): string | null {
   for (let i = lines.length - 1; i >= 0; i--) if (/^[❯›](\s|$)/.test(lines[i]!)) { input = i; break; }
   if (input < 0) return null;
   // The menu is under the box, past its closing rule: the rows between the prompt row and that rule are the draft's own lines (a quoted
-  // "❯ /exit" in a draft of several lines is words). No closing rule drawn: no menu is read, and Enter takes the ordinary path.
-  let close = -1;
-  for (let i = input + 1; i < lines.length; i++) if (/^\s*─{8,}\s*$/.test(lines[i]!)) { close = i; break; }
+  // "❯ /exit" in a draft of several lines is words). The closing rule is Core's own reader's: a rule aligned with the prompt row, so a
+  // separator copied into the draft (indented like its continuation rows) isn't it. No closing rule: no menu is read, and Enter goes.
+  const close = claudeFrameClose(lines, input, 0, lines.length);
   if (close < 0) return null;
   for (const l of lines.slice(close + 1, close + 21)) {
     const m = /^\s{2,}❯\s+(\/\S+)/.exec(l);
@@ -208,6 +209,9 @@ export class TalkGate {
   private refusedFromInput = false;
   /** This socket saw an agent in front of the pane: a shell there later means the agent quit (else it's a plain terminal). */
   private sawAgent = false;
+  /** Whether this viewer's line is known empty, nothing held: its next keystroke starts a line (the socket marks the pane's write count
+   *  there, as cleanup's authority). */
+  lineIsEmpty(): boolean { return this.line === "" && !this.held; }
   /** When this viewer's last Ctrl-C passed. */
   private ctrlCAt = 0;
   /** What was last read in front of the pane: a read that fails (tmux stalled under load) keeps it, so a shell in front stays view-only. */

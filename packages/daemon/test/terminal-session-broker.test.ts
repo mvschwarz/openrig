@@ -174,16 +174,28 @@ describe("TerminalSessionBroker", () => {
 
   // Each write is recorded with the viewer it came from, so Talk's cleanup can tell that another viewer wrote to the pane after its mark,
   // whether or not that edit is on the screen yet.
-  it("records who wrote: another viewer's write after a mark, and when one last wrote", async () => {
+  it("records who wrote: another viewer's write after a mark", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));
     const mark = broker.writeMark();
     await broker.input({ type: "text", text: "a" }, undefined, "viewer-a");
     expect(broker.foreignWriteSince("viewer-a", mark)).toBe(false);
-    expect(broker.lastForeignWriteAt("viewer-a")).toBeNull();
     await broker.input({ type: "text", text: "b" }, undefined, "viewer-b");
     expect(broker.foreignWriteSince("viewer-a", mark)).toBe(true);
-    expect(broker.lastForeignWriteAt("viewer-a")).not.toBeNull();
     expect(broker.foreignWriteSince("viewer-b", broker.writeMark())).toBe(false);
+  });
+
+  // The records stay small over a broker's life (writers that come and go), and dropping one never reads as "nobody else wrote".
+  it("keeps a bounded set of writers' records; a mark from before a dropped writer's last write still says another viewer wrote", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));
+    await broker.input({ type: "text", text: "a" }, undefined, "viewer-a");
+    const mark = broker.writeMark();
+    await broker.input({ type: "text", text: "b" }, undefined, "viewer-b");
+    for (let i = 0; i < 40; i++) await broker.input({ type: "text", text: "." }, undefined, `passer-${i}`);
+    expect((broker as unknown as { lastWrite: Map<string, number> }).lastWrite.size).toBeLessThanOrEqual(32);
+    expect(broker.foreignWriteSince("viewer-a", mark)).toBe(true);
+    // A writer that keeps writing keeps its record; a mark after every write says nobody else wrote.
+    await broker.input({ type: "text", text: "c" }, undefined, "viewer-a");
+    expect(broker.foreignWriteSince("viewer-a", broker.writeMark())).toBe(false);
   });
 
   it("test 3b: serializes rapid input before calling tmux (ordering preserved)", async () => {

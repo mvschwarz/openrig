@@ -163,6 +163,13 @@ describe("TalkGate", () => {
       composer: async () => ({ text: "Please explain this example:\n❯ /exit    Exit the CLI", at: 50 }) });
     await inside.admit({ type: "keys", keys: ["Up"] });
     expect(await inside.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+    // A copied rule inside that draft is indented like its continuation rows; the box's closing rule is aligned with its prompt.
+    // The indented one isn't the box's border, so the quoted row under it is still the draft's words, and Enter goes.
+    const separated = ["  ● Done.", "", RULE, "❯ Please explain this example:", `  ${"─".repeat(24)}`, "  ❯ /exit    Exit the CLI", RULE, "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n");
+    const sep = new TalkGate({ foreground: async () => "claude", screen: async () => separated,
+      composer: async () => ({ text: `Please explain this example:\n${"─".repeat(24)}\n❯ /exit    Exit the CLI`, at: 80 }) });
+    await sep.admit({ type: "keys", keys: ["Up"] });
+    expect(await sep.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
     // With the menu open on an ordinary line, Enter passes.
     const ok = new TalkGate({ foreground: async () => "claude", screen: async () => menu.replace("❯ /exit", "❯ /help"), composer: async () => null });
     await ok.admit({ type: "keys", keys: ["Up"] });
@@ -411,12 +418,13 @@ describe("TalkGate", () => {
       expect(c).toEqual({ cleared: false, left: "interrupted", text: "/exit" });
       expect(clearLine(c)).toBe(`Someone else typed into the agent's input while Talk was clearing that line, so Talk stopped: it may still hold "/exit". Clear it (Ctrl-U) before anything else is sent.`);
     });
-    it("another viewer's write just before the refusal, within the echo window: cleanup doesn't start", async () => {
+    it("another viewer's write during the draft, before the refusal, however old: cleanup doesn't start (the mark is the line's start)", async () => {
       const { broker, gate, writes } = rig();
+      const lineStart = broker.writeMark();
       for (const ch of "/exit") await gate.admit({ type: "text", text: ch });
       await broker.input({ type: "text", text: "x" }, undefined, "viewer-b");
       expect(await gate.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit", clear: true });
-      const c = await gate.clear(brokerCleanupSend(broker, "viewer-a", broker.writeMark()), { settleMs: 0 });
+      const c = await gate.clear(brokerCleanupSend(broker, "viewer-a", lineStart), { settleMs: 0 });
       expect(writes).toEqual(["x"]);
       expect(c).toMatchObject({ cleared: false, left: "interrupted" });
     });

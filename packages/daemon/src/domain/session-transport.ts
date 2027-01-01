@@ -704,8 +704,9 @@ const unknown = (unknownReason: string, cursor?: ComposerSnapshot["cursor"]): Co
 const rule = (line: string): boolean => /^[─━═-]{6,}(?: .+ [─━═-]+)?$/.test(line.trim());
 const alignedRuleAt = (line: string, indent: number): boolean => rule(line) && line.length - line.trimStart().length === indent;
 
-/** The first rule aligned with a Claude prompt below its row and above `limit`, or -1: the box's closing rule. */
-function claudeFrameClose(lines: string[], start: number, indent: number, limit: number): number {
+/** The first rule aligned with a Claude prompt below its row and above `limit`, or -1: the box's closing rule. A draft's own rows (a copied
+ *  separator included) carry the continuation indent, so they're never taken for it. */
+export function claudeFrameClose(lines: string[], start: number, indent: number, limit: number): number {
   for (let i = start + 1; i < limit; i++) if (alignedRuleAt(lines[i]!, indent)) return i;
   return -1;
 }

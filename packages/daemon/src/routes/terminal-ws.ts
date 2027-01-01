@@ -242,6 +242,9 @@ export function registerTerminalWs(
       let talk: TalkGate | null = null;
       // This viewer, as the pane's input queue records its writes: Talk's cleanup stops when another viewer writes to the pane.
       const viewerId = randomUUID();
+      // The pane's write count when this viewer's current line began, before its first keystroke: cleanup's authority is that draft being this
+      // viewer's alone since then. null: not known (Full terminal typed past Talk), so any other viewer's write ever ends a cleanup.
+      let lineMark: number | null = null;
       // The seat's delivery lease (SeatDeliveryGuard.exclusive, the one typed deliveries take), when its adapter has a guard for this seat:
       // Talk clears a refused line under it. Set when the socket opens.
       let seatLease: (<T>(fn: () => Promise<T>) => Promise<T>) | null = null;
@@ -273,7 +276,10 @@ export function registerTerminalWs(
           const input: TerminalInputMessage | null = msg.type === "keys" && Array.isArray(msg.keys) ? { type: "keys", keys: (msg.keys as unknown[]).map(String) }
             : msg.type === "text" && typeof msg.text === "string" ? { type: "text", text: msg.text } : null;
           if (input && talk && modeNow() === "talk") {
+            const startsLine = talk.lineIsEmpty();
             const d = await talk.admit(input);
+            // This frame passes and its line was empty: the line begins here, so its mark is the pane's write count before this write.
+            if (d.ok && startsLine) lineMark = target.writeMark();
             outClock.input();
             if (!d.ok) {
               // Refused at Enter: what this viewer typed on that line is in the agent's input, and the next message delivered to the agent
@@ -285,7 +291,7 @@ export function registerTerminalWs(
                 const gate = talk;
                 // From the refusal on, another viewer's write to the pane ends the cleanup (drawn yet or not); each key's own check (the input
                 // still holds the refused line) runs in that key's slot of the pane's input queue.
-                const send = brokerCleanupSend(target, viewerId, target.writeMark(), generation);
+                const send = brokerCleanupSend(target, viewerId, lineMark ?? 0, generation);
                 const clearNow = () => gate.clear(send);
                 const done = await (seatLease ? seatLease(clearNow) : clearNow()).catch(() => ({ cleared: false as const, left: "unread" as const, text: null }));
                 line = `${line} ${clearLine(done)}`;
@@ -298,6 +304,7 @@ export function registerTerminalWs(
             // Full terminal: the input goes to the pane without Talk, so Talk's own record of this viewer's line is stale from here; it reads
             // the screen when Talk resumes (CodeRabbit on #5770).
             talk.bypassed();
+            lineMark = null;
           }
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
             await target.input({ type: "keys", keys: msg.keys as string[] }, generation, viewerId);

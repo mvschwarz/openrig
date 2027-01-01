@@ -170,6 +170,9 @@ export function isSafeHistoryReplay(data: string): boolean {
  * One broker per live tmux session. Owns a single pipe-pane and fans its output
  * out to every attached subscriber.
  */
+/** How many writers' last writes the pane's input queue keeps (Talk's cleanup reads them); an older writer's record is dropped, conservatively. */
+const WRITERS_KEPT = 32;
+
 export class TerminalSessionBroker {
   readonly sessionName: string;
   private readonly tmux: BrokerTmux;
@@ -370,19 +373,17 @@ export class TerminalSessionBroker {
   /** Each write to the pane, counted, with the last one from each writer (`source`, a viewer's socket): Talk's cleanup stops when another
    *  viewer wrote after its mark, drawn yet or not (a write succeeds before the harness redraws it). */
   private writeSeq = 0;
-  private lastWrite = new Map<string, { seq: number; at: number }>();
+  private lastWrite = new Map<string, number>();
+  /** The newest write of any writer whose record was dropped to keep the map small (WRITERS_KEPT): a mark older than it answers "another
+   *  viewer wrote", since that writer can't be told apart any more. */
+  private droppedSeq = 0;
   /** The count of writes so far: a mark for foreignWriteSince. */
   writeMark(): number { return this.writeSeq; }
   /** Whether a writer other than `source` wrote to the pane after `mark` (a write with no source counts as another writer's). */
   foreignWriteSince(source: string, mark: number): boolean {
-    for (const [who, w] of this.lastWrite) if (who !== source && w.seq > mark) return true;
+    if (this.droppedSeq > mark) return true;
+    for (const [who, seq] of this.lastWrite) if (who !== source && seq > mark) return true;
     return false;
-  }
-  /** When a writer other than `source` last wrote to the pane (ms since epoch), or null when none has. */
-  lastForeignWriteAt(source: string): number | null {
-    let at: number | null = null;
-    for (const [who, w] of this.lastWrite) if (who !== source && (at === null || w.at > at)) at = w.at;
-    return at;
   }
 
   /** input(), sent only when `check` still says yes in the input's own queue slot: nothing else queued on this pane is written between the
@@ -410,7 +411,14 @@ export class TerminalSessionBroker {
         if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
         else await write();
         written = true;
-        this.lastWrite.set(source, { seq: ++this.writeSeq, at: Date.now() });
+        this.lastWrite.delete(source);
+        this.lastWrite.set(source, ++this.writeSeq);
+        // Insertion order is write order (a writer's record moves to the end on each write), so the first is the oldest writer.
+        if (this.lastWrite.size > WRITERS_KEPT) {
+          const [oldest, seq] = this.lastWrite.entries().next().value as [string, number];
+          this.lastWrite.delete(oldest);
+          this.droppedSeq = Math.max(this.droppedSeq, seq);
+        }
       } catch (error) {
         if (!this.tmux.isNativeWindows || msg.type !== "text") throw error;
         // The text may be partly in the console, where a queued Enter could run it in the pane's shell.
