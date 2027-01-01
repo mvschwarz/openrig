@@ -1782,9 +1782,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       const scope = typeof r.generation === "string" && r.generation ? JSON.stringify([a.conversation ?? null, r.generation]) : "";
       pictureScope = scope;
     }
+    // An older reader's uncertain page cannot borrow the newest window's record identity, even if it reuses a message object.
+    const uncertainPictures = new Set(older.pages.filter((p) => p.unconfirmed).flatMap((p) => p.messages));
+    for (const m of uncertainPictures) pictureScopes.delete(m);
+    const confirmedPictures = view.filter((m) => !uncertainPictures.has(m));
     if (pictureScope) {
-      for (const m of view) pictureScopes.set(m, pictureScope);
-      const bound = bindPictureRecords(view, pictureSends, pictureScope, pictureBindings);
+      for (const m of confirmedPictures) pictureScopes.set(m, pictureScope);
+      const bound = bindPictureRecords(confirmedPictures, pictureSends, pictureScope, pictureBindings);
       if (JSON.stringify(bound) !== JSON.stringify(pictureBindings)) { pictureBindings = bound; pictureVersion++; drafts.set(picsKey, JSON.stringify(bound)); }
     }
     // Only a read that's at least as long as the last one can have slid (a full window keeps its length); a short or
