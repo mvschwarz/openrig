@@ -88,7 +88,7 @@ describe("S03 policy permissions compatibility", () => {
     for (const choice of [["--clear-denied-mcp-servers", "--denied-mcp-servers", "github"], ["--denied-mcp-servers", "github", "--mode", "floor"]]) {
       const both = await run(...choice);
       expect(both.exit).toBe(1);
-      expect(both.errors.join(" ")).toBe("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --denied-mcp-servers <names...>, --clear-denied-mcp-servers, --codex-permissions <file> or --codex-profile <name>.");
+      expect(both.errors.join(" ")).toBe("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --deny-instead-of-prompting <true|false|inherit>, --denied-mcp-servers <names...>, --clear-denied-mcp-servers, --codex-permissions <file> or --codex-profile <name>.");
     }
     expect(posts).toHaveLength(4);
   });

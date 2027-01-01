@@ -81,7 +81,7 @@ describe("saved denied MCP server names", () => {
     expect((await post({ deniedMcpServers: null, reason: "clear" })).status).toBe(200);
     const both = await post({ deniedMcpServers: names, mode: "auto", reason: "both" });
     expect(both.status).toBe(400);
-    expect(JSON.stringify(await both.json())).toContain("Choose exactly one of mode, rules, autoMode, deniedMcpServers, codexPermissions or codexProfile");
+    expect(JSON.stringify(await both.json())).toContain("Choose exactly one of mode, rules, autoMode, denyInsteadOfPrompting, deniedMcpServers, codexPermissions or codexProfile");
   });
 
   it("T8 carries names through export and import", async () => {
@@ -159,7 +159,7 @@ describe("saved denied MCP server names", () => {
     f.eventBus.subscribe(event => { if (event.type === "node.claude_denied_mcp_servers_changed") seen.push([event, f.db.inTransaction]); });
     expect(await f.update(names, "dev-codex@deny-test")).toMatchObject({ message: "claude_denied_mcp_servers is only supported for claude-code seats." });
     expect(await f.service.setPermissions({ seatRef: "dev-claude@deny-test", actor: "operator@deny-test", reason: "none" } as never))
-      .toMatchObject({ message: "Choose exactly one of mode, rules, auto mode, denied MCP servers, codex permissions or codex profile." });
+      .toMatchObject({ message: "Choose exactly one of mode, rules, auto mode, denyInsteadOfPrompting, denied MCP servers, codex permissions or codex profile." });
     expect(await f.update([" github"])).toMatchObject({ ok: false, code: "permission_selection_refused", message: expect.stringContaining("whitespace") });
     expect(seen).toEqual([]);
     const saved = await f.service.setPermissions({ seatRef: "dev-claude@deny-test", deniedMcpServers: names, actor: " operator@deny-test ", reason: " quieter " } as never);
