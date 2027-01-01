@@ -197,6 +197,10 @@ export function hostReadThrough() {
     // (remote-terminal.ts). Only the upgrade: a plain GET on a terminal path with a remote host stays refused below.
     if (c.req.method === "GET" && /^\/api\/terminal\/[^/]+$/.test(c.req.path)
       && c.req.header("upgrade")?.toLowerCase() === "websocket") return next();
+    // A picture for a registered machine's seat (routes/terminal-ws.ts): its two image handlers forward to that machine's own image route with
+    // this daemon's credential for it, behind this daemon's terminal guard, as the terminal socket above relays. Only these two shapes.
+    if ((c.req.method === "POST" && /^\/api\/terminal\/[^/]+\/image$/.test(c.req.path))
+      || (c.req.method === "GET" && /^\/api\/terminal\/[^/]+\/image\/[^/]+$/.test(c.req.path))) return next();
     const hostParam = c.req.query("host");
     // local / absent host param short-circuits to the existing handler. 51-09
     // incr 2: the daemon's OWN self-host id resolves home too (a distinct

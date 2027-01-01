@@ -1,9 +1,17 @@
 import type { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { decodeImage, uploadsDir, seatUploadsDir, writeImage, IMAGE_MAX_BYTES, PASTED_NAME } from "../terminal/image-paste.js";
+import { OPENRIG_HOME } from "../openrig-compat.js";
+import type Database from "better-sqlite3";
+import { physicalSessionName } from "../domain/session-registry.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { REMOTE_TERMINAL_CLOSE, REMOTE_TERMINAL_OPEN_TIMEOUT_MS, remoteTerminalReach, type RemoteTerminalDeps } from "../domain/hosts/remote-terminal.js";
-import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
+import { loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
+import { remoteRawRequest } from "../domain/hosts/remote-daemon-http.js";
 import { seatNamesFor, TYPING_OFF_LINE, typingOffFor } from "../domain/hosts/typing-off.js";
 import {
   TerminalBrokerRegistry,
@@ -147,6 +155,26 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
   };
 }
 
+/** A local seat's working folder (its node's, as compaction finds it), by its session name or address; null when it isn't known. */
+function seatCwd(db: Database.Database | undefined, sessionName: string): string | null {
+  if (!db) return null;
+  try {
+    const one = (n: string) => (db.prepare("SELECT n.cwd AS cwd FROM sessions s JOIN nodes n ON s.node_id = n.id WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1").get(n) as { cwd: string | null } | undefined)?.cwd ?? null;
+    return one(sessionName) ?? one(physicalSessionName(db, sessionName));
+  } catch { return null; }
+}
+/** How long a paired machine has to save or read a picture. */
+const REMOTE_IMAGE_TIMEOUT_MS = 30_000;
+/** A paired machine reached over http, by its registered id, or why not. */
+function pairedHost(hostId: string): { host: Extract<ReturnType<typeof resolveHost>, { ok: true }>["host"] & { transport: "http" } } | { error: "unknown_host" | "host_unreachable" } {
+  const registry = loadHostRegistry();
+  if (!registry.ok) return { error: "host_unreachable" };
+  const resolved = resolveHost(registry.registry, hostId);
+  if (!resolved.ok) return { error: "unknown_host" };
+  if (resolved.host.transport !== "http") return { error: "host_unreachable" };
+  return { host: resolved.host as never };
+}
+
 /** Terminal bearer authentication; server.ts applies the shared browser boundary before this route. */
 export function terminalAuthMiddleware(opts: { bearerToken: string | null }) {
   return async (c: { req: { header(name: string): string | undefined; query(name: string): string | undefined }; json(data: unknown, status: number): unknown }, next: () => Promise<void>) => {
@@ -191,6 +219,98 @@ export function registerTerminalWs(
     }
     return registry;
   };
+
+  // Image paste (terminal/image-paste.ts): saves in the seat's usable working folder, with the daemon's state folder as fallback. Local
+  // typing uses the same typing guard; delivered only once the path reached the prompt. Images only, 10 MB. A paired machine's seat forwards
+  // to that machine's route with type: false, saving there without typing; a Conversation send carries the returned path.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (app as any).post(
+    "/api/terminal/:sessionName/image",
+    terminalAuth,
+    bodyLimit({ maxSize: Math.ceil(IMAGE_MAX_BYTES / 3) * 4 + 64 * 1024, onError: (c: any) => c.json({ error: "image_too_large" }, 413) }),
+    async (c: any) => {
+      const sessionName = c.req.param("sessionName")!;
+      const tmux = c.get("tmuxAdapter") as TmuxAdapter | undefined;
+      if (!tmux) return c.json({ error: "tmux_unavailable" }, 503);
+      const body = await c.req.json().catch(() => null) as { data?: unknown; type?: unknown } | null;
+      const img = decodeImage(body?.data);
+      if ("error" in img) return c.json({ error: img.error }, img.error === "image_too_large" ? 413 : 400);
+      // A paired machine's seat (?host=<id>): the picture goes to that machine's own image route, with this daemon's credential for it
+      // (as its terminal does), and its answer comes back as it is. Saved there, never typed from here: a paired seat takes type: false only.
+      const hostId = c.req.query("host");
+      if (hostId) {
+        if (body?.type !== false) return c.json({ error: "image_not_delivered", reason: "paired_type_not_supported" }, 409);
+        const host = pairedHost(hostId);
+        if ("error" in host) return c.json({ error: host.error }, host.error === "unknown_host" ? 404 : 409);
+        // That machine's Core must know type: false. A daemon with only the original upload route types the path at its seat's prompt and
+        // ignores type, so ask first: only a Core with the read-back route answers a made-up name with image_not_found.
+        const probe = await remoteRawRequest(host.host, `/api/terminal/${encodeURIComponent(sessionName)}/image/pasted-00000000T000000-none.png`, { timeoutMs: REMOTE_IMAGE_TIMEOUT_MS });
+        let knows = false; try { knows = probe.ok && probe.status === 404 && JSON.parse(probe.bodyText ?? "")?.error === "image_not_found"; } catch { knows = false; }
+        if (!knows) return c.json({ error: "image_route_unsupported", hostId }, probe.ok ? 404 : 502);
+        const r = await remoteRawRequest(host.host, `/api/terminal/${encodeURIComponent(sessionName)}/image`, { method: "POST", body: JSON.stringify({ data: body.data, type: false }),
+          headers: { "content-type": "application/json" }, timeoutMs: REMOTE_IMAGE_TIMEOUT_MS });
+        if (!r.ok) return c.json({ error: "image_not_delivered", reason: `host_${r.kind}` }, 502);
+        // A save there says which machine it reached (host), so a caller can tell it from a home daemon that ignored ?host= and saved here.
+        let out: unknown = null; try { out = JSON.parse(r.bodyText); } catch { out = null; }
+        if (r.status === 200 && out && typeof out === "object" && (out as { saved?: unknown }).saved === true) return c.json({ ...(out as object), host: hostId }, 200);
+        return new Response(r.bodyText, { status: r.status, headers: { "content-type": r.contentType || "application/json" } });
+      }
+      if (!(await tmux.hasSession(sessionName))) return c.json({ error: "session_not_found" }, 404);
+      // In the seat's own working folder (.openrig/uploads), which every runtime that reads its workspace can open; else, said in the answer,
+      // the state folder's uploads/<seat> (a read-only or unknown working folder).
+      const seatDir = seatUploadsDir(seatCwd(c.get("db" as never) as Database.Database | undefined, sessionName));
+      let file: string;
+      try { file = writeImage(seatDir ?? uploadsDir(OPENRIG_HOME, sessionName), img.bytes, img.ext); }
+      catch { return c.json({ error: "image_write_failed" }, 500); }
+      const where = seatDir ? "workspace" : "state";
+      // type: false saves it and answers its path, typing nothing: a Conversation send carries the path in the person's own message.
+      if (body?.type === false) return c.json({ ok: true, saved: true, path: file, where, type: img.type, bytes: img.bytes.length });
+      // The path at the prompt, with a space after it so the person's next words don't run into it; no Enter.
+      const type = async () => {
+        // Spaces escaped as a terminal's own drag-and-drop does, so a state folder with a space still reads as one path.
+        const r = await tmux.sendText(sessionName, `${file.replace(/([\\ ])/g, "\\$1")} `);
+        if (!r.ok) throw Object.assign(new Error(r.message ?? "not typed"), { code: r.code });
+      };
+      try {
+        if (typeof (tmux as any).humanInput === "function") await (tmux as any).humanInput(sessionName, type); else await type();
+      } catch (error) {
+        const code = (error as { code?: unknown })?.code;
+        return c.json({ error: "image_not_delivered", reason: typeof code === "string" ? code : "terminal_input_failed", path: file }, 409);
+      }
+      return c.json({ ok: true, delivered: true, path: file, type: img.type, bytes: img.bytes.length });
+    },
+  );
+
+  // A picture this route saved for a session, read back by name (Studio shows it in the conversation): only a name this route makes, only in
+  // that session's own folder, with the operator's token. Nothing else under the state folder is reachable here.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (app as any).get(
+    "/api/terminal/:sessionName/image/:name",
+    terminalAuth,
+    async (c: any) => {
+      const name = String(c.req.param("name") ?? "");
+      if (!PASTED_NAME.test(name)) return c.json({ error: "image_not_found" }, 404);
+      const hostId = c.req.query("host");
+      if (hostId) {   // a paired machine's seat: read there, the bytes passed through as they came
+        const host = pairedHost(hostId);
+        if ("error" in host) return c.json({ error: "image_not_found" }, 404);
+        const r = await remoteRawRequest(host.host, `/api/terminal/${encodeURIComponent(c.req.param("sessionName")!)}/image/${encodeURIComponent(name)}`, { as: "bytes", timeoutMs: REMOTE_IMAGE_TIMEOUT_MS });
+        if (!r.ok || r.status !== 200 || !/^image\/(png|jpeg|gif|webp)$/.test(r.contentType)) return c.json({ error: "image_not_found" }, 404);
+        return new Response(r.bodyBytes, { status: 200, headers: { "content-type": r.contentType, "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" } });
+      }
+      // The seat's working folder first (where it's saved now), then the state folder's (where it was, or where it falls back to); a real
+      // file only, never through a link.
+      const sessionName = c.req.param("sessionName")!, cwd = seatCwd(c.get("db" as never) as Database.Database | undefined, sessionName);
+      const seatDir = seatUploadsDir(cwd, { create: false });   // only one that resolves inside the working folder, never made here
+      const dirs = [...(seatDir ? [seatDir] : []), uploadsDir(OPENRIG_HOME, sessionName)];
+      let bytes: Buffer | null = null;
+      for (const d of dirs) { try { const f = path.join(d, name); if (fs.lstatSync(f).isFile()) { bytes = fs.readFileSync(f); break; } } catch { /* not here */ } }
+      if (!bytes) return c.json({ error: "image_not_found" }, 404);
+      const ext = name.split(".").pop() as string;
+      const type = ({ png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" } as Record<string, string>)[ext] ?? "application/octet-stream";
+      return new Response(new Uint8Array(bytes), { status: 200, headers: { "content-type": type, "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" } });
+    },
+  );
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (app as any).get(
