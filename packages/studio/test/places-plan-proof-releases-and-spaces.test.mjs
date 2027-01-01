@@ -3,6 +3,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 import {handle} from '../server/places/work.mjs';import {missionShape} from '../server/places/lib/planproof.mjs';import {spacePage} from './browser/work-plan-static.mjs';
 import {_closeStores,_resetAgents} from '../server/places/lib/context.mjs';
+const NOW = new Date(2026, 11, 4, 12); // The file timestamps and rendering clock share a fixture day.
 const dirs=[];test.afterEach(()=>{_closeStores();_resetAgents();for(const d of dirs.splice(0))fs.rmSync(d,{recursive:true,force:true});});
 const yaml=(id,meta='')=>`schema: openrig.mission/v0alpha1\nmetadata:\n  id: ${id}\n${meta}composition:\n  slices:\n    - ref: slices/a/slice.yaml\n`;
 const spec=(id,extra='')=>`---\nid: ${id}\n---\n# Slice ${id}\n${extra}`;
@@ -11,7 +12,7 @@ function fixture(missions){const root=fs.mkdtempSync(path.join(os.tmpdir(),'read
   for(const[m,meta]of Object.entries(missions)){files[`nwx/missions/${m}/mission.yaml`]=yaml(m.toUpperCase(),meta);files[`nwx/missions/${m}/slices/a/SPEC.md`]=spec(`${m}.a`,'## Requirements\n- R1 Keep it.\n  Observable: it stays.\n');}
   if(missions.reliability!==undefined)files['nwx/missions/reliability/mission.yaml']=yaml('RELIABILITY',missions.reliability)+'    - ref: slices/n/slice.yaml\n';
   files['nwx/missions/reliability/incidents.md']='# Incidents\n';files['nwx/missions/reliability/slices/n/SPEC.md']=spec('reliability.n','Notes on Safari uploads.\n');
-  for(const[p,s]of Object.entries(files)){fs.mkdirSync(path.dirname(path.join(root,p)),{recursive:true});fs.writeFileSync(path.join(root,p),s);}
+  for(const[p,s]of Object.entries(files)){fs.mkdirSync(path.dirname(path.join(root,p)),{recursive:true});fs.writeFileSync(path.join(root,p),s);fs.utimesSync(path.join(root,p),NOW,NOW);}
   return{cfg:{daemon:'http://invented',dataDir:path.join(root,'.data'),daemonId:'invented-reader-rel',roots:{work:root}}};}
 async function get(cfg,q,rows=[]){let body;await handle({method:'GET',url:'http://x/api/places/work/plan?'+q},{},{path:'/plan',viewer:{owner:true,entityId:'maya'},cfg,json:(_r,_s,b)=>{body=b;return true;},
   daemon:async p=>{const u=new URL(p,'http://fake');if(u.pathname==='/api/queue/list'){let r=rows;for(const t of u.searchParams.getAll('tag'))r=r.filter(x=>x.tags.includes(t));return{status:200,body:r};}return{status:200,body:[]};}});return body;}
@@ -45,11 +46,14 @@ test('releases in order, a shared order, the unordered group, the proposal dashe
   assert.ok(src.includes('kind: "release"'),'the proposed release asks about itself');assert.equal(by.oldstyle.shape,null);assert.equal(by.odd.shape,'unknown');
   assert.equal(b.missions.find(m=>m.id==='reliability').intent,null);});
 
-test('a space is calm: no stage or proof counts for it, its own files (not slices/), its notes slice card, its items',async()=>{
+test('a space is calm: no stage or proof counts for it, its own files (not slices/), its notes slice card, its items',async(t)=>{
   const{cfg}=fixture({reliability:MISSIONS.reliability});
   const rows=[{qitemId:'qitem-rel-1',summary:'Send the Safari fix to production?',state:'pending',tags:['project:nwx','mission:RELIABILITY'],destinationSession:'human@maya',sourceSession:'ops@nwx',humanIntent:'decision',tsUpdated:'2026-11-16T00:00:00Z'}];
   const b=await get(cfg,'project=nwx&mission=reliability',rows);assert.equal(b.ok,true);
   assert.deepEqual(b.mission.files.map(f=>f.name),['incidents.md','mission.yaml'],'its own folder, without slices/');
+  assert.equal(b.slices.find(s=>s.notes).notes.updated, NOW.toISOString(), "the reader preserves the fixture mtime");
+  // Match the fixture file timestamps, independently of the machine date.
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
   const html=spacePage(b,ctx,{table:(items)=>`<table data-n="${items.length}"></table>`,items:b.items});
   for(const w of ['<span class="lab">Space</span>','Ongoing work: no finish line.','<h3 class="h3s">Lately</h3>','Everything recorded in this space.','<h3 class="h3s">Slices</h3>','<h3 class="h3s">Files</h3>','>incidents.md</a>'])assert.ok(html.includes(w),w);
   assert.match(html,/Notes · updated today/,'the notes slice card');

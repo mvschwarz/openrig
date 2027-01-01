@@ -299,6 +299,33 @@ export function podSeats(run, pod, rig = null) {
   return { pod: want, seats: got.seats, me: me?.identity?.sessionName ?? null, rigId: got.rigId, ...(me?.identity?.rigName ? { myRig: me.identity.rigName } : {}) };
 }
 
+/** The longest wait Node's setTimeout honours (2^31 - 1 ms); a longer one runs after 1 ms. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** The team's seats, read again after a short, jittered wait when a read fails: at the 05:00 reminder every team drafts at once, and a
+ *  seat read that times out then works a minute or two later. The last failure is thrown as before, so the caller still says it
+ *  couldn't read. `delaysMs` is the wait before each retry (3 tries in all by default, about 90 s at most); `sleep` and `random` are
+ *  the test's. */
+export async function podSeatsWithRetries(read, { delaysMs = [20_000, 45_000], sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  random = Math.random } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try { return read(); }
+    catch (e) {
+      if (attempt >= delaysMs.length) throw e;
+      // Jitter: each team waits its own share of the delay (75-125%), so a busy morning's retries don't all land together.
+      // Capped at Node's longest timer: past it, setTimeout waits 1 ms, and the retries would all go at once.
+      await sleep(Math.min(MAX_TIMER_MS, Math.round(delaysMs[attempt] * (0.75 + random() * 0.5))));
+    }
+  }
+}
+
+/** DIGESTS_SEAT_RETRY_DELAYS_MS as waits: comma-separated whole milliseconds, blanks and anything else dropped. Nothing left
+ *  (unset, empty, only spaces or commas) is the default backoff (undefined). */
+export function seatRetryDelaysFrom(value) {
+  const delays = String(value ?? "").split(",").map((t) => t.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n) && n >= 0);
+  return delays.length ? delays : undefined;
+}
+
 /** Every pod of a rig with its seats (in `rig ps` order) and its rig id: Map pod -> { seats, rigId }. The rig: `rig` by name (another rig
  *  on this machine, or one on another machine when run carries --host), else the writer's own. */
 export function podsOf(run, rig = null) {
@@ -1148,7 +1175,10 @@ async function main(argv) {
       const run = runOn(rigRun, host);
       // The team's seats out of reach (its machine, or Core, slow to answer): said plainly, and a temporary failure, so its reminder's
       // writer runs it again shortly, never a stack trace.
-      let p; try { p = podSeats(run, flags.pod, rig); }
+      // DIGESTS_SEAT_RETRY_DELAYS_MS (comma-separated waits) replaces the default backoff: 0,0 in tests, longer on a slow machine.
+      // After the last retry, the last failure's cause is said on the second line.
+      const delaysMs = seatRetryDelaysFrom(process.env.DIGESTS_SEAT_RETRY_DELAYS_MS);
+      let p; try { p = await podSeatsWithRetries(() => podSeats(run, flags.pod, rig), delaysMs ? { delaysMs } : {}); }
       catch (e) {
         console.error(`digests: couldn't read the seats of ${flags.pod ?? "this team"}${rig ? ` in ${rig}` : ""}${host ? ` on ${host}` : ""} just now. Run it again in a minute.`);
         console.error(`digests: why: ${causeOf(e)}`);
@@ -1161,16 +1191,19 @@ async function main(argv) {
       // The post's window: the work since the end of this team's previous daily post (else the last 24 hours), so the 05:00 post
       // leaves nothing between two posts; another post written in the day doesn't cut it short. An explicit --date keeps that owner day.
       const tz = zoneOf(flags, cfg), nowMs = nowOf(), teamId = teamIdOf(other ? { pod: p.pod, rig, host } : { pod: p.pod });
+      // The post's day from the same clock its window ends at, read after the seat read (whose retries can cross midnight).
+      // An explicit --date keeps its day.
+      const postDate = flags.date || dayIn(tz, new Date(nowMs));
       let since = null, others = null;
       if (!flags.date && press && pf.dir) {
-        since = unpostedSince(pf.dir, { team: teamId, now: nowMs, timeZone: tz, records, date }, press).since;
+        since = unpostedSince(pf.dir, { team: teamId, now: nowMs, timeZone: tz, records, date: postDate }, press).since;
         // Other agents' posts in the same window: this post links the ones that matter, so the team's day reads as one.
         const w = postsInWindow(pf.dir, { since, until: nowMs, timeZone: tz }, press);
         others = { posts: w.pieces.filter((x) => x.slug !== teamId).map((x) => brief(x, press)), broken: w.broken };
       }
       // A team on another machine: its Work items, files and workstreams aren't this Studio's, so its lines link only what's outside any
       // Studio (a pull request, a preview); everything else stays words, never a link that opens nothing here or the wrong file.
-      const draft = draftTeam(run, { pod: p.pod === WHOLE_RIG ? String(rig) : p.pod, ...(p.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), date, timeZone: tz, ...(since != null ? { since, until: nowMs } : {}), seats: p.seats, author: p.me, registry: registryOf(folders.data, rule), ...(press && !host ? { places: { roots: cfg.roots } } : {}), ...(host ? { remote: true } : {}) });
+      const draft = draftTeam(run, { pod: p.pod === WHOLE_RIG ? String(rig) : p.pod, ...(p.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), date: postDate, timeZone: tz, ...(since != null ? { since, until: nowMs } : {}), seats: p.seats, author: p.me, registry: registryOf(folders.data, rule), ...(press && !host ? { places: { roots: cfg.roots } } : {}), ...(host ? { remote: true } : {}) });
       // The pod's label is read from this machine's Core: another machine's rig isn't there, so its team goes by its pod and rig.
       const label = host || p.pod === WHOLE_RIG ? teamWords({ pod: p.pod, rig }) : await podLabel(daemonGet, p.rigId, p.pod);
       const waiting = await openNeeds();
