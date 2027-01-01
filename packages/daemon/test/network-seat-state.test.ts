@@ -1,0 +1,41 @@
+import { describe, expect, it } from "vitest";
+import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
+import { connectedSeatFacts } from "../src/domain/network/seat-state.js";
+
+const now = new Date("2027-01-01T01:00:00Z");
+const state = (patch: Partial<ArbitratedSeatState> = {}): ArbitratedSeatState => ({ seatNodeId: "node-a", activity: "working",
+  needsInput: { count: 0, reason: null }, needsInputEvidence: null, usageLimit: null, decidedBy: "self-report", seq: 1,
+  changedAt: now.toISOString(), rungs: [], lastSwap: null, ...patch });
+const facts = (activity: ArbitratedSeatState | null, stopped = false) => connectedSeatFacts({ activity, stopped }, now);
+
+describe("the network's bounded projection of canonical execution state", () => {
+  it("keeps known working/idle and Core's needs-input spelling", () => {
+    expect(facts(state())).toMatchObject({ state: "unknown", activity: "working", prompt: null, usageLimit: null });
+    expect(facts(state({ activity: "idle-at-prompt" }))?.activity).toBe("idle");
+    expect(facts(state({ needsInput: { count: 1, reason: "selection_prompt" },
+      needsInputEvidence: { rung: "self-report", observedAt: now.toISOString() } }))).toMatchObject({ activity: "needs-input", prompt: { reason: "selection_prompt", observedAt: now.toISOString() } });
+  });
+  it("omits missing/unknown evidence rather than clearing a held fact, while confirmed stopped wins", () => {
+    expect(facts(null)).toBeNull();
+    expect(facts(state({ activity: "unknown", decidedBy: null }))).toBeNull();
+    expect(facts(state(), true)).toEqual({ version: 1, observedAt: now.toISOString(), state: "stopped", activity: "unknown", prompt: null, usageLimit: null });
+  });
+  it.each([null, "2027-01-01T00:00:00Z", "2027-01-02T00:00:00Z"])("keeps a held limit with reset %s, without sending its selection menu as a second question", resetsAt => {
+    const usageLimit = { rung: "lifecycle-hooks" as const, observedAt: "2026-12-31T00:00:00Z", resetsAt };
+    const report = facts(state({ activity: "unknown", usageLimit, needsInput: { count: 1, reason: "selection_prompt" },
+      needsInputEvidence: { rung: "needs-input-chrome", observedAt: now.toISOString() } }));
+    expect(report).toMatchObject({ activity: "unknown", prompt: null, usageLimit: { observedAt: "2026-12-31T00:00:00.000Z", resetsAt: resetsAt && new Date(resetsAt).toISOString() } });
+  });
+  it("copies only typed facts, and retains a real permission prompt ahead of a held limit", () => {
+    const input = Object.assign(state({ usageLimit: { rung: "lifecycle-hooks", observedAt: now.toISOString(), resetsAt: null },
+      needsInput: { count: 1, reason: "permission_prompt" }, needsInputEvidence: { rung: "needs-input-chrome", observedAt: now.toISOString() } }),
+    { pane: "private pane", token: "private token", error: "private provider response" });
+    const result = facts(input)!;
+    expect(result.prompt?.reason).toBe("permission_prompt");
+    expect(Object.keys(result).sort()).toEqual(["activity", "observedAt", "prompt", "state", "usageLimit", "version"]);
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+  it("does not turn an unread typed limit into an explicit clear", () => {
+    expect(facts(state({ usageLimit: { rung: "lifecycle-hooks", observedAt: "unread", resetsAt: null } }))).toBeNull();
+  });
+});

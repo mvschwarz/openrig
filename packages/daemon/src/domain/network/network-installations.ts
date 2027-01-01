@@ -9,14 +9,15 @@
 // run one at a time, each reading what it needs inside its turn. One enroll, connect or disconnect spends at most one
 // deadline with the account, waiting for its turn included.
 import type Database from "better-sqlite3";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { cleanHubText, withoutToken } from "./hub-client.js";
-import { NetworkBindingError, readPrivateToken, seatGone, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { NetworkBindingError, readNetworkCredential, readPrivateToken, seatGone, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { hubDeadline } from "./hub-deadline.js";
+import { connectedSeatFacts, SEAT_STATE_REFRESH_MS, type ConnectedSeatObservation, type ConnectedSeatReport } from "./seat-state.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
  *  (the person's renamable name for it). Null until an answer from the account names it. */
@@ -462,7 +463,13 @@ const RUNTIMES_REFUSED_RETRY_MS = 3_600_000;
  *  to; or, with `retryAt`, ones whose send failed (`refused`: the account answered it with a refusal; `unsupported`: the
  *  refusal was bad_names, an account that doesn't take runtimes on their own). Kept in memory, across the stores each
  *  request makes: after a restart, the start's own list (resync) sends them again. */
-const runtimesSent = new Map<string, { account: string; runtimes: string; retryAt?: number; refused?: boolean; unsupported?: boolean }>();
+const runtimesSent = new Map<string, { account: string; runtimes: string; retryAt?: number; refused?: boolean; unsupported?: boolean;
+  seatStates?: string; seatStatesAt?: number; seatStatesUnsupportedUntil?: number }>();
+/** A full participant answer acknowledges runtimes, not optional status support. Keep that separate cache evidence. */
+function seatStateCache(last: ReturnType<typeof runtimesSent.get>, account: string) {
+  return last?.account === account ? { seatStates: last.seatStates, seatStatesAt: last.seatStatesAt,
+    seatStatesUnsupportedUntil: last.seatStatesUnsupportedUntil } : {};
+}
 /** `signal`: the connector's stop (ListStop). Once it's aborted, a wait for the turn ends at once and nothing runs: nothing
  *  was sent, so no answer is lost, and a stop isn't held by another change's time with the account. */
 async function inListTurn<T>(installationId: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -501,6 +508,8 @@ export class NetworkInstallationStore {
       /** The name a person knows this machine by (machine-name.ts), sent with an enroll so the account can show it, and
        *  with each participant list as `hostLabel`, display only. */
       machineName?: () => string | null;
+      /** Existing canonical cached state, without terminal captures. Unread state is omitted, never a clear. */
+      seatState?: (nodeId: string, sessionName: string) => ConnectedSeatObservation | null;
       /** The name the person gave this computer (thisMachineDisplayName), sent with an enroll as `display_name` when there is one. */
       displayName?: () => Promise<string | null>;
       /** Where a binding this store changes on its own (ended, or an answer it couldn't store) is said, beside its record. */
@@ -1265,9 +1274,32 @@ export class NetworkInstallationStore {
     return Object.fromEntries(found.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   }
 
-  /** Sends an enrollment's seat runtimes, and nothing else, when they differ from what the account last accepted from this
+  /** Only already-connected, current-key bindings can report execution facts. This never changes their membership. */
+  private seatStatesFor(bindings: NetworkBindingStore, installation: NetworkInstallation, listed: Listed[]): Record<string, ConnectedSeatReport> {
+    if (!this.opts.seatState) return {};
+    const out: Record<string, ConnectedSeatReport> = {};
+    for (const p of [...listed].sort((a, b) => (a.local ?? "").localeCompare(b.local ?? ""))) {
+      if (!p.local || !p.connection || !p.bindingId || Object.keys(out).length >= 16) continue;
+      const binding = bindings.get(p.bindingId);
+      if (!binding || binding.state !== "active" || binding.awaitingReconnectAt || binding.accountInstallationId !== installation.installationId
+        || binding.participantName !== p.local || binding.connectionId !== p.connection) continue;
+      try {
+        const observation = this.opts.seatState(p.nodeId, p.local);
+        if (!observation || (observation.activity && observation.activity.seatNodeId !== p.nodeId)) continue;
+        const facts = connectedSeatFacts(observation, (this.opts.now ?? (() => new Date()))());
+        if (!facts) continue;
+        const keyHash = createHash("sha256").update(readNetworkCredential(this.home, binding.id, binding.credentialRevision)).digest("hex");
+        out[p.local] = { ...facts, connection: p.connection, keyHash };
+      } catch { /* A missing cache or credential is unknown, never recovery. */ }
+    }
+    return out;
+  }
+
+  /** Sends an enrollment's runtimes and bounded execution metadata on this same refresh, independently of inventory sharing.
+   *  Complete execution observations refresh at most once a minute while unchanged; a changed fact goes on the next round.
+   *  Missing support waits an hour and never falls back to a participant list. Sends runtimes when they differ from this
    *  process: a listed seat's runtime changed (rig seat set-runtime, a provider switch) with no list sent since. Each list
-   *  this store sends carries them already, the start's own list (resync) included. The call carries no participant list,
+   *  this store sends carries its runtimes already, the start's own list (resync) included; execution facts use this optional refresh. The call carries no participant list,
    *  so the account changes no membership and no key for it; nothing here changes either. An enrollment whose list is
    *  changing now is left for the next call: that change carries the runtimes itself. A send that fails waits five minutes
    *  before the same runtimes go again, and throws as the other calls do. A refusal waits an hour before the same runtimes
@@ -1275,17 +1307,16 @@ export class NetworkInstallationStore {
    *  account that doesn't take runtimes on their own, which waits the hour whatever they are. An account is never answered
    *  by sending a list. */
   async refreshRuntimes(bindings: NetworkBindingStore, installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused"> {
-    const due = (current: NetworkInstallation): Record<string, string> | null => {
-      const runtimes = this.runtimesFor(this.listParticipants(bindings, current));
-      const text = JSON.stringify(runtimes);
-      // No seat listed, or none whose runtime is known: nothing for the account to learn.
-      if (text === "{}") return null;
-      const last = runtimesSent.get(current.id);
-      // An account that doesn't take runtimes on their own (it answered bad_names) waits its hour whatever they are now;
-      // any other refusal, or a send that failed, waits only for the same runtimes.
-      if (last && last.account === current.installationId && (last.runtimes === text || last.unsupported === true)
-        && (last.retryAt === undefined || last.retryAt > Date.now())) return null;
-      return runtimes;
+    const due = (current: NetworkInstallation) => {
+      const listed = this.listParticipants(bindings, current), runtimes = this.runtimesFor(listed), seatStates = this.seatStatesFor(bindings, current, listed);
+      const text = JSON.stringify(runtimes), stateText = JSON.stringify(Object.fromEntries(Object.entries(seatStates).map(([local, { observedAt: _at, ...facts }]) => [local, facts])));
+      const cached = runtimesSent.get(current.id), last = cached?.account === current.installationId ? cached : undefined, now = Date.now();
+      if (last && (last.unsupported || (last.runtimes === text && (last.seatStates ?? "{}") === stateText)) && (last.retryAt ?? 0) > now) return null;
+      const retry = last?.retryAt !== undefined && last.retryAt <= now;
+      const runtimeDue = text !== "{}" && (!last || last.runtimes !== text || retry);
+      const stateDue = stateText !== "{}" && (last?.seatStatesUnsupportedUntil ?? 0) <= now
+        && (!last || last.seatStates !== stateText || retry || now - (last.seatStatesAt ?? 0) >= SEAT_STATE_REFRESH_MS);
+      return runtimeDue || stateDue ? { runtimes, text, stateText, ...(stateDue ? { seatStates } : {}) } : null;
     };
     if (!due(installation)) return runtimesSent.has(installation.id) ? "unchanged" : "none";
     if (listTurns.has(installation.id)) return "busy";
@@ -1296,23 +1327,28 @@ export class NetworkInstallationStore {
       // Read again in the turn: an enrollment ended, replaced or already sent meanwhile decides for itself.
       const current = this.get(installation.id);
       if (current.endedAt) return "none";
-      const runtimes = due(current);
-      if (!runtimes) return "unchanged";
-      const text = JSON.stringify(runtimes);
+      const pending = due(current);
+      if (!pending) return "unchanged";
+      const { runtimes, text, stateText, seatStates } = pending;
       const before = runtimesSent.get(current.id);
-      const failed = (refused: boolean, unsupported = false) => runtimesSent.set(current.id, { account: current.installationId, runtimes: text,
+      const failed = (refused: boolean, unsupported = false) => runtimesSent.set(current.id, { ...seatStateCache(before, current.installationId), account: current.installationId, runtimes: text,
+        seatStates: stateText,
         retryAt: Date.now() + (refused ? RUNTIMES_REFUSED_RETRY_MS : RUNTIMES_RETRY_MS), ...(refused ? { refused } : {}), ...(unsupported ? { unsupported } : {}) });
       const key = readPrivateToken(networkInstallationKeyFile(this.home, current.id),
         (file) => `The installation key for ${current.id} isn't at ${file}.`);
       let answer;
       try {
-        answer = await this.call(current.site, "PUT", "/api/connector/identities", key, { instance: this.instance(), runtimes }, until);
+        answer = await this.call(current.site, "PUT", "/api/connector/identities", key, { instance: this.instance(), runtimes, ...(seatStates ? { seatStates } : {}) }, until);
       } catch (error) {
         failed(false);
         throw error;
       }
       if (answer.status === 200) {
-        runtimesSent.set(current.id, { account: current.installationId, runtimes: text });
+        const accepted = !!(answer.body && typeof answer.body === "object" && "seatStates" in answer.body
+          && answer.body.seatStates && typeof answer.body.seatStates === "object" && "accepted" in answer.body.seatStates && answer.body.seatStates.accepted === true);
+        runtimesSent.set(current.id, { ...seatStateCache(before, current.installationId), account: current.installationId, runtimes: text,
+          ...(seatStates ? accepted ? { seatStates: stateText, seatStatesAt: Date.now(), seatStatesUnsupportedUntil: undefined }
+            : { seatStatesUnsupportedUntil: Date.now() + RUNTIMES_REFUSED_RETRY_MS } : {}) });
         return "sent";
       }
       if (answer.status >= 400 && answer.status < 500) {
@@ -1428,7 +1464,7 @@ export class NetworkInstallationStore {
     const held = runtimesSent.get(installation.id);
     const hold = held?.unsupported === true && held.account === installation.installationId
       ? { retryAt: held.retryAt, refused: held.refused, unsupported: true } : {};
-    runtimesSent.set(installation.id, { account: installation.installationId, runtimes: runtimesText, ...hold });
+    runtimesSent.set(installation.id, { ...seatStateCache(held, installation.installationId), account: installation.installationId, runtimes: runtimesText, ...hold });
     return body;
   }
 

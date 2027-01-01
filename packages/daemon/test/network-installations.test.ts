@@ -4,6 +4,8 @@
 // the account answers each entry by the key it was sent with: its address at this machine's id, its connection, a bearer
 // for a newly listed seat, and the network. A connection left out of the list is revoked there.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -72,6 +74,7 @@ class FakeAccount {
   readonly runtimeOnly: Array<Record<string, unknown>> = [];
   /** An account that takes runtimes only with a participant list: a call without one is refused. */
   needsParticipants = false;
+  seatStatesSupported = false;
   /** Another answer to a call without a participant list (a refusal of those runtimes, say), as it comes. */
   runtimesAnswer: { status: number; body: unknown } | null = null;
   /** Another answer to a participant list, as it comes: an account on an earlier hub refusing this version's names, say. */
@@ -132,7 +135,7 @@ class FakeAccount {
         this.runtimeOnly.push(body);
         if (this.runtimesAnswer) return reply(this.runtimesAnswer.status, this.runtimesAnswer.body);
         if (this.needsParticipants) return reply(400, { error: "bad_names" });
-        return reply(200, { runtimes: Object.keys(body.runtimes ?? {}).length });
+        return reply(200, { runtimes: Object.keys(body.runtimes ?? {}).length, ...(this.seatStatesSupported ? { seatStates: { accepted: true, refreshSeconds: 60, staleAfterSeconds: 180 } } : {}) });
       }
       if (this.participantsAnswer) return reply(this.participantsAnswer.status, this.participantsAnswer.body);
       const list = body.participants!;
@@ -1099,4 +1102,124 @@ it("an enrollment replaced with another network: the old binding's disconnect an
   const named = ended.data.network?.network ?? null;
   expect(named === null || named.id === own).toBe(true);
   expect(JSON.stringify(ended.data)).not.toContain("Beta");
+});
+
+
+describe("connected seats' execution metadata", () => {
+  async function prepared() {
+    const nodeId = seat("dev", "a");
+    await enroll(); await connect("dev-a@lab");
+    const bindings = new NetworkBindingStore(db, home); let now = Date.now() + 1000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let activity: ArbitratedSeatState | null = { seatNodeId: nodeId, activity: "unknown", needsInput: { count: 0, reason: null }, needsInputEvidence: null,
+      usageLimit: { rung: "lifecycle-hooks", observedAt: new Date(now - 1000).toISOString(), resetsAt: new Date(now + 3_600_000).toISOString() },
+      decidedBy: "lifecycle-hooks", seq: 1, changedAt: new Date(now).toISOString(), rungs: [], lastSwap: null };
+    let stopped = false, unread = false;
+    const store = new NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => hostId, timeoutMs: 1000, now: () => new Date(now),
+      seatState: () => { if (unread) throw new Error("unread cached state"); return { stopped, activity }; } });
+    const inst = store.setInventorySharing(store.list()[0]!.id, "off"); account.seatStatesSupported = true;
+    return { store, bindings, inst, nodeId, clock, advance: (ms: number) => { now += ms; }, set: (next: Partial<ArbitratedSeatState>) => { activity = { ...activity!, ...next }; },
+      unread: () => { unread = true; }, stop: () => { stopped = true; }, refresh: () => store.refreshRuntimes(bindings, store.list().find(i => i.id === inst.id)!) };
+  }
+  it("publishes only existing connected seats with inventory off, without changing membership or credentials", async () => {
+    const w = await prepared();
+    try {
+      const before = w.bindings.list(), puts = account.puts.length, minted = account.minted;
+      expect(await w.refresh()).toBe("sent");
+      const body = account.runtimeOnly.at(-1)! as { seatStates: Record<string, { keyHash: string; connection: string; usageLimit: unknown }> };
+      const binding = before[0]!;
+      expect(body.seatStates["dev-a@lab"]).toMatchObject({ version: 1, connection: binding.connectionId, activity: "unknown", prompt: null });
+      expect(body.seatStates["dev-a@lab"]!.keyHash).toBe(createHash("sha256").update(readNetworkCredential(home, binding.id, binding.credentialRevision)).digest("hex"));
+      expect(JSON.stringify(body)).not.toContain('"token"');
+      expect(w.store.list().find(i => i.id === w.inst.id)!.inventorySharing).toBe("off");
+      expect(w.bindings.list()).toEqual(before); expect(account.puts.length).toBe(puts); expect(account.minted).toBe(minted);
+      expect(body).not.toHaveProperty("participants");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("coalesces unchanged facts for sixty seconds, sends prompt/clear changes next round and keeps a limit past reset", async () => {
+    const w = await prepared();
+    try {
+      await w.refresh(); const first = account.runtimeOnly.at(-1)!;
+      w.advance(15_000); expect(await w.refresh()).toBe("unchanged");
+      w.advance(45_000); expect(await w.refresh()).toBe("sent");
+      expect((account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"].observedAt).not.toBe((first as any).seatStates["dev-a@lab"].observedAt);
+      w.advance(3_600_000); expect(await w.refresh()).toBe("sent");
+      expect((account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"].usageLimit).not.toBeNull();
+      w.set({ usageLimit: null, activity: "idle-at-prompt" });
+      expect(await w.refresh()).toBe("sent");
+      expect((account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"]).toMatchObject({ activity: "idle", usageLimit: null, prompt: null });
+      w.set({ needsInput: { count: 1, reason: "selection_prompt" }, needsInputEvidence: { rung: "self-report", observedAt: new Date(Date.now()).toISOString() } });
+      expect(await w.refresh()).toBe("sent");
+      expect((account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"]).toMatchObject({ activity: "needs-input", prompt: { reason: "selection_prompt" } });
+    } finally { w.clock.mockRestore(); }
+  });
+  it("does not turn unread/unknown state into a clear, or publish ended or waiting-for-rekey bindings", async () => {
+    const w = await prepared();
+    try {
+      await w.refresh(); const count = account.runtimeOnly.length;
+      w.unread(); w.advance(60_000); expect(await w.refresh()).toBe("unchanged"); expect(account.runtimeOnly.length).toBe(count);
+      w.bindings.disconnect(w.bindings.list()[0]!.id, "test");
+      expect(await w.refresh()).toBe("unchanged"); expect(account.runtimeOnly.length).toBe(count);
+    } finally { w.clock.mockRestore(); }
+  });
+  it("a binding waiting for its owner to reconnect cannot report a fresh state", async () => {
+    const w = await prepared();
+    try {
+      await w.refresh(); const count = account.runtimeOnly.length;
+      w.bindings.awaitReconnect(w.bindings.list()[0]!.id, "test refused credential");
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged");
+      expect(account.runtimeOnly.length).toBe(count);
+    } finally { w.clock.mockRestore(); }
+  });
+  it("an older Cloud acknowledgement suppresses unsupported metadata, still sends changed runtimes, and never sends a participant-list fallback", async () => {
+    const w = await prepared();
+    try {
+      account.seatStatesSupported = false; const puts = account.puts.length;
+      expect(await w.refresh()).toBe("sent");
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged");
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      expect(await w.refresh()).toBe("sent"); expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      w.advance(3_600_000); account.seatStatesSupported = true;
+      expect(await w.refresh()).toBe("sent"); expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates"); expect(account.puts.length).toBe(puts);
+    } finally { w.clock.mockRestore(); }
+  });
+  it("keeps the status capability backoff across an explicit full participant resync", async () => {
+    const w = await prepared();
+    try {
+      account.seatStatesSupported = false;
+      expect(await w.refresh()).toBe("sent"); const count = account.runtimeOnly.length, puts = account.puts.length;
+      expect(await w.store.resync(w.bindings)).toMatchObject({ problems: [] });
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged"); expect(account.runtimeOnly.length).toBe(count);
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      expect(await w.refresh()).toBe("sent"); expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      w.advance(3_600_000); account.seatStatesSupported = true;
+      expect(await w.refresh()).toBe("sent"); expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+      expect(account.puts.length).toBe(puts + 1, "only the explicit resync sent a participant list");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("replaces past unsupported flags when the later send has only a transient failure", async () => {
+    const w = await prepared();
+    try {
+      account.runtimesAnswer = { status: 400, body: { error: "bad_names" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "bad_names" });
+      w.advance(3_600_000); account.runtimesAnswer = { status: 503, body: { error: "unavailable" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "account_unavailable" });
+      w.set({ activity: "working", usageLimit: null }); account.runtimesAnswer = null;
+      expect(await w.refresh()).toBe("sent", "a changed observation retains the existing early retry after a transient failure");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("transient and permanent metadata refusals retain the existing bounded retry without changing a binding", async () => {
+    const w = await prepared();
+    try {
+      const before = w.bindings.list(), puts = account.puts.length;
+      account.runtimesAnswer = { status: 503, body: { error: "unavailable" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "account_unavailable" });
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged");
+      w.advance(240_000); account.runtimesAnswer = null; expect(await w.refresh()).toBe("sent");
+      w.set({ usageLimit: null, activity: "working" }); account.runtimesAnswer = { status: 400, body: { error: "bad_names" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "bad_names" });
+      w.advance(60_000); expect(await w.refresh()).toBe("unchanged");
+      expect(w.bindings.list()).toEqual(before); expect(account.puts.length).toBe(puts);
+    } finally { w.clock.mockRestore(); }
+  });
 });

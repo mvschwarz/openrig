@@ -4070,10 +4070,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
-    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId });
+    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId,
+      seatState: (nodeId, sessionName) => {
+        const stopped = nodeExecutorConfirmedStopped(db, nodeId);
+        return { stopped, activity: stopped ? null : seatActivityService.getSeatStateBySession(sessionName) };
+      } });
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
-      // Each enrollment's seat runtimes, in the same rounds, shared or not: sent again only when they changed.
+      // Each connected seat's runtimes and bounded execution facts, in the same rounds, shared or not. No new poller.
       identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation) },
       // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),
