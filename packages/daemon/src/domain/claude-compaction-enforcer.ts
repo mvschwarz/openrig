@@ -1,4 +1,5 @@
 import type { InputReadDiagnostic } from "./input-read-diagnostic.js";
+import { declaredSeatOf } from "./compaction-instruction-seat.js";
 import { compactEvidenceSince, type CompactTranscriptEvidence } from "./compact-transcript-evidence.js";
 import type { PickupCompaction } from "./queue-pickup.js";
 import type { TerminalActor, TerminalPolicyStore } from "./terminal-policy.js";
@@ -368,24 +369,6 @@ function defaultOpenRigHome(): string {
   return process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig");
 }
 
-/**
- * OPR.0.4.1.09: parse a WELL-FORMED leading frontmatter block for a declared target
- * seat (target_seat / seat / session). Returns null when no well-formed frontmatter
- * exists OR it declares no seat — a generic operator instruction, valid for any seat.
- *
- * rev1-r2 fix (42654c58 blocker): authoritative only inside a leading `---` fence that
- * is BOTH opened AND closed. The body is NEVER scanned. A generic extra with a broken/
- * unclosed `---` fence, or a prose "seat:" line in body text, must default to GENERIC =
- * inject — not be misread as a foreign-seat declaration and silently suppressed in the
- * recovery path. A well-formed frontmatter declaring a DIFFERENT seat still refuses.
- */
-function declaredSeatOf(content: string): string | null {
-  const fm = /^\s*---\s*\n([\s\S]*?)\n---/.exec(content);
-  if (!fm) return null;
-  const m = /^[ \t]*(?:target[_-]?seat|seat|session(?:[_-]?name)?)[ \t]*:[ \t]*["']?([^"'\n#]+?)["']?[ \t]*$/im.exec(fm[1]!);
-  return m ? m[1]!.trim() : null;
-}
-
 function readExtraDeclaredSeat(filePath: string): { exists: boolean; declaredSeat: string | null } {
   try {
     return { exists: true, declaredSeat: declaredSeatOf(fs.readFileSync(filePath, "utf8")) };
@@ -462,6 +445,8 @@ export function buildPostCompactRestorePrompt(input: {
   packetClaim?: RestorePacketClaim | null;
   /** Present only when this attempt includes its audit in the restore request. */
   auditWithRestore?: { instruction: string; mapFolder: string | null };
+  /** What OpenRig refreshed for the seat just before the /compact (seat-freshness), told once the restore is done. */
+  seatFreshness?: string | null;
 }): string {
   const markerPath = path.join(
     input.openrigHome,
@@ -576,6 +561,8 @@ export function buildPostCompactRestorePrompt(input: {
       pieces.push("With no completed restore map, briefly report what you restored, any gaps or live holds, and your next action in your reply. There is no map-based uptake check.");
     }
   }
+  const freshness = input.seatFreshness?.trim();
+  if (freshness) pieces.push(`After the restore, take this in too. Just before this compaction:\n${freshness}`);
   return pieces.join("\n");
 }
 
@@ -869,13 +856,17 @@ interface PreparationAttempt extends PreparationState {
   /** A manual request made with --skip-map: no map is required, so a poll that finds the seat compacted on its own ends it
    *  without waiting for one. */
   skipMap?: true;
+  /** Seat freshness, run once just before the /compact is sent: what to tell the seat (null: nothing, or not run). */
+  seatFreshness?: string | null;
 }
 
 /** What the restore request must carry because the /compact command could not. With --skip-map the attempt
  *  path and marker are kept so the restore can name a map the seat completed anyway, or say none was required.
  *  `compactedOnItsOwn`: the seat compacted on its own before OpenRig wrote /compact, so no command ran and the request
  *  carries the map and instruction whatever the command would have held, and says that no /compact was sent. */
-interface RestoreCarry { mapPath: string | null; compactInstruction: string | null; skipMap?: { mapPath: string; marker: string }; compactedOnItsOwn?: true }
+interface RestoreCarry { mapPath: string | null; compactInstruction: string | null; skipMap?: { mapPath: string; marker: string }; compactedOnItsOwn?: true;
+  /** What OpenRig refreshed for the seat just before this /compact (seat-freshness), for the restore request to tell it. */
+  seatFreshness?: string }
 
 /** #3389: an accepted /compact whose compaction the seat has not reported yet. */
 interface CompactSignalWait {
@@ -1300,7 +1291,8 @@ function readCompactionRecord(file: string): CompactionRecord | null {
       && (r.thresholdNoticeReportedAt === undefined || isRecordedTime(r.thresholdNoticeReportedAt))
       && (carry === undefined || (typeof carry === "object" && carry !== null && textOrNull(carry.mapPath) && textOrNull(carry.compactInstruction)
         && (carry.skipMap === undefined || (text(carry.skipMap?.mapPath) && text(carry.skipMap?.marker)))
-        && (carry.compactedOnItsOwn === undefined || carry.compactedOnItsOwn === true)));
+        && (carry.compactedOnItsOwn === undefined || carry.compactedOnItsOwn === true)
+        && (carry.seatFreshness === undefined || text(carry.seatFreshness))));
     return valid ? r : null;
   } catch { return null; }
 }
@@ -1411,6 +1403,11 @@ export class ClaudeCompactionEnforcer {
     postRestoreUsedPercentage: number;
     saturationBoundPercentage: number;
   }) => Promise<void> | void;
+  /** Just before /compact: refresh OpenRig's unedited blocks in the seat's guidance file, so the compacted conversation
+   *  reloads the current text, and return what to tell the seat in its restore request (null: nothing). Never throws. */
+  private readonly seatFreshnessBeforeCompact?: (seat: { sessionName: string; nodeId?: string; cwd?: string | null }) => string | null;
+  /** The restore request carrying that text reached the seat, so its lines are told. Never throws. */
+  private readonly seatFreshnessDelivered?: (seat: { sessionName: string; nodeId?: string }, text: string) => void;
 
   private readonly onPreparationFailure?: (failure: PreparationFailure) => Promise<void | PreparationNoticeUnaddressed>;
   private readonly onHeldNoticesRecheck?: (sessionName: string) => Promise<void> | void;
@@ -1474,8 +1471,12 @@ export class ClaudeCompactionEnforcer {
         postRestoreUsedPercentage: number;
         saturationBoundPercentage: number;
       }) => Promise<void> | void;
+      seatFreshnessBeforeCompact?: (seat: { sessionName: string; nodeId?: string; cwd?: string | null }) => string | null;
+      seatFreshnessDelivered?: (seat: { sessionName: string; nodeId?: string }, text: string) => void;
     },
   ) {
+    this.seatFreshnessBeforeCompact = opts?.seatFreshnessBeforeCompact;
+    this.seatFreshnessDelivered = opts?.seatFreshnessDelivered;
     this.onRestoreDeliveryFailure = opts?.onRestoreDeliveryFailure;
     this.onRestoreDeliveryComplete = opts?.onRestoreDeliveryComplete;
     this.onRestoreUptakeUnknown = opts?.onRestoreUptakeUnknown;
@@ -2264,6 +2265,7 @@ export class ClaudeCompactionEnforcer {
           packetClaim,
           ...(withRestore ? { auditWithRestore: { instruction: policy.postRestoreAuditInstruction,
             mapFolder: mapPath ? path.dirname(mapPath) : null } } : {}),
+          seatFreshness: this.restoreCarry.get(input.sessionName)?.seatFreshness ?? null,
         }),
         sendOpts,
       );
@@ -2289,6 +2291,14 @@ export class ClaudeCompactionEnforcer {
       this.pendingPostCompactRestore.set(input.sessionName, "compliance_prompt");
       this.pendingStageSince.set(input.sessionName, compliancePendingSince);
       this.persistStage(input.sessionName, "compliance_prompt", undefined, unconfirmed ?? this.overUnreadableDelivery("restore_prompt", restore), compliancePendingSince);
+      // The seat now holds the restore request: what it told about seat freshness is told.
+      const toldFreshness = this.restoreCarry.get(input.sessionName)?.seatFreshness;
+      if (toldFreshness && !unconfirmed) {
+        try {
+          const nodeId = input.nodeId ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.nodeId;
+          this.seatFreshnessDelivered?.({ sessionName: input.sessionName, ...(nodeId ? { nodeId } : {}) }, toldFreshness);
+        } catch { /* the lines stay pending: a later compaction tells them again */ }
+      }
       this.restoreCarry.delete(input.sessionName);
       return { triggered: true };
     }
@@ -3072,12 +3082,24 @@ export class ClaudeCompactionEnforcer {
       if (compactedOnItsOwn) throw new DeliveryGuardError("seat_compacted_on_its_own", "The seat compacted on its own after this attempt began; /compact was not submitted.");
     };
     const composed = composeManagedCompactCommand({ compactInstruction: attempt.compactInstruction, mapPath: skipMap ? null : attempt.mapPath });
+    // Seat freshness, once per attempt and before anything is sent: OpenRig's unedited blocks in the seat's guidance file are
+    // refreshed now, so the compacted conversation reloads today's text, and the restore request says what changed. The
+    // lines are told only once that request is delivered (seatFreshnessDelivered); an attempt that never sends /compact
+    // leaves them for the next one. It never stops or delays the /compact.
+    if (attempt.seatFreshness === undefined) {
+      try {
+        const nodeId = input.nodeId ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.nodeId;
+        attempt.seatFreshness = this.seatFreshnessBeforeCompact?.({ sessionName: input.sessionName, ...(nodeId ? { nodeId } : {}), cwd: input.cwd }) ?? null;
+      } catch { attempt.seatFreshness = null; }
+    }
+    const seatFreshness = attempt.seatFreshness ?? undefined;
     // Whatever the command could not carry, the restore request carries instead. An explicitly
     // selected preparation root also keeps its exact map in that request, even when the command fit it.
-    const carry: RestoreCarry | undefined = skipMap || attempt.preparationRoot !== null || !composed.mapPathInCommand || !composed.instructionInCommand ? {
+    const carry: RestoreCarry | undefined = skipMap || attempt.preparationRoot !== null || !composed.mapPathInCommand || !composed.instructionInCommand || seatFreshness ? {
       mapPath: !skipMap && (attempt.preparationRoot !== null || !composed.mapPathInCommand) ? attempt.mapPath : null,
       compactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
       ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}),
+      ...(seatFreshness ? { seatFreshness } : {}),
     } : undefined;
     const operatorInitiated = this.manualCompactionState.get(input.sessionName)?.operatorInitiated;
     let marked = false, pasted = false;
@@ -3722,12 +3744,14 @@ export class ClaudeCompactionEnforcer {
   /** #5084: the seat compacted on its own after the attempt began, before OpenRig wrote /compact. None is sent, and the
    *  restore steps it would have brought are owed from the seat's report, as when compactSignalGate releases them: the first
    *  step waits for an idle pane, not for a report. No command ran, so the request carries the map and a non-empty
-   *  instruction whatever composeManagedCompactCommand would have fitted into it, and says that no /compact was sent. */
+   *  instruction whatever composeManagedCompactCommand would have fitted into it, and says that no /compact was sent. What
+   *  this attempt's seat freshness already refreshed travels too, told once the request is delivered, as after a /compact. */
   private oweRestoreAfterOwnCompaction(session: string, attempt: PreparationAttempt, signal: CompactSignal, skipMap: boolean,
     operatorInitiated: boolean | undefined): void {
     const carry: RestoreCarry = { mapPath: skipMap ? null : attempt.mapPath,
       compactInstruction: attempt.compactInstruction.trim() ? attempt.compactInstruction : null,
-      ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}), compactedOnItsOwn: true };
+      ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}), compactedOnItsOwn: true,
+      ...(attempt.seatFreshness ? { seatFreshness: attempt.seatFreshness } : {}) };
     this.owePostCompactRestore(session, attempt, carry);
     // An older attempt's late-report watch would take this same report for its own: this restore is the one it owes, as the
     // restore after a later /compact is. Its --state receipt goes with it, as when its own late report restores it.

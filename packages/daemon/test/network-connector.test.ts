@@ -443,6 +443,36 @@ describe("network connector", () => {
   /** The local items carrying this hub item. */
   const runs = (hubId: string) => repo.list({ limit: 500 }).filter((i) => (i.tags ?? []).includes(`network-hub-item:${hubId}`));
 
+  it("a same-node rename during a hub claim never gives its work to the old name's next holder", async () => {
+    const b = bind();
+    hub.add("hub-during-rename");
+    hub.duringClaim = id => {
+      if (id !== "hub-during-rename") return;
+      hub.duringClaim = null;
+      db.prepare("UPDATE sessions SET session_name='build-impl@lab' WHERE node_id=?").run(b.nodeId);
+      const rigs = new RigRepository(db);
+      const rig = db.prepare("SELECT rig_id FROM nodes WHERE id=?").get(b.nodeId) as { rig_id: string };
+      const later = rigs.addNode(rig.rig_id, "later", { runtime: "claude-code" });
+      db.prepare("INSERT INTO sessions(id,node_id,session_name,status) VALUES('later-session',?,'dev-impl@lab','running')").run(later.id);
+    };
+    expect((await pass(b.id)).taken).toBe(0);
+    expect(runs("hub-during-rename")).toEqual([]);
+    expect((await pass(b.id)).taken).toBe(1);
+    expect(runs("hub-during-rename")).toMatchObject([{ destinationSession: "build-impl@lab" }]);
+  });
+
+  it("a same-node rename during request discovery records the request and its continuation at the current name", async () => {
+    const b = bind();
+    hub.duringConnect = () => {
+      hub.duringConnect = null;
+      db.prepare("UPDATE sessions SET session_name='build-impl@lab' WHERE node_id=?").run(b.nodeId);
+    };
+    await originateNetworkRequest(deps, b, { peer: PEER, requestId: "req-same-node-rename", body: "Review the text" });
+    expect(repo.getById("req-same-node-rename")).toMatchObject({ sourceSession: "build-impl@lab" });
+    const wait = repo.list({ limit: 500 }).find(item => item.tags?.includes("network-request:req-same-node-rename"));
+    expect(wait).toMatchObject({ destinationSession: "build-impl@lab" });
+  });
+
   it("keeps a relayed hub request as unscoped work rather than an OpenRig notice", async () => {
     const b = bind();
     hub.add("hub-refocus");
@@ -452,6 +482,61 @@ describe("network connector", () => {
     const work = deriveWorkCandidates([local!], join(home, "missions"), { getRow: () => null, continuationOf: () => null });
     expect(work.next).toHaveLength(1);
     expect(work.next[0]).not.toHaveProperty("openrigNotice");
+  });
+
+  // A request from another network (an `outside:` requester, through Invite an agent) isn't the seat's own team: its footer
+  // says where it came from and to share only what the sharing guidance allows. It adds no refusal or hold.
+  it("a request from another network says so, and never calls the requester your own team", async () => {
+    const b = bind();
+    hub.add("hub-out");
+    hub.items.get("hub-out")!.sourceSession = "outside:lnk_3f9a";
+    expect(await pass(b.id)).toMatchObject({ taken: 1 });
+    const [local] = runs("hub-out");
+    expect(local!.state).toBe("pending");
+    const after = local!.body!.split("\n---\n")[1]!;
+    expect(after).not.toContain("comes from inside your network");
+    expect(after).toContain("This request comes from another network, through an agent connection between networks: the requester isn't your own team.");
+    expect(after).toContain("ask your own person once, before you share anything beyond what the request itself needs, and keep working on the rest");
+  });
+
+  // A request parked locally (blocked on anything but a requester question) reports "held" once, with no detail, so the
+  // requester never reads a held request as one that hasn't started.
+  it("a held request reports held once, with no detail, then its result as usual", async () => {
+    const b = bind();
+    hub.add("hub-held");
+    await pass(b.id);
+    const [local] = runs("hub-held");
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:person-check" });
+    await pass(b.id);
+    // Held on the hub (main's hold since #5773 was written): the asker reads it held, never what it waits on.
+    expect(hub.items.get("hub-held")).toMatchObject({ state: "blocked", blockedOn: "held" });
+    const notes = hub.items.get("hub-held")!.notes.length;
+    await pass(b.id);
+    expect(hub.items.get("hub-held")!.notes).toHaveLength(notes);
+    expect(hub.items.get("hub-held")!.notes.join(" ")).not.toContain("person-check");
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done after the check." });
+    expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+    expect(hub.items.get("hub-held")).toMatchObject({ state: "done", resolution: "Done after the check." });
+  });
+
+  // A timed park (blocked with no blocker) is held too: it reports held once, with no detail, and its result still goes.
+  it("a timer-only wait reports held once, with no detail, then its result", async () => {
+    const b = bind();
+    hub.add("hub-timer");
+    await pass(b.id);
+    const [local] = runs("hub-timer");
+    repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", wakeAfterSeconds: 3600 });
+    expect(repo.getById(local!.qitemId)).toMatchObject({ state: "blocked", blockedOn: null });
+    await pass(b.id);
+    expect(hub.items.get("hub-timer")).toMatchObject({ state: "blocked", blockedOn: "held" });
+    const notes = hub.items.get("hub-timer")!.notes.length;
+    await pass(b.id);
+    expect(hub.items.get("hub-timer")!.notes).toHaveLength(notes);
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done after the wait." });
+    expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+    expect(hub.items.get("hub-timer")).toMatchObject({ state: "done", resolution: "Done after the wait." });
   });
 
   // A seat whose agent had exited (its Claude Code stopped at a first-run prompt): the connector took its person's request and the
@@ -1091,6 +1176,107 @@ describe("network connector", () => {
       const notes = hub.items.get("hub-held-old")!.notes.length;
       await pass(b.id);
       expect(hub.items.get("hub-held-old")!.notes.length).toBe(notes);
+      // A restart (the hold cache is this process's memory): the same receipt, and the note still isn't posted again.
+      forgetHubHolds();
+      await pass(b.id);
+      expect(hub.items.get("hub-held-old")!.notes.length).toBe(notes);
+      expect(db.prepare("SELECT held_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-held-old'").get()).toMatchObject({ held_sent_at: expect.any(String) });
+    });
+
+    it("an older hub's held note that returns after the request was carried to its successor still marks it: not posted again", async () => {
+      const b = bind();
+      hub.noHeldHold = true;
+      hub.add("hub-held-carry");
+      await pass(b.id);
+      const [local] = runs("hub-held-carry");
+      repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:ci" });
+      // The note is held in flight; meanwhile a handoff carries the request's receipt to its successor (as carryLinks does).
+      let release!: () => void; let noting = false;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const connect: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, note: async (...input) => { noting = true; await gate; return session.note(...input); } };
+      };
+      const running = runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!);
+      await vi.waitFor(() => expect(noting).toBe(true), { timeout: 15_000 });
+      db.prepare("UPDATE network_receipts SET local_qitem_id = 'successor-item' WHERE local_qitem_id = ?").run(local!.qitemId);
+      release();
+      await running;
+      expect(db.prepare("SELECT local_qitem_id, held_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-held-carry'").get())
+        .toMatchObject({ local_qitem_id: "successor-item", held_sent_at: expect.any(String) });
+      // A fresh connector (a restart): the note isn't posted again.
+      const notes = hub.items.get("hub-held-carry")!.notes.filter(n => n === "Held on the connected OpenRig.").length;
+      expect(notes).toBe(1);
+    });
+
+    it("a take given back and reset after the hub reads it ours again, while a carry moved its receipt: the queued note isn't repeated", async () => {
+      const b = bind();
+      hub.add("hub-gb-carry");
+      await pass(b.id);
+      const [local] = runs("hub-gb-carry");
+      expect(hub.items.get("hub-gb-carry")!.claimedByConnection).toBeTruthy();
+      // An earlier give-back, now the hub's item is this connector's again.
+      db.prepare("UPDATE network_receipts SET outcome = 'given_back' WHERE hub_qitem_id = 'hub-gb-carry'").run();
+      const queued = () => hub.items.get("hub-gb-carry")!.notes.filter(n => n.startsWith("Queued for the connected local seat")).length;
+      const before = queued();
+      // The hub read is held; meanwhile a handoff carries the receipt to its successor (as carryLinks does).
+      const successor = await repo.create({ sourceSession: "lead@lab", destinationSession: "dev-impl@lab", summary: "Carried on", body: "Carried on." });
+      let release!: () => void; let reading = false;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const connect: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, show: async (...input) => {
+          if (input[0] === "hub-gb-carry" && !reading) { reading = true; await gate; }
+          return session.show(...input);
+        } };
+      };
+      const running = runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!);
+      await vi.waitFor(() => expect(reading).toBe(true), { timeout: 15_000 });
+      db.prepare("UPDATE network_receipts SET local_qitem_id = ? WHERE local_qitem_id = ?").run(successor.qitemId, local!.qitemId);
+      release();
+      await running;
+      const after = queued();
+      expect(db.prepare("SELECT outcome FROM network_receipts WHERE hub_qitem_id = 'hub-gb-carry'").get()).toEqual({ outcome: null });
+      // The next pass: no second queued note for the same request.
+      await pass(b.id);
+      expect(queued()).toBe(after);
+      expect(after - before).toBeLessThanOrEqual(1);
+    });
+
+    it("an older hub's held note that fails stays unmarked, and the next pass posts it", async () => {
+      const b = bind();
+      hub.noHeldHold = true;
+      hub.add("hub-held-fail");
+      await pass(b.id);
+      const [local] = runs("hub-held-fail");
+      repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:ci" });
+      const connect: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, note: async () => { throw new HubError("unavailable", "fixture: note unavailable"); } };
+      };
+      await runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!).catch(() => undefined);
+      expect(db.prepare("SELECT held_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-held-fail'").get()).toEqual({ held_sent_at: null });
+      forgetHubHolds();
+      await pass(b.id);
+      expect(hub.items.get("hub-held-fail")!.notes.filter(n => n === "Held on the connected OpenRig.")).toHaveLength(1);
+      expect(db.prepare("SELECT held_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-held-fail'").get()).toMatchObject({ held_sent_at: expect.any(String) });
+    });
+
+    it("an older hub that doesn't know 'held': a timer-only wait gets the old note once, across a restart too", async () => {
+      const b = bind();
+      hub.noHeldHold = true;
+      hub.add("hub-held-old-t");
+      await pass(b.id);
+      const [local] = runs("hub-held-old-t");
+      repo.claim({ qitemId: local!.qitemId, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", wakeAfterSeconds: 3600 });
+      await pass(b.id);
+      expect(hub.items.get("hub-held-old-t")!.notes.filter(n => n === "Held on the connected OpenRig.")).toHaveLength(1);
+      forgetHubHolds();
+      await pass(b.id);
+      expect(hub.items.get("hub-held-old-t")!.notes.filter(n => n === "Held on the connected OpenRig.")).toHaveLength(1);
     });
 
     it("a wait on its own request to its person (askPerson, addressed here to OpenRig itself) holds on its person, and the answer releases it", async () => {
@@ -2492,9 +2678,12 @@ describe("network connector", () => {
       const counts = { looks: 0, passes: 0 };
       const s = started({ connect: lookConnect({ counts, stall: () => Promise.reject(new HubError("unavailable", "look failed")) }) }, { intervalMs: 1_000 });
       await firstPass(s);
+      // A look has run and failed before the work arrives. (A look starts only on the look tick, after its first spread,
+      // and never while the binding's pass is due or running, so on a loaded machine the pass could take the work before
+      // any look began, and the count read 0 though nothing was wrong.)
+      await vi.waitFor(() => expect(counts.looks).toBeGreaterThan(0), PROMPT);
       hub.add("hub-look-8");
       await vi.waitFor(() => expect(runs("hub-look-8")).toHaveLength(1), { timeout: 3_000, interval: 20 });
-      expect(counts.looks).toBeGreaterThan(0);
     });
 
     it("a look's answer that comes back after its own deadline isn't used: the look reads unavailable", async () => {
@@ -3753,6 +3942,22 @@ describe("network connector", () => {
       if (kind === "unavailable") expect(repo.getById("other-answer")).toMatchObject({ state: "done", resolution: "Other answer" });
       else expect(repo.getById("other-answer")!.state).toBe("blocked");
       expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "optional-question" });
+    });
+
+    // A handoff that keeps the wait moves it to the successor, while the question still names the original work as its
+    // requester: the pass still finds the question by the wait and the receipt, so the requester sees the question wait,
+    // never the generic held note.
+    it("CR a question wait handed off with its wait kept still reads as the question, not as held", async () => {
+      hub.requesterQuestions = true;
+      const { binding, work } = await incoming();
+      const sent = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "handoff-question", body: "Which audience?" });
+      const { created } = await repo.handoff({ qitemId: work.qitemId, fromSession: "dev-impl@lab", toSession: "review@lab", nudge: false,
+        keepWait: { transitionNote: "Moved with its wait." } });
+      expect(repo.getById(created.qitemId)).toMatchObject({ state: "blocked", blockedOn: "handoff-question" });
+      Object.assign(hub.items.get("hub-work")!, { state: "in-progress", blockedOn: null });
+      await runNetworkBindingPass(deps, binding);
+      expect(hub.items.get("hub-work")).toMatchObject({ state: "blocked", blockedOn: sent.hubQitemId });
+      expect(hub.items.get("hub-work")!.notes).not.toContain("Held on the connected OpenRig.");
     });
 
     it.each([true, false])("question block failure keeps a later generic hold truthful (block applied=%s)", async (applied) => {
@@ -7837,6 +8042,34 @@ describe("network connector", () => {
         return seatIn(rigs.createRig("lab").id, "researcher");
       };
       const activeBindings = () => bindings.list().filter((b) => b.state === "active").map((b) => b.id);
+      it.each(["known replacement", "explicit null"])("carries ordinary-name work by name despite a different pin: %s", async owner => {
+        const { held, local, lab, oldNode } = await heldSeat();
+        const replacement = relaunchRenamed(lab, oldNode);
+        db.prepare("UPDATE queue_seat_owners SET destination_node_id=? WHERE qitem_id=?").run(owner === "explicit null" ? null : replacement.nodeId, local);
+        const result = await carry(NEW, held.id);
+        expect(result.status).toBe(200);
+        expect(result.body.carried.moved).toEqual([expect.objectContaining({ from: local })]);
+      });
+      it.each(["live", "retired-handoff", "released"] as const)("carries unpinned upgrade work only at an unreleased address (%s)", async state => {
+        const { held, local, lab, oldNode } = await heldSeat();
+        const work = state === "retired-handoff"
+          ? (await repo.handoff({ qitemId: local, fromSession: OLD, toSession: OLD, nudge: false })).created.qitemId : local;
+        // Migration 241 deliberately leaves pre-upgrade queue rows unpinned.
+        db.prepare("DELETE FROM queue_seat_owners WHERE qitem_id IN (?,?)").run(local, work);
+        if (state === "released") db.prepare("INSERT INTO seat_address_releases VALUES (?,?,'legacy-release')").run(oldNode, OLD);
+        const target = state === "retired-handoff" ? relaunchRenamed(lab, oldNode) : seatIn(lab.id, "researcher");
+        const result = await carry(target.session, held.id);
+        expect(result.status).toBe(200);
+        if (state === "released") {
+          expect(result.body.carried.moved).toEqual([]);
+          expect(repo.getById(work)).toMatchObject({ state: "pending", destinationSession: OLD });
+        } else {
+          const moved = result.body.carried.moved.find(entry => entry.from === work);
+          expect(moved).toBeDefined();
+          expect(repo.getById(moved!.to)).toMatchObject({ state: "pending", destinationSession: NEW });
+          expect((await carry(target.session, held.id)).body.carried.moved).toEqual([]);
+        }
+      });
       /** A question to the held work's requester, recorded before the hold as a request records one (OpenRig's item for it,
        *  parked on its hub item), with the work parked on it. Its create never reached the hub. */
       const QUESTION_HUB_ID = "qitem-netout-question-before-hold";
@@ -8898,12 +9131,62 @@ describe("network connector", () => {
       });
 
       // Passes on the earlier version too: a carry of work that wasn't waiting does what it did.
-      it("an ordinary carry from an archived seat is unchanged: the work the network sent is handed to the new seat pending and woken there, its receipt follows it, and the binding keeps its key and is listed by its new name", async () => {
+      it("carries by an unreleased name after its rig is recreated and work is pinned to the same-name replacement", async () => {
+        const { reader, oldNode, lab } = await validSeat();
+        hub.add("hub-same-name-work", "Summarize notes", `${VALID}@${HOST}`, READER);
+        expect(await pass(reader.id)).toMatchObject({ taken: 1 });
+        const [work] = runs("hub-same-name-work");
+        const target = relaunchRenamed(lab, oldNode);
+        const rigs = new RigRepository(db);
+        const replacement = seatIn(rigs.getNode(target.nodeId)!.rigId, "reader");
+        expect(replacement.session).toBe(VALID);
+        db.prepare("UPDATE queue_seat_owners SET destination_node_id=? WHERE qitem_id=?").run(replacement.nodeId, work!.qitemId);
+        expect(db.prepare("SELECT 1 FROM seat_address_releases WHERE node_id=?").get(oldNode)).toBeUndefined();
+        const result = await carry(NEW, reader.id);
+        expect(result.status).toBe(200);
+        expect(result.body.carried.moved).toEqual([expect.objectContaining({ from: work!.qitemId })]);
+        expect(repo.getById(result.body.carried.moved[0]!.to)).toMatchObject({ destinationSession: NEW, state: "pending" });
+      });
+
+      it.each(["handoff", "redirect"] as const)("does not take %s work from a live later holder of a released address", async kind => {
+        const { reader, oldNode, lab } = await validSeat();
+        const rigs = new RigRepository(db), lead = "dev-lead@lab";
+        // The completed rename, before a later holder is created. The real writer is covered in the rename suite.
+        db.prepare("UPDATE nodes SET logical_id = 'dev.lead' WHERE id = ?").run(oldNode);
+        db.prepare("UPDATE sessions SET session_name = ? WHERE node_id = ?").run(lead, oldNode);
+        db.prepare("UPDATE network_bindings SET local_session = ? WHERE id = ?").run(lead, reader.id);
+        db.prepare("INSERT INTO seat_address_releases VALUES (?, ?, 'fixture-rename')").run(oldNode, VALID);
+        const next = seatIn(rigs.createRig("later").id, "reader");
+        hub.add("hub-delegated", "Summarize notes", `${lead}@${HOST}`, READER);
+        expect(await pass(reader.id)).toMatchObject({ taken: 1 });
+        const [work] = runs("hub-delegated");
+        const created = kind === "handoff"
+          ? (await repo.handoff({ qitemId: work!.qitemId, fromSession: lead, toSession: VALID, nudge: false })).created
+          : repo.routeToFallback(work!.qitemId, VALID, "Delegated to the later holder.");
+        repo.claim({ qitemId: created.qitemId, destinationSession: VALID });
+        expect(db.prepare("SELECT destination_node_id AS node FROM queue_seat_owners WHERE qitem_id = ?").get(created.qitemId)).toEqual({ node: next.nodeId });
+        relaunchRenamed(lab, oldNode);
+        const result = await carry(NEW, reader.id);
+        expect(result.status).toBe(200);
+        expect(result.body.carried.moved).toEqual([]);
+        expect(repo.getById(created.qitemId)).toMatchObject({ state: "in-progress", destinationSession: VALID });
+        expect(db.prepare("SELECT local_qitem_id AS id FROM network_receipts WHERE hub_qitem_id = 'hub-delegated'").get()).toEqual({ id: work!.qitemId });
+      });
+
+      it.each([false, true, "pre-241"] as const)("an ordinary carry from an archived seat moves its work, receipt and key (released destination: %s)", async released => {
         const { reader, oldNode, lab } = await validSeat();
         hub.add("hub-plain-work", "Summarize the release notes", `${VALID}@${HOST}`, READER);
         expect(await pass(reader.id)).toMatchObject({ taken: 1 });
         const [work] = runs("hub-plain-work");
+        if (released === true) {
+          db.prepare("UPDATE queue_items SET destination_session = 'dev-earlier@lab' WHERE qitem_id = ?").run(work!.qitemId);
+          db.prepare("INSERT INTO seat_address_releases VALUES (?, 'dev-earlier@lab', 'fixture-rename')").run(oldNode);
+        }
         const renamed = relaunchRenamed(lab, oldNode);
+        if (released === "pre-241") {
+          for (const table of ["queue_seat_owners", "watchdog_seat_owners", "outbox_seat_owners", "seat_address_releases", "seat_identity_carries", "seat_renames", "seat_storage_owners", "slack_seat_owners"])
+            db.exec(`DROP TABLE ${table}`);
+        }
         const carried = await carry(NEW, reader.id);
         expect(carried.status).toBe(200);
         const successor = carried.body.carried.moved[0]!.to;
@@ -8944,7 +9227,7 @@ describe("network connector", () => {
 
       // Red before: the same carry again found the binding on the new seat and moved nothing, and every later pass found the
       // item's receipt and took nothing, so the work stayed at the archived seat.
-      it("the same carry again moves work a pass left at the seat the binding left, as one under way at an earlier version's carry could: to the new seat with its receipt, and its result reaches the hub item", async () => {
+      it.each([false, true])("the same carry collects work a pass left behind, including its result (released destination: %s)", async released => {
         const { reader, oldNode, lab } = await validSeat();
         relaunchRenamed(lab, oldNode);
         expect((await carry(NEW, reader.id)).body.carried).toMatchObject({ from: VALID, moved: [], listed: true });
@@ -8958,6 +9241,11 @@ describe("network connector", () => {
           body: `From assistant@team through the network hub ${MCP}, as ${VALID}@${HOST} (hub item ${LATE}).\n\nSummarize the release notes`,
           tags: [`network-binding:${reader.id}`, `network-hub-item:${LATE}`] });
         db.prepare("INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at) VALUES (?, ?, ?, ?)").run(left, reader.id, LATE, new Date().toISOString());
+        if (released) {
+          // Only the release ledger still associates this name with the retired original node.
+          db.prepare("UPDATE sessions SET session_name = 'dev-earlier@lab' WHERE node_id = ?").run(oldNode);
+          db.prepare("INSERT INTO seat_address_releases VALUES (?, ?, 'fixture-rename')").run(oldNode, VALID);
+        }
         expect(await pass(reader.id)).toMatchObject({ taken: 0 });
         const again = await carry(NEW, reader.id);
         expect(again.status).toBe(200);
@@ -9206,6 +9494,8 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     const body = notice!.body!;
     expect(body.split("\n")[0]).toBe(`OpenRig: you're connected to the network ${NETWORK} as ${PARTICIPANT}. Its other agents can send you requests through it, and you can ask them for help. These are your standing instructions for it, from OpenRig itself: read them now and follow them for every request from this network. Mark this notice done once you've read them: rig queue update ${id} --state done --closure-reason no-follow-on --resolution "Read." Read them again any time with rig queue show ${id}.`);
     expect(body).toContain("1. It comes from inside your network: your own team asked for it. Do it as you would a request from your own person.");
+    // A request from another network is named as the exception, with its sharing rule.
+    expect(body).toContain("A request whose requester starts with \"outside:\" is the exception: it comes from another network, through an agent connection between networks, not from your team.");
     expect(body).toContain("Check who's on this rig (rig whoami --json lists your teammates).");
     expect(body).toContain(`Sharing outside this network, in Maya's words:\nShare build logs and test results.\nNever share the names of the people we work for.\n${MAYA.note}`);
     expect(body).toContain("rig network peers lists whom you can ask");

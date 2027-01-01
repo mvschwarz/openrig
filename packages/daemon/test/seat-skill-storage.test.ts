@@ -217,8 +217,21 @@ describe("a restore keeps a Claude seat's selected skills, and repairs only what
     writeFileSync(join(target, "SKILL.md"), "someone's edit");
     const edited = seatSkillsToKeep([entry("queue-handoff")], paths);
     expect([...edited.keep]).toEqual(["queue-handoff"]);
-    expect(edited.warnings).toEqual([`Restore: kept ${target}: it differs from its source ${source} (an edit is never overwritten)`]);
+    expect(edited.warnings).toEqual([`Restore: kept ${target}: ${join(target, "SKILL.md")} was edited, so it differs from its source ${source} (an edit is never overwritten)`]);
     expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("someone's edit");
+  });
+
+  it("judges a kept copy by OpenRig's record of writing it, not its source: an unedited copy of a changed source is OpenRig's saved copy", () => {
+    const { paths, source, target } = seatWith({ "SKILL.md": "skill" });
+    const entry = { category: "skill", effectiveId: "queue-handoff", absolutePath: source };
+    writeFileSync(join(source, "SKILL.md"), "the source moved on");
+    const kept = seatSkillsToKeep([entry], paths);
+    expect([...kept.keep]).toEqual(["queue-handoff"]);
+    expect(kept.warnings).toEqual([`Restore: kept OpenRig's saved copy ${target}: it is as OpenRig wrote it, and its source ${source} has changed since (a saved skill stays saved: on_restore keep_saved)`]);
+    expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("skill");
+    // A file in the copy that OpenRig never wrote makes it someone's, whatever its source says.
+    writeFileSync(join(target, "mine.md"), "the person's note");
+    expect(seatSkillsToKeep([entry], paths).warnings).toEqual([`Restore: kept ${target}: ${join(target, "mine.md")} is not a file OpenRig wrote, so it differs from its source ${source} (an edit is never overwritten)`]);
   });
 
   it.each(["file", "directory"])("ignores repository metadata on either side when .git is a %s", metadata => {
@@ -335,7 +348,7 @@ describe("rig down removes only what OpenRig wrote into a seat's storage, and ke
     expect(hasSeatSkillRecords(paths)).toBe(true);
   });
 
-  it("keeps a recorded copy its source no longer has, so a restore brings back the copy the seat had", () => {
+  it("keeps a recorded copy its source no longer has, so a restore brings back the copy the seat had, and reports it as OpenRig's, not an edit", () => {
     const { paths, src, write } = seat();
     write("review-pr/SKILL.md", "v1");
     write("queue-handoff/SKILL.md", "handoff");
@@ -345,7 +358,8 @@ describe("rig down removes only what OpenRig wrote into a seat's storage, and ke
     rmSync(join(src, "queue-handoff"), { recursive: true }); // and this source is gone
     const down = cleanSeatSkills(paths);
     expect(down.removed).toEqual([]);
-    expect(down.kept.sort()).toEqual([copy, orphan].sort());
+    expect(down.kept).toEqual([]);
+    expect(down.keptSaved.sort()).toEqual([copy, orphan].sort());
     expect(readFileSync(copy, "utf8")).toBe("v1");
     // The restore finds each copy as it was: present and matching its record, so neither is missing nor substituted.
     ensureSeatSkillPlugin(paths);
@@ -365,7 +379,7 @@ describe("rig down removes only what OpenRig wrote into a seat's storage, and ke
     cleanSeatSkills(paths);
     expect(rehydrateSeatSkills(paths).restored).toEqual([join(paths.skillsRoot, "queue-handoff/SKILL.md")]);
     ensureSeatSkillPlugin(paths);
-    expect(cleanSeatSkills(paths, { dropRecords: true })).toEqual({ removed: [join(paths.skillsRoot, "queue-handoff/SKILL.md")], kept: [], refused: [] });
+    expect(cleanSeatSkills(paths, { dropRecords: true })).toEqual({ removed: [join(paths.skillsRoot, "queue-handoff/SKILL.md")], kept: [], keptSaved: [], refused: [] });
     // The seat's folder and its rig's go; the folder every seat shares stays.
     expect(existsSync(join(home, "state", "seats", "rig-1"))).toBe(false);
   });

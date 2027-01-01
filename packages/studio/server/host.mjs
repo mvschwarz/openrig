@@ -1003,7 +1003,8 @@ export function leadNetworkOf(r, seats, connections = []) {
 // person sees and the page's links use. Never the flat <slug>@n-<id>.
 export function projectNetworkAgents(list) {
   return (Array.isArray(list) ? list : []).filter((a) => /^[A-Za-z0-9_-]{1,80}$/.test(String(a?.id))).map((a) => ({
-    id: String(a.id), ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
+    id: String(a.id), ...(typeof a.legacyId === "string" && /^[A-Za-z0-9_-]{22}$/.test(a.legacyId) && a.legacyId !== a.id ? { legacyId: a.legacyId } : {}),
+    ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
     // The computer it runs on, as its person named it (the hub's runsOn.machine), never an address or a customer id.
     ...(typeof a.place === "string" && a.place && !/@|\bcus-/.test(a.place) ? { place: a.place.slice(0, 80) } : {}),
     // Its group, when the network names one of the kit's five (kit topology groupOf): a coding project's session sits with the coding agents.
@@ -1411,6 +1412,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // a host built without loadConfig refuses the same way.
   if (cfg.frontDoor !== undefined && cfg.frontDoor !== null && cfg.frontDoor !== "desk") throw new Error(`${NO_SIGNIN} (frontDoor is ${JSON.stringify(cfg.frontDoor)})`);
   const reloadLead = () => reloadConfig();
+  // Paired machines' names and when each last answered, kept in the data folder from the start: Needs you reads them (which machine
+  // isn't connected) before anyone opens Machines, which used to be the first to name the file.
+  if (cfg?.dataDir) machinesPlace.useKeepFile?.(path.join(cfg.dataDir, "machine-names.json"));
   // The door, loaded once before anything is served (loadDoor): a door that can't be loaded stops the host, never a host without it.
   // ctx is the SDK contract's install(ctx): route and upgradeRoute serve an already admitted request here, for a door with a listener
   // of its own. This host composes no SDK surfaces, so surfaces() lists none.
@@ -1560,10 +1564,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const linkForget = (p, b) => p === "/api/hosts/remove" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b)) === JSON.stringify(["id"])
     && typeof b.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(b.id) && b.id !== "local";
   // A linked machine's questions reach Needs you (places/link.mjs feedOn): Core's POST
-  // /api/config/feed.subscriptions.<host id>.enabled, exactly { value: "true" }. Only turning one on, for one host id; never off, never
-  // another key.
+  // /api/config/feed.subscriptions.<host id>.enabled, exactly { value: "true" }, and Forget's turning it off ({ value: "false" }), for one
+  // host id; never another key.
   const linkFeed = (p, b) => /^\/api\/config\/feed\.subscriptions\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.enabled$/.test(p) && !p.includes("..")
-    && !!b && typeof b === "object" && JSON.stringify(b) === JSON.stringify({ value: "true" });
+    && !!b && typeof b === "object" && (JSON.stringify(b) === JSON.stringify({ value: "true" }) || JSON.stringify(b) === JSON.stringify({ value: "false" }));
   // Whether this machine takes links from its network without the extra step (places/link.mjs markedServer/setServer): Core's POST
   // /api/config/pairing.accept_network_tickets, exactly { value: "true" } or { value: "false" }. No other key.
   const linkAccept = (p, b) => p === "/api/config/pairing.accept_network_tickets" && !!b && typeof b === "object"
@@ -2865,13 +2869,23 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // agent at a prompt then counts on a fresh Studio before anyone opens Needs you.
   const RECOVERY_BADGE_MS = 10 * 60_000;
   const RECOVERY_AT_ONCE = 6;   // paired machines' agents read at once for team recovery
-  const recoveryFor = async (viewer, { keptOnly = false, freshen = false } = {}) => {
+  // The machines not connected now (machines.mjs notConnected), or `failed` when that can't be read.
+  const offNow = (/** @type {any} */ failed = new Map()) => { try { return machinesPlace.notConnected?.(daemon) ?? failed; } catch { return failed; } };
+  // A machine whose failed read leaves nothing uncertain: one off (in offNow's answer), or one proven gone from the registry (forgotten here,
+  // or unlisted since: machines.mjs registered), as Needs you's queue read leaves such a machine out (needs.mjs remoteAsks).
+  const leftOut = (/** @type {Map<string, any>} */ off) => {
+    let reg = /** @type {{ has: (id: string) => boolean } | null} */ (null);
+    try { reg = machinesPlace.registered?.(daemon) ?? null; } catch { /* not known: nothing proven gone */ }
+    return (/** @type {string} */ id) => off.has(id) || reg?.has(id) === false;
+  };
+  const EXCUSED = Symbol("excused");   // the ids a conditions read excused as off or gone: kept on its answer, never sent
+  const recoveryRead = async (viewer, { keptOnly = false, freshen = false } = {}) => {
     if (keptOnly) {
       const kept = recoveryKept && now() - recoveryKept.at < RECOVERY_BADGE_MS ? recoveryKept.value : null;
       if (!freshen || (recoveryKept && now() - recoveryKept.at < RECOVERY_MS)) return kept;
       // Past the window the badge answers with the one shared read (needs.mjs waits only RECOVERY_GRACE_MS for it, then takes the kept
       // ones), so it converges after a quiet stretch instead of answering the old count until someone opens Needs you.
-      return recoveryFor(viewer).catch(() => kept);
+      return recoveryRead(viewer).catch(() => kept);
     }
     if (recoveryKept && now() - recoveryKept.at < RECOVERY_MS) return recoveryKept.value;
     return (recoveryFlight ??= (async () => {
@@ -2916,17 +2930,29 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // the list's order, so the cards and their keys come out as before. A failed or slow machine is machineRead(m, null): its unknown keys
       // keep its cards as they were.
       const ms = (list?.machines ?? []).slice(0, 20), reads = new Array(ms.length);
+      // A machine that isn't connected (never connected, or not heard from for a day: machines.mjs notConnected) is said in Needs you as
+      // off, and its questions show once it's back: its failed read keeps its cards as they were (its unknown keys) but doesn't make the
+      // read unread. The same holds for one forgotten meanwhile (leftOut). One that answered lately and fails now still makes it unread, and
+      // so does one that answers its agents read now (it's heard from: machines.mjs agents) while a rig of it couldn't be read.
       let next = 0;
       await Promise.all(Array.from({ length: Math.min(RECOVERY_AT_ONCE, ms.length) }, async () => {
         for (;;) { const at = next++; if (at >= ms.length) return; reads[at] = await Promise.resolve(machinesPlace.agentsOf?.(daemon, ms[at].id)).catch(() => null); }
       }));
+      // Taken once the reads are done, so a machine heard from while its read was on its way isn't excused as off; the ones excused are kept
+      // with the answer (EXCUSED) and checked again whenever it's handed out (recoveryFor), so a later answer from one makes it unread.
+      const off = offNow(), excused = [], excusable = leftOut(off);
+      // A machine forgotten while its read was on its way (proven gone from the registry now, with no off map) is left out, as Needs you
+      // leaves it out: its read adds no cards, keeps none as they were (no unknown keys), and leaves nothing uncertain. An unreadable
+      // registry proves nothing, so a still-listed or unknown machine's read counts as before.
+      const gone = leftOut(new Map());
       ms.forEach((m, at) => {
+        if (gone(m.id)) return;
         // recovery.mjs machineRead: read now, kept from before (readAt), unreachable (why) or failed, and which cards keep their state.
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
         const lostRigs = reads[at]?.body?.unreadRigs;
-        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) remoteUnread = true;
+        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) { if (excusable(m.id)) excused.push(m.id); else remoteUnread = true; }
       });
       const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
@@ -2940,10 +2966,28 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const rosterUnread = !!body.readFailed || !!body.rosterFailed || (!!body.why && !!cfg.lead);
       const unread = rosterUnread || body.activityUnread || lostRigs.size || workUnread || remoteUnread;
       const value = { ...conditionHistory.note(cards, unknown), ...(unread ? { unread: true, ...((await settling()) ? { settling: true } : {}) } : {}) };
+      if (excused.length) Object.defineProperty(value, EXCUSED, { value: excused });
       recoveryKept = { at: now(), value };
       return value;
     })().finally(() => { recoveryFlight = null; }));
   };
+  // An answer, checked now: a machine its read excused as off that has been heard from since isn't off any more, so its failed read makes the
+  // answer unread (the badge n+), never a sure count; one forgotten since stays left out. When that can't be told, it's unread too. Run on
+  // every answer handed out, fresh or kept, and again by Needs you once the queue's own read (which may hear that machine) is in.
+  // A card's machine, from its id (recovery.mjs conditionsOf: recovery:<kind>:<machine id>:…, "here" for this machine), else none.
+  const cardMachine = (/** @type {any} */ c) => { const m = /^recovery:(?:prompt|signin):([^:]+):/.exec(String(c?.id ?? "")); return m && m[1] !== "here" ? m[1] : null; };
+  const recoveryCheck = (/** @type {any} */ value) => {
+    const ex = value?.[EXCUSED];
+    // A machine forgotten since this answer was read (proven gone from the registry now) is left out at once: its cards go with it.
+    if (Array.isArray(value?.current) && value.current.some(cardMachine)) {
+      const gone = leftOut(new Map()), current = value.current.filter((/** @type {any} */ c) => { const m = cardMachine(c); return !m || !gone(m); });
+      if (current.length < value.current.length) { value = { ...value, current }; if (ex) Object.defineProperty(value, EXCUSED, { value: ex }); }
+    }
+    if (!ex?.length || value.unread === true) return value;
+    const off = offNow(null);
+    return off && ex.every(leftOut(off)) ? value : { ...value, unread: true };
+  };
+  const recoveryFor = async (/** @type {any} */ viewer, /** @type {any} */ o) => recoveryCheck(await recoveryRead(viewer, o));
   const freshenAgent = async (id, rigId, logical) => {
     const r = await daemon(`/api/rigs/${encodeURIComponent(rigId)}/nodes`, 5000);
     const n = r.status === 200 && Array.isArray(r.body) ? r.body.find((x) => x && typeof x === "object" && x.logicalId === logical) : null;
@@ -3858,7 +3902,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const id = /** @type {any} */ (r)?.network?.id;
           return typeof id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) ? id : null;
         };
-        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : pm[1] === "people" ? peopleCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck(), networkChats: () => (typeof net?.chats === "function" ? net.chats() : null) } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
+        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : pm[1] === "people" ? peopleCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck(), networkChats: () => (typeof net?.chats === "function" ? net.chats() : null) } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o), recoveryCheck,
           dismissRecovery: (/** @type {string} */ id, /** @type {string | null} */ by) => { const r = conditionHistory.dismiss(id, by); if (r.ok) recoveryKept = null; return r; } } : {}), ...(pm[1] === "home" ? { pressDue: () => duties.firstDue(), pressMissed: () => duties.missed(), pressOff: () => duties.off(), canTurnOn: cfg.writes === true } : {}), json: (code, obj) => {
           if (pm[1] === "needs" && pm[2] === "/items" && Array.isArray(obj?.items)) {
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
