@@ -122,13 +122,14 @@ function metadataId(text, schema) {
   if (schema === "openrig.project/v0alpha1") {
     const own = text.split(/\r?\n/).filter((l) => /^id:(\s|$)/.test(l));
     if (own.length > 1) return null;
-    const value = own[0]?.slice(3).replace(/(^|\s)#.*$/, "").trim();
+    const scalar = own[0]?.slice(3).replace(/(^|\s)#.*$/, "").trim() ?? "";
+    // YAML tags and anchors before the value are not part of it; `!!str` alone makes the word null a name.
+    const [, props = "", value = ""] = /^((?:(?:!!str|!!null|&[^\s]+)(?:\s+|$))*)(.*)$/.exec(scalar) ?? [];
     // An empty or null value is no id to Core (`id ?? metadata.id`), so metadata's is read below.
-    if (value && !/^(null|Null|NULL|~)$/.test(value)) {
-      // A YAML tag or anchor before the value, and a double-quoted escape, are not part of the id Core reads.
-      let id = value.replace(/^(?:(?:!!str|&[^\s]+)\s+)+/, "");
-      if (/^".*"$/.test(id)) { try { id = JSON.parse(id); } catch { return null; } }
-      else id = id.replace(/^'(.*)'$/, "$1");
+    if (value && !props.includes("!!null") && (props.includes("!!str") || !/^(null|Null|NULL|~)$/.test(value))) {
+      // The numbered escapes of a double-quoted value; any other backslash leaves text that is no id.
+      const id = /^".*"$/.test(value) ? value.slice(1, -1).replace(/\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))/g,
+        (all, x, u, U) => { const code = parseInt(x ?? u ?? U, 16); return code <= 0x10ffff ? String.fromCodePoint(code) : all; }) : value.replace(/^'(.*)'$/, "$1");
       return DIR.test(id) ? id : null;
     }
   }

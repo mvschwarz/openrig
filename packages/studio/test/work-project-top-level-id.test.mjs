@@ -31,3 +31,17 @@ test('an id written with a YAML tag, anchor or escape is read as the value Core 
   for(const id of ['!!str garden','&identity garden','"gar\\u0064en"','&identity !!str "garden"'])
     assert.equal(metadataId(`${head}id: ${id}\nmetadata:\n  id: garden\n`,PROJECT),'garden',id);
 });
+
+test('YAML hex escapes decode, and a tagged or anchored null is still null, as Core reads them',async()=>{
+  const read=(id)=>metadataId(`${head}id: ${id}\nmetadata:\n  id: garden\n`,PROJECT);
+  for(const id of ['"\\x67arden"','"\\U00000067arden"','&identity null','&identity ~','&identity','!!null null'])
+    assert.equal(read(id),'garden',id);
+  assert.equal(read('!!str null'),'null','a tagged string is a name');
+  assert.equal(read('"\\UFFFFFFFF"'),null,'no such character');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'top-level-id-'));dirs.push(root);
+  for(const [folder,id,metadata] of [['one','"\\x73hed"','shed'],['two','&identity null','plot']]){
+    const dir=path.join(root,'projects',folder);fs.mkdirSync(dir,{recursive:true});
+    fs.writeFileSync(path.join(dir,'project.yaml'),`${head}id: ${id}\nmetadata:\n  id: ${metadata}\n`);
+    assert.equal(await projectDirOf({work:root},metadata),dir,id);
+  }
+});
