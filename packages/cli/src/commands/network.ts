@@ -588,6 +588,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .option("--summary <text>", "One-line summary")
     .option("--file <path>", "One file to send with the request: a picture, PDF, text file or sound up to 2 MiB, inside one of this OpenRig's shared roots (rig config get files.allowlist)")
     .option("--requester-of <qitemId>", "Ask the original requester of this seat's imported network work; excludes a peer argument and blocks that work on the question receipt")
+    .option("--human-questions-file <path>", "With --requester-of: JSON array of 1-4 questions, each {id, question, options: [{id, label, recommended?}]} with 2-4 options, shown as buttons when the work is a check's (its question goes to your own person); the hub refuses them on other work")
     .option("--json", "Print JSON")
     .addHelpText("after", `
 From a connected seat:
@@ -647,9 +648,13 @@ For a question about imported work:
 The hub must advertise requesterOf. Otherwise no question or wait is written and
 no name-based fallback is sent. On support, the same work waits on the question
 receipt and resumes on its actual result. A person decision is never inferred.
-With --requester-of, the optional positional argument names the binding only.`)
-    .action(async (first: string | undefined, second: string | undefined, opts: { id: string; bodyFile: string; summary?: string; file?: string; requesterOf?: string; json?: boolean }, command: Command) => {
+With --requester-of, the optional positional argument names the binding only.
+With --human-questions-file, the question carries buttons. The hub takes them
+when the work is a check's, whose question goes to your own person, and
+refuses them on other work.`)
+    .action(async (first: string | undefined, second: string | undefined, opts: { id: string; bodyFile: string; summary?: string; file?: string; requesterOf?: string; humanQuestionsFile?: string; json?: boolean }, command: Command) => {
       const requesterRoute = opts.requesterOf !== undefined;
+      if (!requesterRoute && opts.humanQuestionsFile !== undefined) return command.error("error: --human-questions-file goes only with --requester-of: its buttons are for the person a check's question goes to", { code: "commander.invalidArgument", exitCode: 1 });
       if (requesterRoute && !opts.requesterOf?.trim()) return command.error("error: --requester-of needs a non-empty work id", { code: "commander.invalidArgument", exitCode: 1 });
       if (requesterRoute && second !== undefined) return command.error("error: --requester-of excludes a peer argument", { code: "commander.excessArguments", exitCode: 1 });
       if (!requesterRoute && first === undefined) return missingArgument(command, "peer");
@@ -661,10 +666,18 @@ With --requester-of, the optional positional argument names the binding only.`)
         process.exitCode = 1;
         return;
       }
+      let humanQuestions: unknown;
+      if (opts.humanQuestionsFile !== undefined) {
+        try { humanQuestions = JSON.parse(readFileSync(opts.humanQuestionsFile, "utf8")); } catch (error) {
+          console.error(`Can't read the questions file as JSON: ${(error as Error).message}`);
+          process.exitCode = 1;
+          return;
+        }
+      }
       const daemon = await client();
       if (!daemon) return;
       const res = await daemon.post<Record<string, unknown>>(`/api/network/bindings/${encodeURIComponent(ref)}/requests`,
-        { ...(requesterRoute ? { requesterOf: opts.requesterOf } : { peer }), requestId: opts.id, body, summary: opts.summary,
+        { ...(requesterRoute ? { requesterOf: opts.requesterOf, ...(humanQuestions !== undefined ? { humanQuestions } : {}) } : { peer }), requestId: opts.id, body, summary: opts.summary,
           // The daemon reads the file inside its shared roots, so the path goes as given, made absolute from here.
           ...(opts.file !== undefined ? { file: path.resolve(opts.file) } : {}) },
         { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });

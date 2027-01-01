@@ -463,7 +463,12 @@ function requestPayload(local: QueueItem, receipt: RequestRow): RequestPayload |
   if (sha256(body) !== receipt.body_sha256) return null;
   const lead = `${summaryLead(receipt.peer)}: `;
   const summary = local.summary?.startsWith(lead) ? local.summary.slice(lead.length) : null;
-  if (!askingPerson(receipt)) return { body, summary };
+  if (!askingPerson(receipt)) {
+    // A question to a requester goes with the options it was recorded with, or none (the hub refuses them off a check's work).
+    if (!receipt.requester_hub_qitem_id || receipt.human_questions == null) return { body, summary };
+    const asked = parseHumanQuestions(parsedJson<unknown>(receipt.human_questions));
+    return asked.ok ? { body, summary, ...(asked.questions.length ? { humanQuestions: asked.questions } : {}) } : null;
+  }
   // A request to your person goes with the questions and tags it was recorded with, or not at all (an erased one has neither).
   const recorded = parsedJson<unknown>(receipt.human_questions);
   const questions = recorded === undefined || recorded === null ? { ok: true as const, questions: [] as HumanQuestion[] } : parseHumanQuestions(recorded);
@@ -520,7 +525,7 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: Reques
   // member, pinned the request to that member: it keeps that connection, so its recipient never changes under its id.
   try {
     const route = askingPerson(receipt) ? { askPerson: true as const, humanQuestions: payload.humanQuestions, tags: payload.tags }
-      : receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id }
+      : receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id, ...(payload.humanQuestions ? { humanQuestions: payload.humanQuestions } : {}) }
       : { destination: receipt.peer.startsWith("person:") || (!receipt.peer_connection && hubResolved(receipt.peer)) ? receipt.peer : receipt.peer_connection! };
     const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: payload.body, summary: payload.summary,
       ...(attachments.length ? { attachments } : {}) });
@@ -647,7 +652,7 @@ async function reachOnHub(deps: NetworkRequestDeps, hub: HubSession, bindingId: 
   }
   // A hub that stopped taking questions would drop the choices it doesn't know: a retry of a question to your person sends
   // nothing then, as its first send would have refused.
-  if (askingPerson(receipt) && !await hub.offers("rig_queue_create", "humanQuestions")) {
+  if ((askingPerson(receipt) || (receipt.requester_hub_qitem_id && receipt.human_questions != null)) && !await hub.offers("rig_queue_create", "humanQuestions")) {
     return { kind: "unknown", error: new HubError("unavailable", "This hub no longer takes a question to your person; nothing was sent.") };
   }
   const ready = beforeCreate(deps, bindingId, receipt, live);
@@ -760,10 +765,12 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     throw new NetworkBindingError("invalid_request_route", "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson.");
   }
   // Questions with buttons are for a person to choose from: the hub shows them on the person's Needs you card. An agent
-  // reads a request's body, so they're taken only with a request to your person.
+  // reads a request's body, so they're taken only with a request to your person, or a question to a requester (requesterOf):
+  // the hub takes them when the work is a check's, whose question goes to the asking seat's own person, and refuses them, in
+  // its own words, on any other work.
   let questions: HumanQuestion[] | null = null;
   if (input.humanQuestions !== undefined && input.humanQuestions !== null) {
-    if (!askPerson) throw new NetworkBindingError("invalid_human_questions", "Questions with options go only to your person (askPerson). They're buttons on that person's Needs you. A request to an agent puts its questions in the body. Nothing was recorded.");
+    if (!askPerson && !requesterLocal) throw new NetworkBindingError("invalid_human_questions", "Questions with options go only to a person: with askPerson, your own; with requesterOf, the person a check's question goes to. They're buttons on that person's Needs you. A request to an agent puts its questions in the body. Nothing was recorded.");
     const parsed = parseHumanQuestions(input.humanQuestions);
     if (!parsed.ok) throw new NetworkBindingError("invalid_human_questions", `${parsed.error} Nothing was recorded.`);
     questions = parsed.questions;
@@ -905,6 +912,13 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       try {
         if (!await withHub(deps, binding, token, hub => hub.offers("rig_queue_create", "humanQuestions"))) {
           throw new NetworkBindingError("ask_person_unsupported", "This network's hub doesn't take a question to your person, so nothing was recorded or sent.", 409);
+        }
+      } catch (error) { throw hubRefusal(error); }
+    } else if (requesterLocal && questions) {
+      // A question to a requester with options: an older hub would drop them and ask with no buttons, so it's asked first too.
+      try {
+        if (!await withHub(deps, binding, token, hub => hub.offers("rig_queue_create", "humanQuestions"))) {
+          throw new NetworkBindingError("invalid_human_questions", "This network's hub doesn't take questions with options, so nothing was recorded or sent.", 409);
         }
       } catch (error) { throw hubRefusal(error); }
     }
@@ -1054,7 +1068,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256, created_at, requester_local_qitem_id, requester_hub_qitem_id, human_questions, forward_tags, mirror_of, create_attempted)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`)
         .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, binding.connectionId, peer, peerConnection, hubId, bodySha, now().toISOString(), requesterLocal, requesterHub,
-          askPerson && questions ? JSON.stringify(questions) : null, askPerson ? JSON.stringify(forwardTags) : null, mirrorOf);
+          (askPerson || requesterLocal) && questions ? JSON.stringify(questions) : null, askPerson ? JSON.stringify(forwardTags) : null, mirrorOf);
       if (requesterLocal) {
         const work = deps.queueRepo.getById(requesterLocal);
         if (work && !LOCAL_CLOSED.has(work.state) && work.destinationSession === session && work.blockedOn !== requestId
@@ -1095,6 +1109,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     // the linked work, or an item that work was handed on from. Any other request compares its peer.
     const sameRecipient = existing.requester_local_qitem_id
       ? requesterLocal !== null && handedOnTo(deps.queueRepo, requesterLocal, existing.requester_local_qitem_id)
+        // and with the same questions, as it was recorded with them
+        && (existing.human_questions ?? null) === (questions ? JSON.stringify(questions) : null)
       : requesterLocal === null && existing.peer === peer;
     // A saved request, or one a competing first call recorded meanwhile, keeps its pinned recipient: a call that chose another
     // connection is another request under this id, and nothing about the saved one changes.
