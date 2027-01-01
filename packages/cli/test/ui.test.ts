@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import nodePath from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
@@ -448,6 +449,252 @@ describe("rig ui disable-extension", () => {
     }
   });
 
+  // Turn on an app the Studio ships (Observatory, for one, ships off): the daemon runs the release's own SDK steps.
+  describe("rig ui enable-app and rig ui apps", () => {
+    async function withDaemon(answer: { status: number; body: unknown }, run: (port: number, seen: Array<{ path?: string; method?: string; authorization?: string; body: unknown }>) => Promise<void>) {
+      const seen: Array<{ path?: string; method?: string; authorization?: string; body: unknown }> = [];
+      const server = createServer((req, res) => {
+        let raw = "";
+        req.on("data", chunk => { raw += chunk; });
+        req.on("end", () => {
+          seen.push({ path: req.url, method: req.method, authorization: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
+          res.writeHead(answer.status, { "content-type": "application/json" });
+          res.end(JSON.stringify(answer.body));
+        });
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("fixture listener has no port");
+      const prior = process.exitCode;
+      try {
+        vi.stubEnv("OPENRIG_URL", `http://127.0.0.1:${address.port}`);
+        vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "synthetic-enable-operator");
+        process.exitCode = undefined;
+        await run(address.port, seen);
+      } finally {
+        process.exitCode = prior;
+        vi.unstubAllEnvs();
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    }
+    const runIn = async (port: number, args: string[]) => {
+      const program = new Command();
+      program.addCommand(uiCommand(runningDeps(port)));
+      return captureLogs(() => program.parseAsync(["node", "rig", "ui", ...args]).then(() => undefined));
+    };
+    const parsed = (lines: string[]) => lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+
+    it("enable-app sends the id with the operator bearer and says the app is on", async () => {
+      await withDaemon({ status: 200, body: { id: "observatory", name: "Observatory", state: "active" } }, async (port, seen) => {
+        const logs = await runIn(port, ["enable-app", "observatory"]);
+        expect(seen).toEqual([{ path: "/api/studio/apps/enable", method: "POST", authorization: "Bearer synthetic-enable-operator", body: { id: "observatory" } }]);
+        expect(logs).toContain("Observatory is on in Studio's Apps. Studio restarted to start it; open pages reconnect by themselves.");
+        expect(process.exitCode).not.toBe(1);
+      });
+    });
+
+    it("already configured but not confirmed running: says so rather than 'already on'", async () => {
+      await withDaemon({ status: 200, body: { id: "observatory", name: "Observatory", state: "pending", already: true } }, async port => {
+        expect(await runIn(port, ["enable-app", "observatory"])).toContain("Observatory is on, but Studio hasn't confirmed it's running yet. Open Apps in a moment.");
+        expect(process.exitCode).not.toBe(1);
+      });
+    });
+
+    it("an app already on says so, and exits 0", async () => {
+      await withDaemon({ status: 200, body: { id: "observatory", name: "Observatory", state: "active", already: true } }, async port => {
+        expect(await runIn(port, ["enable-app", "observatory"])).toContain("Observatory is already on in Studio's Apps.");
+        expect(process.exitCode).not.toBe(1);
+      });
+    });
+
+    it("a failed start says why and exits 1; --json prints the report", async () => {
+      const report = { id: "observatory", name: "Observatory", state: "failed", error: "observatory: surface entry missing (index.html)" };
+      await withDaemon({ status: 200, body: report }, async port => {
+        expect((await runIn(port, ["enable-app", "observatory"])).join("\n")).toContain("Observatory was turned on but didn't start: observatory: surface entry missing (index.html)");
+        expect(process.exitCode).toBe(1);
+        process.exitCode = undefined;
+        expect(await runIn(port, ["enable-app", "observatory", "--json"])).toContain(JSON.stringify(report));
+      });
+    });
+
+    it("an app the Studio doesn't ship: the daemon's words, exit 1; under --json, refused", async () => {
+      const words = "This Studio doesn't ship an app called board. It ships: files, observatory.";
+      await withDaemon({ status: 404, body: { error: "app_not_shipped", message: words } }, async port => {
+        expect(await runIn(port, ["enable-app", "board"])).toContain(words);
+        expect(process.exitCode).toBe(1);
+        process.exitCode = undefined;
+        expect(parsed(await runIn(port, ["enable-app", "board", "--json"]))).toContainEqual({ state: "refused", status: 404, error: "app_not_shipped", message: words });
+        expect(process.exitCode).toBe(1);
+      });
+    });
+
+    it("rig ui apps lists what the Studio ships, on or off, with the command to turn one on", async () => {
+      const apps = [{ id: "files", name: "Files", on: true }, { id: "observatory", name: "Observatory", on: false }];
+      await withDaemon({ status: 200, body: { apps } }, async (port, seen) => {
+        const logs = (await runIn(port, ["apps"])).join("\n");
+        expect(seen).toEqual([{ path: "/api/studio/apps/shipped", method: "GET", authorization: "Bearer synthetic-enable-operator", body: null }]);
+        expect(logs).toMatch(/files\s+Files\s+on/);
+        expect(logs).toMatch(/observatory\s+Observatory\s+off/);
+        expect(logs).toContain("rig ui enable-app <id>");
+        expect(parsed(await runIn(port, ["apps", "--json"]))).toContainEqual({ apps });
+      });
+    });
+  });
+
+  describe("rig ui install-app", () => {
+    async function withDaemon(answer: { status: number; body: unknown }, run: (port: number, seen: Array<{ path?: string; authorization?: string; body: unknown }>) => Promise<void>) {
+      const seen: Array<{ path?: string; authorization?: string; body: unknown }> = [];
+      const server = createServer((req, res) => {
+        let raw = "";
+        req.on("data", chunk => { raw += chunk; });
+        req.on("end", () => {
+          seen.push({ path: req.url, authorization: req.headers.authorization, body: raw ? JSON.parse(raw) : null });
+          res.writeHead(answer.status, { "content-type": "application/json" });
+          res.end(JSON.stringify(answer.body));
+        });
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("fixture listener has no port");
+      const prior = process.exitCode;
+      try {
+        vi.stubEnv("OPENRIG_URL", `http://127.0.0.1:${address.port}`);
+        vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "synthetic-install-operator");
+        process.exitCode = undefined;
+        await run(address.port, seen);
+      } finally {
+        process.exitCode = prior;
+        vi.unstubAllEnvs();
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    }
+    const runIn = async (port: number, args: string[]) => {
+      const program = new Command();
+      program.addCommand(uiCommand(runningDeps(port)));
+      return captureLogs(() => program.parseAsync(["node", "rig", "ui", "install-app", ...args]).then(() => undefined));
+    };
+
+    // An agent with only `rig` built a plain page; the help says where an app comes from.
+    it("its help names the building-studio-apps skill and the SDK's runnable scaffolder, and `rig ui` says it adds apps", () => {
+      const ui = uiCommand(runningDeps(1));
+      expect(ui.description()).toContain("add an app");
+      const install = ui.commands.find(c => c.name() === "install-app")!;
+      let out = "";
+      install.configureOutput({ writeOut: (text: string) => { out += text; } });
+      install.outputHelp();
+      expect(out).toContain("building-studio-apps skill");
+      // The scaffolder ships inside the Studio SDK (it isn't a published command), so the help gives the form the skill runs.
+      expect(out).toContain("node <sdk>/create-studio/index.mjs <name> --app");
+      expect(out).toContain("node_modules/@openrig/studio");
+      expect(out).not.toMatch(/(^|[^/])create-studio <name>/);
+    });
+
+    it("sends absolute folders with the operator bearer and says the app is in Apps", async () => {
+      await withDaemon({ status: 200, body: { id: "releases", name: "Releases", state: "active", output: "" } }, async (port, seen) => {
+        // Resolved first: on Windows the command resolves these to drive paths (the Windows job, review round on the PR).
+        const provider = nodePath.resolve("/abs/releases-provider"), release = nodePath.resolve("/abs/releases");
+        const logs = await runIn(port, ["apps/releases", "--provider", provider]);
+        expect(seen).toEqual([{ path: "/api/studio/apps/install", authorization: "Bearer synthetic-install-operator",
+          body: { source: nodePath.resolve("apps/releases"), provider } }]);
+        expect(logs).toContain("Releases is in Studio's Apps.");
+        expect(process.exitCode).not.toBe(1);
+        await runIn(port, [release, "--replace"]);
+        expect(seen[1]?.body).toEqual({ source: release, replace: true });
+      });
+    });
+
+    it("a failed start: says why and to add it again with --replace, and exits 1; --json prints the report", async () => {
+      const report = { id: "releases", name: "Releases", state: "failed", error: "provider import failed", missing: ["ffmpeg"], output: "" };
+      await withDaemon({ status: 200, body: report }, async port => {
+        const logs = await runIn(port, ["/abs/releases"]);
+        expect(logs.join("\n")).toContain("Releases was added but didn't start: provider import failed (missing: ffmpeg)");
+        expect(logs.join("\n")).toContain("Fix it and add it again with --replace.");
+        // Not disable-extension: that recovery archives an override and leaves the id enabled, so a custom app reads "missing".
+        expect(logs.join("\n")).not.toContain("disable-extension");
+        expect(process.exitCode).toBe(1);
+        process.exitCode = undefined;
+        expect(await runIn(port, ["/abs/releases", "--json"])).toContain(JSON.stringify(report));
+      });
+    });
+
+    it("a refusal: prints the installer's words and exits 1", async () => {
+      await withDaemon({ status: 422, body: { error: "app_refused", message: "app.json: entry \"dist/app.js\" does not exist" } }, async port => {
+        const logs = await runIn(port, ["/abs/releases"]);
+        expect(logs).toContain("app.json: entry \"dist/app.js\" does not exist");
+        expect(process.exitCode).toBe(1);
+        // --json: the refusal is one JSON line, so an agent parsing the answer gets one.
+        process.exitCode = undefined;
+        const json = await runIn(port, ["/abs/releases", "--json"]);
+        expect(json.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)).toContainEqual(
+          { state: "refused", status: 422, error: "app_refused", message: "app.json: entry \"dist/app.js\" does not exist" });
+        expect(process.exitCode).toBe(1);
+      });
+    });
+
+
+    it("an app copied but not enabled is 'partial' under --json, never 'refused', with the daemon's code and words", async () => {
+      const words = "The app was installed but could not be enabled. Resolve the settings error, then add it again with --replace.";
+      await withDaemon({ status: 409, body: { error: "app_partly_added", message: words } }, async port => {
+        const json = (await runIn(port, [nodePath.resolve("/abs/releases"), "--json"])).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+        expect(json).toContainEqual({ state: "partial", status: 409, error: "app_partly_added", message: words });
+        expect(process.exitCode).toBe(1);
+      });
+    });
+
+    it("an installer stopped partway is never 'refused' under --json: it says unknown, with the daemon's code and words", async () => {
+      const words = "The installer was stopped after 120 seconds before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.";
+      await withDaemon({ status: 500, body: { error: "installer_stopped", message: words } }, async port => {
+        const logs = await runIn(port, [nodePath.resolve("/abs/releases")]);
+        expect(logs).toContain(words);
+        expect(process.exitCode).toBe(1);
+        process.exitCode = undefined;
+        const json = (await runIn(port, [nodePath.resolve("/abs/releases"), "--json"])).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+        expect(json).toContainEqual({ state: "unknown", status: 500, error: "installer_stopped", message: words });
+        expect(process.exitCode).toBe(1);
+      });
+    });
+    const parsed = (lines: string[]) => lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+
+    it("--json with the daemon stopped: the shared not-running error as JSON, exit 1", async () => {
+      const program = new Command();
+      // Stopped: no state file and nothing answers on the port.
+      program.addCommand(uiCommand({ ...runningDeps(1), lifecycleDeps: mockLifecycleDeps({ fetch: vi.fn(async () => { throw new Error("connect ECONNREFUSED"); }) }) }));
+      const prior = process.exitCode;
+      try {
+        process.exitCode = undefined;
+        const out = parsed(await captureLogs(() => program.parseAsync(["node", "rig", "ui", "install-app", "/abs/releases", "--json"])));
+        expect(out).toHaveLength(1);
+        expect(out[0]).toMatchObject({ ok: false, error: { code: "daemon_not_running", outcome: "not_delivered" } });
+        expect(process.exitCode).toBe(1);
+      } finally { process.exitCode = prior; }
+    });
+
+    it("--json when the connection drops mid-request: the shared transport error (it may have been added), never 'refused'", async () => {
+      const server = createServer((req) => { req.socket.destroy(); });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("fixture listener has no port");
+      const prior = process.exitCode;
+      try {
+        vi.stubEnv("OPENRIG_URL", `http://127.0.0.1:${address.port}`);
+        vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "synthetic-install-operator");
+        process.exitCode = undefined;
+        const out = parsed(await runIn(address.port, ["/abs/releases", "--json"]));
+        expect(out).toHaveLength(1);
+        expect(out[0]).toMatchObject({ ok: false });
+        expect(out[0].state).toBeUndefined();
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = prior;
+        vi.unstubAllEnvs();
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    });
+  });
+
   // Studio first: a daemon that serves Studio gets no word about the older web UI.
   describe("with Studio", () => {
     it("ready: opens Studio's own address, with no maintenance notice", async () => {
@@ -673,5 +920,18 @@ describe("rig ui open --classic", () => {
     ["not a url", null],
   ])("classicUiUrl(%s) is %s", (base, expected) => {
     expect(classicUiUrl(base)).toBe(expected);
+  });
+});
+
+describe("rig ui open with the daemon stopped", () => {
+  // A person who just set up by hand (rig setup, then rig ui open) is told the next step, not only that the daemon isn't running.
+  it("says to start the daemon, then run rig ui open again", async () => {
+    const deps: UiDeps = { lifecycleDeps: mockLifecycleDeps({ readFile: vi.fn(() => null), exists: vi.fn(() => false), fetch: vi.fn(async () => { throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" }); }) }), exec: vi.fn(async () => "") } as unknown as UiDeps;
+    const program = new Command(); program.exitOverride(); program.addCommand(uiCommand(deps));
+    const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]).catch(() => undefined));
+    const text = logs.join("\n");
+    expect(text).toContain("Error: Daemon not running.");
+    expect(text).toContain("Start it with 'rig daemon start', then run 'rig ui open' again.");
+    process.exitCode = undefined;
   });
 });

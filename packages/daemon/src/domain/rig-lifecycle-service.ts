@@ -1,3 +1,5 @@
+import { seatStorageKey } from "./seat-storage-key.js";
+import { hasPendingSeatRenamePaths } from "./seat-rename-paths.js";
 import fs from "node:fs";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
@@ -76,12 +78,15 @@ export type RemoveNodeResult =
       sessionKeptFor?: string;
       fallbackDestination?: string;
       reroutedQitemIds: string[];
-      /** #4713: what stayed in the removed seat's skill storage (edited or unrecorded files), or why it was kept. */
+      /** #4713: the files that stayed in the removed seat's skill storage (edited or unrecorded): paths only, as
+       *  `rig down`'s keptSkills. */
       keptSkills?: string[];
+      /** Why the seat's skill storage was kept whole, or why its cleanup failed: sentences, never paths to act on. */
+      skillWarnings?: string[];
     }
   | {
       ok: false;
-      code: "rig_not_found" | "node_not_found" | "active_qitems" | "fallback_not_running" | "fallback_in_target" | "kill_failed";
+      code: "rig_not_found" | "node_not_found" | "active_qitems" | "fallback_not_running" | "fallback_in_target" | "kill_failed" | "seat_path_move_pending";
       error: string;
       activeQitemIds?: string[];
       fallbackDestination?: string;
@@ -99,6 +104,7 @@ type ShrinkNodeOutcome = {
   sessionsKilled: number;
   sessionKeptFor?: string;
   keptSkills?: string[];
+  skillWarnings?: string[];
   code?: Exclude<RemoveNodeResult, { ok: true }>["code"];
   retained?: true;
   sessionStopped?: boolean;
@@ -128,7 +134,7 @@ export type ReleaseRigResult =
     }
   | {
       ok: false;
-      code: "rig_not_found" | "contains_launched_nodes";
+      code: "rig_not_found" | "contains_launched_nodes" | "seat_path_move_pending";
       error: string;
       launchedLogicalIds?: string[];
     };
@@ -148,7 +154,7 @@ export type ShrinkPodResult =
     }
   | {
       ok: false;
-      code: "rig_not_found" | "pod_not_found" | "active_qitems" | "fallback_not_running" | "fallback_in_target" | "kill_failed";
+      code: "rig_not_found" | "pod_not_found" | "active_qitems" | "fallback_not_running" | "fallback_in_target" | "kill_failed" | "seat_path_move_pending";
       error: string;
       activeQitemIds?: string[];
       fallbackDestination?: string;
@@ -317,7 +323,7 @@ export class RigLifecycleService {
     return success;
   }
 
-  /** Release adopted seats under their lifecycle leases, optionally deleting the rig. */
+  /** Release adopted seats under custody; unfinished rename recovery needs a lifecycle lease. */
   async releaseRig(rigId: string, opts?: { delete?: boolean }): Promise<ReleaseRigResult> {
     const rig = this.rigRepo.getRig(rigId);
     if (!rig) {
@@ -367,6 +373,10 @@ export class RigLifecycleService {
       && row.session_origin === target.session_origin && row.logical_id === target.logical_id
       && row.session_status === target.session_status && row.tmux_session === target.tmux_session;
     const release = async (): Promise<ReleaseRigResult> => {
+      if (opts?.delete) {
+        try { this.rigRepo.prepareNodeRemoval(leaseTargets.map(row => row.node_id)); }
+        catch (error) { return { ok: false, code: "seat_path_move_pending", error: error instanceof Error ? error.message : String(error) }; }
+      }
       const current = new Map(readRows().map(row => [row.node_id, row]));
       for (const target of targets) {
         if (!matches(target, current.get(target.node_id))) changed.set(target.node_id, "Release target changed while waiting; no cleanup performed for this seat.");
@@ -470,6 +480,9 @@ export class RigLifecycleService {
       };
     };
     const guard = this.tmuxAdapter?.deliveryGuard;
+    const pending = leaseTargets.filter(row => opts?.delete && hasPendingSeatRenamePaths(this.db, row.node_id));
+    if (guard && pending.length) return guard.lifecycle(pending.map(row => row.node_id), release,
+      leaseTargets.filter(row => !pending.includes(row)).map(row => row.node_id));
     return guard ? guard.custody(leaseTargets.map(row => row.node_id), release,
       opts?.delete ? undefined : (nodeId, error) => { changed.set(nodeId, error.message); }) : release();
   }
@@ -506,6 +519,8 @@ export class RigLifecycleService {
     if (guard && !guard.ownsLifecycle(node.node_id)) {
       return guard.lifecycle([node.node_id], () => this.removeNodeWithin(rigId, nodeRef, fallbackDestination, shrinkTarget));
     }
+    try { this.rigRepo.prepareNodeRemoval([node.node_id]); }
+    catch (error) { return { ok: false, code: "seat_path_move_pending", error: error instanceof Error ? error.message : String(error) }; }
 
     const targetNodeIds = shrinkTarget ?? new Set([node.node_id]);
     if (fallbackDestination !== undefined && !shrinkTarget) {
@@ -584,6 +599,7 @@ export class RigLifecycleService {
     }
 
     // Read before the node row goes. A released claimed session may still run and read the seat's skills.
+    const savedStorageKey = seatStorageKey(this.db, node.node_id);
     const skillSeat = this.db.prepare(`SELECT runtime,
         EXISTS (SELECT 1 FROM sessions s WHERE s.node_id = n.id AND s.origin = 'claimed' AND s.status = 'detached'
           AND s.intentionally_stopped = 0) AS held
@@ -683,7 +699,7 @@ export class RigLifecycleService {
       };
     }
 
-    const keptSkills = this.cleanupRemovedSeatSkills(rigId, node.logical_id, skillSeat, consumerStopped);
+    const { kept: keptSkills, warnings: skillWarnings } = this.cleanupRemovedSeatSkills(rigId, node.logical_id, skillSeat, consumerStopped, savedStorageKey);
 
     return {
       ok: true,
@@ -692,6 +708,7 @@ export class RigLifecycleService {
       logicalId: node.logical_id,
       sessionsKilled,
       ...(keptSkills.length > 0 ? { keptSkills } : {}),
+      ...(skillWarnings.length > 0 ? { skillWarnings } : {}),
       ...(sessionOwner ? { sessionKeptFor: `${sessionOwner.logical_id}@${sessionOwner.rig_name}` } : {}),
       ...(fallbackDestination !== undefined ? { fallbackDestination } : {}),
       reroutedQitemIds: activeQitemIds,
@@ -724,6 +741,8 @@ export class RigLifecycleService {
     const guard = this.tmuxAdapter?.deliveryGuard;
     const ids = nodes.map(node => node.id);
     if (guard && ids.some(id => !guard.ownsLifecycle(id))) return guard.lifecycle(ids, () => this.shrinkPod(rigId, podRef, opts));
+    try { this.rigRepo.prepareNodeRemoval(ids); }
+    catch (error) { return { ok: false, code: "seat_path_move_pending", error: error instanceof Error ? error.message : String(error) }; }
 
     const fallbackDestination = opts?.fallbackDestination;
     if (fallbackDestination !== undefined) {
@@ -824,6 +843,7 @@ export class RigLifecycleService {
         sessionsKilled: removed.sessionsKilled,
         ...(removed.sessionKeptFor ? { sessionKeptFor: removed.sessionKeptFor } : {}),
         ...(removed.keptSkills ? { keptSkills: removed.keptSkills } : {}),
+        ...(removed.skillWarnings ? { skillWarnings: removed.skillWarnings } : {}),
       });
     }
 
@@ -866,23 +886,28 @@ export class RigLifecycleService {
   /**
    * #4713: a seat removed from a rig that stays up takes its skill storage with it, under the rule `rig down --delete`
    * uses: only once its consumer is confirmed stopped, and only OpenRig's unchanged files and, when nothing is kept,
-   * its records. The node is gone, so no restore of this rig rebuilds the seat from them. Returns what was kept.
+   * its records. The node is gone, so no restore of this rig rebuilds the seat from them. Returns the files kept (paths
+   * only, as teardown's keptSkills) and, apart, why the storage was kept whole or its cleanup failed (as teardown's
+   * errors), so a client can treat every kept entry as a path.
    */
   private cleanupRemovedSeatSkills(
     rigId: string,
     logicalId: string,
     seat: { runtime: string | null; held: number } | undefined,
     consumerStopped: boolean,
-  ): string[] {
-    if (!seat || (seat.runtime !== "claude-code" && seat.runtime !== "codex")) return [];
-    const paths = seatSkillPaths({ rigId, logicalId, runtime: seat.runtime });
-    if (!fs.existsSync(paths.root)) return [];
-    if (!consumerStopped || seat.held === 1) return [`Seat skills for ${logicalId} kept: its consumer isn't confirmed stopped (${paths.root})`];
+    storageKey?: string,
+  ): { kept: string[]; warnings: string[] } {
+    if (!seat || (seat.runtime !== "claude-code" && seat.runtime !== "codex")) return { kept: [], warnings: [] };
+    const paths = seatSkillPaths({ rigId, logicalId, storageKey, runtime: seat.runtime });
+    if (!fs.existsSync(paths.root)) return { kept: [], warnings: [] };
+    if (!consumerStopped || seat.held === 1) {
+      return { kept: [], warnings: [`Seat skills for ${logicalId} kept: its consumer isn't confirmed stopped (${paths.root})`] };
+    }
     try {
       const cleaned = cleanSeatSkills(paths, { dropRecords: true });
-      return [...cleaned.kept, ...cleaned.refused];
+      return { kept: [...cleaned.kept, ...cleaned.refused], warnings: [] };
     } catch (err) {
-      return [`Seat skill cleanup for ${logicalId}: ${(err as Error).message}`];
+      return { kept: [], warnings: [`Seat skill cleanup for ${logicalId}: ${(err as Error).message}`] };
     }
   }
 

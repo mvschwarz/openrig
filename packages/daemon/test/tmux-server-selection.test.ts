@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { inspectTmuxServer, selectTmuxServer } from "../src/domain/tmux-server-selection.js";
+import { inspectTmuxServer, psmuxDataDir, selectTmuxServer } from "../src/domain/tmux-server-selection.js";
 import * as execution from "../src/adapters/tmux-exec.js";
 
 const PINNED_MARKER = "openrig-tmux-pinned-v1\n";
@@ -57,15 +57,91 @@ describe("durable tmux server selection", () => {
     expect(fs.existsSync(path.join(home, "tmux-server.initialized"))).toBe(false);
   });
 
-  it("follows a new launching environment in inherit even when an advisory record names live sessions", async () => {
+  // A daemon restarted from inside another home's tmux session inherits that home's server from TMUX. Every home names its
+  // seats' sessions the same way, so following it there would read, record and type into the other home's seats.
+  it("keeps the server its seats still run on when it restarts inside another home's tmux session", async () => {
+    await selectTmuxServer(options());
+    const otherHome = path.join(root, "other-home");
+    const otherServer = path.join(root, "other-home.sock");
+    const observer = vi.fn(async (socket: string) => ({ state: "available" as const,
+      sessions: [{ name: "infra-alpha@pair", home: socket === oldSocket ? home : otherHome }, { name: "personal" }] }));
+    const kept = await selectTmuxServer({ ...options(), registeredSessions: ["infra-alpha@pair"], inspect: observer,
+      env: { TMUX: `${otherServer},7,0`, TMUX_TMPDIR: root } });
+    expect(kept).toMatchObject({ requestedMode: "inherit", mode: "inherit", socketPath: oldSocket,
+      executionArgs: ["-S", oldSocket], serverArgs: ["-S", oldSocket], migrationPending: true, blockingSessions: ["infra-alpha@pair"] });
+    expect(observer).toHaveBeenCalledWith(oldSocket);
+    expect(kept.note).toContain(oldSocket);
+    expect(kept.note).toContain(otherServer);
+    // Inheritance stays advisory: the kept server is recorded, without a pin a later boot would have to honour.
+    expect(JSON.parse(fs.readFileSync(path.join(home, "tmux-server.json"), "utf8")))
+      .toMatchObject({ mode: "inherit", pinned: false, socketPath: oldSocket });
+    expect(fs.existsSync(path.join(home, "tmux-server.initialized"))).toBe(false);
+
+    // The next restart from the same place keeps it again, and one from the seats' own server is ordinary again.
+    expect(await selectTmuxServer({ ...options(), registeredSessions: ["infra-alpha@pair"], inspect: observer,
+      env: { TMUX: `${otherServer},7,0`, TMUX_TMPDIR: root } })).toMatchObject({ socketPath: oldSocket, migrationPending: true });
+    expect(await selectTmuxServer({ ...options(), registeredSessions: ["infra-alpha@pair"], inspect: observer }))
+      .toMatchObject({ mode: "inherit", socketPath: oldSocket, executionArgs: [], migrationPending: false });
+    expect(observer).toHaveBeenCalledTimes(2);
+  });
+
+  // The other way round: a daemon first started inside a tmux session, as an agent that installs OpenRig does,
+  // then restarted from a plain shell. Without TMUX it would inherit the default server, where none of its seats are.
+  it("keeps the tmux server it was first started inside when it restarts from a plain shell", async () => {
+    await selectTmuxServer(options());
+    const observer = vi.fn(async () => ({ state: "available" as const, sessions: [{ name: "advisor-lead@kernel", home }] }));
+    const plain = { TMUX_TMPDIR: root };
+    const restarted = await selectTmuxServer({ ...options(), registeredSessions: ["advisor-lead@kernel"], inspect: observer, env: plain });
+    const defaultServer = path.join(root, "tmux-1000", "default");
+    expect(restarted).toMatchObject({ requestedMode: "inherit", mode: "inherit", socketPath: oldSocket,
+      executionArgs: ["-S", oldSocket], serverArgs: ["-S", oldSocket], migrationPending: true, blockingSessions: ["advisor-lead@kernel"] });
+    expect(observer).toHaveBeenCalledWith(oldSocket);
+    expect(restarted.note).toContain(oldSocket);
+    expect(restarted.note).toContain(defaultServer);
+    expect(JSON.parse(fs.readFileSync(path.join(home, "tmux-server.json"), "utf8")))
+      .toMatchObject({ mode: "inherit", pinned: false, socketPath: oldSocket });
+    // Once its seats are stopped, a plain-shell restart moves it to the default server, as before.
+    expect(await selectTmuxServer({ ...options(), registeredSessions: ["advisor-lead@kernel"], env: plain,
+      inspect: async () => ({ state: "available" as const, sessions: [] }) }))
+      .toMatchObject({ mode: "inherit", socketPath: defaultServer, executionArgs: [], migrationPending: false });
+  });
+
+  it("then still defers a switch to isolation while those seats run on the kept server", async () => {
+    await selectTmuxServer(options());
+    const otherHome = path.join(root, "other-home");
+    const otherServer = path.join(root, "other-home.sock");
+    const observer = vi.fn(async (socket: string) => ({ state: "available" as const,
+      sessions: [{ name: "infra-alpha@pair", home: socket === oldSocket ? home : otherHome }] }));
+    const elsewhere = { TMUX: `${otherServer},7,0`, TMUX_TMPDIR: root };
+    await selectTmuxServer({ ...options(), registeredSessions: ["infra-alpha@pair"], inspect: observer, env: elsewhere });
+    expect(await selectTmuxServer({ ...options(), mode: "isolated", registeredSessions: ["infra-alpha@pair"], inspect: observer,
+      env: elsewhere })).toMatchObject({ requestedMode: "isolated", mode: "inherit", socketPath: oldSocket,
+      executionArgs: ["-S", oldSocket], migrationPending: true, blockingSessions: ["infra-alpha@pair"] });
+    expect(observer).toHaveBeenLastCalledWith(oldSocket);
+  });
+
+  it.each([
+    ["the old server is gone", { state: "absent" as const }],
+    ["only another home's namesakes are left on it", { state: "available" as const, sessions: [{ name: "owned", home: "/elsewhere/home" }] }],
+    ["the old server can't be inspected", { state: "unavailable" as const }],
+  ])("follows a new launching environment in inherit when %s", async (_label, observation) => {
     await selectTmuxServer(options());
     const socket = path.join(root, "different.sock");
-    const observer = vi.fn(async () => ({ state: "available" as const, sessions: [{ name: "owned" }] }));
+    const observer = vi.fn(async () => observation);
     expect(await selectTmuxServer({ ...options(), registeredSessions: ["owned"], inspect: observer,
       env: { TMUX: `${socket},1,0` } })).toMatchObject({
       mode: "inherit", socketPath: socket, executionArgs: [], serverArgs: ["-S", socket], migrationPending: false,
     });
-    expect(observer).not.toHaveBeenCalled();
+    expect(observer).toHaveBeenCalledWith(oldSocket);
+    expect(JSON.parse(fs.readFileSync(path.join(home, "tmux-server.json"), "utf8"))).toMatchObject({ pinned: false, socketPath: socket });
+  });
+
+  it("follows a new launching environment in inherit with no registered seats, without inspecting the old server", async () => {
+    await selectTmuxServer(options());
+    const socket = path.join(root, "different.sock");
+    expect(await selectTmuxServer({ ...options(), env: { TMUX: `${socket},1,0` } }))
+      .toMatchObject({ mode: "inherit", socketPath: socket, executionArgs: [], migrationPending: false });
+    expect(inspect).not.toHaveBeenCalled();
   });
 
   it("keeps inherit usable when an old inherited record disappears, even with a legacy marker", async () => {
@@ -419,5 +495,43 @@ describe("durable tmux server selection", () => {
   ] as const)("classifies a server probe without hiding access failures: %s", async (message, state) => {
     vi.spyOn(execution, "execArgvCommand").mockRejectedValue(new Error(message));
     expect(await inspectTmuxServer(oldSocket)).toEqual({ state });
+  });
+});
+
+// psmux paths.rs psmux_dir_opt: a set PSMUX_DATA_DIR must be an absolute, non-empty path (psmux panics otherwise);
+// unset, the folder is .psmux in the home that home_dir finds: USERPROFILE, the Windows profile folder, HOMEDRIVE with
+// HOMEPATH when that is a folder, then HOME.
+describe("psmux data folder", () => {
+  const tmp = os.tmpdir();
+  const [drive, rest] = [tmp.slice(0, 2), tmp.slice(2)];
+  it.each([
+    [{ PSMUX_DATA_DIR: "C:\\rig\\psmux" }, "C:\\rig\\psmux"],
+    [{ psmux_data_dir: "\\\\server\\share\\psmux" }, "\\\\server\\share\\psmux"],
+    [{ PSMUX_DATA_DIR: "//server/share" }, "//server/share"],
+    [{ PSMUX_DATA_DIR: "\\\\server" }, null],
+    [{ PSMUX_DATA_DIR: "\\\\server\\" }, null],
+    [{ PSMUX_DATA_DIR: "\\\\server\\\\share" }, null],
+    [{ PSMUX_DATA_DIR: "", USERPROFILE: "C:\\Users\\me" }, null],
+    [{ PSMUX_DATA_DIR: "psmux", USERPROFILE: "C:\\Users\\me" }, null],
+    [{ PSMUX_DATA_DIR: "\\psmux", USERPROFILE: "C:\\Users\\me" }, null],
+    [{ USERPROFILE: "C:\\Users\\me", HOME: "/home/me" }, path.join("C:\\Users\\me", ".psmux")],
+    [{ USERPROFILE: "", HOME: "/home/me" }, path.join("C:\\Profiles\\me", ".psmux")],
+    [{ HOMEDRIVE: drive, HOMEPATH: rest, HOME: "/home/me" }, path.join(tmp, ".psmux"), ""],
+    [{ HOMEDRIVE: drive, HOMEPATH: rest + "-not-a-folder", HOME: "/home/me" }, path.join("/home/me", ".psmux"), ""],
+    [{ HOMEDRIVE: "", HOMEPATH: rest, HOME: "/home/me" }, path.join("/home/me", ".psmux"), ""],
+    [{}, null, ""],
+  ])("resolves %o as psmux does", (env, folder, profile = "C:\\Profiles\\me") => {
+    expect(psmuxDataDir(env, () => profile)).toBe(folder);
+  });
+  it("takes the profile folder from Windows, not from the daemon's own environment", () => {
+    // homedir() reads these first; psmux's profile lookup (GetUserProfileDirectoryW) doesn't.
+    vi.stubEnv("USERPROFILE", path.join(tmp, "elsewhere"));
+    vi.stubEnv("HOME", path.join(tmp, "elsewhere"));
+    try {
+      expect(psmuxDataDir({ HOME: "/home/me" })).toBe(path.join(os.userInfo().homedir, ".psmux"));
+      expect(os.userInfo().homedir).not.toBe(path.join(tmp, "elsewhere"));
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

@@ -13,8 +13,8 @@ applies-when: |
   stamped commit.
 siblings: [shell-and-routing.md, ../architecture/mission-control.md]
 prerequisite-reads: [../README.md, shell-and-routing.md]
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: d4dd47ed506966bbea252753e1039dbd66223540
+last-updated: 2026-12-25
 ---
 
 # UI Project Observability, For You, Dashboard
@@ -28,8 +28,17 @@ shell preferences include the theme choice (see
 and the maintenance-notice dismissal (see
 [`shell-and-routing.md`](shell-and-routing.md)).
 
+> These surfaces are the **classic UI** (`packages/ui`). Since 0.8.0 Studio (`packages/studio`) is
+> the main UI, and the classic UI is served under `/classic/`, so `/for-you`, `/project` and `/` here
+> are `/classic/for-you`, `/classic/project` and `/classic/` in a browser
+> (`docs/reference/classic-ui-migration.md`). The daemon serves it only to a request whose TCP peer is
+> loopback and that carries no forwarding header; a proxy or tunnel on its computer that adds none, such
+> as an SSH port forward, makes a request from elsewhere look local (see
+> [`shell-and-routing.md`](shell-and-routing.md)). The migration guide asks operators not to let other people reach the daemon that way
+> (`docs/reference/classic-ui-migration.md`, "It opens only on that computer").
+
 > Paths are relative to `packages/ui/src/` unless prefixed `docs/` or
-> `packages/`. Verified at `e8f0ab34` (package version 0.6.7). The web UI
+> `packages/`. Verified at `d4dd47ed` (package version 0.7.1). The web UI
 > is in maintenance mode (`docs/reference/developing.md`); this page
 > records what ships, not a roadmap.
 
@@ -39,7 +48,7 @@ Checked via `git cat-file -e <tag>:<path>`:
 
 | Layer | Release | Forensic proof |
 |---|---|---|
-| Project-observability foundation (For-You feed, feed-classifier, project scope pages, the Mission Control 7-verb vocabulary) | **0.3.0** | `v0.3.0:components/for-you/Feed.tsx`, `v0.3.0:lib/feed-classifier.ts`, `v0.3.0:components/project/ScopePages.tsx`, `v0.3.0:components/mission-control/components/VerbActions.tsx` all resolve at `v0.3.0` |
+| Project-observability foundation (For-You feed, feed-classifier, project scope pages, the Mission Control 7-verb vocabulary) | **0.3.0** | `v0.3.0:packages/ui/src/components/for-you/Feed.tsx`, `v0.3.0:packages/ui/src/lib/feed-classifier.ts`, `v0.3.0:packages/ui/src/components/project/ScopePages.tsx`, `v0.3.0:packages/ui/src/components/mission-control/components/VerbActions.tsx` all resolve at `v0.3.0` |
 | Vellum **brand-identity system** (`dashboard/vellum/*`: CornerBracket, VellumDestinationCard, marks, graphics, barrel) | **0.3.1, NOT 0.3.0** | `git cat-file -e v0.3.0:packages/ui/src/components/dashboard/vellum/index.ts` fails; `v0.3.1:` resolves |
 
 Vellum surface *primitives* (`components/ui/vellum-*.tsx`) shipped 0.3.0;
@@ -48,20 +57,20 @@ the brand system to 0.3.0.
 
 ## 1. Route reality
 
-Verified at `routes.tsx` (605 lines):
+Verified at `routes.tsx` (606 lines):
 
 | Path | Reality | Component | Source |
 |---|---|---|---|
-| `/` (index) | destination route | `Dashboard` | `routes.tsx:96-100` |
-| `/for-you` | destination route | `Feed` | `routes.tsx:130-134` |
-| `/project` | destination route | `WorkspaceScopePage` | `routes.tsx:136-140` |
-| `/project/mission/$missionId` | destination route | `MissionScopePage` | `routes.tsx:142-146` |
-| `/project/slice/$sliceId` | destination route | `SliceScopePage` | `routes.tsx:148-152` |
-| `/mission-control` | redirect stub to `/for-you` | `() => <Navigate to="/for-you">` | `routes.tsx:496-500` |
-| `/slices` | redirect stub to `/project` | `() => <Navigate to="/project">` | `routes.tsx:503-507` |
-| `/slices/$name` | redirect stub to `/project/slice/$sliceId` | `useParams` → `<Navigate>` | `routes.tsx:509-516` |
-| `/progress` | redirect stub to `/project` | `() => <Navigate to="/project">` | `routes.tsx:519-523` |
-| `/steering` | redirect stub to `/project` | `() => <Navigate to="/project">` | `routes.tsx:526-530` |
+| `/` (index) | destination route | `Dashboard` | `routes.tsx:97-101` |
+| `/for-you` | destination route | `Feed` | `routes.tsx:131-135` |
+| `/project` | destination route | `WorkspaceScopePage` | `routes.tsx:137-141` |
+| `/project/mission/$missionId` | destination route | `MissionScopePage` | `routes.tsx:143-147` |
+| `/project/slice/$sliceId` | destination route | `SliceScopePage` | `routes.tsx:149-153` |
+| `/mission-control` | redirect stub to `/for-you` | `() => <Navigate to="/for-you">` | `routes.tsx:497-501` |
+| `/slices` | redirect stub to `/project` | `() => <Navigate to="/project">` | `routes.tsx:504-508` |
+| `/slices/$name` | redirect stub to `/project/slice/$sliceId` | `useParams` → `<Navigate>` | `routes.tsx:510-517` |
+| `/progress` | redirect stub to `/project` | `() => <Navigate to="/project">` | `routes.tsx:520-524` |
+| `/steering` | redirect stub to `/project` | `() => <Navigate to="/project">` | `routes.tsx:527-531` |
 | `/markdown` | **not a route** — `MarkdownViewer` is a component | (no route) | no `path: "/markdown"` in `routes.tsx` |
 
 > Source: component imports `routes.tsx:42-43` (`Dashboard`, `Feed`),
@@ -124,7 +133,8 @@ shipped; otherwise progress. A human-seat destination forces
 4. **Hydration:** `hydratedCardKind` re-reads each card against the live
    queue item and the action audit: a recorded outcome on an
    action/approval card → `approval`; tier `human-gate` → `approval`; a
-   `done|closed|completed` item → `shipped`; a human-seat destination →
+   `done|closed|completed` item → `shipped` (except a queue-derived card whose
+   item carries questions); a human-seat destination →
    `action-required`.
 5. **Filters, in order:** subscription (`isCardKindSubscribed`;
    `action-required` always visible, `observation` only with the audit
@@ -135,8 +145,8 @@ shipped; otherwise progress. A human-seat destination forces
    localStorage-backed.
 
 > Source: `components/for-you/Feed.tsx` — `LENS_CHIPS` `:60-67`,
-> `HISTORY_LIMIT` `:69`, `hydratedCardKind` `:167-186`, attention merge and
-> sort `:244-276`, dismiss hooks `:285`/`:294`, filter pipeline `:334-356`;
+> `HISTORY_LIMIT` `:69`, `hydratedCardKind` `:167-187`, attention merge and
+> sort `:245-277`, dismiss hooks `:286`/`:295`, filter pipeline `:335-357`;
 > `hooks/useAttentionItems.ts`, `hooks/useNeedsInputSeats.ts`,
 > `lib/attention-feed.ts` (`mergeAttentionIntoFeed`, `attentionKindFor`),
 > `hooks/useDismissedSeqs.ts`, `hooks/useDismissedCardIds.ts`.
@@ -159,7 +169,7 @@ the card renders an inline `ProofThumbnailGrid` → `ProofImageViewer`.
 
 ### 2.4 Verb actions on action/approval cards
 
-The **canonical Mission Control action vocabulary is the 7-verb system** —
+The classic UI's verb buttons use the **7-verb set** —
 `MISSION_CONTROL_VERBS = [approve, deny, route, annotate, hold, drop,
 handoff]`. `VerbActions` defaults to all seven
 (`enabledVerbs = [...MISSION_CONTROL_VERBS]`); route/handoff need a
@@ -175,11 +185,22 @@ destination, annotate an annotation, hold/drop a reason.
 `ProgressiveTerminal` seeded via `buildChatPreamble` (human-action cards
 chat with the sender). Deny/route are not offered here, and the
 action-required empty state reads "one-tap approve and chat with the
-owning agent". The 7-verb vocabulary remains the Mission Control
-system-level vocabulary.
+owning agent". The daemon accepts three more verbs (`resolve`, `answer`,
+`dismiss`; `packages/daemon/src/domain/mission-control/mission-control-action-log.ts`);
+For You uses `answer` for asks with questions (below).
 
-> Source: `components/for-you/FeedCard.tsx:558-570` (`bare` `:561`,
-> `enabledVerbs` `:563`, `oneClickVerbs` `:564`),
+Asks with structured questions are the exception (`FeedCard.tsx`
+`hasQuestionControls`). A local ask renders `FeedCardQuestionAsk`, which records
+each answer with the `answer` verb, in place of APPROVE. A remote one shows
+"Answer in the TUI on host …". A runner-permission ask keeps APPROVE. An event
+card that arrives before its queue item has loaded offers no closing action until
+it loads (`FeedCard.tsx:439`–`440`, `questionsKnown`). An attention card built from
+the queue row carries the row's `humanQuestions` in its payload
+(`lib/attention-feed.ts:69`), so one without questions offers APPROVE before the
+queue item loads.
+
+> Source: `components/for-you/FeedCard.tsx:583-595` (`bare` `:586`,
+> `enabledVerbs` `:588`, `oneClickVerbs` `:589`),
 > `resolveCardTerminalSession`; `Feed.tsx:76-82` (`EMPTY_COPY`);
 > `review/chat.ts:21` (`buildChatPreamble`); test
 > `test/foryou-bare-approve-chat.test.tsx`.
@@ -205,11 +226,11 @@ has no icon), and `ActorMark` runtime marks. Cards dismiss by keyboard
 (Backspace/Delete) or swipe, with an `UndoToast`.
 
 > Source: `components/for-you/FeedCard.tsx` — `CARD_SURFACE_CLASS`
-> `:108-109`, `CARD_SHADOW_STYLE`, `KIND_TOKEN`, corner brackets
-> `:452-455`, `ActorMark` `:265`; `CornerBracket` from
+> `:113-114`, `CARD_SHADOW_STYLE`, `KIND_TOKEN`, corner brackets
+> `:475-478`, `ActorMark` `:270`; `CornerBracket` from
 > `dashboard/vellum/index.ts`.
 
-The 0.3.1 storytelling preview band is **gone**: `Feed.tsx:375-380` records
+The 0.3.1 storytelling preview band is **gone**: `Feed.tsx:376-381` records
 its removal. The `components/feed/cards/storytelling-cards.tsx` primitives
 remain for the `/lab/card-previews` gallery. No UI code calls
 `POST /api/missions/:id/complete` any more; the daemon route still exists

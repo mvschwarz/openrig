@@ -56,11 +56,14 @@ not fill in; if so, follow the form.
    your Slack user ID (`rig gateway human add`; its `--help` shows the binding format).
    If the shared channel is registered, messages from otherwise unregistered Slack users
    can be admitted as that channel participant; the envelope preserves the actual Slack
-   sender. `rig slack enable` needs a readable human registry: on a fresh install with no
-   registry, or with an invalid one, it is refused.
+   sender. `rig slack enable` needs a readable human registry: one that's invalid, or that
+   OpenRig can't read, is refused. On a fresh install with nobody registered yet, it goes ahead
+   and says so: someone you register later with a Slack binding can still get an ask that was
+   already waiting for them.
 10. Run `rig slack setup --channel <channel-id> --secrets-env-file <path>`, then
     `rig slack verify`, then `rig slack enable`.
-11. Enabling treats the asks already open as seen, so none of them post. To see them in Slack, run
+11. Enabling treats the asks already open to registered people and shared channels as seen, so none
+    of them post. To see them in Slack, run
     `rig slack post-open-asks`. Each goes through ordinary delivery at the level it was asked at
     (quiet hours, digest and the posting floor apply), and the command says what became of each:
     posted, already posted, queued awaiting its receipt, held, below the posting floor, no longer
@@ -210,7 +213,44 @@ Slack for urgent asks only sets `rig gateway human set <id> slack-subscription u
 `--alert` posts, and the rest wait on Steering and the TUI. `urgent-only` applies to asks. When a seat is stuck at a
 permission prompt, OpenRig's own escalation to the person isn't an ask: it posts as an alert without the `--alert`
 mark, even under `urgent-only`, because the seat can't continue until that prompt is answered. An ask marked `--alert` stands out either way: while the person is available it's an interrupt with a mention, but in
-focus or away it posts without a mention unless their delivery class is A, and off never mentions. By default every post goes to the one channel from `rig slack setup --channel`.
+focus or away it posts without a mention unless their delivery class is A, and off never mentions.
+
+That permission-prompt alert normally posts at once, subject to existing delivery deferrals. A person whose team usually
+answers these prompts quickly can add a minimum wait: `rig gateway human set <id> permission-alert-delay 10` sets a
+10-minute minimum (any whole number of minutes, 1 or more). The longer of this setting and any existing deferral applies:
+an away escalation with the built-in 30-minute deferral still waits 30 minutes with a setting of 10, or 45 minutes with a
+setting of 45. `unset` removes only the chosen minimum; existing deferrals still apply. The wait changes only the post to
+that person. The alert still reaches the team's agents at once, and nothing is approved, denied or closed for anyone.
+
+- **Answered during the wait:** nothing is posted, and the alert's row records `delivery-deferral-dropped`.
+- **Still waiting when the wait ends, or OpenRig can't tell:** the alert posts then, as loud as the person's settings
+  make it. An answer counts only for the prompts the alert carries: if a new prompt joins it after the answer,
+  or another agent takes over the seat with a prompt of its own, the alert posts when the wait ends.
+- **A prompt no agent on the team can answer still waits the whole delay.** OpenRig doesn't end the wait early when
+  only a person can approve the prompt, so the person hears of it only when the wait ends. Choose a wait you'd accept
+  for those prompts too.
+- **The wait's end is fixed** when the alert would first have posted. Claiming the alert, waking its seat or anything
+  else that happens to the alert doesn't restart it, and a daemon restart doesn't change it.
+- **Confirming an answer:** OpenRig records that a seat's prompt was answered on its wake-retry cycle
+  (`queue.wake_retry_interval_seconds`, 5 minutes by default), and closes the alert then if an agent hasn't already.
+  If the seat reads answered when the wait ends but OpenRig hasn't recorded it yet, OpenRig waits up to one more cycle,
+  plus a minute, for that record, then posts if it's still not there. That holds whether the alert is still open or an
+  agent has already closed it. If someone is holding the alert as blocked when the wait ends, it posts then.
+- **A post that can't be sent:** each try is recorded on the alert's row (`delivery-deferral-dispatching ... attempt=N`,
+  and `delivery-deferral-attempt-failed ... attempt=N` for a failed one). Tries repeat until OpenRig records the post,
+  waiting longer each time: 5 minutes before the first repeat, or the wait if that's longer, then twice as long before
+  each one after, never more than an hour between tries. A try OpenRig's gateway refused sent nothing, so the next try
+  sends it again, and if the prompt is answered before then, nothing posts. A try the gateway accepted but couldn't
+  deliver stays queued there and goes out when the daemon restarts, as other OpenRig posts do, even if the alert has
+  closed by then. A later try reuses the same delivery ID: while the gateway still holds the post it isn't queued
+  again, and a post OpenRig has recorded, or one a resend finds in the channel, isn't posted again. Delivery isn't
+  exactly once: if Slack took a post but its reply was lost, and the resend can't read the channel's history in full,
+  it posts again.
+
+`rig gateway human show <id>` prints the setting as `permission-alert-delay`. An older daemon doesn't know this setting
+and refuses a person's file that has it, so unset it before going back to an older version.
+
+By default every post goes to the one channel from `rig slack setup --channel`.
 To follow each rig separately, post a rig's items, or a single seat's, to its own channel:
 
 ```bash
@@ -286,6 +326,12 @@ entries, each with an optional `"inbound"` seat. Saving refuses any other field.
 connector reads the file, and `rig slack status` names it. A private channel can be a target once
 the app has the private-channel scopes ([Using a private channel](#using-a-private-channel)).
 Direct messages are not supported targets.
+
+After a hand edit that leaves `slack-connector.json` invalid JSON, commands that change it, such as `rig slack setup`,
+`channel-map set` or `enable`, name the file and the error and change nothing. `rig slack status`, `verify` and
+`channel-map list` go on with the defaults and say first that the file is malformed (`configProblem` with `--json`). A
+connector that starts with such a file runs on the defaults too: it doesn't use Slack, and it keeps delivering through a
+relay. Fix the file, then restart the daemon.
 
 ## Named bots (optional)
 

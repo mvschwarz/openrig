@@ -226,8 +226,9 @@ export function packageCommand(depsOverride?: StatusDeps): Command {
   // rig package rollback <installId>
   cmd
     .command("rollback <installId>")
-    .description("Rollback an install")
-    .action(async (installId: string) => {
+    .description("Rollback an install; stops when a file was edited since")
+    .option("--discard-edits", "Roll back even so, and throw away the edits made to installed files since the install")
+    .action(async (installId: string, opts: { discardEdits?: boolean }) => {
       const deps = getDeps();
       const client = await getClient(deps);
       if (!client) { process.exitCode = 1; return; }
@@ -236,8 +237,10 @@ export function packageCommand(depsOverride?: StatusDeps): Command {
         installId: string;
         restored: string[];
         deleted: string[];
+        discardedEdits?: string[];
+        editedFiles?: string[];
         error?: string;
-      }>(`/api/packages/${encodeURIComponent(installId)}/rollback`);
+      }>(`/api/packages/${encodeURIComponent(installId)}/rollback`, opts.discardEdits ? { discardEdits: true } : undefined);
 
       if (res.status >= 500) {
         console.error(res.data.error ?? "Rollback failed");
@@ -247,10 +250,12 @@ export function packageCommand(depsOverride?: StatusDeps): Command {
 
       if (res.status >= 400) {
         console.error(res.data.error ?? "Rollback failed");
+        if (res.data.editedFiles?.length) console.error("Nothing was changed. To throw these edits away, add --discard-edits.");
         process.exitCode = 1;
         return;
       }
 
+      for (const f of res.data.discardedEdits ?? []) console.log(`Discarded the edits in ${f}`);
       console.log(`Rolled back ${res.data.installId}: ${res.data.restored.length} restored, ${res.data.deleted.length} deleted`);
       if (res.data.restored.length > 0) {
         for (const f of res.data.restored) { console.log(`  restored: ${f}`); }

@@ -34,7 +34,7 @@ export const EVENT_LOOP_DELAY_RESOLUTION_MS = 10;
 /**
  * How often `lastTickAt` is refreshed (ms). 4 Hz is cheap; a wedged loop stops
  * firing this interval, so `lastTickAgeMs` becomes the deterministic stall
- * signal (it grows by real wall-clock time while the loop is blocked).
+ * signal (it grows in real time while the loop is blocked).
  */
 export const EVENT_LOOP_TICK_INTERVAL_MS = 250;
 
@@ -115,7 +115,7 @@ export interface EventLoopSnapshot {
   lagP99Ms: number;
   /** Event-loop utilization ratio (0..1) over the monitor's lifetime. */
   utilization: number;
-  /** Wall-clock ms since the last recorded tick (grows while the loop stalls). */
+  /** Whole ms since the last recorded tick (grows while the loop stalls). */
   lastTickAgeMs: number;
   /** Verdict from {@link evaluateEventLoopHealthy}. */
   healthy: boolean;
@@ -124,7 +124,7 @@ export interface EventLoopSnapshot {
 }
 
 export interface EventLoopMonitorOptions {
-  /** Injectable clock for deterministic tests. Defaults to Date.now. */
+  /** Clock for the last-tick age. Defaults to the monotonic clock: a wall-clock step must not read as a stall. */
   now?: () => number;
   /** Histogram resolution (ms). Defaults to {@link EVENT_LOOP_DELAY_RESOLUTION_MS}. */
   resolutionMs?: number;
@@ -165,7 +165,7 @@ export class EventLoopMonitor {
   private lastElu: { active: number; idle: number };
 
   constructor(opts: EventLoopMonitorOptions = {}) {
-    this.now = opts.now ?? Date.now;
+    this.now = opts.now ?? (() => performance.now());
     this.monotonicNow = opts.monotonicNow ?? (() => performance.now());
     this.monotonicTick = this.monotonicNow();
     this.onTick = opts.onTick;
@@ -265,7 +265,7 @@ export class EventLoopMonitor {
     const lagMeanMs = Number.isFinite(this.histogram.mean) ? this.histogram.mean / NS_PER_MS : 0;
     const lagP99Ms = this.histogram.percentile(99) / NS_PER_MS;
     const elu = performance.eventLoopUtilization(this.eluBaseline);
-    const lastTickAgeMs = Math.max(0, this.now() - this.lastTickAt);
+    const lastTickAgeMs = Math.max(0, Math.floor(this.now() - this.lastTickAt));
     return {
       lagMeanMs,
       lagP99Ms,

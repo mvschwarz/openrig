@@ -98,6 +98,22 @@ describe("WhoamiService", () => {
     expect(result!.edges.incoming).toHaveLength(0);
   });
 
+  it("projects local-node escalation edges but omits deferred address targets", () => {
+    const { rig, nodeA, nodeB } = seedRig();
+    const otherRig = rigRepo.createRig("other-rig");
+    rigRepo.addNode(otherRig.id, "review.lead", { runtime: "codex" });
+    rigRepo.addEdge(rig.id, nodeA.id, nodeB.id, "escalates_to");
+    rigRepo.addEdge(rig.id, nodeA.id, "review-lead@other-rig", "escalates_to");
+    rigRepo.addEdge(rig.id, nodeA.id, "dev-qa@my-rig", "escalates_to");
+
+    const result = svc.resolve({ nodeId: nodeA.id });
+
+    expect(rigRepo.getRig(rig.id)!.edges.filter(edge => edge.kind === "escalates_to")).toHaveLength(3);
+    expect(result!.edges.outgoing.filter(edge => edge.kind === "escalates_to")).toEqual([
+      { kind: "escalates_to", to: { logicalId: "dev.qa", sessionName: "dev-qa@my-rig" } },
+    ]);
+  });
+
   it("peers list excludes the queried node itself, uses current sessions", () => {
     const { nodeA } = seedRig();
     const result = svc.resolve({ nodeId: nodeA.id });

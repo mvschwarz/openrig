@@ -12,17 +12,26 @@ export function singleFlight(task: () => Promise<void>): () => Promise<void> {
   let active: Promise<void> | null = null;
   let dirty = false;
   const run = async (): Promise<void> => {
-    do {
-      dirty = false;
-      await task(); // rejection propagates to every awaiting caller; finally releases the guard
-    } while (dirty);
+    try {
+      do {
+        dirty = false;
+        let result: Promise<void>;
+        try { result = task(); }
+        catch (error) { result = Promise.reject(error); }
+        // Always yield before releasing the guard, including a synchronous task throw.
+        await result; // rejection propagates to every awaiting caller
+      } while (dirty);
+    } finally {
+      // Release with the final dirty check, before another microtask can join a finished run.
+      active = null;
+    }
   };
   return () => {
     if (active) {
       dirty = true; // the trailing pass will represent this request
       return active;
     }
-    active = run().finally(() => { active = null; });
+    active = run();
     return active;
   };
 }

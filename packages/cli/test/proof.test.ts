@@ -5,6 +5,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Command } from "commander";
 import YAML from "yaml";
 import {
   proofCommand,
@@ -14,6 +15,7 @@ import {
   C1_ARTIFACT_TYPES,
   C1_VERDICTS,
 } from "../src/commands/proof.js";
+import { scopeCommand } from "../src/commands/scope.js";
 
 describe("validateC1Header (pure)", () => {
   const valid = {
@@ -259,6 +261,66 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(errs.join("\n")).toContain("item one");
   });
 
+  it("a SPEC in Studio's shape: --evidences names its R by number, an unknown R warns, and a drop naming none is advised", async () => {
+    fs.writeFileSync(
+      path.join(sliceDir, "SPEC.md"),
+      "---\nid: OPR.X.19\n---\n# s\n## Intent\nx\n## Requirements\n- [R1. a scaffold placeholder, not a promise]\n- R1. Book a class. Observable: it shows under My bookings.\n- R2. Cancel it. Observable: the place frees.\n- R3) Rebook it. Observable: the new time shows.\n- R4 - Pay. Observable: a receipt.\n## Out of scope\n- none\n",
+    );
+    await run(baseArgs(["--evidences", "r1,R7"]));
+    expect(process.exitCode).toBeUndefined();
+    const out = errs.join("\n");
+    // R3) and R4 - count as Studio's Work counts them.
+    expect(out).toContain("evidences ref 'R7' matches no R in SPEC.md's ## Requirements (known: R1, R2, R3, R4)");
+    expect(out).not.toContain("'r1'");
+    expect(out).not.toContain("treated as no declared contract");
+    errs.length = 0;
+    await run(baseArgs(["--name", "qa-two.md"]));
+    expect(errs.join("\n")).toContain("this drop names no R from SPEC.md's ## Requirements");
+  });
+
+  it("an R is read as Studio's Work reads it: never from a comment or a fenced block, a qualified heading counts, R01 is R1", async () => {
+    // In a walk, an R left inside the scaffold's comment was accepted by --evidences while Work said it tracks no promise.
+    fs.writeFileSync(
+      path.join(sliceDir, "SPEC.md"),
+      "---\nid: OPR.X.20\n---\n# s\n## Key requirements\n<!-- For example:\n- R1. A draft left in the comment. Observable: none.\n-->\n```\n- R2. Inside a fence. Observable: none.\n```\n- **R03.** Book a class. Observable: it shows.\n        - R4. Indented past a bullet. Observable: none.\n## Requirements\n- R5. A second requirements section Work doesn't read.\n",
+    );
+    await run(baseArgs(["--evidences", "R1,R2,R3,R4,R5"]));
+    const out = errs.join("\n");
+    for (const r of ["R1", "R2", "R4", "R5"]) expect(out).toContain(`evidences ref '${r}' matches no R in SPEC.md's ## Requirements (known: R3)`);
+    expect(out).not.toContain("evidences ref 'R3'");
+  });
+
+  it("an R named by its exact text: the whole bullet, or the promise as Work shows it (wrapped lines joined)", async () => {
+    fs.writeFileSync(
+      path.join(sliceDir, "SPEC.md"),
+      "---\nid: OPR.X.21\n---\n# s\n## Requirements\n- R1. Book a class. Observable: it shows under My bookings.\n- **R2.** Cancel a booking\n  and free the place. Observable: the place frees.\n",
+    );
+    await run(baseArgs(["--evidences", "Book a class."]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+    expect(errs.join("\n")).not.toContain("this drop names no R");
+    errs.length = 0;
+    await run(baseArgs(["--name", "qa-two.md", "--evidences", "R1. Book a class. Observable: it shows under My bookings."]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+    errs.length = 0;
+    await run(baseArgs(["--name", "qa-three.md", "--evidences", "Cancel a booking and free the place."]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+  });
+
+  it("a blank proof contract heading in IMPLEMENTATION-PRD.md authors nothing: the R list stands, and an unknown R still warns", async () => {
+    fs.writeFileSync(path.join(sliceDir, "SPEC.md"), "---\nid: OPR.X.22\n---\n# s\n## Requirements\n- R1. Book a class. Observable: it shows.\n");
+    fs.writeFileSync(path.join(sliceDir, "IMPLEMENTATION-PRD.md"), "# Plan\n\n## Proof contract\n\n## Approach\n\nA form.\n");
+    await run(baseArgs(["--evidences", "R1,R7"]));
+    const out = errs.join("\n");
+    expect(out).toContain("evidences ref 'R7' matches no R in SPEC.md's ## Requirements (known: R1)");
+    expect(out).not.toContain("evidences ref 'R1'");
+  });
+
+  it("a comment inside a wrapped bold R label is removed as Work removes it, so the R still counts", async () => {
+    fs.writeFileSync(path.join(sliceDir, "SPEC.md"), "---\nid: OPR.X.23\n---\n# s\n## Requirements\n- **R1. Book <!-- a note\nover two lines -->a class.** Observable: booking visible.\n- R2. Cancel. Observable: cancellation visible.\n");
+    await run(baseArgs(["--evidences", "R1,R2"]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+  });
+
   it("zero noise: NO contract declared => no contract advisory", async () => {
     await run(baseArgs());
     expect(errs.join("\n")).not.toContain("ADVISORY (D2");
@@ -319,9 +381,11 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(echo.contractItemsDeclared).toBe(0);
   });
 
-  it("source: a present-but-empty ## Proof contract => contractSource 'prd', zero items (authored-empty, distinct from null)", async () => {
+  // A blank heading authors no contract: it reads as no section at all (source null), so the next source or a slice's R list stands,
+  // as the daemon's judge and review read it.
+  it("source: a present-but-empty ## Proof contract => contractSource null, zero items (a blank heading authors nothing)", async () => {
     const echo = await jsonEcho("# PRD\n## Proof contract\n\n## Next\n- [ ] later\n", "", "qa-empty.md");
-    expect(echo.contractSource).toBe("prd");
+    expect(echo.contractSource).toBeNull();
     expect(echo.contractItemsDeclared).toBe(0);
   });
 });
@@ -388,6 +452,158 @@ describe("rig proof add --name traversal rejection (rev1-r2 fixback)", () => {
     await runAdd("qa-clear.md");
     expect(process.exitCode).toBeUndefined();
     expect(fs.existsSync(path.join(sliceDir, "proof", "qa-clear.md"))).toBe(true);
+  });
+
+  it.each(["..notes.md", "..qa-clear.MD", "..md"])(
+    "accepts valid bare '..'-prefixed Markdown filename %s inside proof/",
+    async (name) => {
+      const readmeBefore = fs.readFileSync(path.join(sliceDir, "README.md"), "utf8");
+      await runAdd(name);
+      expect(process.exitCode).toBeUndefined();
+      const proofDir = path.join(sliceDir, "proof");
+      const target = path.join(proofDir, name);
+      expect(fs.existsSync(target)).toBe(true);
+      expect(fs.readdirSync(proofDir)).toContain(name);
+      expect(fs.readFileSync(target, "utf8")).toContain("traversal attempt body");
+      expect(fs.readFileSync(path.join(sliceDir, "README.md"), "utf8")).toBe(readmeBefore);
+    },
+  );
+
+  it("rig scope audit recognizes a '..'-prefixed proof drop as populated proof/ while still ignoring .DS_Store", async () => {
+    fs.writeFileSync(path.join(workRoot, "missions", "release-x", "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "README.md"), "---\nid: OPR.X.19\nstatus: done\n---\n# done\n");
+    fs.writeFileSync(path.join(sliceDir, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "PROOF.md"), "# Proof\n");
+    await runAdd("..notes.md");
+    expect(process.exitCode).toBeUndefined();
+
+    const hiddenSlice = path.join(workRoot, "missions", "release-x", "slices", "20-hidden-only");
+    fs.mkdirSync(path.join(hiddenSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(hiddenSlice, "README.md"), "---\nid: OPR.X.20\nstatus: done\n---\n# hidden\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROOF.md"), "# Proof\n");
+    fs.writeFileSync(path.join(hiddenSlice, "proof", ".DS_Store"), "finder metadata");
+
+    const buf: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    const origExit = process.exit;
+    process.stdout.write = ((c: unknown) => { buf.push(String(c)); return true; }) as typeof process.stdout.write;
+    process.exit = ((code?: number) => { throw new Error(`__EXIT__${code ?? 0}`); }) as typeof process.exit;
+    const program = new Command();
+    program.addCommand(scopeCommand());
+    program.exitOverride();
+    try {
+      await program.parseAsync(["node", "rig", "scope", "audit", "--mission", "release-x", "--json", "--workspace", workRoot]);
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (!msg.startsWith("__EXIT__")) throw err;
+    } finally {
+      process.stdout.write = origWrite;
+      process.exit = origExit;
+    }
+    const out = buf.join("");
+    const report = JSON.parse(out.slice(out.indexOf("{"))) as {
+      slices: Array<{ name: string; findings: Array<{ kind: string }> }>;
+    };
+    const dotdot = report.slices.find((s) => s.name === "19-signal-layer");
+    const hidden = report.slices.find((s) => s.name === "20-hidden-only");
+    expect(dotdot?.findings.some((f) => f.kind === "missing_proof")).toBe(false);
+    expect(dotdot?.findings.some((f) => f.kind === "proof_artifact_c1_invalid")).toBe(false);
+    expect(hidden?.findings.some((f) => f.kind === "missing_proof")).toBe(true);
+  });
+
+  it("rig scope audit still counts readable '..notes.md' beside a dangling hidden markdown sibling", async () => {
+    fs.writeFileSync(path.join(workRoot, "missions", "release-x", "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "README.md"), "---\nid: OPR.X.19\nstatus: done\n---\n# done\n");
+    fs.writeFileSync(path.join(sliceDir, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(sliceDir, "PROOF.md"), "# Proof\n");
+    await runAdd("..notes.md");
+    expect(process.exitCode).toBeUndefined();
+    fs.symlinkSync(
+      path.join(workRoot, "does-not-exist.md"),
+      path.join(sliceDir, "proof", "..dangling.md"),
+    );
+
+    const hiddenSlice = path.join(workRoot, "missions", "release-x", "slices", "20-hidden-only");
+    fs.mkdirSync(path.join(hiddenSlice, "proof"), { recursive: true });
+    fs.writeFileSync(path.join(hiddenSlice, "README.md"), "---\nid: OPR.X.20\nstatus: done\n---\n# hidden\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROGRESS.md"), "# Progress\n");
+    fs.writeFileSync(path.join(hiddenSlice, "PROOF.md"), "# Proof\n");
+    fs.writeFileSync(path.join(hiddenSlice, "proof", ".DS_Store"), "finder metadata");
+
+    const buf: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    const origExit = process.exit;
+    process.stdout.write = ((c: unknown) => { buf.push(String(c)); return true; }) as typeof process.stdout.write;
+    process.exit = ((code?: number) => { throw new Error(`__EXIT__${code ?? 0}`); }) as typeof process.exit;
+    const program = new Command();
+    program.addCommand(scopeCommand());
+    program.exitOverride();
+    try {
+      await program.parseAsync(["node", "rig", "scope", "audit", "--mission", "release-x", "--json", "--workspace", workRoot]);
+    } catch (err) {
+      const msg = (err as Error).message ?? "";
+      if (!msg.startsWith("__EXIT__")) throw err;
+    } finally {
+      process.stdout.write = origWrite;
+      process.exit = origExit;
+    }
+    const out = buf.join("");
+    const report = JSON.parse(out.slice(out.indexOf("{"))) as {
+      slices: Array<{ name: string; findings: Array<{ kind: string }> }>;
+    };
+    const dotdot = report.slices.find((s) => s.name === "19-signal-layer");
+    const hidden = report.slices.find((s) => s.name === "20-hidden-only");
+    expect(dotdot?.findings.some((f) => f.kind === "missing_proof")).toBe(false);
+    expect(hidden?.findings.some((f) => f.kind === "missing_proof")).toBe(true);
+  });
+
+  it("accepts a --file source whose stem starts with '..' without --name", async () => {
+    const source = path.join(workRoot, "..notes.txt");
+    fs.writeFileSync(source, "dotdot stem evidence\n");
+    const cmd = proofCommand();
+    cmd.exitOverride();
+    await cmd.parseAsync([
+      "node", "proof", "--workspace", workRoot,
+      "add", "19-signal-layer", "--mission", "release-x",
+      "--artifact-type", "qa", "--verdict", "CLEAR",
+      "--candidate-sha", "abc1234", "--money-evidence", "m",
+      "--file", source,
+    ]);
+    expect(process.exitCode).toBeUndefined();
+    const target = path.join(sliceDir, "proof", "..notes.md");
+    expect(fs.existsSync(target)).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toContain("dotdot stem evidence");
+
+    fs.writeFileSync(source, "updated dotdot stem evidence\n");
+    const replaceCmd = proofCommand();
+    replaceCmd.exitOverride();
+    await replaceCmd.parseAsync([
+      "node", "proof", "--workspace", workRoot,
+      "add", "19-signal-layer", "--mission", "release-x",
+      "--artifact-type", "qa", "--verdict", "CLEAR",
+      "--candidate-sha", "abc1234", "--money-evidence", "m",
+      "--file", source, "--replace",
+    ]);
+    expect(process.exitCode).toBeUndefined();
+    expect(fs.readFileSync(target, "utf8")).toContain("updated dotdot stem evidence");
+  });
+
+  it("still rejects '.', '..', separators, absolute paths, and non-markdown '..'-prefixed names", async () => {
+    const proofDir = path.join(sliceDir, "proof");
+    for (const name of [".", "..", "../escape.md", "sub/note.md", "a\\b.md", path.join(workRoot, "abs.md")]) {
+      errs.length = 0;
+      process.exitCode = undefined;
+      await runAdd(name);
+      expect(process.exitCode, `name '${name}' must be rejected`).toBe(1);
+      expect(errs.join("\n"), `name '${name}' should report not a plain filename`).toContain("not a plain filename");
+    }
+    errs.length = 0;
+    process.exitCode = undefined;
+    await runAdd("..notes.txt");
+    expect(process.exitCode).toBe(1);
+    expect(errs.join("\n")).toContain("not a Markdown artifact filename");
+    expect(!fs.existsSync(proofDir) || fs.readdirSync(proofDir).length === 0).toBe(true);
   });
 });
 

@@ -105,6 +105,16 @@ it("carries readsBack to the other machine only when the caller says it shows th
   expect(calls[1]!.body).not.toHaveProperty("readsBack");
 });
 
+it("carries --raw and deliver-now-or-not-at-all to the other machine, so a refused one isn't kept as a queue row there (#5108)", async () => {
+  await send({ session: "dev-impl@lab", text: "/compact", host: "box2", raw: true }, "dev-lead@lab");
+  await send({ session: "dev-impl@lab", text: "now only", host: "box2", deliverNowOrNotAtAll: true }, "dev-lead@lab");
+  await send({ session: "dev-impl@lab", text: "plain", host: "box2" }, "dev-lead@lab");
+  expect(calls[0]!.body).toMatchObject({ raw: true });
+  expect(calls[1]!.body).toMatchObject({ deliverNowOrNotAtAll: true });
+  expect(calls[2]!.body).not.toHaveProperty("raw");
+  expect(calls[2]!.body).not.toHaveProperty("deliverNowOrNotAtAll");
+});
+
 it("an unsigned send goes unsigned: no sender header, and the envelope's unknown-sender marker", async () => {
   const out = await send({ session: "dev-impl@lab", text: "hello", host: "box2", actorSession: "claimed@lab" });
   expect(out.status).toBe(200);
@@ -440,6 +450,17 @@ it("a broadcast naming another machine goes to that machine's own broadcast rout
   // A raw broadcast stays raw there, and the host isn't carried.
   expect(calls[0]!.body).not.toHaveProperty("envelopeSender");
   expect(calls[0]!.body).not.toHaveProperty("host");
+  expect(local.broadcast).not.toHaveBeenCalled();
+});
+
+it.each([
+  [{ waitForIdleMs: -5 }],
+  [{ waitForIdleMs: 1000, force: true }],
+])("a broadcast naming another machine with a wait it can't use (%j) is answered here, and nothing goes to that machine", async (wait) => {
+  answer = fanned("worker-a@other");
+  const out = await broadcast({ rig: "other", text: "standup in 5", host: "box2", ...wait }, "sender-a@team");
+  expect(out).toMatchObject({ status: 400, data: { ok: false, reason: "invalid_wait_for_idle" } });
+  expect(calls).toHaveLength(0);
   expect(local.broadcast).not.toHaveBeenCalled();
 });
 

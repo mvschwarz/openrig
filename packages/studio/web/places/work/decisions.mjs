@@ -1,9 +1,11 @@
 // @ts-check
 // Work › Decisions: what's been settled. The kit's list and detail (.or-split): the list newest first; the detail is the
 // decision, who asked and who decided, what was weighed (the ask's own options, when its row can be read), why, and Change / Retire / Ask
-// the asker. No "Cited in" (it isn't built). Reads /api/places/decisions; any admitted person may change or retire one, always attributed.
+// the asker, and where agents cited it (Cited in: each citing agent's own sentence, who and when, and a link to the work). Reads
+// /api/places/decisions; any admitted person may change or retire one, always attributed.
 import { html, nothing, render, mount } from "../../shell/tpl.mjs";
 import { keyed, styles } from "./view.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
 import { dayWords, dayClock } from "../../shell/times.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { pairedNow } from "../../shell/paired.mjs";   // other machines paired: an empty view here isn't the fleet's, so no empty-success line
@@ -17,8 +19,8 @@ export const WORDS = {
   meta: (d) => [`Decided by ${decider(d)}`, dayWords(d.at)].filter(Boolean).join(" · "),
   chip: { active: "DECIDED", changed: "CHANGED", retired: "RETIRED" },
   // The board: "Asked by ada-lead · came up through alex-lead → maya-lead · decided by Rosa …", day first.
-  origin: (d) => [d.askedBy ? `Asked by ${short(d.askedBy)}` : null, d.path?.length > 1 ? `came up through ${d.path.map(short).join(" → ")}` : null,
-    `decided by ${decider(d)}`, dayClock(d.at) || null].filter(Boolean).join(" · ").replace(/^decided/, "Decided"),
+  origin: (d) => { const nm = namesOf(partiesOfDecision(d)); return [d.askedBy ? `Asked by ${nm(d.askedBy)}` : null, d.path?.length > 1 ? `came up through ${d.path.map(nm).join(" → ")}` : null,
+    `decided by ${decider(d)}`, dayClock(d.at) || null].filter(Boolean).join(" · ").replace(/^decided/, "Decided"); },
   copy: (id) => `Copy ${id}`,
   weighed: "What was weighed", chosen: "Chosen",
   whyHead: "Why", said: (d) => `${d.decidedBy?.you ? "You" : d.decidedBy?.name ?? "Someone"}: “${d.reason}”`,
@@ -37,10 +39,18 @@ export const WORDS = {
   appliesTo: (d) => `Applies to: ${d.reach === "rig" ? `all of the ${d.names?.rig ?? ""} rig's work` : d.names?.[d.reach] ?? ""}`, changeWhere: "Change where it applies", done: "Done",
   reachChoice: { slice: (n) => `Only ${n.slice}`, mission: (n) => `All of ${n.mission}`, project: (n) => `All of ${n.project}` },
   more: "Show more decisions",   // the newest 50 load first
+  // Cited in: where agents acted on it, newest first. Each is the agent's own sentence on the work (or a plain line when none names it),
+  // the agent and the day, and the work it was cited on.
+  citedHead: "Cited in", citedNoSentence: "Cited on this work.", openWork: "Open the work",
+  citedBy: (who, at) => [who, dayClock(at)].filter(Boolean).join(" · "),
+  citedMore: (n) => (n === 1 ? "and 1 earlier citation" : `and ${n} earlier citations`),
+  citedUnknown: "Where agents cited it couldn't be read just now.",
   unreadable: "Decisions can't be read right now.",
   noneShown: "None of the loaded decisions is this kind.",
 };
-const short = (s) => String(s ?? "").split("@")[0];
+/** One decision's agents (its asker and the path it came up through), named by Live's one rule: two with one short name read apart.
+ *  @param {any} d */
+const partiesOfDecision = (d) => [d?.askedBy, ...(Array.isArray(d?.path) ? d.path : [])].filter((a) => typeof a === "string" && a);
 
 const roots = new WeakMap();
 const draw = (el, tpl) => { let r = roots.get(el); if (!r || r.parentNode !== el) { r = mount(el); roots.set(el, r); } render(tpl, r); };
@@ -121,7 +131,7 @@ export function detail(d, ctx, state, act) {
   const askIt = () => ctx.askAbout?.({ item: d.source?.qitemId ?? null, agent: asker, ref: null, title: d.title });
   const acts = state.mode === "peek" ? [] : [
     d.status === "active" && state.mode !== "change" ? html`<button class="or-act main" type="button" ?disabled=${state.busy} @click=${() => act("open-change")}>${WORDS.change}</button>` : nothing,
-    asker && ctx.askAbout ? html`<button class="or-act" type="button" data-ask-asker @click=${askIt}>${WORDS.ask(short(asker))}</button>` : nothing,
+    asker && ctx.askAbout ? html`<button class="or-act" type="button" data-ask-asker @click=${askIt}>${WORDS.ask(namesOf(partiesOfDecision(d))(asker))}</button>` : nothing,
     // Retire is the red one, last on the card (red only for Remove/Retire-type actions; kit .or-act.danger).
     d.status === "active" && state.mode !== "change" ? html`<button class="or-act danger" type="button" ?disabled=${state.busy} @click=${() => act("retire")}>${WORDS.retire}</button>` : nothing].filter((x) => x !== nothing);
   return html`<div class="dec-top"><span class="or-chip mono ${d.status === "active" ? "ok" : ""}" data-status="${d.status}">${WORDS.chip[d.status] ?? d.status}</span>${
@@ -138,9 +148,22 @@ export function detail(d, ctx, state, act) {
     ${weighed.length ? html`<section class="dec-sec dec-weighed" aria-label=${WORDS.weighed}><h3 class="dec-kicker">${WORDS.weighed}</h3>${weighed.map((q) => html`${
       weighed.length > 1 ? html`<p class="dec-q">${q.question}</p>` : nothing}${q.options.map((o) => html`<div class="dec-opt" ?data-chosen=${o.chosen}><b>${o.label}</b>${o.chosen ? html`<span class="dec-chosen">${WORDS.chosen}</span>` : nothing}</div>`)}`)}</section>` : nothing}
     ${d.reason ? html`<section class="dec-sec dec-why"><h3 class="dec-kicker">${WORDS.whyHead}</h3><p>${WORDS.said(d)}</p></section>` : nothing}
+    ${citedIn(d, ctx)}
     ${form}
     ${acts.length ? html`<div class="or-acts dec-actions">${acts}</div>` : nothing}
     ${state.note ? html`<p class="dec-origin" role="alert">${state.note}</p>` : nothing}`;
+}
+
+/** Cited in: the decision's citations as the server reads them (the newest 50, each with its sentence), newest first; the rest counted,
+ *  and an unread list said so. Nothing when it has none. */
+function citedIn(d, ctx) {
+  const list = Array.isArray(d.citedIn) ? [...d.citedIn].reverse() : [];
+  if (!list.length) return d.citedUnknown ? html`<section class="dec-sec dec-cited"><h3 class="dec-kicker">${WORDS.citedHead}</h3><p class="dec-origin">${WORDS.citedUnknown}</p></section>` : nothing;
+  const nm = namesOf([...partiesOfDecision(d), ...list.map((c) => c.agent).filter((a) => typeof a === "string")]);
+  return html`<section class="dec-sec dec-cited" aria-label=${WORDS.citedHead}><h3 class="dec-kicker">${WORDS.citedHead}</h3>${list.map((c) => html`<div class="dec-cite">
+      <p class="dec-cite-said">${c.sentence || WORDS.citedNoSentence}</p>
+      <p class="dec-origin">${WORDS.citedBy(typeof c.agent === "string" ? nm(c.agent) : "", c.at)}${c.qitemId ? html` · <a class="or-link" href="${ctx.href({ work: { item: c.qitemId } })}">${WORDS.openWork}</a>` : nothing}</p></div>`)}${
+    d.citedMore ? html`<p class="dec-origin">${WORDS.citedMore(d.citedMore)}</p>` : nothing}${d.citedUnknown ? html`<p class="dec-origin">${WORDS.citedUnknown}</p>` : nothing}</section>`;
 }
 
 /** Where it applies, as a choice by the real names; Done saves it only when it moved. */

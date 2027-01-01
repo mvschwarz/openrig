@@ -551,7 +551,13 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.body).toContain(`--person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`);
     // A standing answer lives only in the conversation it was given in, so the person is offered to keep it for the seat
     // (read-only and scratch-run choices didn't survive a new conversation).
-    expect(ask.body).toContain(`The first time you decide under their words, ask them: "Do you want me to keep that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for ${SEAT} with \`rig seat set-permissions ${SEAT} --rules <file>\`, scoped exactly as they said it`);
+    expect(ask.body).toContain(`The first time you decide under their words, ask them: "Do you want me to keep that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for ${SEAT} with \`rig seat set-permissions ${SEAT} --rules <file> --reason='<why>'\`, scoped exactly as they said it`);
+    // --rules replaces the seat's whole saved rule set, so the file has to carry the entries it already has.
+    expect(ask.body).toContain("`--rules` replaces the seat's saved rules, so put its current allow, ask and deny entries in `<file>` with the new one");
+    // The saved rules are what an export reads (rigspec-exporter), not the authored spec, which an earlier --rules can leave behind.
+    expect(ask.body).toContain("with the new one: `rig export <its rig> -o <a new file>` writes them as that seat's `claude_permissions` (a seat listed without it has none saved), and its authored spec can be out of date.");
+    // A seat pool's agents are left out of the export (#3395), so a missing seat isn't "no rules": its denies are read from seat status.
+    expect(ask.body).toContain(`A seat pool's agent isn't in the export: it took its model's \`claude_permissions\` there when the pool added it, and \`rig seat status ${SEAT} --json\` shows its saved denies exactly, as \`permissions.account.openRigAdds.claudeDeny\` (the allow and ask lists beside it can also hold OpenRig's own entries).`);
     expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
     expect(ask.body).toContain("which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it");
     expect(ask.body).toContain("or pausing or stopping the work (do that, rather than muting the prompts)");
@@ -575,6 +581,23 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.body).not.toContain("Ask your person, showing them the action above");
     expect(ask.body).toContain(`rig seat decide-permission ${ask.qitemId} --option allow --relay --person-said`);
     expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
+  });
+
+  // A route that names a seat (a front door's own seat) makes the ask a task for that seat, not a card in Needs you, so it
+  // isn't told the card exists: it asks its person, as it does without Studio.
+  it("with Studio ready, a route that names a seat isn't told the prompt is a card: it asks its person", async () => {
+    const f = fixture({ people: [], studioUrl: "http://127.0.0.1:35701" });
+    // The front door's own seat, a seat of the team, as the route, as a front door's create records it (basis caller).
+    const rigId = (f.db.prepare("SELECT id FROM rigs WHERE name = 'perm-rig'").get() as { id: string }).id;
+    const frontNode = new RigRepository(f.db).addNode(rigId, "front.door", { runtime: "claude-code" });
+    new SessionRegistry(f.db).registerSession(frontNode.id, "front-door@perm-rig");
+    const work = await f.queueRepo.create({ sourceSession: "front-door@perm-rig", destinationSession: SEAT, body: "Update the docs",
+      returnRoute: "front-door@perm-rig", returnRouteBasis: "caller", nudge: false });
+    f.queueRepo.update({ qitemId: work.qitemId, actorSession: SEAT, state: "in-progress" });
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    expect(ask.destinationSession).toBe("front-door@perm-rig");
+    expect(ask.body).not.toContain("Studio's Needs you already shows this prompt");
+    expect(ask.body).toContain("Ask your person, showing them the action above, unless they've already told you how to handle actions like it.");
   });
 
   it("with Studio behind a sign-in door, links its Needs you at the door's address with no local-only warning", async () => {

@@ -647,7 +647,8 @@ async function main() {
       submit(`The person who answered your permission request (${toolCall.title}) also wrote:\n\n${said}`);
     };
     if (!askId) {
-      if (submitted.body?.code === "denied_by_seat") return refuse("the seat's operator chose to refuse its permission requests");
+      if (submitted.body?.code === "denied_by_seat") return refuse(submitted.body.refusalSource === "policy"
+        ? "the saved runner permission policy refused the request" : "the seat's operator chose to refuse its permission requests");
       if (NOT_LIVE.includes(submitted.body?.code)) {
         say(`[permission] cancelled: OpenRig says this isn't the seat's current request (${submitted.body.code})`);
         return CANCELLED;

@@ -1,5 +1,5 @@
-import { afterEach, describe, it, expect } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { authSwitch, resolveCodexHome } from "../src/domain/codex-auth.js";
@@ -19,7 +19,7 @@ function report(over: Record<string, unknown> = {}) {
   return { ok: true, planOnly: true, message: "planned", codexHome: HOME, peers: [], activity: { state: "idle", needsInput: null, detail: "" }, ...over };
 }
 
-function harness(opts: { plan?: Record<string, unknown>; run?: Record<string, unknown>; saved?: string[]; loggedIn?: boolean; saveFails?: string; activateFails?: string } = {}) {
+function harness(opts: { plan?: Record<string, unknown>; run?: Record<string, unknown>; saved?: string[]; loggedIn?: boolean; saveFails?: string; saveDetail?: string; activateFails?: string } = {}) {
   const calls: string[] = [];
   const homes = new Map([[HOME, { active: opts.loggedIn === false ? null as string | null : "personal", saved: new Set(opts.saved ?? ["personal", "work"]) }]]);
   const codexLogins = {
@@ -28,7 +28,7 @@ function harness(opts: { plan?: Record<string, unknown>; run?: Record<string, un
       calls.push(`save ${home} ${name}`);
       const h = homes.get(home);
       if (!h?.active) return { ok: false as const, reason: "not_configured" };
-      if (opts.saveFails) return { ok: false as const, reason: opts.saveFails };
+      if (opts.saveFails) return { ok: false as const, reason: opts.saveFails, ...(opts.saveDetail ? { detail: opts.saveDetail } : {}) };
       if (h.saved.has(name)) return { ok: false as const, reason: "name_taken" };
       h.saved.add(name);
       return { ok: true as const, name };
@@ -104,6 +104,53 @@ describe("rig provider switch --seat moves one seat to a login saved in the Code
     expect(r).toMatchObject({ outcome: "failed_safely", reasons: ["outgoing_login_not_saved"], message: expect.stringContaining("io_error") });
     expect(h.calls).toEqual(["plan dev-a@rig", `save ${HOME} ${BEFORE}`]);
     expect(h.homes.get(HOME)!.active).toBe("personal");
+    // One that belongs to somebody else says whose it is and how to fix it (#5798).
+    const theirs = harness({ saveFails: "not_owner", saveDetail: "auth.json belongs to PC\\other" });
+    expect((await theirs.svc.switchAccount({ seat: "dev-a@rig", toAccount: "work", forceUnsafe: false }, theirs.seatRestart)).message)
+      .toContain("(not_owner: auth.json belongs to PC\\other), so nothing changed");
+  });
+
+  // The real login files, with another command holding the recovery copy's lock (#5262). `meanwhile` runs while the
+  // switch's save waits for that lock, which is then released.
+  async function switchBehind(meanwhile: (files: { active: string; copy: string }) => void) {
+    const home = mkdtempSync(path.join(tmpdir(), "switch-lock-"));
+    try {
+      const profiles = path.join(home, "auth-profiles");
+      const active = path.join(home, "auth.json");
+      const copy = path.join(profiles, `${BEFORE}.json`);
+      mkdirSync(profiles, { mode: 0o700 });
+      writeFileSync(active, '{"login":"personal"}', { mode: 0o600 });
+      writeFileSync(path.join(profiles, "work.json"), '{"login":"work"}', { mode: 0o600 });
+      mkdirSync(`${copy}.lock`);
+      const waited = vi.spyOn(Atomics, "wait").mockImplementationOnce(() => {
+        meanwhile({ active, copy });
+        rmdirSync(`${copy}.lock`);
+        return "timed-out";
+      });
+      const h = harness({ plan: report({ codexHome: home }) });
+      const svc = new ProviderServiceImpl({ db: {} as never, listRigs: () => [], now: () => NOW });
+      const result = await svc.switchAccount({ seat: "dev-a@rig", toAccount: "work", forceUnsafe: false }, h.seatRestart);
+      const read = (file: string) => (existsSync(file) ? readFileSync(file, "utf8") : null);
+      return { result, waits: waited.mock.calls.length, calls: h.calls, active: read(active), copy: read(copy) };
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  it("a profile another command puts at the recovery copy's name is kept, and the switch changes nothing (#5262)", async () => {
+    const r = await switchBehind(({ copy }) => {
+      writeFileSync(`${copy}.other`, '{"login":"other"}', { mode: 0o600 });
+      renameSync(`${copy}.other`, copy);
+    });
+    expect(r).toMatchObject({ waits: 1, calls: ["plan dev-a@rig"], active: '{"login":"personal"}', copy: '{"login":"other"}' });
+    expect(r.result).toMatchObject({ outcome: "failed_safely", reasons: ["outgoing_login_not_saved"], message: expect.stringContaining("(name_taken)") });
+  });
+
+  it("a login that can't be found any more once the save has its lock stops the switch: there's no copy to undo with (#5262)", async () => {
+    const r = await switchBehind(({ active }) => rmSync(active));
+    expect(r).toMatchObject({ waits: 1, calls: ["plan dev-a@rig"], active: null, copy: null });
+    expect(r.result).toMatchObject({ outcome: "failed_safely", reasons: ["outgoing_login_not_saved"], message: expect.stringContaining("(io_error)") });
   });
 
   it("an unknown sign-in state doesn't stop an authorized move", async () => {
