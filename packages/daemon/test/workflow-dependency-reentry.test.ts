@@ -762,4 +762,42 @@ describe("dependency graph re-entry through a routed exit", () => {
     // d ran twice: once before it failed back to a, and once after.
     expect(packetsOf(run.id, "d")).toHaveLength(2);
   });
+
+  // r starts p and q. j needs p and q, and x needs q. j.done goes to r and q.done goes to x. With y, y needs x and j.
+  // Every close has its own note ("<step> result <n>"), so each packet ID has exactly one note to pair with.
+  it.each([
+    { path: "completion scan", withY: false }, { path: "successor walk", withY: true },
+  ])("gives the second j the current p and q packets and notes, reached by the $path", async ({ withY }) => {
+    const steps: GraphStep[] = [{ id: "r", dependsOn: [] }, { id: "p", dependsOn: ["r"] },
+      { id: "q", dependsOn: ["r"], on: { done: "x" } }, { id: "j", dependsOn: ["p", "q"], on: { done: "r" } },
+      { id: "x", dependsOn: ["q"] }, ...(withY ? [{ id: "y", dependsOn: ["x", "j"] }] : [])];
+    const run = await start(graph(`rerun-join-${withY ? "walk" : "scan"}`, steps, 30));
+    const { results } = await drive(run, ["r.handoff", "p.handoff", "q.handoff", "x.handoff", "j.done",
+      "r.handoff", "p.handoff", "q.done", "x.handoff"]);
+    // The notes are r 1, p 2, q 3, x 4, j 5, r 6, p 7, q 8, x 9.
+    expect(results.map((result) => result.nextStepIds)).toEqual([["p", "q"], [], ["j", "x"], [], ["r"], ["p", "q"], [],
+      ["x"], ["j"]]);
+    expect(results[8]!.instance.status).toBe("active");
+    const [p1, q1] = [packetFor(results[0]!, "p"), packetFor(results[0]!, "q")];
+    const [p2, q2, x2] = [packetFor(results[5]!, "p"), packetFor(results[5]!, "q"), packetFor(results[7]!, "x")];
+    const firstJ = packetFor(results[2]!, "j");
+    const secondJ = packetFor(results[8]!, "j");
+    expect(packetsOf(run.id, "j")).toEqual([firstJ, secondJ]);
+    expect(packetsOf(run.id, "y")).toHaveLength(0);
+
+    // Positive control: the first j, released by q's handoff, lists p and q with their first packets and notes.
+    const first = queue.getById(firstJ)!.body;
+    expect(first).toContain(`p: packet ${p1}, note: p result 2`);
+    expect(first).toContain(`q: packet ${q1}, note: q result 3`);
+
+    // The second j follows x's handoff: its chain is x's packet and its prior note is x's note.
+    const second = queue.getById(secondJ)!;
+    expect(second.chainOfRecord).toEqual([x2]);
+    expect(second.body).toContain("Prior step note: x result 9");
+    // It lists each current prerequisite packet with its own note, and nothing from the first pass.
+    expect(second.body, "the second j lists its prerequisite results").toContain("Prerequisite results");
+    expect(second.body).toContain(`p: packet ${p2}, note: p result 7`);
+    expect(second.body).toContain(`q: packet ${q2}, note: q result 8`);
+    for (const old of [p1, q1, "p result 2", "q result 3"]) expect(second.body).not.toContain(old);
+  });
 });

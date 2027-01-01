@@ -1522,10 +1522,10 @@ export class WorkflowProjector {
         }
       }
 
-      // For a join that dependency readiness released, each prerequisite and the packet and note of its latest
-      // completion, this closure's included. A mapped route or a re-run starts a step without that readiness, so its
-      // prerequisites' latest completions may be stale: they get no list.
-      const prerequisiteResults = (step: WorkflowStepSpec) => mappedTarget || rerunStepIds.has(step.id)
+      // For a join, each prerequisite and the packet and note of its latest completion, this closure's included. Both
+      // walks wait for every input to be current before they select a join. An explicit route can start a step earlier,
+      // so its prerequisites' latest completions may be stale: it gets no list.
+      const prerequisiteResults = (step: WorkflowStepSpec) => mappedTarget
         || (step.depends_on ?? []).length < 2 ? undefined
         : step.depends_on!.filter((stepId) => completed.has(stepId)).map((stepId) => {
           if (stepId === currentStep.id) return { stepId, packetId: input.currentPacketId, note: effectiveResultNote };
