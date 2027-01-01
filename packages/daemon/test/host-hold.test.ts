@@ -57,7 +57,7 @@ describe("the machine's own hold file", () => {
     expect(hold.holdsSession("dev1-impl@r01")).toBe(true);
     expect(hold.holdsSession("advisor-lead@kernel")).toBe(false);
     expect(hold.holdsSession("operator-agent@kernel")).toBe(false);
-    expect(hold.holdsSession("mike")).toBe(false);
+    expect(hold.holdsSession("alex")).toBe(false);
   });
 });
 
