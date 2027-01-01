@@ -79,6 +79,16 @@ Then open a new terminal and run `nvm install 22`. If nvm's installer says you n
 `xcode-select --install`, then its install command again. That's nvm v0.40.8's install command; [nvm's
 page](https://github.com/nvm-sh/nvm#install--update-script) has the newest.
 
+On Linux, a distribution's Node.js can be too old (Ubuntu 24.04's is 18). Even with a supported version,
+`npm install -g` can fail with `EACCES` when npm's global folder isn't writable by your account. If the failed
+path is inside the global prefix shown by `npm prefix -g`, install Node.js for your own account with
+[nvm](https://github.com/nvm-sh/nvm) (`nvm install 22`), open a new terminal and run the installer again. For a
+cache path or another location, follow npm's error for that path instead.
+If you use only Claude Code, add `--providers claude`
+(`curl -fsSL https://openrig.dev/install.sh | sh -s -- --providers claude`). Without it, setup also installs Codex, and
+if Codex's sign-in is all that's left, `INSTALLED, SETUP NOT COMPLETE` still means OpenRig is installed: run
+`rig setup --providers claude`.
+
 ## What happens, step by step
 
 Each step shows the command, so you can run it yourself.
