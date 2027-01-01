@@ -208,6 +208,30 @@ describe("wake records: inline review controls", () => {
     }
   }, 120_000);
 
+  it("an unplaced deposit stays unknown when its entry is begun again and a later deposit's end arrives (R4-C-F1)", async () => {
+    for (const deferWrites of [false, true]) {
+      db = cloneAllMigrationsTestDb();
+      const attempts = new WakeAttemptsStore(db, { deferWrites });
+      const gate = gateFor(() => seat("g1"), attempts, () => at(1));
+      const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+      const deposit = (id: string | null) => gate.complete(id, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      const unplaced = gate.consider(ask).attemptId;
+      await eventTurn();
+      for (let i = 0; i < 10_001; i++) {
+        gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: `filler-${i}`, evidenceKey: "e" });
+        if (i % 1000 === 999) await eventTurn();
+      }
+      await eventTurn();
+      deposit(unplaced);
+      // Eight more deposits of the same entry before the next flush: the ninth waiting deposit begins the entry again.
+      for (let i = 0; i < 8; i++) deposit(gate.consider({ ...ask, subject: `q-${i + 2}` }).attemptId);
+      gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+      await eventTurn();
+      expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(unplaced), `deferWrites=${deferWrites}`).toEqual({ fact: "unknown" });
+      db.close();
+    }
+  }, 120_000);
+
   it("an entry forgotten whole after 10,000 other entries leaves its reopened deposit for its own end, never the earlier one (R2-C-F1)", async () => {
     db = cloneAllMigrationsTestDb();
     let clock = 0;

@@ -57,7 +57,7 @@ const MAX_ENDS_PER_ENTRY = 8;
 /** A hook bridge's end of an outbox entry, with its place among this process's decisions and ends. */
 type BridgeEnd = { receipt: WakeReceipt; at: string; seq: number };
 /** An outbox entry's remembered ends, and the places of its deposits still waiting for one (by attempt id). */
-type BridgeEntry = { ends: BridgeEnd[]; deposits: Map<string, number | null> };
+type BridgeEntry = { ends: BridgeEnd[]; deposits: Map<string, number> };
 /** Deposits of one entry waiting for an end at once: a repeat that observed the same entry, or a reopened one. */
 const MAX_DEPOSITS_PER_ENTRY = 8;
 
@@ -115,7 +115,13 @@ export class WakeAttemptsStore {
   complete(attemptId: string | null, receipt: WakeReceipt, at: Date): void {
     if (!this.available || !attemptId) return;
     const row = this.unwritten.get(attemptId);
-    const depositOf = receipt.fact === "queued-not-started" && receipt.route === "hook-bridge" ? receipt.outboxId ?? null : null;
+    let depositOf = receipt.fact === "queued-not-started" && receipt.route === "hook-bridge" ? receipt.outboxId ?? null : null;
+    // A deposit whose decision's place in the order was already forgotten can never be ordered against its entry's ends:
+    // it is settled as unknown now, as its own receipt, so no later end, reset or flush can turn it into a result.
+    if (depositOf && !this.placeKnown(depositOf, attemptId)) {
+      receipt = { ...receipt, fact: "unknown" };
+      depositOf = null;
+    }
     if (row) {
       if (row.completed_at !== null) return this.written();
       if (depositOf) this.placeDeposit(depositOf, attemptId);
@@ -193,16 +199,12 @@ export class WakeAttemptsStore {
    *  - A deposit with a kept place takes the first end after it.
    *  - A deposit with no place at all was decided before every end its entry remembers (before this process started, or
    *    before its entry was forgotten whole, ends and places together, and begun again), so it takes the first one.
-   *  - A deposit whose decision's place was forgotten before its receipt landed can't be ordered against the ends its
-   *    entry already had: its first end settles it as `unknown`, never as that end's result by guess. */
+   *  A deposit whose decision's place was forgotten before its receipt landed is never one of these: `complete` settles
+   *  it as `unknown` when that receipt lands. */
   private endFor(outboxId: string, attempt: { attempt_id: string }): BridgeEnd | undefined {
     const entry = this.bridgeEntries.get(outboxId);
     if (!entry) return undefined;
-    const place = entry.deposits.has(attempt.attempt_id) ? entry.deposits.get(attempt.attempt_id)! : this.decisionSeq.get(attempt.attempt_id);
-    if (place === null) {
-      const first = entry.ends[0];
-      return first && { ...first, receipt: { fact: "unknown", reporter: "openrig-observed", route: first.receipt.route ?? "hook-bridge" } };
-    }
+    const place = entry.deposits.get(attempt.attempt_id) ?? this.decisionSeq.get(attempt.attempt_id);
     return entry.ends.find((end) => place === undefined || end.seq > place);
   }
 
@@ -215,12 +217,15 @@ export class WakeAttemptsStore {
     return entry;
   }
 
-  /** Keeps a deposit's place with its entry, so the two are forgotten together; a decision whose place was already
-   *  forgotten is kept as unplaced (null), never given a new one. An entry with more deposits waiting than it keeps is
-   *  begun again with this one: the ones forgotten were decided before every end it will then remember. */
+  /** Whether this attempt's place in the order is still kept: with its decision, or with its entry. */
+  private placeKnown(outboxId: string, attemptId: string): boolean {
+    return this.decisionSeq.has(attemptId) || this.bridgeEntries.get(outboxId)?.deposits.has(attemptId) === true;
+  }
+
+  /** Keeps a deposit's place with its entry, so the two are forgotten together. An entry with more deposits waiting than
+   *  it keeps is begun again with this one: the ones forgotten were decided before every end it will then remember. */
   private placeDeposit(outboxId: string, attemptId: string): void {
-    const kept = this.bridgeEntries.get(outboxId)?.deposits;
-    const place = this.decisionSeq.get(attemptId) ?? (kept?.has(attemptId) ? kept.get(attemptId)! : null);
+    const place = this.decisionSeq.get(attemptId) ?? this.bridgeEntries.get(outboxId)!.deposits.get(attemptId)!;
     let entry = this.touchEntry(outboxId);
     if (!entry.deposits.has(attemptId) && entry.deposits.size >= MAX_DEPOSITS_PER_ENTRY) {
       this.bridgeEntries.delete(outboxId);
