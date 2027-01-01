@@ -62,7 +62,22 @@ export const MWORDS = {
   // A machine's last good agents, in the quiet grey, and the line under them.
   lastSeenAt: (t) => `Last seen ${t}`,
   asOf: (name, t) => `${name} couldn't be reached just now. Showing its agents as of ${t}.`,
+  // A machine that answered too slowly (the server's slow): slow, never unreachable, with its agents as last seen.
+  slowAsOf: (name, t) => `${name} is slow right now. Showing its agents as of ${t}.`,
+  // Why, when its Core says it's busy (the server's busy: the last minute's load per CPU, the CPU's busy percent).
+  busy: (b) => (Number.isFinite(b?.load) ? ` It's busy: load ${b.load} per CPU.` : Number.isFinite(b?.cpu) ? ` It's busy: its CPU is ${b.cpu}% busy.` : ""),
   notHere: (name) => `This agent isn't on ${name} now.`,
+  // The read's bounds cut the machine's list (server/places/machines.mjs agentsFrom's truncated): how much is shown, never as if whole.
+  // Never a total either: the count left out is of the rigs read, and a rig that couldn't be read (said on its own line) has agents
+  // nobody counted.
+  cut: (/** @type {number} */ shown, /** @type {{ rigs: number, agents: number, services: number }} */ t) => {
+    const lead = `Showing ${shown} agent${shown === 1 ? "" : "s"}`;
+    return t.agents
+      ? `${lead}; ${t.agents} more ${t.agents === 1 ? "was" : "were"} left out of this read${t.rigs ? `, and ${t.rigs} more rigs weren't read` : ""}.`
+      : t.rigs ? `${lead}; ${t.rigs} more rigs weren't read.`
+      : `${lead}; some of this machine's services weren't read.`;
+  },
+  notInPart: (/** @type {string} */ name) => `This agent isn't in the part of ${name}'s agents Studio read: the list was cut short.`,
   noMachine: "That machine isn't connected to your Studio.",
   // Its conversation is the Conversation tab now (live Talk through home's Core); only a terminal Core doesn't relay opens there.
   reach: (name) => `Its terminal opens on ${name} itself for now.`,
@@ -190,9 +205,10 @@ async function machineGroup(el, m, route, ctx, signal, fresh = false) {
   render(html`${head(lastSeen ? html`<span title="${agents.length} agents as last seen">${agents.length}</span>` : html`<span title="${n} of ${agents.length} agents running">${n} / ${agents.length}</span>`)}${
     agents.length ? repeat(agents, (a) => a.id, (a) => html`<a class="tn" href=${ctx.href({ agent: a.id })} aria-current=${route.agent === a.id ? "true" : nothing}>${appIcon(a.app)}<span>${a.name}</span>${dot(a)}</a>`)
       : html`<p class="sub" style="padding:0 8px 8px">${MWORDS.none}</p>`}${
-    r.why ? html`<p class="sub" style="padding:0 8px 8px">${lastSeen && hhmm(r.readAt) ? MWORDS.asOf(m.name, hhmm(r.readAt)) : r.why}</p>` : nothing}${
+    r.why ? html`<p class="sub" style="padding:0 8px 8px" ?data-machine-slow=${r.slow === true}>${lastSeen && hhmm(r.readAt) ? (r.slow === true ? MWORDS.slowAsOf : MWORDS.asOf)(m.name, hhmm(r.readAt)) + (r.slow === true ? MWORDS.busy(r.busy) : "") : r.why}</p>` : nothing}${
     lastSeen ? html`<button class="btn ghost sm" type="button" data-machine-retry style="margin:0 8px 8px" @click=${retry}>${MWORDS.again}</button>` : nothing}${
-    r.unreadRigs?.length ? html`<p class="sub" style="padding:0 8px 8px">${MWORDS.rigs(r.unreadRigs)}</p>` : nothing}`, rootOf(el));
+    r.unreadRigs?.length ? html`<p class="sub" style="padding:0 8px 8px">${MWORDS.rigs(r.unreadRigs)}</p>` : nothing}${
+    r.truncated ? html`<p class="sub" style="padding:0 8px 8px" data-machine-cut>${MWORDS.cut(agents.length, r.truncated)}</p>` : nothing}`, rootOf(el));
   return agents.length;
 }
 
@@ -227,7 +243,7 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   const name = pairedName(r?.machine ?? { id: machine }, list ?? undefined);
   const a = list ? list.find((x) => x.seat === seat) : null;
   if (!a) {
-    render(html`<div class="pad"><h2 class="t">${seat}</h2><p class="muted">${r?.ok === false ? r.why || MWORDS.noMachine : r?.why || MWORDS.notHere(name)}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el));
+    render(html`<div class="pad"><h2 class="t">${seat}</h2><p class="muted">${r?.ok === false ? r.why || MWORDS.noMachine : r?.why || (r?.truncated?.agents || r?.truncated?.rigs ? MWORDS.notInPart(name) : MWORDS.notHere(name))}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el));
     return;
   }
   const known = (v) => v || ui.missing("Not known");
@@ -264,7 +280,8 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   };
   render(html`<div class="agentview"><div class="ahead2"><div class="row sb"><span class="who">${appIcon(a.app)}<span><b style="font-size:20px;line-height:24px">${a.name}</b><span class="sub" data-machine-sub>${sub}</span></span></span>${
     html`<span class="row" data-machine-chip></span>`}</div>${
-    r.why ? html`<p class="sub" role="status" style="padding:0 24px">${r.readAt && hhmm(r.readAt) ? MWORDS.asOf(name, hhmm(r.readAt)) : r.why}</p>` : nothing}${
+    // A slow machine's agent says slow, with why, as its tree and Location do (never "couldn't be reached" while it answers).
+    r.why ? html`<p class="sub" role="status" style="padding:0 24px" ?data-machine-slow=${r.slow === true}>${r.readAt && hhmm(r.readAt) ? (r.slow === true ? MWORDS.slowAsOf : MWORDS.asOf)(name, hhmm(r.readAt)) + (r.slow === true ? MWORDS.busy(r.busy) : "") : r.why}</p>` : nothing}${
     // Waiting at its sign-in (Core's startup state, server signinNeeded): the local page's words; 'Sign in …'s agents' below opens its machine.
     (a.signinNeeded === "claude" || a.signinNeeded === "codex") && a.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking style="padding:0 24px">${checkingLine(a.signinNeeded, name)}</p>`
     : a.signinNeeded === "claude" || a.signinNeeded === "codex" ? html`<p class="v2a-note" role="status" data-signin-hint style="padding:0 24px">${SIGNIN_HINT[a.signinNeeded]}</p>` : nothing}${
@@ -456,13 +473,16 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     const r = await readKept(ctx, `/api/places/machines/${encodeURIComponent(m.id)}/agents`, signal);
     const agents = r && r.ok !== false && Array.isArray(r.agents) ? r.agents : [];
     const rigs = Array.isArray(r?.unreadRigs) ? r.unreadRigs.filter((x) => typeof x === "string" && x).slice(0, 20) : [];
+    // The read's bounds cut its list: carried, so a page says how much it shows (two whole numbers only).
+    const t = r && r.ok !== false && r.truncated && typeof r.truncated === "object" ? r.truncated : null, whole = (/** @type {any} */ v) => (Number.isInteger(v) && v > 0 ? v : 0);
+    const cut = t && whole(t.rigs) + whole(t.agents) + whole(t.services) > 0 ? { truncated: { rigs: whole(t.rigs), agents: whole(t.agents), services: whole(t.services) } } : {};
     // Its services (terminal and infrastructure seats): the tree shows them, never counted or listed as agents.
     const services = r && r.ok !== false && Array.isArray(r.services) ? r.services.filter((x) => x && typeof x.seat === "string") : [];
     // The link's own state rides along: without it the location page never said a refused machine's reason, only "couldn't
     // read it" over its last-seen agents for the ten minutes they're kept.
     const link = typeof m.link === "string" && /^[a-z-]{1,24}$/.test(m.link) ? { link: m.link } : {};
     const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link }, agents, ...(r?.why || r?.ok === false ? { why: r?.why || MWORDS.cant(m.name) } : {}),
-      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}) };
+      ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(r?.slow === true ? { slow: true, ...(r.busy && typeof r.busy === "object" ? { busy: r.busy } : {}) } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}), ...cut };
     if (!signal?.aborted) onMachine?.(o);
     return o;
   }));
