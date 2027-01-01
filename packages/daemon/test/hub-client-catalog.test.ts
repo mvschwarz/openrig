@@ -86,3 +86,21 @@ it("reads our own label for an outside contact, and nothing else of its outside 
     expect((await hub.show("hub-2")).outsideLabel).toBeUndefined();
   } finally { await hub.end(); }
 });
+
+it("keeps pickup metadata and answer attribution together when decoding a hub show", async () => {
+  const answer = { item: { qitemId: "hub-both", state: "done", humanAnswers: { ship: "yes" }, updatedAt: "2027-01-01T07:00:00.000Z" },
+    answeredByPersonId: "maya", answeredBy: " Maya ", holderPickup: { state: "woken-not-taken", since: "2027-01-01T06:00:00.000Z" } };
+  const response = (shown: unknown) => ({ content: [{ type: "text", text: JSON.stringify(shown) }] });
+  const callTool = vi.fn().mockResolvedValueOnce(response(answer))
+    .mockResolvedValueOnce(response({ ...answer, holderPickup: { state: "unrecognized", since: "2027-01-01T06:00:00.000Z" } }));
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  (Client.prototype as unknown as { callTool: unknown }).callTool = callTool;
+  const hub = await connectMcpHub("https://hub.example/mcp", "fixture");
+  try {
+    expect(await hub.show("hub-both")).toMatchObject({ humanAnswers: { ship: "yes" }, updatedAt: answer.item.updatedAt,
+      answeredByPersonId: "maya", answeredBy: "Maya", holderPickup: answer.holderPickup });
+    const unknown = await hub.show("hub-both");
+    expect(unknown).not.toHaveProperty("holderPickup");
+    expect(unknown).toMatchObject({ answeredByPersonId: "maya", answeredBy: "Maya" });
+  } finally { await hub.end(); }
+});

@@ -25,6 +25,8 @@ export interface AppliedLaunchObservation {
   claudeAutoMode?: import("./claude-auto-mode.js").AppliedClaudeAutoMode;
   claudeDenyInsteadOfPrompting?: import("./claude-permission-rules.js").AppliedClaudeDenyInsteadOfPrompting;
   statusLineDecision?: import("./types.js").StatusLineDecision;
+  /** The notes directory this launch actually added, after private settings composition succeeded. */
+  claudeNotesFolder?: string | null;
 }
 
 export type TransportState = "healthy" | "connect" | "timeout" | "response";

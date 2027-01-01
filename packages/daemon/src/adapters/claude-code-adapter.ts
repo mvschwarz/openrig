@@ -5,7 +5,7 @@ import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js
 import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
-import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
+import { readSettingsFile, transportClaudeSettings, withClaudeSeatFolder } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, claudeMcpLaunchEnv } from "../domain/claude-mcp.js";
 import { ROLE_MCP_RESOURCE, claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader, type RoleMcpLaunch } from "../domain/role-mcp.js";
@@ -51,7 +51,8 @@ import { seatStartExecutable, type ClaudeLaunchRecord } from "../domain/claude-l
 import type { OwnedSettingSelection } from "../domain/claude-restart-compose.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs } from "../domain/seat-launch-additions.js";
-import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal } from "../domain/seat-skill-storage.js";
+import type { PrepareCodexSeatFolder } from "../domain/codex-team-workspace.js";
+import { recordUnchangedSeatSkillFollowing, recordSeatSkillFolderCopied, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal } from "../domain/seat-skill-storage.js";
 
 export interface ClaudeAdapterFsOps {
   readFile(path: string): string;
@@ -175,6 +176,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private stateDir: string | null;
   private seatStartPath: ((nodeId: string) => ClaudeLaunchRecord | null) | null;
   private restoreReadPolicy: (() => RestoreReadPolicy | null) | null;
+  private prepareSeatFolder?: PrepareCodexSeatFolder;
   private hookBridgeLaunch: ((nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>) | null;
   private remoteControlLaunch: ((nodeId: string) => boolean | null) | null;
   private launchTelemetry?: ClaudeLaunchTelemetry;
@@ -208,6 +210,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     seatStartPath?: (nodeId: string) => ClaudeLaunchRecord | null;
     /** The compaction settings the restore reads from, so the launch grants those files too. */
     restoreReadPolicy?: () => RestoreReadPolicy | null;
+    /** The same canonical own-folder preparation used by Codex; never the topology parent or a sibling. */
+    prepareSeatFolder?: PrepareCodexSeatFolder;
     /** Slice 13: whether this launch adds a seat's hook bridge (opted in, on a Claude with asyncRewake), read at each
      *  launch; absent, no launch adds it. */
     hookBridgeLaunch?: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>;
@@ -246,6 +250,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.stateDir = deps.stateDir ?? null;
     this.seatStartPath = deps.seatStartPath ?? null;
     this.restoreReadPolicy = deps.restoreReadPolicy ?? null;
+    this.prepareSeatFolder = deps.prepareSeatFolder;
     this.hookBridgeLaunch = deps.hookBridgeLaunch ?? null;
     this.remoteControlLaunch = deps.remoteControlLaunch ?? null;
     this.launchTelemetry = deps.launchTelemetry;
@@ -553,6 +558,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (binding.permissionMode !== undefined) {
       try {
         if (!this.claudeManagedLaunch) await unresolvedClaudePermissionModes();
+        // Settings composition shares bootstrap/prepare's stored-node cwd when the binding omits it.
+        if (binding.cwd === undefined) binding.cwd = this.claudeManagedLaunch!.boundCwd(binding.nodeId);
         managed = await this.claudeManagedLaunch!.prepare({ nodeId: binding.nodeId, cwd: binding.cwd,
           ...(binding.claudeExecutable ? { executable: binding.claudeExecutable } : {}),
           ...(binding.claudeScript ? { script: binding.claudeScript } : {}),
@@ -652,8 +659,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const autoMode = claudeAutoModeForLaunch(binding.claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
+    let claudeNotesFolder: string | null = null;
     const appliedWith = (claudeAutoMode: import("../domain/claude-auto-mode.js").AppliedClaudeAutoMode, args: string[]) =>
-      ({ ...observeClaudePermission(posture), claudeAutoMode, claudeDenyInsteadOfPrompting: sentClaudeDenyInsteadOfPrompting(args, settingsSeat), ...(statusLineDecision ? { statusLineDecision } : {}) });
+      ({ ...observeClaudePermission(posture), claudeAutoMode, claudeDenyInsteadOfPrompting: sentClaudeDenyInsteadOfPrompting(args, settingsSeat), ...(claudeNotesFolder ? { claudeNotesFolder } : {}), ...(statusLineDecision ? { statusLineDecision } : {}) });
     // The bridge's version gate reads the Claude this launch runs: the managed launch's selection, and a Node-run script
     // rather than its Node.
     const runs = managed ? managed.selectedScript ?? managed.executable : binding.claudeScript ?? binding.claudeExecutable;
@@ -661,12 +669,18 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const restorePolicy = this.restoreReadPolicy?.() ?? {};
     const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
     const settingsSeat = { openrigHome: this.stateDir, session: opts.name };
-    const transportSettings = async (args: string[]) => transportClaudeSettings(await this.launchTelemetry?.({
-      args, nodeId: binding.nodeId, cwd: binding.cwd, session: opts.name,
-      paneSession: binding.tmuxSession!, onStatusLineDecision: decision => { statusLineDecision = decision; },
-      configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
-      executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
-    }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
+    const seatFolder = this.prepareSeatFolder ? () => this.prepareSeatFolder!(opts.name, true) : undefined;
+    const transportSettings = async (args: string[]) => {
+      if (!this.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, binding.cwd, tokenWarnings, {
+        configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined, onSeatFolderAdded: folder => { claudeNotesFolder = folder; },
+      });
+      return transportClaudeSettings(await this.launchTelemetry?.({
+        args, nodeId: binding.nodeId, cwd: binding.cwd, session: opts.name, seatFolder,
+        paneSession: binding.tmuxSession!, onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; },
+        configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
+        executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
+      }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
+    };
     const restoreContext = (nativeSessionId: string) => ({
       openrigHome: this.stateDir, session: opts.name, cwd: binding.cwd, nativeSessionId, ...restorePolicy, userHome,
     });
@@ -869,12 +883,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     mcpEnv?: Readonly<Record<string, string>>;
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; claudeDenyInsteadOfPrompting?: import("../domain/claude-permission-rules.js").AppliedClaudeDenyInsteadOfPrompting; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; claudeNotesFolder?: string | null; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; claudeDenyInsteadOfPrompting?: import("../domain/claude-permission-rules.js").AppliedClaudeDenyInsteadOfPrompting; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const session = binding.tmuxSession;
     const warnings: string[] = [];
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null | undefined = this.launchTelemetry && binding.cwd ? null : undefined;
-    const decisionResult = () => statusLineDecision === undefined ? {} : { statusLineDecision };
+    let claudeNotesFolder: string | null = null;
+    const decisionResult = () => ({ claudeNotesFolder, ...(statusLineDecision === undefined ? {} : { statusLineDecision }) });
     const settingsSeat = { openrigHome: this.stateDir, session: session };
     let fellBack = false;
     let appliedLaunch: import("../domain/permission-drift.js").AppliedLaunchObservation | undefined;
@@ -913,11 +928,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
     // and activity hooks are composed into this launch's own settings, and an earlier launch's are replaced. The project's
     // shared settings aren't cleaned here: the running Claude may still read them, and the stop can still be refused.
+    const seatFolder = this.prepareSeatFolder ? () => this.prepareSeatFolder!(session, true) : undefined;
     if (this.launchTelemetry && binding.cwd) {
       composed = await this.launchTelemetry({ args: composed, nodeId: binding.nodeId, cwd: binding.cwd, session: session,
-        paneSession: session, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
-        warnings, keepProjectSettings: true, onStatusLineDecision: decision => { statusLineDecision = decision; } });
-    }
+        paneSession: session, seatFolder, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
+        warnings, keepProjectSettings: true, onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; } });
+    } else composed = withClaudeSeatFolder(composed, seatFolder, settingsSeat, binding.cwd, warnings, {
+      configDir: opts.configDir ?? undefined, onSeatFolderAdded: folder => { claudeNotesFolder = folder; },
+    });
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
     claudeDenyInsteadOfPrompting = sentClaudeDenyInsteadOfPrompting(nativeArgs, settingsSeat);
     if (fellBack) {
@@ -1686,6 +1704,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         this.preserveMode(src, dest);
         record(dest, src, content);
       }
+      // Copied whole: a file its source gains later makes the copy behind it (seatSkillsBehindSource).
+      if (seatSkillsRoot && entry.category === "skill" && notProjected.length === 0) recordSeatSkillFolderCopied(seatSkillsRoot, targetDir, entry.absolutePath);
       const pluginLoss = seatSkillsRefused ? seatPluginSkillsLossNote(entry.effectiveId, skippedPluginSkills, seatSkillsRefused) : undefined;
       if (pluginLoss) warnings.push(pluginLoss);
     } else {

@@ -426,6 +426,8 @@ async function withClient<T>(
   attemptWhenProbeUnconfirmed = false,
   // D14 — names the cross-host target in transport-failure output.
   hostContext?: string,
+  // A command that only reads has no write outcome to warn about.
+  readOnly = false,
 ): Promise<T | undefined> {
   const status = await getDaemonStatus(deps.lifecycleDeps);
   // RULING 1ae863d2 — status is 3-state: hard-block ONLY on positive evidence
@@ -461,10 +463,21 @@ async function withClient<T>(
       const where = hostContext ? ` (routing to host '${hostContext}')` : "";
       const what = err instanceof DaemonTimeoutError ? "queue request got no answer in time" : "queue transport failure";
       console.error(`${what}${where}: ${err.message}`);
-      console.error("The write outcome is INDETERMINATE if the request may have reached a daemon — reconcile by ID before any retry.");
+      if (readOnly) (err as { readOnly?: boolean }).readOnly = true; // the shared render says nothing changed
+      if (!readOnly) console.error("The write outcome is INDETERMINATE if the request may have reached a daemon — reconcile by ID before any retry.");
     }
     throw err;
   }
+}
+
+/** `withClient` for a command that only reads: a failure says nothing was changed and gives no write-outcome warning. */
+function withReadClient<T>(
+  deps: QueueDeps,
+  fn: (client: DaemonClient) => Promise<T>,
+  attemptWhenProbeUnconfirmed = false,
+  hostContext?: string,
+): Promise<T | undefined> {
+  return withClient(deps, fn, attemptWhenProbeUnconfirmed, hostContext, true);
 }
 
 /** GET /api/queue/list's page marker (#3572): the limit the daemon applied, and whether more rows matched than it
@@ -1832,7 +1845,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       if ("error" in target) return { status: 400, data: target };
       const options = { ...target.options, headers: target.remote ? target.options.headers : operatorAuthHeaders() };
       return body === undefined ? target.client.get(path, options) : target.client.post(path, body, options);
-    }, remoteHostOf(host) !== undefined, host);
+    }, remoteHostOf(host) !== undefined, host, body === undefined);
   }));
 
   cmd
@@ -2319,6 +2332,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             if (typeof res.data.returnRouteNotCarried === "string" && res.data.returnRouteNotCarried.length > 0) console.error(`Note: ${res.data.returnRouteNotCarried}`);
             // So is a priority, tier, tags or lineage given with it.
             if (typeof res.data.optionsNotCarried === "string" && res.data.optionsNotCarried.length > 0) console.error(`Note: ${res.data.optionsNotCarried}`);
+            // And a possible second delivery: the daemon pushed this id to one of its hosts earlier, and may have delivered it there.
+            const advisories = Array.isArray(res.data.advisories) ? res.data.advisories as Array<{ code?: unknown; message?: unknown }> : [];
+            for (const advisory of advisories) {
+              if (advisory.code === "possible_duplicate" && typeof advisory.message === "string") console.error(`Note: ${advisory.message}`);
+            }
           }
           if (opts.verify && !refused) console.error("Note: --verify has no delivery to wait for here: this work went to the network.");
           if (refused) process.exitCode = 1;
@@ -3086,7 +3104,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       if (opts.workCandidates) params.set("candidates", "1");
       if (opts.heldWork) params.set("held", "1");
       if (opts.workflowPackets) params.set("workflow", "1");
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/whoami?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
         if (!opts.json && res.status < 400) printCurrentWorkChoice(res.data);
@@ -3150,7 +3168,7 @@ Examples:
         + (claimed.length ? ` --claimed ${claimed.map((id) => queueCommandWord(id)).join(" ")}` : "")
         + (since !== null ? ` --since ${since}` : "");
       type ClosedTask = { qitemId: string; state: string; closedBy: string | null; closedAt: string | null };
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         // A read that fails says nothing about a task: the wait ends with the error, never as a close.
         const failed = (res: { status: number; data: unknown }): undefined => {
           printResult(opts.json ?? false, res.data, res.status);
@@ -3267,7 +3285,7 @@ Examples:
     .option("--host <id>", QUEUE_HOST_ROW_OPTION_HELP)
     .action(async (qitemId: string, opts: { full?: boolean; json?: boolean; host?: string }) => {
       const deps = getDeps();
-      await withClient(deps, async (local) => {
+      await withReadClient(deps, async (local) => {
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         const client = target.client;
@@ -3315,7 +3333,7 @@ Examples:
     .option("--json", "JSON output for agents")
     .action(async (qitemId: string, opts: { root?: string; json?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const json = opts.json ?? false;
         const item = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}`);
         if (item.status >= 400) { await printQueueItemResult(client, qitemId, json, item.data, item.status); return; }
@@ -3357,7 +3375,7 @@ Examples:
     .option("--host <id>", QUEUE_HOST_ROW_OPTION_HELP)
     .action(async (qitemId: string, opts: { json?: boolean; full?: boolean; host?: string }) => {
       const deps = getDeps();
-      await withClient(deps, async (local) => {
+      await withReadClient(deps, async (local) => {
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         const client = target.client;
@@ -3544,7 +3562,7 @@ Examples:
       // Without --host, the scope is settled before the daemon is contacted, as before.
       if (!remote && !seatScope(false)) return;
       warnIfUnknownStates(opts.state);
-      await withClient(deps, async (local) => {
+      await withReadClient(deps, async (local) => {
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, useJson);
         const params = seatScope(target.remote !== undefined);
@@ -3618,7 +3636,7 @@ Examples:
       }
       if (!opts.full) params.set("compact", "1"); // body-free by default
       if (opts.limit) params.set("limit", String(opts.limit));
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/overdue?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -3645,7 +3663,7 @@ Examples:
       }
       if (!opts.full) params.set("compact", "1");
       if (opts.limit) params.set("limit", String(opts.limit));
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/undelivered?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -3736,7 +3754,7 @@ Examples:
       if (opts.state) params.set("state", opts.state);
       if (opts.limit) params.set("limit", String(opts.limit));
       if (opts.after) params.set("after", opts.after);
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         if (await pullSenderNotLocal(client, opts.json ?? false)) return;
         const res = await client.get<Record<string, unknown>>(`/api/queue/pull/staged?${params.toString()}`);
         const data = (res.data ?? {}) as { error?: unknown; items?: unknown; nextAfter?: unknown };
@@ -3992,7 +4010,7 @@ Examples:
     .action(async (destinationSession: string, opts: { json?: boolean }) => {
       const deps = getDeps();
       const params = new URLSearchParams({ destinationSession });
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/inbox/pending?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -4068,7 +4086,7 @@ Examples:
       }
       const deps = getDeps();
       const params = new URLSearchParams({ ...(senderSession ? { senderSession } : { rig: opts.rig! }), limit: opts.limit });
-      await withClient(deps, async (client) => {
+      await withReadClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/outbox/list?${params.toString()}`);
         printResult(opts.json ?? false, res.data, res.status);
       });

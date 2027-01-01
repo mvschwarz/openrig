@@ -950,7 +950,12 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; linkToken?: Li
     const tokenFile = pairedTokenFileOf(res.entry as { id: string; bearer_file?: string }, getOpenRigHome());
     let tokenFileRemoved = false;
     if (tokenFile) { try { removePairedToken(tokenFile); tokenFileRemoved = true; } catch { /* reported below */ } }
-    return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c), ...(tokenFile ? { tokenFileRemoved } : {}) });
+    // Its feed subscription goes with the entry, in the same step: the aggregate otherwise keeps asking an id this machine no longer
+    // has, and a stale setting would outlive the pairing it was for. Said either way (false: it's still there; null: no settings here).
+    const store = c.get("settingsStore" as never) as SettingsStore | undefined;
+    let feedSubscriptionRemoved: boolean | null = null;
+    if (store) { try { store.reset(`feed.subscriptions.${id.trim()}.enabled`); feedSubscriptionRemoved = true; } catch { feedSubscriptionRemoved = false; } }
+    return c.json({ ok: true, entry: res.entry, path: res.path, wasSelected: id.trim() === selectedHost(c), ...(tokenFile ? { tokenFileRemoved } : {}), feedSubscriptionRemoved });
   });
 
   // This machine's own link to its home, when it has one (`rig host dial-home`): its state, linking over an attempt the home's owner

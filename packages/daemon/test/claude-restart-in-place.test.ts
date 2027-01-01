@@ -70,6 +70,7 @@ interface WorldOptions {
   openrigMcpOptOut?: true;
   statusLineDecision?: StatusLineDecision | null;
   claudeDenyInsteadOfPrompting?: boolean | null;
+  claudeNotesFolder?: string | null;
   appliedLaunch?: ReturnType<typeof observeClaudePermission>;
   shape?: Shape;
   /** Awaited as the restart sends Claude its TERM: the restart is under way (#4628). */
@@ -432,6 +433,7 @@ function world(options: WorldOptions = {}) {
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [],
         ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }),
         ...(options.claudeDenyInsteadOfPrompting === undefined ? {} : { claudeDenyInsteadOfPrompting: options.claudeDenyInsteadOfPrompting }),
+        ...(options.claudeNotesFolder === undefined ? {} : { claudeNotesFolder: options.claudeNotesFolder }),
         ...(options.appliedLaunch ? { appliedLaunch: options.appliedLaunch } : {}) };
     },
     async sendRestartCommand(binding: NodeBinding, built: { command: string }): Promise<HarnessLaunchResult> {
@@ -549,6 +551,20 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
     expect(store.readCurrent(w.node.id)).toMatchObject({ value: "auto", claudeDenyInsteadOfPrompting: value });
   });
+  it.each(["restarted", "attention", "not-sent"].flatMap(result => ["/new-own", null].map(folder => ({ result, folder }))))(
+    "records only the dispatched replacement's notes folder ($result, $folder)", async ({ result, folder }) => {
+      const w = world({ claudeNotesFolder: folder,
+        ...(result === "attention" ? { launch: { ok: false, error: "waiting", recovery: "attention_required" } as HarnessLaunchResult } : {}),
+        ...(result === "not-sent" ? { changesBeforeStop: "process" as const } : {}) });
+      const store = new AppliedLaunchObservationStore(w.db);
+      const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+      store.recordGeneration(generation, { ...observeClaudePermission("--permission-mode auto"), claudeNotesFolder: "/old-own" });
+      await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+      expect(store.readCurrent(w.node.id)?.claudeNotesFolder).toBe("/old-own");
+      await planThenRun(w);
+      expect(store.readCurrent(w.node.id)?.claudeNotesFolder).toBe(result === "not-sent" ? "/old-own" : folder ?? undefined);
+      expect(store.readCurrent(w.node.id)?.value).toBe("auto");
+    });
 
   it.each([false, true])("replaces the status line decision only when the restart launches (custom=%s)", async custom => {
     const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;

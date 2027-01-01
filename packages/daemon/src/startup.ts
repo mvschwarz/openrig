@@ -1,4 +1,5 @@
 import { readClaudeDenyInsteadOfPromptingForLaunch } from "./domain/claude-permission-rules.js";
+import { withClaudeSeatFolder } from "./adapters/claude-settings-transport.js";
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
 import { applySeatRenameConfigMove } from "./domain/seat-rename-config.js";
 import { appSkillsOf } from "./domain/studio-app-skills.js";
@@ -27,7 +28,7 @@ import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
 import { WakeGate, recordWatchdogWakes, wakeSeatResolver } from "./domain/wake-gate.js";
-import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "./domain/wake-records.js";
+import { ProviderHoldsStore, WakeAttemptsStore, providerHoldReader, wakeDecisionReader } from "./domain/wake-records.js";
 import { ProviderHoldReconciler, providerHoldSeedSeats } from "./domain/provider-hold-reconciler.js";
 import { makeWatchdogDeliver, remoteSeatOfTarget, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
@@ -37,7 +38,7 @@ import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddre
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnersAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, permissionAlertDelayState, queueRecoveryOwnersAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -89,7 +90,7 @@ import { folderPresent } from "./domain/cwd-resolution.js";
 import { ClaudeResumeAdapter } from "./adapters/claude-resume.js";
 import { CodexResumeAdapter } from "./adapters/codex-resume.js";
 import { codexDaemonSupportProbe } from "./domain/codex-daemon-support.js";
-import { claudeConfigRootFor, declaredRuntimeHomes, seatRuntimeHome } from "./domain/seat-runtime-home.js";
+import { claudeConfigRootFor, daemonClaudeConfigDir, declaredRuntimeHomes, seatRuntimeHome } from "./domain/seat-runtime-home.js";
 import { readWatchdogUsageLimitState } from "./domain/watchdog-usage-limit.js";
 import { seatRuntimeDir } from "./domain/seat-runtime-dir.js";
 import { codexNetworkDefaultReader, readCodexHookList } from "./domain/codex-network-default.js";
@@ -161,7 +162,7 @@ import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
 import { observeCodexPaneProcess, observeClaudePaneStartedAt, listNativeProcessesOrThrow, listNativeProcesses } from "./domain/native-process-lineage.js";
 import { TranscriptStore } from "./domain/transcript-store.js";
 import { resumeRunningTranscriptCaptures, wireTranscriptCaptureStops } from "./domain/transcript-capture.js";
-import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting, sendReceipt, type SendResult } from "./domain/session-transport.js";
+import { makeLivePermissionPromptReader, probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting, sendReceipt, type SendResult } from "./domain/session-transport.js";
 import { AgentActivityStore, seatSignedOut } from "./domain/agent-activity-store.js";
 import { nodeExecutorConfirmedStopped, readCurrentSeatActivity, readSeatActivityAsRigPs } from "./domain/node-inventory.js";
 import { HistoryQuery } from "./domain/history-query.js";
@@ -271,6 +272,8 @@ import { lstatLinkInfo } from "./domain/restore-guidance.js";
 import { managedBlockRecords } from "./domain/managed-block-records.js";
 import { noticeHarnessNotStarted } from "./domain/harness-not-started-notice.js";
 import { watchOperatorDown } from "./domain/operator-down-notice.js";
+import { seatFreshnessBeforeCompaction, seatFreshnessDelivered, tellRestoredSeat } from "./domain/seat-freshness.js";
+import { readFootprintAnswer } from "./domain/footprint-choice.js";
 import { noticeRosterReady } from "./domain/roster-ready-notice.js";
 import {
   getCompatibleOpenRigPath,
@@ -425,6 +428,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     throw new Error(`CODEX_HOME must be an absolute path for managed seats: ${configuredCodexHome}`);
   }
   const codexHome = configuredCodexHome || nodePath.join(daemonHome, ".codex");
+  const claudeHome = daemonClaudeConfigDir(process.env, daemonHome);
   const homeIsolation = homeIsolationAdvisory({ openrigHome: OPENRIG_HOME, home: daemonHome, codexHome: configuredCodexHome });
   if (homeIsolation) console.warn(homeIsolation);
   // Only the explicit selection overrides a pane rc or the legacy PID-home
@@ -802,23 +806,25 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // global default; per-seat windows are not wired to the live poll).
   const seatStructuralActivityService = new SeatStructuralActivityService(tmuxAdapter);
   const selfReportIdentities = new SeatIdentityStore(db);
+  // Built further down; the permission reader uses it to enlarge a pane too small to read.
+  let permissionReadTransport: SessionTransport | undefined;
   const seatActivityService = new SeatActivityService({
     tmux: tmuxAdapter,
     structuralActivity: seatStructuralActivityService,
     defaultWindowSeconds: 3,
-    permissionPromptReader: async (sessionName, runtime) => {
-      if (runtime === "claude-code") {
+    permissionPromptReader: makeLivePermissionPromptReader({
+      tmuxAdapter,
+      claudeInTmux: (sessionName) => {
         const context = sessionRegistry.findResumeContextByName(sessionName);
-        if (!context || context.runtime !== runtime
-            || sessionRegistry.getBindingForNode(context.nodeId)?.attachmentType !== "tmux") return null;
-      }
-      const activity = await probeSessionActivity({ sessionName, runtime, attachmentType: "tmux", tmuxAdapter,
-        visibleScreenOnly: runtime === "claude-code" });
-      if (activity.state === "unknown") return null;
-      if (runtime === "claude-code" && activity.state === "needs_input"
-          && !["permission_prompt", "selection_prompt"].includes(activity.reason)) return null;
-      return activity.state === "needs_input" && ["permission_prompt", "selection_prompt", "hook_trust_gate"].includes(activity.reason);
-    },
+        return context?.runtime === "claude-code"
+          && sessionRegistry.getBindingForNode(context.nodeId)?.attachmentType === "tmux";
+      },
+      binding: (sessionName) => {
+        const context = sessionRegistry.findResumeContextByName(sessionName);
+        return context ? sessionRegistry.getBindingForNode(context.nodeId) : null;
+      },
+      transport: () => permissionReadTransport,
+    }),
     permissionPromptChanged: (sessionName, confirmed, runtime, verified) => {
       const latest = agentActivityStore.getLatestForNode({ sessionName });
       // The record keeps whether the prompt was seen: an unverified confirmation still holds input as needs_input, and isn't a
@@ -1078,7 +1084,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const denyInsteadOfPrompting = readClaudeDenyInsteadOfPromptingForLaunch(db, input.nodeId, input.warnings);
     if (input.args.includes("--bare") || input.args.includes("--safe-mode")) {
       if (denyInsteadOfPrompting !== undefined) input.warnings.push("Claude launch settings are disabled; the saved denyInsteadOfPrompting choice was not passed.");
-      return input.args;
+      input.onStatusLineDecision?.({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
+      return withClaudeSeatFolder(input.args, undefined, { openrigHome: OPENRIG_HOME, session: input.session },
+        input.cwd, input.warnings, { onSeatFolderAdded: input.onSeatFolderAdded });
     }
     const getPaneEnv = (name: string) => tmuxAdapter.getSessionEnv(input.paneSession, name).catch(() => undefined);
     const configDir = input.configDir ?? await getPaneEnv("CLAUDE_CONFIG_DIR")
@@ -1125,9 +1133,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const collector = claudeAdapter.stageContextCollector();
     if (!collector) input.warnings.push("OpenRig could not stage its Claude context collector in instance state.");
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
-      cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events,
+      cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events, seatFolder: input.seatFolder,
       throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId), denyInsteadOfPrompting,
-      onStatusLineDecision: input.onStatusLineDecision,
+      onStatusLineDecision: input.onStatusLineDecision, onSeatFolderAdded: input.onSeatFolderAdded,
       prepareLocalCleanup: collector && !input.keepProjectSettings
         ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
     }, input.warnings);
@@ -1145,7 +1153,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     } catch { return null; }
   };
   const roleMcp = roleMcpReader(db);
-  const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { roleMcp, claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,
+  // Each Claude or Codex seat gets only its own topology folder; topology.root is read at each launch.
+  const prepareSeatFolder = (sessionName: string, reportUnavailable = false) => prepareCodexSeatFolder(sessionName,
+    String(new ContextPackSettingsStore().resolveOne("topology.root").value), reportUnavailable);
+  const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { roleMcp, claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy, prepareSeatFolder,
     hookBridgeLaunch: (nodeId, executable) => hookBridge.launchWanted(nodeId, executable),
     remoteControlLaunch: (nodeId) => rigRepo.getNodeClaudeRemoteControl(nodeId),
     launchTelemetry: claudeLaunchTelemetry });
@@ -1154,9 +1165,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const prepareTeamWorkspace = (sessionName: string, createDirs = true, reportUnavailable = false) => prepareCodexTeamWorkspace(sessionName,
     new ContextPackSettingsStore().resolveConfig().workspaceRoot,
     process.env.OPENRIG_SHARED_DOCS_ROOT?.trim() || nodePath.join(daemonHome, ".openrig", "shared-docs"), daemonHome, createDirs, reportUnavailable);
-  // A Codex seat's own topology folder (its LEARNED.md and recap) as a writable root; topology.root is read per launch.
-  const prepareSeatFolder = (sessionName: string, reportUnavailable = false) => prepareCodexSeatFolder(sessionName,
-    String(new ContextPackSettingsStore().resolveOne("topology.root").value), reportUnavailable);
   // launch.codex_login_shell, read at each Codex launch (absent or unreadable = off).
   const readCodexLoginShell = () => { try { return new ContextPackSettingsStore().resolveOne("launch.codex_login_shell").value === true; } catch { return false; } };
   // #3385: a restore's resume completes an openrig-core upgrade waiting in its home. The seat is its newest session of that
@@ -1285,6 +1293,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     resolveClaudeFragments,
     armContinuity: async (rigId, nodeId) => persistedArmSeatContinuity ? persistedArmSeatContinuity(rigId, nodeId) : null,
     harnessNotStartedNotice: (input) => noticeHarnessNotStarted(db, queueRepoInstance, input),
+    // A seat resumed with its own conversation is told once what OpenRig changed for it since it began (seat-freshness).
+    seatFreshness: (input) => tellRestoredSeat({ create: (row) => queueRepoInstance.create(row),
+      claudeLaunch: (nodeId, launchedSessionId) => sessionRegistry.latestClaudeLaunch(nodeId, launchedSessionId ? { excludeSessionId: launchedSessionId } : {}),
+      records: managedBlockRecords(db) }, input),
   });
 
   // #2829 slice 1 — queue-driven seat cold start: the queue's positive no-receiver
@@ -1547,7 +1559,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       }
     }));
   };
-  const claudeAdapter = new ClaudeCodeAdapter({ roleMcp, tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => hookBridge.launchWanted(nodeId, executable, opts), remoteControlLaunch: (nodeId: string) => rigRepo.getNodeClaudeRemoteControl(nodeId), launchTelemetry: claudeLaunchTelemetry, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, seatStartPath: (nodeId: string) => sessionRegistry.latestClaudeLaunch(nodeId), collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
+  const claudeAdapter = new ClaudeCodeAdapter({ roleMcp, tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, prepareSeatFolder, hookBridgeLaunch: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => hookBridge.launchWanted(nodeId, executable, opts), remoteControlLaunch: (nodeId: string) => rigRepo.getNodeClaudeRemoteControl(nodeId), launchTelemetry: claudeLaunchTelemetry, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, seatStartPath: (nodeId: string) => sessionRegistry.latestClaudeLaunch(nodeId), collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
   const codexConfigChanges = new CodexConfigChanges();
   const codexAdapter = new CodexRuntimeAdapter({ roleMcp, configChanges: codexConfigChanges, managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readBytes: (p: string) => fs.readFileSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, detectCodexVersion, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCoreLeaveOut: () => coreLeaveOutSkills(new ContextPackSettingsStore().resolveOne("skills.core_leave_out").value), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
     const { SettingsStore } = await import("./domain/user-settings/settings-store.js");
@@ -1671,6 +1683,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     await codexAdapter.ensureCodexCorePluginAtBoot(codexNodes.some(({ id }) => Boolean(seatCodexCorePluginDir({ id, runtime: "codex" }, db))));
   } catch (err) {
     console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
+  }
+
+  // The seat rig links OpenRig made in this home lead to this daemon's CLI from here on, so a seat kept running across an
+  // upgrade to an install in another folder runs it at its next rig call. A link someone changed is left as it is and named.
+  try {
+    const { pairedRigCliPath } = await import("./domain/seat-launch-environment.js");
+    const cli = pairedRigCliPath();
+    if (cli) {
+      const { pointSeatRigLinks, seatRigLinkLines } = await import("./domain/seat-rig-links.js");
+      for (const line of seatRigLinkLines(pointSeatRigLinks(nodePath.resolve(OPENRIG_HOME), cli))) console.log(`[openrig] seat rig links: ${line}`);
+    }
+  } catch (err) {
+    console.error(`[openrig] seat rig links warning: ${(err as Error).message}`);
   }
 
   recordStartupPhase(slowOpRecorder, endManagedPlugins());
@@ -2348,6 +2373,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       t.attachWakeGate(wakeGate);
       // PL-004 Phase A revision (R1): wire QueueRepository's wake-path so
       // create / handoff / handoff-and-complete nudge by default.
+      permissionReadTransport = t;
       queueRepoInstance.attachTransport(t);
       // PL-004 Phase B: wire classifier-lease-manager liveness check from
       // the sessions table. Lease holder is "alive" iff there is at least
@@ -2436,6 +2462,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           ? (transcriptsPath ?? getCompatibleOpenRigPath("transcripts"))
           : getCompatibleOpenRigPath("transcripts"),
         exec: execDep,
+        claudeProjectsRoots: () => [
+          nodePath.join(claudeHome, "projects"),
+          ...declaredRuntimeHomes(db, "claude-code").map((home) => nodePath.join(home, "projects")),
+          nodePath.join(daemonHome, ".claude", "projects"),
+        ],
         chatSearchFn: (rigId: string, keywords: string[]) =>
           chatRepoForAsk.searchChat(rigId, keywords).map((m) => ({
             sender: m.sender,
@@ -2497,7 +2528,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // Provider caches belong to their selected provider homes, not OPENRIG_HOME.
     pluginDiscoveryService: new PluginDiscoveryService({
       openrigPluginsDir: getDefaultOpenRigPath("plugins"),
-      claudeCacheDir: nodePath.join(os.homedir(), ".claude", "plugins", "cache"),
+      claudeCacheDir: nodePath.join(claudeHome, "plugins", "cache"),
       codexCacheDir: nodePath.join(codexHome, "plugins", "cache"),
       specLibraryDir: userSpecLibraryRoot,
       additionalSpecLibraryDirs: [
@@ -3432,7 +3463,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         (await import("./domain/policies/delivery-deferral.js")).makeDeliveryDeferralPolicy({
           jobsRepo: watchdogJobsRepoInstance,
           queueRepo: queueRepoInstance,
-          deliverInterrupt: async (qitemId: string, notificationKey: string) => {
+          deliverInterrupt: async (qitemId: string, notificationKey: string, opts?: { permissionAlertDelay?: { person: string } }) => {
             const dispatch = lateGatewayDispatch.fn;
             const row = queueRepoInstance.getById(qitemId);
             if (!dispatch || !row) return { ok: false };
@@ -3440,11 +3471,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             // the EPISODE key riding through to the Slice 14 receipt.
             const { buildDeferralFirePayload } = await import("./domain/gateway/operator-delivery-engine.js");
             const { OUTBOUND_OP } = await import("./domain/gateway/slack/outbound-driver.js");
-            const payload = buildDeferralFirePayload(row, notificationKey);
+            const payload = buildDeferralFirePayload(row, notificationKey, opts);
             // v3: durable episode-stable identity — replay and re-dispatch converge.
             const res = dispatch(OUTBOUND_OP, String(payload["destinationSession"] ?? ""), payload, { decisionId: `deferral:${notificationKey}` });
             return { ok: res.ok };
           },
+          // #5234: a person's permission-alert delay posts nothing when the ladder's record shows the prompt answered. A
+          // seat that reads clear at the delay's end waits up to one wake-retry interval (the ladder's pass) for that record.
+          permissionAlertState: (check) => permissionAlertDelayState(queueRepoInstance, check, (resolveWakeRetryIntervalSeconds() + 60) * 1000),
         }),
         (await import("./domain/policies/delivery-digest-flush.js")).makeDeliveryDigestFlushPolicy({
           queueRepo: queueRepoInstance,
@@ -3869,6 +3903,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
               watchdogHistoryLogInstance,
             );
           },
+          // Seat freshness: OpenRig's unedited blocks are refreshed just before /compact, and the restore request says once
+          // what changed, recorded as told when that request is delivered.
+          seatFreshnessBeforeCompact: (seat) => seatFreshnessBeforeCompaction({ db,
+            claudeManagedBlockFile: (rigId) => rigRepo.getRigClaudeManagedBlockFile(rigId),
+            seatSkillsLineYes: () => { try { return readFootprintAnswer(new ContextPackSettingsStore()).state === "yes"; } catch { return false; } },
+            claudeLaunch: (nodeId) => sessionRegistry.latestClaudeLaunch(nodeId) }, seat),
+          seatFreshnessDelivered: (seat, text) => seatFreshnessDelivered({ db }, seat, text),
         },
       )
     : undefined;
@@ -4046,10 +4087,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
-    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId });
+    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId,
+      // Each listed seat's provider hold goes with its runtime: the hold in force for the seat's current occupant, as the wake
+      // decision reads it. A seat whose occupant the ledger can't name reads unknown, and is left out of the map (never a clear).
+      providerHold: providerHoldReader(providerHoldsStore, (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null) });
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
-      // Each enrollment's seat runtimes, in the same rounds, shared or not: sent again only when they changed.
+      // Each enrollment's seat runtimes and provider holds, in the same rounds, shared or not: runtimes when they changed, holds
+      // when they changed and once a minute after the account last acknowledged them.
       identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation) },
       // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),

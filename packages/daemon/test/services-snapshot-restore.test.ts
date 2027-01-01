@@ -26,6 +26,7 @@ const COMPOSE_PS_HEALTHY = JSON.stringify({
   State: "running",
   Status: "Up",
   Health: "healthy",
+  Labels: "com.docker.compose.oneoff=False",
 });
 
 describe("Services snapshot/restore/teardown (T04)", () => {

@@ -2034,6 +2034,21 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (c && !deliveryHeld(c.row)) candidates.push(c);
     }
 
+    // #4489: a row whose closed recovery still covers it (nothing has happened on the row since, as findQueueRecovery judges
+    // it) gets nothing from this pass's per-task work: below, it would only be routed and its recovery read again. So it
+    // isn't judged again, takes no place under the row cap and isn't deferred. A row with an open recovery stays a
+    // candidate, as do the two shapes that can renew a closed one below: an in-progress row (a later deadline) and a
+    // blocker loop (one that formed again). The unclaimed rows next are neither. A lookup that can't be read covers nothing:
+    // the row stays a candidate, as it was before this check, and the log says so, as for a finding's unreadable title history.
+    const settledCovers = (id: string): boolean => {
+      try {
+        const shared = recoveries.find(id);
+        return !!shared && !["pending", "in-progress", "blocked"].includes(shared.state);
+      } catch (error) {
+        log(`[stuck-sweep] recovery unreadable for ${JSON.stringify(id)}; keeping it a candidate: ${String(error)}`);
+        return false;
+      }
+    };
     for (const { qitem_id } of deps.db
       .prepare(
         `SELECT qitem_id FROM queue_items
@@ -2044,7 +2059,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       )
       .all(cutoff) as Array<{ qitem_id: string }>) {
       if (dueToYield()) await yieldLoop();
-      const c = unchangedUnroutable(qitem_id) ?? unclaimedCandidate(qitem_id, true);
+      const c = unchangedUnroutable(qitem_id) ?? (settledCovers(qitem_id) ? null : unclaimedCandidate(qitem_id, true));
       if (c && !deliveryHeld(c.row)) candidates.push(c);
     }
 
@@ -2112,6 +2127,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         if (destination.class === "unroutable" && destination.stopped) continue;
       }
       consolidated.set(c.row.qitemId, c);
+    }
+    // #4489: a candidate any other rule found is checked the same way (settledCovers, above) before the row cap.
+    for (const [id, c] of consolidated) {
+      if (dueToYield()) await yieldLoop();
+      if (c.kind !== "blocker-loop" && c.row.state !== "in-progress" && settledCovers(id)) consolidated.delete(id);
     }
     const dedupedCandidates = [...consolidated.values()];
     dedupedCandidates.sort((a, b) => {
