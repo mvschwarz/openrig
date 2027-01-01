@@ -283,7 +283,8 @@ it.each([false,true])('an empty-box unconfirmed combined restore finishes uncert
  expect(f.body()).toBe('');expect(restores(f)).toHaveLength(1);
  const enters=f.tmux.sendKeys.mock.calls.length;
  const ready=vi.spyOn(f.transport,'waitForRestoreReadiness').mockResolvedValue({ok:true,sessionName:seat,sent:false,inputPhase:'not_reached',activity:{state:'idle',reason:'fixture',evidenceSource:'pane_heuristic'}});
- const restarted=f.daemon(undefined,{onRestoreDeliveryComplete:completed});
+ const uptake=vi.fn(async()=>{});
+ const restarted=f.daemon(undefined,{onRestoreDeliveryComplete:completed,onRestoreUptakeUnknown:uptake,restoreUptakeWaitMs:1});
  await staleTick(restarted);
  expect(ready).toHaveBeenCalled();expect(restarted.getOwedRestore(seat)).toBeNull();
  expect(restarted.hasPendingPostCompactStage(seat)).toBe(false);
@@ -293,6 +294,18 @@ it.each([false,true])('an empty-box unconfirmed combined restore finishes uncert
  for(let i=0;i<3;i++)await staleTick(restarted);
  expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);expect(f.tmux.sendKeys.mock.calls).toHaveLength(enters);
  expect(completed).toHaveBeenCalledTimes(1);
+ if(manual)expect((await stateOf(restarted)).state).toMatchObject({stage:'skipped-or-failed',reason:'restore_submission_unconfirmed',operatorInitiated:true});
+ f.advance(2);
+ await restarted.maybeAutoCompact({...high,usedPercentage:25});await new Promise(resolve=>setImmediate(resolve));
+ expect(uptake).toHaveBeenLastCalledWith(expect.objectContaining({postRestoreAuditMode:'with_restore',submissionUnconfirmed:true}));
+ const afterDone=f.daemon(undefined,{onRestoreUptakeUnknown:uptake,restoreUptakeWaitMs:1});
+ await afterDone.drainPendingPreparedCompact({sessionName:seat,runtime:'claude-code',cwd:null});await new Promise(resolve=>setImmediate(resolve));
+ expect(uptake).toHaveBeenCalledTimes(2);
+ expect(uptake).toHaveBeenLastCalledWith(expect.objectContaining({submissionUnconfirmed:true}));
+ if(manual){
+  f.hooks.onWrite=text=>{if(text.includes('Write a restore map.'))completeMap(restarted);};
+  expect(await restarted.triggerManualCompact({...high,cwd:null},{operatorInitiated:true})).toMatchObject({triggered:true});
+ }
 });
 
 it('a delivered manual combined restore recovers restore-sent and can complete with automatic compaction off',async()=>{

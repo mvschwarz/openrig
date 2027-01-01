@@ -307,7 +307,7 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
   settleSupersededThreshold();
 }
 
-/** One notice per attempt, also across restarts: its restore was delivered, but the seat's RESTORED note never appeared. */
+/** One notice per completed attempt, also across restarts, when the seat's RESTORED note never appeared. */
 export async function reportRestoreUptakeUnknown(db: Database.Database, queue: QueueRepository, unknown: RestoreUptakeUnknown, unable?: RecoveryInability): Promise<void> {
   const { sessionName, attemptId, mapPath, doneAt, waitedMinutes } = unknown;
   const qitemId = `qitem-compaction-uptake-${attemptId}`;
@@ -319,7 +319,7 @@ export async function reportRestoreUptakeUnknown(db: Database.Database, queue: Q
     ? `Managed restore for ${sessionName}: uptake unknown (no restore note ${waitedMinutes} minutes after OpenRig ended its restore sequence)`
     : `Managed restore for ${sessionName}: uptake unknown (no restore note ${waitedMinutes} minutes after the audit was sent)`;
   const what = combined
-    ? `OpenRig delivered this compaction's restore request with its audit instruction, then ended its managed restore sequence at ${doneAt}. Readiness may have used the bounded unknown-activity fallback; completion is not evidence of reading. The request asks the seat to write a RESTORED note beside this attempt's restore map, and none appeared within ${waitedMinutes} minutes. Whether the seat took up the restore is unknown. OpenRig resends nothing.`
+    ? `OpenRig ${unknown.submissionUnconfirmed ? "rendered this compaction's restore request with its audit instruction, but its submission remains unconfirmed" : "delivered this compaction's restore request with its audit instruction"}, then ended its managed restore sequence at ${doneAt}. Readiness may have used the bounded unknown-activity fallback; completion is not evidence of reading. The request asks the seat to write a RESTORED note beside this attempt's restore map, and none appeared within ${waitedMinutes} minutes. Whether the seat took up the restore is unknown. OpenRig resends nothing.`
     : `OpenRig delivered this compaction's restore request and post-restore audit, the last at ${doneAt}. The audit asks the seat to write a RESTORED note beside its restore map, and none appeared within ${waitedMinutes} minutes. So whether the seat took up the restore is unknown: it may still be at the post-compaction boundary, or it may have restored without writing the note. Nothing failed that OpenRig can see, and OpenRig resends nothing.`;
   await queue.create({
     qitemId, sourceSession: sessionName,

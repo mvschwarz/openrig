@@ -197,7 +197,8 @@ it.each(["target_activity_unknown", "input_box_not_empty"])("a person's notice n
   } finally { selected.mockRestore(); db.close(); }
 });
 
-it.each(["separate", "with_restore"] satisfies NonNullable<RestoreDeliveryFailure["postRestoreAuditMode"]>[])("a restore whose uptake is unknown tells the seat's owner once without calling it failed (%s)", async postRestoreAuditMode => {
+it.each(["separate", "with_restore", "unconfirmed"] as const)("a restore whose uptake is unknown tells the seat's owner once without calling it failed (%s)", async mode => {
+  const postRestoreAuditMode = mode === "separate" ? "separate" : "with_restore";
   const db = createAllMigrationsTestDb();
   try {
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
@@ -212,7 +213,7 @@ it.each(["separate", "with_restore"] satisfies NonNullable<RestoreDeliveryFailur
     rigs.addEdge(rig.id, owner.id, seat.id, "delegates_to");
     const send = vi.fn(async () => ({ ok: true, verified: true }));
     const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
-    const unknown = { sessionName: seatName, attemptId: "attempt-up", mapPath: "/maps/attempt-up/RESTORE-MAP.md", doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30, postRestoreAuditMode };
+    const unknown = { sessionName: seatName, attemptId: "attempt-up", mapPath: "/maps/attempt-up/RESTORE-MAP.md", doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30, postRestoreAuditMode, ...(mode === "unconfirmed" ? { submissionUnconfirmed: true as const } : {}) };
     await reportRestoreUptakeUnknown(db, queue, unknown);
     await reportRestoreUptakeUnknown(db, queue, unknown);
     const row = queue.getById("qitem-compaction-uptake-attempt-up")!;
@@ -220,6 +221,7 @@ it.each(["separate", "with_restore"] satisfies NonNullable<RestoreDeliveryFailur
     expect(row.summary).toBe(postRestoreAuditMode === "with_restore"
       ? `Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after OpenRig ended its restore sequence)`
       : `Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after the audit was sent)`);
+    if(mode === "unconfirmed"){expect(row.body).toContain("submission remains unconfirmed");expect(row.body).not.toContain("OpenRig delivered");}
     expect(row.body).toContain("at 2026-11-21T03:00:00.000Z");
     expect(row.body.toLowerCase()).toContain("whether the seat took up the restore is unknown");
     expect(row.body).toContain("OpenRig resends nothing.");

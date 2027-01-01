@@ -648,6 +648,7 @@ export interface RestoreUptakeUnknown {
   waitedMinutes: number;
   /** Absent on legacy/separate attempts, preserving their notice text. */
   postRestoreAuditMode?: PostRestoreAuditMode;
+  submissionUnconfirmed?: true;
 }
 
 /** A RESTORED note appeared beside the attempt's map after its uptake was reported unknown: the open uptake notice
@@ -1351,7 +1352,7 @@ export class ClaudeCompactionEnforcer {
   private readonly stranded = new Map<string, CompactionRecord>();
   /** Attempts that reached `done`, until the seat's RESTORED note appears beside the map or the wait passes. `since` is the
    *  map's own time: only a note written after it counts. */
-  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; postRestoreAuditMode?: PostRestoreAuditMode; notifying?: true; settling?: true }>();
+  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; postRestoreAuditMode?: PostRestoreAuditMode; submissionUnconfirmed?: true; notifying?: true; settling?: true }>();
   private readonly restoreUptakeWaitMs: number;
   private readonly onRestoreUptakeUnknown?: (unknown: RestoreUptakeUnknown) => Promise<void>;
   private readonly onRestoreUptakeSettled?: (settled: RestoreUptakeSettled) => Promise<void>;
@@ -2407,7 +2408,10 @@ export class ClaudeCompactionEnforcer {
       this.triggeredAboveThreshold.delete(input.sessionName);
     }
     // OPR.0.4.3.14 — terminal manual-trigger stage (no-op for auto seats).
-    this.advanceManualStage(input.sessionName, "restore-sent", "audit-sent");
+    const manual = this.manualCompactionState.get(input.sessionName);
+    if (lastDelivery?.reason === "restore_submission_unconfirmed" && (manual?.stage === "compact-sent" || manual?.stage === "restore-sent")) {
+      this.setManualStage(input.sessionName, "skipped-or-failed", "restore_submission_unconfirmed", manual.operatorInitiated);
+    } else this.advanceManualStage(input.sessionName, "restore-sent", "audit-sent");
     return { triggered: true };
   }
 
@@ -3562,6 +3566,7 @@ export class ClaudeCompactionEnforcer {
     let since = record.mapReadyAt ?? 0;
     try { since = fs.statSync(mapPath).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; }
     this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath, since, doneAt: record.doneAt,
+      ...(record.restoreDeliveryCaveat === "restore_submission_unconfirmed" ? { submissionUnconfirmed: true as const } : {}),
       ...(record.postRestoreAuditMode === "with_restore" ? { postRestoreAuditMode: record.postRestoreAuditMode } : {}) });
   }
 
@@ -3635,6 +3640,7 @@ export class ClaudeCompactionEnforcer {
     watch.notifying = true;
     const unknown: RestoreUptakeUnknown = { sessionName: session, attemptId: watch.attemptId, mapPath: watch.mapPath,
       doneAt: new Date(watch.doneAt).toISOString(), waitedMinutes: Math.round(this.restoreUptakeWaitMs / 60_000),
+      ...(watch.submissionUnconfirmed ? { submissionUnconfirmed: true } : {}),
       ...(watch.postRestoreAuditMode ? { postRestoreAuditMode: watch.postRestoreAuditMode } : {}) };
     void Promise.resolve().then(() => {
       // A cancel or a new attempt that ran before this turn replaced the check, so its notice is no longer owed.
