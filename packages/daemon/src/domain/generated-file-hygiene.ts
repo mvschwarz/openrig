@@ -9,8 +9,9 @@ const within = (root: string, file: string): boolean => {
 const patternFor = (relative: string) => `/${relative.split(path.sep).join("/").replace(/([\\*?\[\] !#])/g, "\\$1")}`;
 // Git's ignore-case comparison folds ASCII bytes, not Unicode filenames.
 const foldCase = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
-// The bundled plugin is imported as shared:openrig-core; keep the unqualified projection too.
-const corePluginDirectories = [".codex/plugins/openrig-core", ".codex/plugins/shared:openrig-core"];
+// The bundled plugin is imported as shared:openrig-core; keep the unqualified projection too. Codex's and Claude's.
+const corePluginDirectories = [".codex/plugins/openrig-core", ".codex/plugins/shared:openrig-core",
+  ".claude/plugins/openrig-core", ".claude/plugins/shared:openrig-core"];
 
 /** Only pass files this projection created. Existing names/bytes are not ownership. */
 export function excludeNewGeneratedFiles(cwd: string, createdFiles: string[]): string[] {

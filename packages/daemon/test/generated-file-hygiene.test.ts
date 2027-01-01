@@ -162,6 +162,36 @@ try {
     expect(fs.readFileSync(excludePath(repo))).toEqual(before);
   });
 
+  // Claude's projection of the openrig-core plugin goes through the same hygiene as Codex's, so the files it
+  // newly creates don't show in git status; a tracked plugin file stays visible, a folder that isn't a repository is left
+  // alone, and a second projection adds nothing.
+  function claudePlugin(): ProjectionEntry {
+    const source = path.join(root, "claude-plugin");
+    fs.mkdirSync(path.join(source, ".claude-plugin"), { recursive: true });
+    fs.writeFileSync(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "openrig-core", version: "1.0.0" }));
+    fs.mkdirSync(path.join(source, "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(source, "hooks", "hooks.json"), "{}\n");
+    return { category: "plugin", effectiveId: "openrig-core", sourceSpec: "base", sourcePath: root, resourcePath: "source",
+      absolutePath: source, classification: "safe_projection", pluginType: "claude" };
+  }
+  it("excludes the openrig-core plugin files a Claude projection newly creates, once", async () => {
+    await project([claudePlugin()], repo, "claude");
+    expect(git(repo, "status", "--porcelain", "--untracked-files=all").split("\n").filter((line) => line.includes(".claude/plugins"))).toEqual([]);
+    const exclude = fs.readFileSync(excludePath(repo), "utf8");
+    expect(exclude).toContain("/.claude/plugins/openrig-core/hooks/hooks.json");
+    await project([claudePlugin()], repo, "claude");
+    expect(fs.readFileSync(excludePath(repo), "utf8")).toBe(exclude);
+  });
+  it("leaves a tracked Claude plugin file visible and a folder that isn't a repository alone", async () => {
+    write(".claude/plugins/openrig-core/hooks/hooks.json", "{\"mine\": true}\n");
+    git(repo, "add", "."); git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "tracked");
+    await project([claudePlugin()], repo, "claude");
+    expect(git(repo, "status", "--porcelain")).toContain(".claude/plugins/openrig-core/hooks/hooks.json");
+    const plain = path.join(root, "plain"); fs.mkdirSync(plain);
+    await project([claudePlugin()], plain, "claude");
+    expect(fs.existsSync(path.join(plain, ".git"))).toBe(false);
+  });
+
   it("warns about newly generated guidance without hiding it", async () => {
     const source = write("guidance.md", "Managed guidance", root);
     for (const [runtime, local] of [["codex", false], ["claude", false], ["claude", true]] as const) {
