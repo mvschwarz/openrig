@@ -4081,10 +4081,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
-    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId });
+    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId,
+      // Each listed seat's provider hold goes with its runtime: the hold in force for the seat's current occupant, as the wake
+      // decision reads it. A seat whose occupant the ledger can't name is held by none.
+      providerHold: (nodeId, now) => providerHoldsStore.shown({ nodeId, sessionName: "",
+        generation: sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null }, now) });
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
-      // Each enrollment's seat runtimes, in the same rounds, shared or not: sent again only when they changed.
+      // Each enrollment's seat runtimes and provider holds, in the same rounds, shared or not: runtimes when they changed, holds
+      // when they changed and once a minute after the account last acknowledged them.
       identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation) },
       // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),

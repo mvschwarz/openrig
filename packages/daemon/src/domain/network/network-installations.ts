@@ -17,6 +17,7 @@ import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
 import { cleanHubText, withoutToken } from "./hub-client.js";
 import { NetworkBindingError, readPrivateToken, seatGone, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { hubDeadline } from "./hub-deadline.js";
+import type { ProviderHoldShown } from "../wake-records.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
  *  (the person's renamable name for it). Null until an answer from the account names it. */
@@ -463,6 +464,15 @@ const RUNTIMES_REFUSED_RETRY_MS = 3_600_000;
  *  refusal was bad_names, an account that doesn't take runtimes on their own). Kept in memory, across the stores each
  *  request makes: after a restart, the start's own list (resync) sends them again. */
 const runtimesSent = new Map<string, { account: string; runtimes: string; retryAt?: number; refused?: boolean; unsupported?: boolean }>();
+/** How long the account may go without hearing the listed seats' provider holds, changed or not: it treats a report older
+ *  than a few minutes as unknown, so an unchanged hold is told again this often. A send that failed, or that the account
+ *  didn't acknowledge, is tried again after the same time. */
+const HOLDS_FRESH_MS = 60_000;
+/** Per enrollment here, the provider holds last sent from this process, for the account installation they went to
+ *  (`seats`, as sent), and the newest send the account acknowledged (`ackedObservedAt`, `ackedAt`). `retryAt`: that send
+ *  failed, or the account answered without acknowledging it (an account from before holds), and the same holds wait until
+ *  then. In memory: after a restart the first refresh sends them. */
+const holdsSent = new Map<string, { account: string; seats: string; ackedObservedAt?: string; ackedAt?: number; retryAt?: number }>();
 /** `signal`: the connector's stop (ListStop). Once it's aborted, a wait for the turn ends at once and nothing runs: nothing
  *  was sent, so no answer is lost, and a stop isn't held by another change's time with the account. */
 async function inListTurn<T>(installationId: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -507,7 +517,11 @@ export class NetworkInstallationStore {
       log?: (line: string) => void;
       /** A binding this store ended on its own (the account refused its seat): its open requests say their answer can't be
        *  read through it (network-requests.ts noteEndedBindingRequests). */
-      onBindingEnded?: (binding: NetworkBinding) => void },
+      onBindingEnded?: (binding: NetworkBinding) => void;
+      /** A seat's provider hold in force now, by its node (wake-records.ts ProviderHoldsStore.shown for its current
+       *  occupant), sent with its runtime (refreshRuntimes); null when none holds it. It throws when the holds can't be read.
+       *  Without it, no holds are sent. */
+      providerHold?: (nodeId: string, now: Date) => ProviderHoldShown | null },
   ) {
     this.fetch = opts.fetch ?? ((url, init) => fetch(url, init));
   }
@@ -1265,29 +1279,66 @@ export class NetworkInstallationStore {
     return Object.fromEntries(found.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   }
 
-  /** Sends an enrollment's seat runtimes, and nothing else, when they differ from what the account last accepted from this
-   *  process: a listed seat's runtime changed (rig seat set-runtime, a provider switch) with no list sent since. Each list
-   *  this store sends carries them already, the start's own list (resync) included. The call carries no participant list,
-   *  so the account changes no membership and no key for it; nothing here changes either. An enrollment whose list is
-   *  changing now is left for the next call: that change carries the runtimes itself. A send that fails waits five minutes
-   *  before the same runtimes go again, and throws as the other calls do. A refusal waits an hour before the same runtimes
-   *  go again, and a repeat refusal isn't thrown again; changed runtimes go sooner, except after bad_names, the answer of an
-   *  account that doesn't take runtimes on their own, which waits the hour whatever they are. An account is never answered
-   *  by sending a list. */
+  /** Each listed seat's provider hold in force now, keyed by the name it's listed by (`local`), in name order: every listed
+   *  seat, with null for one no hold holds (an explicit clear). null when there's nothing to say: no reader, no listed seat,
+   *  or the holds couldn't be read (the account is then told nothing, rather than told every seat is clear). */
+  private holdsFor(listed: Listed[], now: Date): Record<string, ProviderHoldShown | null> | null {
+    const read = this.opts.providerHold;
+    if (!read) return null;
+    const found: Array<[string, ProviderHoldShown | null]> = [];
+    try {
+      for (const participant of listed) if (participant.local) found.push([participant.local, read(participant.nodeId, now)]);
+    } catch (error) {
+      this.opts.log?.(`provider holds: couldn't be read (${(error as Error).message}); none sent`);
+      return null;
+    }
+    if (!found.length) return null;
+    return Object.fromEntries(found.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  }
+
+  /** Sends an enrollment's seat runtimes and provider holds, and nothing else, when the account needs them.
+   *  - **Runtimes** go when they differ from what the account last accepted from this process: a listed seat's runtime changed
+   *    (rig seat set-runtime, a provider switch) with no list sent since. Each list this store sends carries them already, the
+   *    start's own list (resync) included. A send that fails waits five minutes before the same runtimes go again; a refusal
+   *    waits an hour, and a repeat refusal isn't thrown again. Changed runtimes go sooner, except after bad_names, the answer
+   *    of an account that doesn't take runtimes on their own, which waits the hour whatever they are.
+   *  - **Provider holds** (`providerHolds: { observedAt, seats }`, every listed seat, null for a clear) go when they changed,
+   *    and otherwise once a minute after the account last acknowledged them, each time read fresh, with `observedAt` the time of
+   *    that read. The account acknowledges them by answering `providerHolds: { accepted: true, observedAt }` with the same
+   *    time. An answer without it (an account from before holds) isn't an acknowledgement, so they go again a minute later; an
+   *    acknowledgement of another time is never taken for this one. Holds that can't be read aren't sent.
+   *  The call carries no participant list, so the account changes no membership and no key for it; nothing here changes
+   *  either. An enrollment whose list is changing now is left for the next call: that change carries the runtimes itself. An
+   *  account is never answered by sending a list. */
   async refreshRuntimes(bindings: NetworkBindingStore, installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused"> {
-    const due = (current: NetworkInstallation): Record<string, string> | null => {
-      const runtimes = this.runtimesFor(this.listParticipants(bindings, current));
-      const text = JSON.stringify(runtimes);
+    const clock = () => this.opts.now?.() ?? new Date();
+    const runtimesDue = (current: NetworkInstallation, listed: Listed[]): boolean => {
+      const text = JSON.stringify(this.runtimesFor(listed));
       // No seat listed, or none whose runtime is known: nothing for the account to learn.
-      if (text === "{}") return null;
+      if (text === "{}") return false;
       const last = runtimesSent.get(current.id);
       // An account that doesn't take runtimes on their own (it answered bad_names) waits its hour whatever they are now;
       // any other refusal, or a send that failed, waits only for the same runtimes.
-      if (last && last.account === current.installationId && (last.runtimes === text || last.unsupported === true)
-        && (last.retryAt === undefined || last.retryAt > Date.now())) return null;
-      return runtimes;
+      return !(last && last.account === current.installationId && (last.runtimes === text || last.unsupported === true)
+        && (last.retryAt === undefined || last.retryAt > Date.now()));
     };
-    if (!due(installation)) return runtimesSent.has(installation.id) ? "unchanged" : "none";
+    const holdsDue = (current: NetworkInstallation, seats: Record<string, ProviderHoldShown | null> | null, now: Date): boolean => {
+      if (!seats) return false;
+      // An account that takes nothing without a participant list (bad_names) isn't asked again before its hour, changed or not.
+      const runtimes = runtimesSent.get(current.id);
+      if (runtimes?.unsupported === true && runtimes.account === current.installationId && (runtimes.retryAt ?? 0) > Date.now()) return false;
+      const last = holdsSent.get(current.id);
+      // First time from this process, another account installation, or changed holds: they go now.
+      if (!last || last.account !== current.installationId || last.seats !== JSON.stringify(seats)) return true;
+      if (last.retryAt !== undefined) return last.retryAt <= now.getTime();
+      return now.getTime() - (last.ackedAt ?? 0) >= HOLDS_FRESH_MS;
+    };
+    {
+      const listed = this.listParticipants(bindings, installation), now = clock();
+      if (!runtimesDue(installation, listed) && !holdsDue(installation, this.holdsFor(listed, now), now)) {
+        return runtimesSent.has(installation.id) || holdsSent.has(installation.id) ? "unchanged" : "none";
+      }
+    }
     if (listTurns.has(installation.id)) return "busy";
     // It's optional, as learning a network is: it holds the list's turn for a third of the account deadline at most, so a
     // connect or disconnect that waits behind it keeps most of its own time.
@@ -1296,23 +1347,47 @@ export class NetworkInstallationStore {
       // Read again in the turn: an enrollment ended, replaced or already sent meanwhile decides for itself.
       const current = this.get(installation.id);
       if (current.endedAt) return "none";
-      const runtimes = due(current);
-      if (!runtimes) return "unchanged";
+      const listed = this.listParticipants(bindings, current), now = clock();
+      const seats = this.holdsFor(listed, now);
+      const sendHolds = holdsDue(current, seats, now);
+      if (!runtimesDue(current, listed) && !sendHolds) return "unchanged";
+      const runtimes = this.runtimesFor(listed);
       const text = JSON.stringify(runtimes);
+      const observedAt = now.toISOString();
+      const holdsText = sendHolds ? JSON.stringify(seats) : null;
       const before = runtimesSent.get(current.id);
-      const failed = (refused: boolean, unsupported = false) => runtimesSent.set(current.id, { account: current.installationId, runtimes: text,
-        retryAt: Date.now() + (refused ? RUNTIMES_REFUSED_RETRY_MS : RUNTIMES_RETRY_MS), ...(refused ? { refused } : {}), ...(unsupported ? { unsupported } : {}) });
+      const heldBefore = holdsSent.get(current.id);
+      const failed = (refused: boolean, unsupported = false) => {
+        runtimesSent.set(current.id, { account: current.installationId, runtimes: text,
+          retryAt: Date.now() + (refused ? RUNTIMES_REFUSED_RETRY_MS : RUNTIMES_RETRY_MS), ...(refused ? { refused } : {}), ...(unsupported ? { unsupported } : {}) });
+        if (holdsText !== null) holdsUnacknowledged(refused ? RUNTIMES_REFUSED_RETRY_MS : HOLDS_FRESH_MS);
+      };
+      // Sent and not acknowledged: the account keeps what it last acknowledged, and these go again after `wait`.
+      const holdsUnacknowledged = (wait: number) => holdsSent.set(current.id, {
+        ...(heldBefore && heldBefore.account === current.installationId
+          ? { ackedObservedAt: heldBefore.ackedObservedAt, ackedAt: heldBefore.ackedAt } : {}),
+        account: current.installationId, seats: holdsText!, retryAt: now.getTime() + wait });
       const key = readPrivateToken(networkInstallationKeyFile(this.home, current.id),
         (file) => `The installation key for ${current.id} isn't at ${file}.`);
       let answer;
       try {
-        answer = await this.call(current.site, "PUT", "/api/connector/identities", key, { instance: this.instance(), runtimes }, until);
+        answer = await this.call(current.site, "PUT", "/api/connector/identities", key,
+          { instance: this.instance(), runtimes, ...(sendHolds ? { providerHolds: { observedAt, seats } } : {}) }, until);
       } catch (error) {
         failed(false);
         throw error;
       }
       if (answer.status === 200) {
         runtimesSent.set(current.id, { account: current.installationId, runtimes: text });
+        if (holdsText !== null) {
+          const ack = (answer.body as { providerHolds?: { accepted?: unknown; observedAt?: unknown } } | null)?.providerHolds;
+          const newer = !heldBefore?.ackedObservedAt || heldBefore.account !== current.installationId || heldBefore.ackedObservedAt <= observedAt;
+          if (ack?.accepted === true && ack.observedAt === observedAt && newer) {
+            holdsSent.set(current.id, { account: current.installationId, seats: holdsText, ackedObservedAt: observedAt, ackedAt: now.getTime() });
+          } else {
+            holdsUnacknowledged(HOLDS_FRESH_MS);
+          }
+        }
         return "sent";
       }
       if (answer.status >= 400 && answer.status < 500) {

@@ -340,6 +340,17 @@ export interface ProviderHoldRow {
   checks: number;
 }
 
+/** A seat's hold in force, as the network is told it (network-installations.ts refreshRuntimes). */
+export interface ProviderHoldShown {
+  kind: ProviderHoldKind;
+  /** The hold's date: the stated reset, or the next time to look again. Never open-ended. */
+  until: string;
+  /** When the hold was opened. */
+  since: string;
+  /** Whether the provider stated `until` (a reset time), rather than OpenRig choosing when to look again. */
+  resetStated: boolean;
+}
+
 export class ProviderHoldsStore {
   private readonly available: boolean;
   private readonly hasRecoveries: boolean;
@@ -382,6 +393,17 @@ export class ProviderHoldsStore {
       if (!best || row.hold_until > best.holdUntil) best = { holdId: row.hold_id, kind: row.kind, holdUntil: row.hold_until };
     }
     return best;
+  }
+
+  /** The hold in force for this seat now (the one `active` picks), as the network is told it: its kind, its date, since
+   *  when it has held, and whether the provider stated that date. null when no hold is in force. */
+  shown(seat: WakeSeat, now: Date): ProviderHoldShown | null {
+    const hold = this.active(seat, now);
+    if (!hold) return null;
+    const row = this.db.prepare("SELECT created_at, reset_stated FROM seat_provider_holds WHERE hold_id = ?")
+      .get(hold.holdId) as { created_at: string; reset_stated: number } | undefined;
+    if (!row) return null;
+    return { kind: hold.kind, until: hold.holdUntil, since: row.created_at, resetStated: row.reset_stated === 1 };
   }
 
   open(seat: WakeSeat): ProviderHoldRow[] {
