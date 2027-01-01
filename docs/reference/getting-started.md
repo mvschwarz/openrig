@@ -89,7 +89,8 @@ can be too old (Ubuntu 24.04's is 18). Even with a supported version, `npm insta
 can fail with `EACCES` when npm's global folder isn't writable by your account. If
 the failed path is inside the global prefix shown by `npm prefix -g`, install
 Node.js for your own account with [nvm](https://github.com/nvm-sh/nvm)
-(`nvm install 22`), open a new terminal and run the installer again. For a cache
+(`nvm install 22`, then `nvm alias default 22` if nvm already had another default),
+open a new terminal and run the installer again. For a cache
 path or another location, follow npm's error for that path instead. If you use only
 Claude Code, add `--providers claude`
 (`curl -fsSL https://openrig.dev/install.sh | sh -s -- --providers claude`). Without
