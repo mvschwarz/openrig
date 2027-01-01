@@ -129,3 +129,13 @@ test("a folder-recorded project keeps its own rows, though this machine's Core c
   assert.equal(plan.ok, true, plan.why);
   assert.match(JSON.stringify(plan), /qitem-1/);
 });
+
+test("queue views share one look at the folders' ids, rather than each reading every project record", async (t) => {
+  const { get } = setup({ rows: ROWS() });
+  await get("/tree");
+  const reads = t.mock.method(fs.promises, "readFile");
+  const { tree } = await get("/tree");
+  await get("/latest");
+  assert.deepEqual(tree.projects.map((p) => p.id), ["other", "site"]);
+  assert.deepEqual(reads.mock.calls.map((c) => String(c.arguments[0])).filter((f) => f.endsWith("project.yaml")), []);
+});

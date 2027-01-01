@@ -1258,6 +1258,20 @@ async function folderIds(roots) {
     ids.add(metadataId((await readText(roots, nodePath.join(d, "project.yaml"))).text, "openrig.project/v0alpha1"));
   return ids;
 }
+// Every queue view needs those ids, so they share one look: answered at once while one refresh runs, and only a first look (or one
+// unused for MISSIONS_KEEP_MS) is waited for.
+const folderIdsKept = new Map();   // roots -> { at, ids, flight }
+function sharedFolderIds(roots) {
+  const key = JSON.stringify(roots ?? {});
+  let st = folderIdsKept.get(key);
+  if (!st) { if (folderIdsKept.size >= MISSIONS_KEPT_MAX) folderIdsKept.clear(); folderIdsKept.set(key, (st = { at: 0 })); }
+  const age = Date.now() - st.at;
+  if (st.ids && age < MISSIONS_FRESH_MS) return st.ids;
+  st.flight ??= folderIds(roots).then((ids) => { st.at = Date.now(); return (st.ids = ids); }).finally(() => { st.flight = null; });
+  if (!st.ids || age >= MISSIONS_KEEP_MS) return st.flight;
+  st.flight.catch(() => {});
+  return st.ids;
+}
 /** A project's missions from its OWN folder, so a planned mission with no work
  *  items is reachable. The project is found only by its recorded project.yaml metadata.id; each mission is read as its map would be. */
 async function projectMissions(c, daemon, roots, project) {
@@ -1601,7 +1615,7 @@ export const unreadMachines = () => machinesUnread().map((u) => ({ id: u.machine
 /** Tests: age the kept folder list (each machine's last good folders stay). */
 export const expireMachineRoots = () => { machineRootsKept = null; };
 /** Tests: forget the kept machine folders. */
-export const forgetMachineRoots = () => { machineRootsKept = null; machineRootsFlight = null; machineFolders.clear(); machineNames.clear(); forgetReads(); foundMissions.clear(); keptRows.clear(); forgetScopes(); scopesUnrelayed.clear(); };
+export const forgetMachineRoots = () => { machineRootsKept = null; machineRootsFlight = null; machineFolders.clear(); machineNames.clear(); forgetReads(); foundMissions.clear(); keptRows.clear(); forgetScopes(); scopesUnrelayed.clear(); folderIdsKept.clear(); };
 
 export async function handle(req, res, args) {
   const { path, viewer, daemon: core, json, cfg } = normalize(args);
@@ -1609,7 +1623,7 @@ export async function handle(req, res, args) {
   // A row tagged with a project's alias is that project's work, in every list, tree, count and plan Work reads.
   // A name a folder here records is that folder's project, whatever this machine's Core calls an alias: neither a link nor a row is moved off it.
   let recorded = null;
-  const recordedIds = () => (recorded ??= folderIds(roots));
+  const recordedIds = () => (recorded ??= sharedFolderIds(roots));
   const daemon = foldingAliases(core, async () => {
     await readCatalog(core);
     const map = aliasMap(catalogEntries());
