@@ -1592,9 +1592,10 @@ operator `daemon:seat-reaper` with reason `work_done`, a standby stop like the r
 resume it: queued work (a queue row) and a watchdog reminder. A plain single-seat `rig send` also starts its wake; the
 message is kept for delivery once the seat is awake, and the send answers that the seat is waking. If the wake can't
 start, or this sleep's wake has already failed, the send says why. A wake that fails after the send has answered isn't
-reported by that send: `rig ps --nodes --json` shows `wakeState: "wake_failed"` with its `wakeReason`, and the next send to
-that seat reports it. `rig ps --nodes --json` shows `onDemand: true`; in the plain `rig ps --nodes` table, a seat the
-daemon put to sleep reads `asleep`.
+reported by that send: `rig ps --nodes --json --rig <rig>` shows `wakeState: "wake_failed"` with its `wakeReason`, and
+the next send to that seat reports it. The same command shows `onDemand: true`; in the plain `rig ps --nodes --rig <rig>`
+table, a seat the daemon put to sleep reads `asleep`. Name the seat's own rig: without `--rig`, `--nodes` lists the
+current session's rig, and outside a managed session it asks for one.
 
 What still applies, as for idle reaping:
 - `policies.seat_scale.enabled` and `observe`, as above (observe only records that it would sleep);
