@@ -105,11 +105,15 @@ refocus must never break a seat's turn.
 **Coordinating events.** Hook runs share a per-occupant pending revision and delivery claim. A new `PostCompact`
 recorded while an earlier refocus is rendering remains due. A live delivery owner is honored even when the next hook
 cannot take the start guard. Before writing context, a coordinated delivery reserves the completion guard; if it is
-busy, that attempt emits no context and leaves the refocus pending for the next submission. An interrupted writer can
+busy, that attempt emits no context and leaves the refocus pending for the next submission. A delivery that couldn't
+take the start guard also reserves the completion guard before writing; when it gets it and no other delivery has
+claimed the refocus, it records its completion, so a start guard that was only briefly busy doesn't make the next
+submission repeat the same refocus. An interrupted writer can
 retry, and another compaction in the same turn gets its own refocus. The guard covers the output callback and state
 update, not trace rendering or the daemon health report. These are hook-process controls, not evidence of native
 submission overlap or of the model consuming the output. Unavailable or unwritable coordination retains the existing
-fail-open delivery behavior; it does not guarantee one delivery when coordination fails.
+fail-open delivery behavior: a delivery that can take neither guard still writes the refocus and records nothing, so it
+does not guarantee one delivery when coordination fails.
 
 Failed trace or configured-content resolution keeps refocus due. After three
 consecutive failed attempts for the same seat and occupant, the hook emits one
