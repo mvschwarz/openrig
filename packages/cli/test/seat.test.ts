@@ -667,6 +667,20 @@ describe("rig seat status", () => {
     expect(logs.join("\n")).toContain("Runtime switch: claude-code -> codex (switch sw4, started 2026-12-11T06:00:00.000Z): not committed; the claude-code occupant holds the seat, preparing");
   });
 
+  it.each(["/topology/rigs/lab/seats/worker", null, undefined])("names only an actually added notes folder: %s", async folder => {
+    const data = { ...STATUS, permissions: { selectionState: "inherit", desired: null,
+      lastLaunchArguments: { value: "acceptEdits", ...(folder === undefined ? {} : { claudeNotesFolder: folder }) }, nativeEffect: "unverified" } };
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 200, data }, [])).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+    });
+    const lines = logs.filter(line => line.startsWith("Notes folder added at launch:"));
+    expect(lines).toEqual(folder ? [`Notes folder added at launch: ${JSON.stringify(folder)}`] : []);
+    const json = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 200, data }, [])).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig", "--json"]);
+    });
+    expect(JSON.parse(json.logs.join("\n")).permissions.lastLaunchArguments.claudeNotesFolder).toBe(folder);
+  });
+
   it("prints the planned permission account as planned, with its unknowns and the controls, in place of the old mode line", async () => {
     const account = {
       summary: "Next launch: --permission-mode acceptEdits, from OpenRig's team default (no policy or seat choice is recorded); OpenRig adds 2 allowances and asks before 1 lifecycle commands.",
