@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { withoutTmuxCredentialEnv } from "../adapters/tmux-credential-env.js";
 import { readPlatformEnv } from "./platform-env.js";
 import {
+  UnsupportedCodexEnvShebangError,
   launchExecutable,
   resolveCodexPosixArgv,
   resolveLaunchWrapperArgv,
@@ -151,8 +152,7 @@ function resolveSeatCodexArgv(query: CodexVersionQuery): {
       codexArgv = resolveCodexPosixArgv(searchPath, cwd);
     } catch (error) {
       if (
-        error instanceof Error
-        && error.message === "Unsupported env shebang"
+        error instanceof UnsupportedCodexEnvShebangError
         && !query.launchWrapper?.length
       ) {
         codexArgv = [launchExecutable("codex", searchPath, cwd, false)];

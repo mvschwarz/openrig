@@ -5,8 +5,8 @@ rosters with different capabilities and engagement. Membership is a recommendati
 assignment or a grant of authority. Contact someone with the existing `rig send` or `rig queue` commands.
 
 Put JSON files in `<workspace.root>/rosters/`; the included starter and factory leads write
-their team's `<rig>.json` there at first start and never replace an existing one. Read `workspace.root` with
-`rig config get workspace.root`, or use `--folder` to read another folder in place.
+their team's `<rig>.json` there once their first goal arrives and never replace an existing one. Read
+`workspace.root` with `rig config get workspace.root`, or use `--folder` to read another folder in place.
 
 ```sh
 rig roster list
@@ -53,18 +53,24 @@ Daemon node listings, `rig ps --nodes --full` and roster members also carry the 
 `modelObservation`: `status`, `model`, `source`, `observedAt`, `generation` and `reason`.
 Compact JSON uses the smaller shape described below. The configured `model` stays separate; roster's
 `live.observedModel` is the observation's model or null. Human output says **last observed**.
-Claude (`claude-assistant-response`) and Pi (`pi-assistant-response`) name response evidence;
-Codex (`codex-turn-context` or `codex-world-state`) names recorded turn configuration, not a
-verified backend response. The timestamp is the native record's time, never file mtime or inventory
-read time. None promises the model that will answer the next turn.
+The source says where the model came from. Claude (`claude-assistant-response`), Pi
+(`pi-assistant-response`) and OMP (`omp-assistant-response`) name response evidence, and Codex
+(`codex-turn-context` or `codex-world-state`) names recorded turn configuration, not a verified backend
+response; each is timed by its native record. An OMP TUI seat (`omp-tui-selection`) names the model its
+TUI has selected, timed by that selection and used only while it is under 10 minutes old. Any other
+runtime whose runner reports a model gives `runner_reported`, timed by the runner's report, which human
+output calls a sample; it too counts only while under 10 minutes old. The timestamp is never file mtime
+or inventory read time. None promises the model that will answer the next turn.
 
 The daemon reuses the current-occupant record selectors and bounded readers used by divergence
 monitoring, sharing a process census. Reporting does not need a configured model or comparator.
 A changed or unverified occupant, a record predating its tenure, missing or invalid record time,
-unreadable or ambiguous records, unsupported runtimes and older daemons report **UNKNOWN** with
-a reason, never the configured value as a fallback. An older record from the same verified occupant
-remains labelled last observed at its original time; this is not a freshness guarantee. No record
-contents, transcript paths or credentials are returned. Activity includes its own sample time;
+unreadable or ambiguous records, a seat that isn't running, a runtime with neither a native reader
+nor a runner report (a terminal or stub seat, say), a TUI selection or runner report that isn't
+current, and older daemons report **UNKNOWN** with a reason, never the configured value as a
+fallback. An older record from the same verified occupant remains labelled last observed at its
+original time; this is not a freshness guarantee. No record contents, transcript paths or credentials
+are returned. Activity includes its own sample time;
 activity and running status do not promise that someone is available for new work.
 
 The JSON `observations.readAt` is when the inventory read completed, not a native observation

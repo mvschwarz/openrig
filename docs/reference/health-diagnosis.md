@@ -59,7 +59,9 @@ episode keeps one qitem, receives at most one additional presentation by default
 and shares an owner cooldown across episodes (one hour by default). A disposition
 stops re-presentation. Disabling policy stops automatic admission and presentation.
 Ownership changes do not silently reroute existing occurrences.
-Outside a managed seat, name the writer with `rig health --actor <name> ...`.
+Outside a managed seat, name the actor with `rig health --actor <name> ...` for
+every command that sends the daemon a request: a policy or checkpoint submission,
+`diagnose` (the preview too) and `diagnosis record` or `notify`.
 Managed-seat transport identity takes precedence over that declared name.
 Only the occurrence's assigned owner may record its disposition or request human
 notification. Other agents can advise the owner; a policy-owner change does not
@@ -145,10 +147,12 @@ This bounded source reads every handoff family touched in the window; only
 explicitly linked project or mission work resolves a scope. Its bounds: at most 2,000 touched
 qitems, 1,000 members / 10,000 transitions per family, 200 workflow
 receipts, 200 declared slices, and 100 proof files per selected slice. Overflow
-refuses visibly. When more than 200 families (roots) were touched, it evaluates the
-200 with the most transitions in the window (every transition, daemon bookkeeping
-included, which bounds the counted ones), then by lineage ID, and reports the
-result as partial coverage with the total and omitted counts. Omitted families
+refuses visibly. A family with fewer raw transitions in the window than the
+ceremony threshold can't qualify, so it is classified without further reads and
+counts as evaluated. When more than 200 families reach the threshold, it evaluates
+the 200 with the most transitions in the window (every transition, daemon
+bookkeeping included, which bounds the counted ones), then by lineage ID, and
+reports the result as partial coverage with the total and omitted counts. Omitted families
 were not evaluated, so having no finding for them is not a healthy verdict.
 Context files are bounded to 64 KiB. A lineage beginning before
 the retained window remains indeterminate, with the missing interval named.
@@ -388,7 +392,8 @@ A consumer such as a later Herder plugin reads `GET /api/health` and
 `openrig.health/v0alpha1`; list metadata is `openrig.health-list/v0alpha1`.
 For a source that bounds its input, list metadata also carries `coverage`
 (`source`, `evaluatedAt`, `unit`, `total`, `evaluated`, `omitted`, `limit`,
-`order`, `partial`). A source that failed or hit a limit appears instead as
+`order`, `partial`; the passive-ceremony source adds `screened` and
+`deepCandidates`). A source that failed or hit a limit appears instead as
 `status: "unavailable"` with its `reason`, and its findings are left out.
 `rig health policy` reports the scheduled evaluation's coverage under
 `engine.lastEvaluation.coverage`. Preserve ID, status, policy version, time window, freshness, evidence and

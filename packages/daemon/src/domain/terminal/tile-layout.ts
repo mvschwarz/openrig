@@ -40,6 +40,11 @@ export function namedTabLabel(page: ComposedPane[]): string {
   return page.map((pane) => pane.label).join(" · ");
 }
 
+/** The default kernel view's space name in a terminal multiplexer such as Herdr. */
+export const KERNEL_SPACE_LABEL = "openrig kernel";
+/** The default kernel view names its panes for what the person sees there, by the seat's logical id. */
+export const KERNEL_ROLE_LABELS: Readonly<Record<string, string>> = { "operator.agent": "operator", "operator.human": "dashboard", "advisor.lead": "advisor" };
+
 /**
  * The space and per-page labels for one open. The space is named for people: a named view's own label, the rig
  * name for a rig view, else the view id. Page labels embed the plan and launch token, so every open is a fresh,
@@ -47,7 +52,9 @@ export function namedTabLabel(page: ComposedPane[]): string {
  */
 export function planTileLabels(view: ComposedView, launchToken: string, prefix = "openrig"): { space: string; pages: string[] } {
   const base = `${prefix}:${view.id}${view.planId ? `#${view.planId.slice(0, 16)}` : ""}#${launchToken}`;
-  const space = view.spaceLabel ?? (view.id.startsWith("rig:") ? (view.rigName ?? view.id.slice("rig:".length)) : view.id);
+  // One agent's own space (seat:<rig id>/<logical id>) reads with its rig's name too, when the view knows it.
+  const seatSpace = view.id.startsWith("seat:") && view.rigName ? `seat:${view.rigName}/${view.id.slice(view.id.lastIndexOf("/") + 1)}` : null;
+  const space = view.spaceLabel ?? (view.id.startsWith("rig:") ? (view.rigName ?? view.id.slice("rig:".length)) : seatSpace ?? view.id);
   const pages = view.pages.map((page, index) =>
     view.spaceLabel ? namedTabLabel(page) : view.pages.length > 1 ? `${base}/${index + 1}` : base);
   return { space, pages };

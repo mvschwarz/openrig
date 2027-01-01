@@ -91,8 +91,33 @@ describe("#4713 a removed seat's skill storage", () => {
     const result = await lifecycle.removeNode(rig.id, "dev.task1");
 
     expect(result).toMatchObject({ ok: true, sessionsKilled: 0 });
-    expect(result.ok && result.keptSkills).toEqual([expect.stringContaining("Seat skills for dev.task1 kept")]);
+    // keptSkills holds paths only, as rig down's does; why the storage was kept whole is its own field.
+    expect(result.ok && "keptSkills" in result).toBe(false);
+    expect(result.ok && result.skillWarnings).toEqual([expect.stringContaining("Seat skills for dev.task1 kept")]);
     expect(fs.existsSync(removed.dest)).toBe(true);
+  });
+
+  it("pod shrink keeps paths in each member's keptSkills and reasons in its skillWarnings", async () => {
+    const rig = rigRepo.createRig("shrink-kept-rig");
+    const pod = new PodRepository(db).createPod(rig.id, "crew", "Crew");
+    const edited = seat(rig.id, "crew.a", { podId: pod.id });
+    const held = seat(rig.id, "crew.b", { podId: pod.id });
+    fs.writeFileSync(edited.dest, "someone's edit");
+    const heldNode = rigRepo.getRig(rig.id)!.nodes.find((node) => node.logicalId === "crew.b")!;
+    sessionRegistry.updateBinding(heldNode.id, { attachmentType: "external_cli", externalSessionName: "ext" });
+
+    const result = await lifecycle.shrinkPod(rig.id, pod.id);
+
+    expect(result).toMatchObject({ ok: true, status: "ok", removedLogicalIds: ["crew.a", "crew.b"] });
+    const nodes = result.ok ? result.nodes : [];
+    const a = nodes.find((node) => node.logicalId === "crew.a")!;
+    const b = nodes.find((node) => node.logicalId === "crew.b")!;
+    expect(a.keptSkills).toEqual([edited.dest]);
+    expect("skillWarnings" in a).toBe(false);
+    expect("keptSkills" in b).toBe(false);
+    expect(b.skillWarnings).toEqual([expect.stringContaining("Seat skills for crew.b kept")]);
+    for (const file of nodes.flatMap((node) => node.keptSkills ?? [])) expect(path.isAbsolute(file)).toBe(true);
+    expect(fs.existsSync(held.dest)).toBe(true);
   });
 
   it("pod shrink takes each removed member's folder", async () => {

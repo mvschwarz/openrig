@@ -1,7 +1,7 @@
 // An agent page's Knows tab shows what its seat knows (RECAP.md and
 // LEARNED.md, the seat's own level only), read through one adapter where Core runs on this machine, and says so plainly anywhere else.
 import test, { beforeEach } from 'node:test'; import assert from 'node:assert/strict';
-import { seatKnowledge, seatOf, localDaemon, _resetSeatKnow, seatFile } from '../server/places/lib/seatknow.mjs';
+import { seatKnowledge, seatOf, localDaemon, _resetSeatKnow, seatFile, filesRefOf } from '../server/places/lib/seatknow.mjs';
 import { knowsTab } from '../web/places/agents/index.mjs';
 import fs from 'node:fs';
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/decisions-api.json', import.meta.url), 'utf8'));   // the decisions fixture
@@ -91,6 +91,56 @@ test('what an agent knows: "Open in Files" only where Files can open the file; D
   assert.match(d, /<span class="or-split-title">Importer database: SQLite<\/span><span class="or-split-meta">Decided by Maya · [^<]*· cited 2 times</);
   assert.match(d, /href="\/work\?decision=decision-20261123-0441-importer-database">Open in Decisions →/);
   assert.match(await draw(known, { ...FX.agentUnreadable, status: 503 }, 'decisions'), /Decisions couldn't be read from OpenRig just now\./);
+});
+
+// The tab as a person uses it: the last drawn template is kept so a test can click an item or type a search (no DOM to click in).
+const open = async (answer, tab) => {
+  const e = fakeEl({ innerHTML: '', contains: () => true, querySelector: () => null, addEventListener() {} });
+  let last; const make = e.ownerDocument.createElement;
+  e.ownerDocument.createElement = () => { const n = make(); const ai = n._$litPart$._$AI; n._$litPart$._$AI = (v) => { last = v; ai(v); }; return n; };
+  const ac = new AbortController();
+  await knowsTab(e, { id: 'builder3-impl@team-rig', name: 'builder3-impl' }, { api: async (p) => (p.startsWith('/api/places/decisions/') ? { ok: false, status: 404 }
+    : p.includes('?name=') ? { ok: true, text: `the text of ${decodeURIComponent(p.split('?name=')[1])}` } : answer),
+  href: () => '#', store: { get: (k, d) => (k === 'knows-tab' ? tab : d), set() {} } }, ac.signal);
+  // The handler bound by `binding` in the template that binds `data-kitem=` to `item` (each list item is its own template).
+  const handler = (binding, item) => {
+    const walk = (v) => {
+      if (!v || typeof v !== 'object') return null;
+      if (Array.isArray(v)) { for (const x of v) { const f = walk(x); if (f) return f; } return null; }
+      if (!Array.isArray(v.strings)) return null;
+      const at = v.strings.findIndex((s, i) => s.endsWith(binding) && typeof v.values[i] === 'function');
+      const isItem = item === undefined || v.strings.some((s, i) => s.endsWith('data-kitem=') && v.values[i] === item);
+      if (at >= 0 && isItem) return v.values[at];
+      for (const x of v.values) { const f = walk(x); if (f) return f; }
+      return null;
+    };
+    return walk(last);
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  return {
+    html: () => e.innerHTML,
+    click: async (key) => { handler('@click=', key)(); await settle(); },
+    search: async (q) => { handler('@input=')({ target: { value: q } }); await settle(); },
+  };
+};
+const notesOnly = { ok: true, seat: 'builder3-impl', files: [], handovers: [], filesRef: null,
+  notes: [{ name: 'PLAN.md', at: '2026-11-23T10:00:00Z', bytes: 900 }, { name: 'CARDS.md', at: '2026-11-22T10:00:00Z', bytes: 2048 }] };
+
+test('what an agent knows: an item clicked in the group shown in place of the remembered one opens', async () => {
+  const tab = await open(notesOnly, 'learned');
+  assert.match(tab.html(), /data-ktab="notes" aria-pressed="true"/, 'no Learned group, so Notes is shown');
+  await tab.click('f:CARDS.md');
+  assert.match(tab.html(), /aria-current="true"[^>]*><span class="or-split-title">CARDS\.md</);
+  assert.match(tab.html(), /data-knows-detail="f:CARDS\.md"[\s\S]*the text of CARDS\.md/);
+});
+
+test('what an agent knows: a search that hides the open item opens the first one it shows, and reads it', async () => {
+  const tab = await open(notesOnly, 'notes');
+  await tab.click('f:PLAN.md');
+  assert.match(tab.html(), /data-knows-detail="f:PLAN\.md"[\s\S]*the text of PLAN\.md/);
+  await tab.search('cards');
+  assert.match(tab.html(), /data-knows-detail="f:CARDS\.md"[\s\S]*the text of CARDS\.md/);
+  assert.doesNotMatch(tab.html(), /Reading…/);
 });
 
 // Keep Studio light (two CLI spawns per open cost ~500 ms of host CPU each time). Core names the folder once per seat;
@@ -242,4 +292,16 @@ test('launchLabel: restore maps and restore notes get plain words; anything else
   assert.match(launchLabel({ name: 'launch/0e10/RESTORE-MAP.md', at: '2026-11-23T16:06:00Z' }), /^Restore map · 23 Nov, \d{1,2}:\d\d/, 'day first');
   assert.match(launchLabel({ name: 'launch/0e10/RESTORED-20261123-1610.md', at: '2026-11-24T00:00:00Z' }), /^Restored · 23 Nov, \d{1,2}:\d\d/, 'the time in the name wins');
   assert.equal(launchLabel({ name: 'RESTORE-MAP-20261121-2203.md', at: '2026-11-21T22:03:00Z' }), null, 'a seat-folder file keeps its own name');
+});
+
+test('filesRefOf accepts ..-prefixed folders inside a Files root while rejecting parent and sibling escapes', async () => {
+  const path = await import('node:path');
+  const base = path.resolve('/srv/studio-root');
+  const roots = { work: base };
+  assert.deepEqual(filesRefOf(base, roots), { root: 'work', path: '' });
+  assert.deepEqual(filesRefOf(path.join(base, '..seat'), roots), { root: 'work', path: '..seat' });
+  assert.deepEqual(filesRefOf(path.join(base, '..team', 'seats', 'builder'), roots), { root: 'work', path: path.join('..team', 'seats', 'builder') });
+  assert.equal(filesRefOf(path.dirname(base), roots), null, 'parent directory is outside root');
+  assert.equal(filesRefOf(path.join(path.dirname(base), '..outside'), roots), null, '..-prefixed parent sibling is outside root');
+  assert.equal(filesRefOf(`${base}-other`, roots), null, 'same-prefix sibling directory is outside root');
 });

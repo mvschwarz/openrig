@@ -20,6 +20,8 @@ import { actingAsSeat, DaemonClient } from "../src/client.js";
 import { createMcpServer } from "../src/mcp-server.js";
 import { addGrant, readGrants } from "../src/mcp-http.js";
 import { externalScope } from "../src/mcp-server.js";
+import { RigRepository } from "../../daemon/src/domain/rig-repository.js";
+import { SessionRegistry } from "../../daemon/src/domain/session-registry.js";
 import { setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
 
 const LEAD = "lead@team";
@@ -31,20 +33,24 @@ describe("per-chat seats on one MCP connection", () => {
   let home: string;
   let server: ServerType;
   let url: string;
+  let eventBus: EventBus;
+  let queueRepo: QueueRepository;
   const closers: Array<() => Promise<void>> = [];
-  const saved = { home: process.env.OPENRIG_HOME, session: process.env.OPENRIG_SESSION_NAME, seats: process.env.OPENRIG_SEATS, node: process.env.OPENRIG_NODE_ID };
+  const saved = { home: process.env.OPENRIG_HOME, session: process.env.OPENRIG_SESSION_NAME, seats: process.env.OPENRIG_SEATS, node: process.env.OPENRIG_NODE_ID, generation: process.env.OPENRIG_OCCUPANT_GENERATION };
 
   beforeEach(async () => {
+    delete process.env.OPENRIG_OCCUPANT_GENERATION;
     delete process.env.OPENRIG_NODE_ID;
     delete process.env.OPENRIG_SEATS;
+    setSelfHostId("per-chat-host");
     db = createDb(":memory:");
     migrate(db, ALL_MIGRATIONS);
     home = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-per-chat-"));
     process.env.OPENRIG_HOME = home;
     const inert = async () => ({ ok: false, error: "inert fixture" });
     // One event bus for the queue and the routes, as the daemon wires them, so a wait hears the rows that arrive.
-    const eventBus = new EventBus(db);
-    const queueRepo = new QueueRepository(db, eventBus, { validateRig: () => true });
+    eventBus = new EventBus(db);
+    queueRepo = new QueueRepository(db, eventBus, { validateRig: () => true });
     const { app } = createTestApp(db, {
       appDeps: {
         sessionTransport: { resolveSessions: async () => ({ ok: false, code: "not_found", error: "inert fixture" }), send: inert, capture: inert, broadcast: inert } as never,
@@ -62,17 +68,19 @@ describe("per-chat seats on one MCP connection", () => {
     for (const close of closers.splice(0)) await close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
+    setSelfHostId(null);
     fs.rmSync(home, { recursive: true, force: true });
-    for (const [key, name] of [["home", "OPENRIG_HOME"], ["session", "OPENRIG_SESSION_NAME"], ["seats", "OPENRIG_SEATS"], ["node", "OPENRIG_NODE_ID"]] as const) {
+    for (const [key, name] of [["home", "OPENRIG_HOME"], ["session", "OPENRIG_SESSION_NAME"], ["seats", "OPENRIG_SEATS"], ["node", "OPENRIG_NODE_ID"], ["generation", "OPENRIG_OCCUPANT_GENERATION"]] as const) {
       if (saved[key] === undefined) delete process.env[name]; else process.env[name] = saved[key];
     }
   });
 
   /** A stdio-style connection configured once, as an app's MCP entry is: its seat, and any further seats. */
-  async function connect(seat: string, seats?: string[], options: Parameters<typeof createMcpServer>[1] = {}) {
+  async function connect(seat: string, seats?: string[], options: Parameters<typeof createMcpServer>[1] = {}, daemonClient = new DaemonClient(url)) {
     process.env.OPENRIG_SESSION_NAME = seat;
     if (seats) process.env.OPENRIG_SEATS = seats.join(","); else delete process.env.OPENRIG_SEATS;
-    const mcp = createMcpServer(new DaemonClient(url), options);
+    if (options.seatNodes) daemonClient.originSelfHostId = "per-chat-host";
+    const mcp = createMcpServer(daemonClient, options);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "app", version: "1.0.0" });
     await mcp.connect(serverTransport);
@@ -87,6 +95,133 @@ describe("per-chat seats on one MCP connection", () => {
     return { call, client };
   }
   const sourceOf = (qitemId: string) => (db.prepare("SELECT source_session AS s FROM queue_items WHERE qitem_id = ?").get(qitemId) as { s: string }).s;
+
+  it.each([true, false].flatMap(chooseAs => ["rename", "reuse", "gone", "legacy"].map(mode => ({ mode, chooseAs }))))(
+    "carries the effective node: $mode in flight, explicit as=$chooseAs", async ({ mode, chooseAs }) => {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("team");
+    const primary = rigs.addNode(rig.id, "lead", { runtime: "codex" });
+    const chosen = rigs.addNode(rig.id, "code", { runtime: "codex" });
+    sessions.registerSession(primary.id, LEAD); sessions.registerSession(chosen.id, CODE);
+    const acting = chooseAs ? chosen : primary;
+    const original = chooseAs ? CODE : LEAD;
+    let changed = false;
+    const daemonClient = new DaemonClient(url, { sessionName: LEAD, fetchImpl: async (input, init) => {
+      if (!changed && String(input).endsWith("/api/queue/create")) {
+        changed = true;
+        if (mode === "gone") rigs.deleteNode(acting.id);
+        else if (mode !== "legacy") {
+          db.prepare("UPDATE nodes SET logical_id='renamed' WHERE id=?").run(acting.id);
+          db.prepare("UPDATE sessions SET session_name='renamed@team' WHERE node_id=?").run(acting.id);
+          if (mode === "reuse") {
+            const next = rigs.addNode(rig.id, chooseAs ? "code" : "lead", { runtime: "codex" });
+            sessions.registerSession(next.id, original);
+          }
+        }
+      }
+      return fetch(input, init);
+    } });
+    const { call } = await connect(LEAD, [CODE], { seat: LEAD, seats: [CODE],
+      ...(mode === "legacy" ? {} : { seatNodes: { [LEAD]: primary.id, [CODE]: chosen.id } }), handleKey: "synthetic-node-test" }, daemonClient);
+    const joined = chooseAs ? await call("rig_join", { seat: CODE }) : undefined;
+    const made = await call("rig_queue_create", { ...(joined ? { as: joined.data.handle } : {}), destination: REVIEW, body: "Keep this caller's identity." });
+    expect(made.isError).toBe(false);
+    expect(changed).toBe(true);
+    expect(made.lines.join(" ")).toContain(`Acted as ${mode === "rename" || mode === "reuse" ? "renamed@team" : original}`);
+    expect(sourceOf(made.data.qitemId)).toBe(mode === "rename" || mode === "reuse" ? "renamed@team" : original);
+    expect(made.structured.effectiveSeat).toBe(mode === "rename" || mode === "reuse" ? "renamed@team" : original);
+  });
+
+  it("an as inbox wait follows the node in its filter, address, check-in and MCP reply", async () => {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("team");
+    const chosen = rigs.addNode(rig.id, "code", { runtime: "codex" });
+    sessions.registerSession(chosen.id, CODE);
+    const { call } = await connect(LEAD, [CODE], { seat: LEAD, seats: [CODE], seatNodes: { [CODE]: chosen.id }, handleKey: "synthetic-wait-node" });
+    const joined = await call("rig_join", { seat: CODE });
+    const subscribe = eventBus.subscribe.bind(eventBus);
+    eventBus.subscribe = handler => {
+      const unsubscribe = subscribe(handler);
+      queueMicrotask(() => {
+        db.prepare("UPDATE nodes SET logical_id='renamed' WHERE id=?").run(chosen.id);
+        db.prepare("UPDATE sessions SET session_name='renamed@team' WHERE node_id=?").run(chosen.id);
+        void queueRepo.create({ sourceSession: LEAD, destinationSession: "renamed@team", body: "for this node", nudge: false });
+      });
+      return unsubscribe;
+    };
+    const answer = await call("rig_queue_wait", { as: joined.data.handle, waitSeconds: 2 });
+    expect(answer.isError).toBe(false);
+    expect(answer.structured).toMatchObject({ seat: "renamed@team", effectiveSeat: "renamed@team", outcome: "work" });
+    expect(answer.data.items).toHaveLength(1);
+    expect(queueRepo.lastInboxCheckIn("renamed@team").state).toBe("seen");
+  });
+
+  it.each([false, true])("managed own MCP calls keep their process generation (several seats=%s)", async several => {
+    process.env.OPENRIG_NODE_ID = "own-node";
+    process.env.OPENRIG_OCCUPANT_GENERATION = "fixture-own-generation";
+    const seen: Headers[] = [];
+    const daemonClient = new DaemonClient(url, { fetchImpl: async (input, init) => {
+      if (String(input).includes("/api/queue/list")) seen.push(new Headers(init?.headers));
+      return fetch(input, init);
+    } });
+    daemonClient.originSelfHostId = "per-chat-host";
+    const app = await connect(CODE, several ? [REVIEW] : undefined, {}, daemonClient);
+    expect((await app.call("rig_queue_list", { owned: true })).isError).toBe(false);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.get("X-OpenRig-Occupant-Generation")).toBe("fixture-own-generation");
+  });
+
+  it.each([false, true])("an explicit grant caller does not inherit the process generation even with the same seat and node (bound client=%s)", async bound => {
+    process.env.OPENRIG_NODE_ID = "own-node";
+    process.env.OPENRIG_OCCUPANT_GENERATION = "fixture-own-generation";
+    const seen: Headers[] = [];
+    const daemonClient = new DaemonClient(url, { ...(bound ? { sessionName: CODE } : {}), fetchImpl: async (input, init) => {
+      if (String(input).includes("/api/queue/list")) seen.push(new Headers(init?.headers));
+      return fetch(input, init);
+    } });
+    const app = await connect(CODE, undefined, { seat: CODE, seatNodes: { [CODE]: "own-node" } }, daemonClient);
+    expect((await app.call("rig_queue_list", { owned: true })).isError).toBe(false);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.get("X-OpenRig-Occupant-Generation")).toBeNull();
+  });
+
+  it("a different selected seat does not inherit the process generation", async () => {
+    process.env.OPENRIG_NODE_ID = "own-node";
+    process.env.OPENRIG_OCCUPANT_GENERATION = "fixture-own-generation";
+    const seen: Headers[] = [];
+    const daemonClient = new DaemonClient(url, { fetchImpl: async (input, init) => {
+      if (String(input).includes("/api/queue/list")) seen.push(new Headers(init?.headers));
+      return fetch(input, init);
+    } });
+    const app = await connect(CODE, [REVIEW], { seatNodes: { [CODE]: "own-node", [REVIEW]: "other-node" } }, daemonClient);
+    const joined = await app.call("rig_join", { seat: REVIEW });
+    expect(typeof joined.data.handle).toBe("string");
+    expect((await app.call("rig_queue_list", { owned: true, as: joined.data.handle })).isError).toBe(false);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.get("X-OpenRig-Occupant-Generation")).toBeNull();
+  });
+
+  it("a refreshed name keeps process identity and a delegated call cannot reuse its cached generation", async () => {
+    process.env.OPENRIG_SESSION_NAME = CODE;
+    process.env.OPENRIG_OCCUPANT_GENERATION = "fixture-own-generation";
+    const seen: Headers[] = [];
+    const daemonClient = new DaemonClient(url, { fetchImpl: async (input, init) => {
+      const response = await fetch(input, init);
+      if (!String(input).includes("/api/queue/list")) return response;
+      seen.push(new Headers(init?.headers));
+      const headers = new Headers(response.headers);
+      headers.set("X-OpenRig-Caller-Session", "renamed@team");
+      return new Response(await response.text(), { status: response.status, headers });
+    } });
+    daemonClient.originSelfHostId = "per-chat-host";
+    await actingAsSeat(CODE, CODE, async () => {
+      await daemonClient.get("/api/queue/list");
+      await daemonClient.get("/api/queue/list");
+    }, "own-node", true);
+    await actingAsSeat("renamed@team", CODE, () => daemonClient.get("/api/queue/list"), "own-node");
+    expect(seen.map(h => h.get("X-OpenRig-Session"))).toEqual([CODE, "renamed@team", "renamed@team"]);
+    expect(seen.map(h => h.get("X-OpenRig-Occupant-Generation"))).toEqual(["fixture-own-generation", "fixture-own-generation", null]);
+  });
 
   it("a one-seat connection is exactly as before: no rig_join, no as, and no seat added to its results", async () => {
     const { client, call } = await connect(CODE);

@@ -90,10 +90,10 @@ describe.skipIf(!available)("web terminal window sizing with a native client (re
     expect(await ownSizing("user-manual")).toBe("manual");
   });
 
-  it("an opt-in pin releases to inherited sizing even after an old local override", async () => {
+  it("a window with its own sizing gets that value back, and the native client's size comes back", async () => {
     await nativeSession("own", "largest");
     await browserVisit("own");
-    expect(await ownSizing("own")).toBe("");
+    expect(await ownSizing("own")).toBe("largest");
     await until(async () => (await size("own")) === "150x45");
   });
 
@@ -128,7 +128,7 @@ describe.skipIf(!available)("web terminal window sizing with a native client (re
     expect(await ownSizing(name)).toBe("manual");
     expect(await size(name)).toBe("90x27");
     await browserVisit(name);
-    expect(await ownSizing(name)).toBe("");
+    expect(await ownSizing(name)).toBe(own ?? "");
     expect(await record(name)).toBe("");
     await until(async () => (await size(name)) === "150x45");
   });
@@ -167,7 +167,7 @@ describe.skipIf(!available)("web terminal window sizing with a native client (re
     expect(await size(name)).toBe("90x27");
     brokers[staying].detach(browsers[staying]);
     await until(async () => empty[staying]);
-    expect(await ownSizing(name)).toBe("");
+    expect(await ownSizing(name)).toBe("largest");
     expect(await record(name)).toBe("");
     await until(async () => (await size(name)) === "150x45");
   });

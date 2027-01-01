@@ -8,6 +8,7 @@
 //   - in host.mjs: daemonPost lets a queue create through only in exactly this shape (studioAsk: tag studio-ask, a hostId, nudge, no other
 //     field), so no other place server can create rows.
 //   POST /<machine id>  { seat, text }  ->  { ok: true, outcome: "sent", id? } | { ok: false, outcome: "refused" | "unknown", why }
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import machinesDefault from "./machines.mjs";
 import { pairedNameOf } from "../../web/places/agents/names.mjs";   // one name per machine, as the Agents tree shows it
 
@@ -18,7 +19,11 @@ export const ASK_TAG = "studio-ask";
 // which a one-way link can't carry ("no route to host-…"), and left the request pending. Work showed it pending for good, though the
 // page says "its answer shows in Work". The row now says where the answer goes: on the row itself, as its resolution, which Work reads
 // (machinequeue.mjs detailOf's answer). Core's limit is 4000 characters for the whole body, so the person's words get 4000 less this line.
-export const ANSWER_ON_ROW = "(Answer by closing this request with your answer: rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution \"<your answer>\". I read the answer from my Studio. No reply row is needed.)";
+// The answer goes in a file, never on a shell line: inside double quotes, backticks or $( ) in an answer would run. A machine whose rig
+// predates --resolution-file takes it in single quotes instead.
+export const ANSWER_ON_ROW = "(Answer by closing this request with your answer: write it to a file (not through a shell), then run rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution-file <that file>. If that rig has no --resolution-file, put the answer in single quotes after --resolution, writing each ' in it as '\\''. I read the answer from my Studio. No reply row is needed.)";
+/** The line before the file form, still on Asks sent then: like the current one, it's never shown back to the person. */
+export const ANSWER_ON_ROW_BEFORE = "(Answer by closing this request with your answer: rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution \"<your answer>\". I read the answer from my Studio. No reply row is needed.)";
 export const askBody = (/** @type {string} */ words) => `${words}\n\n${ANSWER_ON_ROW}`;
 export const MAX_ASK = 4000 - askBody("").length;
 // The refusals are worded as given; "not sent" and "couldn't confirm" match the composer (the page names the agent).
@@ -42,14 +47,16 @@ export function askRow({ hostId, seat, actor, text, actedBy = null }) {
 }
 
 /** Who a write goes as (needs.mjs's rule): the verified person, or the local desk's own seat; anyone else admitted (no person of their own
- *  here) writes as the viewed person, or Core's person at the terminal, never refused. */
+ *  here) writes as the viewed person, or Core's person at the terminal, never refused. Behind a door (actorLocal false) the view never
+ *  decides who acts: someone with no person writes as Core's person at the terminal, with who wrote it beside (actedByOf). */
 const actorOf = (v) => (v?.actorEntityId ? `${v.actorEntityId}@external` : v?.actorSession
-  || (typeof v?.entityId === "string" && v.entityId && !v.unattributed ? `${v.entityId}@external` : "human@host"));
+  || (v?.actorLocal !== false && typeof v?.entityId === "string" && v.entityId && !v.unattributed ? `${v.entityId}@external` : "human@host"));
 /** Who actually sent it when the write goes as someone else (carried in the request, so the other machine has it): the admitted person's
  *  verified email, or on the local route this computer's person (human@host); null when the write already goes as them. */
 export const actedByOf = (/** @type {any} */ v, /** @type {string} */ actor) => {
   if (v?.actorEntityId || v?.actorSession) return null;
-  const who = typeof v?.admittedEmail === "string" && v.admittedEmail ? v.admittedEmail : v?.actorLocal ? "human@host" : null;
+  // Behind a door, someone with no person and no email is named as that, never left as whoever the write goes as.
+  const who = typeof v?.admittedEmail === "string" && v.admittedEmail ? v.admittedEmail : v?.actorLocal ? "human@host" : v?.actorLocal === false ? DOOR_SOMEONE : null;
   return who && who !== actor ? who : null;
 };
 

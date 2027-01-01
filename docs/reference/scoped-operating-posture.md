@@ -17,7 +17,7 @@ rig mode set delegated --scope mission --qualifier my-project/release-1 --eviden
 # The proposal above exits 2 without writing. Apply the deliberate choice:
 rig mode set delegated --scope mission --qualifier my-project/release-1 --evidence "Operator delegated this outcome" --confirm
 rig mode set human-led --scope mission --qualifier my-project/release-1 --evidence "Return to interactive planning" --confirm
-rig mode unset mission my-project/release-1
+rig mode unset mission my-project/release-1 --category posture
 ```
 
 Unsetting reveals the next applicable explicit choice, or the visible human-led
@@ -26,8 +26,11 @@ product default. A new, resolved rig with no binding reports `human-led`,
 linkage or malformed authored context reports `unknown` with a reason. If the mode
 store itself is unavailable, the route answers HTTP 503 `rig_policy_store_unavailable`
 instead. Calling `effective` without a scope does not select a rig implicitly.
-The existing operator bearer requirement still applies. `set` requires `--confirm`;
-`unset` is an explicit deletion command and applies immediately.
+The existing operator bearer requirement still applies to writes (`set` and `unset`);
+reads such as `effective` are open within the daemon's usual access. `set` requires
+`--confirm`; `unset` is an explicit deletion command and applies immediately. Where a
+saved mode and a posture are both kept at one target, `unset` removes the one set
+last unless `--category` names it.
 
 ## One scope and phase contract
 

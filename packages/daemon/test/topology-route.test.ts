@@ -130,6 +130,23 @@ describe("POST /api/up — topology branch", () => {
     expect(acquired).toEqual(calls.map((c) => c.sourceRef));
   });
 
+  it("an extensionless entry written as a Windows relative path resolves against the MANIFEST dir, not as a rig name", async () => {
+    // On a POSIX host the backslash is part of the file name; on Windows it separates a folder, so create that folder first.
+    const entryFile = path.join(tmpDir, "specs\\myrig");
+    fs.mkdirSync(path.dirname(entryFile), { recursive: true });
+    fs.writeFileSync(entryFile, VALID_SPEC);
+    const manifest = writeManifest("rigs:\n  - source: 'specs\\myrig'\n");
+    const { app, calls } = makeApp();
+
+    const res = await app.request("/api/up", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceRef: manifest, autoApprove: true }),
+    });
+    expect(res.status).toBe(200);
+    expect(calls.map((c) => c.sourceRef)).toEqual([path.resolve(tmpDir, "specs\\myrig")]);
+  });
+
   it("a request that carries envOverride is answered as it is without one (the field is not read for a topology)", async () => {
     fs.writeFileSync(path.join(tmpDir, "a.yaml"), VALID_SPEC);
     const manifest = writeManifest("rigs:\n  - source: ./a.yaml\n");

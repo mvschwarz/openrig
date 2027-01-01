@@ -111,7 +111,8 @@ export async function knowsView(el, a, ctx, signal) {
   const match = (/** @type {KItem} */ it) => !st.q || `${it.title} ${it.meta} ${it.body ?? ""}`.toLowerCase().includes(st.q.toLowerCase());
   const filesHref = (/** @type {string} */ name) => (r.filesRef && name && !name.startsWith("launch/") ? ctx.href({ file: { root: r.filesRef.root, path: [r.filesRef.path, name].filter(Boolean).join("/") } }) : "");
   const choose = (/** @type {string} */ k) => { st.tab = k; st.q = ""; st.open = false; ctx.store?.set?.("knows-tab", k); draw(); };
-  const pick = (/** @type {KItem} */ it) => { st.sel[st.tab] = it.key; st.open = true; draw(); readFile(it); };
+  // The group shown can differ from st.tab (its group is empty), so a pick is kept under the shown group's key.
+  const pick = (/** @type {string} */ k, /** @type {KItem} */ it) => { st.sel[k] = it.key; st.open = true; draw(); readFile(it); };
   /** A file's text, read when its item opens (RECAP.md came with the answer). @param {KItem} it */
   async function readFile(it) {
     if (!it.file || it.file === "LEARNED.md" || fileHtml.has(it.file)) return;
@@ -137,11 +138,12 @@ export async function knowsView(el, a, ctx, signal) {
     if (!groups.length) { render(html`<div class="v2a-pane v2a-knows"><p class="v2a-lede">${KWORDS.lede}</p><p class="v2a-muted">${KWORDS.nothing(a.name)}</p></div>`, root); return; }
     const g = groups.find((x) => x.key === st.tab) ?? groups[0];
     const list = g.items.filter(match), cur = list.find((it) => it.key === st.sel[g.key]) ?? list[0];
-    if (cur && !st.sel[g.key]) { st.sel[g.key] = cur.key; queueMicrotask(() => readFile(cur)); }
+    // The item open is the one shown: first open, or a search that hides the one picked, opens and reads the first it shows.
+    if (cur && st.sel[g.key] !== cur.key) { st.sel[g.key] = cur.key; queueMicrotask(() => readFile(cur)); }
     const seg = html`<div class="or-tabs segmented" role="group" aria-label=${KWORDS.label}>${groups.map((x) => html`<button type="button" data-ktab=${x.key} aria-pressed=${String(x.key === g.key)} @click=${() => choose(x.key)}>${KWORDS.groups[x.key]}${x.count === null ? "" : html` <span class="or-chip-count">${x.count}</span>`}</button>`)}</div>`;
     const tools = html`<div class="or-searchbar"><label class="or-search">${trusted(icon("search", { size: 14 }))}<input type="search" data-kq placeholder=${KWORDS.search(a.name)} aria-label=${KWORDS.search(a.name)} .value=${st.q} @input=${(/** @type {any} */ e) => { st.q = e.target.value; draw(); }}></label><select class="or-select" data-ksort aria-label=${KWORDS.order} @change=${(/** @type {any} */ e) => { st.newest = e.target.value === "new"; draw(); }}><option value="new" ?selected=${st.newest}>${KWORDS.newest}</option><option value="old" ?selected=${!st.newest}>${KWORDS.oldest}</option></select></div>`;
     const body = g.why ? html`<p class="v2a-muted">${g.why}</p>`
-      : html`<div class="or-split v2a-ksplit" ?data-open=${st.open}><nav class="or-split-list" aria-label=${KWORDS.groups[g.key]}>${list.length ? list.map((it) => html`<button type="button" data-kitem=${it.key} aria-current=${cur?.key === it.key ? "true" : nothing} @click=${() => pick(it)}><span class="or-split-title">${it.title}</span>${it.meta ? html`<span class="or-split-meta">${it.meta}</span>` : nothing}</button>`) : html`<p class="v2a-none">${KWORDS.none}</p>`}</nav>${detail(cur)}</div><p class="v2a-hint">${g.key === "learned" ? KWORDS.learnedShown(list.length, g.items.length) : KWORDS.shown(list.length, g.items.length)}</p>`;
+      : html`<div class="or-split v2a-ksplit" ?data-open=${st.open}><nav class="or-split-list" aria-label=${KWORDS.groups[g.key]}>${list.length ? list.map((it) => html`<button type="button" data-kitem=${it.key} aria-current=${cur?.key === it.key ? "true" : nothing} @click=${() => pick(g.key, it)}><span class="or-split-title">${it.title}</span>${it.meta ? html`<span class="or-split-meta">${it.meta}</span>` : nothing}</button>`) : html`<p class="v2a-none">${KWORDS.none}</p>`}</nav>${detail(cur)}</div><p class="v2a-hint">${g.key === "learned" ? KWORDS.learnedShown(list.length, g.items.length) : KWORDS.shown(list.length, g.items.length)}</p>`;
     render(html`<div class="v2a-pane v2a-knows"><p class="v2a-lede">${KWORDS.lede}</p><div class="v2a-kbar">${seg}${tools}</div>${body}${
       r.filesRef ? html`<p class="v2a-hint"><a class="v2a-go" data-open-folder href=${ctx.href({ file: { root: r.filesRef.root, path: r.filesRef.path ?? "" } })}>${KWORDS.openFolder}</a></p>` : nothing}</div>`, root);
   };

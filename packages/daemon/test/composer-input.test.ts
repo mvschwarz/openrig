@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { annotateInputBox, classifyPaneActivity, inspectComposerInput } from "../src/domain/session-transport.js";
 import { composerContainsOwnedText, ownCollapsedPaste, type ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { codexTwoRowComposer } from "./fixtures/codex-two-row-composer.js";
+import { CODEX_FRAME_RULE, codexFramedComposer } from "./fixtures/codex-framed-composer.js";
 
 function claude(body: string, cursor?: { x: number; y: number }, width = 80): ComposerSnapshot {
   const rows = body.split("\n");
@@ -13,6 +14,27 @@ function claude(body: string, cursor?: { x: number; y: number }, width = 80): Co
 }
 
 describe("cursor-bound composer input", () => {
+  it("reads Codex's framed placeholder with styling and keeps its native paste bounds (#5213)", () => {
+    const snapshot: ComposerSnapshot = { screen: codexFramedComposer("\x1b[2mAsk Codex to do anything\x1b[22m"),
+      cursor: { x: 2, y: 3, width: 80, height: 24 }, inMode: false };
+    expect(inspectComposerInput(snapshot, "codex")).toMatchObject({ state: "empty", rows: [""], columns: 77,
+      cursorAtEnd: true, pasteViewport: { columns: 77, rows: 12 } });
+    expect(annotateInputBox(codexFramedComposer(), snapshot.cursor, "codex")).toMatchObject({ status: "empty", confidence: "high" });
+    // The unstyled placeholder remains authored text to a cursor-bound guard, as on the older layout.
+    expect(inspectComposerInput({ ...snapshot, screen: codexFramedComposer() }, "codex").state).toBe("text");
+    snapshot.screen = codexFramedComposer("fix the failing test\nand report");
+    snapshot.cursor = { ...snapshot.cursor, x: 12, y: 4 };
+    const input = inspectComposerInput(snapshot, "codex");
+    expect(input).toMatchObject({ state: "text", rows: ["fix the failing test", "and report"], cursorAtEnd: true,
+      columns: 77, pasteViewport: { columns: 77, rows: 12 } });
+    expect(composerContainsOwnedText(input, "fix the failing test\nand report")).toBe(true);
+    snapshot.screen = codexFramedComposer(`draft\n${CODEX_FRAME_RULE}\nmore draft`);
+    expect(inspectComposerInput(snapshot, "codex").state).toBe("unknown");
+    snapshot.screen = codexFramedComposer(undefined, ["  unsupported footer"]);
+    snapshot.cursor = { ...snapshot.cursor, x: 2, y: 3 };
+    expect(inspectComposerInput(snapshot, "codex").state).toBe("unknown");
+  });
+
   it.each(["", "\x1b[2mAsk Codex to do anything\x1b[22m"])("reads a supported two-row Codex footer without losing empty-input evidence (%s)", body => {
     const frame = codexTwoRowComposer(body);
     expect(inspectComposerInput(frame, "codex")).toMatchObject({ state: "empty", cursor: { x: 2, y: 6, width: 42, height: 10 } });
@@ -383,5 +405,56 @@ describe("cursor-bound composer input", () => {
     // The bare label is still read by its count, and a counted label keeps the transport's identity check.
     expect(ownCollapsedPaste(inspectComposerInput(claude("[Pasted text #1]")), `reminder: ${"x".repeat(1190)}`)).toBe("[Pasted text #1]");
     expect(ownCollapsedPaste(matched(`[Pasted text #2 +3 lines] ${head}`), head)).toBe(`[Pasted text #2 +3 lines] ${head}`);
+  });
+});
+
+// A real Codex 0.177.3 frame from native Windows (fixtures/input-box/codex-0.177.3/idle), read with the cursor and styling
+// as an opted-in typing guard reads it: the box between two rules, so its prompt row is the fourth from the bottom.
+describe("pane activity: Codex 0.177.3's empty box read with its cursor", () => {
+  const dir = join(import.meta.dirname, "fixtures", "input-box", "codex-0.177.3");
+  const recorded = (name: string): ComposerSnapshot => {
+    const [x, y, width, height] = readFileSync(join(dir, `${name}.cursor.txt`), "utf8").trim().split("|").map(Number);
+    return { screen: readFileSync(join(dir, `${name}.styled.txt`), "utf8"), cursor: { x: x!, y: y!, width: width!, height: height! }, inMode: false };
+  };
+  // Edit: the status line wrapped onto a second row, as Codex wraps it in a narrower pane, so the prompt row stays above the
+  // last three rows even where the box's rules are read as blank rows.
+  const tall = (snapshot: ComposerSnapshot): ComposerSnapshot => {
+    const rows = snapshot.screen.split("\n");
+    expect(rows[snapshot.cursor.y + 2]).toContain("GPT-6.3-Astra");
+    rows.splice(snapshot.cursor.y + 3, 0, "  identity context (not a project task)");
+    return { ...snapshot, screen: rows.join("\n"), cursor: { ...snapshot.cursor, height: snapshot.cursor.height + 1 } };
+  };
+
+  // The evidence still names the placeholder: the send check keeps a running hook over that placeholder, since Codex shows it
+  // while it streams.
+  it("classifies the empty box as idle on the placeholder it draws", () => {
+    expect(classifyPaneActivity("", { runtime: "codex", composerSnapshot: tall(recorded("idle")) }))
+      .toEqual({ state: "agent_idle", reason: "idle_prompt", evidence: "› Ask Codex to do anything" });
+  });
+
+  // Edit: the hint row cut off, so the prompt row is among the last three rows, and a running turn's status row with ten
+  // rows of incoming messages between it and the box.
+  it("reads a working row far above a short footer's box as active", () => {
+    const snapshot = recorded("idle");
+    const working = "• Working (6m 12s • esc to interrupt)";
+    const rows = snapshot.screen.split("\n");
+    rows.splice(snapshot.cursor.y - 1, 0, working, ...Array.from({ length: 10 }, (_, i) => `  incoming message line ${i + 1}`));
+    const y = snapshot.cursor.y + 11;
+    expect(rows[y]).toContain("Ask Codex to do anything");
+    expect(classifyPaneActivity("", { runtime: "codex",
+      composerSnapshot: { ...snapshot, screen: rows.slice(0, y + 3).join("\n"), cursor: { ...snapshot.cursor, y, height: y + 3 } } }))
+      .toEqual({ state: "agent_active", reason: "mid_work_pattern", evidence: working });
+  });
+
+  // Edits of the idle frame's prompt row. Only the faint placeholder is an empty box; a plain read can't tell them apart.
+  it.each([
+    ["the placeholder's words typed by a person", "\x1b[0;1m›\x1b[0m Ask Codex to do anything\x1b[0m", 26],
+    ["a faint text that isn't the placeholder", "\x1b[0;1m›\x1b[0m \x1b[0;2mSomething else\x1b[0m", 2],
+  ])("%s doesn't read idle", (_what, row, x) => {
+    const snapshot = tall(recorded("idle"));
+    const rows = snapshot.screen.split("\n");
+    rows[snapshot.cursor.y] = row;
+    expect(classifyPaneActivity("", { runtime: "codex", composerSnapshot: { ...snapshot, screen: rows.join("\n"), cursor: { ...snapshot.cursor, x } } }).state)
+      .not.toBe("agent_idle");
   });
 });

@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
+import { heldUsageLimitOf } from "./held-usage-limit.js";
 import type { NodeInventoryEntry, NodeLifecycleState, RigLifecycleState } from "./types.js";
-import { identityVerdictConfirmsExecutorStopped } from "./types.js";
+import { identityVerdictConfirmsExecutorStopped, identityVerdictNotAnswering } from "./types.js";
 import {
   countAssignedWorkForEntry,
   isUnlaunchedHeldWithoutWork,
@@ -8,6 +9,7 @@ import {
   arbitratedNeedsInputSignal,
   hookOrPaneActivity,
   providerFailureActivity,
+  servedUnderUsageLimit,
   retainedProviderFailure,
   getNodeInventoryForAllRigs,
   getNodeInventoryForRigs,
@@ -44,13 +46,22 @@ export interface PsEntry {
    */
   activeCount: number;
   /**
+   * #99 — of the running seats, how many the activity oracle holds at their usage limit (heldUsageLimitOf). A held seat
+   * whose pane redraws still counts in `activeCount`, which measures terminal output; this count says how many seats are
+   * stopped at a limit rather than working, so a reader never takes that output for work.
+   */
+  usageLimitCount: number;
+  /** #99 — of the seats counted in `activeCount`, how many are held at their usage limit. */
+  activeAtUsageLimitCount: number;
+  /**
    * Slice 15 — count of nodes whose `has-work-to-do` primitive reports
    * `hasAssignedWork === true`. Derived from active queue items
    * with `destination_session` matching either of the node's canonical
    * coordinates. Independent from `activeCount` (non-inference contract).
    */
   hasWorkCount: number;
-  status: "running" | "partial" | "stopped";
+  /** `not_answering`: a seat's tmux server doesn't answer (its lifecycle reads `not_answering`); it outranks the others. */
+  status: "running" | "partial" | "stopped" | "not_answering";
   /** Folded from members not explicitly stopped or in standby. An empty fold derives `stopped`. */
   lifecycleState: RigLifecycleState;
   uptime: string | null;
@@ -102,6 +113,8 @@ export { seatNeedsAttention, arbitratedNeedsInputSignal } from "./node-inventory
 export function deriveRigLifecycleState(nodeStates: NodeLifecycleState[]): RigLifecycleState {
   if (nodeStates.length === 0) return "stopped";
   if (nodeStates.some((s) => s === "attention_required")) return "attention_required";
+  // A seat whose tmux server doesn't answer is neither running nor stopped: the rig says so before running, degraded or stopped.
+  if (nodeStates.some((s) => s === "not_answering")) return "not_answering";
 
   const runningCount = nodeStates.filter((s) => s === "running" || s === "unknown").length;
   const totalCount = nodeStates.length;
@@ -141,6 +154,8 @@ export function deriveRigLifecycleFromInventory(
  *
  * Only positive `session_missing` or `pane_exited` evidence excludes an executor, and restore's own marker for a pane
  * it left as a bare shell (startup `attention_required` with the current session's `harness_not_started` failure).
+ * A seat whose tmux server doesn't answer (lifecycle `not_answering`, or its verdict's reason where attention outranks
+ * that lifecycle) isn't counted running either, and the rig's status says `not_answering` rather than inventing `stopped`.
  * `pane_pid_gone` / `mismatch` / `tmux_unavailable` and an absent or
  * inapplicable (null) verdict all stay running: an ambiguous or non-fatal
  * identity signal must never fabricate `stopped` (it down-ranks lifecycle to
@@ -157,7 +172,16 @@ export function isEffectivelyRunning(node: NodeInventoryEntry): boolean {
   // keeps the existing running count; that count alone doesn't establish a useful harness when runtime evidence is unknown.
   if (node.startupStatus === "attention_required" && node.latestErrorStage === "harness_not_started") return false;
   if (identityVerdictConfirmsExecutorStopped(node.identityVerdict)) return false;
+  // Its tmux server doesn't answer: recorded running, not stopped, but not running as far as anyone can reach it.
+  if (terminalNotAnswering(node)) return false;
   return true;
+}
+
+/** A recorded-running seat whose tmux server doesn't answer. Its lifecycle reads `not_answering` unless attention
+ *  outranks it there (a startup prompt, say), so the verdict's reason is read too. */
+function terminalNotAnswering(node: NodeInventoryEntry): boolean {
+  return node.lifecycleState === "not_answering"
+    || (node.sessionStatus === "running" && identityVerdictNotAnswering(node.identityVerdict));
 }
 
 /**
@@ -270,6 +294,7 @@ export class PsProjectionService {
 
       const status: PsEntry["status"] =
         r.node_count === 0 ? "stopped"
+        : inventory.some(terminalNotAnswering) ? "not_answering"
         : effectiveRunningCount === r.node_count ? "running"
         : effectiveRunningCount > 0 ? "partial"
         : "stopped";
@@ -280,13 +305,18 @@ export class PsProjectionService {
       // seats whose latest SeatActivity observation says
       // `isActiveWithinWindow === true`. Sourced ONLY from the activity
       // service; never derived from queue state.
-      let activeCount = 0;
+      let activeCount = 0, usageLimitCount = 0, activeAtUsageLimitCount = 0;
       if (this.seatActivity) {
+        const limitNow = new Date(now);
         for (const node of inventory) {
           if (!isEffectivelyRunning(node)) continue;
           if (!node.canonicalSessionName) continue;
           const obs = this.seatActivity.getSeatActivity(node.canonicalSessionName);
-          if (obs?.isActiveWithinWindow === true) activeCount++;
+          // An agent proven exited to its shell isn't at its limit any more: its row shows none (node-inventory), nor do these.
+          const held = node.agentLiveness?.state !== "exited" && typeof this.seatActivity.getSeatStateBySession === "function"
+            && heldUsageLimitOf(this.seatActivity.getSeatStateBySession(node.canonicalSessionName), limitNow) !== null;
+          if (held) usageLimitCount++;
+          if (obs?.isActiveWithinWindow === true) { activeCount++; if (held) activeAtUsageLimitCount++; }
         }
       }
 
@@ -331,7 +361,13 @@ export class PsProjectionService {
           : providerFailureActivity(retainedProviderFailure(this.agentActivity, { nodeId: node.nodeId, sessionName: session,
             runtime: node.runtime, now: nowDate }, hook), structural, node.runtime)
             ?? hookOrPaneActivity(hook, structural, false, node.runtime)?.activity ?? hook;
-        if (seatNeedsAttention(node, activity, arbitratedNeedsInputSignal(arbitrated), countAssignedWorkForEntry(node, assignedByDest).assignedWorkCount)) attentionCount++;
+        // #99: while the oracle holds a usage limit, the row serves the limit (activityUnderUsageLimit), so the total reads
+        // the same: the limit's own menu isn't a person's question unless the oracle counts one.
+        // A confirmed-stopped executor serves no activity (above), and no held limit's retained failure is reattached to it either.
+        const heldLimit = identityVerdictConfirmsExecutorStopped(node.identityVerdict) ? null : heldUsageLimitOf(arbitrated, nowDate);
+        const served = heldLimit ? servedUnderUsageLimit(activity, heldLimit, { store: this.agentActivity, nodeId: node.nodeId, sessionName: session,
+          runtime: node.runtime, now: nowDate, questionCounted: (arbitrated?.needsInput.count ?? 0) > 0 }) ?? activity : activity;
+        if (seatNeedsAttention(node, served, arbitratedNeedsInputSignal(arbitrated), countAssignedWorkForEntry(node, assignedByDest).assignedWorkCount)) attentionCount++;
       }
 
       return {
@@ -341,6 +377,8 @@ export class PsProjectionService {
         nodeCount: r.node_count,
         runningCount: effectiveRunningCount,
         activeCount,
+        usageLimitCount,
+        activeAtUsageLimitCount,
         hasWorkCount,
         status,
         lifecycleState,

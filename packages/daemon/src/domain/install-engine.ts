@@ -28,6 +28,8 @@ export interface RollbackResult {
   installId: string;
   restored: string[];
   deleted: string[];
+  /** Files among these that had been edited since the install, so the rollback threw those edits away. */
+  discardedEdits: string[];
 }
 
 const BLOCK_START = (name: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: ${name} -->`;
@@ -35,6 +37,11 @@ const BLOCK_END = (name: string) => `<!-- END OpenRig MANAGED BLOCK: ${name} -->
 
 function hashContent(content: string): string {
   return createHash("sha256").update(content).digest("hex");
+}
+
+export class RollbackConflictError extends Error {
+  /** `editedFiles`: the files whose edits stop the rollback. Empty when `discardEdits` wouldn't let it go on. */
+  constructor(message: string, readonly editedFiles: string[] = []) { super(message); }
 }
 
 export class InstallEngine {
@@ -77,6 +84,8 @@ export class InstallEngine {
         if (this.fs.exists(entry.targetPath)) {
           const relativePath = path.relative(targetRoot, entry.targetPath);
           backupPath = path.join(backupRoot, relativePath);
+          // Two entries can write the same file: the first backup holds the original and has to stay.
+          while (this.fs.exists(backupPath)) backupPath += ".next";
           this.fs.mkdirp(path.dirname(backupPath));
           this.fs.copyFile(entry.targetPath, backupPath);
           beforeHash = hashContent(this.fs.readFile(entry.targetPath));
@@ -137,12 +146,33 @@ export class InstallEngine {
     };
   }
 
-  rollback(installId: string): RollbackResult {
+  /** Stops before undoing anything when that would discard edits made since the install, unless `discardEdits` is set. */
+  rollback(installId: string, opts: { discardEdits?: boolean } = {}): RollbackResult {
     const entries = this.installRepo.getJournalEntries(installId);
     const applyEntries = entries.filter((e) => e.action !== "rollback");
+    // Check the entire install before undoing any of it. The journal records
+    // whole files, so even edits outside a managed block need to be kept.
+    const missingBackups = applyEntries.filter((entry) => entry.backupPath && !this.fs.exists(entry.backupPath));
+    // Two entries can write the same file: only the last one says what the install left there.
+    const lastEntries = [...new Map(applyEntries.map((entry) => [entry.targetPath, entry])).values()];
+    const findEdited = () => lastEntries.filter((entry) => entry.afterHash && this.fs.exists(entry.targetPath)
+      && hashContent(this.fs.readFile(entry.targetPath)) !== entry.afterHash).map((entry) => entry.targetPath);
+    const changed = (files: string[]) => `changed since install: ${files.join(", ")}`;
+    if (missingBackups.length > 0) {
+      let edited: string[] = [];
+      try {
+        if (!opts.discardEdits) edited = findEdited();
+      } catch { /* a target that can't be read doesn't hide the missing backup */ }
+      const missing = missingBackups.map((entry) => `${entry.targetPath} (${entry.backupPath})`).join(", ");
+      throw new RollbackConflictError(`Cannot roll back: missing backup: ${missing}. The original can't be restored without it, even when edits are discarded.${edited.length ? ` Also ${changed(edited)}` : ""}`);
+    }
+    const editedFiles = findEdited();
+    if (editedFiles.length > 0 && !opts.discardEdits) {
+      throw new RollbackConflictError(`Cannot roll back: ${changed(editedFiles)}`, editedFiles);
+    }
     const { restored, deleted } = this.rollbackEntries(installId, applyEntries);
     this.installRepo.updateInstallStatus(installId, "rolled_back");
-    return { installId, restored, deleted };
+    return { installId, restored, deleted, discardedEdits: editedFiles.filter((file) => restored.includes(file) || deleted.includes(file)) };
   }
 
   private rollbackEntries(

@@ -47,32 +47,55 @@ it("the composed context poll shares fresh process tables with readiness, and ev
   for (const [key, value] of Object.entries(f.env)) vi.stubEnv(key, value);
   vi.stubEnv("OPENRIG_DB", path.join(f.root, "poll.sqlite")); vi.stubEnv("OPENRIG_NO_KERNEL", "1");
   vi.stubEnv("OPENRIG_URL", undefined); vi.stubEnv("OPENRIG_PORT", undefined);
+  // Three seats, each with its own shell and Codex process, so every home capture and identity check names its seat.
+  const seats = [["one", 41], ["two", 51], ["three", 61]] as const;
+  const started = "Sat Oct  3 00:00:00 2026";
+  const rows = seats.flatMap(([, shell]) => [
+    { pid: shell, ppid: 1, pgid: shell, tpgid: shell + 1, executableName: "sh", command: "-sh", startedAt: started },
+    { pid: shell + 1, ppid: shell, pgid: shell + 1, tpgid: shell + 1, executableName: "codex", command: "codex", argv: ["/opt/codex"], startedAt: started },
+  ]);
+  // Each listing returns its own array, numbered when it BEGINS, so a check can name the listing it used.
   let listing = 0;
-  const rows = [
-    { pid: 41, ppid: 1, pgid: 41, tpgid: 42, executableName: "sh", command: "-sh", startedAt: "Sat Oct  3 00:00:00 2026" },
-    { pid: 42, ppid: 41, pgid: 42, tpgid: 42, executableName: "codex", command: "codex", argv: ["/opt/codex"], startedAt: "Sat Oct  3 00:00:00 2026" },
-  ];
-  const list = vi.spyOn(nativeProcesses, "listNativeProcessesOrThrow").mockImplementation(async () => { listing++; return rows; });
-  const homes = vi.spyOn(codexRuntime, "readRunningCodexHomes").mockImplementation(async () => {
-    // The second observation must start after this capture, even if the first used an earlier seat's table.
-    const atCapture = listing;
-    captures.push(atCapture);
-    return new Map([[42, f.selected]]);
+  const listingOf = new WeakMap<object, number>();
+  const list = vi.spyOn(nativeProcesses, "listNativeProcessesOrThrow").mockImplementation(async () => {
+    const table = rows.map(row => ({ ...row }));
+    listingOf.set(table, ++listing);
+    return table;
   });
-  const captures: number[] = [];
+  // Every home capture, with the number of listings begun before it.
+  const captures: Array<{ pid: number; afterListing: number }> = [];
+  const homes = vi.spyOn(codexRuntime, "readRunningCodexHomes").mockImplementation(async pids => {
+    for (const pid of pids) captures.push({ pid, afterListing: listing });
+    // Each seat's read takes a different time (20/40/60 ms, inside the 250 ms gather), so another seat's table can
+    // begin while this one is still reading.
+    await new Promise(resolve => setTimeout(resolve, 20 * (1 + seats.findIndex(([, shell]) => pids.includes(shell + 1)))));
+    return new Map(pids.map(pid => [pid, f.selected]));
+  });
+  // Every pane observation the home resolver makes: its seat's Codex pid, the listing its table came from, and how many
+  // listings had begun when it asked for that table (after the home read and the second pane lookup).
+  const observations: Array<{ target: string; pid: number | null; listing: number | undefined; askedAfter: number }> = [];
+  const observe = nativeProcesses.observeCodexPaneProcess;
+  vi.spyOn(nativeProcesses, "observeCodexPaneProcess").mockImplementation(async input => {
+    let used: number | undefined, askedAfter = listing;
+    const listProcesses = input.listProcesses && (async () => { askedAfter = listing; const table = await input.listProcesses!(); used = listingOf.get(table); return table; });
+    const observed = await observe({ ...input, listProcesses });
+    observations.push({ target: input.target, pid: observed?.process.pid ?? null, listing: used, askedAfter });
+    return observed;
+  });
   const { createDaemon } = await import("../src/startup.js");
   const daemon = await createDaemon({ dbPath: process.env.OPENRIG_DB, tmuxExec: async () => "",
     cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
   try {
     const repo = new RigRepository(daemon.db), registry = new SessionRegistry(daemon.db), rig = repo.createRig("poll");
-    for (const member of ["one", "two", "three"]) {
+    for (const [member] of seats) {
       const node = repo.addNode(rig.id, member, { runtime: "codex", cwd: f.cwd });
       const name = `${member}@poll`, session = registry.registerSession(node.id, name);
       registry.updateStatus(session.id, "running"); registry.updateStartupStatus(session.id, "failed");
       registry.updateBinding(node.id, { tmuxSession: name, tmuxPane: `%${member}` });
       daemon.db.prepare("UPDATE sessions SET resume_token = 'fixture-thread' WHERE id = ?").run(session.id);
     }
-    vi.spyOn(daemon.deps.tmuxAdapter, "getPanePid").mockResolvedValue(41);
+    const shellOf = new Map<string, number>(seats.map(([member, shell]) => [`%${member}`, shell]));
+    vi.spyOn(daemon.deps.tmuxAdapter, "getPanePid").mockImplementation(async target => shellOf.get(target) ?? null);
     const adapter = daemon.deps.runtimeAdapters!.codex;
     vi.spyOn(adapter, "checkReady").mockImplementation(async (_binding, options) => {
       expect(options?.observationPass).toBeInstanceOf(ObservationPass);
@@ -80,16 +103,37 @@ it("the composed context poll shares fresh process tables with readiness, and ev
       await read(); await read();
       return { ready: false, code: "awaiting_runtime", reason: "fixture waiting" };
     });
+    // Each seat's observations in one poll come in pairs: the first observation, then the identity check.
+    const checksOf = (poll: typeof observations) => seats.map(([member, shell]) => {
+      const mine = poll.filter(o => o.target === `%${member}`);
+      expect(mine.map(o => o.pid)).toEqual([shell + 1, shell + 1]);
+      return mine[1]!;
+    });
+    // At most the 5 listings the shared poll makes for 3 seats (serial: 7; unshared: 4 per seat, 12); every one a fresh
+    // OS read.
+    const sharedListings = (calls: number) => {
+      expect(calls).toBeLessThanOrEqual(5);
+      expect(list.mock.calls.every(([options]) => options?.fresh === true)).toBe(true);
+    };
     list.mockClear(); listing = 0;
     await daemon.contextMonitor.pollOnce();
     expect(homes).toHaveBeenCalledTimes(3);
-    expect(captures).toEqual([1, 3, 5]);
-    expect(list).toHaveBeenCalledTimes(7);
-    expect(list.mock.calls.every(([options]) => options?.fresh === true)).toBe(true);
+    expect(captures.map(c => c.pid).sort()).toEqual([42, 52, 62]);
+    // Every capture keeps its own later identity check: the table that check used began after that seat's capture.
+    const cold = checksOf(observations.splice(0));
+    for (const [k, [, shell]] of seats.entries()) {
+      const capture = captures.find(c => c.pid === shell + 1)!;
+      expect(cold[k]!.listing).toBeGreaterThan(capture.afterListing);
+      expect(cold[k]!.listing).toBeGreaterThan(cold[k]!.askedAfter);
+    }
+    sharedListings(list.mock.calls.length);
+    // The warm poll reuses each verified home (no capture), and still checks every seat's identity again.
+    list.mockClear(); listing = 0;
     await daemon.contextMonitor.pollOnce();
-    expect(captures).toEqual([1, 3, 5]);
     expect(homes).toHaveBeenCalledTimes(3);
-    expect(list).toHaveBeenCalledTimes(14);
+    expect(captures).toHaveLength(3);
+    for (const check of checksOf(observations.splice(0))) expect(check.listing).toBeGreaterThan(check.askedAfter);
+    sharedListings(list.mock.calls.length);
   } finally { await closeComposedDaemon(daemon); }
 }, 60000);
 

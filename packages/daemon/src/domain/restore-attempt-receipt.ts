@@ -20,7 +20,8 @@ export interface RestoreAttemptReceipt {
   reconciliations: Array<{
     nodeId: string;
     from: "failed" | "attention_required";
-    to: "operator_recovered";
+    /** `resumed`: a later proof of an unproven resume, not an operator recovery. */
+    to: "operator_recovered" | "resumed";
     evidence: unknown;
     seq: number;
     createdAt: string;
@@ -79,10 +80,11 @@ export function deriveRestoreAttemptReceipt(
       "SELECT seq, rig_id, type, payload, created_at FROM events WHERE rig_id = ? AND type = 'restore.outcome_reconciled' AND json_extract(payload, '$.attemptId') = ? ORDER BY seq",
     ).all(rigId, attemptId) as EventRow[];
     const reconciliations = reconciliationRows.flatMap((row) => {
-      const event = JSON.parse(row.payload) as { nodeId: string; from: "failed" | "attention_required"; to: "operator_recovered"; evidence: unknown };
+      const event = JSON.parse(row.payload) as { nodeId: string; from: "failed" | "attention_required"; to: "operator_recovered" | "resumed"; evidence: unknown };
       return intendedIds.has(event.nodeId) ? [{ ...event, seq: row.seq, createdAt: row.created_at }] : [];
     });
-    const recovered = new Set(reconciliations.map((event) => event.nodeId));
+    // Each node takes its own reconciliation's outcome: an operator recovery, or a later proof's resumed.
+    const reconciledTo = new Map(reconciliations.map((event) => [event.nodeId, event.to === "resumed" ? "resumed" as const : "operator_recovered" as const]));
     // #3395: a seat pool agent the restore kept down (drained) has no outcome on purpose; it is not an unrecorded failure.
     // Restore matches it by logical id, as it launches seats, so the receipt does too.
     const keptDown = new Set((originalResult.keptDown ?? []).map((node) => node.logicalId));
@@ -93,7 +95,8 @@ export function deriveRestoreAttemptReceipt(
         status: "failed" as const,
         error: "No restore outcome was recorded for this intended seat.",
       };
-      return recovered.has(node.nodeId) ? { ...node, status: "operator_recovered" as const } : { ...node };
+      const to = reconciledTo.get(node.nodeId);
+      return to ? { ...node, status: to } : { ...node };
     });
     const unresolvedIntendedSeats = currentNodes.filter((node) => (
       node.status === "failed" || node.status === "attention_required" || node.status === "awaiting-decision"

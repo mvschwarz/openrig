@@ -1,7 +1,8 @@
 // A note another seat adds to an agent seat's open row goes into that row's history, and doesn't wake the seat. The
 // update's reply says so to whoever wrote it, and names the two routes that do reach the owner: a message, or a queue
-// item of its own. It says nothing for the owner's own notes (under any of its addresses), OpenRig's bookkeeping, a closed
-// row, a row a person's conversation, an outside address or a terminal owns, or a row the owner's own work waits on with
+// item of its own. A closed row instead reports history-only recording and its recorded close/successor, without a wake.
+// On open rows it says nothing for the owner's own notes (under any of its addresses), OpenRig's bookkeeping, a
+// row a person's conversation, an outside address or a terminal owns, or a row the owner's own work waits on with
 // a repeating wait, which the note makes due. A real seat on a rig named `system` is told, as any writer is.
 // It speaks only about the owner: a wait another seat has parked on the row still wakes that seat.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -66,7 +67,7 @@ describe("a note on another agent seat's open row says it doesn't wake that seat
     expect(res.status).toBe(200);
     return await res.json() as { state: string; advisories?: Array<{ code: string; qitemId?: string; owner?: string; message?: string }> };
   }
-  const noteAdvice = (reply: { advisories?: Array<{ code: string }> }) => (reply.advisories ?? []).filter((a) => a.code === "note_without_wake");
+  const noteAdvice = (reply: { advisories?: Array<{ code: string; message?: string }> }) => (reply.advisories ?? []).filter((a) => a.code === "note_without_wake");
 
   it.each(["pending", "in-progress", "blocked"] as const)("on a %s row: the note is saved, its writer is told it doesn't wake the owner, and the owner isn't woken", async (state) => {
     const id = await row();
@@ -105,15 +106,62 @@ describe("a note on another agent seat's open row says it doesn't wake that seat
     }
     const shown = await app.request(`/api/queue/${id}`);
     expect(shown.status).toBe(200);
-    const { notesSinceClaim } = await shown.json();
+    const shownBody = await shown.json();
+    if (!shownBody || typeof shownBody !== "object" || !("notesSinceClaim" in shownBody)) throw new Error("Missing notesSinceClaim");
+    const { notesSinceClaim } = shownBody;
     expect(notesSinceClaim).toMatchObject({ count: 1, latest: { actorSession: "ops-lead@system", excerpt: ANSWER } });
     expect(notesSinceClaim).not.toHaveProperty("ambiguous");
   });
 
-  it("says nothing on a closed row", async () => {
+  it.each(["done", "canceled", "handed-off", "failed", "denied"] as const)("a note on %s work reports the recorded close without reopening, notifying or copying it", async (state) => {
+    const id = await row();
+    repo.update({ qitemId: id, actorSession: OWNER, state,
+      ...(state === "handed-off" ? { closureReason: "handed_off_to", closureTarget: WAITER }
+        : state === "done" ? { closureReason: "no-follow-on" } : {}) });
+    const closed = repo.closingTransition(id, state)!;
+    const before = db.prepare("SELECT qitem_id FROM queue_items ORDER BY qitem_id").all();
+    typed.length = 0;
+    const reply = await note(id, WRITER);
+    expect(reply.state).toBe(state);
+    expect(repo.listTransitions(id).at(-1)).toMatchObject({ actorSession: WRITER, transitionNote: ANSWER, state });
+    expect(noteAdvice(reply)).toEqual([expect.objectContaining({ code: "note_without_wake", qitemId: id,
+      closedState: state, closedBy: OWNER, closedAt: closed.ts })]);
+    const message = noteAdvice(reply)[0]!.message!;
+    expect(message).toContain(`closed (${state})`);
+    expect(message).toContain("history only");
+    expect(message).toContain("this update notified no one");
+    expect(message).toContain("rig send <session>");
+    expect(message).toContain("rig queue create --destination <session>");
+    expect(typed).toEqual([]);
+    expect(db.prepare("SELECT qitem_id FROM queue_items ORDER BY qitem_id").all()).toEqual(before);
+  });
+
+  it("keeps a foreign successor as recorded, with no reachability or current-ownership claim", async () => {
+    const id = await row();
+    const successor = "qitem-successor@other-host";
+    repo.update({ qitemId: id, actorSession: OWNER, state: "done", closureReason: "handed_off_to", closureTarget: successor });
+    typed.length = 0;
+    await note(id, WRITER);
+    const reply = await note(id, WAITER);
+    expect(noteAdvice(reply)).toEqual([expect.objectContaining({ closedBy: OWNER, successor,
+      message: expect.stringContaining(`Recorded successor: ${successor}`) })]);
+    expect(noteAdvice(reply)[0]!.message).toContain("not checked for reachability or current ownership");
+    expect(typed).toEqual([]);
+  });
+
+  it("does not mistake a late note for the closer when the closing history is missing", async () => {
     const id = await row();
     repo.update({ qitemId: id, actorSession: OWNER, state: "done", closureReason: "no-follow-on" });
-    expect(noteAdvice(await note(id, WRITER))).toEqual([]);
+    db.prepare("DELETE FROM queue_transitions WHERE qitem_id = ?").run(id);
+    const reply = await note(id, WRITER);
+    expect(noteAdvice(reply)).toEqual([expect.objectContaining({ closedState: "done", closedBy: null, closedAt: null,
+      message: expect.stringContaining("Closing actor and time are unknown") })]);
+  });
+
+  it("also explains history-only recording to the closer and on a terminal-owned closed row", async () => {
+    const id = await row(SHELL);
+    repo.update({ qitemId: id, actorSession: OWNER, state: "done", closureReason: "no-follow-on" });
+    expect(noteAdvice(await note(id, OWNER))).toEqual([expect.objectContaining({ closedState: "done", closedBy: OWNER })]);
   });
 
   it.each([["a terminal", SHELL], ["an outside address", "reader@external"]])("says nothing on a row %s owns", async (_label, owner) => {

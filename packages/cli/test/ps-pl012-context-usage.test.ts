@@ -255,6 +255,14 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     expect(result.logs.join("\n")).toContain("75% (runner-reported)");
   });
 
+  it("labels a harness context percentage with its reporting source", async () => {
+    nodesByRig["rig-1"] = [{ ...nodeAt("harness", 75), contextUsage: { ...nodeAt("harness", 75).contextUsage, source: "runner_reported", reporter: "harness" } }];
+    const result = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); });
+    expect(result.exitCode).toBeUndefined();
+    expect(result.errLogs).toEqual([]);
+    expect(result.logs.join("\n")).toContain("75% (harness-reported)");
+  });
+
   it("--filter contextUsage.percent>=80 narrows to critical seats", async () => {
     nodesByRig["rig-1"] = [
       nodeAt("alpha", 90),

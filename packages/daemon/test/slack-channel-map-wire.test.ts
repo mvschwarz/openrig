@@ -17,6 +17,10 @@ import { ThreadSeatMap, parsePostedStamp } from "../src/domain/gateway/slack/thr
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
 import type { ChannelMapEntry } from "../src/domain/gateway/slack/channel-map.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { previewSeatRenameConfiguration, applySeatRenameConfigMove } from "../src/domain/seat-rename-config.js";
+import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 
 const human = "human-founder@external";
 const registry = { ok: true as const, entities: [{ entityId: "human-founder", class: "human" as const, displayName: "Founder", address: human, connectorBindings: [{ kind: "slack" as const, connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary" as const, handle: "UFOUNDER" }], prefs: { deliveryClass: "A" as const } }] };
@@ -33,7 +37,7 @@ describe("#192 channel map through the real Slack wire", () => {
   let posts: Array<Record<string, unknown>>;
   // Fake Slack failure modes for the next chat.postMessage: "failed" = refused, nothing landed;
   // "landed" = the message landed but the response was lost (an ambiguous attempt).
-  let nextPost: "ok" | "failed" | "landed" = "ok";
+  let nextPost: "ok" | "failed" | "landed" | "invalid-blocks" = "ok";
   // The ts the next chat.postMessage returns, when a test needs two roots with one ts in different channels.
   let nextTs: string | undefined;
   // When set, the next chat.postMessage waits for it before answering: a post whose response is delayed.
@@ -52,11 +56,11 @@ describe("#192 channel map through the real Slack wire", () => {
   });
   afterEach(() => { for (const stop of stops.splice(0)) stop(); db.close(); rmSync(home, { recursive: true, force: true }); });
 
-  function rewire(channelMap: ChannelMapEntry[] | undefined, inbound = false, defaultChannel = "C0DEFAULT"): void {
+  function rewire(channelMap: ChannelMapEntry[] | undefined, inbound = false, defaultChannel = "C0DEFAULT", extra: Partial<SlackConnectorConfig> = {}): void {
     wire?.stop();
     const secrets = join(home, "fake.env");
     writeFileSync(secrets, `SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n${inbound ? "SLACK_APP_TOKEN=xapp-EXAMPLE-fake\n" : ""}`);
-    const cfg: SlackConnectorConfig = { ...DEFAULT_CONFIG, enabled: true, channel: defaultChannel, secretsEnvFile: secrets, minimumLevelThatInterrupts: "NOTICE", ...(channelMap ? { channelMap } : {}) };
+    const cfg: SlackConnectorConfig = { ...DEFAULT_CONFIG, enabled: true, channel: defaultChannel, secretsEnvFile: secrets, minimumLevelThatInterrupts: "NOTICE", ...(channelMap ? { channelMap } : {}), ...extra };
     saveConfig(cfg, home);
     wire = buildSlackGatewayWire({
       home, queueRepo: repo, registry: { loadHumanRegistry: () => registry, resolveSlackHandle },
@@ -85,6 +89,7 @@ describe("#192 channel map through the real Slack wire", () => {
         if (hold) await hold;
         const mode = nextPost; nextPost = "ok";
         if (mode === "failed") return reply({ ok: false, error: "ratelimited" });
+        if (mode === "invalid-blocks") return reply({ ok: false, error: "invalid_blocks" });
         landed.push({ channel: String(body.channel), ts, text: String(body.text ?? "") });
         if (mode === "landed") return reply({ ok: false, error: "fake_lost_response" });
         return reply({ ok: true, ts });
@@ -94,6 +99,117 @@ describe("#192 channel map through the real Slack wire", () => {
   }
 
   const alerts = new Map<string, unknown>();
+
+  it("routes new messages and machinery-thread replies through carried routes without restarting its socket", async () => {
+    const from="dev-maker@demo", to="build-maker@demo", settings=new SettingsStore(join(home,"config.json"));
+    rewire([{match:"demo",channel:"C1",inbound:from}],true,"C0DEFAULT",{inboundDestination:from,outboundDestinations:[from]});
+    await vi.waitFor(()=>expect(sockets).toHaveLength(1)); sockets[0]!.onopen?.();
+    const map=new ThreadSeatMap(db);
+    map.open({threadTs:"1.0",channel:"C2",human:"UFOUNDER",seat:"daemon@system",conversationId:"machinery-thread"});
+    const plan=previewSeatRenameConfiguration(from,to,{home,settings,liveSlack:(from,to)=>wire.seatRenameMoves!(from,to)});
+    plan.moves.forEach(move=>applySeatRenameConfigMove(move,from,to,entry=>wire.applySeatRenameMove!(entry)));
+    for(const [ts,channel,thread_ts] of [["2.0","C2",undefined],["3.0","C1",undefined],["4.0","C2","1.0"],["5.0","C2","missing"]])
+      sockets[0]!.onmessage?.({data:JSON.stringify({envelope_id:ts,type:"events_api",payload:{event:{type:"message",user:"UFOUNDER",text:"hello",ts,channel,...(thread_ts?{thread_ts}:{})}}})});
+    await vi.waitFor(()=>expect(repo.list({limit:100}).filter(row=>row.tags?.includes("inbound"))).toHaveLength(4));
+    expect(repo.list({limit:100}).filter(row=>row.tags?.includes("inbound")).map(row=>row.destinationSession)).toEqual([to,to,to,to]);
+    expect(sockets).toHaveLength(1);
+    expect(wire.status!().inboundRouting).toMatchObject({destination:to});
+  });
+
+  it("carries a cached named route in place after the saved map is cleared", () => {
+    const seat = "dev-maker@demo", settings = new SettingsStore(join(home, "config.json"));
+    rewire([{ match: seat, channel: "C1" }]);
+    saveConfig({ ...DEFAULT_CONFIG }, home);
+    const preview = () => previewSeatRenameConfiguration(seat, "build-maker@demo", { home, settings, liveSlack: (from, to) => wire.seatRenameMoves!(from, to) });
+    const plan=preview();
+    expect(plan).toEqual({blocked:[],moves:[{kind:"gateway",key:"channelMap[0].match",from:seat,to:"build-maker@demo"}]});
+    plan.moves.forEach(move => applySeatRenameConfigMove(move, seat, "build-maker@demo", entry => wire.applySeatRenameMove!(entry)));
+    expect(preview()).toEqual({blocked:[],moves:[]});
+  });
+
+  it("does not resurrect an old wire's cleared route when recovery runs on a newly built wire", () => {
+    const from="dev-maker@demo", to="build-maker@demo";
+    rewire([{match:from,channel:"C1"}]);
+    saveConfig({...DEFAULT_CONFIG},home);
+    const moves=wire.seatRenameMoves!(from,to);
+    rewire(undefined);
+    expect(()=>moves.forEach(move=>wire.applySeatRenameMove!(move))).not.toThrow();
+    expect(wire.seatRenameMoves!(from,to)).toEqual([]);
+  });
+
+  it("refuses a running map collision before mutating the wire, even when the saved map was cleared", () => {
+    const from = "dev-maker@demo", to = "build-maker@demo";
+    rewire([{ match: from, channel: "C1" }, { match: to, channel: "C2" }]);
+    saveConfig({ ...DEFAULT_CONFIG }, home);
+    const plan = previewSeatRenameConfiguration(from, to, { home, liveSlack: (a, b) => wire.seatRenameMoves!(a, b) });
+    expect(plan.blocked).toEqual([expect.stringMatching(/Running Slack gateway.*two entries/)]);
+    expect(() => wire.applySeatRenameMove!({ kind: "gateway", key: "channelMap[0].match", from, to })).toThrow(/two entries/);
+    // No partial live mutation: changing a different field still sees the original named route.
+    expect(wire.seatRenameMoves!(from, "other-maker@demo")).toEqual([{ kind: "gateway", key: "channelMap[0].match", from, to: "other-maker@demo" }]);
+  });
+
+  it("carries the running default's same seat after the saved receiver changes", () => {
+    const from = "operator-agent@kernel", to = "ops-agent@kernel";
+    rewire(undefined);
+    const moves = wire.seatRenameMoves!(from, to);
+    expect(moves).toContainEqual({ kind: "gateway", key: "inbound", from, to });
+    new SettingsStore(join(home, "config.json")).set("agents.operator_session", "another-agent@kernel");
+    moves.forEach(move => wire.applySeatRenameMove!(move));
+    expect(wire.status!().inboundRouting).toMatchObject({ destination: to });
+    expect(JSON.stringify(wire.status!().inboundRouting)).not.toContain(from);
+  });
+
+  it("a late post response keeps its admitted owner when the ask closes, its seat is renamed and the old name is reused", async () => {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("rename-demo"), node = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });
+    const original = "dev-maker@rename-demo", renamed = "build-maker@rename-demo";
+    const session = sessions.registerSession(node.id, original);
+    sessions.updateStatus(session.id, "running");
+    rewire(undefined);
+    const row = await repo.create({ sourceSession: original, destinationSession: human, humanIntent: "decision",
+      body: "Synthetic question", nudge: false });
+    const alert = (await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({})).find(item => item.qitemId === row.qitemId)!;
+    let release!: () => void;
+    holdNext = new Promise<void>(resolve => { release = resolve; });
+    expect(wire.dispatcher.dispatch("post_message", human, alert)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    repo.update({ qitemId: row.qitemId, actorSession: human, state: "done", closureReason: "no-follow-on" });
+    db.prepare("UPDATE nodes SET logical_id='build.maker' WHERE id=?").run(node.id);
+    db.prepare("UPDATE sessions SET session_name=? WHERE id=?").run(renamed, session.id);
+    db.prepare("INSERT INTO seat_address_releases(node_id,address,rename_id) VALUES (?,?,?)").run(node.id, original, "in-flight-rename");
+    const later = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });
+    sessions.registerSession(later.id, original);
+    release();
+    await vi.waitFor(() => expect(new ThreadSeatMap(db).resolveByConversation(row.qitemId)?.seat).toBe(renamed));
+    expect(repo.getById(row.qitemId)?.sourceSession).toBe(original);
+  });
+
+  it("a late post failure notifies the admitted owner, not the next holder of its old name", async () => {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("rename-demo"), node = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });
+    const original = "dev-maker@rename-demo", renamed = "build-maker@rename-demo";
+    const session = sessions.registerSession(node.id, original);
+    sessions.updateStatus(session.id, "running");
+    rewire(undefined);
+    const row = await repo.create({ sourceSession: original, destinationSession: human, humanIntent: "decision",
+      body: "Synthetic question", nudge: false });
+    const alert = (await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({})).find(item => item.qitemId === row.qitemId)!;
+    let release!: () => void;
+    holdNext = new Promise<void>(resolve => { release = resolve; });
+    nextPost = "invalid-blocks";
+    wire.dispatcher.dispatch("post_message", human, alert);
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    db.prepare("UPDATE nodes SET logical_id='build.maker' WHERE id=?").run(node.id);
+    db.prepare("UPDATE sessions SET session_name=? WHERE id=?").run(renamed, session.id);
+    db.prepare("INSERT INTO seat_address_releases(node_id,address,rename_id) VALUES (?,?,?)").run(node.id, original, "in-flight-rename");
+    const later = rigs.addNode(rig.id, "dev.maker", { runtime: "codex" });
+    sessions.registerSession(later.id, original);
+    release();
+    const noticeId = `${alert.notificationKey ?? row.qitemId}-invalid-blocks-undeliverable`;
+    await vi.waitFor(() => expect(repo.getById(noticeId)).not.toBeNull());
+    expect(repo.getById(noticeId)?.destinationSession).toBe(renamed);
+  });
+
   async function deliver(qitemId: string): Promise<Record<string, unknown>> {
     const before = posts.length;
     const alert = (await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({})).find((q) => q.qitemId === qitemId);

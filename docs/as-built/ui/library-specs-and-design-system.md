@@ -11,8 +11,8 @@ applies-when: |
   lives.
 siblings: [shell-and-routing.md]
 prerequisite-reads: [../README.md, shell-and-routing.md]
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: d4dd47ed506966bbea252753e1039dbd66223540
+last-updated: 2026-12-25
 ---
 
 # UI Library/Specs Surfaces + Design-System Pointer
@@ -21,8 +21,10 @@ The Library destination keeps `/specs` as the route and presents the product
 label "Library": specs, applications, context packs, agent specs, agent
 images, plugins, and skills.
 
-> Verified against source at `e8f0ab34`; package version 0.6.7. Component and
-> primitive names below are reconciled against `packages/ui/src/components/`,
+> Verified against source at `d4dd47ed`; package version 0.7.1. This is the
+> classic UI (`packages/ui`), served under `/classic/` since 0.8.0
+> (`docs/reference/classic-ui-migration.md`); in a browser the Library is
+> `/classic/specs`. Component and primitive names below are reconciled against `packages/ui/src/components/`,
 > not taken on trust from `DESIGN.md`'s lists. The web UI is in maintenance
 > mode (`docs/reference/developing.md`).
 
@@ -84,8 +86,8 @@ These daemon-backed flows feed the Library UI:
 - **Seat details:** graph, tree and table clicks navigate to
   `/topology/seat/$rigId/$logicalId`, which renders `LiveNodeDetails`
   (Overview and Details tabs). The shared drawer no longer has a
-  seat-detail kind; its kinds are system, log, status, discovery, qitem,
-  file and sub-spec. The legacy `/rigs/$rigId/nodes/$logicalId` route also
+  seat-detail kind; its kinds are system (with Log and Status tabs),
+  discovery, qitem, file and sub-spec. The legacy `/rigs/$rigId/nodes/$logicalId` route also
   renders `LiveNodeDetails`, but nothing in the UI links to it.
 
 > Source: `packages/daemon/src/routes/spec-library.ts`;
@@ -102,14 +104,16 @@ These daemon-backed flows feed the Library UI:
 - **Graphics** (`components/graphics/RuntimeMark.tsx`): `RuntimeMark`,
   `RuntimeBadge`, `ToolMark`, `ToolBadge`, `ActorMark`,
   `OperatorMoodMark`; normalization in `lib/runtime-brand.ts` +
-  `lib/tool-brand.ts`. Runtime brands are Claude Code, Codex, Pi ("Pi"),
-  OMP ("Oh My Pi", short "OMP"), terminal and unknown; `ActorMark` reuses
-  the runtime marks for recognized runtimes.
+  `lib/tool-brand.ts`. Runtime brands are Claude Code (label "Claude"), Codex, Pi ("Pi"),
+  OMP ("Oh My Pi", short "OMP"), terminal and unknown; any other named
+  runtime is labelled with its own name and gets a plain generic mark, and only
+  a missing runtime is "Unknown". `ActorMark` reuses the runtime marks for
+  recognized runtimes.
 - **Project metadata** (`components/project/ProjectMetaPrimitives.tsx`):
-  `ProjectPill` (`:199`), `EventBadge` (`:227`), `QueueStateBadge` (`:231`),
-  `TagPill` (`:277`), `ActorChip` (`:286`), `DateChip` (`:306`),
-  `FlowChips` (`:318`), `ProofThumbnailGrid` (`:337`), `ProofPacketHeader`
-  (`:383`) — plus `QueueCountIcon` / `StatusDot`.
+  `ProjectPill` (`:200`), `EventBadge` (`:228`), `QueueStateBadge` (`:232`),
+  `TagPill` (`:278`), `ActorChip` (`:287`), `DateChip` (`:307`),
+  `FlowChips` (`:319`), `ProofThumbnailGrid` (`:338`), `ProofPacketHeader`
+  (`:384`) — plus `QueueCountIcon` / `StatusDot`.
 - **Viewers**: `FileViewer` (`components/drawer-viewers/FileViewer.tsx`),
   `MarkdownViewer` (`components/markdown/MarkdownViewer.tsx`),
   `ProofImageViewer` and `Lightbox` (`components/project/`),

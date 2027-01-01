@@ -147,6 +147,15 @@ describe("LiveNodeDetails (slice 25 Overview + Details)", () => {
     expect(context.getByText("320,000")).toBeDefined();
   });
 
+  it("labels harness context samples in the existing overview and detail", async () => {
+    mockNodeDetail({ ...NODE_DETAIL, contextUsage: { ...NODE_DETAIL.contextUsage, source: "runner_reported", reporter: "harness" } });
+    renderDetails();
+    expect((await screen.findByTestId("seat-overview-cell-context-percent")).textContent).toContain("42% (harness-reported)");
+    fireEvent.click(await screen.findByTestId("live-tab-details"));
+    const context = within(await screen.findByTestId("detail-context-usage"));
+    expect(context.getByText("harness-reported")).toBeDefined();
+  });
+
   it("lists Claude's compaction figure beside full-window usage", async () => {
     mockNodeDetail({ ...NODE_DETAIL, contextUsage: { ...NODE_DETAIL.contextUsage, source: "claude_statusline_json", compactionUsedPercentage: 69 } });
     renderDetails();

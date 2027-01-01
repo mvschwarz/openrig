@@ -69,6 +69,11 @@ function readAgents(daemon, key, now) {
   return p;
 }
 export function _resetAgents() { agentCache.clear(); agentInflight.clear(); }
+/** Every seat's launch folder, from the same cached read (no read of its own): where a change's repository may be checked out. */
+export async function seatCwdsOf(daemon, cfg) {
+  await agentsOf(daemon, cfg).catch(() => null);
+  return [...new Set(agentCache.get(cfg?.daemon ?? "")?.cwd?.values() ?? [])];
+}
 /** A seat's launch folder (Core's node cwd), from the shared, cached agents read: no read of its own. null when unknown. */
 export async function seatCwdOf(daemon, cfg, session) {
   await agentsOf(daemon, cfg).catch(() => null);

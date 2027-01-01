@@ -57,6 +57,29 @@ test('every other open card still takes a note; a park on someone else takes thi
   assert.equal(r.code,200,JSON.stringify(r.body));assert.equal(posts.at(-1).verb,'resolve','it resumes the agent: Core records who answered, on whose park');assert.equal(posts.at(-1).actorSession,'maya@external');
 });
 
+test('an open update whose card carried no revision still takes a note, though Core now has one',async()=>{
+  const {d,rows,posts}=fake(),cfg=cfgOf();
+  rows.set(FYI,{...rows.get(FYI),decisionRevision:'rev-1'});
+  const r=await call(d,cfg,{method:'POST',p:'reply',body:{viewKey:'maya',id:FYI,text:'Thanks',operationId:'op-fyi-norev-0123',revision:null}});
+  assert.equal(r.code,200,JSON.stringify(r.body));assert.equal(r.body.kind,'note');assert.equal(posts.at(-1).verb,'annotate');
+});
+
+test('a null-revision reply to an update that is now a park on this person is refused as changed, and nothing is resolved',async()=>{
+  const {d,rows,posts}=fake(),cfg=cfgOf();
+  rows.set(FYI,{...rows.get(FYI),state:'blocked',blockedOn:'maya@external',destinationSession:'builder@team',decisionRevision:'rev-2'});
+  const r=await call(d,cfg,{method:'POST',p:'reply',body:{viewKey:'maya',id:FYI,text:'Thanks',operationId:'op-fyi-park-0123456',revision:null}});
+  assert.equal(r.code,409,JSON.stringify(r.body));assert.equal(r.body.outcome,'changed');
+  assert.ok(!posts.some((x)=>x.verb==='resolve'||x.verb==='annotate'));
+});
+
+test('a null-revision reply to a card that is not an update is refused when Core has a revision',async()=>{
+  const {d,rows,posts}=fake(),cfg=cfgOf();
+  rows.set(ELSE,{...rows.get(ELSE),decisionRevision:'rev-9'});
+  const r=await call(d,cfg,{method:'POST',p:'reply',body:{viewKey:'maya',id:ELSE,text:'hi',operationId:'op-else-norev-01234',revision:null}});
+  assert.equal(r.code,409,JSON.stringify(r.body));assert.equal(r.body.outcome,'changed');
+  assert.equal(posts.length,0);
+});
+
 test('the words: the card says the reply reaches the agent, and the sent line says who was told',()=>{
   assert.equal(PARK_WORDS.line('builder'),'Waiting on you. Your reply goes to builder, and it picks the work back up.');
   assert.equal(PARK_WORDS.resumed('builder'),'Sent to builder, who picks the work back up');

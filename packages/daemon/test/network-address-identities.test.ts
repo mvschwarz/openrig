@@ -531,8 +531,9 @@ describe("an entry sent by the name it had before 0.8.2", () => {
     account.byConnection("con_alex")!.state = "disconnected";
     await c.store.resync(c.bindings);
     await c.store.resync(c.bindings);
-    // Red before: the next list left it out, so the account dropped the connection its owner held.
-    expect(account.bodies.at(-1)!.participants).toEqual([{ local: "dev-alpha@lab", connection: "con_alex" }]);
+    // Red before: the next list left it out, so the account dropped the connection its owner held. Waiting for a key, it asks the
+    // account for one (rekey); the account gives one only once its owner reconnects it there.
+    expect(account.bodies.at(-1)!.participants).toEqual([{ local: "dev-alpha@lab", connection: "con_alex", rekey: true }]);
     expect(account.byConnection("con_alex")!.state).toBe("disconnected");
     expect(c.bindings.get(id)).toMatchObject({ state: "disconnected", awaitingReconnectAt: expect.any(String), lastError: OWNER_HOLDS });
     // Still held: connecting the seat here says so, and makes no second participant.

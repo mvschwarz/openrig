@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
@@ -123,5 +126,31 @@ describe("a fresh launch without --stop, through the guarded tmux adapter", () =
     await service.launchFresh({ seatRef: seat.name, fresh: true, reason: "replace the shell" }).catch(() => undefined);
     expect(detachIssued()).toBe(true);
     expect(killIssued()).toBe(true);
+  });
+
+  it.each([
+    { during: "identity", stop: true }, { during: "detach", stop: true },
+    { during: "identity", stop: false }, { during: "detach", stop: false },
+  ])("rechecks required files at each stop effect (during=$during, stop=$stop)", async ({ during, stop }) => {
+    const seat = failedStartSeat();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "guarded-startup-file-"));
+    const file = path.join(root, "required.md");
+    try {
+      fs.writeFileSync(file, "Required startup instructions.");
+      db.prepare("UPDATE node_startup_context SET resolved_files_json=? WHERE node_id=?").run(JSON.stringify([{
+        path: "required.md", absolutePath: file, ownerRoot: root, required: true,
+        deliveryHint: "guidance_merge", appliesOn: ["fresh_start"],
+      }]), seat.node.id);
+      expect(await service.planFresh({ seatRef: seat.name, fresh: true, stop })).toMatchObject({ launchable: true });
+      const remove = () => fs.rmSync(file, { force: true });
+      if (during === "identity") onIdentity = remove; else onDetach = remove;
+      const result = await service.launchFresh({ seatRef: seat.name, fresh: true, stop, reason: "replace" });
+      expect(result).toMatchObject({ ok: false, code: "startup_file_missing", partialEffect: during === "detach",
+        stopPhase: during === "detach" ? "detached" : "none" });
+      expect(killIssued()).toBe(false);
+      expect(detachIssued()).toBe(during === "detach");
+      expect((db.prepare("SELECT status FROM sessions WHERE id=?").get(seat.session.id) as { status: string }).status).toBe("running");
+      expect(registry.getBindingForNode(seat.node.id)?.tmuxPane).toBe("%1");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 });
