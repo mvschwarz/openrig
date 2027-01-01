@@ -426,6 +426,18 @@ describe("RigSpecExporter (pod-aware)", () => {
     expect(devPod.members[0]!.agentRef).toContain("agents/");
   });
 
+  it("exports the rig's stored label as its top-level label, and none for a rig without one", () => {
+    const { rig } = seedPodRig();
+    expect(exporter.exportRig(rig.id)).not.toHaveProperty("label");
+    const labelled = rigRepo.createRig("labelled", undefined, { label: "Build and check" });
+    podRepo.createPod(labelled.id, "dev", "Dev");
+    const spec = exporter.exportRig(labelled.id) as import("../src/domain/types.js").RigSpec;
+    expect(spec.label).toBe("Build and check");
+    const serialized = PodRigSpecCodec.serialize(spec);
+    expect(serialized).toContain("label: Build and check");
+    expect(PodRigSpecSchema.normalize(PodRigSpecCodec.parse(serialized) as Record<string, unknown>).label).toBe("Build and check");
+  });
+
   it("exports no culture_file key when rig has no startup layers record", () => {
     const { rig } = seedPodRig();
     // Rig created without setRigStartupLayers

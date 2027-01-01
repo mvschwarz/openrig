@@ -211,6 +211,14 @@ describe("PsProjectionService", () => {
   });
 
   // T1: All nodes running -> status: running
+  it("carries each rig's stored label, null for a rig without one", () => {
+    seedRig("plain");
+    db.prepare("INSERT INTO rigs (id, name, label) VALUES (?, ?, ?)").run("rig-labelled", "labelled", "Build and check");
+    const byName = new Map(ps.getEntries().map((entry) => [entry.name, entry.label]));
+    expect(byName.get("labelled")).toBe("Build and check");
+    expect(byName.get("plain")).toBeNull();
+  });
+
   it("all nodes running -> status: running", () => {
     const rigId = seedRig("full-run");
     const n1 = seedNode(rigId, "dev");

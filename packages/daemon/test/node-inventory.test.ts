@@ -166,6 +166,15 @@ describe("Node Inventory Projection", () => {
   });
 
   // Test 1: Inventory includes all nodes for a pod-aware rig
+  it("carries the rig's label on each node as rigLabel, null when the rig has none", () => {
+    seedPodAwareRig(db);
+    seedSession(db, "node-1", "dev-impl@test-rig");
+    expect(getNodeInventory(db, "rig-1").every((e) => e.rigLabel === null)).toBe(true);
+    db.prepare("UPDATE rigs SET label = ? WHERE id = ?").run("Build and check", "rig-1");
+    expect(getNodeInventory(db, "rig-1").map((e) => e.rigLabel)).toEqual(["Build and check", "Build and check"]);
+    expect(getNodeInventoryForAllRigs(db).get("rig-1")!.every((e) => e.rigLabel === "Build and check")).toBe(true);
+  });
+
   it("includes all nodes for a pod-aware rig", () => {
     seedPodAwareRig(db);
     seedSession(db, "node-1", "dev-impl@test-rig");

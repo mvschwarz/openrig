@@ -6,6 +6,7 @@ import { SpecReviewService } from "../src/domain/spec-review-service.js";
 import { SpecLibraryService } from "../src/domain/spec-library-service.js";
 import { rigPreflight, type RigPreflightInput } from "../src/domain/rigspec-preflight.js";
 import { parseAgentSpec, validateAgentSpec } from "../src/domain/agent-manifest.js";
+import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
 
 const SPECS_ROOT = resolve(import.meta.dirname, "../specs");
 
@@ -246,6 +247,16 @@ describe("Starter specs", () => {
     const rigs = lib.list({ kind: "rig" });
     expect(rigs.find((entry) => entry.name === "starter")?.summary).toContain("Claude Code builder and a Codex reviewer");
     expect(rigs.find((entry) => entry.name === "factory")?.summary).toContain("PM advisor");
+  });
+
+  it("starter reads as a named team with a Builder and a Checker, while its rig name stays a slug", () => {
+    const raw = parseYaml(readFileSync(join(SPECS_ROOT, "rigs/launch/starter/rig.yaml"), "utf-8")) as Record<string, unknown>;
+    expect(RigSpecSchema.validate(raw).errors).toEqual([]);
+    const spec = RigSpecSchema.normalize(raw);
+    expect(spec.name).toBe("starter");
+    expect(spec.label).toBe("Build and check");
+    expect(spec.summary).toContain("in your project folder");
+    expect(spec.pods.flatMap((pod) => pod.members.map((member) => [member.id, member.label]))).toEqual([["build", "Builder"], ["review", "Checker"]]);
   });
 
   it("all rig specs pass canonical rigPreflight with explicit cwdOverride", async () => {

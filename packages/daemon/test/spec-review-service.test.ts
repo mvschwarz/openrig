@@ -146,6 +146,18 @@ describe("SpecReviewService", () => {
     expect(implNode!.pod).toBe("dev");
   });
 
+  it("reviewRigSpec pod-aware carries the spec's label and each member's label, and leaves them out when absent", () => {
+    const labelled = POD_AWARE_YAML.replace(/^name: (.*)$/m, "name: $1\nlabel: \"  Build and check \"").replace(/(- id: [^\n]+\n)(\s+)(agent_ref:)/, "$1$2label: Builder\n$2$3");
+    const result = svc.reviewRigSpec(labelled, "draft");
+    expect(result.label).toBe("Build and check");
+    if (result.format !== "pod_aware") throw new Error("expected pod_aware");
+    expect(result.pods.flatMap((p) => p.members).find((m) => m.label)?.label).toBe("Builder");
+    const plain = svc.reviewRigSpec(POD_AWARE_YAML, "draft");
+    expect(plain.label).toBeUndefined();
+    if (plain.format !== "pod_aware") throw new Error("expected pod_aware");
+    expect(plain.pods.flatMap((p) => p.members).every((m) => m.label === undefined)).toBe(true);
+  });
+
   it("reviewRigSpec legacy returns structured nodes/edges + graph", () => {
     const result = svc.reviewRigSpec(LEGACY_YAML, "file_preview");
 

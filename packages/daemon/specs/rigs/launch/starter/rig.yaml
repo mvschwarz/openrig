@@ -1,8 +1,9 @@
 version: "0.2"
 name: starter
+label: Build and check
 summary: >
-  A Claude Code builder and a Codex reviewer in your repository. Give the builder one bounded change; follow the durable result and
-  continue at the same address. See docs/reference/getting-started.md.
+  A Claude Code builder and a Codex reviewer in your project folder. Give the builder one bounded change; follow the durable result
+  and continue at the same address. See docs/reference/getting-started.md.
 
 culture_file: CULTURE.md
 
@@ -11,6 +12,7 @@ pods:
     label: Project
     members:
       - id: build
+        label: Builder
         agent_ref: "local:../../../agents/development/implementer"
         runtime: claude-code
         profile: default
@@ -21,6 +23,7 @@ pods:
               delivery_hint: send_text
               required: true
       - id: review
+        label: Checker
         agent_ref: "local:../../../agents/development/qa"
         runtime: codex
         model: gpt-6-astra
