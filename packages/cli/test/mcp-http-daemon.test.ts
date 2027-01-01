@@ -211,13 +211,63 @@ describe("rig mcp serve --http on the daemon's routes", () => {
       readOnly: true, owner: false, workspace: false, rigs: ["team"], roots: [shared] });
   });
 
+  it("keeps a proven-local HTTP grant on its pinned node during a queue create", async () => {
+    setSelfHostId("inflight-host");
+    const original = seat("team", "worker");
+    setup.sessionRegistry.updateBinding(original.id, { tmuxSession: "worker@team", tmuxPane: "%1" });
+    seat("team", "peer");
+    const token = await addGrant(tokenFile, { name: "inflight", seat: "worker@team", rigs: ["team"], roots: [], owner: false, workspace: false });
+    const plan = previewGrantSeatIdentities(tokenFile, { "worker@team": original.id });
+    await pinGrantSeatIdentities(tokenFile, { "worker@team": original.id }, plan.check);
+    let sentNode: string | null = null;
+    const served = await listen({ clientFactory: (url, sessionName, principal, fileRoots) => {
+      const client = new DaemonClient(url, { sessionName, principal, fileRoots, fetchImpl: async (input, init) => {
+        if (String(input).endsWith("/api/queue/create")) {
+          sentNode = new Headers(init?.headers).get("x-openrig-caller-node");
+          db.prepare("UPDATE nodes SET logical_id='pod.renamed' WHERE id=?").run(original.id);
+          db.prepare("UPDATE sessions SET session_name='renamed@team' WHERE node_id=?").run(original.id);
+          setup.sessionRegistry.updateBinding(original.id, { tmuxSession: "renamed@team" });
+        }
+        return fetch(input, init);
+      } });
+      client.originSelfHostId = "inflight-host";
+      return client;
+    } });
+    const call = await connect(served.url, token);
+    const made = await call("rig_queue_create", { destination: "peer@team", body: "Keep this admitted caller's node." });
+    expect(made.isError).toBe(false);
+    expect(sentNode).toBe(original.id);
+    const row = repo.getById(made.structured.qitemId);
+    expect(row?.sourceSession).toBe("renamed@team");
+  });
+
+  it("keeps peer pins out of the acting map even when resolved names coincide", async () => {
+    const value = { name: "scope", seat: "assistant@team", peerSeats: ["peer@team"],
+      tokenSha256: "synthetic", roots: [], rigs: ["team"], createdAt: "synthetic",
+      seatNodes: { "peer@team": "peer-node" } };
+    const resolved = await resolveGrantSeatIdentities(value, async () => "assistant@team");
+    expect(resolved.seat).toBe("assistant@team");
+    expect(resolved.peerSeats).toEqual(["assistant@team"]);
+    expect(resolved.seatNodes).toEqual({});
+    expect(value.seatNodes).toEqual({ "peer@team": "peer-node" });
+  });
+
+  it("accepts only own acting pins, leaving inherited map entries out", async () => {
+    const pins: Record<string, string> = {};
+    Object.setPrototypeOf(pins, { "assistant@team": "inherited-node" });
+    const value = { name: "scope", seat: "assistant@team", tokenSha256: "synthetic", roots: [], rigs: ["team"],
+      createdAt: "synthetic", seatNodes: pins };
+    expect((await resolveGrantSeatIdentities(value, async () => "assistant@team")).seatNodes).toEqual({});
+  });
+
   it("maps only pinned acting and peer references, never roots, rigs, object ids or other restrictions", async () => {
     const value = { name: "scope", seat: "old@team", seats: ["second@team"], peerSeats: ["old@team", "peer@team"],
       tokenSha256: "synthetic-hash", rigs: ["team"], roots: [shared], workspace: false, owner: false,
       objects: { queue: ["create"] }, readOnly: true, newWorkRetryAfterSeconds: 3, createdAt: "synthetic",
       seatNodes: { "old@team": "original-node", "second@team": "second-node" } };
     expect(await resolveGrantSeatIdentities(value, async node => node === "original-node" ? "new@team" : "other@team"))
-      .toEqual({ ...value, seat: "new@team", seats: ["other@team"], peerSeats: ["new@team", "peer@team"] });
+      .toEqual({ ...value, seat: "new@team", seats: ["other@team"], peerSeats: ["new@team", "peer@team"],
+        seatNodes: { "new@team": "original-node", "other@team": "second-node" } });
   });
 
   it("a malformed identity map disables only its own grant", async () => {
@@ -246,7 +296,7 @@ describe("rig mcp serve --http on the daemon's routes", () => {
       rigs:["team"],roots:[shared],owner:false,workspace:false,objects:{queue:["show"]},readOnly:true,tokenSha256:"synthetic",createdAt:"fixture"};
     const notes:string[]=[];
     const resolved=await resolveGrantSeatIdentities(value,async()=>null,note=>notes.push(note));
-    expect(resolved).toEqual({...value,peerSeats:["kept@team"]});
+    expect(resolved).toEqual({...value,peerSeats:["kept@team"],seatNodes:{}});
     expect(notes).toEqual([expect.stringContaining("gone@team")]);
     expect(value.peerSeats).toEqual(["gone@team","kept@team"]);
   });

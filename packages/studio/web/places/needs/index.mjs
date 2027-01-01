@@ -7,6 +7,7 @@
 // escaped: markdown()'s output, and the shared string helpers from work/view.mjs and shell/window.mjs (tagline, textHtml,
 // recordedAnswerHtml, tourChip, windowLine) until those have template versions.
 import { liveClient } from "../../live.mjs";
+import { DRAFT_CODES } from "../agents/machine-seat.mjs";   // the input-busy and input-changed held reasons
 import { kernelRole } from "../agents/names.mjs";
 import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { qs } from "../../shell/html.mjs";
@@ -56,6 +57,14 @@ export const answerTiming = { writeMs: 30_000, recheckMs: 10_000, undoMs: 5_000 
 // page's timers, and nothing is sent.
 /** @type {Map<string, { until: number, timer: any, tick: any }>} */
 const holds = new Map();
+/** A question held by the agent's typing guard, by Core's reason (agents/index.mjs HELD_WORDS, for a question): a half-typed message only when
+ *  Core says so. @param {string | undefined} code @param {string} name */
+const heldQuestion = (code, name) => (code === "draft_input_busy"
+  ? `${name}'s terminal input is busy, so your question is waiting. It goes once the input is clear and activity settles.`
+  : DRAFT_CODES.has(String(code))
+  ? `${name} has a half-typed message in its terminal, so your question is waiting. It goes once that's sent or cleared.`
+  : code === "draft_held_behind_earlier" ? `An earlier message to ${name} is still waiting, so your question waits too. It goes after that one.`
+  : `OpenRig couldn't confirm ${name}'s input is free, so your question is waiting. It goes once it is.`);
 /** The mounted Needs you page's redraw (the newest main()), for a held answer that lands after a navigation. */
 let liveDraw = /** @type {null | (() => void)} */ (null);
 /** Cancel a held answer; true when there was one. @param {string} k */
@@ -119,8 +128,8 @@ const atLeast = (n, unread) => (unread ? (n > 0 ? `${n}+` : "?") : n);
  *  still unfinished, up to BADGE_REREADS_MAX (a read that never finishes still stops). */
 export const REREAD_MS = [4000, 9000, 15000];
 const BADGE_REREADS_MAX = 40;
-/** The badge's answer as the nav shows it: "?" unread, "n+" partial, a sure count, or none. @param {any} d */
-const badgeOf = (d) => (d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null);
+/** The badge's answer as the nav shows it: "?" unread or a failed read, "n+" partial, a sure count, or none. @param {any} d */
+const badgeOf = (d) => (d?.ok === false || d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null);
 /** A badge answer the nav can show: a count, or unread. A failed read (ctx.api's { ok: false, status } for an HTTP or network error) or one with
  *  no usable count isn't one: it never clears an uncertain badge. @param {any} d */
 const usableBadge = (d) => !!d && typeof d === "object" && d.ok !== false && (typeof d.count === "number" || d.unread === true);
@@ -1675,7 +1684,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (oi && decisionOf(oi, notes, viewState(d.viewKey).chosen.get(keyOf(oi)) ?? {})?.kind === "standing") reachNames(oi, notes, ctx).then((again) => { if (again && !signal.aborted) draw(); });
     };
     // The badge is what waits on the viewed person (the list below is the team's): the read's own count of theirs, else the layer count.
-    const badge = (data) => ctx.badge(data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
+    // A failed read is the unread "?": a null here would read as a confirmed nothing in the title and the icon.
+    const badge = (data) => ctx.badge(data.ok === false || data.failed === true ? "?" : data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
     /** Draw again in place, from the current read and view state. */
     const redraw = async () => { await prepare(); if (!signal.aborted) draw(); };
     // New items never move the page: on Current, a newer read's cards this entry hasn't shown wait behind "N new · Show".
@@ -1735,6 +1745,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     if (d.ok === false || !d.known) {
       draw();
+      if (d.ok === false || d.failed === true) badge(d);   // only a failed read: a plain unknown (an older host) writes nothing, leaving the last badge as it was
       // A first read that failed (the host dropped as the page opened) used to leave the error up for good: the
       // poll below starts only after a good read. Keep asking at the poll's pace while the page is visible; once a read answers, the route is
       // entered again through the router and draws (no reload, no leaving and coming back).
@@ -1814,12 +1825,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
         notes.set(k, { ...cur, why }); return true;
       }
       const msgs = threadOf(res.messages, i.id), canSend = res.canSend === true, key = JSON.stringify(msgs);
-      if (key === cur.key && !cur.why && cur.canSend === canSend) return false;
+      const question = cur.heldQuestion;
+      const arrived = question && msgs.filter(m => ["me", "user"].includes(m.from) && m.text?.trim() === question.text).length > question.before;
+      if (key === cur.key && !cur.why && cur.canSend === canSend && !arrived) return false;
       for (const m of msgs) {
         if (m.from !== "agent" || tmd.has(m.text)) continue;
         tmd.set(m.text, await bodyHtml(m.text, ctx, signal)); if (signal.aborted) return false;
       }
       notes.set(k, { ...notes.get(k), msgs: msgs.map((m) => (m.from === "agent" ? { ...m, html: tmd.get(m.text) } : m)), key, why: null, canSend,
+        ...(arrived && notes.get(k)?.heldQuestion === question ? { heldQuestion: null, ...(notes.get(k)?.status === question.status ? { status: null, warn: false } : {}) } : {}),
         ...(canSend ? {} : { status: res.why ?? "Sending to agents isn't turned on for this machine.", warn: false }) });
       return true;
     };
@@ -1838,7 +1852,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         if (globalThis.document?.visibilityState !== "hidden" && await threadRead(r.open) && !signal.aborted) draw();
         // The agent has replied and isn't still working or at a choice in its terminal: stop. A new question (or Check again) starts the
         // reads again. An interim line ("The files are under…") between tool calls isn't the end of the answer.
-        if (notes.get(k)?.msgs?.at(-1)?.from === "agent" && !ownerBusy(r.open)) return;
+        if (notes.get(k)?.msgs?.at(-1)?.from === "agent" && !notes.get(k)?.heldQuestion && !ownerBusy(r.open)) return;
         if (!signal.aborted) threadPoll();
       }, threadDelay(r.open ? notes.get(`thread:${r.open}`) : null));
       threadTimer?.unref?.();
@@ -1852,7 +1866,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       notes.set(`thread:${id}`, { ...(th ?? { msgs: null }), open: true, until: keep ? th.until : Date.now() + THREAD_FOR_MS, since: keep ? th.since : Date.now(), idle: false });
       draw();
       if (await threadRead(id) && !signal.aborted) draw();
-      if (!signal.aborted && (notes.get(`thread:${id}`)?.msgs?.at(-1)?.from !== "agent" || ownerBusy(id))) threadPoll();   // answered and done: nothing to wait for
+      if (!signal.aborted && (notes.get(`thread:${id}`)?.heldQuestion || notes.get(`thread:${id}`)?.msgs?.at(-1)?.from !== "agent" || ownerBusy(id))) threadPoll();   // answered and done: nothing to wait for
     };
     // A refused send is drawn again here, from this page's read, never by entering the view again: a fresh read could be refused
     // too (the write emptied the shared cache), and the card and its words would go with it.
@@ -1910,7 +1924,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           await ctx.refreshSidebar?.();
           const newer = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
           summary = summaryFor(newer); draw();
-          badge(newer);
+          if (newer.ok !== false && newer.known) badge(newer);   // a failed re-read keeps the last badge - the title's own reader may have just written its "?"
         } catch { /* The confirmed card stays moved; the next ordinary read can retry the sidebar. */ }
         return;
       }
@@ -2355,6 +2369,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const id = ds.tsend, i = find(id), o = askeeOf(i, ctx.lead), k = `thread:${id}`; if (!o) return;
         const text = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`))?.value.trim() ?? "";
         if (!text) { notes.set(k, { ...notes.get(k), status: "Write your question first.", warn: true }); draw(); return; }
+        const before = (notes.get(k)?.msgs ?? []).filter(m => ["me", "user"].includes(m.from) && m.text?.trim() === text).length;
         notes.set(k, { ...notes.get(k), pending: true, status: null }); draw();
         const s = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/send`,
           { method: "POST", body: { text, about: { item: i.id, ref: i.reference?.ref ?? null, title: i.title ?? "" } } })).catch(() => ({ unknown: true }));
@@ -2362,10 +2377,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const out = s.unknown || (s.ok === false && (s.status === 0 || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")
           ? { status: `Sent. ${capFirst(agentName(o))} hasn't confirmed it got your question yet.`, warn: false }
           : s.ok === false && s.waiting ? { status: `Not sent. ${capFirst(agentName(o))} is waiting on a choice in its terminal. Answer it there, then ask again.`, warn: true, term: true }
+          // A replayed held question is already waiting there; asking again would type a duplicate.
+          : s.ok === false && s.held && s.waits ? { status: heldQuestion(s.code, capFirst(agentName(o))), warn: false, sent: true }
           : s.ok === false ? { status: `${capFirst(agentName(o))} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
           : { status: null, warn: false, sent: true };
         if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) notes.set(`tdraft:${id}`, "");
-        notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}) });
+        notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}),
+          heldQuestion: s.ok === false && s.held && s.waits ? { text, status: out.status, before } : null });
         if (signal.aborted) return;
         await threadGo(id); return;
       }
@@ -2453,7 +2471,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     el.addEventListener("focusin", (e) => { if (refocus && !(/** @type {Element} */ (e.target)).matches?.(`[data-open="${CSS.escape(refocus)}"]`)) refocus = null; });
   },
 
-  // A failed read is "?" (the unread zero), never no badge: no badge means nothing is waiting.
+  // A failed read is "?" (the unread unknown), never no badge: no badge means nothing is waiting.
   async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); if (d?.refreshing === true) void settleBadge(ctx); return badgeOf(d); },
 });
 
