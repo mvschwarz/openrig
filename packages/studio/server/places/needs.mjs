@@ -945,19 +945,18 @@ export async function handle(req, res, args) {
       const done = await daemon(`/api/queue/list?${new URLSearchParams({ destinationSession: personAddress(c.person), state: "done", sort: "updated", limit: String(HISTORY_MAX), ...since })}`);
       const rows = done.status === 200 && Array.isArray(done.body) ? done.body : null;
       if (!rows) return json(res, 200, { known: false, viewKey: c.person?.entityId ?? null, layer, items: [], why: "What you decided couldn’t be read.", canWrite: false });
-      // History's count (the sidebar). Where the Needs-you mirror is on (needsMirror: true), it counts exactly the person's own cards
-      // History lists (ownDecided, the one rule both use): a card closed here with no answer can carry the answer its network copy brought
-      // back. Each row's verdict is kept by its id and update time (decidedKnown), so it reads in full only rows it hasn't seen since they
-      // last changed. Elsewhere it's this one list read, never hydrated, so it's one read even where every read crosses a relay; closed
-      // updates aren't History's (they're FYI's). A full list is a floor ("200+").
+      // Without the mirror, the cheap count covers closed local items, not History cards: list rows
+      // omit answer records. With the mirror, reuse its cached decision verdicts for the person's own cards.
+      const counted = rows.filter((r) => r?.humanIntent !== "update").length;
       if (url.searchParams.get("count") === "1") {
-        const count = cfg?.needsMirror === true ? (await ownDecided(c, daemon, cfg, rows, true)).count : rows.filter((r) => r?.humanIntent !== "update").length;
-        return json(res, 200, { known: true, viewKey: c.person?.entityId ?? null, layer, count, bounded: rows.length >= HISTORY_MAX, items: [] });
+        const mirrored = cfg?.needsMirror === true;
+        const count = mirrored ? (await ownDecided(c, daemon, cfg, rows, true)).count : counted;
+        return json(res, 200, { known: true, viewKey: c.person?.entityId ?? null, layer, window: extra.window,
+          count, countScope: mirrored ? "local-cards" : "closed-items", bounded: rows.length >= HISTORY_MAX, items: [] });
       }
+      // The full list keeps main's ownDecided rule, including answered network copies and bounded reads.
       const decidedOwn = await ownDecided(c, daemon, cfg, rows, false);
       const recordedUnread = decidedOwn.recordedUnread;
-      // The list's count is the sidebar's count, by the same rule (the web refreshes the sidebar from either read).
-      extra = { ...extra, count: cfg?.needsMirror === true ? decidedOwn.count : rows.filter((r) => r?.humanIntent !== "update").length };
       items = decidedOwn.items;
       // Decided is what was decided BY you or FOR you. In a shared workspace a person may answer an ask addressed to
       // someone else (Core accepts it as theirs), and should find that decision where they'd look. Found from this person's own answer
@@ -1015,7 +1014,9 @@ export async function handle(req, res, args) {
           if (await recordedViaSlack(daemon, i, hist)) i.ask = { ...i.ask, recorded: { ...i.ask.recorded, via: "slack" } };
         }
       }));
-      extra = { ...extra, bounded: rows.length >= HISTORY_MAX, recordedUnread };
+      // Each included source can leave unseen cards behind; the visible-card count is then a floor.
+      extra = { ...extra, bounded: rows.length >= HISTORY_MAX || extra.answeredForBounded === true || extra.conversationBounded === true
+        || extra.answeredForUnread === true || extra.conversationUnread === true || recordedUnread > 0, recordedUnread };
       if (extra.window && rows.length >= HISTORY_MAX) extra.window.bounded = { limit: HISTORY_MAX };
     }
     items.sort((a, b) => yoursFirst(a, b) || sortWaiting(a, b));
@@ -1024,6 +1025,7 @@ export async function handle(req, res, args) {
     // The conditions lead the current layer (they're why the team isn't working); cleared ones are History, with the recent answers.
     if (layer === "current") items = recNow.concat(items);
     if (layer === "decided") items = items.concat(recCleared);
+    if (layer === "decided") extra = { ...extra, count: items.length };
     const counts = { current: 0, fyi: 0, later: 0, withdrawn: 0 };
     // Failed-refresh cards remain visible as dated evidence, not a lower bound on current work.
     for (const i of own.filter((i) => w.refresh !== "failed" || i.layer !== "current")) counts[i.layer] = (counts[i.layer] ?? 0) + 1;
@@ -1048,7 +1050,7 @@ export async function handle(req, res, args) {
       + phase("waiting", arrived.waiting) + phase("rec", arrived.rec));
     return json(res, 200, {
       // A UI state key for the selected queue perspective, not authentication or a message envelope.
-      known: true, viewKey: c.person?.entityId ?? null, ...(everyone ? { everyone: true, people: pickable(viewer) } : { yours }), layer, items, counts, readAt: w.readAt, partial: w.partial, unreadable: w.unreadable + w.parkedUnread, listBounded: w.listBounded, ...extra,
+      known: true, viewKey: c.person?.entityId ?? null, viewAddress: personAddress(c.person), ...(everyone ? { everyone: true, people: pickable(viewer) } : { yours }), layer, items, counts, readAt: w.readAt, partial: w.partial, unreadable: w.unreadable + w.parkedUnread, listBounded: w.listBounded, ...extra,
       machinesCovered: Array.isArray(w.machinesCovered) ? w.machinesCovered : null,
       // The machines this read couldn't check: the page says a card there "couldn't be read", never "not waiting".
       machinesDown: Array.isArray(w.machinesDown) ? w.machinesDown.slice(0, 50) : [],
