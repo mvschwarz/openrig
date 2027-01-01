@@ -45,7 +45,7 @@ import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
 import { mergeBoard } from "../web/places/apps/annotations-host.mjs";
-import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf, nodeState, seatState, standbyOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -940,7 +940,9 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
   // Older Cores sent [model, source, at] or { model, source, at }, an unknown one with its reason as the source; both still read.
   const o = node.modelObservation;
   const obs = Array.isArray(o) ? { model: o[0], source: o[1], at: o[2] } : o && typeof o === "object" ? o : null;
-  const startup = startupOf(node);
+  // Core keeps the sign-in a seat waited on after it ends. Nothing waits on one that was stopped or let go on purpose; a crashed one still
+  // needs it before a Restart can help (recoveryOf).
+  const st = nodeState(node), startup = st === "released" || (st === "stopped" && !standbyOf(node).standby) ? null : startupOf(node);
   return { ...base, logicalId: str(node.logicalId) ?? base.logicalId, rigName: str(node.rigName), runtime: str(node.runtime, 40), model: str(node.model, 120),
     modelObservation: obs ? { model: str(obs.model, 120), source: str(obs.source, 80), at: iso(obs.observedAt ?? obs.at),
       ...(str(obs.status, 20) ? { status: str(obs.status, 20) } : {}), ...(str(obs.reason, 80) ? { reason: str(obs.reason, 80) } : {}) } : null,
@@ -2129,6 +2131,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     }
     return { val, at: d.at, complete };
   };
+  // Which session each seat of box-chat's roster is about (Core's sessionStartedAt): its discovery holds the nodes the roster was built from,
+  // however old. Empty for an older Apps or a single rig, which don't say.
+  const rosterSessions = () => {
+    let d = null; try { d = chat?.discovery?.(); } catch { /* not said */ }
+    return new Map((d?.rigs ?? []).flatMap((/** @type {any} */ r) => (Array.isArray(r?.nodes) ? r.nodes : [])).map((/** @type {any} */ n) => [n?.canonicalSessionName, n?.sessionStartedAt]));
+  };
   // mark: whether this read records its rig set's completeness (nodesReadOk, which the agents answer reads). A read outside the agents
   // answer (the lead's runtime) never does, so it can't overwrite the roster's own reading of the same set (CodeRabbit 5031633557).
   // fresh: a read that skips the recent copy and the shared discovery (the shell's own seat check), so it answers from Core now.
@@ -2613,7 +2621,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       pod: Object.prototype.hasOwnProperty.call(a, "pod") ? (typeof a.pod === "string" ? a.pod : "") : a.logicalId?.split(".")[0] ?? "",
       ...(stale.has(a.seat.split("@")[1]) ? { readAt: stale.get(a.seat.split("@")[1]) } : {}),
       // Core's "attached" is a running session someone has attached to (node-inventory sessionStatus): running, not unknown.
-      state: a.state === "attached" ? "running" : ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown",
+      state: a.state === "attached" ? "running" : ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : a.state === "failed" ? "exited" : "unknown",
       // Agents wall: Core's terminal needs only the seat's session, not a Chat record, so a running agent without one
       // (Pi) still has its own Terminal. #5102: a Conversation is offered only for a runtime whose conversation box-chat can
       // read (CHAT_RUNTIMES): a Pi seat carries a resume token, but a token alone doesn't make its conversation readable here,
@@ -2674,7 +2682,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const agentsBody = async (viewer, signin = undefined) => {
         // The bindings read starts with the roster; the nodes read as soon as the roster names the rigs. Both waits overlap (<= 1.5 s together).
         const boundP = cfg.lead ? bindingsLast(cfg.lead, async () => { const x = await daemon("/api/network/bindings"); return x.status === 200 ? x : null; }) : null;
-        const r = await roster(viewer);
+        const r = await roster(viewer), sessions = rosterSessions();
         const rigs = [...new Set(r.agents.map((a) => a.rig))].sort();
         // A team started outside Studio (rig up) gets its Press duties now, not at the next 10-minute check. Only a complete read says what's
         // there (a failed read listed none, so the next good one made every rig 'new' and re-ran the check); a rig box-chat
@@ -2727,11 +2735,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
+          // A node kept from before a failed read can be about an earlier session. Where the sessions aren't known, only a recent node counts.
+          const session = sessions.get(a.id), same = session && node?.sessionStartedAt ? session === node.sessionStartedAt : !!node && now() - (nodeReadAt.get(node) ?? 0) < ENRICH_ALL_MS;
+          const state = seatState(a.state, node, same);
           // Its team's readable name, where its rig's spec gives one: Core's rigLabel on the node (beside its rigName), which both roster
           // paths carry (box-chat's shared discovery hands over Core's raw nodes), so it costs no read of its own. Agents' tree and the
           // agent's page read the team by it; a Core without it leaves every team its rig name.
           const rigLabel = typeof node?.rigLabel === "string" ? str(node.rigLabel.trim(), 80) : null;
-          return { ...a, ...(name ? { name, seatName: a.name } : {}), ...(rigLabel ? { rigLabel } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          return { ...a, state, ...(state === "stopped" ? standbyOf(node) : {}), ...(name ? { name, seatName: a.name } : {}), ...(rigLabel ? { rigLabel } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.
