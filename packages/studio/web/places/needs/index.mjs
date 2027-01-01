@@ -25,7 +25,7 @@ import { addressAfter } from "../agents/address-view.mjs";   // the asker's netw
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
 import { seatWorkHref } from "../work/fleet.mjs";
-import { SIGNED_OUT, isSignedOut, session } from "../../shell/session.mjs";
+import { SIGNED_OUT, isSignedOut, session, signIn } from "../../shell/session.mjs";
 import { capFirst, NWORDS, KINDS, kindOf, kindKey, isNew, passes, facets, sortItems, activeFilters, fewToFilter, findRef, searchHit, anyPriority, liveChips, rowWorthShowing, choseWords, sourceOf, doneAt, unseen, agentName, conversationAnsweredLine, needsPollMs, NEEDS_POLL_MS, NEEDS_IDLE_MS, NEEDS_IDLE_POLL_MS } from "./filters.mjs";
 export { kindOf };
 
@@ -2369,6 +2369,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (typeof typed === "string") notes.set(`own:${k}`, typed);
       // sendingNow outlives the page (deciding doesn't): an answer still on its way from before a navigation refuses a second one.
       if (deciding.has(k) || holds.has(k) || sendingNow.has(k)) return;
+      // Signed out (session.mjs): a press would send, so it signs in instead, as Decide's "Sign in to send" does; the words stay kept.
+      if (isSignedOut()) { signIn(); return; }
       const own = String(notes.get(`own:${k}`) ?? "").trim(), shown = foldShown(k, own);
       // A server that doesn't say it sends words with a pick (an older one, after a rollback) would send the pick alone: nothing goes.
       if (own && d?.wordsWithPicks !== true) { notes.set(k, { outcome: "refused", why: ANSWER_WORDS.reloadForWords }); draw(); return; }
