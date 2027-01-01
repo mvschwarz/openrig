@@ -355,6 +355,20 @@ test("an undated post after the day's draft was posted is a new post, not a corr
   assert.equal(fs.readFileSync(path.join(w.pressDir, D0, "posts", "starter--dev.md"), "utf8"), first);
 });
 
+test("another rig's running own-pod reminder doesn't hide that this rig's stopped, when its old post is under the bare name", { skip }, async (t) => {
+  const w = world(t, { jobs: [reminder("build")] });
+  w.oldPost("starter", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
+  const fp = await w.draft("starter", `${D0}T07:00:00Z`, "front-page");
+  assert.match(JSON.stringify(fp), /dev's next daily post \(its reminder isn't running\)/);
+});
+
+test("another rig's old bare-name post, with no reminder running, isn't read as this rig's stopped reminder", { skip }, async (t) => {
+  const w = world(t, { jobs: [] });
+  w.oldPost("build", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
+  const fp = await w.draft("starter", `${D0}T07:00:00Z`, "front-page");
+  assert.doesNotMatch(JSON.stringify(fp), /dev's next daily post \(its reminder isn't running\)/);
+});
+
 test("another rig's old bare-name post doesn't make this rig's running reminder look stopped", { skip }, async (t) => {
   const w = world(t, { jobs: [reminder("starter")] });
   w.oldPost("build", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);

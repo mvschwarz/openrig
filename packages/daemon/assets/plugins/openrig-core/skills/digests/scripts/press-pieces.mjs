@@ -510,6 +510,11 @@ export function dailyPosts(pressDir, { since, until, records = null }) {
   return out.sort((a, b) => a.until - b.until);
 }
 
+/** The writer of the very post version `rel` names in the Press (its header's author), or null when it can't be read. */
+export function postAuthor(pressDir, rel, press) {
+  try { const text = fs.readFileSync(path.join(pressDir, rel), "utf8"); const got = press.parsePiece(rel, text, { size: Buffer.byteLength(text) }); return got?.ok ? got.piece?.author ?? got.header?.author ?? null : null; } catch { return null; }
+}
+
 /** The rig of a seat's address (member@rig, or member@rig@host for a seat on another machine). */
 export const rigOf = (seat) => String(seat ?? "").split("@")[1] ?? null;
 
@@ -530,7 +535,7 @@ export function unpostedSince(pressDir, { team, now, timeZone, records = null, d
   // one name, so the newest says nothing about an older one).
   const authors = new Map();
   const authorOf = (/** @type {string} */ rel) => {
-    if (!authors.has(rel)) { let a = null; try { const text = fs.readFileSync(path.join(pressDir, rel), "utf8"); const got = press.parsePiece(rel, text, { size: Buffer.byteLength(text) }); a = got?.ok ? got.piece?.author ?? got.header?.author ?? null : null; } catch { a = null; } authors.set(rel, a); }
+    if (!authors.has(rel)) authors.set(rel, postAuthor(pressDir, rel, press));
     return authors.get(rel);
   };
   const ours = (/** @type {string} */ id, /** @type {string} */ rel) => id === team || old.some((x) => x.id === id && (x.rig == null || rigOf(authorOf(rel)) === x.rig));

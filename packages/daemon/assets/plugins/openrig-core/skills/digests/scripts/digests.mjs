@@ -26,7 +26,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, netWords, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf, readDay, keepDraft, keptDraft } from "./press-pieces.mjs";
+import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, netWords, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, postAuthor, recordDaily, dailyPosts, dailyRecordsOf, readDay, keepDraft, keptDraft } from "./press-pieces.mjs";
 
 const RIG = process.env.RIG_BIN || "rig";
 export const SCHEMA = "openrig.studio-briefing.v1";
@@ -867,10 +867,17 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
       if (d.lines.length) sinceLastPost.push({ team: teamIdOf({ pod, rig }), label: (await label(p.rigId ?? null, pod)) ?? name, since: new Date(from).toISOString(), noPost: true, lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
     }
   }
-  // A team's old ids (from before every id named its rig) still count as posting, so its records from before never read as a stopped reminder.
-  const posting = new Set(teams.flatMap((t) => { const tq = { ...t, rig: rigOf(t) }; return [teamIdOf(tq), ...legacyOf(tq, !t.rig).map((x) => x.id)]; }));
-  const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).map((r) => r.team).filter((x) => !posting.has(x)));
-  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && (stopped.has(teamIdOf({ pod, rig: myRig })) || stopped.has(slugOf(pod)))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
+  // A record is a posting team's by the same rule as its window (isTeams): its id, or an old id (from before every id named its rig) whose
+  // post was written in the team's rig. So another rig's running reminder never stands in for this rig's stopped one, and another rig's
+  // old post under the bare pod name is never read as this rig's.
+  const writers = new Map();
+  const asPost = (/** @type {any} */ r) => { if (!writers.has(r.post)) writers.set(r.post, postAuthor(pressDir, r.post, press)); return { slug: r.team, author: writers.get(r.post) }; };
+  const posting = teams.map((t) => { const tq = { ...t, rig: rigOf(t) }; return { id: teamIdOf(tq), legacy: legacyOf(tq, !t.rig) }; });
+  const stopped = dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).filter((r) => !posting.some((x) => isTeams(asPost(r), x.id, x.legacy)));
+  for (const [pod, p] of podsFor({}) ?? []) {
+    const here = { pod, rig: myRig }, id = teamIdOf(here), legacy = legacyOf(here, true);
+    if (p.seats.length && stopped.some((r) => isTeams(asPost(r), id, legacy))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
+  }
   // sharedUnread: that read failed (not a whole page): the front page names it when the band's own figures were read, so the two agree.
   return { sinceLastPost, couldnt, ...(rows === null && !wholePage ? { sharedUnread: true } : {}) };
 }
