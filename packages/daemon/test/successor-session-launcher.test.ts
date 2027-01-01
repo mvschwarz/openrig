@@ -810,6 +810,26 @@ describe("SuccessorSessionLauncher", () => {
       expect(killSession).not.toHaveBeenCalled();
     });
 
+    // #5222: the successor's pane is a login shell, which runs its profile before the launch line is typed. A profile that
+    // reads the terminal can take that line as its answer, and nothing the check reads before typing tells those apart, so
+    // an inline launch (no launch script left to say more) that never became ready names that, beside what the pane showed.
+    it("an inline launch that never became ready names a login profile reading the terminal as a possible cause", async () => {
+      const capturePaneContent = vi.fn(async () => "Continue? \nready$ \n");
+      const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand,
+        getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}), stagedLaunchUnread: vi.fn(() => false), capturePaneContent } as unknown as TmuxAdapter;
+      const launcher = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { codex: fakeAdapter("codex") }, readinessTimeoutMs: 30_000,
+        sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); } });
+      checkReady.mockImplementation(async () => ({ ready: false, reason: "the runner did not start" }));
+
+      const res = await launcher.createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+
+      expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_not_ready" });
+      const message = (res as { message: string }).message;
+      expect(message).toContain("The successor's shell is a login shell, which runs its profile before OpenRig types the launch line: "
+        + "a profile that reads the terminal (a prompt, or a read) can take that line as its input.");
+      expect(message).toContain(`The pane's last lines: "Continue?" / "ready$".`);
+    });
+
     it("#4347: a successor whose launch script is still present says its run is unconfirmed, with the pane's last lines", async () => {
       const stagedLaunchUnread = vi.fn(() => true);
       const capturePaneContent = vi.fn(async () => "Update now? [Y/n] /\nbash: bin/sh: No such file or directory\nready$ \n");

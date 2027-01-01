@@ -21,6 +21,10 @@ import { terminatePaneInPlace, type PaneTerminationResult } from "./pane-cutover
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
 import type { readWindowsConsoleProcesses } from "./windows-process-facts.js";
 
+/** #5222: a successor's login profile that reads the terminal can take the typed launch line (the failed-start diagnosis). */
+const LOGIN_PROFILE_MAY_TAKE_LAUNCH = "The successor's shell is a login shell, which runs its profile before OpenRig types the launch line: "
+  + "a profile that reads the terminal (a prompt, or a read) can take that line as its input.";
+
 /**
  * OPR.0.4.3.04 — the explicit successor-creation seam for the seat-handover
  * full-cycle composer (IMPL-SPEC §2.1b; resolves the rev1-dual BLOCKING B1).
@@ -741,8 +745,12 @@ export class SuccessorSessionLauncher {
       const attention = isAttentionRequiredReadinessCode(readiness.code);
       // #4347: a launch whose script is still present (its run unconfirmed) says so, with the pane's last lines; an
       // attention code means the agent ran.
-      const unrun = attention ? undefined : await describeUnrunLaunch(this.tmuxAdapter, binding.tmuxSession, binding.tmuxPane)
-        ?? await describeFailedLaunchScreen(this.tmuxAdapter, binding.tmuxSession, binding.tmuxPane);
+      const staged = attention ? undefined : await describeUnrunLaunch(this.tmuxAdapter, binding.tmuxSession, binding.tmuxPane);
+      // #5222: the successor's pane is a login shell, which runs its profile before the launch line is typed. A profile that
+      // reads the terminal has the same foreground as the shell's own prompt, so the check before typing can't tell them
+      // apart; an inline launch that didn't become ready names that possibility. (A staged launch's diagnosis already does.)
+      const screen = attention || staged ? undefined : await describeFailedLaunchScreen(this.tmuxAdapter, binding.tmuxSession, binding.tmuxPane);
+      const unrun = staged ?? (screen && !this.tmuxAdapter.isNativeWindows ? `${LOGIN_PROFILE_MAY_TAKE_LAUNCH} ${screen}` : screen);
       return {
         ok: false,
         ...passedInput,
