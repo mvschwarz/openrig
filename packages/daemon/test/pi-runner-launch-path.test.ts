@@ -6,10 +6,10 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { shellQuote } from "../src/adapters/shell-quote.js";
+import { shellQuote, shellWord } from "../src/adapters/shell-quote.js";
 import os from "node:os";
 import nodePath from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildPiRunnerCommand, piSeatPaths, PI_RUNNER_LAUNCH_PATH_ENV } from "../src/adapters/pi-runner-protocol.js";
 import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
@@ -70,22 +70,32 @@ describe("runner runtime lookup uses the daemon's PATH first", () => {
   }, 40_000);
 });
 
-describe("launch sites carry the daemon's PATH to the runner", () => {
+// Run once with this daemon's own interpreter, and once with an interpreter path and a temporary directory that hold a space.
+// The builder quotes a path that needs it, so the expectations are written the way the builder writes them.
+describe.each([
+  { label: "this daemon's interpreter", execPath: undefined as string | undefined, tmpName: "brew-node-" },
+  { label: "an interpreter path with a space", execPath: "/opt/Node Dist/bin/node", tmpName: "brew node-" },
+])("launch sites carry the daemon's PATH to the runner ($label)", ({ execPath, tmpName }) => {
   const daemonPath = "/daemon/bin:/Applications/Some App.app/bin";
-  const prefix = `env '${PI_RUNNER_LAUNCH_PATH_ENV}=${daemonPath}' ${durableNodeExecutable()} `;
+  const realExecPath = Object.getOwnPropertyDescriptor(process, "execPath")!;
+  beforeEach(() => { if (execPath) Object.defineProperty(process, "execPath", { ...realExecPath, value: execPath }); });
+  afterEach(() => { Object.defineProperty(process, "execPath", realExecPath); });
+  // As the builder writes it: quoted for the shell when its path needs quoting.
+  const interpreter = () => shellWord(durableNodeExecutable());
+  const prefixOf = () => `env '${PI_RUNNER_LAUNCH_PATH_ENV}=${daemonPath}' ${interpreter()} `;
   const base = { runnerEntryPath: "/r.js", sessionName: "s@rig", stateRoot: "/sr", cwd: "/work", trust: "no-approve" as const, launchId: "L1" };
 
   it("prefixes the command only when a launch PATH is given", () => {
     expect(buildPiRunnerCommand({ ...base, launchPath: daemonPath })).toBe(`env '${PI_RUNNER_LAUNCH_PATH_ENV}=${daemonPath}' ${buildPiRunnerCommand(base)}`);
     // #5222: the runner starts with the interpreter the daemon runs on, named by its absolute path, not `node` looked up on
     // the pane's PATH (which a shell that skipped its profile may not have), by its durable spelling.
-    expect(buildPiRunnerCommand(base).startsWith(`${durableNodeExecutable()} `)).toBe(true);
+    expect(buildPiRunnerCommand(base).startsWith(`${interpreter()} `)).toBe(true);
   });
 
   // A daemon running from a Homebrew Node keg names that formula's opt link, as the daemon's other long-lived commands do:
   // an upgrade replaces the versioned keg (and may delete it) while the daemon keeps running, and the opt link follows it.
   it("a daemon on a versioned Homebrew Node keg starts the runner through the formula's opt link", () => {
-    const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "brew-node-")));
+    const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), tmpName)));
     const keg = nodePath.join(root, "Cellar", "node", "22.11.0");
     fs.mkdirSync(nodePath.join(keg, "bin"), { recursive: true });
     fs.writeFileSync(nodePath.join(keg, "bin", "node"), "#!/bin/sh\n", { mode: 0o755 });
@@ -93,8 +103,9 @@ describe("launch sites carry the daemon's PATH to the runner", () => {
     fs.symlinkSync(keg, nodePath.join(root, "opt", "node"));
     const original = Object.getOwnPropertyDescriptor(process, "execPath")!;
     Object.defineProperty(process, "execPath", { ...original, value: nodePath.join(keg, "bin", "node") });
+    const optNode = shellWord(nodePath.join(root, "opt", "node", "bin", "node"));
     try {
-      expect(buildPiRunnerCommand(base).startsWith(`${nodePath.join(root, "opt", "node", "bin", "node")} `)).toBe(true);
+      expect(buildPiRunnerCommand(base).startsWith(`${optNode} `)).toBe(true);
       // The keg upgraded: the opt link now names a newer keg, and the runner still starts through it.
       const newer = nodePath.join(root, "Cellar", "node", "23.1.0");
       fs.mkdirSync(nodePath.join(newer, "bin"), { recursive: true });
@@ -102,7 +113,7 @@ describe("launch sites carry the daemon's PATH to the runner", () => {
       fs.rmSync(nodePath.join(root, "opt", "node"));
       fs.symlinkSync(newer, nodePath.join(root, "opt", "node"));
       fs.rmSync(keg, { recursive: true });
-      expect(buildPiRunnerCommand(base).startsWith(`${nodePath.join(root, "opt", "node", "bin", "node")} `)).toBe(true);
+      expect(buildPiRunnerCommand(base).startsWith(`${optNode} `)).toBe(true);
     } finally {
       Object.defineProperty(process, "execPath", original);
       fs.rmSync(root, { recursive: true, force: true });
@@ -144,7 +155,7 @@ describe("launch sites carry the daemon's PATH to the runner", () => {
       : PiCommunityRuntimeAdapter.fromPiAdapter(new PiRuntimeAdapter(deps), "omo", preset as never);
     const result = await adapter.launchHarness({ tmuxSession: seat, cwd: "/work" } as never, { name: seat });
     expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
-    expect(typed()).toMatch(new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'/daemon/pi-runner.js' `));
+    expect(typed()).toMatch(new RegExp(`^${prefixOf().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'/daemon/pi-runner.js' `));
   });
 
   it.each(["pi", "omp"] as const)("%s resume", async (kind) => {
@@ -154,7 +165,7 @@ describe("launch sites carry the daemon's PATH to the runner", () => {
     const result = await new Adapter(tmux, fsOps, { stateRoot, runnerEntryPath: "/daemon/pi-runner.js" }, { launchPath: daemonPath, sleep: async () => {} })
       .resume(seat, `${kind}_session_file`, sessionFile, "/work");
     expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
-    expect(typed()?.startsWith(`${prefix}'/daemon/pi-runner.js' `)).toBe(true);
+    expect(typed()?.startsWith(`${prefixOf()}'/daemon/pi-runner.js' `)).toBe(true);
   });
 });
 
