@@ -76,7 +76,7 @@ export function servicesOverview(groups, ctx, { failed = false, unread = /** @ty
   const retired = groups.flatMap((g) => g.services.filter((m) => m.service?.status === "retired").map((m) => ({ m, project: g.project })));
   const all = live.flatMap((g) => g.services), known = all.every((m) => m.service?.known !== false);
   const total = (k) => all.reduce((n, m) => n + (m.service?.[k] ?? 0), 0);
-  const you = total("needsYou"), stuck = all.filter((m) => m.service?.stuck).length, stuckKnown = all.every((m) => m.service?.stuckKnown !== false);
+  const you = total("needsYou"), stuck = total("stuck"), stuckKnown = all.every((m) => m.service?.stuckKnown !== false);
   const rows = keyed(live, (g) => g.project, (g) => html`<tr class="grp"><td colspan="5">${g.title}</td></tr>${serviceRows(g.services.map((m) => ({ m, project: g.project })), ctx)}`);
   return html`<div class="wl" style="max-width:1040px"><div><span class="lab">Work</span><h2 class="t" style="margin-top:4px">Services</h2><p class="intent">Standing responsibilities others rely on. Items finish; a service keeps going.</p></div>${[
     all.length ? html`${summary([["Services", String(all.length)], ["Open items", known ? String(total("open")) : "—"], ["Need you", known ? String(you) : "—", you ? "hot" : ""], ["Stuck", known && (stuckKnown || stuck) ? String(stuck) : "—", stuck ? "bad" : ""]])}${servicesTable(rows)}<p class="foot">Grouped by project. An orange dot means something in it needs you; red means something is stuck.</p>`
