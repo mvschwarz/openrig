@@ -870,8 +870,10 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
     if (f.own?.also) posting.add(f.own.also);
   }
   const reminded = (r) => { if (posting.has(r.team)) return true; const by = rigOfPost(pressDir, r.post, press); return bare.some((b) => b.slug === r.team && (!by || !b.rig || b.rig === by)); };
-  const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).filter((r) => !reminded(r)).map((r) => r.team));
-  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && (stopped.has(slugOf(pod)) || (!!myRig && stopped.has(namedId(myRig, pod))))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
+  const stopped = dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).filter((r) => !reminded(r)).map((r) => ({ team: r.team, by: rigOfPost(pressDir, r.post, press) }));
+  // A bare pod name is this rig's pod only when its own seat filed the post (or that can't be read).
+  const stoppedHere = (pod) => stopped.some((s) => (s.team === slugOf(pod) && (!s.by || !myRig || s.by === myRig)) || (!!myRig && s.team === namedId(myRig, pod)));
+  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && stoppedHere(pod)) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
   // sharedUnread: that read failed (not a whole page): the front page names it when the band's own figures were read, so the two agree.
   return { sinceLastPost, couldnt, ...(rows === null && !wholePage ? { sharedUnread: true } : {}) };
 }

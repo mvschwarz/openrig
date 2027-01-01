@@ -342,3 +342,23 @@ test("an undated post after the day's draft was posted is a new post, not a corr
   assert.deepEqual([w.posts(D0), w.posts(D1)], [["dev.md"], ["dev.md"]]);
   assert.equal(fs.readFileSync(path.join(w.pressDir, D0, "posts", "dev.md"), "utf8"), first);
 });
+
+test("another rig's old bare-name post doesn't make this rig's running reminder look stopped", { skip }, async (t) => {
+  const w = world(t, { jobs: [reminder("starter")] });
+  w.oldPost("build", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
+  const fp = await w.draft("starter", `${D0}T07:00:00Z`, "front-page");
+  assert.doesNotMatch(JSON.stringify(fp), /dev's next daily post \(its reminder isn't running\)/);
+});
+
+test("two drafts saved at once keep the earlier window, whichever is saved first", { skip }, (t) => {
+  const w = world(t), author = "dev-lead@starter", since = "2030-01-13T05:00:00.000Z", early = `${D0}T05:00:00.000Z`, late = `${D0}T06:00:00.000Z`;
+  for (const [i, [outer, inner]] of [[early, late], [late, early]].entries()) {
+    const records = path.join(w.dir, `data${i}`, "press-daily");
+    const draft = (until) => keepDraft(records, { team: "dev", pod: "dev", rig: "starter", date: D0, author, since, until });
+    const write = fs.writeFileSync;
+    // The second save lands after the first has looked for a kept draft and before it has saved its own.
+    const mock = t.mock.method(fs, "writeFileSync", (...args) => { mock.mock.restore(); draft(inner); return write(...args); });
+    draft(outer);
+    assert.equal(keptDraft(records, { id: "dev", author, now: Date.parse(`${D0}T20:00:00Z`) })?.until, early);
+  }
+});

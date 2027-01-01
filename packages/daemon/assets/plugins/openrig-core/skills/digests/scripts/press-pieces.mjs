@@ -454,11 +454,19 @@ export function keepDraft(records, { team, pod, rig, date, author, since, until 
   const who = author ? createHash("sha256").update(String(author)).digest("hex").slice(0, 16) : "";
   if (!records || !who || !/^\d{4}-\d{2}-\d{2}$/.test(date ?? "") || typeof team !== "string" || !TEAM.test(team)) return;
   const dir = draftsOf(records), name = `${team}.${who}.${date}.json`, file = path.join(dir, name);
-  const had = draftsKept(records).find((d) => d.team === team && d.author === author && d.date === date);
+  const kept = () => draftsKept(records).find((d) => d.team === team && d.author === author && d.date === date);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ team, pod, ...(rig ? { rig } : {}), date, author, since: had?.since ?? since, until: had?.until ?? until }) + "\n");
-  fs.renameSync(tmp, file);
+  const write = (window) => fs.writeFileSync(tmp, JSON.stringify({ team, pod, ...(rig ? { rig } : {}), date, author, ...window }) + "\n");
+  const had = kept();
+  write({ since: had?.since ?? since, until: had?.until ?? until });
+  // The day's first save links (which never replaces a file), so one that arrived meanwhile is seen and the earlier window kept.
+  let first = false;
+  if (!had) try { fs.linkSync(tmp, file); fs.rmSync(tmp); first = true; } catch (e) {
+    const other = e.code === "EEXIST" ? kept() : null;   // any other failure: a folder that can't link is written as before
+    if (other) write({ since: other.since, until: other.until < until ? other.until : until });
+  }
+  if (!first) fs.renameSync(tmp, file);
   for (const n of fs.readdirSync(dir)) {
     const day = n.startsWith(`${team}.${who}.`) ? Date.parse(n.slice(team.length + who.length + 2, -".json".length)) : NaN;
     if (day < Date.parse(date) - KEEP_MS) fs.rmSync(path.join(dir, n), { force: true });
