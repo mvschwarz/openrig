@@ -411,8 +411,103 @@ const LIST_ITEM = /^(\s*)(?:([-*+])|(\d{1,9})[.)])\s+(.*)$/;
 // ponytail: Slack documents no indent maximum; 4 covers real briefs and keeps clear of invalid_blocks.
 const MAX_LIST_INDENT = 4;
 
+const TABLE_DELIMITER_CELL = /^:?-+:?$/;
+// Slack's table block limits: 100 rows including the header, 20 columns, 10,000 characters in the cells of all tables in one message.
+const MAX_TABLE_ROWS = 100;
+const MAX_TABLE_COLUMNS = 20;
+const MAX_TABLE_CELL_CHARS = 10_000;
+// Slack does not wrap a column unless asked; a column holding a cell longer than this is wrapped.
+const TABLE_WRAP_WIDTH = 40;
+// A `:name:` emoji shortcode; Slack renders it in rich text, not in a raw_text table cell.
+const TABLE_EMOJI_SHORTCODE = /:[a-z0-9_+-]{2,}:/i;
+
+/** Split one Markdown pipe-table row into trimmed cells. A `|` escaped as `\|` or inside a
+ *  backtick code span does not split a cell; one optional outer leading and trailing pipe is
+ *  dropped. Null for a line with no pipe at all, so ordinary prose is never a row. */
+function splitTableRow(line: string): string[] | null {
+  const s = line.trim();
+  if (!s.includes("|")) return null;
+  const cells: string[] = [];
+  let cell = "";
+  let tick = 0;
+  let endedOnPipe = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "\\" && s[i + 1] === "|") {
+      cell += "|";
+      i++;
+      endedOnPipe = false;
+    } else if (ch === "`") {
+      let run = 1;
+      while (s[i + run] === "`") run++;
+      tick = tick === 0 ? run : tick === run ? 0 : tick;
+      cell += "`".repeat(run);
+      i += run - 1;
+      endedOnPipe = false;
+    } else if (ch === "|" && !tick) {
+      cells.push(cell);
+      cell = "";
+      endedOnPipe = true;
+    } else {
+      cell += ch;
+      endedOnPipe = false;
+    }
+  }
+  cells.push(cell);
+  if (s.startsWith("|")) cells.shift();
+  if (endedOnPipe) cells.pop();
+  return cells.map((c) => c.trim());
+}
+
+type TableCell = { type: "raw_text"; text: string } | { type: "rich_text"; elements: unknown[] };
+
+/** A Markdown pipe table starting at lines[start] rendered as a Slack `table` block, with the
+ *  index after its last row and the characters its cells count toward the message's shared
+ *  table budget. The header is the first row and the delimiter row carries per-column alignment
+ *  (`:--`, `:-:`, `--:`). Null when the lines are not a well-formed table Slack will accept
+ *  (no delimiter row, a column-count change, more than 20 columns or 100 rows, or over budget),
+ *  and the caller then renders them as ordinary text rather than refusing the message. */
+function parsePipeTable(lines: string[], start: number, charsLeft: number): { block: unknown; next: number; chars: number } | null {
+  const header = splitTableRow(lines[start] ?? "");
+  if (!header || header.length === 0 || header.length > MAX_TABLE_COLUMNS) return null;
+  const delimiter = splitTableRow(lines[start + 1] ?? "");
+  if (!delimiter || delimiter.length !== header.length || !delimiter.every((c) => TABLE_DELIMITER_CELL.test(c))) return null;
+  const rows: string[][] = [header];
+  let i = start + 2;
+  while (i < lines.length && !FENCE_PATTERN.test(lines[i]!)) {
+    const cells = splitTableRow(lines[i]!);
+    if (!cells || cells.length !== header.length) break;
+    rows.push(cells);
+    i++;
+  }
+  if (rows.length > MAX_TABLE_ROWS) return null;
+  const chars = rows.reduce((n, row) => n + row.reduce((m, c) => m + Math.max(c.length, 1), 0), 0);
+  if (chars > charsLeft) return null;
+  type Align = "left" | "center" | "right";
+  const align: Align[] = delimiter.map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "left"));
+  const wrapped = header.map((_, c) => rows.some((row) => (row[c] ?? "").length > TABLE_WRAP_WIDTH));
+  const column_settings = header.map((_, c) => ({
+    ...(align[c] !== "left" ? { align: align[c] } : {}),
+    ...(wrapped[c] ? { is_wrapped: true } : {}),
+  }));
+  // A cell of plain text is raw text; one with code, bold, a safe https link or an emoji
+  // shortcode becomes rich text, the same inline parsing a list item gets (never parsed for
+  // mentions). Slack decodes `:name:` shortcodes in rich text but not in a raw_text cell.
+  // Slack requires at least one character in a raw_text cell, so an empty one holds a space.
+  const cell = (text: string): TableCell => {
+    const elements = richInline(text);
+    if (elements.every((e) => e.type === "text" && !e.style)) {
+      const plain = elements.map((e) => (e.type === "text" ? e.text : "")).join("").trim();
+      if (!TABLE_EMOJI_SHORTCODE.test(plain)) return { type: "raw_text", text: plain || " " };
+    }
+    return { type: "rich_text", elements: [{ type: "rich_text_section", elements }] };
+  };
+  return { block: { type: "table", column_settings, rows: rows.map((row) => row.map(cell)) }, next: i, chars };
+}
+
 /** The body as blocks: runs of list items (outside code fences) become one native `rich_text`
- *  list block each; everything else stays mrkdwn sections. Nesting is two spaces per level. */
+ *  list block each, Markdown pipe tables one `table` block each, and everything else stays
+ *  mrkdwn sections. Nesting is two spaces per level. */
 export function buildBodyBlocks(text: string, openFence = ""): unknown[] {
   type List = { type: "rich_text_list"; style: "bullet" | "ordered"; indent: number; offset?: number; elements: unknown[] };
   const blocks: unknown[] = [];
@@ -420,6 +515,7 @@ export function buildBodyBlocks(text: string, openFence = ""): unknown[] {
   let runFence = openFence;
   let run: string[] = [];
   let lists: List[] = [];
+  let tableChars = MAX_TABLE_CELL_CHARS;
   const flushText = () => {
     const source = run.join("\n");
     run = [];
@@ -431,7 +527,18 @@ export function buildBodyBlocks(text: string, openFence = ""): unknown[] {
     if (lists.length) blocks.push({ type: "rich_text", elements: lists });
     lists = [];
   };
-  for (const line of redactSecrets(text).split("\n")) {
+  const lines = redactSecrets(text).split("\n");
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i]!;
+    const table = fence ? null : parsePipeTable(lines, i, tableChars);
+    if (table) {
+      flushText();
+      flushLists();
+      blocks.push(table.block);
+      tableChars -= table.chars;
+      i = table.next;
+      continue;
+    }
     const item = fence ? null : LIST_ITEM.exec(line);
     if (item) {
       flushText();
@@ -444,12 +551,14 @@ export function buildBodyBlocks(text: string, openFence = ""): unknown[] {
       // An ordered run keeps its own numbering (a list starting at 5, or resuming after a nested list or a split).
       else if (number && Number(number) > 1) lists.push({ type: "rich_text_list", style, indent, offset: Number(number) - 1, elements: [section] });
       else lists.push({ type: "rich_text_list", style, indent, elements: [section] });
+      i++;
       continue;
     }
     flushLists();
     if (!run.length) runFence = fence;
     run.push(line);
     fence = openFenceAfter(line, fence);
+    i++;
   }
   flushText();
   flushLists();

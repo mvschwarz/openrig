@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildOutboundMessage, buildImageBlocks, containsSecret, redactSecrets, SLACK_SECTION_CAP, SLACK_TEXT_CAP, type QitemLike } from "../src/domain/gateway/slack/message.js";
+import { buildOutboundMessage, buildBodyBlocks, buildImageBlocks, containsSecret, redactSecrets, SLACK_SECTION_CAP, SLACK_TEXT_CAP, type QitemLike } from "../src/domain/gateway/slack/message.js";
 
 describe("person-facing question labels", () => {
   it.each(["Ship", "Ship (recommended)", "Ship (Recommended)"])("marks %s as recommended once in the accessible text and option history", (label) => {
@@ -476,5 +476,131 @@ describe("an option's then: one line on what happens next, beside its label", ()
     expect(message).toEqual(plain);
     expect(message.text).toContain(`• ${"q4d ".padEnd(75, "l")}`);
     expect(message.text).not.toContain("tttt");
+  });
+});
+
+describe("Markdown pipe tables become Slack table blocks", () => {
+  const opts = { sourceLabel: "test" };
+  type TableBlock = { type: "table"; column_settings: Record<string, unknown>[]; rows: Record<string, unknown>[][] };
+  const tableMessage = (body: string) => {
+    const message = buildOutboundMessage({ qitemId: "q-table", summary: "Status table", body }, opts);
+    const tables = (message.blocks as { type?: string }[]).filter((b) => b.type === "table") as unknown as TableBlock[];
+    return { message, tables };
+  };
+
+  it("renders a GitHub-style pipe table as one table block, header first, and keeps the literal text as the fallback", () => {
+    const body = ["| Project | State |", "| --- | --- |", "| tDesign | open |", "| tBrowse | merged |"].join("\n");
+    const { message, tables } = tableMessage(body);
+    expect(tables).toHaveLength(1);
+    expect(tables[0]).toEqual({
+      type: "table",
+      column_settings: [{}, {}],
+      rows: [
+        [{ type: "raw_text", text: "Project" }, { type: "raw_text", text: "State" }],
+        [{ type: "raw_text", text: "tDesign" }, { type: "raw_text", text: "open" }],
+        [{ type: "raw_text", text: "tBrowse" }, { type: "raw_text", text: "merged" }],
+      ],
+    });
+    // The complete fallback still carries the table text for notifications and clients without blocks.
+    expect(message.text).toContain("| Project | State |");
+    expect(message.text).toContain("| tBrowse | merged |");
+    // No mrkdwn section repeats the pipe lines beside the table.
+    const sections = message.blocks.filter((b) => (b as { type?: string }).type === "section");
+    expect(JSON.stringify(sections)).not.toContain("| tDesign | open |");
+  });
+
+  it("takes column alignment from the delimiter row and wraps a column holding long text", () => {
+    const long = "a cell long enough to need wrapping in Slack because it passes forty characters";
+    const body = ["| Name | Status | Notes |", "|:---|:---:|---:|", `| alpha | ready | ${long} |`, "| beta | held | short |"].join("\n");
+    const { tables } = tableMessage(body);
+    expect(tables[0]!.column_settings).toEqual([{}, { align: "center" }, { align: "right", is_wrapped: true }]);
+  });
+
+  it("renders formatted cells as rich text and leaves plain cells as raw text", () => {
+    const body = ["| Item | Note |", "| --- | --- |", "| run `npm test` | see [docs](https://example.com/a) and **bold** |", "| plain | see http://insecure.example and <@U123> |"].join("\n");
+    const { tables } = tableMessage(body);
+    const rows = tables[0]!.rows;
+    expect(rows[1]![0]).toEqual({ type: "rich_text", elements: [{ type: "rich_text_section", elements: [
+      { type: "text", text: "run " }, { type: "text", text: "npm test", style: { code: true } },
+    ] }] });
+    expect(rows[1]![1]).toEqual({ type: "rich_text", elements: [{ type: "rich_text_section", elements: [
+      { type: "text", text: "see " }, { type: "link", url: "https://example.com/a", text: "docs" },
+      { type: "text", text: " and " }, { type: "text", text: "bold", style: { bold: true } },
+    ] }] });
+    // A non-https URL and a mention-like string stay plain raw text, never a link or a mention.
+    expect(rows[2]![1]).toEqual({ type: "raw_text", text: "see http://insecure.example and <@U123>" });
+  });
+
+  it("renders a cell holding an emoji shortcode as rich text, since raw_text cells do not decode shortcodes", () => {
+    const body = ["| Item | State |", "| --- | --- |", "| deploy | :white_check_mark: done |", "| plain | ready |"].join("\n");
+    const { tables } = tableMessage(body);
+    const rows = tables[0]!.rows;
+    expect(rows[1]![1]).toEqual({ type: "rich_text", elements: [{ type: "rich_text_section", elements: [
+      { type: "text", text: ":white_check_mark: done" },
+    ] }] });
+    expect(rows[2]![1]).toEqual({ type: "raw_text", text: "ready" });
+  });
+
+  it("keeps a pipe inside a code span or escaped with a backslash in one cell", () => {
+    const body = ["| Command | Result |", "| --- | --- |", "| `rig queue list \\| head` | ok |", "| `a | b` | x |", "| a \\| b | c |"].join("\n");
+    const { tables } = tableMessage(body);
+    expect(tables[0]!.rows).toHaveLength(4);
+    expect(tables[0]!.rows[1]![0]).toEqual({ type: "rich_text", elements: [{ type: "rich_text_section", elements: [
+      { type: "text", text: "rig queue list | head", style: { code: true } },
+    ] }] });
+    expect(tables[0]!.rows[2]![0]).toEqual({ type: "rich_text", elements: [{ type: "rich_text_section", elements: [
+      { type: "text", text: "a | b", style: { code: true } },
+    ] }] });
+    expect(tables[0]!.rows[3]![0]).toEqual({ type: "raw_text", text: "a | b" });
+  });
+
+  it("leaves lines that are not a well-formed table as ordinary text", () => {
+    // No delimiter row.
+    expect(tableMessage(["| not | a | table |", "| just | pipes | here |"].join("\n")).tables).toHaveLength(0);
+    // The delimiter row's column count differs from the header's.
+    expect(tableMessage(["| a | b |", "| --- | --- | --- |", "| c | d |"].join("\n")).tables).toHaveLength(0);
+    // Inside a fenced code block a pipe table stays code sample text.
+    expect(tableMessage(["```", "| a | b |", "| --- | --- |", "| c | d |", "```"].join("\n")).tables).toHaveLength(0);
+  });
+
+  it("leaves a table over Slack's limits (20 columns, 100 rows) as text instead of refusing the message", () => {
+    const row = (cells: string[]) => `| ${cells.join(" | ")} |`;
+    const columns = (n: number, fill: string) => Array.from({ length: n }, (_, i) => `${fill}${i}`);
+    const wide = [row(columns(21, "c")), row(Array.from({ length: 21 }, () => "---")), row(columns(21, "v"))].join("\n");
+    expect(tableMessage(wide).tables).toHaveLength(0);
+    const headers = ["| a | b |", "| --- | --- |"];
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => `| r${i} | v${i} |`);
+    // 100 rows including the header is the maximum Slack accepts; 101 falls back to text.
+    expect(tableMessage([...headers, ...rows(99)].join("\n")).tables).toHaveLength(1);
+    expect(tableMessage([...headers, ...rows(100)].join("\n")).tables).toHaveLength(0);
+  });
+
+  it("counts Slack's 10,000-character table budget across the whole message and falls back to text past it", () => {
+    const table = (label: string, n: number, width: number) =>
+      ["| key | value |", "| --- | --- |", ...Array.from({ length: n }, (_, i) => `| ${label}${i} | ${"x".repeat(width)} |`)].join("\n");
+    const first = table("k", 50, 160); // about 8,150 characters in its cells
+    const second = table("m", 20, 110); // about 2,250, more than the 10,000 budget has left
+    const blocks = buildBodyBlocks(`${first}\n\n${second}`) as { type: string }[];
+    expect(blocks.filter((b) => b.type === "table")).toHaveLength(1);
+    expect(blocks.some((b) => b.type === "section" && JSON.stringify(b).includes("m19"))).toBe(true);
+    // With room for both, both are tables.
+    const roomy = buildBodyBlocks(`${first}\n\n${table("m", 20, 40)}`) as { type: string }[];
+    expect(roomy.filter((b) => b.type === "table")).toHaveLength(2);
+  });
+
+  it("redacts secrets inside table cells like every other body text", () => {
+    const secret = "xoxb-EXAMPLE-000000000000-doNotUseFake";
+    const body = ["| Field | Value |", "| --- | --- |", `| token | ${secret} |`].join("\n");
+    const { message, tables } = tableMessage(body);
+    expect(tables).toHaveLength(1);
+    expect(JSON.stringify(message.blocks)).not.toContain(secret);
+    expect(JSON.stringify(tables[0])).toContain("[redacted-secret]");
+  });
+
+  it("keeps a list and a table in one body as their own blocks, in order, with empty cells preserved", () => {
+    const body = ["- first step", "- second step", "", "| Name | Note |", "| --- | --- |", "| alpha |  |"].join("\n");
+    const blocks = buildBodyBlocks(body) as { type: string }[];
+    expect(blocks.map((b) => b.type)).toEqual(["rich_text", "table"]);
+    expect((blocks[1] as unknown as TableBlock).rows[1]![1]).toEqual({ type: "raw_text", text: " " });
   });
 });
