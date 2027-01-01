@@ -15,6 +15,7 @@ import { parse as parseToml } from "smol-toml";
 import { shellWords } from "../adapters/shell-quote.js";
 import { scanRolloutTail, type CodexPermissionEnvelope } from "./codex-rebuild-permissions.js";
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
+import { isPathInsideRoot } from "./cwd-resolution.js";
 import { findNativeRecord } from "./native-session-history.js";
 
 /** How far back from a rollout's end the reader looks for the conversation's newest settings record. */
@@ -52,7 +53,9 @@ function canonicalRoot(root: string): string {
   try {
     return fs.realpathSync.native(resolved);
   } catch {
-    return resolved;
+    // A folder that isn't there: its nearest existing parent's real path, so it still compares with one that is.
+    const parent = nodePath.dirname(resolved);
+    return parent === resolved ? resolved : nodePath.join(canonicalRoot(parent), nodePath.basename(resolved));
   }
 }
 
@@ -262,14 +265,74 @@ export function findMissingCodexRoots(expectedRoots: readonly string[], restored
   return uniqueExpected.filter((root) => !restoredSet.has(canonicalRoot(root)));
 }
 
+/** What is at `path`, read the way Codex's Rust `is_dir`, `is_file` and `exists` read it: a path whose metadata can't be
+ *  read counts as absent. Codex runs as the same user, so it sees the same. */
+function pathKind(path: string): "dir" | "file" | "other" | "none" {
+  try {
+    const stat = fs.statSync(path);
+    return stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "other";
+  } catch {
+    return "none";
+  }
+}
+
+/** The existing folder a root's `.git` file names with `gitdir: <path>` (relative to the root), read as Codex 0.179.0 reads
+ *  it (codex-rs protocol/src/permissions.rs read_gitdir_pointer and resolve_gitdir_from_file :3096-3158): a `.git` file
+ *  that can't be read names none. */
+function codexGitdirTarget(root: string): string | undefined {
+  const dotGit = nodePath.join(root, ".git");
+  if (pathKind(dotGit) !== "file") return undefined;
+  let text: string;
+  try {
+    text = fs.readFileSync(dotGit, "utf8").trim();
+  } catch {
+    return undefined;
+  }
+  const colon = text.indexOf(":");
+  const gitdir = colon >= 0 && text.slice(0, colon).trim() === "gitdir" ? text.slice(colon + 1).trim() : "";
+  const target = gitdir ? nodePath.resolve(root, gitdir) : undefined;
+  return target && pathKind(target) !== "none" ? canonicalRoot(target) : undefined;
+}
+
+/**
+ * Whether `folder` is writable through one of these writable roots: inside one (canonical paths, whole path parts, so
+ * /a/bc isn't inside /a/b) and not in a folder Codex 0.179.0 keeps read-only there (codex-rs protocol/src/permissions.rs):
+ * - `.git`, here always, and `.agents` and `.aws` when they're folders, and `.codex` when it's a folder or the root is
+ *   the working folder (default_read_only_subpaths_for_writable_root :2799-2842);
+ * - the folder any root's `.git` file points to, inside every broader root, unless the list names it exactly (:1824-1875
+ *   collects them from every writable entry; :1994-2052 carves them out of broader roots).
+ */
+function codexRootsCover(roots: readonly string[], cwd: string): (folder: string) => boolean {
+  const cwdKey = canonicalRoot(cwd);
+  const bases = [...new Set(roots.map(canonicalRoot))];
+  const gitdirs = bases.map(codexGitdirTarget).filter((target): target is string => !!target && !bases.includes(target));
+  const readOnly = new Map<string, string[]>();
+  const readOnlyIn = (base: string): string[] => {
+    let paths = readOnly.get(base);
+    if (!paths) {
+      const named = [".git", ".agents", ".aws", ".codex"].filter((name) => name === ".git"
+        || (name === ".codex" && base === cwdKey) || pathKind(nodePath.join(base, name)) === "dir");
+      paths = [...named.map((name) => canonicalRoot(nodePath.join(base, name))),
+        ...gitdirs.filter((target) => isPathInsideRoot(target, base))];
+      readOnly.set(base, paths);
+    }
+    return paths;
+  };
+  return (folder) => {
+    const path = canonicalRoot(folder);
+    return bases.some((base) => isPathInsideRoot(path, base) && !readOnlyIn(base).some((inside) => isPathInsideRoot(path, inside)));
+  };
+}
+
 /**
  * The launch note for a resume on Codex 0.178.0 or later, which leaves out --add-dir: the folders OpenRig would have added
  * that Codex won't restore. `replacedBy` is a nonempty writable_roots list this launch sets, which replaces the saved
- * folders (Codex adds the working folder to it). A saved list is restored exactly as it is: Codex adds the working folder
- * only when there is no saved list (core config/mod.rs at rust-v0.178.0 uses a given list as supplied). So a saved list
- * without the working folder loses it, and an empty one leaves the seat no workspace folder at all (Codex 0.179.0 wrote
- * write access to its temporary folders only, and /status showed "custom permissions"). With no saved list Codex restores
- * the working folder alone.
+ * folders (Codex adds the working folder to it): the note names every folder the conversation saved or OpenRig expects
+ * that the list leaves out, and says to add them to that list, which a resume uses as given. A saved list is restored
+ * exactly as it is: Codex adds the working folder only when there is no saved list (core config/mod.rs at rust-v0.178.0
+ * uses a given list as supplied). So a saved list without the working folder loses it, and an empty one leaves the seat
+ * no workspace folder at all (Codex 0.179.0 wrote write access to its temporary folders only, and /status showed "custom
+ * permissions"). With no saved list Codex restores the working folder alone.
  */
 export function codexOmittedRootsWarning(opts: {
   codexVersion: string;
@@ -279,22 +342,35 @@ export function codexOmittedRootsWarning(opts: {
   saved: CodexThreadSavedRoots;
   replacedBy?: readonly string[];
 }): string | undefined {
+  const conversation = opts.threadId?.trim() ? `conversation ${opts.threadId.trim()}` : "the latest conversation (--last)";
+  const refused = `Codex ${opts.codexVersion} refuses --add-dir on resume, so OpenRig left it out`;
+  if (opts.replacedBy?.length) {
+    // The list replaces what the conversation saved, so a saved folder OpenRig doesn't expect is lost too (#4925: Codex
+    // 0.179.0 dropped all four saved extra folders, and a note from OpenRig's own list named three).
+    // A folder inside the working folder or a listed root is still writable, except where Codex keeps it read-only.
+    const known = opts.saved.state === "explicit" ? [...opts.expectedRoots, ...opts.saved.roots] : opts.expectedRoots;
+    const retained = [opts.cwd, ...opts.replacedBy];
+    const covered = codexRootsCover(retained, opts.cwd);
+    const lost = findMissingCodexRoots(known, retained).filter((folder) => !covered(folder));
+    const replaced = `${refused}. This seat's codex_permissions set writable_roots to ${JSON.stringify(opts.replacedBy)}, which replaces the folders ${conversation} saved`;
+    const keep = "To keep them on this same conversation, add them to writable_roots in this seat's codex_permissions (rig seat set-permissions --codex-permissions), then stop the seat with rig seat stop and launch it with rig launch (for a seat outside a pod, with --snapshot-id), which resumes this conversation with that list in place of the saved one.";
+    if (opts.saved.state === "unavailable") {
+      const cant = lost.length ? `can't write in ${lost.join(", ")}, and may not be able to write in other folders it saved`
+        : "may not be able to write in some of them";
+      return `${replaced}. OpenRig couldn't check which ones (${opts.saved.reason}), so the resumed seat ${cant}. ${keep}`;
+    }
+    if (lost.length === 0) return undefined;
+    return `${replaced}, so the resumed seat can't write in ${lost.join(", ")}. ${keep}`;
+  }
   const expected = findMissingCodexRoots(opts.expectedRoots, [opts.cwd]);
   // A saved list without the working folder, an empty one included, loses the working folder too. Only a seat that
   // expects writable folders is told so (full access writes anywhere and read-only writes nowhere; both are called with
   // no expected roots).
-  const cwdLost = opts.expectedRoots.length > 0 && !opts.replacedBy?.length && opts.saved.state === "explicit"
+  const cwdLost = opts.expectedRoots.length > 0 && opts.saved.state === "explicit"
     && findMissingCodexRoots([opts.cwd], opts.saved.roots).length > 0;
   if (expected.length === 0 && !cwdLost) return undefined;
-  const conversation = opts.threadId?.trim() ? `conversation ${opts.threadId.trim()}` : "the latest conversation (--last)";
-  const refused = `Codex ${opts.codexVersion} refuses --add-dir on resume, so OpenRig left it out`;
   const lead = `${refused}; Codex restores the folders ${conversation} saved instead.`;
   const fix = "Starting the seat fresh adds them again; resuming this conversation can't.";
-  if (opts.replacedBy?.length) {
-    const missing = findMissingCodexRoots(expected, opts.replacedBy);
-    if (missing.length === 0) return undefined;
-    return `${refused}. This seat's codex_permissions set writable_roots to ${JSON.stringify(opts.replacedBy)}, which replaces the folders ${conversation} saved, so the resumed seat can't write in ${missing.join(", ")}.`;
-  }
   if (opts.saved.state === "unavailable") {
     return `${lead} OpenRig couldn't check which ones (${opts.saved.reason}), so the resumed seat may not be able to write in ${expected.join(", ")}.`;
   }
