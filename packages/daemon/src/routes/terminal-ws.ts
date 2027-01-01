@@ -12,7 +12,7 @@ import {
   type TerminalSubscriber,
   type TerminalInputMessage,
 } from "../terminal/TerminalSessionBroker.js";
-import { OutputClock, TalkGate, TALK_WORDS, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { OutputClock, TalkGate, clearLine, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { thisMachineName } from "../domain/hosts/machine-name.js";
 import { readTerminalMode } from "../domain/terminal/terminal-mode.js";
@@ -281,8 +281,8 @@ export function registerTerminalWs(
                 // waits until the input is clear, never typed into it while it's cleared (its words wiped, its Enter submitting the rest).
                 const gate = talk;
                 const clearNow = () => gate.clear((keys) => target.input({ type: "keys", keys }, generation));
-                const cleared = await (seatLease ? seatLease(clearNow) : clearNow()).catch(() => false);
-                line = `${line} ${cleared ? TALK_WORDS.cleared : TALK_WORDS.notCleared}`;
+                const done = await (seatLease ? seatLease(clearNow) : clearNow()).catch(() => ({ cleared: false as const, left: "unread" as const, text: null }));
+                line = `${line} ${clearLine(done)}`;
               }
               if (sendTalk) sendTalk({ type: "talk", why: d.why, line, ...(d.quiet ? { quiet: true } : {}) });
               else if (!d.quiet) { try { subscriber?.send(`\r\n${line}\r\n`); } catch { /* disconnected */ } }

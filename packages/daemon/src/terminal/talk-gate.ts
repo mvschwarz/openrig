@@ -29,9 +29,17 @@ export const TALK_WORDS = Object.freeze({
   unread: "Talk couldn't read yet what's running in this terminal, so it didn't send that. Try again in a moment, or switch to Full terminal.",
   unchecked: "Talk couldn't check that line before it ran, so none of it was sent. Send it one key at a time, or switch to Full terminal.",
   // After a refusal at Enter (decision.clear): what was typed on that line was in the agent's input, where the next message would join it.
-  cleared: "That line is cleared from the agent's input.",
-  notCleared: "That line may still be in the agent's input, and the next message would be added to it. Clear it (Ctrl-U) before anything else is sent.",
+  cleared: (text: string) => `That line is cleared from the agent's input: "${quoteLine(text)}". If you meant it as a message, send it again from Full terminal.`,
+  notCleared: (text: string | null) => `That line may still be in the agent's input${text ? `: "${quoteLine(text)}"` : ""}, and the next message would be added to it. Clear it (Ctrl-U) before anything else is sent.`,
+  changed: (text: string | null) => `The agent's input holds something else now${text ? `: "${quoteLine(text)}"` : ""}, so Talk left it as it is. The next message would be added to it.`,
 });
+/** A line as the notice quotes it: one line, at most 120 characters. */
+const quoteLine = (text: string): string => { const one = text.replace(/\s*\n\s*/g, " / ").trim(); return one.length > 120 ? `${one.slice(0, 119)}…` : one; };
+/** What clear() did: cleared (the input read empty after it, with what was removed), or left as it is and why: the input couldn't be read
+ *  ("unread"), or it held something other than the refused line ("changed"). */
+export type TalkClear = { cleared: true; text: string } | { cleared: false; left: "unread" | "changed"; text: string | null };
+/** The sentence a clear adds to its refusal. */
+export const clearLine = (c: TalkClear): string => c.cleared ? TALK_WORDS.cleared(c.text) : c.left === "changed" ? TALK_WORDS.changed(c.text) : TALK_WORDS.notCleared(c.text);
 /** The line a refusal shows in the viewer's terminal. */
 export const talkLine = (d: { why: TalkWhy; key?: string }, machine: string): string =>
   d.why === "bang" ? TALK_WORDS.bang(machine) : d.why === "leave" ? TALK_WORDS.leave(d.key ?? "that key") : TALK_WORDS[d.why];
@@ -145,6 +153,10 @@ export class TalkGate {
   private line: string | null = "";
   /** A refused "!" is holding the rest of this line. */
   private held = false;
+  /** The line the last refusal at Enter judged, as it was typed or read (null when it couldn't be known), and whether it was read from the
+   *  agent's input (so it's there whatever this viewer typed: a reconnect, history, another viewer). clear() removes only that line. */
+  private refused: string | null = null;
+  private refusedFromInput = false;
   /** This socket saw an agent in front of the pane: a shell there later means the agent quit (else it's a plain terminal). */
   private sawAgent = false;
   /** When this viewer's last Ctrl-C passed. */
@@ -199,6 +211,7 @@ export class TalkGate {
   /** rebuilt: the line is this composer as read with what this frame typed put where it lands, so it's the line that submits; the
    *  composer as it was before the frame isn't checked again over it. Shell mode is still read from the screen. */
   private async enter(line: string | null, rebuilt = false): Promise<TalkDecision> {
+    this.refused = line; this.refusedFromInput = false;
     if (line !== null && line.startsWith("!")) return { ok: false, why: "bang" };
     const typed = line === null ? null : leaveCommand(line);
     if (typed) return { ok: false, why: "leave", key: typed };
@@ -206,11 +219,12 @@ export class TalkGate {
     // Shell mode as either harness draws it: Claude Code's "!" in its box, Codex's "!" prompt row and its "Shell mode" label (a "!" put at
     // the start of a line with Ctrl-A or Home switches Codex into it, and its composer reader can't read that row).
     const screen = await this.screen();
-    if (screen && composerShellMode(screen)) return { ok: false, why: "bang" };
+    if (screen && composerShellMode(screen)) { this.refused = (await this.composerRead())?.text.trim() ?? null; this.refusedFromInput = true; return { ok: false, why: "bang" }; }
     // A rebuilt line was checked above, and it's what submits ("/exit", Home, "Explain " submits "Explain /exit": CodeRabbit on #5770).
     if (rebuilt) return { ok: true };
     // The composer as Core's reader sees it, else its prompt row as the screen shows it (history, the slash menu open).
     const shown = (await this.composer()) ?? promptRowText(screen);
+    this.refused = shown; this.refusedFromInput = true;
     // What the agent will run, whichever harness: Codex runs any submitted line starting with "!" and draws it plainly ("› !cmd"), and a
     // "!" can reach the line's start without starting what this viewer typed (history, Home then "!", another viewer's edits).
     if (shown !== null && shown.trimStart().startsWith("!")) return { ok: false, why: "bang" };
@@ -219,8 +233,8 @@ export class TalkGate {
     return { ok: true };
   }
 
-  /** A "!" where this viewer's line is unknown: it starts a line when the composer shows nothing typed. Unreadable: let it pass (Enter
-   *  is still checked against the screen). */
+  /** A "!" where this viewer's line is unknown: it starts a line when the composer (else its prompt row) shows nothing typed. Neither
+   *  readable: taken as starting it, so the "!" is held back. */
   private async startsLine(line: string | null): Promise<boolean> {
     if (line === "") return true;
     if (line !== null) return false;
@@ -231,29 +245,42 @@ export class TalkGate {
   }
 
   /**
-   * Empty the agent's input after a refusal at Enter (decision.clear). Each round: End then Ctrl-U (Ctrl-U deletes only to the cursor's left,
-   * so a cursor moved back would keep the line's tail), and where the input still isn't empty, Backspace: it joins the draft's line before
-   * (a draft of several lines) or leaves an empty shell mode. Until the composer reads empty and out of shell mode, at most four rounds.
-   * true once it's seen empty; false when it couldn't be (the caller says so; unreadable counts as not empty). send: the keys to the pane,
-   * past Talk. settleMs: the pane's redraw after each send.
+   * After a refusal at Enter (decision.clear): remove the refused line from the agent's input, and only that line. The input is read first,
+   * whole, with Core's composer reader (a prompt row alone isn't the whole input): unreadable, nothing is sent ("unread"); holding anything
+   * but the refused line (another viewer's newer draft, text typed outside Talk), it's left as it is ("changed"). Holding exactly it: each
+   * round End then Ctrl-U (Ctrl-U deletes only to the cursor's left), then Backspace where it isn't empty yet (it joins a draft's line before,
+   * or leaves an empty shell mode), at most four rounds. Cleared only when the reader then reads it empty and the screen shows no shell
+   * mode; otherwise it isn't said as cleared. send: the keys to the pane, past Talk. settleMs: the pane's redraw after each send.
    */
-  async clear(send: (keys: string[]) => Promise<void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<boolean> {
+  async clear(send: (keys: string[]) => Promise<void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<TalkClear> {
+    const refused = this.refused?.trim() ?? null;
+    this.refused = null; this.refusedFromInput = false; this.held = false;
     const settle = () => (settleMs > 0 ? new Promise<void>((r) => setTimeout(r, settleMs)) : Promise.resolve());
     const empty = async (): Promise<boolean> => {
       const screen = await this.screen();
-      if (screen && composerShellMode(screen)) return false;
-      const shown = (await this.composer()) ?? promptRowText(screen);
-      return shown !== null && shown.trim() === "";
+      if (!screen || composerShellMode(screen)) return false;
+      const r = await this.composerRead();
+      return r !== null && r.text.trim() === "";
     };
+    const before = await this.composerRead();
+    if (before === null) { this.line = null; return { cleared: false, left: "unread", text: refused }; }
+    const now = before.text.trim();
+    if (now === "") {
+      // Already empty (another viewer cleared it, or it never stayed): nothing of the refused line is left, if the screen agrees.
+      if (await empty()) { this.line = ""; return { cleared: true, text: refused ?? "" }; }
+      this.line = null; return { cleared: false, left: "unread", text: refused };
+    }
+    if (refused === null || now !== refused) { this.line = null; return { cleared: false, left: "changed", text: now }; }
     for (let round = 0; round < 4; round++) {
       await send(["C-e", "C-u"]); await settle();
-      if (await empty()) { this.line = ""; this.held = false; return true; }
+      if (await empty()) { this.line = ""; return { cleared: true, text: refused }; }
       await send(["BSpace"]); await settle();
-      if (await empty()) { this.line = ""; this.held = false; return true; }
+      if (await empty()) { this.line = ""; return { cleared: true, text: refused }; }
     }
-    this.line = null; this.held = false;
-    return false;
+    this.line = null;
+    return { cleared: false, left: "unread", text: refused };
   }
+
 
 
   /** The next Ctrl-C would quit the agent: the screen says so, or one passed under a second ago at an idle prompt (an empty composer, no
@@ -366,7 +393,7 @@ export class TalkGate {
       if (isEnter(t)) {
         // The same frame made the line unknown (history, Home, Ctrl-A...): the screen Enter would read is from before this frame, so the
         // line it submits can't be checked. One key per frame (as Studio sends them) reads the screen after the move instead.
-        if (line === null && unknownHere) return { ok: false, why: "unchecked", ...(residue ? { clear: true as const } : {}) };
+        if (line === null && unknownHere) { this.refused = null; this.refusedFromInput = false; return { ok: false, why: "unchecked", ...(residue ? { clear: true as const } : {}) }; }
         let submits = line, rebuilt = false;
         if (line === null && tail !== "") {
           // The composer before this frame, with what this frame typed put where it lands: at the cursor when the reader says where that is
@@ -381,7 +408,8 @@ export class TalkGate {
         }
         const d = await this.enter(submits, rebuilt);
         tail = ""; clearedHere = false;
-        if (!d.ok) return residue ? { ...d, clear: true } : d;
+        // Earlier frames' typing, or a line read from the agent's input itself (a reconnect, history, another viewer): it's in the input.
+        if (!d.ok) return residue || this.refusedFromInput ? { ...d, clear: true } : d;
         // Claude Code's line continuation: a "\" before Enter adds a line to the same message instead of sending it.
         line = line !== null && line.endsWith("\\") ? `${line.slice(0, -1)}\n` : "";
         continue;

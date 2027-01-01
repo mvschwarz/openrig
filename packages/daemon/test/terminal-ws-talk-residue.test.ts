@@ -84,18 +84,20 @@ describe("Talk leaves nothing of a refused line in the agent's input", () => {
     } finally { ws.close(); }
   });
 
-  it("/exit typed key by key reaches the input (only its Enter would leave): refused at Enter, the line is cleared and the viewer told", async () => {
-    box = ""; submitted.length = 0;
+  it("/exit typed key by key reaches the input (only its Enter would leave): refused at Enter; where the input can't be read it isn't cleared blind, and the viewer is told it may still be there, with the line", async () => {
+    box = ""; submitted.length = 0; leases.length = 0;
     const { ws, frames } = await open();
     try {
       for (const k of ["/", "e", "x", "i", "t", "Enter"]) ws.send(JSON.stringify({ type: "keys", keys: [k] }));
       await vi.waitFor(() => expect(frames.some((f) => f.type === "talk" && f.why === "leave")).toBe(true), { timeout: 2000 });
-      await vi.waitFor(() => expect(box).toBe(""), { timeout: 2000 });
-      expect(String(frames.find((f) => f.type === "talk" && f.why === "leave")?.line)).toContain("cleared");
-      // Under the seat's delivery lease: a delivery that arrives meanwhile waits until the input is clear, never typed into the clearing.
+      const line = String(frames.find((f) => f.type === "talk" && f.why === "leave")?.line);
+      // This stand-in has no composer reader (as Codex's often can't say): nothing is sent over the input, and nothing is claimed.
+      expect(line).toContain("may still be in the agent's input: \"/exit\"");
+      expect(line).not.toContain("is cleared");
+      expect(box).toBe("/exit");
+      // The look ran under the seat's delivery lease: a delivery arriving meanwhile waits for it.
       expect(leases).toContain("node:seat-op");
-      deliver("From: operator-human@kernel\nQA hello");
-      expect(submitted).toEqual(["From: operator-human@kernel\nQA hello"]);
     } finally { ws.close(); }
   });
+
 });
