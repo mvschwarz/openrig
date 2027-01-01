@@ -86,9 +86,9 @@ describe("wake records: inline review controls", () => {
   it("the bridge's settlement finds the deposit through an outbox index, not a scan", () => {
     db = cloneAllMigrationsTestDb();
     const plan = db.prepare(
-      `EXPLAIN QUERY PLAN UPDATE wake_attempts SET fact = ? WHERE outbox_id = ? AND fact = 'queued-not-started'
-         AND route = 'hook-bridge' AND decided_at <= ?`,
-    ).all("not-delivered", "o-1", at(0).toISOString()) as Array<{ detail: string }>;
+      `EXPLAIN QUERY PLAN SELECT attempt_id, decided_at FROM wake_attempts WHERE outbox_id = ? AND fact = 'queued-not-started'
+         AND route = 'hook-bridge'`,
+    ).all("o-1") as Array<{ detail: string }>;
     expect(plan.map((row) => row.detail).join(" ")).toContain("idx_wake_attempts_outbox");
   });
 
@@ -128,7 +128,8 @@ describe("wake records: inline review controls", () => {
   });
 
   it("an entry reopened after its end and deposited again reads its own later end, not the earlier one (F1)", async () => {
-    for (const deferWrites of [false, true]) {
+    // The second decision lands after the first end at a later millisecond, and in the same millisecond (R1-C-F1).
+    for (const [deferWrites, secondAt] of [[false, 6], [true, 6], [false, 5], [true, 5]] as const) {
       db = cloneAllMigrationsTestDb();
       let clock = 0;
       const attempts = new WakeAttemptsStore(db, { deferWrites });
@@ -140,7 +141,7 @@ describe("wake records: inline review controls", () => {
       clock = 5;
       gate.bridgeEnded({ outboxId: "o-1", kind: "typed" });
       await eventTurn();
-      clock = 6;
+      clock = secondAt;
       const second = gate.consider({ ...ask, explicit: true }).attemptId;
       gate.complete(second, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
       const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
@@ -148,8 +149,25 @@ describe("wake records: inline review controls", () => {
       clock = 8;
       gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
       await eventTurn();
-      expect(db.prepare("SELECT fact FROM wake_attempts ORDER BY rowid").all(), `deferWrites=${deferWrites}`)
+      expect(db.prepare("SELECT fact FROM wake_attempts ORDER BY rowid").all(), `deferWrites=${deferWrites} secondAt=${secondAt}`)
         .toEqual([{ fact: "unknown" }, { fact: "accepted" }]);
+      db.close();
+    }
+  });
+
+  it("a deposit and its own bridge end in the same millisecond settle, whichever receipt lands first (R1-C-F1)", async () => {
+    for (const [deferWrites, receiptFirst] of [[false, true], [true, true], [false, false], [true, false]] as const) {
+      db = cloneAllMigrationsTestDb();
+      const attempts = new WakeAttemptsStore(db, { deferWrites });
+      const gate = gateFor(() => seat("g1"), attempts, () => at(3));
+      const deposit = gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" }).attemptId;
+      const receipt = () => gate.complete(deposit, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      if (receiptFirst) receipt();
+      gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+      if (!receiptFirst) receipt();
+      await eventTurn();
+      expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(deposit), `deferWrites=${deferWrites} receiptFirst=${receiptFirst}`)
+        .toEqual({ fact: "accepted" });
       db.close();
     }
   });
