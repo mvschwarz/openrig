@@ -1135,6 +1135,54 @@ describe("connected seats' execution metadata", () => {
       unread: () => { unread = true; }, stop: () => { stopped = true; }, refresh: () => store.refreshRuntimes(bindings, store.list().find(i => i.id === inst.id)!) };
   }
   const shownHold = (until = Date.now() + 60_000): ProviderHoldShown => ({ kind: "usage_limit", until: new Date(until).toISOString(), since: new Date(Date.now() - 1000).toISOString(), resetStated: true });
+  it("omits an unread usage limit beneath a recognized prompt on the actual identities refresh", async () => {
+    const w = await prepared(() => null);
+    try {
+      account.holdsAck = "echo";
+      w.set({ activity: "unknown", decidedBy: null, usageLimit: null,
+        needsInput: { count: 1, reason: "permission_prompt" } });
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      expect(await w.refresh()).toBe("sent");
+      const sent = account.runtimeOnly.at(-1)! as any;
+      expect(sent).not.toHaveProperty("seatStates");
+      expect(sent.providerHolds.seats).toEqual({ "dev-a@lab": null });
+      expect(sent.runtimes).toEqual({ "dev-a@lab": "codex" });
+    } finally { w.clock.mockRestore(); }
+  });
+  it.each([403, 429])("keeps a runtime-only refusal's hour across a readable status change (%i)", async status => {
+    const w = await prepared();
+    try {
+      w.set({ activity: "unknown", usageLimit: null, needsInputEvidence: null });
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      account.runtimesAnswer = { status, body: { error: "runtime_denied" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "runtime_denied" });
+      expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      const count = account.runtimeOnly.length;
+      w.set({ activity: "working", needsInputEvidence: { rung: "self-report", observedAt: new Date(Date.now()).toISOString() } });
+      const outcomes = [await w.refresh().catch((error: { code: string }) => error.code)];
+      w.advance(15_000);
+      outcomes.push(await w.refresh().catch((error: { code: string }) => error.code));
+      expect({ outcomes, calls: account.runtimeOnly.length - count }).toEqual({ outcomes: ["unchanged", "unchanged"], calls: 0 });
+      w.advance(3_600_000 - 15_000); account.runtimesAnswer = null;
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly).toHaveLength(count + 1);
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+    } finally { w.clock.mockRestore(); }
+  });
+  it("a runtime-only refusal still permits genuinely changed runtimes with newly readable status", async () => {
+    const w = await prepared();
+    try {
+      w.set({ activity: "unknown", usageLimit: null, needsInputEvidence: null });
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      account.runtimesAnswer = { status: 403, body: { error: "runtime_denied" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "runtime_denied" });
+      w.set({ activity: "working", needsInputEvidence: { rung: "self-report", observedAt: new Date(Date.now()).toISOString() } });
+      db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(w.nodeId); account.runtimesAnswer = null;
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly.at(-1)).toMatchObject({ runtimes: { "dev-a@lab": "pi" } });
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+    } finally { w.clock.mockRestore(); }
+  });
   it("composed refresh carries provider holds and observed seat state in one metadata-only call", async () => {
     let hold: ProviderHoldShown | null = null;
     const w = await prepared(() => hold);

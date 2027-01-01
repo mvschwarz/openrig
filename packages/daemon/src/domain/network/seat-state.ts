@@ -25,6 +25,8 @@ export function connectedSeatFacts(observation: ConnectedSeatObservation, now: D
   if (observation.stopped) return facts;
   const state = observation.activity;
   if (!state) return null;
+  // A recognized prompt can coexist with an unread restored limit. It cannot turn unknown activity into a limit clear.
+  if (state.activity === "unknown" && !state.usageLimit) return null;
   facts.activity = deriveDisplayActivity(state.activity, state.needsInput);
   if (state.usageLimit) {
     const observedAt = timestamp(state.usageLimit.observedAt), resetsAt = timestamp(state.usageLimit.resetsAt);

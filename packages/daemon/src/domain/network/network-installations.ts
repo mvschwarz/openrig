@@ -1353,7 +1353,9 @@ export class NetworkInstallationStore {
       const stateText = JSON.stringify(Object.fromEntries(Object.entries(reports).map(([local, { observedAt: _at, ...facts }]) => [local, facts])));
       const cached = runtimesSent.get(current.id), last = cached?.account === current.installationId ? cached : undefined;
       const now = Date.now(), text = JSON.stringify(this.runtimesFor(listed));
-      const waiting = !!last && (last.unsupported || (last.runtimes === text && last.seatStates === stateText)) && (last.retryAt ?? 0) > now;
+      // Every send carries runtimes: a status change cannot bypass a refusal of the same runtimes.
+      const waiting = !!last && (last.unsupported || (last.runtimes === text && (last.refused === true || last.seatStates === stateText)))
+        && (last.retryAt ?? 0) > now;
       const retry = last?.retryAt !== undefined && last.retryAt <= now;
       const due = stateText !== "{}" && !waiting && (last?.seatStatesUnsupportedUntil ?? 0) <= now
         && (!last || last.seatStates !== stateText || retry || now - (last.seatStatesAt ?? 0) >= SEAT_STATE_REFRESH_MS);

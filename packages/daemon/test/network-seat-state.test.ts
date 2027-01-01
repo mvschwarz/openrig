@@ -59,4 +59,9 @@ describe("the network's bounded projection of canonical execution state", () => 
   it("does not turn an unread typed limit into an explicit clear", () => {
     expect(facts(state({ usageLimit: { rung: "lifecycle-hooks", observedAt: "unread", resetsAt: null } }))).toBeNull();
   });
+  it.each(["selection_prompt", "permission_prompt", "hook_trust_gate"] as const)(
+    "omits an unread usage limit beneath a recognized %s instead of clearing it", reason => {
+      expect(facts(state({ activity: "unknown", decidedBy: null, usageLimit: null,
+        needsInput: { count: 1, reason }, needsInputEvidence: { rung: "needs-input-chrome", observedAt: now.toISOString() } }))).toBeNull();
+    });
 });
