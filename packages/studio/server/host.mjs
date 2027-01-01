@@ -4204,8 +4204,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // it runs, 'forwarded' through /team/, else null).
         const st = await herdrStatus();
         const desktop = ownComputer(req) && st?.running === true;
+        // team: this host carries /team/ (Herdr's session through ttyd) and hasn't turned the Terminal app off, so "Herdr in Studio" can open it there for
+        // any admitted viewer (the page also checks its place serves /team/).
         return json(res, 200, { herdr: desktop ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, installed: st ? st.installed : null, running: st?.running === true,
-          ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
+          ...(appListed(cfg, "herdr") === true ? { app: true } : {}), ...(herdrForwarded(cfg) && appListed(cfg, "terminal") !== false ? { team: true } : {}) });
       }
       // This machine's agent terminals: Talk (the default: a person talks to the agent) or Full terminal (Core's talk-gate.ts). One setting
       // for everyone admitted, inside the room; anyone admitted may change it where this Studio makes changes, and Core records who.
@@ -4231,15 +4233,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
       if (p === "/api/studio/terminal/open-all" && req.method === "POST") {
-        if (!(await herdrDesktop(req))) return json(res, 409, { ok: false, kind: "herdr_down", why: "Herdr isn't running on this computer." });   // the page names the machine
+        let one = null, seat = null, inStudio = false;
+        try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; seat = b && typeof b.seat === "string" ? b.seat : null; inStudio = b?.inStudio === true; } catch { one = null; }
+        // inStudio (the Terminal app, opened by "Herdr in Studio"): Herdr's shared session, the one /team/ shows, for any admitted viewer
+        // wherever this host carries /team/. One rig or one agent, never every rig. While Herdr isn't answering yet (the Terminal app's
+        // attach starts it), herdr_down, and the app asks again.
+        if (inStudio) {
+          if (!herdrForwarded(cfg) || one === null) return json(res, 400, { ok: false, why: "Herdr in Studio opens one rig or one agent." });
+          if ((await herdrStatus())?.running !== true) return json(res, 409, { ok: false, kind: "herdr_down", why: "Herdr isn't running on this computer." });
+        } else if (!(await herdrDesktop(req))) return json(res, 409, { ok: false, kind: "herdr_down", why: "Herdr isn't running on this computer." });   // the page names the machine
         // reuseLive (Core 0.7.21's open-all option): a second click reuses each rig's live Herdr view instead of adding another copy of every
         // rig and another tmux client on every agent.
         // { rig: <name> } opens that one rig (Everything's group action): its id from Core's own rig list, then Core's open of the
         // view rig:<id> (the canonical route the rig alias delegates to). The name is checked here and never passed through raw.
         // { rig, seat } (an agent's own button) is that agent alone: Core focuses its pane wherever the rig's Herdr spaces already show it,
         // else opens just that agent in a space of its own, never its whole rig (alone).
-        let one = null, seat = null;
-        try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; seat = b && typeof b.seat === "string" ? b.seat : null; } catch { one = null; }
         if (one !== null) {
           if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(one)) return json(res, 400, { ok: false, why: "That isn't a rig on this machine." });
           const ps = await daemon("/api/ps");

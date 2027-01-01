@@ -24,6 +24,8 @@ export const OWORDS = Object.freeze({
   label: "Open in", aria: (/** @type {string} */ agent) => `Open ${agent} in…`,
   terminal: "Terminal", terminalHint: "Here, in Studio",
   herdr: (/** @type {string} */ computer) => `Herdr on ${computer}`, herdrHint: (/** @type {string} */ agent) => `Your Herdr app, with ${agent} in its own space`,
+  // Herdr's shared session in Studio's Terminal app, for anyone admitted, where this Studio carries it.
+  herdrStudio: "Herdr in Studio", herdrStudioHint: (/** @type {string} */ agent) => `Herdr here, in the Terminal app, with ${agent} in its own space`,
   // What an agent's Herdr open did (Core: focused where it was open, else opened alone; not running: nothing to show).
   focused: (/** @type {string} */ agent, /** @type {string} */ w) => `${agent} was already open in Herdr on ${w}. It's in front now.`,
   opened: (/** @type {string} */ agent, /** @type {string} */ w) => `Opened ${agent} in Herdr on ${w}, in its own space.`,
@@ -346,14 +348,15 @@ export function herdrWhere(ctx) {
   if (k && Date.now() - k.at < HERDR_KEEP_MS) return k.p;
   const p = (async () => {
     const h = await ctx.api("/api/studio/terminal/herdr").catch(() => null);
-    if (!h || h.ok === false) { herdrKept.delete(ctx); return { at: null, app: false, show: false }; }
+    if (!h || h.ok === false) { herdrKept.delete(ctx); return { at: null, app: false, show: false, inStudio: false }; }
     // show: "Open in Herdr" appears only when the real Herdr is installed AND running on this machine and the real Herdr opens from
     // this browser (the owner's own computer, or /team/), every button alike. It never goes to Studio's app; a Studio Herdr app isn't
     // needed (current Studio Apps ship none: the Terminal app took its place), so app is reported but never decides.
     const app = h.app === true, running = h.running === true;
-    const at = h.herdr === "desktop" ? "desktop"
-      : h.herdr === "forwarded" && (await ctx.api("/api/studio/place").catch(() => null))?.team === "/team/" ? "forwarded" : null;
-    return { at, app, show: running && at !== null };
+    // inStudio: Herdr's shared session opens in Studio's Terminal app (the host carries /team/ and lists the app, and this place serves it).
+    const team = h.herdr === "forwarded" || h.team === true ? (await ctx.api("/api/studio/place").catch(() => null))?.team === "/team/" : false;
+    const at = h.herdr === "desktop" ? "desktop" : h.herdr === "forwarded" && team ? "forwarded" : null;
+    return { at, app, show: running && at !== null, inStudio: h.team === true && team };
   })();
   herdrKept.set(ctx, { at: Date.now(), p });
   return p;
@@ -362,11 +365,14 @@ export function herdrWhere(ctx) {
  * An agent's one "Open in" menu: Terminal (here, in Studio) and, where the real Herdr runs on this computer, Herdr on <computer> (that
  * agent alone: focused where Herdr already shows it, else in a space of its own; never its pod or rig). Shown only when there's more than
  * one place to open, so without Herdr the page keeps its Terminal tab and no menu. `here`: the Terminal tab itself.
- * @param {any} a @param {any} ctx @param {{ where: string, here?: boolean, busy?: boolean, said?: string, go: () => void }} o
+ * desktop: Herdr on <computer> (this desktop's Herdr app); studio: Herdr in Studio's link (herdrStudioHref), or null.
+ * @param {any} a @param {any} ctx @param {{ where: string, here?: boolean, busy?: boolean, said?: string, go: () => void, desktop?: boolean, studio?: string | null }} o
  */
-export function openInTpl(a, ctx, { where, here = false, busy = false, said = "", go }) {
+export function openInTpl(a, ctx, { where, here = false, busy = false, said = "", go, desktop = true, studio = null }) {
   const name = String(a?.name || a?.id || ""), aria = OWORDS.aria(name);
-  return html`<or-menu label=${aria}><details class="or-menu" data-open-in><summary class="or-btn small" aria-label=${aria}>${OWORDS.label} ▾</summary><div class="or-menu-panel" role="menu" aria-label=${aria}><a role="menuitem" href=${ctx.href({ agent: a.id, tab: "term" })} aria-current=${here ? "page" : nothing} data-open-terminal>${OWORDS.terminal}<small>${OWORDS.terminalHint}</small></a><button role="menuitem" type="button" data-open-herdr aria-disabled=${busy ? "true" : nothing} @click=${() => { if (!busy) go(); }}>${OWORDS.herdr(where)}<small>${OWORDS.herdrHint(name)}</small></button></div></details></or-menu>${
+  const desk = desktop ? html`<button role="menuitem" type="button" data-open-herdr aria-disabled=${busy ? "true" : nothing} @click=${() => { if (!busy) go(); }}>${OWORDS.herdr(where)}<small>${OWORDS.herdrHint(name)}</small></button>` : nothing;
+  const inStudio = studio ? html`<a role="menuitem" href=${studio} data-open-herdr-studio>${OWORDS.herdrStudio}<small>${OWORDS.herdrStudioHint(name)}</small></a>` : nothing;
+  return html`<or-menu label=${aria}><details class="or-menu" data-open-in><summary class="or-btn small" aria-label=${aria}>${OWORDS.label} ▾</summary><div class="or-menu-panel" role="menu" aria-label=${aria}><a role="menuitem" href=${ctx.href({ agent: a.id, tab: "term" })} aria-current=${here ? "page" : nothing} data-open-terminal>${OWORDS.terminal}<small>${OWORDS.terminalHint}</small></a>${desk}${inStudio}</div></details></or-menu>${
     said ? html`<span class="v2a-said" role="status">${said}</span>` : nothing}`;
 }
 /** What an agent's Herdr open did, in one line. @param {any} r Studio's answer @param {string} name @param {string} where @param {{ down: (w: string) => string, failed: (why: unknown) => string }} HW */
@@ -374,6 +380,8 @@ export const openInSaid = (r, name, where, HW) => !r?.ok ? (r?.kind === "herdr_d
   : r.focused === true ? OWORDS.focused(name, where) : r.opened > 0 ? OWORDS.opened(name, where) : OWORDS.notRunning(name);
 /** The body an agent's Herdr open sends: its rig and its seat (the page's agent id is its seat's session name). null without a rig. @param {any} a */
 export const herdrOpenBody = (a) => { const rig = a?.about?.rigName || a?.rig || ""; return rig && a?.id ? { rig, seat: String(a.id) } : null; };
+/** Where "Herdr in Studio" goes: the Terminal app's Herdr, asked to open that rig or that agent (its #herdr&rig=…&seat=…). @param {{ rig: string, seat?: string }} b */
+export const herdrStudioHref = (b) => `/apps/terminal#herdr&rig=${encodeURIComponent(b.rig)}${b.seat ? `&seat=${encodeURIComponent(b.seat)}` : ""}`;
 
 /** The header's Pop out and "Open in" actions, into el. The Herdr failure words come from index.mjs. `here`: the page is on its Terminal
  *  tab, so the menu's Terminal is the current place. @param {HTMLElement | null} el */
@@ -383,13 +391,15 @@ export async function headActions(el, /** @type {any} */ a, /** @type {any} */ c
   render(pop, el);
   const body = herdrOpenBody(a);
   if (!body || !a?.capabilities?.terminal) return;
-  const { at, show } = await herdrWhere(ctx); if (signal.aborted) return;
+  const { at, show, inStudio } = await herdrWhere(ctx); if (signal.aborted) return;
   const where = ctx.workspace || "this computer";
-  // Only when the real Herdr runs here, its app is here and Herdr opens from this browser (herdrWhere's show), and only on the owner's own
-  // computer: Core's open adds a space and focuses a pane, which a link through /team/ can't. Never Studio's app.
-  if (!show || at !== "desktop") return;
+  // Herdr on <computer>: only when the real Herdr runs here and Herdr opens from this browser (herdrWhere's show), and only on the owner's
+  // own computer: Core's open adds a space and focuses a pane on that desktop. Never Studio's app.
+  // Herdr in Studio: wherever this Studio carries Herdr's session to its Terminal app, for anyone admitted; the app opens the agent there.
+  const desktop = show && at === "desktop", studio = inStudio ? herdrStudioHref(body) : null;
+  if (!desktop && !studio) return;
   let busy = false, said = "";
-  const draw = () => render(html`${pop}${openInTpl(a, ctx, { where, here, busy, said, go })}`, el);
+  const draw = () => render(html`${pop}${openInTpl(a, ctx, { where, here, busy, said, go, desktop, studio })}`, el);
   async function go() {
     busy = true; said = ""; draw();
     const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body }).catch(() => null);

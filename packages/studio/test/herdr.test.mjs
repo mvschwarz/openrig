@@ -298,3 +298,35 @@ test("terminalLayout matches leaves to the page's panes by order, so two panes w
   assert.deepEqual([out.pages[0].root.first.seat, out.pages[0].root.second.seat], ["a@team", "b@team"]);
   assert.deepEqual(out.absent, [{ seat: "c@team", why: "pane_unconfirmed" }]);
 });
+
+// Herdr in Studio: the Terminal app opens a rig or an agent in Herdr's shared session (the one /team/ shows), for any admitted viewer
+// wherever this host carries /team/, not only a browser on this computer. One rig or agent, never every rig; Herdr not answering yet is
+// herdr_down, which the app asks again on.
+test("Herdr in Studio: { rig, seat, inStudio } opens in the shared session for a viewer on another computer; never every rig; herdr_down until Herdr answers", async (t) => {
+  const w = await desk(t, { strict: true, extra: { sdkRuntime: "http://127.0.0.1:9" } });
+  const away = { "x-forwarded-for": "100.64.0.9" };
+  assert.equal((await (await fetch(`http://127.0.0.1:${w.cfg.port}/api/studio/terminal/herdr`, { headers: away })).json()).team, true, "the host carries /team/");
+  const r = await w.open(away, JSON.stringify({ rig: "research", seat: "a@research", inStudio: true }));
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, opened: 3, absent: 1, focused: true });
+  assert.deepEqual(JSON.parse(w.seen.find((x) => x.url === "/api/terminal/open").body), { provider: "herdr", view: "rig:rig-02", reuseLive: true, focusSeat: "a@research", alone: true });
+  assert.equal((await w.open(away, JSON.stringify({ rig: "research" }))).status, 409, "without inStudio, another computer still can't open on this desktop");
+  for (const bad of [{ inStudio: true }, { seat: "a@research", inStudio: true }]) assert.equal((await w.open(away, JSON.stringify(bad))).status, 400, JSON.stringify(bad));
+  assert.ok(!w.seen.some((x) => x.url === "/api/terminal/open-all"), "never every rig");
+  const starting = await desk(t, { herdr: { available: true, alive: false }, extra: { sdkRuntime: "http://127.0.0.1:9" } });
+  const down = await starting.open(away, JSON.stringify({ rig: "team", inStudio: true }));
+  assert.equal(down.status, 409); assert.equal(down.body.kind, "herdr_down");
+  assert.ok(!starting.seen.some((x) => x.url === "/api/terminal/open"), "Core isn't asked to open before Herdr answers");
+  // A host that can't carry /team/ (no direct apps runtime): refused, and it doesn't say team.
+  const none = await desk(t);
+  assert.equal((await none.open(away, JSON.stringify({ rig: "team", inStudio: true }))).status, 400);
+  assert.equal((await (await fetch(`http://127.0.0.1:${none.cfg.port}/api/studio/terminal/herdr`)).json()).team, undefined);
+});
+
+test("Herdr in Studio isn't offered where this Studio turned the Terminal app off", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-term-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "studio.json"), JSON.stringify({ apps: ["files"] }));
+  const off = await desk(t, { extra: { sdkRuntime: "http://127.0.0.1:9", studioDir: dir } });
+  assert.equal((await (await fetch(`http://127.0.0.1:${off.cfg.port}/api/studio/terminal/herdr`)).json()).team, undefined);
+  fs.writeFileSync(path.join(dir, "studio.json"), JSON.stringify({ apps: ["files", "terminal"] }));
+  assert.equal((await (await fetch(`http://127.0.0.1:${off.cfg.port}/api/studio/terminal/herdr`)).json()).team, true);
+});

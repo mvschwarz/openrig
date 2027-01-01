@@ -2008,6 +2008,8 @@ export const TERM_DOWN = Object.freeze({
 // One name everywhere: "Open in Herdr ↗", the real Herdr where it can open, keeping the spaces already open there. Never Studio's app.
 // A rig's own button opens the whole rig; a machine's Location keeps "Open in Herdr" (every rig there).
 export const HERDR_RIG_LABEL = "Open the rig in Herdr", HERDR_RIG_ARIA = (/** @type {string} */ rig) => `Open ${rig} in Herdr`;
+// Herdr in Studio: the rig in Herdr's shared session, here in the Terminal app.
+export const HERDR_STUDIO_TIP = (/** @type {string} */ rig) => `${rig}'s agents in Herdr, here in the Terminal app, in their own space`;
 export const HERDR_LABEL = "Open in Herdr", HERDR_TIP = "This machine's Herdr, in a new tab, beside the spaces already open there",
   HERDR_APP_TIP = "Herdr's layout of these terminals, here in Studio (Herdr itself can't be opened from this browser)";
 // On the owner's own computer (the host says herdr 'desktop': a browser on this computer, Core's Herdr running), the same control
