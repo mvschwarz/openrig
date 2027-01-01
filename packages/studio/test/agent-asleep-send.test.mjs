@@ -15,11 +15,11 @@ const NODES = [{ canonicalSessionName: "lead@team", logicalId: "lead.orch", sess
   { canonicalSessionName: "parked@team", logicalId: "dev.parked", sessionStatus: "exited", intentionallyStopped: true },
   { canonicalSessionName: "pi@team", logicalId: "dev.pi", sessionStatus: "exited", intentionallyStopped: true, standbyStopped: true }];
 
-async function serve(t, { answer, cfg = {}, queue = null }) {
+async function serve(t, { answer, cfg = {}, queue = null, ps = () => [200, [{ rigId: "r1", name: "team", nodes: NODES }]] }) {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
     const p = new URL(String(url)).pathname; const body = init.body ? JSON.parse(init.body) : null; calls.push({ p, method: init.method ?? "GET", body });
-    if (p === "/api/ps") return new Response(JSON.stringify([{ rigId: "r1", name: "team", nodes: NODES }]), { status: 200 });
+    if (p === "/api/ps") { const [st, bd] = ps(); return new Response(JSON.stringify(bd), { status: st }); }
     if (p === "/api/queue/create") { const q = queue?.(body); if (q) return new Response(JSON.stringify(q.body), { status: q.status });
       return new Response(JSON.stringify({ qitemId: body.qitemId }), { status: 201 }); }
     return new Response("null", { status: 404 });
@@ -123,4 +123,25 @@ test("through the page's api: a refusal keeps a long context line, up to the hos
     const s = await api("/api/studio/agents/helper%40team/send", { method: "POST", body: { text: "x" } });
     assert.equal(s.about === about, kept, `${n} characters: ${kept ? "kept" : "not kept"}`);
   }
+});
+
+// CodeRabbit on #5747: a refusal reads as asleep only while the agent is asleep now. The roster the page was served can be older: an agent
+// started since, then stopped by a person, is refused as any stopped agent is, never with upgrade advice and the queue request; and when its
+// state can't be read now, the refusal says so, without the advice either.
+test("a refusal is 'asleep' only when Core says so now: a since-stopped agent reads as refused; an unread state says it can't check", async (t) => {
+  const refuse = () => [409, { result: "refused", reason: "The agent isn't running." }];
+  let now = () => [200, [{ rigId: "r1", name: "team", nodes: NODES }]];
+  const h = await serve(t, { answer: refuse, ps: () => now() });
+  const r = await (await h.req("/api/studio/agents")).json();
+  assert.equal(r.agents.find((a) => a.id === "helper@team").about.sleep?.state, "asleep", "the served roster: asleep");
+  const stopped = NODES.map((n) => (n.canonicalSessionName === "helper@team" ? { ...n, standbyStopped: false } : n));
+  now = () => [200, [{ rigId: "r1", name: "team", nodes: stopped }]];
+  const a = await send(h.req, "helper@team"); assert.equal(a.status, 409);
+  assert.deepEqual(await a.json(), { ok: false, why: "The agent isn't running." }, "started and person-stopped since: a plain refusal");
+  now = () => [503, null];
+  const u = await (await send(h.req, "helper@team")).json();
+  assert.equal(u.asleep, undefined); assert.equal(u.cantWake, undefined); assert.equal(u.update, undefined);
+  assert.match(u.why, /^The agent isn't running\. Studio couldn't check whether it's asleep right now\.$/);
+  now = () => [200, [{ rigId: "r1", name: "team", nodes: NODES }]];
+  assert.equal((await (await send(h.req, "helper@team")).json()).cantWake, true, "asleep now: as before");
 });

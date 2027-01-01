@@ -38,7 +38,7 @@ import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 export { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead, forwardPage, jumpHistory } from "./history-pages.mjs";
-import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory, trimToWindow } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
+import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory, trimToWindow, filedHandoffs } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
 /** @typedef {import("./history-pages.mjs").Page} HistoryPage @typedef {import("./history-pages.mjs").Window} HistoryWindow */
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
@@ -1943,7 +1943,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // The record's copy stands in for a bubble (each waits for its own copy: see before, at send).
     const slid = mayHaveSlid ? state.echoes.filter((e) => echoSlide(messages, e)).length : 0;
     // A queue request's words go once its request is in the record (the hand-off carries its own id), whatever this page heard.
-    const filed = (/** @type {any} */ e) => typeof e.wid === "string" && messages.some((m) => m?.handoff === true && m.qitemId === `qitem-wake-${e.wid}`);
+    // Its hand-off is looked for in the loaded pages too (by its id), so a pickup that left the newest window still retires the bubble.
+    const handoffs = filedHandoffs(messages, older.pages, older.unsure === true);
+    const filed = (/** @type {any} */ e) => typeof e.wid === "string" && handoffs.has(`qitem-wake-${e.wid}`);
     // A queue request's echo goes on its own hand-off only (its id); the same words from anyone else aren't its arrival (CodeRabbit on #5747).
     const arrived = (/** @type {any} */ e) => (e.queue === true ? filed(e) : echoArrived(messages, e) || filed(e));
     const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !arrived(e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queued" || e.phase === "queueUnknown") && Date.now() - unconfirmedAt(e) >= UNCONFIRMED_MAX_MS));

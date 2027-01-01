@@ -35,7 +35,9 @@ function world(t, { who = people(), hidden = [] } = {}) {
       return { status: 200, body: { scope: "instance", perspective: { basis: "all", actingAs: { person: "sam@external" } }, readAt: AT, sources: [{ source: "queue", state: "available" }],
         items: open.map((r) => ({ kind: "action", id: `queue:${r.qitemId}`, recipient: r.destinationSession, asker: r.sourceSession, about: [], revision: r.decisionRevision })) } };
     }
-    if (u.pathname === "/api/queue/list") { const dest = u.searchParams.get("destinationSession"); return { status: 200, body: u.searchParams.get("state") ? [] : [...rows.values()].filter((r) => r.destinationSession === dest && r.state === "pending") }; }
+    // A state asked for (History's closed rows) returns the rows in it, as Core does, so History's reads are exercised (CodeRabbit on #5747).
+    if (u.pathname === "/api/queue/list") { const dest = u.searchParams.get("destinationSession"), st = u.searchParams.get("state");
+      return { status: 200, body: [...rows.values()].filter((r) => (!dest || r.destinationSession === dest) && (st ? r.state === st : r.state === "pending")) }; }
     const m = u.pathname.match(/^\/api\/queue\/([^/]+)(\/transitions)?$/);
     if (m) { const r = rows.get(decodeURIComponent(m[1])); return r ? { status: 200, body: m[2] ? [] : r } : { status: 404, body: null }; }
     return { status: 404, body: null };
@@ -213,5 +215,25 @@ test("a request row's held reply, once answered: its asker finds only the wait, 
   assert.ok(!JSON.stringify(found.body).includes(SECRET), `find: ${JSON.stringify(found.body).slice(0, 300)}`);
   const asMaya = { entityId: "maya", name: "Maya", actorEntityId: "sam", actorLocal: false };
   const hist = await w.call("items", asMaya, { url: "http://x/api/places/needs/items?layer=decided" });
+  const answered = (hist.body.items ?? []).find((/** @type {any} */ i) => i.id === id);
+  assert.ok(answered, `the answered card is in Maya's History: ${JSON.stringify((hist.body.items ?? []).map((/** @type {any} */ i) => i.id))}`);
+  assert.ok(hidden(answered), `its asker reads only the wait there: ${JSON.stringify(answered).slice(0, 300)}`);
   assert.ok(!JSON.stringify(hist.body).includes(SECRET), `History: ${JSON.stringify(hist.body).slice(0, 300)}`);
+});
+
+// CodeRabbit on #5747: the shared list's held-reply titles are worded for the card's own recipient, never for whoever started the read:
+// "Approve helper's answer to you?" in Sam's read would reach Maya from the shared list.
+test("a paired machine's held reply in the shared list is titled for its recipient, never for the viewer who started the read", async (t) => {
+  const w = world(t);
+  const { heldAsker } = await import("../server/places/needs.mjs");
+  const { requestContext } = await import("../server/places/lib/context.mjs");
+  const d = async (p) => (p.startsWith("/api/rigs") ? { status: 200, body: [] } : { status: 404, body: null });
+  const sam = await requestContext({ viewer: { people: people(), ...SAM }, daemon: d, cfg: w.cfg });
+  const it = { id: qid(6), machine: "m-2", title: "x", for: { id: "maya", name: "Maya", address: "maya@external" }, heldReply: { for: REQ, asker: null, agent: "helper" } };
+  const reads = { left: 2, rows: new Map([[`m-2/${REQ}`, "sam@external"]]) };
+  // The shared read's context is the recipient's (Maya's card), so the asker is named, not "you", whoever reads it.
+  await heldAsker(d, it, sam.as({ entityId: "maya", name: "Maya" }).who, reads);
+  assert.equal(it.title, "Approve helper's answer to Sam?");
+  const src = fs.readFileSync(new URL("../server/places/needs.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /await heldAsker\(daemon, it, c\.who, heldReads\)/, "the remote loop never titles with the viewer's context");
 });

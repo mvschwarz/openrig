@@ -2264,6 +2264,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     goneSeats.set(seat, { gone, at: now() }); if (goneSeats.size > 200) goneSeats.delete(goneSeats.keys().next().value);
     return gone;
   };
+  /** Whether this seat is asleep by Core's own read now (its rig's nodes, fresh): true or false, or null when that can't be read. */
+  const seatAsleepNow = async (/** @type {string} */ seat) => {
+    const rig = String(seat).split("@")[1];
+    const nodes = rig ? await localNodes(new Set([rig]), { fresh: true, mark: false }).catch(() => null) : null;
+    const node = Array.isArray(nodes) ? nodes.find((n) => n?.canonicalSessionName === seat || n?.sessionName === seat) : null;
+    return node ? seatSleepOf(node)?.state === "asleep" : null;
+  };
   /** Whether this agent's terminal takes typing now: "on" everywhere a shell is allowed. Where this machine offers no shell (noShell), "gone"
    *  while its pane shows a shell, and "unknown" while that can't be read: a line this machine holds fails closed, so a pane that may be a
    *  shell never takes keys (the screen still streams). */
@@ -4997,8 +5004,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // Asleep, and this computer's OpenRig refused rather than woke it (it wakes a seat only for queue work yet): said as such, with the
           // queue request that does wake it, and that updating lets messages wake it too. Only Core's own idle stop reads asleep (the last served
           // roster's about.sleep); any other refusal is said as before. What it was about goes back too, for that queue request.
-          const asleep = code === 409 && !waiting && agentsServed.good?.agents?.find((x) => x.id === id)?.about?.sleep?.state === "asleep";
-          if (asleep) return json(res, 409, { ok: false, asleep: true, cantWake: true, update: true, ...(line ? { about: line } : {}), why: s?.reason ?? "Not sent." });
+          // The served roster can be older than this refusal (started since, then stopped by a person), so its asleep is confirmed from Core now;
+          // unread now, the refusal says Studio couldn't check, never the upgrade advice (CodeRabbit on #5747).
+          const servedAsleep = code === 409 && !waiting && agentsServed.good?.agents?.find((x) => x.id === id)?.about?.sleep?.state === "asleep";
+          const asleepNow = servedAsleep ? await seatAsleepNow(a.seat) : false;
+          if (asleepNow === true) return json(res, 409, { ok: false, asleep: true, cantWake: true, update: true, ...(line ? { about: line } : {}), why: s?.reason ?? "Not sent." });
+          if (asleepNow === null) return json(res, code, { ok: false, why: `${s?.reason ?? "Not sent."} Studio couldn't check whether it's asleep right now.` });
           return json(res, code, { ok: false, why: s?.reason ?? "Not sent.", ...(waiting ? { waiting: true } : {}) });
         }
         // A message to a sleeping agent its computer can't wake from a message yet: one queue request (which does wake it), sent as this

@@ -626,7 +626,10 @@ export async function waiting(c, daemon, { machine, agg = null } = {}) {
   const remote = await remoteP;
   // Keyed by (machine, id): the same qitem id on home and a remote, or on two remotes, is two people's questions, never one.
   const k = (i) => itemKey(i.id, i.machine), seen = new Set(items.map(k));
-  for (const it of remote.items) if (!seen.has(k(it))) { seen.add(k(it)); await heldAsker(daemon, it, c.who, heldReads); items.push(it); }
+  // A held reply's title is worded for the card's own person, as the local ones are (cx.who), never for the viewer who started this shared
+  // read; with no person for it, no one is "you" (CodeRabbit on #5747: Maya got Sam's "…answer to you?").
+  for (const it of remote.items) if (!seen.has(k(it))) { seen.add(k(it)); const rp = typeof it.for?.address === "string" ? routedTo(it.for.address) : null;
+    await heldAsker(daemon, it, rp ? c.as(rp).who : { ...c.who, person: null }, heldReads); items.push(it); }
   const partial = src?.state === "partial" ? (src.detail ?? "OpenRig showed only part of the list.") : src?.state === "unavailable" ? (src.detail ?? "Part of the list couldn't be read.") : null;
   return {
     known: true, items, readAt: att.body.readAt ?? new Date().toISOString(), unreadable, parkedUnread,
