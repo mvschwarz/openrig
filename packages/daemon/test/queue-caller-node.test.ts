@@ -107,6 +107,30 @@ describe("a queue caller keeps its node across an awaited effect", () => {
     expect(events.filter(event => event.type === "queue.created")).toHaveLength(1);
   });
 
+  it("same-ID answer-conversation retry uses the same caller decision after rename", async () => {
+    const body = { qitemId: "qitem-conversation-retry", destinationSession: "review@demo", body: "Question", nudge: false,
+      returnRoute: "lead@demo", blockedOn: "host:far/qitem-blocker", answerConversation: { id: "same-request", position: 0 } };
+    const principal = { source: "fixture", id: "reader" };
+    const request = (changes: Partial<typeof body> = {}) => app.request("/api/queue/create", { method: "POST",
+      headers: { ...headers("rename"), "x-openrig-principal": JSON.stringify(principal) }, body: JSON.stringify({ ...body, ...changes }) }, { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
+    const first = await request();
+    expect(first.status, await first.clone().text()).toBe(201);
+    const stored = db.prepare("SELECT * FROM queue_items WHERE qitem_id=?").get(body.qitemId);
+    const membership = db.prepare("SELECT * FROM queue_answer_questions WHERE question_id=?").get(body.qitemId);
+    duringRead = () => change("reuse");
+    const retry = await request();
+    expect(retry.status, await retry.clone().text()).toBe(201);
+    expect(retry.headers.get("x-openrig-queue-created")).toBe("0");
+    expect(await retry.json()).toMatchObject({ qitemId: body.qitemId, sourceSession: OLD, answerConversation: body.answerConversation });
+    expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id=?").get(body.qitemId)).toEqual(stored);
+    expect(db.prepare("SELECT * FROM queue_answer_questions WHERE question_id=?").get(body.qitemId)).toEqual(membership);
+    duringRead = () => {};
+    for (const answerConversation of [{ id: "different", position: 0 }, { id: "same-request", position: 1 }]) {
+      const refused = await request({ answerConversation });
+      expect(await refused.json()).toMatchObject({ error: "answer_conversation_refused" });
+    }
+  });
+
   it("create refusal records the refreshed caller in the event log", async () => {
     const events: PersistedEvent[] = [];
     bus.subscribe(event => events.push(event));

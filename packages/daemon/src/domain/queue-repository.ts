@@ -4924,9 +4924,9 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
           // The shared rule for a create that repeats an id: the same source and destination get the stored row (with a
           // warning when the body differs), and any other party is refused. Decided at the actual key conflict, rather
           // than by comparing a fresh create's post-nudge readback.
+          const retrySource = existing.sourceSession === input.admittedSourceSession ? existing.sourceSession : input.sourceSession;
           const repeat = decideCreate({ id: input.qitemId, body: input.body, existing: workItemOf(existing), retired: false,
-            sameRequest: (stored) => stored.destination === input.destinationSession
-              && (stored.source === input.sourceSession || stored.source === input.admittedSourceSession) });
+            sameRequest: (stored) => stored.destination === input.destinationSession && stored.source === retrySource });
           if (repeat.kind === "refused" && repeat.refusal) {
             throw new QueueRepositoryError(repeat.refusal.code, repeat.refusal.message, {
               qitemId: input.qitemId,
@@ -4935,7 +4935,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
             });
           }
           if (repeat.kind === "existing") {
-            checkAnswerQuestionRetry(this.db, existing.qitemId, input);
+            checkAnswerQuestionRetry(this.db, existing.qitemId, { ...input, sourceSession: retrySource });
             const late = this.lateAnswerRecord("question_id", existing.qitemId);
             if (input.lateAnswerRecipient !== undefined && (late?.principal !== input.identityPrincipal
               || late?.recipient !== input.lateAnswerRecipient)) {
