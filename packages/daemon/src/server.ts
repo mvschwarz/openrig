@@ -154,6 +154,8 @@ import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute }
 import { ReverseAttempts, registerAttemptRoutes } from "./domain/hosts/reverse-attempt.js";
 import { createLinkToken, HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
 import { authBearerTokenMiddleware } from "./middleware/auth-bearer-token.js";
+import { execRunRoutes } from "./routes/exec-runs.js";
+import { ExecRunEvents } from "./domain/exec-run-events.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -413,7 +415,7 @@ export interface AppDeps {
   shippedStudioApps?: () => import("./domain/studio-enable-app.js").ShippedApp[] | null;
   /** Turn on an app the Studio ships (domain/studio-enable-app.ts): resolves once it's checked (rejects on a refusal: nothing changed) with
    *  the app and `done`, the Studio's restart with it on, and the runtime's report on it. */
-  enableStudioApp?: (id: string, opts?: { startAfterMs?: number }) => Promise<{ app: import("./domain/studio-enable-app.js").ShippedApp; done: Promise<import("./domain/studio-enable-app.js").StudioAppEnable> }>;
+  enableStudioApp?: (id: string) => Promise<{ app: import("./domain/studio-enable-app.js").ShippedApp; done: Promise<import("./domain/studio-enable-app.js").StudioAppEnable> }>;
   /** Add an app to the running Studio (domain/studio-install-app.ts): its own SDK installer, then the runtime's report. */
   installStudioApp?: (source: string, opts?: { provider?: string; replace?: boolean }) => Promise<import("./domain/studio-install-app.js").StudioAppInstall>;
   /** An installed app's own skills (the app skills contract), read from this Studio's workspace now; null when the app isn't here. */
@@ -759,6 +761,8 @@ export function createApp(deps: AppDeps): Hono {
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("inboxHandler" as never, deps.inboxHandler);
     c.set("outboxHandler" as never, deps.outboxHandler);
+    // The seat reaper (when one runs here): rig seat status reads why an awake on_demand seat isn't sleeping now.
+    c.set("seatReaper" as never, deps.seatReaper);
     c.set("standbySends" as never, deps.standbySends);
     c.set("shadowCapture" as never, deps.shadowCapture);
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
@@ -1136,7 +1140,7 @@ export function createApp(deps: AppDeps): Hono {
         : named(error) === "StudioRestartUnsupported" ? c.json({ error: "restart_unsupported", message: message(error) }, 409)
         : c.json({ error: "studio_app_enable_failed", message: message(error) }, 500);
       let started;
-      try { started = await deps.enableStudioApp(id, body?.wait === false ? { startAfterMs: 1_000 } : undefined); } catch (error) { return failed(error); }
+      try { started = await deps.enableStudioApp(id); } catch (error) { return failed(error); }
       if (body?.wait === false) {
         started.done.catch((error) => console.error(`[studio] turning on ${id}:`, error instanceof Error ? error.message : error));
         // Already on: the runtime's own report (immediate: it doesn't wait), so an app that's on but failing says so.
@@ -1230,15 +1234,18 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/rigs/:rigId/chat", chatRoutes());
   app.route("/api/stream", streamRoutes());
   app.route("/api/queue", queueRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
+  // #4903: exec run events: the connector's report, on its queue writes' terms, and the run's stream for clients on this machine.
+  const execRunEvents = deps.queueRepo ? new ExecRunEvents(deps.rigRepo.db, deps.queueRepo, {}, deps.eventBus) : undefined;
+  app.route("/api/exec", execRunRoutes({ events: execRunEvents }));
   app.route("/api/queue-transfer", queueTransferRoutes({ db: deps.rigRepo.db, repo: deps.queueRepo,
     bearerToken: deps.missionControlBearerToken ?? null }));
-  app.route("/api/workspace", workspaceRoutes());
+  app.route("/api/workspace", workspaceRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/projects", projectsRoutes());
   app.route("/api/views", viewsRoutes());
   app.route("/api/watchdog", watchdogRoutes());
   app.route("/api/workflow", workflowRoutes());
   const coreAppAccess = deps.queueRepo ? new CoreAppAccess(deps.queueRepo.db, deps.queueRepo) : undefined;
-  app.route("/api/apps", coreAppRoutes({ access: coreAppAccess, operatorToken: deps.missionControlBearerToken,
+  app.route("/api/apps", coreAppRoutes({ access: coreAppAccess, operatorToken: deps.missionControlBearerToken, runEvents: execRunEvents,
     job: coreAppAccess && deps.queueRepo && deps.missionControlWriteContract
       ? new CoreAppJob(coreAppAccess, deps.queueRepo, deps.eventBus, deps.missionControlWriteContract, new MissionControlActionLog(deps.queueRepo.db)) : undefined }));
   app.route(

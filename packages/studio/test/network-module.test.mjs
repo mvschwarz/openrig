@@ -280,6 +280,33 @@ test("send: the hub's refusals come back as refusals: fair use with its retry ti
   assert.equal((await n2.send(id2, { text: "   " })).ok, false);
 });
 
+test("the hub's own agentId is the member's id, as given; a member without one (or with a malformed one) keeps this Studio's opaque id", async () => {
+  const HUB_ID = "Ab3xQ9zK2mN7pR4sT8vW1y";
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === LEAD ? { ...s, agentId: HUB_ID } : s.session === TOMAS ? { ...s, agentId: "not the hub's-id" } : s)) };
+  const hub = fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: ok([]) } });
+  const net = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+  const byAddress = new Map((await net.agents()).agents.map((a) => [a.address, a.id]));
+  assert.equal(byAddress.get(LEAD), HUB_ID, "the hub's id, as given");
+  assert.notEqual(byAddress.get(TOMAS), "not the hub's-id"); assert.match(byAddress.get(TOMAS), /^[A-Za-z0-9_-]{22}$/);
+  assert.equal((await net.requests(HUB_ID)).why, undefined, "the hub's id resolves to its seat");
+});
+
+test("a hub id carries this participant's old browser-storage id, never a route alias or raw connection", async () => {
+  for (const connection of ["con_draft_reader", null]) {
+    let team = { ...TEAM, seats: [{ ...TEAM.seats.find((s) => s.session === LEAD), connection }] };
+    const hub = fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: ok([]) } });
+    const make = () => createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} });
+    const prior = (await make().agents()).agents[0];
+    assert.equal(prior.legacyId, undefined);
+    team = { ...team, seats: [{ ...team.seats[0], agentId: "Ab3xQ9zK2mN7pR4sT8vW1y" }] };
+    const n = make(), a = (await n.agents()).agents[0];
+    assert.equal(a.legacyId, prior.id);
+    assert.notEqual(a.id, a.legacyId);
+    assert.equal((await n.requests(prior.id)).why, WHY.unknownAgent);
+    assert.ok(!JSON.stringify(a).includes("con_draft_reader"));
+  }
+});
+
 test("an id from an earlier list still resolves after the cache ages; one the hub no longer lists doesn't", async () => {
   let team = TEAM;
   const hub = fakeHub({ tools: { rig_team: () => ok(team), rig_queue_list: ok([]) } });
@@ -933,4 +960,24 @@ test("a kernel member here is named as the Core network module names one: '<Name
   assert.equal(net.nameFor(KOP), "Operator · Mac mini");
   assert.equal(r.ownNames?.[KOWN], "Advisor", "this Studio's own kernel agent: its kernel name alone");
   assert.equal((await net.sent()).sent.find((q) => q.summary === "Ask the Operator")?.agentName, "Operator · Mac mini");
+});
+
+// Exercise the documented adapter, not a send stub: its text-only transport must tell Studio when it omitted the picture.
+test("the dedicated adapter reports an omitted picture through Host while still delivering the words", async (t) => {
+  const { createHost } = await import("../server/host.mjs"); const http = await import("node:http");
+  const hub = fakeHub({ tools: { rig_team: ok(TEAM), rig_queue_create: (args) => ok({ qitemId: args.qitemId }) } });
+  const b = binding(); t.after(() => fs.rmSync(path.dirname(b.keyFile), { recursive: true, force: true }));
+  const network = createNetwork({}, { binding: b, fetchImpl: hub.fetchImpl, log: () => {} });
+  const id = (await network.agents()).agents.find((a) => a.name === "lead").id;
+  const cfg = { port:0, daemon:"http://daemon.invalid", workspace:"W", lead:"lead@team", customer:"maya@team", owner:{name:"Maya"}, writes:true, appsRoot:null, roots:{}, origins:[] };
+  const server = http.createServer(await createHost(cfg, { network, fetchImpl:async()=>Response.json({}, {status:404}) }));
+  await new Promise((r) => server.listen(0,"127.0.0.1",r)); t.after(()=>server.close()); cfg.port=server.address().port;
+  const base=`http://127.0.0.1:${cfg.port}`;
+  const send=async(body)=>{ const response=await fetch(`${base}/api/studio/network/${id}/requests`,{method:"POST",headers:{origin:base,"content-type":"application/json"},body:JSON.stringify(body)});assert.equal(response.status,200);return response.json(); };
+  const pictured=await send({text:"Look here",picture:{name:"screen.png",mimeType:"image/png",data:"iVBORw0KGgo="}});
+  assert.equal(pictured.ok,true); assert.equal(pictured.pictureNotSent,true,"the words went, but the adapter cannot carry this picture");
+  const words=await send({text:"Words only"});assert.equal(words.ok,true);assert.equal(words.pictureNotSent,undefined);
+  const sent=hub.calls.filter((c)=>c.name==="rig_queue_create").map((c)=>c.args);
+  assert.deepEqual(sent.map((a)=>a.body),["Look here","Words only"]);
+  assert.ok(sent.every((a)=>!Object.hasOwn(a,"attachments")&&!Object.hasOwn(a,"picture")));
 });

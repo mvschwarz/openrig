@@ -1,5 +1,6 @@
 import { readSeatWake } from "./standby-send.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
+import { heldUsageLimitOf, activityUnderUsageLimit, type HeldUsageLimit } from "./held-usage-limit.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { recordedActivityHooks, recordedRunner, sessionActivityHooksSelect, sessionCommunityRunnerSelect } from "./session-registry.js";
 import { configuredAccount } from "./configured-account.js";
@@ -59,7 +60,7 @@ import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { claudeMcpArgs, readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, parseStoredLaunchWrapper } from "./launch-wrapper.js";
 import { operatorShellWord, shellQuote } from "../adapters/shell-quote.js";
-import { readStandbyStop } from "./seat-standby.js";
+import { readSeatOnDemand, readStandbyStop } from "./seat-standby.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { powershellQuote } from "../adapters/windows-launch.js";
@@ -1436,6 +1437,8 @@ function buildInventoryItem(
     intentionallyStopped: stopConfirmed || stoppedBeforeStart !== null,
     ...(stoppedBeforeStart ? { stoppedBeforeFirstStart: stoppedBeforeStart } : {}),
     ...(standbyStopped ? { standbyStopped: true as const } : {}),
+    // On demand (its launch recipe says so): it sleeps once its work is done, and new work wakes it.
+    ...(readSeatOnDemand(db, row.node_id, row.logical_id) ? { onDemand: true as const } : {}),
     // Wake on a send: a sleeping seat's wake (waking, or failed with its reason) and when it last woke (standby-send.ts).
     ...(standby ? readSeatWake(db, row.node_id, standby) : {}),
     // #2940: a stop recorded but not confirmed yet (the session not yet gone, the daemon lost mid-stop, or a request
@@ -2046,6 +2049,33 @@ export function providerFailureNeedsAttention(activity: AgentActivity | null | u
   return (reason === "provider_auth_error" || reason === "provider_billing_error") && activity.reason === reason;
 }
 
+/** #99: a current, occupant-checked sign-in or billing failure (providerFailureNeedsAttention) no older than the usage limit
+ *  the oracle holds: it's the seat's state now, and waiting for the limit's reset won't fix it, so the row keeps its typed
+ *  reason and its attention. The held limit stays served beside it (activityState.usageLimit). */
+export function providerFailureSinceLimit(served: AgentActivity | null | undefined, held: { observedAt: string }, runtime: string | null | undefined): boolean {
+  if (!providerFailureNeedsAttention(served, runtime)) return false;
+  const at = Date.parse(served!.eventAt ?? served!.sampledAt), limitAt = Date.parse(held.observedAt);
+  return !Number.isFinite(limitAt) || !Number.isFinite(at) || at >= limitAt;
+}
+
+/** #99: what a seat's row serves while the oracle holds a usage limit (the rig's attention total reads it the same way):
+ *  - a question the oracle counts: the reading that shows it;
+ *  - a current sign-in or billing failure since the limit: that failure, with its reason and attention, whether it is the
+ *    served reading or the one the store retains behind a later reading (the limit's menu captured after it);
+ *  - anything else (a stale hook, the idle prompt, a redraw, the limit's own menu): the limit (activityUnderUsageLimit).
+ *  Undefined (not attached on this read) stays undefined. */
+export function servedUnderUsageLimit(served: AgentActivity | null | undefined, held: HeldUsageLimit, seat: {
+  store?: Partial<Pick<AgentActivityStore, "latestUnsupersededProviderFailure">> | null; nodeId?: string | null; sessionName: string | null | undefined;
+  runtime: string | null | undefined; now: Date; questionCounted: boolean;
+}): AgentActivity | undefined {
+  if (served === undefined) return undefined;
+  if (served && seat.questionCounted && served.state === "needs_input") return served;
+  if (served && providerFailureSinceLimit(served, held, seat.runtime)) return served;
+  const retained = retainedProviderFailure(seat.store, { nodeId: seat.nodeId, sessionName: seat.sessionName, runtime: seat.runtime, now: seat.now }, null);
+  if (retained && providerFailureSinceLimit(retained, held, seat.runtime)) return retained;
+  return activityUnderUsageLimit(served, held, seat.runtime, seat.questionCounted);
+}
+
 /** #3571: the current occupant's last Claude authentication or billing failure that no newer turn has superseded, for
  *  a Claude seat whose newest hook isn't a turn. A store that can't read it (a partial double) gives the newest hook,
  *  which providerFailureActivity still judges as before. */
@@ -2152,6 +2182,11 @@ export function attachTerminalActivityAndWork(
     // pre-taxonomy shape (undefined) rather than faking a null oracle answer.
     const arb = !sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function"
       ? seatActivity.getSeatStateBySession(entry.canonicalSessionName) : null;
+    const held = heldUsageLimitOf(arb, now);
+    // While the oracle holds a limit, the older reading (agentActivity) serves it too: a stale hook, the idle prompt or a
+    // redraw isn't a newer turn, so `--active`, the activity column and attention don't present the seat as busy or resting.
+    const agentActivity = held ? servedUnderUsageLimit(entry.agentActivity, held, { store: deps.agentActivity, nodeId: entry.nodeId,
+      sessionName: entry.canonicalSessionName, runtime: entry.runtime, now, questionCounted: (arb?.needsInput.count ?? 0) > 0 }) : entry.agentActivity;
     if (!sessionMissing && !agentExited && seatActivity && entry.canonicalSessionName && typeof seatActivity.getSeatStateBySession === "function") {
       activityState = arb
         ? {
@@ -2161,8 +2196,8 @@ export function attachTerminalActivityAndWork(
             decidedBy: arb.decidedBy,
             seq: arb.seq,
             lastSwap: arb.lastSwap,
-            // A typed usage limit and its stated reset, beside the unknown activity it explains.
-            ...(arb.usageLimit ? { usageLimit: arb.usageLimit } : {}),
+            // A typed usage limit and its stated reset, beside the unknown activity it explains, with where that reset stands.
+            ...(held ? { usageLimit: held } : {}),
           }
         : null;
     }
@@ -2181,12 +2216,13 @@ export function attachTerminalActivityAndWork(
         runtime: entry.runtime, now }, latest) ?? latest : latest;
     return {
       ...entry,
+      ...(agentActivity !== entry.agentActivity ? { agentActivity } : {}),
       terminalActive,
       lastActivityAt,
       activityState,
       // The activity this row serves (a live hook, else the cached pane reading) when it was attached, so a prompt
       // only the pane shows counts; the hook store alone where it wasn't.
-      needsAttention: seatNeedsAttention(entry, entry.agentActivity ?? hook, arbitratedNeedsInput, work.assignedWorkCount),
+      needsAttention: seatNeedsAttention(entry, agentActivity ?? hook, arbitratedNeedsInput, work.assignedWorkCount),
       arbitratedNeedsInput,
       needsInputEvidence: arb?.needsInputEvidence ?? null,
       hasAssignedWork: work.assignedWorkCount > 0,

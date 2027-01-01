@@ -90,7 +90,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   const { node, runtime } = input;
   const cwd = node.cwd!;
   const warnings: string[] = [];
-  const seatSkills = seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, runtime }, input.openrigHome);
+  const seatSkills = seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime }, input.openrigHome);
   const emptyPlan: ProjectionPlan = { runtime, cwd, entries: [], startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [] };
   let plan = emptyPlan;
   let resolvedSpec: RuntimeSwitchMaterials["resolvedSpec"] = null;
@@ -151,7 +151,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
   // Saved startup files are runtime-neutral except the seat-skills pointer and a Codex seat's catalog; those are rebuilt
   // for the target. Managed guidance the target projects isn't also delivered as a file (the launch's own rule).
   const sourceSeat = node.runtime === "codex" || node.runtime === "claude-code" || node.runtime === "pi" || node.runtime === "omp-tui"
-    ? seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, runtime: node.runtime }, input.openrigHome) : undefined;
+    ? seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime: node.runtime }, input.openrigHome) : undefined;
   const pointer = seatSkillsPointerStartupFile();
   const projectedGuidance = new Set(plan.entries
     .filter((entry) => entry.category === "guidance" && entry.mergeStrategy === "managed_block").map((entry) => entry.absolutePath));

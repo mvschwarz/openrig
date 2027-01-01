@@ -21,7 +21,7 @@ const OPENRIG_NOTICE = [/^\s*OpenRig: your [^\n]{1,80} skill has just changed\./
  *  them: the WHOLE text, end to end, so words after Core's own ("… update the row. The deploy failed.") are the seat's and show. The host
  *  already reads a delivered wake whole and sends an exact one as its quiet line (event); any other delivery reaches the page as its first
  *  line with what was sent kept as its original, so a message with an original is never read as a wake here: its text isn't all of it. */
-const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,3} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80}){1,100}\nResume each row's recorded continuation and update the row\.)\s*$/;
+const CORE_WAKE = /^(?:(?:Blocker [^\s;]{1,200} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation and update the row\.|Blocker [^\s;]{1,200} resolved; \d{1,9} parked qitems are pending:(?:\n- qitem-[A-Za-z0-9-]{8,80})+\nResume each row's recorded continuation and update the row\.)\s*$/;
 const isCoreWake = (/** @type {any} */ m) => m.original == null && CORE_WAKE.test(String(m.text ?? "").replace(/\r\n/g, "\n").trim());
 /** OpenRig's own checks on stuck work, handed to the agent: Core's stuck sweep and wake escalations.
  *  They're the agent's real input, so they stay in the conversation, folded: "OpenRig checked on the team's work · Show".

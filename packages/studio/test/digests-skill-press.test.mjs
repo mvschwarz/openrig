@@ -26,6 +26,12 @@ const page = (h, body = "<article data-story><h2>Story</h2><p>Words.</p></articl
 test("a link goes where a reader can open it: https as is, a change as its page in Studio (hosted or local), a Needs you ref, a Studio path; anything else stays words", { skip }, () => {
   assert.equal(hrefOf({ target: "https://github.com/demo/app/pull/7" }), "https://github.com/demo/app/pull/7");
   assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}` }), `/work/change/github.com/demo/app@${BASE}..${REV}`, "the Change page offers the forge's own page");
+  // A team on another machine: its change isn't in any folder this Studio reads, so a hosted one goes to the forge's own compare
+  // page and a local-only one has no address (it stays words, as the skill says).
+  assert.equal(hrefOf({ target: `github.com/demo/app@${BASE}..${REV}`, elsewhere: true }), `https://github.com/demo/app/compare/${BASE}...${REV}`);
+  // GitLab's compare page is under /-/ (its legacy URLs without it were removed), as Studio's own forge links have it.
+  assert.equal(hrefOf({ target: `gitlab.com/demo/app@${BASE}..${REV}`, elsewhere: true }), `https://gitlab.com/demo/app/-/compare/${BASE}...${REV}`);
+  assert.equal(hrefOf({ target: `app@${BASE}..${REV}`, elsewhere: true }), null);
   assert.equal(hrefOf({ target: "ND-0141" }, press), "/needs?ref=ND-0141"); assert.equal(hrefOf({ target: "ND-0141" }), null, "only Studio's own rule makes a Needs you ref");
   assert.equal(hrefOf({ target: "https://x.example/a b(c)" }), "https://x.example/a%20b%28c%29", "a ) or a space can't break the link");
   assert.equal(hrefOf({ target: "/home/2030-01-14/posts/checkout" }), "/home/2030-01-14/posts/checkout");
@@ -681,4 +687,26 @@ test("the notes keep a Needs you ref that only the day before's in-band correcti
   const fp = draftFrontPage(dir, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", open: [], until: Date.parse(`${today}T15:00:00Z`) }, press);
   assert.deepEqual(fp.journals.map((j) => [j.id, j.date]), [["core", today]], "today's journal is the one shown");
   assert.deepEqual(fp.needs.map((n) => n.ref), ["ND-0141"], "the correction's ref still reaches the notes, though it isn't open");
+});
+
+test("a post only the day before's set-aside correction drew on is still another post: the used posts come from the journals the notes show", { skip }, () => {
+  const dir = tmp(), today = "2030-01-15";
+  const J = (date, at, title, drewOn) => page({ kind: "journal", date, author: "core-lead@demo", workstream: "core", title, summary: title, at, drewOn });
+  const post = (d) => fileNext(d, { kind: "post", date: DAY, slug: "app-team" }, renderPost(draft(), { press, at: new Date(`${DAY}T15:30:00Z`) }), press);
+  // Yesterday's page closed at 15:00Z (07:00 in Los Angeles). A post filed after it, and yesterday's journal corrected after that, drawing on
+  // it: both fall in today's band. Today's journal starts after that correction, so it never reads the post.
+  post(dir);
+  assert.ok(filePage(dir, J(DAY, `${DAY}T14:00:00Z`, "Core: all clear", []), "journal", press).file);
+  assert.ok(filePage(dir, J(DAY, `${DAY}T16:00:00Z`, "Core: all clear, corrected", ["app-team"]), "journal", press).file);
+  assert.ok(filePage(dir, J(today, `${today}T14:50:00Z`, "Core: one warning", []), "journal", press).file);
+  const fp = draftFrontPage(dir, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:00:00Z`) }, press);
+  assert.deepEqual(fp.journals.map((j) => [j.id, j.date]), [["core", today]], "one journal for the core desk: today's");
+  assert.deepEqual(fp.otherPosts.map((p) => [p.date, p.id]), [[DAY, "app-team"]], "the post the set-aside correction told is told here, or nowhere");
+  // Today's journal drawing on it (as <that day>/<id>, where Studio reads that) tells it, so it isn't repeated.
+  if (typeof press.dayBeforeId !== "function") return;
+  const told = tmp();
+  post(told);
+  assert.ok(filePage(told, J(DAY, `${DAY}T16:00:00Z`, "Core: all clear, corrected", ["app-team"]), "journal", press).file);
+  assert.ok(filePage(told, J(today, `${today}T14:50:00Z`, "Core: one warning", [`${DAY}/app-team`]), "journal", press).file);
+  assert.deepEqual(draftFrontPage(told, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:00:00Z`) }, press).otherPosts, []);
 });

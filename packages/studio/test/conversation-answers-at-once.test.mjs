@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { workingSign, WORKING_SIGN_MS, ECHO_WORDS } from "../web/places/agents/index.mjs";
+import { workingSign, WORKING_SIGN_MS, ECHO_WORDS, readLine } from "../web/places/agents/index.mjs";
 
 const now = Date.parse("2026-12-10T01:00:00Z"), at = (ms) => new Date(now - ms).toISOString();
 const a = (o = {}) => ({ id: "lead@team", name: "lead", state: "running", ...o });
@@ -26,10 +26,10 @@ test("the working sign: after the person's newest message, while the agent is wo
 
 test("the send clears the box with the bubble, keeps the box usable, and keeps a refused message in the thread with Retry", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  const send = src.slice(src.indexOf("const send = async (text, fromBox, again = null) => {"), src.indexOf("form.onsubmit = "));
+  const send = src.slice(src.indexOf("const send = async (text, fromBox, again = null, /** @type {string | null} */ boxWas = null) => {"), src.indexOf("form.onsubmit = "));
   assert.match(send, /clearBox\(\);\n\s+if \(!signal\.aborted\) await draw\(\{ local: true \}\);   \/\/ the bubble shows now, before the send answers/, "the box clears with the bubble, before the send answers");
   assert.match(send, /else \{ echo\.phase = "failed"; echo\.why = `\$\{a\.name\} couldn't take your message\./, "a refusal keeps the bubble, marked failed");
-  assert.match(src, /form\.text\.disabled = !canSend && !onlyRequest;\n\s+form\.querySelector\("button"\)\.disabled = \(!canSend && !onlyRequest\) \|\| state\.pending \|\| requestHeld\(\);/, "the box stays usable while Send waits for the one in flight (and, as a request, where typing is off)");
+  assert.match(src, /form\.text\.disabled = !canSend && !onlyRequest;\n\s+form\.querySelector\("button\[type=submit\]"\)\.disabled = \(!canSend && !onlyRequest\) \|\| state\.pending \|\| requestHeld\(\) \|\| savingPics;/, "the box stays usable while Send waits for the one in flight (and, as a request, where typing is off)");
   assert.match(src, /data-failed><span class="lab">\$\{chatLabel\(\{ from: "me", by: "you" \}, a\.name\)\} · \$\{ECHO_WORDS\.failed\}<\/span>[\s\S]*?data-resend=\$\{e\.id\}>\$\{canSend \? ECHO_WORDS\.retry : opts\.request \? ECHO_WORDS\.asRequest : ECHO_WORDS\.backToBox\}<\/button>/);
   assert.match(src, /if \(echo\?\.phase === "unconfirmed" \|\| echo\?\.phase === "failed"\) send\(echo\.text, false, echo\);/, "Retry sends that same message");
   assert.equal(ECHO_WORDS.failed, "Not sent."); assert.equal(ECHO_WORDS.retry, "Retry");
@@ -46,8 +46,21 @@ test("a conversation that can't be read still shows a message sent meanwhile, th
 
 test("a refused message is kept across a reload, Not sent with its reason; never while its Retry is on its way", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /state\.echoes\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed"\)/, "kept: unconfirmed and refused");
-  assert.match(src, /\(phase === "failed" \? \{ text, at, before, phase, why: why \?\? "" \} : \{ text, at, before \}\)/, "a refused one keeps its phase and reason");
+  assert.match(src, /echoes\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed"\)/, "kept: unconfirmed and refused");
+  assert.match(src, /phase === "failed" \? \{ text, at, before, phase, why: why \?\? "", about: ab \?\? null, \.\.\.\(heldId \? \{ heldId, line: line \?\? "" \} : \{\}\), \.\.\.\(noNativeCopy \? \{ noNativeCopy: true \} : \{\}\) \}\s+: phase === "held" \? \{ text, at, before, phase, heldId: heldId \?\? null, line: line \?\? "", code: code \?\? null, heldLine: heldLine \?\? null, about: ab \?\? null, \.\.\.\(noNativeCopy \? \{ noNativeCopy: true \} : \{\}\) \} : phase === "queueUnknown" \? \{ text, at, before, phase, queueUnknownAt: Number\.isFinite\(queueUnknownAt\) \? queueUnknownAt : at, noNativeCopy: true \} : \{ text, at, before \}\)/, "a refused one keeps its phase, reason, what it was about and the held message its Retry files again; a held one its phase, held id, line, reason code, machine line and what it was about; a maybe-filed request its phase");
   assert.match(src, /e\.phase === "failed" \? \{ id: \+\+echoIds, text: e\.text, at: e\.at, before: e\.before, phase: "failed", why:/, "restored as Not sent, with Retry");
   assert.match(src, /const wasFailed = again\?\.phase === "failed";\n\s+Object\.assign\(echo, \{ at: Date\.now\(\), phase: "sending" \}\);[^\n]*\n[^\n]*\n\s+if \(wasFailed\) keepUnconfirmed\(\);/, "while its Retry is on its way it isn't kept");
+});
+
+// While a turn-on restarts Studio, the Advisor's conversation said "The conversation couldn't be read: This
+// machine isn't answering." under the band. A read that never reached Studio says nothing here: the shell's one band says what's happening,
+// and the thread stays as it was until Studio answers.
+test("the read's line: nothing for a read that never reached Studio (the band speaks); Core's reason for any read it refused", () => {
+  assert.equal(readLine({ ok: false, status: 0, why: "This machine isn't answering." }), "");
+  assert.equal(readLine({ ok: false, status: 502, unreached: true, why: "This couldn't be loaded right now." }), "");
+  assert.equal(readLine({ ok: false, status: 503, why: "Its session record is busy." }), "The conversation couldn't be read: Its session record is busy.");
+  assert.equal(readLine({ messages: [], why: "Sending to agents isn't turned on for this machine." }), "Sending to agents isn't turned on for this machine.");
+  assert.equal(readLine({ messages: [] }), "");
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /: readLine\(r, api\.machineName, slowSince, Date\.now\(\)\), readStatus\);/);
 });

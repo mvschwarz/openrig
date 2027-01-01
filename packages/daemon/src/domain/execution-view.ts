@@ -714,7 +714,7 @@ function readReviewDrop(file: string): ReviewDrop | null {
 }
 
 function listReviewFiles(dir: string): string[] | null {
-  try { return fs.readdirSync(dir).filter((f) => f.endsWith(".md")).map((f) => path.join(dir, f)); }
+  try { return fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith(".md")).map((f) => path.join(dir, f)); }
   catch { return null; }
 }
 

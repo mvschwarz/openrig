@@ -52,6 +52,57 @@ keeps an entry for the workspace root beside the bundle's, under the id from the
 workspace's own `project.yaml` (`default` when it declares none); if that id is the
 bundle's project id, install reports a conflict and writes no catalog.
 
+## Registering an existing project
+
+A project that didn't come from a bundle — a folder you already have, with its own
+`project.yaml` — is registered in `workspace.yaml`'s catalog with:
+
+```text
+rig workspace register <dir> [--rig <name>] [--plan] [--json]
+```
+
+`<dir>` stays the project's root: nothing is copied, moved or installed. The command
+edits only the configured catalog - nothing under `<dir>` is read or written beyond
+`project.yaml` (for the id) and the catalog itself, when the catalog happens to sit
+inside `<dir>`. The catalog entry
+is added or edited with the same byte-preserving text edits bundle install uses — every
+byte already in the file stays. Without `--rig`, no rig line is added at all (not an
+empty `rigs: []`); adding or changing an existing rig association is always an explicit,
+separate request. Running it again when the id, root and rig association already match
+reports `already_registered` and changes nothing. `--plan` shows what would change and
+writes nothing. The command exits 0 for `registered`/`associated`/`already_registered`,
+non-zero for a conflict or refusal.
+
+A result is a **conflict**, left for you to resolve by hand, when:
+
+- the folder's root is already registered under a different id;
+- the id is already registered under a different root;
+- the rig you're associating is already listed under a different project (moving a rig
+  between entries isn't something this command does; edit the file);
+- the catalog has a shape the writer can't edit as text (for example a flow-style
+  `projects: [...]` list) — the command's own output names the exact line to add by hand.
+
+### Hand-editing the catalog directly
+
+When the command's own conflict message isn't enough, or you'd rather edit
+`workspace.yaml` yourself, an entry is:
+
+```yaml
+projects:
+  - id: my-project        # from the project's own project.yaml
+    root: ../my-project    # relative to workspace.yaml's own directory, or absolute
+    rigs: [my-rig]          # optional; omit entirely for no rig association
+```
+
+`id` is whatever the project's `project.yaml` declares. `root` is resolved the same way
+the catalog reader resolves every entry: relative to `workspace.yaml`'s own directory
+(matching the examples above) or as an absolute path. `rigs` is optional — leave the key
+out entirely rather than writing `rigs: []` when there's no rig to list yet.
+
+`rig workspace doctor` doesn't check for this yet; a project folder missing from the catalog
+isn't reported today. Neither `doctor` nor `rig scope mission create` registers anything on
+its own.
+
 ## Project scope IDs
 
 The optional `scope.idPrefix` in `project.yaml` sets this project's mission and slice ID prefix: two or three uppercase
@@ -131,8 +182,26 @@ read-only check is `rig skill loadout --runtime <claude-code|codex> --cwd
 be inspected, which leaves any difference unknown, and a confirmed difference
 doesn't prove a deliberate local edit. A seat's own skills, kept outside the
 project (0.7.1 and later), are listed with where they're stored by
-`rig skill loadout --seat <session|self> --json`; that read doesn't classify
-them. A global or untracked copy has no install
+`rig skill loadout --seat <session|self> --json`. That read also compares each
+of them with what the seat's spec declares today, in four separate states:
+declared, resolved to a source, projected into the seat's storage (OpenRig's
+copy as it wrote it, behind its source, edited, or absent), and loaded, which
+OpenRig can't read from a file and so reports as unknown while the seat runs.
+Projected comes from OpenRig's records of writing each copy (`skill-loadout.json`
+and `skill-projections.json` in the seat's storage): when `skill-projections.json`
+is missing, or either record can't be read, a copy no readable record covers is
+reported as projected unknown. The read compares the seat's stored selection too:
+a skill it still selects that the spec no longer declares is named, with or
+without a folder in the storage, and a stored selection that is missing or can't
+be read is reported as such, never compared as if it were empty. A
+skill declared but absent is named, and so is one no longer declared: `--apply`
+removes OpenRig's unchanged copy of it and keeps a copy someone edited, naming
+both. Only `--apply` removes a copy for that reason, and a fresh launch keeps it.
+Two existing removals are unchanged: the seat's managed loadout removes OpenRig's
+unchanged copy of a loadout skill that's no longer selected, at a launch as at
+`--apply`, and a restore of a skill set to `on_restore: follow_source` removes
+OpenRig's unchanged copy of one the profile no longer selects. `rig skill audit`
+gives the same comparison for every seat, outside its findings. A global or untracked copy has no install
 record, so its origin stays unknown: ask the skill's owner, and don't move global
 skills into a project just to get one.
 

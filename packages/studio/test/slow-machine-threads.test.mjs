@@ -1,5 +1,5 @@
 // The slow-machine place (server/places/machines.mjs) and team recovery's read of it (server/places/recovery.mjs): a list answer that
-// lands after Forget, a part read after a whole one, and a read cut short of agents. Invented machines and seats only.
+// lands after Forget (read afresh), a part read after a whole one, and a read cut short of agents. Invented machines and seats only.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync } from "node:fs";
@@ -12,12 +12,13 @@ const hosts = [{ id: "laptop", transport: "http", url: "http://laptop:7433", nam
 const nodeOf = (seat) => [{ nodeId: `n-${seat}`, canonicalSessionName: seat, nodeKind: "agent", runtime: "claude-code", sessionStatus: "running", logicalId: `x.${seat.split("@")[0]}` }];
 const savedFor = (file, id) => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).machines?.[id] ?? null : null);
 
-test("a host list that answers after Forget is never kept, and the agents read waiting on it neither goes on nor saves the machine back", async () => {
+test("a host list that answers after Forget is never kept: the list is read afresh, and the agents read waiting on it neither goes on nor saves the machine back", async () => {
   const dir = mkdtempSync(join(tmpdir(), "forget-")), file = join(dir, "machine-agents.json");
-  let release = () => {}, listReads = 0, nodesRead = 0;
+  let release = () => {}, listReads = 0, nodesRead = 0, forgot = false;
   const held = new Promise((r) => { release = r; });
+  // The first list read began before Forget and still names the machine; Core's registry has dropped it by the time of any read after.
   const daemon = async (p) => {
-    if (p === "/api/hosts") { listReads++; if (listReads === 1) await held; return { status: 200, body: { hosts } }; }
+    if (p === "/api/hosts") { listReads++; if (listReads === 1) { await held; return { status: 200, body: { hosts } }; } return { status: 200, body: { hosts: forgot ? [] : hosts } }; }
     if (p.startsWith("/api/rigs/nodes")) return { status: 404, body: null };
     if (p.startsWith("/api/ps?")) return { status: 200, body: [{ rigId: "r1", name: "team", rigName: "team" }] };
     if (p.includes("/nodes")) { nodesRead++; return { status: 200, body: nodeOf("lead@team") }; }
@@ -26,13 +27,13 @@ test("a host list that answers after Forget is never kept, and the agents read w
   const m = createMachines({ now: () => 1_000_000 }); m.useDataDir?.(dir);
   const reading = m.agents(daemon, "laptop");   // waits on the list
   await new Promise((r) => setTimeout(r, 10));
-  m.drop("laptop");                              // Forget, while the list is still out
+  forgot = true; m.drop("laptop");              // Forget, while the list is still out
   release(); const r = await reading;
-  assert.notEqual(r.status, 200, `the read stops at the listing Forget made old: ${JSON.stringify(r.body)}`);
+  assert.notEqual(r.status, 200, `the read never goes on from the listing Forget made old: ${JSON.stringify(r.body)}`);
   assert.equal(nodesRead, 0, "its agents were never read on that listing");
   assert.equal(savedFor(file, "laptop"), null, "and never saved back");
-  await m.machines(daemon);
-  assert.equal(listReads, 2, "the old answer wasn't kept as the list: the next read asks again");
+  assert.equal(listReads, 2, "the old answer wasn't kept as the list: it was read afresh");
+  assert.deepEqual((await m.machines(daemon)).machines, [], "the fresh read is the list");
 });
 
 test("a part read after a whole one is the answer now, but the whole one stays the last good agents a slow read shows", async () => {
@@ -67,23 +68,24 @@ test("a read cut short of agents or rigs is unread for team recovery (no sure 0)
   assert.equal(read({ truncated: { agents: 0, rigs: 0, services: 3 } }).cut, false, "services only: every agent was seen");
   assert.equal(read({}).cut, false);
   const src = readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(!got\.machine \|\| got\.machine\.stale \|\| got\.cut\) remoteUnread = true;/, "recovery makes a cut read unread");
+  assert.match(src, /if \(!got\.machine \|\| got\.machine\.stale \|\| got\.cut\) \{ if \(excusable\(m\.id\)\) excused\.push\(m\.id\); else remoteUnread = true; \}/, "recovery makes a cut read unread (unless the machine is off or gone)");
 });
 
-test("a host list made old by Forget is a list read that went wrong for team recovery too (listFailed), never a sure empty list", async () => {
-  let release = () => {}, listReads = 0;
+test("a host list made old by Forget is read afresh for team recovery too: nothing from the old listing, and the fresh read decides", async () => {
+  let release = () => {}, listReads = 0, forgot = false;
   const held = new Promise((r) => { release = r; });
   const daemon = async (p) => {
-    if (p === "/api/hosts") { listReads++; if (listReads === 1) await held; return { status: 200, body: { hosts } }; }
+    if (p === "/api/hosts") { listReads++; if (listReads === 1) { await held; return { status: 200, body: { hosts } }; } return { status: 200, body: { hosts: forgot ? [] : hosts } }; }
     return { status: 404, body: null };
   };
   const m = createMachines({ now: () => 1_000_000 });
   const reading = m.machinesOf(daemon);   // team recovery's list read, out when Forget comes
   await new Promise((r) => setTimeout(r, 10));
-  m.drop("laptop");
+  forgot = true; m.drop("laptop");
   release(); const list = await reading;
   assert.deepEqual(list.machines, [], "nothing from the old listing");
-  assert.equal(m.listFailed(list), true, "recovery reads it as unread, so it keeps other machines' cards and never says a sure 0");
+  assert.equal(listReads, 2, "read afresh");
+  assert.equal(m.listFailed(list), false, "the fresh read is a whole one: a sure answer");
   const host = readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   assert.match(host, /const listFailed = !Array\.isArray\(list\?\.machines\) \|\| machinesPlace\.listFailed\?\.\(list\) === true;/, "the recovery check it reaches");
 });

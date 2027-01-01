@@ -33,6 +33,7 @@ import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
 import { PERMISSIONS_DENY } from "../domain/runner-permissions.js";
+import { renameSeat } from "./seat-rename.js";
 import { readSeatRigCliReport } from "../domain/seat-rig-cli-report.js";
 
 export const seatRoutes = new Hono();
@@ -47,6 +48,8 @@ seatRoutes.use("*", async (c, next) => {
   if (refusal) return c.json(refusal.body, refusal.status);
   return next();
 });
+
+seatRoutes.post("/rename", c => renameSeat(c, ref => seatLifecycleService(c).resolveSeatForMove(ref)));
 
 seatRoutes.post("/set-input-route/:seatRef", async c => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => null);
@@ -243,7 +246,9 @@ seatRoutes.get("/status/:seatRef", async (c) => {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
   const service = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
     seatActivity: c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined,
-    compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined });
+    compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined,
+    // Why an awake on_demand seat isn't sleeping now: the reaper's latest decision, when the reaper runs here.
+    reaperDecision: (nodeId) => (c.get("seatReaper" as never) as import("../domain/seat-reaper-service.js").SeatReaperService | undefined)?.decisionFor(nodeId) ?? null });
   // A seat at this machine's own location is this machine's, as send, capture and transcript read it. Another machine's relay
   // asks here which seat a name reaches (typing-off.ts seatOn), so its typing_off choice follows the seat in that form too.
   const seatRef = localSeatAddress(c.req.param("seatRef")!, rigRepo.db);
@@ -584,7 +589,7 @@ const handoverHandler = (checked: boolean) => async (c: Context) => {
   if (result.code === "tmux_probe_failed") {
     return c.json(result, 502);
   }
-  if (result.code === "address_conflict" || result.code === "current_occupant_required" ||
+  if (result.code === "rename_committed_moves_pending" || result.code === "address_conflict" || result.code === "current_occupant_required" ||
     result.code === "discovered_not_active" ||
     result.code === "successor_tmux_absent" ||
     result.code === "successor_already_managed" ||
@@ -760,7 +765,7 @@ seatRoutes.post("/move-work", async (c) => {
   if (result.ok) return c.json(result, 200);
   const status = result.code === "seat_not_found" ? 404
     : result.code === "move_id_reused" || result.code === "plan_changed" || result.code === "plan_seats_mismatch"
-      || result.code === "seat_address_conflict" ? 409 : 400;
+      || result.code === "seat_address_conflict" || result.code === "rename_committed_moves_pending" ? 409 : 400;
   return c.json(result, status);
 });
 seatRoutes.post("/set-permissions/node/:nodeId", setPermissionsHandler);

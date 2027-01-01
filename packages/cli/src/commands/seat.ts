@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
+import { usageLimitResetWords, usageLimitWords, type UsageLimitFields } from "../lib/seat-activity.js";
 import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
@@ -77,7 +78,7 @@ interface SeatStatusResponse {
   permissions?: {
     selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: { mode: string } | null;
-    lastLaunchArguments: { value: string | null; approvalPolicy?: string } | null;
+    lastLaunchArguments: { value: string | null; approvalPolicy?: string; claudeNotesFolder?: string | null } | null;
     /** The mode Claude itself last reported from this occupant's hooks ("default" is Manual). */
     claudeModeNow?: { mode: string; observedAt: string | null };
     nativeEffect: "unverified";
@@ -103,10 +104,18 @@ interface SeatStatusResponse {
     };
   };
   session_status: string | null;
-  activityState?: { display: string; needsInput: { count: number; reason: string | null } } | null;
+  activityState?: { display: string; needsInput: { count: number; reason: string | null };
+    /** #99: the usage limit the activity oracle holds: when it was seen, its stated reset and where that reset stands. */
+    usageLimit?: (UsageLimitFields & { rung?: string }) | null } | null;
+  /** Beside a held usage limit only: the seat's current sign-in or billing failure, which the limit's reset won't fix. */
+  agentActivity?: { reason?: string | null; rawSubtype?: string | null; eventAt?: string | null; sampledAt?: string | null } | null;
   external_attachment?: { liveness: "unknown"; lastOwnQueueAction: { at: string; qitemId: string; state: string } | null;
     lastOwnQueueActionRead?: "read" | "unavailable" };
   standby_stopped?: true;
+  on_demand?: true;
+  on_demand_sleep?: "on" | "seat_scale_off" | "observe_only" | "rig_protected" | "reaper_stopped" | "unknown";
+  reaper_end?: string;
+  reaper_decision?: string;
   /** The seat's state as `rig ps --nodes` shows it; absent from an older daemon. */
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
@@ -390,10 +399,32 @@ function printHuman(status: SeatStatusResponse): void {
     console.log(`  Its own last queue action: ${attached.lastOwnQueueActionRead === "unavailable" ? "couldn't be read"
       : last ? `${last.state} on ${last.qitemId} at ${last.at}` : "none recorded"}. Work sent to it waits until that program reads its queue.`);
   } else {
-    console.log(`Session: ${status.standby_stopped ? "standby (wakes for queued work)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
+    console.log(`Session: ${status.standby_stopped ? "asleep (queued work wakes it)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
       ? "needs attention (its session record is running; rig ps shows it as att)"
       : status.lifecycle_state === "not_answering" ? "not answering (its session record is running, but its tmux server gives no answer)"
       : display(status.session_status, "unknown")}`);
+    // An on_demand seat sleeps once its work is done: said beside its session, asleep or awake.
+    if (status.on_demand) console.log(`On demand: yes, ${{
+      on: "and it sleeps once its work is done; queued work wakes it into the same conversation",
+      seat_scale_off: "but it doesn't sleep: seat scaling is off (policies.seat_scale.enabled)",
+      observe_only: "but it doesn't sleep: seat scaling only observes (policies.seat_scale.observe)",
+      rig_protected: "but it doesn't sleep: its rig is protected (policies.seat_scale.protected_rigs)",
+      reaper_stopped: `but it doesn't sleep: the seat reaper has stopped (${status.reaper_end ?? "its recorded end"}) until that's cleared; see seat-scaling.md`,
+      unknown: "but whether it sleeps here couldn't be read",
+    }[status.on_demand_sleep ?? "unknown"]}`);
+    // Awake, where it does sleep: why it isn't asleep now, as the reaper last decided.
+    const notYet: Record<string, string> = {
+      "input-not-empty": "its input box has text in it, or couldn't be read",
+      "quiet-window": "it's waiting out its quiet window after its last turn",
+      "pending-work": "it has work to do",
+      "ineligible": "it isn't idle at its prompt, or it's a kind of seat that doesn't sleep (one OpenRig didn't start, a fresh-start restore policy, a pool seat)",
+      "defer-probe-failed": "its activity or conversation couldn't be read",
+      "post-compact-stage-owed": "it owes a post-compaction restore step",
+      "guard-holds": "its typing protection keeps OpenRig from stopping it",
+      "activity-moved": "it started working again just as it was going to sleep",
+    };
+    if (status.on_demand && status.on_demand_sleep === "on" && status.reaper_decision)
+      console.log(`  Not asleep now: ${notYet[status.reaper_decision] ?? status.reaper_decision}.`);
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
@@ -409,7 +440,20 @@ function printHuman(status: SeatStatusResponse): void {
   }
   if (status.activityState) {
     const reason = status.activityState.needsInput.count > 0 ? status.activityState.needsInput.reason : null;
-    console.log(`Activity: ${status.activityState.display}${reason ? ` (${reason})` : ""}`);
+    const limit = status.activityState.usageLimit;
+    // #99: held at its usage limit, with when that was seen, so a reader can weigh how current it is. A question the oracle
+    // counts is the activity; the limit it doesn't clear prints on its own line.
+    // A current sign-in or billing failure beside the limit is the activity: waiting for the reset won't fix it, so the
+    // reset prints on its own line under it.
+    const failure = limit && !reason ? providerFailureWords(status.agentActivity) : null;
+    if (failure) {
+      console.log(`Activity: ${failure}; waiting for the usage limit's reset won't fix it`);
+      console.log(`Usage limit: ${usageLimitResetWords(limit!)}; seen ${limit!.observedAt}`);
+    } else if (limit && !reason) console.log(`Activity: ${usageLimitWords(limit)}; seen ${limit.observedAt}`);
+    else {
+      console.log(`Activity: ${status.activityState.display}${reason ? ` (${reason})` : ""}`);
+      if (limit) console.log(`Usage limit: ${usageLimitResetWords(limit)}; seen ${limit.observedAt}`);
+    }
   }
   const stop = status.permission_stop;
   if (stop && stop.state !== "unavailable") {
@@ -451,6 +495,9 @@ function printHuman(status: SeatStatusResponse): void {
   }
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);
+  if (status.permissions?.lastLaunchArguments?.claudeNotesFolder) {
+    console.log(`Notes folder added at launch: ${terminalJson(status.permissions.lastLaunchArguments.claudeNotesFolder)}`);
+  }
   if (status.permissions?.account) {
     const p = status.permissions;
     const a = p.account!;
@@ -717,6 +764,33 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
     console.log(JSON.stringify(result.data, null, json ? undefined : 2));
     if (result.status >= 400) process.exitCode = result.status >= 500 ? 2 : 1;
   };
+  cmd.command("rename")
+    .argument("<seat>", "Canonical session, logical id or exact durable node id on this daemon")
+    .requiredOption("--to <pod.member>", "New logical name in the same rig; no alias remains")
+    .option("--dry-run", "List stopped-seat readiness, files, work, timers, bindings and omissions without changing anything")
+    .option("--rename-id <id>", "Retry this exact operation after a lost answer or an interrupted file move")
+    .option("--reason <text>", "Why the seat is renamed; required for apply")
+    .option("--operator <address>", "Operator when no managed sender identity is present")
+    .option("--json", "Print JSON for agents")
+    .description("Rename an intentionally stopped managed seat in place, preserving its identity and leaving its old name free")
+    .action(async (source: string, opts: { to: string; dryRun?: boolean; renameId?: string; reason?: string; operator?: string; json?: boolean }) => {
+      if (!opts.dryRun && !opts.reason?.trim()) { console.error("Apply needs --reason <text>; use --dry-run to inspect first."); process.exitCode = 1; return; }
+      const deps = getDeps(), daemon = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(daemon, { json: opts.json })) return;
+      const renameId = opts.dryRun ? undefined : opts.renameId ?? `rename-${randomUUID()}`;
+      if (renameId) console.error(`Rename id: ${renameId}. If the answer is lost, repeat this command with --rename-id ${renameId}; its recorded node is used even if the old name is reused.`);
+      try {
+        const result = await deps.clientFactory(getDaemonUrl(daemon)).post<Record<string, unknown>>("/api/seat/rename", {
+          source, to: opts.to, dryRun: !!opts.dryRun,
+          ...(renameId ? { renameId } : {}), ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.operator ? { operator: opts.operator } : {}),
+        }, { timeoutMs: 60_000 });
+        console.log(JSON.stringify(result.data, null, opts.json ? undefined : 2));
+        if (result.status >= 400 || result.data.ok !== true) process.exitCode = 1;
+      } catch (error) {
+        console.error(`Rename outcome is unknown: ${error instanceof Error ? error.message : "daemon request failed"}. ${renameId ? `Retry the same command with --rename-id ${renameId}.` : "Preview again."}`);
+        process.exitCode = 1;
+      }
+    });
   cmd.command("history")
     .requiredOption("--rig <rig>", "Rig name or ID")
     .requiredOption("--node-id <id>", "Exact durable node ID")
@@ -3149,4 +3223,14 @@ function printClaudeRestartVerify(data: Record<string, unknown>): void {
   }
   const versions = data["versions"] as { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null } };
   console.log(`Target version: ${versions.target ?? "unknown"}; the replacement runs ${versions.observedAfter.executable ?? "an executable that couldn't be read"}${versions.observedAfter.sameAsTarget === true ? " (the target)" : versions.observedAfter.sameAsTarget === false ? " (not the target)" : ""}.`);
+}
+
+/** The seat's current sign-in or billing failure in words, with Claude's own value when it's a plain identifier and when it
+ *  was seen; null for anything else. */
+function providerFailureWords(activity: SeatStatusResponse["agentActivity"]): string | null {
+  const what = activity?.reason === "provider_auth_error" ? "sign-in failed" : activity?.reason === "provider_billing_error" ? "billing failed" : null;
+  if (!what) return null;
+  const raw = activity!.rawSubtype && /^[a-z0-9_]{1,64}$/.test(activity!.rawSubtype) ? `, ${activity!.rawSubtype}` : "";
+  const at = activity!.eventAt ?? activity!.sampledAt;
+  return `${what} (${activity!.reason}${raw})${at ? `; seen ${at}` : ""}`;
 }

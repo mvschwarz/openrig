@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { isCodexLiveWorkingFrame, readInputBox, readSeatBeforePaste, type InputBoxReading, type SeatReading } from "../src/domain/session-transport.js";
+import { classifyPaneActivity, isCodexLiveWorkingFrame, readInputBox, readSeatBeforePaste, type InputBoxReading, type SeatReading } from "../src/domain/session-transport.js";
 
 // Real Claude Code 2.1.296 and Codex 0.160.0 frames (see fixtures/input-box/README.md), plus upstream's own
 // 2.1.289 crops and the Codex 0.160.0 update menu. Frames not captured are one-line edits of a real frame,
@@ -262,6 +262,112 @@ describe("readInputBox: Codex 0.171.0 frames at 80 columns, the status line wrap
     ])("%s reads unrecognized", (_name, edit) => {
       expect(readInputBox(edit(), "codex", own)).toBe("unrecognized");
     });
+  });
+});
+
+// Codex 0.171.0's footer can take three rows under the prompt (a status line wrapped onto a second row) and 0.177.3's box
+// closes with a rule, so the prompt row sits above the last three rows, where the idle check used to stop.
+describe("classifyPaneActivity: Codex's empty input box above a footer taller than two rows", () => {
+  const codexState = (pane: string) => classifyPaneActivity(pane, { runtime: "codex" });
+  const IDLE = { state: "agent_idle", reason: "idle_prompt", evidence: "› Ask Codex to do anything" };
+  // Edit for the checks below: 0.177.3's status line wrapped onto a second row, as Codex wraps it in a narrower pane, so the
+  // prompt row stays above the last three rows even where the box's rules are read as blank rows.
+  const tall = (name: string) => {
+    const frame = read(name);
+    const edited = frame.replace(/^ {2}GPT-6\.3-Astra .*$/m, "$&\n  identity context (not a project task)");
+    expect(edited).not.toBe(frame);
+    return edited;
+  };
+
+  it.each([
+    "codex-0.171.0/idle.J", "codex-0.171.0/idle.raw", "codex-0.171.0/cleared-without-enter.J",
+    "codex-0.177.3/idle.J", "codex-0.177.3/idle.raw", "codex-0.177.3/cleared-without-enter.J",
+    // The turn after the Enter has finished ("Worked for 3s").
+    "codex-0.177.3/after-enter-15s.J",
+  ])("%s reads idle", (name) => {
+    expect(codexState(read(`${name}.txt`))).toEqual(IDLE);
+  });
+
+  // The last rows of a live 0.177.3 seat that `rig send --wait-for-idle` read unknown for its whole 30 s wait.
+  const liveBox = ["─".repeat(48), "› Ask Codex to do anything", "─".repeat(48),
+    "  gpt-6.2-astra xhigh · ~\\AppData\\Local\\OpenRig-native\\demo-trio · Verify OpenRig session identity",
+    "  ← for agents · ? for shortcuts", ""];
+  it("a live seat's box between rules, over its status line and hint row, reads idle", () => {
+    expect(codexState(liveBox.join("\n"))).toEqual(IDLE);
+  });
+
+  // The same seat's screen also held OpenRig's message, drawn by Codex on one row and cut to fit: history, not a status row.
+  it("a live seat's box reads idle under the message it was sent, cut to one row", () => {
+    const pane = ["› From: <unknown sender> To: dev-review@trio-review Sent: 12-18 19:32Z --- Live check, not a project task: without usi…",
+      "", "  Worked for 26s • 8:33 PM", "", ...liveBox].join("\n");
+    expect(codexState(pane)).toEqual(IDLE);
+  });
+
+  // Edits: spaces typed in the box. Codex draws its placeholder in an empty box, so a bare glyph is a draft of spaces.
+  it.each(["codex-0.171.0/idle.J", "codex-0.177.3/idle.J"])("%s with spaces typed over the placeholder doesn't read idle", (name) => {
+    const frame = name.startsWith("codex-0.177.3") ? tall(`${name}.txt`) : read(`${name}.txt`);
+    expect(frame.split("› Ask Codex to do anything")).toHaveLength(2);
+    expect(codexState(frame.replace("› Ask Codex to do anything", "›     ")).state).not.toBe("agent_idle");
+    expect(codexState(frame.replace("› Ask Codex to do anything", "›  \n   ")).state).not.toBe("agent_idle");
+  });
+
+  it("keeps a draft below a placeholder-shaped first row", () => {
+    const pane = editLine(read("codex-0.177.3/idle.J.txt"), codexBoxRow, ["› Ask Codex to do anything", "  my second line"]);
+    expect(codexState(pane).state).not.toBe("agent_idle");
+  });
+
+  // Edit: the draft's last row is an indented bare glyph, which alone looks like an empty prompt row.
+  it("a draft ending in an indented prompt glyph doesn't read idle", () => {
+    const lines = read("codex-0.171.0/staged-envelope.J.txt").split("\n");
+    const last = lines.findIndex((line) => line.includes("Reply: rig send"));
+    expect(last).toBeGreaterThan(0);
+    lines[last] = "  ›";
+    expect(codexState(lines.join("\n")).state).not.toBe("agent_idle");
+  });
+
+  // Edit: ten rows of incoming messages between the running turn and the box put its status row past the eight-row window.
+  it.each([")", " · 3 background terminals running"])("a distant working row ending in 'esc to interrupt%s' reads active", (ending) => {
+    const lines = tall("codex-0.177.3/after-enter-1s.J.txt").split("\n");
+    const working = lines.findIndex((line) => line.startsWith("• Working"));
+    expect(working).toBeGreaterThanOrEqual(0);
+    lines[working] = lines[working]!.replace("esc to interrupt)", "esc to interrupt" + ending);
+    const messages = Array.from({ length: 10 }, (_, i) => `  incoming message line ${i + 1}`);
+    const edited = [...lines.slice(0, working + 1), ...messages, ...lines.slice(working + 1)].join("\n");
+    expect(codexState(edited)).toMatchObject({ state: "agent_active", reason: "mid_work_pattern" });
+  });
+
+  // Edits: the status row as Codex 0.177.3 cuts it in a narrow pane, with and without its bullet.
+  it.each(["• Working on the test fixtures (…", "Working on the test fixtures (6m 12s…"])("%s just above the box isn't idle", (row) => {
+    const pane = editLine(tall("codex-0.177.3/after-enter-1s.J.txt"), line => line.startsWith("• Working"), row);
+    expect(codexState(pane).state).toBe("unknown");
+  });
+
+  // Edit: finished prose that starts with "Working", in place of the status row.
+  it("finished prose starting with 'Working' just above the box reads idle", () => {
+    const pane = editLine(tall("codex-0.177.3/after-enter-1s.J.txt"), line => line.startsWith("• Working"), "• Working tree is clean.");
+    expect(codexState(pane)).toEqual(IDLE);
+  });
+
+  // Edits: the hint Codex 0.177.3 draws under the box while it streams, in Vim insert mode and with another key bound.
+  it.each(["esc twice to interrupt", "f12 to interrupt"])("a box over '%s' isn't idle", (hint) => {
+    const frame = tall("codex-0.177.3/idle.J.txt");
+    expect(codexState(frame)).toEqual(IDLE);
+    expect(codexState(frame.replace("← for agents · ? for shortcuts", hint)).state).toBe("unknown");
+  });
+
+  it("a distant clipped status row isn't idle, and prose above the box is", () => {
+    const frame = tall("codex-0.177.3/after-enter-1s.J.txt");
+    const withRow = (row: string) => editLine(frame, line => line.startsWith("• Working"),
+      [row, ...Array.from({ length: 5 }, (_, i) => `  queued line ${i + 1}`)]);
+    for (const row of ["• Working on the test fixtures (6m 12s", "• Exploring (6m 1"]) expect(codexState(withRow(row)).state).toBe("unknown");
+    expect(codexState(withRow("• Working on the tests (2s per test), I found the bottleneck."))).toEqual(IDLE);
+    expect(codexState(withRow("• Working tree is clean."))).toEqual(IDLE);
+  });
+
+  it.each(["• Queued follow-up inputs", "↳ check the tests"])("treats %s as pending without a working row", (pending) => {
+    const pane = editLine(tall("codex-0.177.3/after-enter-1s.J.txt"), line => line.startsWith("• Working"), pending);
+    expect(readInputBox(pane, "codex", "")).toBe("queued");
+    expect(codexState(pane)).toMatchObject({ state: "agent_active", evidence: pending });
   });
 });
 

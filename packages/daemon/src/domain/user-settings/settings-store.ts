@@ -222,6 +222,7 @@ export const SETTINGS_VALID_KEYS = [
   "policies.seat_scale.observe",
   "policies.seat_scale.idle_threshold_minutes",
   "policies.seat_scale.max_reaps_per_24h",
+  "policies.seat_scale.on_demand_quiet_seconds",
   "policies.seat_scale.protected_rigs",
   "policies.seat_scale.opt_in_rigs",
   "snapshots.periodic.enabled",
@@ -295,6 +296,8 @@ export const SETTINGS_VALID_KEYS = [
   // Slice 22 outcome 9 — stream retention: unreferenced items older than N days or beyond the newest N.
   "retention.stream_days",
   "retention.stream_max_items",
+  // #4903: exec run events, removed this many days after the run's outcome; 0 keeps them.
+  "retention.exec_run_events_days",
   "stream.intake",
   "retention.batch_size",
   // S04 (OPR.0.5.5.4) — pickup-receipt stall threshold; net-new key, OPENRIG_* only,
@@ -406,6 +409,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "policies.seat_scale.observe": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OBSERVE" },
   "policies.seat_scale.idle_threshold_minutes": { primary: "OPENRIG_POLICIES_SEAT_SCALE_IDLE_THRESHOLD_MINUTES" },
   "policies.seat_scale.max_reaps_per_24h": { primary: "OPENRIG_POLICIES_SEAT_SCALE_MAX_REAPS_PER_24H" },
+  "policies.seat_scale.on_demand_quiet_seconds": { primary: "OPENRIG_POLICIES_SEAT_SCALE_ON_DEMAND_QUIET_SECONDS" },
   "policies.seat_scale.protected_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_PROTECTED_RIGS" },
   "policies.seat_scale.opt_in_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OPT_IN_RIGS" },
   "snapshots.periodic.enabled": { primary: "OPENRIG_SNAPSHOTS_PERIODIC_ENABLED" },
@@ -451,6 +455,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "retention.watchdog_keep_per_job": { primary: "OPENRIG_RETENTION_WATCHDOG_KEEP_PER_JOB" },
   "retention.stream_days": { primary: "OPENRIG_RETENTION_STREAM_DAYS" },
   "retention.stream_max_items": { primary: "OPENRIG_RETENTION_STREAM_MAX_ITEMS" },
+  "retention.exec_run_events_days": { primary: "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS" },
   "stream.intake": { primary: "OPENRIG_STREAM_INTAKE" },
   "retention.batch_size": { primary: "OPENRIG_RETENTION_BATCH_SIZE" },
   // S04 — net-new key; OPENRIG_* primary only.
@@ -543,6 +548,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "policies.seat_scale.observe": ["policies", "seatScale", "observe"],
   "policies.seat_scale.idle_threshold_minutes": ["policies", "seatScale", "idleThresholdMinutes"],
   "policies.seat_scale.max_reaps_per_24h": ["policies", "seatScale", "maxReapsPer24h"],
+  "policies.seat_scale.on_demand_quiet_seconds": ["policies", "seatScale", "onDemandQuietSeconds"],
   "policies.seat_scale.protected_rigs": ["policies", "seatScale", "protectedRigs"],
   "policies.seat_scale.opt_in_rigs": ["policies", "seatScale", "optInRigs"],
   "snapshots.periodic.enabled": ["snapshots", "periodic", "enabled"],
@@ -586,6 +592,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "retention.watchdog_keep_per_job": ["retention", "watchdogKeepPerJob"],
   "retention.stream_days": ["retention", "streamDays"],
   "retention.stream_max_items": ["retention", "streamMaxItems"],
+  "retention.exec_run_events_days": ["retention", "execRunEventsDays"],
   "stream.intake": ["stream", "intake"],
   "retention.batch_size": ["retention", "batchSize"],
   "queue.pickup_stall_threshold_minutes": ["queue", "pickupStallThresholdMinutes"],
@@ -954,6 +961,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "policies.seat_scale.observe": return true;
     case "policies.seat_scale.idle_threshold_minutes": return 240;
     case "policies.seat_scale.max_reaps_per_24h": return 12;
+    case "policies.seat_scale.on_demand_quiet_seconds": return 120;
     case "policies.seat_scale.protected_rigs": return '["coordination"]';
     case "policies.seat_scale.opt_in_rigs": return "[]";
     case "snapshots.periodic.enabled": return true;
@@ -1007,6 +1015,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "retention.watchdog_keep_per_job": return 50;
     case "retention.stream_days": return 30;
     case "retention.stream_max_items": return 20000;
+    case "retention.exec_run_events_days": return 30; // 0 = keep
     case "stream.intake": return "queue.worker";
     case "retention.batch_size": return 500;
     case "queue.pickup_stall_threshold_minutes": return 3;
@@ -1124,6 +1133,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
     // bad write turns every read into a failed pass and the reaper terminates itself.
     positiveIntegerConstraint("policies.seat_scale.max_reaps_per_24h")(raw, value);
     if (typeof value !== "number" || value > 10000) throw new RangeError("Seat reap cap must be 1..10000 reaps per 24h");
+  },
+  "policies.seat_scale.on_demand_quiet_seconds": (raw, value) => {
+    // An on-demand seat sleeps this long after its work is done: at least 30 seconds, at most a day.
+    positiveIntegerConstraint("policies.seat_scale.on_demand_quiet_seconds")(raw, value);
+    if (typeof value !== "number" || value < 30 || value > 86400) throw new RangeError("On-demand quiet window must be 30..86400 whole seconds");
   },
   // Range is clamped in coerceValue, not rejected here - this only guards the file-read path
   // (a hand-edited config.json) against a value of the wrong shape entirely.
@@ -1348,6 +1362,13 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "retention.closed_content_days": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
       throw new Error(`Invalid value for retention.closed_content_days: must be an integer >= 0 (0 keeps the content), got "${raw}"`);
+    }
+  },
+  "retention.exec_run_events_days": (raw, coerced) => {
+    // As retention.send_log_text_days below: a saved 1e21 reads back as the same whole number, never as the 30-day default.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.exec_run_events_days: must be an integer >= 0 (0 keeps them), got "${raw}"`);
     }
   },
   "retention.closed_metadata_days": (raw, coerced) => {
@@ -1579,6 +1600,17 @@ export class SettingsStore {
 
   constructor(configPath?: string) {
     this.configPath = configPath ?? DEFAULT_CONFIG_PATH;
+  }
+
+  /** Read-only references for rename preflight, including a saved value hidden by an environment override. */
+  explicitValues(key: SettingsValidKey): Array<{ source: "env" | "file"; value: unknown; location: string }> {
+    const values: Array<{ source: "env" | "file"; value: unknown; location: string }> = [];
+    const env = readEnv(ENV_MAP[key].primary, ENV_MAP[key].legacy);
+    if (env !== undefined && env !== "") values.push({ source: "env", value: env, location: ENV_MAP[key].primary });
+    const file = getNestedValue(this.readConfigFile(), KEY_TO_PATH[key]);
+    if (file !== undefined && file !== null && file !== "") values.push({ source: "file", value: file,
+      location: `${this.configPath}: ${KEY_TO_PATH[key].join(".")}` });
+    return values;
   }
 
   resolveOne(key: SettingsValidKey, fileConfig?: Record<string, unknown>, workspaceRoot?: string): ResolvedSetting {

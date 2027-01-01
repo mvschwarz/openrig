@@ -296,9 +296,9 @@ window.harness.run = async () => {
   const page = (agent, tab = "") => R(ctx.href({ agent, ...(tab ? { tab } : {}) }));
   await place.main(main(), page("m:laptop:checker@team", "about"), fresh(), again());
   check("its page names it and its machine", main().querySelector(".ahead2 b")?.textContent === "checker" && $("#main [data-machine-sub]")?.textContent === "Codex · dev · laptop", $("#main [data-machine-sub]")?.textContent);
-  check("its state, in the Agents pages' words", $("#main [data-machine-chip] [data-true-state]")?.textContent === "Offline", $("#main [data-machine-chip]")?.textContent);
+  check("its state, in the Agents pages' words", $("#main [data-machine-chip] [data-true-state]")?.textContent === "Stopped unexpectedly", $("#main [data-machine-chip]")?.textContent);
   const about = Object.fromEntries($$("#main table.tbl tr").map((tr) => [tr.cells[0]?.textContent, tr.cells[1]?.textContent]));
-  check("About rows: machine, seat, app, model and the same state", about.Machine === "laptop" && about.Seat === "checker@team" && about.App === "Codex" && about.Model === "opus" && about.State === "Offline", JSON.stringify(about));
+  check("About rows: machine, seat, app, model and the same state", about.Machine === "laptop" && about.Seat === "checker@team" && about.App === "Codex" && about.Model === "opus" && about.State === "Stopped unexpectedly", JSON.stringify(about));
   const tabs = $$("#main nav[data-machine-tabs] a");
   check("its tabs: Conversation, Terminal, Work, What it knows and About, each at its own address, About selected", tabs.map((a) => a.textContent).join("|") === `Conversation|${MTWORDS.terminal}|Work|What it knows|${MTWORDS.about}`
     && tabs.every((a) => a.getAttribute("href") === ctx.href({ agent: "m:laptop:checker@team", tab: a.dataset.tab })) && tabs.find((a) => a.getAttribute("aria-current") === "page")?.textContent === MTWORDS.about, tabs.map((a) => `${a.textContent}=${a.getAttribute("href")}`).join(" "));
@@ -423,6 +423,15 @@ window.harness.run = async () => {
   await addPage();
   check("no lead: the owner links it here, never 'Only the owner' or 'ask your lead'", !!$("#main [data-own-rig] [data-link-form]") && !/Only the owner/.test(own()) && !$("#main [data-or-lead]") && !/ask your lead/i.test(own()), own());
   ctx.lead = lead;
+
+  // Smaller cards hide their links, but a seat that can be restarted keeps its Restart, however it stopped.
+  const seat = H.roster[0], roster = H.roster;
+  H.roster = [seat, { ...seat, id: "rests@team", name: "rests", state: "stopped" }, { ...seat, id: "crashed@team", name: "crashed", state: "detached" }]; reset();
+  await place.main(main(), R("/agents?view=cards&size=smaller"), fresh(), again()); await until(() => !!card("rests@team"));
+  const shown = (id, sel) => !!card(id)?.querySelector(sel)?.getClientRects().length;
+  check("Smaller cards: Restart shows on a stopped seat and on one that stopped unexpectedly", shown("rests@team", "[data-restart]") && shown("crashed@team", "[data-restart]"));
+  check("Smaller cards: a running seat's links stay hidden", !!card(LEAD)?.querySelector(".or-agent-card-links a") && !shown(LEAD, ".or-agent-card-links a"));
+  H.roster = roster; store.delete("size");
 
   again(); main().replaceChildren(); side().replaceChildren(); reset();
   return out;

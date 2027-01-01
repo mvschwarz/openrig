@@ -270,7 +270,8 @@ export interface QueueTransition {
    *  transport chokepoint; null/absent = claimed-era (pre-verification), never re-labeled. */
   identityProvenance: string | null;
   /** With `principal:v1`, the checked MCP caller (JSON: source, id and optional grant/version).
-   *  With `gateway:slack:v1`, the registered person's entity id mapped from Slack. Otherwise null. */
+   *  With `gateway:slack:v1` or `gateway:text:v1`, the registered person's entity id mapped from Slack or from their
+   *  phone. Otherwise null. */
   identityPrincipal: string | null;
   /** The recorded writer's runtime at the time of the write, when known. */
   writerRuntime?: string;
@@ -288,7 +289,7 @@ export interface QueueTransitionInput {
   /** P21 §4 era-stamp: the route passes `transport:v1` when actorSession came from the transport
    *  header chokepoint; omit (null) for system/claimed-era transitions — absence is the marker. */
   identityProvenance?: string | null;
-  /** The MCP principal (`principal:v1`) or registered person (`gateway:slack:v1`) that made this change. */
+  /** The MCP principal (`principal:v1`) or registered person (`gateway:slack:v1`, `gateway:text:v1`) that made this change. */
   identityPrincipal?: string | null;
   writerRuntime?: string;
   ownerNotificationKind?: string | null;
@@ -511,8 +512,9 @@ export class QueueTransitionLog {
       input.closureReason ?? null,
       input.closureTarget ?? null,
     ];
-    // Preserve the recorded caller or mapped Slack person; this attribution grants no permission.
-    const principal = (input.identityProvenance === "principal:v1" || input.identityProvenance === "gateway:slack:v1")
+    // Preserve the recorded caller, or the person a Slack reply or a text was mapped to; this attribution grants no permission.
+    const principal = (input.identityProvenance === "principal:v1" || input.identityProvenance === "gateway:slack:v1"
+      || input.identityProvenance === "gateway:text:v1")
       && this.hasIdentityPrincipalColumn ? input.identityPrincipal ?? null : null;
     if (this.hasIdentityProvenanceColumn) {
       columns.push("identity_provenance");
