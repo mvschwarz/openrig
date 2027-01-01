@@ -2239,6 +2239,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
 
   const deps: AppDeps = {
+    ...(hostHold.path ? { hostHoldState: () => (hostHold.current() ? "held" as const : "clear" as const) } : {}),
     environmentDriver,
     environmentArtifactRoot: nodePath.join(runtimeSettings.workspaceRoot, "artifacts", "environments"),
     environmentStateRoot: nodePath.join(OPENRIG_HOME, "state", "environment-checkpoints"),

@@ -10,7 +10,8 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
-import { createFullTestDb } from "./helpers/test-app.js";
+import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { EventLoopMonitor } from "../src/domain/event-loop-monitor.js";
 
 let dir: string;
 let file: string;
@@ -133,5 +134,24 @@ describe("launching while the machine holds", () => {
     const restored = await l.launchNode(rig.id, "dev1-impl", { processLimitsMode: "recovery" });
     expect(restored.ok ? "ok" : restored.code).not.toBe("host_hold");
     expect(createSession).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the host hold on /healthz", () => {
+  it.each([false, true])("says held or clear where it's configured, and nothing where it isn't (monitor: %s)", async (monitored) => {
+    const db = createFullTestDb();
+    const monitor = monitored ? new EventLoopMonitor() : undefined;
+    const hold = new HostHoldFile(file, () => Date.now(), 0);
+    const held = createTestApp(db, { eventLoopMonitor: monitor, appDeps: { hostHoldState: () => (hold.current() ? "held" : "clear") } }).app;
+    const plain = createTestApp(db, { eventLoopMonitor: monitor }).app;
+    try {
+      expect(await (await held.request("/healthz")).json()).toMatchObject({ status: "ok", hostHold: "clear" });
+      fs.writeFileSync(file, JSON.stringify({ reason: "disk" }));
+      expect(await (await held.request("/healthz")).json()).toMatchObject({ status: "ok", hostHold: "held" });
+      expect(await (await plain.request("/healthz")).json()).not.toHaveProperty("hostHold");
+    } finally {
+      monitor?.stop();
+      db.close();
+    }
   });
 });
