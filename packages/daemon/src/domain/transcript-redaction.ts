@@ -135,6 +135,17 @@ function truncatedKeyStart(t: string, end: number, floor: number): number {
     const line = t.slice(from, lineEnd);
     const wholeBody = PRIVATE_KEY_BODY_LINE.test(line) && (lastLine || line.trim().length >= PARTIAL_BODY_MIN);
     if (wholeBody || PRIVATE_KEY_HEADER_LINE.test(line)) { start = from; at = from; lastLine = false; continue; }
+    // An encrypted traditional key has one blank line between its Proc-Type/DEK-Info headers and its body (RFC 1421). The walk
+    // crosses it only into a header line above; a blank line above anything else ends the key, since base64 text never
+    // holds one (RFC 7468).
+    if (line.trim() === "" && start < end) {
+      const upper = lineBreakBefore(t, from);
+      if (upper > 0 && from - upper >= floor) {
+        const headerEnd = from - upper;
+        const headerFrom = lineStart(t, headerEnd, floor);
+        if (PRIVATE_KEY_HEADER_LINE.test(t.slice(headerFrom, headerEnd))) { start = headerFrom; at = headerFrom; lastLine = false; continue; }
+      }
+    }
     const tail = blanksStart(t, lineEnd, from);
     const chunk = bodyRunStart(t, tail, from);
     return tail - chunk >= PARTIAL_BODY_MIN ? chunk : start;
@@ -160,8 +171,9 @@ function redactTruncatedPrivateKeys(text: string): string {
   return out + text.slice(last);
 }
 
-/** Whether any credential shape occurs in the text. Builds fresh non-global probes, since the global patterns
- *  carry `lastIndex` between calls. */
+/** Whether any credential shape occurs in the text: the same ones redactTranscriptContent masks, a private key whose BEGIN
+ *  line isn't in the text included. Builds fresh non-global probes, since the global patterns carry `lastIndex` between calls. */
 export function hasTranscriptSecret(text: string): boolean {
-  return TRANSCRIPT_SECRET_PATTERNS.some((pattern) => new RegExp(pattern.source, pattern.flags.replace("g", "")).test(text));
+  return TRANSCRIPT_SECRET_PATTERNS.some((pattern) => new RegExp(pattern.source, pattern.flags.replace("g", "")).test(text))
+    || redactTruncatedPrivateKeys(text) !== text;
 }

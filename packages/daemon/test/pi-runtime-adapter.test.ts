@@ -14,8 +14,9 @@ import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 import {
   piSeatPaths, buildPiRunnerCommand, buildPiChildArgs, buildPiChildEnv,
   PI_ENV_BASELINE_VARS,
-  providerFromModel, parsePiRunnerState, buildPendingRunnerState, PI_RUNNER_READY_MARKER,
+  providerFromModel, parsePiRunnerState, buildPendingRunnerState, PI_RUNNER_READY_MARKER, piRunnerInterpreter,
 } from "../src/adapters/pi-runner-protocol.js";
+import { shellWord } from "../src/adapters/shell-quote.js";
 import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS } from "../src/domain/seat-env.js";
 
 const STATE_ROOT = "/openrig-home/state/pi";
@@ -97,12 +98,24 @@ describe("pi-runner-protocol", () => {
     expect(p.runnerStatePath).toBe(nodePath.join(STATE_ROOT, SESSION, "runner-state.json"));
   });
 
+  // A daemon whose interpreter path holds a space: the command quotes it, and the assertions above read it the same way.
+  it("quotes an interpreter path that holds a space", () => {
+    const original = Object.getOwnPropertyDescriptor(process, "execPath")!;
+    Object.defineProperty(process, "execPath", { ...original, value: "/opt/Node Dist/bin/node" });
+    try {
+      const cmd = buildPiRunnerCommand({ runnerEntryPath: RUNNER, sessionName: SESSION, stateRoot: STATE_ROOT, cwd: "/work", trust: "no-approve", launchId: "launch-1" });
+      expect(cmd.startsWith(`'/opt/Node Dist/bin/node' '${RUNNER}'`)).toBe(true);
+      expect(cmd).toContain(`${shellWord(piRunnerInterpreter())} '${RUNNER}'`);
+    } finally { Object.defineProperty(process, "execPath", original); }
+  });
+
   it("builds the pane command with an EXPLICIT trust flag (BR-5) and no @file args", () => {
     const cmd = buildPiRunnerCommand({
       runnerEntryPath: RUNNER, sessionName: SESSION, stateRoot: STATE_ROOT,
       cwd: "/work", trust: "no-approve", model: "zai/glm-5.2", launchId: "launch-1",
     });
-    expect(cmd).toContain(`${process.execPath} '${RUNNER}'`);
+    // The interpreter is written as the builder writes it, quoted for the shell when its path needs quoting.
+    expect(cmd).toContain(`${shellWord(piRunnerInterpreter())} '${RUNNER}'`);
     expect(cmd).toContain("--launch-id 'launch-1'");
     expect(cmd).toContain("--no-approve");
     expect(cmd).toContain("--model 'zai/glm-5.2'");
@@ -1000,7 +1013,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
       runtime: "pi",
     });
     expect(sendShellCommand.mock.calls[0]![1]).toContain(
-      `${process.execPath} '/daemon-dist/adapters/pi-runner.js'`,
+      `${shellWord(piRunnerInterpreter())} '/daemon-dist/adapters/pi-runner.js'`,
     );
     expect(sendShellCommand.mock.calls[0]![1]).toContain(
       "--launch-wrapper-arg '/resolved/bin/my-wrapper' --launch-wrapper-arg 'arg 1' --launch-wrapper-arg '--leading' --launch-wrapper-arg '' --launch-wrapper-arg '--'",
@@ -1097,7 +1110,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
     expect(wrappedSend).toHaveBeenCalledTimes(2);
     const expectedFlags = "--launch-wrapper-arg '/abs/bin/wrapper' --launch-wrapper-arg '--flag' --launch-wrapper-arg '--'";
     expect(wrappedSend.mock.calls[0]![1]).toContain(expectedFlags);
-    expect(wrappedSend.mock.calls[1]![1].startsWith(`${process.execPath} '`)).toBe(true);
+    expect(wrappedSend.mock.calls[1]![1].startsWith(`${shellWord(piRunnerInterpreter())} '`)).toBe(true);
     expect(wrappedSend.mock.calls[1]![1]).toContain(expectedFlags);
 
     // Unwrapped (including empty array []): still retries bare cmd on launch_path_too_long without wrapper flags
@@ -1122,7 +1135,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
     );
     expect(unwrappedRes.ok).toBe(true);
     expect(unwrappedSend).toHaveBeenCalledTimes(2);
-    expect(unwrappedSend.mock.calls[1]![1].startsWith(`${process.execPath} '`)).toBe(true);
+    expect(unwrappedSend.mock.calls[1]![1].startsWith(`${shellWord(piRunnerInterpreter())} '`)).toBe(true);
     expect(unwrappedSend.mock.calls[1]![1]).not.toContain("--launch-wrapper-arg");
   });
 
@@ -1159,7 +1172,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
       target: { runtime: "pi", nodeId: "node-pi", accountHome: undefined },
     }]);
     const expectedFlags = "--launch-wrapper-arg '/abs/bin/my-wrapper' --launch-wrapper-arg '--opt' --launch-wrapper-arg '--'";
-    expect(sendShellCommand.mock.calls[0]![1]).toContain(`${process.execPath} '/daemon-dist/adapters/pi-runner.js'`);
+    expect(sendShellCommand.mock.calls[0]![1]).toContain(`${shellWord(piRunnerInterpreter())} '/daemon-dist/adapters/pi-runner.js'`);
     expect(sendShellCommand.mock.calls[0]![1]).toContain(expectedFlags);
 
     // Without seatLaunchEnvironment -> refused before sendShellCommand or sidecar write
@@ -1214,7 +1227,7 @@ describe("PiRuntimeAdapter and PiResumeAdapter launch_wrapper", () => {
     expect(tooLongRes.ok).toBe(true);
     expect(tooLongSend).toHaveBeenCalledTimes(2);
     expect(tooLongSend.mock.calls[0]![1]).toContain(expectedFlags);
-    expect(tooLongSend.mock.calls[1]![1].startsWith(`${process.execPath} '`)).toBe(true);
+    expect(tooLongSend.mock.calls[1]![1].startsWith(`${shellWord(piRunnerInterpreter())} '`)).toBe(true);
     expect(tooLongSend.mock.calls[1]![1]).toContain(expectedFlags);
   });
 });

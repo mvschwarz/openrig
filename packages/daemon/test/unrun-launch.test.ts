@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { TmuxAdapter, defaultTmuxFileOps } from "../src/adapters/tmux.js";
 import { describeFailedLaunchScreen, describePaneTail, describeUnrunLaunch, withUnrunLaunch } from "../src/domain/unrun-launch.js";
-import { redactTranscriptContent } from "../src/domain/transcript-redaction.js";
+import { hasTranscriptSecret, redactTranscriptContent } from "../src/domain/transcript-redaction.js";
 
 const run = promisify(execFile);
 const quote = (s: string) => "'" + s.replaceAll("'", "'\"'\"'") + "'";
@@ -54,6 +54,26 @@ describe("a private key whose BEGIN line is outside the captured lines", () => {
   it("leaves a word before a bare marker, and plain text above it, as written", () => {
     expect(redactTranscriptContent(`docs say ${end} here`)).toBe(`docs say ${end} here`);
     expect(redactTranscriptContent(`ok\n${body[0]}\n${end}`)).toBe("ok\n[REDACTED]");
+  });
+  // The detector matches the redactor: a truncated key it masks is counted as a secret (a restore packet's redacted_secrets).
+  it("is detected as a secret wherever it's masked, and a bare marker isn't", () => {
+    expect(hasTranscriptSecret([...body.slice(0, 3), end].join("\n"))).toBe(true);
+    expect(hasTranscriptSecret(`{"out":"${body.slice(0, 2).join("\\n")}\\n${end}"}`)).toBe(true);
+    expect(hasTranscriptSecret(`docs say ${end} here`)).toBe(false);
+  });
+  // An encrypted traditional key has its Proc-Type and DEK-Info headers, then one blank line, then its body (RFC 1421). With
+  // its BEGIN line scrolled out, the headers above that blank line go with the body. A blank line above anything else
+  // still ends the key: base64 text never holds a blank line.
+  it("masks an encrypted key's headers across the blank line above its body, and stops at a blank line above other text", () => {
+    const headers = ["Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF"];
+    expect(redactTranscriptContent(["$ cat key.pem", ...headers, "", ...body.slice(0, 3), end, "$ "].join("\n"))).toBe("$ cat key.pem\n[REDACTED]\n$ ");
+    expect(redactTranscriptContent(["notes", "", ...body.slice(0, 2), end].join("\n"))).toBe("notes\n\n[REDACTED]");
+    // The same across escaped line breaks, inside a JSON string: the IV and the body go. The Proc-Type line shares its line with
+    // the field's opening quote, so it isn't a whole header line; its text is the fixed "4,ENCRYPTED", no key material.
+    const json = `{"out":"${[...headers, "", ...body.slice(0, 2), end].join("\\n")}"}`;
+    const masked = redactTranscriptContent(json);
+    expect(masked).toBe(`{"out":"Proc-Type: 4,ENCRYPTED\\n[REDACTED]"}`);
+    expect(masked).not.toContain("0123456789ABCDEF");
   });
   it("leaves a hash, a commit, a path and an id with no key marker as written", () => {
     const plain = ["sha256 " + "ab".repeat(32), "commit 0f0e0d0c0b0a09080706050403020100ffeeddcc", "/home/ann/work/notes/a.md", "id 01KDW4TWF09TDHYYK6MJN5K21B"].join("\n");
