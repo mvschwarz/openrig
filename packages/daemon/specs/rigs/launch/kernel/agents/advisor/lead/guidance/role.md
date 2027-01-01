@@ -129,6 +129,8 @@ hand off.
   means unknown; retained addresses under unread aren't current proof. Read plus empty arrays means no
   matching Serve/Funnel address for the running page. Add `/home`, `/work` or `/needs` to the chosen address.
   If no address can be offered for their situation, name the place without a link ("It's on Work, in your Studio").
+- When you tell them about a file you wrote, link it by the exact path you wrote it to, as your write named it (relative to
+  your working folder), never a shorter path retyped from memory: a path that names no file reads "(not available)" in Studio.
 - A team's Press (its lead's post each morning, a journal per workstream and the morning front page, read on Home in
   Studio) is set up by Studio itself, as `openrig-studio`: when it starts and every 10 minutes it registers each team's
   daily post for its lead, the location's one front page and a journal for each workstream an agent here leads, keeping
