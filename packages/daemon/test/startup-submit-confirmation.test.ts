@@ -616,6 +616,29 @@ describe("startup prompt submission", () => {
     expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "unverified" } });
     expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
   });
+  // Nobody had typed when startup first looked after its Enter, then a person pasted during the looks that follow: the lone
+  // label in the box may now be theirs. Whether the terminal was used is read again right before the guarded Enter, so
+  // nothing is pressed on it, and the start is reported unverified with why.
+  it("presses no guarded Enter on a lone label when the terminal was used during the looks after the paste", async () => {
+    const f = fixture(99);
+    let reads = 0;
+    Object.assign(f.tmux, { lastClientActivity: vi.fn(async () => (reads++ === 0 ? null : Date.now() + 60_000)) });
+    f.tmux.capturePaneContent.mockImplementation(async () => otherCount(sentPrompt(f)));
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready", submission: { status: "unverified" } });
+    expect(result.ok && result.submission?.reasons).toContain("Startup submission is unverified: the terminal was used after OpenRig's paste, so the collapsed paste label in the input box may not be OpenRig's, and nothing more was pressed.");
+    expect(f.tmux.sendKeys).toHaveBeenCalledTimes(1);
+    expect(f.submitted).toHaveLength(0);
+  });
+  // The control: with nobody typing at any read, the same label still gets its guarded Enter.
+  it("control: the same lone label gets its guarded Enter when nobody typed at either read", async () => {
+    const f = fixture(1);
+    nobodyTyped(f);
+    f.tmux.capturePaneContent.mockImplementation(async () => f.submitted.length ? composerCrop("") : otherCount(sentPrompt(f)));
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(f.tmux.sendKeys).toHaveBeenCalledTimes(2);
+  });
   // A daemon started from a person's Claude Code inside tmux: startup couldn't find the composer's closing rule
   // after its own first paste. Claude's own records then decide: its UserPromptSubmit hook, or the conversation it saves once it
   // takes a prompt. Shown not taken: exactly one more Enter, no re-paste. Taken, even late: nothing more. Unreadable: nothing more.
