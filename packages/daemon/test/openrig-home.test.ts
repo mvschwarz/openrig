@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { getOpenRigHome } from "../src/openrig-compat.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -16,7 +16,8 @@ const ASSETS = resolve(HERE, "../assets");
 const REFOCUS = join(ASSETS, "plugins/openrig-core/hooks/scripts/refocus.cjs");
 const DIGESTS = join(ASSETS, "plugins/openrig-core/skills/digests/scripts/digests.mjs");
 
-const saved = { HOME: process.env.HOME, OPENRIG_HOME: process.env.OPENRIG_HOME, RIGGED_HOME: process.env.RIGGED_HOME };
+const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, OPENRIG_HOME: process.env.OPENRIG_HOME,
+  RIGGED_HOME: process.env.RIGGED_HOME };
 let scratch: string | undefined;
 afterEach(() => {
   for (const [key, value] of Object.entries(saved)) {
@@ -29,6 +30,8 @@ afterEach(() => {
 describe("the OpenRig home with an empty or unset HOME", () => {
   it("treats an empty HOME like an unset one, so the home is the account's, never a folder in the working directory", () => {
     process.env.HOME = "";
+    // On Windows an empty HOME falls to USERPROFILE first; without it, the account's home answers there too.
+    delete process.env.USERPROFILE;
     delete process.env.OPENRIG_HOME;
     delete process.env.RIGGED_HOME;
     const home = getOpenRigHome();
@@ -74,7 +77,7 @@ os.userInfo = (...a) => ({ ...real(...a), homedir: ${JSON.stringify(accountHome)
   it("digests keeps its reminder specs in OPENRIG_HOME", async () => {
     const digests = await import(DIGESTS) as { digestSpecDir?: (flags: Record<string, unknown>, env?: NodeJS.ProcessEnv) => string };
     expect(typeof digests.digestSpecDir).toBe("function");
-    expect(digests.digestSpecDir!({}, { OPENRIG_HOME: "/srv/openrig-home", HOME: "/home/pat" })).toBe("/srv/openrig-home/digests");
+    expect(digests.digestSpecDir!({}, { OPENRIG_HOME: "/srv/openrig-home", HOME: "/home/pat" })).toBe(join("/srv/openrig-home", "digests"));
     expect(digests.digestSpecDir!({ "spec-dir": "/elsewhere" }, { OPENRIG_HOME: "/srv/openrig-home" })).toBe("/elsewhere");
   });
 
@@ -103,7 +106,7 @@ const m = require(${JSON.stringify(shared)}); process.stdout.write(JSON.stringif
   it("Studio's copy follows it: an existing ~ Files root stays on HOME when USERPROFILE is also set on Windows", () => {
     const studio = join(REPO, "packages/studio/server/openrig-home.mjs");
     const run = spawnSync(process.execPath, ["--input-type=module", "-e", `Object.defineProperty(process, "platform", { value: "win32" });
-const m = await import(${JSON.stringify(studio)}); process.stdout.write(m.userHome({ HOME: "D:/work-home", USERPROFILE: "C:/Users/pat" }));`], { encoding: "utf8" });
+const m = await import(${JSON.stringify(pathToFileURL(studio).href)}); process.stdout.write(m.userHome({ HOME: "D:/work-home", USERPROFILE: "C:/Users/pat" }));`], { encoding: "utf8" });
     expect(run.stdout, run.stderr).toBe("D:/work-home");
   });
 
