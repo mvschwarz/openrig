@@ -457,18 +457,30 @@ export function dailyPosts(pressDir, { since, until, records = null }) {
  * kept, or no records folder): the team's last post by when it was written; none at all: the last 24 hours. Returns { since, post (its
  * Press path, or null), from: "daily" | "post" | "day" }.
  */
-export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null }, press) {
+export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null, legacy = [] }, press) {
   const week = now - 7 * DAY_MS;
+  // legacy: the ids this team's posts had before (digests.mjs legacyIdsOf), each with the rig its writer must be in (null: any; an id
+  // that already names the rig). Its window and its versions carry on under the new id, never from another rig's same-named pod.
+  const old = (Array.isArray(legacy) ? legacy : []).filter((x) => x && typeof x.id === "string" && x.id !== team);
+  // A post's writer, from the very version named (a record names the one it wrote; two rigs' posts under one old id are versions of
+  // one name, so the newest says nothing about an older one).
+  const authors = new Map();
+  const authorOf = (/** @type {string} */ rel) => {
+    if (!authors.has(rel)) { let a = null; try { const text = fs.readFileSync(path.join(pressDir, rel), "utf8"); const got = press.parsePiece(rel, text, { size: Buffer.byteLength(text) }); a = got?.ok ? got.piece?.author ?? got.header?.author ?? null : null; } catch { a = null; } authors.set(rel, a); }
+    return authors.get(rel);
+  };
+  const rigOfAuthor = (/** @type {unknown} */ a) => { const v = String(a ?? ""), i = v.lastIndexOf("@"); return i > 0 ? v.slice(i + 1) : null; };
+  const ours = (/** @type {string} */ id, /** @type {string} */ rel) => id === team || old.some((x) => x.id === id && (x.rig == null || rigOfAuthor(authorOf(rel)) === x.rig));
   // `date`: the owner day the new post files under. The team's post already in that day's slot is the post this one corrects (a .r2), so
   // the window never starts at its end (a correction would narrow to "since this morning" and replace the day's post with less): it starts
   // where the team's last post from an EARLIER day ended, or, with none, where this day's own post started.
   const sameDay = (/** @type {string} */ rel) => !!date && String(rel ?? "").startsWith(`${date}/`);
-  const all = dailyPosts(pressDir, { since: week, until: now, records }).filter((r) => r.team === team);
+  const all = dailyPosts(pressDir, { since: week, until: now, records }).filter((r) => ours(r.team, r.post));
   const daily = all.filter((r) => !sameDay(r.post)).at(-1);
   if (daily) return { since: daily.until, post: daily.post, from: "daily" };
   const today = all.find((r) => sameDay(r.post) && Number.isFinite(Date.parse(r.since ?? "")));
   if (today) return { since: Date.parse(today.since), post: today.post, from: "daily" };
-  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone }, press).pieces.filter((x) => x.slug === team && !sameDay(x.rel)).at(-1);
+  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone }, press).pieces.filter((x) => ours(x.slug, x.rel) && !sameDay(x.rel)).at(-1);
   return prev ? { since: Date.parse(prev.at), post: prev.rel, from: "post" } : { since: now - DAY_MS, post: null, from: "day" };
 }
 

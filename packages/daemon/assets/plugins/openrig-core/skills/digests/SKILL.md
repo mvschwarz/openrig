@@ -28,7 +28,7 @@ node <this skill's folder>/scripts/digests.mjs draft post --out <absolute path>/
 
 Its reminder comes at 05:00 in the owner's time zone, so your post tells the night and that morning's front page reads it. The draft covers the work
 since your team's previous daily post (`since`), so nothing falls between two posts; another post written in the day doesn't cut it
-short. Keep the draft's `daily` as it is: `write post` records it, so the next window starts where this one ends. It has one line per
+short. Keep the draft's `daily` as it is: `write post` records it, so the next window starts where this one ends. Keep its `id` too: it names your rig and pod, so a pod of the same name in another rig on this machine keeps its own posts, window and reminder. It has one line per
 piece of work your team's seats finished or moved in that time:
 - who and when;
 - the links the records hold: the change a delivery shipped, a pull request, a preview, a test run, a decision, a file the work made in Studio's Files.

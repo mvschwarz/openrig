@@ -322,7 +322,7 @@ test("the proof: work finished at 23:30, after the team's last post (22:00), is 
   const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
   const evening = Z("2026-12-07T22:00:00");
   // The team's 22:00 post: it gathered (yesterday 22:00, 22:00] and links the 21:00 change.
-  post(pressDir, { slug: "demo-shop", at: evening, daily: { since: Z("2026-12-06T22:00:00"), until: evening }, records: path.join(dir, "data", "press-daily"), lines: [{ what: "Merged [the change](mention:1).", links: [pr(10)] }] });
+  post(pressDir, { slug: "shop", at: evening, daily: { since: Z("2026-12-06T22:00:00"), until: evening }, records: path.join(dir, "data", "press-daily"), lines: [{ what: "Merged [the change](mention:1).", links: [pr(10)] }] });
   // At 02:00 the advisor posted a story about one finished piece (the 01:00 change).
   post(pressDir, { slug: "review-pack", author: "advisor@demo", at: Z("2026-12-08T02:00:00"), lines: [{ what: "Shipped [the review pack](mention:1).", links: [pr(12)] }] });
   const rows = { "builder@demo": [row("row-2100", Z("2026-12-07T21:00:00"), { resolution: "Merged https://github.com/demo/app/pull/10" }),
@@ -339,7 +339,7 @@ test("the proof: work finished at 23:30, after the team's last post (22:00), is 
   assert.equal(fp.band.to, "2026-12-08T07:00:00.000Z");
   assert.equal(fp.couldntRead, undefined, fp.couldntRead);
   // shop since its 22:00 post; keeper (its post reminder stopped) for the band, as a team with no daily post.
-  assert.deepEqual(fp.sinceLastPost.map((x) => [x.team, x.since, !!x.noPost]), [["shop", iso(evening), false], ["keeper", "2026-12-07T07:00:00.000Z", true]]);
+  assert.deepEqual(fp.sinceLastPost.map((x) => [x.team, x.since, !!x.noPost]), [["demo--shop", iso(evening), false], ["demo--keeper", "2026-12-07T07:00:00.000Z", true]]);
   assert.deepEqual(fp.sinceLastPost[0].lines.map((l) => l.facts.item), ["row-2330"], "23:30 is on the page; 21:00 and the edge are in the post; 01:00 is the advisor's story");
   assert.deepEqual(fp.sinceLastPost[0].lines[0].links.map((l) => l.target), ["/work/item/row-2330"], "it links down to the work");
   assert.equal(fp.quiet, undefined);
@@ -380,7 +380,7 @@ test("the front page's band is counted from this machine's records: one read of 
 test("quiet only when truly quiet: a night with no pieces but a team's unposted work isn't quiet; without it, it is; a team whose reminder stopped isn't", { skip }, async (t) => {
   const dir = tmp(t), pressDir = path.join(dir, "press"), D = "2026-12-08", Z = (s) => Date.parse(`${s}Z`);
   // The team's last daily post was two evenings ago, before this page's band: no piece in the band at all.
-  post(pressDir, { slug: "demo-shop", at: Z("2026-12-06T22:00:00"), daily: { since: Z("2026-12-05T22:00:00"), until: Z("2026-12-06T22:00:00") }, records: path.join(dir, "data", "press-daily") });
+  post(pressDir, { slug: "shop", at: Z("2026-12-06T22:00:00"), daily: { since: Z("2026-12-05T22:00:00"), until: Z("2026-12-06T22:00:00") }, records: path.join(dir, "data", "press-daily") });
   const fx = (rows, jobs = [postJob("shop")]) => ({ whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo", rigName: "demo" } }, nodes: NODES, jobs, rows: { "builder@demo": rows } });
   const cfg = path.join(dir, "studio.json"), port = await needsServer(t);
   fs.writeFileSync(cfg, JSON.stringify({ port, roots: { work: dir }, dataDir: path.join(dir, "data") }));
@@ -471,7 +471,7 @@ test("unpostedWork: a team whose records can't be read is named, never quiet; th
   const fx = { nodes: [...NODES, { logicalId: "garden.lead", canonicalSessionName: "garden-lead@demo" }], jobs: [postJob("shop"), postJob("garden"), postJob("gone")],
     rows: { "builder@demo": [row("row-1", until - H)], "garden-lead@demo": new Error("unavailable") } };
   const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC", label: async (_r, pod) => (pod === "shop" ? "The shop" : null) });
-  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, x.lines.length]), [["shop", "The shop", 1]]);
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, x.lines.length]), [["demo--shop", "The shop", 1]]);
   assert.deepEqual(got.couldnt, ["the work of garden since its last post", "the work of gone (no seats found)"]);
   assert.deepEqual((await unpostedWork(fakeRun({ jobs: new Error("down") }), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC" })).couldnt, ["which teams write a daily post (their reminders)"]);
 });
@@ -482,7 +482,7 @@ test("unpostedWork: a team with no previous post is read from the band's start o
   assert.equal(until - from, 25 * H, "the band holds the autumn clock change");
   const fx = { nodes: NODES, jobs: [postJob("shop")], rows: { "builder@demo": [row("row-first-hour", from + H / 2), row("row-later", from + 3 * H)] } };
   const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from, until, timeZone: "America/Los_Angeles", label: async () => null });
-  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.since, x.lines.map((l) => l.facts.item)]), [["shop", b.from, ["row-first-hour", "row-later"]]]);
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.since, x.lines.map((l) => l.facts.item)]), [["demo--shop", b.from, ["row-first-hour", "row-later"]]]);
 });
 
 test("same-named pods in two rigs: each team's daily post has its own id and window (#5194)", { skip }, async (t) => {
@@ -498,11 +498,11 @@ test("same-named pods in two rigs: each team's daily post has its own id and win
     await run$(process.execPath, [script, "draft", "post", "--pod", "shop", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--folder", path.join(dir, "editions"), "--tz", "UTC", "--out", out], { env: rig.env });
     ids.push(JSON.parse(fs.readFileSync(out, "utf8")).id);
   }
-  assert.deepEqual(ids, ["demo-shop", "yard-shop"]);
+  assert.deepEqual(ids, ["demo--shop", "yard--shop"]);
   // The front page reads demo's shop from its own record, never from a bare "shop" record another rig wrote later; and that bare
   // record (the old id) isn't taken for a team whose reminder stopped.
   const until = Date.parse("2026-12-08T06:30:00Z");
-  post(pressDir, { slug: "demo-shop", at: until - 20 * H, daily: { since: until - 44 * H, until: until - 20 * H }, records });
+  post(pressDir, { slug: "demo--shop", at: until - 20 * H, daily: { since: until - 44 * H, until: until - 20 * H }, records });
   post(pressDir, { slug: "shop", at: until - 10 * H, author: "shop-lead@yard", daily: { since: until - 34 * H, until: until - 10 * H }, records });
   const fx = { whoami: { identity: { podNamespace: "office", sessionName: "top-lead@demo", rigName: "demo" } }, nodes: NODES, jobs: [postJob("shop")],
     rows: { "builder@demo": [row("row-between", until - 15 * H), row("row-after", until - 5 * H)] } };
@@ -522,7 +522,7 @@ test("draft post for another rig's team (--rig), on another machine (--host): it
   const where = ["--studio", STUDIO_DIR, "--config", cfg, "--press-folder", pressDir, "--folder", path.join(dir, "editions"), "--tz", "UTC"];
   await run$(process.execPath, [script, "draft", "post", "--pod", "shop", "--rig", "far-rig", "--host", "far-vm", ...where, "--out", out], { env: rig.env });
   const d = JSON.parse(fs.readFileSync(out, "utf8"));
-  assert.deepEqual([d.id, d.rig, d.host, d.label], ["far-vm-far-rig-shop", "far-rig", "far-vm", "shop (far-rig)"]);
+  assert.deepEqual([d.id, d.rig, d.host, d.label], ["far-vm--far-rig--shop", "far-rig", "far-vm", "shop (far-rig)"]);
   assert.deepEqual(d.lines.map((l) => l.facts.item), ["row-remote"]);
   // Its items and files aren't this Studio's: no link into this Studio (a Work item or a file here at the same path), and no workstream.
   assert.deepEqual(d.lines.flatMap((l) => l.links), [], JSON.stringify(d.lines));
@@ -538,13 +538,13 @@ test("draft post for another rig's team (--rig), on another machine (--host): it
   fs.rmSync(path.join(dir, "rig.log"), { force: true });
   await run$(process.execPath, [script, "draft", "post", "--pod", "shop", "--rig", "yard", ...where, "--out", out], { env: rig.env });
   const l = JSON.parse(fs.readFileSync(out, "utf8"));
-  assert.deepEqual([l.id, l.rig, l.host], ["yard-shop", "yard", undefined]);
+  assert.deepEqual([l.id, l.rig, l.host], ["yard--shop", "yard", undefined]);
   assert.ok(rig.calls().includes("ps --nodes --json --rig yard")); assert.ok(!rig.calls().some((c) => c.includes("--host")));
   assert.ok(l.lines[0].links.some((x) => String(x.target).startsWith("/work/item/") || x.kind === "file"), "the same machine: its Studio holds the item");
   // --rig naming the writer's own rig: its own team, with its one id and window.
   await run$(process.execPath, [script, "draft", "post", "--pod", "shop", "--rig", "press", ...where, "--out", out], { env: rig.env });
   const own = JSON.parse(fs.readFileSync(out, "utf8"));
-  assert.deepEqual([own.id, own.rig], ["press-shop", undefined]);
+  assert.deepEqual([own.id, own.rig], ["press--shop", undefined]);
   // A machine without its rig and pod, or a rig without its pod: said, nothing drafted.
   for (const [args, why] of [[["--host", "far-vm", "--pod", "shop"], /with --host, name the team's rig and pod/], [["--rig", "yard"], /with --rig, name the team's pod/], [["--host", "bad host", "--rig", "x", "--pod", "y"], /--host takes a machine's id/]]) {
     await assert.rejects(run$(process.execPath, [script, "draft", "post", ...args, ...where, "--out", out], { env: rig.env }), (e) => why.test(String(e.stderr)) && e.code === 2);
@@ -560,15 +560,15 @@ test("a team in a reminder: its pod, rig and machine read back as written; anoth
   assert.ok(sameTeam(teamOfSpec("digests.mjs draft post --pod shop,"), { pod: "shop" }));
   assert.ok(!sameTeam(teamOfSpec("digests.mjs draft post --pod shop-x,"), { pod: "shop" }), "a longer pod name is another team");
   assert.ok(!sameTeam(teamOfSpec("digests.mjs draft post --pod shop --rig yard,"), { pod: "shop" }), "another rig's shop is another team");
-  assert.deepEqual([teamIdOf({ pod: "shop" }), teamIdOf({ pod: "shop", rig: "yard" }), teamIdOf({ pod: "crew", rig: "far", host: "vm1" })], ["shop", "yard-shop", "vm1-far-crew"]);
+  assert.deepEqual([teamIdOf({ pod: "shop" }), teamIdOf({ pod: "shop", rig: "yard" }), teamIdOf({ pod: "crew", rig: "far", host: "vm1" })], ["shop", "yard--shop", "vm1--far--crew"]);
   assert.notEqual(reminder({ kind: "post", name: "shop", lead: "shop-lead@yard", specDir: "/specs" }).spec, reminder({ kind: "post", name: "shop", lead: "shop-lead@demo", specDir: "/specs" }).spec, "same-named pods in two rigs keep their own spec files");
   assert.equal(teamFlags({ pod: "crew", rig: "far", host: "vm1" }), "--pod crew --rig far --host vm1");
   // Its reminder names it whole, in its own spec file; a team of the writer's own rig is as before.
   const r = reminder({ kind: "post", name: "crew", team: { pod: "crew", rig: "far", host: "vm1" }, lead: "writer@press", me: "installer", specDir: "/specs" });
   assert.match(r.yaml, /draft post --pod crew --rig far --host vm1, write each line/); assert.match(r.yaml, /Write today's post for crew \(far\) in the Press/);
-  assert.equal(r.spec, "/specs/post-vm1-far-crew.yaml");
+  assert.equal(r.spec, "/specs/post-vm1--far--crew.yaml");
   const own = reminder({ kind: "post", name: "shop", lead: "shop-lead@demo", me: "installer", specDir: "/specs" });
-  assert.match(own.yaml, /draft post --pod shop, write each line/); assert.equal(own.spec, "/specs/post-demo-shop.yaml");
+  assert.match(own.yaml, /draft post --pod shop, write each line/); assert.equal(own.spec, "/specs/post-demo--shop.yaml");
   // A team's reminders are its own: the writer's reminder for another rig's shop isn't this rig's shop's.
   const jobs = [postJob("shop", { jobId: "own", targetSession: "writer@press" }),
     postJob("shop", { jobId: "theirs", targetSession: "writer@press", specYaml: 'message: "node /s/digests.mjs draft post --pod shop --rig yard, write"' })];
@@ -600,7 +600,7 @@ test("the front page gathers another rig's team where it is: read on its machine
     jobs: [postJob("shop"), postJob("crew", { targetSession: "writer@press", specYaml: 'message: "node /s/digests.mjs draft post --pod crew --rig far --host vm1, write"' })],
     rows: { "builder@demo": [row("row-1", until - H)], "crew-lead@far": [row("row-r", until - H, { destinationSession: "crew-lead@far", evidenceRef: path.join(dir, "x.md") })] } };
   const got = await unpostedWork(fakeRun(fx, calls), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC", places: { roots: { work: dir } }, label: async (_r, pod) => (pod === "shop" ? "The shop" : null) });
-  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, x.lines.length]), [["shop", "The shop", 1], ["vm1-far-crew", "crew (far)", 1]]);
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, x.lines.length]), [["demo--shop", "The shop", 1], ["vm1--far--crew", "crew (far)", 1]]);
   assert.deepEqual(got.sinceLastPost[1].lines[0].links, [], "nothing linked into this Studio for a team on another machine");
   assert.ok(calls.includes("ps --nodes --json --rig far --host vm1"), calls.join("\n"));
   assert.ok(calls.some((c) => c.startsWith("queue list") && c.includes("crew-lead@far") && c.endsWith("--host vm1")));
@@ -621,7 +621,7 @@ test("setup decides the team as the seat it reminds will: a lead inside the name
   // The writer from another rig: the team named whole, so its post has the team's own id and window.
   const other = (await run$(process.execPath, [script, "setup", "--rig", "demo", "--pod", "shop", "--lead", "writer@press", ...where], { env: rig.env })).stdout;
   assert.ok(sameTeam(specOf(other), { pod: "shop", rig: "demo" }), other);
-  assert.match(other, /post-demo-shop\.yaml/);
+  assert.match(other, /post-demo--shop\.yaml/);
 });
 
 test("a team whose seats can't be read just now is said plainly, as a try-again (exit 75), never a stack trace", { skip }, async (t) => {
@@ -682,7 +682,7 @@ test("a team whose reminder names no rig is read in its reminded seat's rig, nev
   };
   const got = await unpostedWork(run, { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
   assert.deepEqual(got.couldnt, [], JSON.stringify(got.couldnt));
-  const dev = got.sinceLastPost.find((x) => x.team === "dev");
+  const dev = got.sinceLastPost.find((x) => x.team === "starter--dev");
   assert.ok(dev, JSON.stringify(got.sinceLastPost));
   assert.deepEqual(dev.lines.map((l) => l.facts.item).sort(), ["row-built", "row-reviewed"], "the dev team's work since its last post reaches the morning page");
   assert.ok(calls.includes("ps --nodes --json --rig starter"), calls.join("\n"));
@@ -693,13 +693,13 @@ test("a team whose reminder names no rig is read in its reminded seat's rig, nev
 test("a whole rig is one team (--rig R --pod @rig): one id and name for the rig, every pod's work in one post", { skip }, async (t) => {
   // The helpers: its id and name are the rig's (with its machine when there is one); its reminder names it whole.
   const mill = { pod: WHOLE_RIG, rig: "mill", host: null };
-  assert.deepEqual([teamIdOf(mill), teamIdOf({ ...mill, host: "vm1" }), teamWords(mill)], ["rig-mill", "vm1-rig-mill", "mill"]);
+  assert.deepEqual([teamIdOf(mill), teamIdOf({ ...mill, host: "vm1" }), teamWords(mill)], ["mill---rig", "vm1--mill---rig", "mill"]);
   // Never the id of a pod named like the rig: one id would share a daily window, and each post would stand for the other.
   assert.notEqual(teamIdOf(mill), teamIdOf({ pod: "mill" }));
   assert.equal(teamFlags(mill), "--pod @rig --rig mill");
   assert.ok(sameTeam(teamOfSpec('message: "node /s/digests.mjs draft post --pod @rig --rig mill, write"'), mill));
   const r = reminder({ kind: "post", name: WHOLE_RIG, team: mill, lead: "writer@press", me: "installer", specDir: "/specs" });
-  assert.match(r.yaml, /Write today's post for mill in the Press/); assert.match(r.yaml, /draft post --pod @rig --rig mill,/); assert.equal(r.spec, "/specs/post-rig-mill.yaml");
+  assert.match(r.yaml, /Write today's post for mill in the Press/); assert.match(r.yaml, /draft post --pod @rig --rig mill,/); assert.equal(r.spec, "/specs/post-mill---rig.yaml");
   // draft post for the whole rig: every pod's seats are read, one post under the rig's id and name.
   const dir = tmp(t), now = Date.now();
   const fx = { whoami: { identity: { podNamespace: "press", sessionName: "writer@press", rigName: "press" } }, nodes: NODES, jobs: [],
@@ -709,7 +709,7 @@ test("a whole rig is one team (--rig R --pod @rig): one id and name for the rig,
   const where = ["--studio", STUDIO_DIR, "--config", cfg, "--press-folder", path.join(dir, "press"), "--folder", path.join(dir, "editions"), "--tz", "UTC", "--spec-dir", path.join(dir, "specs")];
   await run$(process.execPath, [script, "draft", "post", "--rig", "demo", "--pod", "@rig", ...where, "--out", out], { env: rig.env });
   const d = JSON.parse(fs.readFileSync(out, "utf8"));
-  assert.deepEqual([d.id, d.label, d.team, d.rig], ["rig-demo", "demo", "demo", "demo"]);
+  assert.deepEqual([d.id, d.label, d.team, d.rig], ["demo---rig", "demo", "demo", "demo"]);
   assert.deepEqual(d.lines.map((l) => l.facts.item).sort(), ["row-keeper", "row-shop"], "work from two pods of the rig in one post");
   assert.ok(rig.calls().some((c) => c.startsWith("queue list") && c.includes("--destination top-lead@demo")), "every pod's seats are read");
   // @rig names a whole rig, so it needs the rig: said, nothing drafted.
@@ -717,7 +717,7 @@ test("a whole rig is one team (--rig R --pod @rig): one id and name for the rig,
   // setup registers the rig's one reminder for the writer, named whole.
   const set = (await run$(process.execPath, [script, "setup", "--rig", "demo", "--pod", "@rig", "--lead", "writer@press", ...where], { env: rig.env })).stdout;
   assert.ok(sameTeam(teamOfSpec(/message: (".*")/.exec(set)?.[1] ?? ""), { pod: WHOLE_RIG, rig: "demo" }), set);
-  assert.match(set, /post-rig-demo\.yaml/);
+  assert.match(set, /post-demo---rig\.yaml/);
   // A whole rig has no lead of its own: setup names its writer, or refuses (never the first seat of its first pod).
   await assert.rejects(run$(process.execPath, [script, "setup", "--rig", "demo", "--pod", "@rig", ...where], { env: rig.env }), (e) => /--pod @rig is a whole rig: name it and its writer here: --rig <rig> --lead <seat>/.test(String(e.stderr)) && e.code === 2);
   await assert.rejects(run$(process.execPath, [script, "setup", "--pod", "@rig", "--lead", "writer@press", ...where], { env: rig.env }), (e) => /--pod @rig is a whole rig/.test(String(e.stderr)) && e.code === 2);
@@ -730,7 +730,7 @@ test("the front page gathers a whole rig's late work as one team, under the rig'
     rows: { "builder@demo": [row("row-a", until - 3 * H)], "keeper@demo": [row("row-b", until - 2 * H, { destinationSession: "keeper@demo" })] } };
   const got = await unpostedWork(fakeRun(fx), { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC", label: async () => "never asked" });
   assert.deepEqual(got.couldnt, []);
-  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, x.lines.map((l) => l.facts.item).sort()]), [["rig-demo", "demo", ["row-a", "row-b"]]]);
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, x.lines.map((l) => l.facts.item).sort()]), [["demo---rig", "demo", ["row-a", "row-b"]]]);
 });
 
 test("the front page tells the work of a team with no daily post: the kernel's Operator, beside the Advisor who posts", async (t) => {
@@ -741,12 +741,12 @@ test("the front page tells the work of a team with no daily post: the kernel's O
     jobs: [postJob("advisor", { targetSession: "advisor-lead@kernel" })],
     rows: { "operator-agent@kernel": [row("row-pass", until - 20 * H, { destinationSession: "operator-agent@kernel", summary: "Run the first pass" })] } };
   const got = await unpostedWork(fakeRun(fx), { pressDir: tmp(t), press, from: until - 24 * H, until, timeZone: "UTC", label: async (_r, pod) => pod });
-  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.noPost, x.since, x.lines.map((l) => l.facts.item)]), [["operator", true, new Date(until - 24 * H).toISOString(), ["row-pass"]]],
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.noPost, x.since, x.lines.map((l) => l.facts.item)]), [["kernel--operator", true, new Date(until - 24 * H).toISOString(), ["row-pass"]]],
     "the Operator's work in the band, as a team with no post; the worker had none, so it isn't there");
   assert.deepEqual(got.couldnt, []);
   // A whole-rig post for the writer's own rig covers every pod: none is gathered again.
   const whole = await unpostedWork(fakeRun({ ...fx, jobs: [postJob("kernel", { targetSession: "advisor-lead@kernel", specYaml: 'message: "node /s/digests.mjs draft post --pod @rig --rig kernel, write"' })] }), { pressDir: tmp(t), press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
-  assert.deepEqual(whole.sinceLastPost.map((x) => [x.team, !!x.noPost]), [["rig-kernel", false]]);
+  assert.deepEqual(whole.sinceLastPost.map((x) => [x.team, !!x.noPost]), [["kernel---rig", false]]);
 });
 
 test("the front page tells every rig on this machine that finished work in the band: another rig with no daily post is told under its pod and rig", async (t) => {
@@ -766,7 +766,7 @@ test("the front page tells every rig on this machine that finished work in the b
   const calls = [];
   const got = await unpostedWork(fakeRun(fx, calls), { pressDir: tmp(t), press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
   assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.label, !!x.noPost, x.lines.map((l) => l.facts.item)]),
-    [["rig-mill", "mill", false, ["row-mill"]], ["orchard-crew", "crew (orchard)", true, ["row-plan"]]],
+    [["mill---rig", "mill", false, ["row-mill"]], ["orchard--crew", "crew (orchard)", true, ["row-plan"]]],
     "the orchard crew's work in the band (its older work and its idle pod aren't), and the mill rig once, from its whole-rig post");
   assert.deepEqual(got.couldnt, []);
   assert.ok(!calls.some((c) => c.startsWith("ps") && c.includes("quiet")), "a rig with only OpenRig's own notices isn't read");
@@ -798,7 +798,7 @@ test("the front page reads this machine's window once for every team, and a rig 
   const base = fakeRun(fx, calls), run = (/** @type {string[]} */ args) => { if (args[0] === "ps" && args.includes("mill") && !missed) { missed = true; calls.push(args.join(" ")); throw new Error("timed out"); } return base(args); };
   const got = await unpostedWork(run, { pressDir: tmp(t), press, from: until - 24 * H, until, timeZone: "UTC", label: async () => null });
   assert.deepEqual(got.couldnt, [], "the mill rig, read again, isn't lost");
-  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.lines.map((l) => l.facts.item)]).sort(), [["rig-demo", ["row-shop"]], ["rig-mill", ["row-mill"]]]);
+  assert.deepEqual(got.sinceLastPost.map((x) => [x.team, x.lines.map((l) => l.facts.item)]).sort(), [["demo---rig", ["row-shop"]], ["mill---rig", ["row-mill"]]]);
   assert.equal(calls.filter((c) => c.startsWith("queue list")).length, 1, `one window read for every team: ${calls.filter((c) => c.startsWith("queue list")).join(" | ")}`);
   assert.equal(calls.filter((c) => c.startsWith("ps") && c.includes("mill")).length, 2, "the mill rig read twice");
 });
