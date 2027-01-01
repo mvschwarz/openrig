@@ -126,6 +126,9 @@ window.harness.run = async () => {
   const pick = () => host().querySelector(`[data-pick="${ID5}"][data-o="b"]`);
   pick().focus(); pick().click(); await wait(200);
   check("a refused answer says why, and focus is on the same choice", /Not yours to answer\./.test(host().textContent) && !!pick() && on() === pick(), where());
+  // The open card's choices and Decide below: a one-question card answers in one press, so both cards get a second question.
+  for (const id of ["qitem-harness-other", ID5]) byId(id).ask.questions.push({ id: "q2", question: "Which size?", options: [{ id: "s", label: "Small" }, { id: "l", label: "Large" }] });
+  leave(); CTX = { ...ctx };
   await go(ID5);
   const own5 = () => host().querySelector(`textarea[data-own="${ID5}"]`);
   host().querySelector(`[data-opt="${ID5}"][data-o="b"]`).click(); host().querySelector(`[data-decide="${ID5}"]`).click();
