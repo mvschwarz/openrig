@@ -2425,22 +2425,55 @@ describe("RestoreOrchestrator", () => {
     expect(result.result.warnings.join("\n")).not.toContain("nothing needed restoring");
   });
 
-  // A failed probe on the re-check isn't a confirmed absence: after the last lease choice the seat is named for what it is,
-  // not as ended, its session isn't marked, and the rig isn't fully restored.
-  it("a seat whose re-check probe keeps failing under a custody lease is named as unknown, not as ended, and isn't marked", async () => {
+  // A failed probe on the re-check isn't a confirmed absence, and it isn't proof the seat is live either. After the last
+  // lease choice, restore chooses once more with that seat on a writing lease, and it goes through the ordinary restore with
+  // the probe warning and its result, as a seat whose probe fails always does. Nothing leaves it down unrestored.
+  it("a seat whose re-check probe keeps failing under a custody lease goes through the ordinary restore, with the probe warning", async () => {
     const rig = rigRepo.createRig("unknown-rig2");
     const seat = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
     const lost = rigRepo.addNode(rig.id, "dev.qa", { role: "worker", runtime: "codex" });
-    const seatSession = sessionRegistry.registerSession(seat.id, "dev-impl@unknown-rig2");
-    sessionRegistry.updateStatus(seatSession.id, "running");
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(seat.id, "dev-impl@unknown-rig2").id, "running");
     sessionRegistry.updateStatus(sessionRegistry.registerSession(lost.id, "dev-qa@unknown-rig2").id, "running");
     const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
     let probes = 0;
+    const guard = leaseGuard(new Set());
+    // Live on each look before a lease choice, a failed probe on each re-check under it.
     const tmux = { ...mockTmux(), hasSession: vi.fn(async (name: string) => {
       if (name !== "dev-impl@unknown-rig2") return false;
       if (probes++ % 2 === 0) return true;
       throw new Error("error connecting to /tmp/tmux-501/default (Permission denied)");
-    }), deliveryGuard: leaseGuard(new Set()) } as unknown as TmuxAdapter;
+    }), deliveryGuard: guard } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    expect(guard.calls.at(-1)).toEqual({ writing: [seat.id, lost.id].sort(), custody: [] });
+    expect(result.result.nodes.map((n) => n.logicalId).sort()).toEqual(["dev.impl", "dev.qa"]);
+    const mine = result.result.nodes.find((n) => n.logicalId === "dev.impl")!;
+    expect(result.result.warnings).toContain(`liveness_probe_unknown: restore went ahead for 'dev.impl' despite a failed tmux liveness probe; its result: ${mine.status}. Verify no live seat was squatted.`);
+    expect(result.result.warnings.join("\n")).not.toMatch(/dev\.impl's (session ended|liveness probe failed while)/);
+    expect(result.result.leftInPlace).toBeUndefined();
+  });
+
+  // The one positive evidence it's live: the guard refuses that writing lease (a draft-aware seat with input). Then it goes
+  // back to a custody lease, isn't launched, and is named; the rig isn't read as fully restored.
+  it("the same seat, when the guard refuses its writing lease as live, is named and not launched", async () => {
+    const rig = rigRepo.createRig("unknown-draft-rig");
+    const seat = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const lost = rigRepo.addNode(rig.id, "dev.qa", { role: "worker", runtime: "codex" });
+    const seatSession = sessionRegistry.registerSession(seat.id, "dev-impl@unknown-draft-rig");
+    sessionRegistry.updateStatus(seatSession.id, "running");
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(lost.id, "dev-qa@unknown-draft-rig").id, "running");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
+    let probes = 0;
+    const guard = leaseGuard(new Set([seat.id]));
+    // Live on the first look, a failed probe on every read after it.
+    const tmux = { ...mockTmux(), hasSession: vi.fn(async (name: string) => {
+      if (name !== "dev-impl@unknown-draft-rig") return false;
+      if (probes++ === 0) return true;
+      throw new Error("error connecting to /tmp/tmux-501/default (Permission denied)");
+    }), deliveryGuard: guard } as unknown as TmuxAdapter;
 
     const result = await createOrchestrator({ tmux }).restore(snap.id);
 
@@ -2449,7 +2482,6 @@ describe("RestoreOrchestrator", () => {
     expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["dev.qa"]);
     expect(result.result.rigResult).toBe("partially_restored");
     expect(result.result.warnings).toContain("Restore: dev.impl's liveness probe failed while this restore was starting (its session was live a moment before), so restore didn't start it or mark its session. Check it with rig ps, then restore the rig again.");
-    expect(result.result.warnings.join("\n")).not.toContain("dev.impl's session ended");
     expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(seatSession.id)).toEqual({ status: "running" });
   });
 
