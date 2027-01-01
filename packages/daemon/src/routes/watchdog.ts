@@ -363,18 +363,22 @@ export function watchdogRoutes(): Hono {
   // target, interval and next phase, and nothing claims a reminder was delivered. The job itself isn't changed.
   app.post("/:job_id/fulfill", async (c) => {
     const jobId = c.req.param("job_id");
-    const body = await c.req.json<{ occurrence?: string; evidence?: string; reason?: string; completedAt?: string; actor?: string }>()
-      .catch(() => ({} as { occurrence?: string; evidence?: string; reason?: string; completedAt?: string; actor?: string }));
-    const occurrence = typeof body.occurrence === "string" ? body.occurrence.trim() : "";
-    const evidence = typeof body.evidence === "string" ? body.evidence.trim() : "";
-    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    // What came in is read as it is: a body that isn't an object is an empty one, and a field of the wrong type is read as
+    // missing, so each gets this route's own answer below.
+    const parsed: unknown = await c.req.json().catch(() => ({}));
+    const body = (parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}) as Record<string, unknown>;
+    const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+    const occurrence = text(body.occurrence);
+    const evidence = text(body.evidence);
+    const reason = text(body.reason);
     if (!occurrence) return c.json({ error: "occurrence_required", message: "Name the occurrence (its id, or its watchdog-occurrence-… outbox id)." }, 400);
     if (!evidence) return c.json({ error: "evidence_required", message: "Give the cover's evidence (what shows the duty was done)." }, 400);
     if (!reason) return c.json({ error: "reason_required", message: "Give the reason this occurrence was fulfilled elsewhere." }, 400);
     const completedAt = body.completedAt === undefined ? new Date().toISOString()
-      : Number.isFinite(Date.parse(body.completedAt)) ? new Date(body.completedAt).toISOString() : null;
+      : typeof body.completedAt === "string" && Number.isFinite(Date.parse(body.completedAt)) ? new Date(body.completedAt).toISOString() : null;
     if (completedAt === null) return c.json({ error: "invalid_completed_at", message: "completedAt must be a date and time." }, 400);
-    const sender = requireSenderIdentity(c, { verb: "watchdog fulfill", bodyClaim: body.actor ?? null });
+    // A transport identity decides the actor, as everywhere; the body's actor counts only as a string.
+    const sender = requireSenderIdentity(c, { verb: "watchdog fulfill", bodyClaim: typeof body.actor === "string" ? body.actor : null });
     if (!sender.ok) return sender.response;
     const db = getDb(c);
     if (!db) return c.json({ error: "occurrence_store_unavailable", message: "This daemon has no occurrence store." }, 503);

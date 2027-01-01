@@ -41,6 +41,8 @@ describe("a scheduled duty its seat can't take", () => {
   /** While set, a send waits on it before answering: a send in flight. */
   let gate: Promise<void> | null;
   let reports: Array<Parameters<typeof recordMissedDuty>[1]>;
+  /** What the engine told the queue about each wake attempt (its status, and a retry it promised). */
+  let wakeAttempts: Array<{ jobId: string; deliveryStatus: string; retryAt?: string }>;
   let person: () => string;
   const sessionIds = new Map<string, string>();
   const later = (seconds: number) => vi.setSystemTime(Date.now() + seconds * 1000);
@@ -67,7 +69,7 @@ describe("a scheduled duty its seat can't take", () => {
     jobs = new WatchdogJobsRepository(db);
     queue.attachWatchdogJobsRepository(jobs);
     queue.attachOutbox(new OutboxHandler(db));
-    mode = "ok"; sent = []; pending = []; errors = []; failures = []; dropNext = false; reports = []; gate = null;
+    mode = "ok"; sent = []; pending = []; errors = []; failures = []; dropNext = false; reports = []; gate = null; wakeAttempts = [];
     person = () => { throw new Error("no person registered"); };
     const send = async (session: string, body: string): Promise<SendResult> => {
       if (gate) await gate;
@@ -85,7 +87,7 @@ describe("a scheduled duty its seat can't take", () => {
       deliver: makeWatchdogDeliver({ sessionTransport: { send }, outbox: new OutboxHandler(db), now: () => new Date(), retryIntervalSeconds: 300, retryCap: 3 }),
       // As startup wires them: the wake's record, and, after its accounting commits, a missed duty's notice, whose failure is
       // logged, not thrown. `dropNext` loses one call, as a daemon stopping between the two would.
-      onWakeAttempt: (attempt) => queue.recordWatchdogWakeAttempt(attempt.jobId, attempt.deliveryStatus, attempt.retryAt),
+      onWakeAttempt: (attempt) => { wakeAttempts.push(attempt); queue.recordWatchdogWakeAttempt(attempt.jobId, attempt.deliveryStatus, attempt.retryAt); },
       onMissedDuty: (input) => {
         reports.push(input);
         if (dropNext) { dropNext = false; return; }
@@ -843,6 +845,133 @@ describe("a scheduled duty its seat can't take", () => {
       expect(retry.body).toMatchObject({ ok: true, already: false });
       expect(fulfilledRows(job.jobId)).toHaveLength(1);
       expect(JSON.parse(fulfilledRows(job.jobId)[0]!.evaluation_notes)).toMatchObject({ fulfilledBy: OPERATOR, actorProvenance: "transport:v1" });
+    });
+
+    it("a body that isn't an object, or fields of the wrong type, get the route's own answers, and a transport identity still decides the actor", async () => {
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("watchdogJobsRepo" as never, jobs); c.set("watchdogHistoryLog" as never, new WatchdogHistoryLog(db));
+        c.set("eventBus" as never, new EventBus(db)); c.set("db" as never, db); await next(); });
+      app.route("/api/watchdog", watchdogRoutes());
+      const post = async (jobId: string, raw: string, session: string | null = OPERATOR) => {
+        const res = await app.request(`/api/watchdog/${jobId}/fulfill`, { method: "POST", body: raw,
+          headers: { "Content-Type": "application/json", ...(session ? { "X-OpenRig-Session": session } : {}) } });
+        return { status: res.status, body: await res.json() as Record<string, any> };
+      };
+      const job = register();
+      mode = "prompt";
+      later(DAY); await tick();
+      const occ = occurrenceOf(job.jobId, null);
+      for (const raw of ["null", "[]", "7", "\"text\""]) {
+        expect(await post(job.jobId, raw)).toMatchObject({ status: 400, body: { error: "occurrence_required" } });
+      }
+      expect(await post(job.jobId, JSON.stringify({ occurrence: occ, ...cover, completedAt: 1767250000000 })))
+        .toMatchObject({ status: 400, body: { error: "invalid_completed_at" } });
+      expect(await post(job.jobId, JSON.stringify({ occurrence: occ, ...cover, actor: 42 }), null))
+        .toMatchObject({ status: 400, body: { error: "actor_required" } });
+      const r = await post(job.jobId, JSON.stringify({ occurrence: occ, ...cover, actor: 42 }));
+      expect(r).toMatchObject({ status: 200, body: { ok: true, recorded: { actor: OPERATOR } } });
+    });
+
+    // A delivered occurrence whose accounting didn't commit (its history write failed) and that is recorded fulfilled later: the
+    // reconcile keeps the delivery, and the schedule counts from the occurrence's own window, so the next one is still due.
+    it("a delivered occurrence accounted late after a cover keeps the next window due, with no second send of it", async () => {
+      const fulfill = api();
+      const job = register();
+      const dueAt = Date.parse(job.registeredAt) + DAY * 1000;
+      const spy = vi.spyOn(WatchdogHistoryLog.prototype, "record").mockImplementationOnce(() => { throw new Error("disk full"); });
+      later(DAY); await tick();
+      spy.mockRestore();
+      const occ = occurrenceOf(job.jobId, null);
+      expect(row(occ).delivery_state).toBe("delivered");
+      expect(sent).toHaveLength(1);
+      expect((await fulfill(job.jobId, { occurrence: occ, ...cover })).body).toMatchObject({ ok: true, delivered: true });
+      vi.setSystemTime(dueAt + DAY * 1000 + 7_200_000);
+      await tick();
+      expect(row(occ).delivery_state).toBe("delivered");
+      expect(jobs.getById(job.jobId)!.lastEvaluationAt).toBe(new Date(dueAt).toISOString());
+      await tick();
+      // The next regular occurrence goes, once: the delivered one isn't sent again.
+      expect(sent).toHaveLength(2);
+      await tick();
+      expect(sent).toHaveLength(2);
+      // Only the injected history failure was reported, once.
+      expect(errors.map((e) => String((e as Error).message))).toEqual([expect.stringContaining("recording it failed (disk full)")]);
+    });
+
+    // A send in flight that delivers on its first try, late: with a cover recorded during it, the schedule counts from the
+    // occurrence's own window, as the cover's reconcile does, not from the late send.
+    it("a late first-try delivery with a cover recorded during it keeps the occurrence's window", async () => {
+      const fulfill = api();
+      const job = register();
+      const dueAt = Date.parse(job.registeredAt) + DAY * 1000;
+      let release!: () => void;
+      gate = new Promise<void>((resolve) => { release = resolve; });
+      vi.setSystemTime(dueAt + 7_200_000);
+      const running = scheduler.runTickNow();
+      const occ = occurrenceOf(job.jobId, null);
+      await vi.waitFor(() => expect(row(occ)?.delivery_state).toBe("sending"));
+      expect((await fulfill(job.jobId, { occurrence: occ, ...cover })).status).toBe(200);
+      gate = null; release();
+      await running; await Promise.all(pending.splice(0));
+      expect(row(occ).delivery_state).toBe("delivered");
+      expect(jobs.getById(job.jobId)!.lastEvaluationAt).toBe(new Date(dueAt).toISOString());
+      expect(errors).toEqual([]);
+    });
+
+    // A reminder attached to live work (a parked row waits on it) isn't a scheduled duty, so it has no missed-duty service day,
+    // yet its occurrence still has its own window: a cover recorded late keeps the next window due for it just as for an
+    // otherwise equal unattached reminder.
+    it.each(["unattached", "attached to a parked row"] as const)("a reminder %s: a late cover keeps the next window due", async (kind) => {
+      const fulfill = api();
+      const job = register();
+      const dueAt = Date.parse(job.registeredAt) + DAY * 1000;
+      if (kind === "attached to a parked row") {
+        const work = await queue.create({ sourceSession: LEAD, destinationSession: SEAT, body: "work" } as never);
+        queue.update({ qitemId: work.qitemId, actorSession: SEAT, state: "blocked", blockedOn: "external:ci",
+          transitionNote: "continuation: check CI", wakeWatchdogId: job.jobId } as never);
+      }
+      mode = "prompt";
+      later(DAY); await tick();
+      const occ = occurrenceOf(job.jobId, null);
+      vi.setSystemTime(dueAt + DAY * 1000 + 7_200_000);
+      expect((await fulfill(job.jobId, { occurrence: occ, ...cover })).status).toBe(200);
+      mode = "ok";
+      await tick();
+      expect(jobs.getById(job.jobId)!.lastEvaluationAt).toBe(new Date(dueAt).toISOString());
+      await tick();
+      expect(sent.map((s) => s.session)).toEqual([SEAT]);
+      expect(errors).toEqual([]);
+    });
+
+    // A refused send that settles after a cover was recorded during it: the refusal and its try stay, but nothing says it's
+    // still owed or promises a retry, on the receipt, in its history or to the queue, and the schedule keeps its window.
+    it("a refused send that settles after a cover promises no retry anywhere", async () => {
+      const fulfill = api();
+      const job = register();
+      const dueAt = Date.parse(job.registeredAt) + DAY * 1000;
+      let release!: () => void;
+      gate = new Promise<void>((resolve) => { release = resolve; });
+      mode = "prompt";
+      later(DAY);
+      const running = scheduler.runTickNow();
+      const occ = occurrenceOf(job.jobId, null);
+      await vi.waitFor(() => expect(row(occ)?.delivery_state).toBe("sending"));
+      expect((await fulfill(job.jobId, { occurrence: occ, ...cover })).status).toBe(200);
+      gate = null; release();
+      await running; await Promise.all(pending.splice(0));
+      const receipt = JSON.parse(row(occ).guard_delivery).watchdog;
+      expect(row(occ).delivery_state).toBe("failed");
+      expect(receipt).toMatchObject({ attempts: 1, ended: true, fulfilled: { actor: OPERATOR } });
+      expect(receipt.retryAt).toBeUndefined();
+      expect(receipt.usageLimit).toBeUndefined();
+      expect(receipt.nextAction ?? "").not.toMatch(/remains owed|retry at/i);
+      const last = db.prepare("SELECT outcome, evaluation_notes FROM watchdog_history WHERE job_id = ? AND skip_reason IS NOT 'occurrence_fulfilled_elsewhere' ORDER BY rowid DESC LIMIT 1")
+        .get(job.jobId) as { outcome: string; evaluation_notes: string };
+      expect(last.outcome).toBe("refused");
+      expect(JSON.parse(last.evaluation_notes).retryAt).toBeUndefined();
+      expect(wakeAttempts.filter((a) => a.jobId === job.jobId).map((a) => a.retryAt)).toEqual([undefined]);
+      expect(jobs.getById(job.jobId)!.lastEvaluationAt).toBe(new Date(dueAt).toISOString());
+      expect(errors).toEqual([]);
     });
 
     it("names what's missing: an actor, the evidence, the reason, an occurrence of this job", async () => {
