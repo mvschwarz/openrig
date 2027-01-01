@@ -150,6 +150,7 @@ export class TerminalViewsStore {
  * testable. Field names match `NodeInventoryEntry`.
  */
 export interface LiveSeatRow {
+  nodeId?: string;
   canonicalSessionName: string | null;
   /** Runtime identity from the live node inventory (for provider-specific agent hints). */
   runtime?: string | null;
@@ -193,6 +194,7 @@ export function deriveViewMembers(
     const pod = row.logicalId && row.logicalId.includes(".") ? row.logicalId.slice(0, row.logicalId.indexOf(".")) : null;
     members.push({
       seat,
+      ...(row.nodeId ? { nodeId: row.nodeId } : {}),
       label,
       ...(pod ? { pod } : {}),
       ...(row.runtime ? { runtime: row.runtime } : {}),

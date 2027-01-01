@@ -29,7 +29,7 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { resumeScript, writeResumeScript } from "./rex-tile-files.js";
 import { readProcessTable } from "../process-table.js";
-import { tileAttachArgv } from "./tile-attach.js";
+import { tileAttachArgv, tileAttachmentNodeId } from "./tile-attach.js";
 import { cellFor, cellId, deriveRigLayout, RIG_LAYOUT, RIG_STACK, type RigView } from "./herdr-app-layout.js";
 import { awaitApplied, newNonce, type ClientState, type HerdrAppClientFiles, type PendingEnd, type ViewerRecord, type ViewRecord } from "./herdr-app-state.js";
 import { describeCore, type AppReply, type HcRunner, type HerdrAppClient } from "./herdr-app-transport.js";
@@ -129,11 +129,12 @@ export interface ViewerGate { path: string; until: number; expired: string }
  *  tile's server arguments by its own positional contract, so both tiles get all of them. */
 export function readOnlyTile(attach: readonly string[]): string[] | null {
   const [, flag, , tag, session, tmux] = attach;
-  if (attach.length < 6 || flag !== "-c" || tag !== "openrig-tile" || !session || !tmux) return null;
+  const nodeId = tileAttachmentNodeId(attach);
+  if (attach.length < 6 || flag !== "-c" || (tag !== "openrig-tile" && !nodeId) || !session || !tmux) return null;
   const server = attach.slice(6);
-  const writable = tileAttachArgv(tmux, server, session, false);
+  const writable = tileAttachArgv(tmux, server, session, false, undefined, undefined, nodeId);
   if (writable.length !== attach.length || writable.some((word, i) => word !== attach[i])) return null;
-  return tileAttachArgv(tmux, server, session, true);
+  return tileAttachArgv(tmux, server, session, true, undefined, undefined, nodeId);
 }
 
 /** An interactive cell whose read-only tile couldn't be built: it shows this and takes no input (fail closed). */

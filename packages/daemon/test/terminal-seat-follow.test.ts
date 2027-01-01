@@ -177,7 +177,14 @@ it.skipIf(process.platform === "win32").each([["seat-other", true], ["seat", tru
 it.skipIf(process.platform === "win32").each([false, true])("a read-only tile stops showing a restarted server's session that another seat now holds (managed: %s)", async managed => {
   await fixture(async ({ socket, seats, viewer }) => {
     await seats(["new-session", "-d", "-s", "seat", ...(managed ? ["-e", "OPENRIG_NODE_ID=original"] : []), "printf 'ORIGINAL\\n'; exec cat"]);
-    const command = tileAttachArgv("tmux", ["-S", socket], "seat", true, 2).map(shellQuote).join(" ");
+    const wrapper = `${socket}-probe`, missing = `${socket}-missing`;
+    writeFileSync(wrapper, `#!/bin/sh
+if [ "$3" = -u ] && [ "$4" = display-message ] && ! tmux -S ${shellQuote(socket)} has-session -t =seat 2>/dev/null; then
+  echo missing >> ${shellQuote(missing)}
+fi
+exec tmux "$@"
+`, { mode: 0o700 });
+    const command = tileAttachArgv(wrapper, ["-S", socket], "seat", true, 2).map(shellQuote).join(" ");
     await viewer(["new-session", "-d", "-s", "view", terminal(command)]);
     await until(async () => (await viewer(["capture-pane", "-p", "-t", "=view:"])).includes("ORIGINAL"));
     const id = await seats(["display-message", "-p", "-t", "=seat:", "#{session_id}"]);
@@ -185,9 +192,13 @@ it.skipIf(process.platform === "win32").each([false, true])("a read-only tile st
     await seats(["-f", "/dev/null", "new-session", "-d", "-s", "anchor", "sleep 60", ";",
       "new-session", "-d", "-s", "seat-other", "-e", "OPENRIG_NODE_ID=DIFFERENT", "printf 'OTHER-SEAT\\n'; exec cat"]);
     expect(await seats(["display-message", "-p", "-t", id, "#{session_name}"])).toBe("seat-other");
-    await new Promise(r => setTimeout(r, 2500));
-    expect(await viewer(["capture-pane", "-p", "-t", "=view:"])).not.toContain("OTHER-SEAT");
+    if (managed) {
+      await expect.poll(() => existsSync(missing) ? readFileSync(missing, "utf8").trim().split("\n").length : 0, { timeout: 8000 }).toBeGreaterThanOrEqual(3);
+      expect(await viewer(["display-message", "-p", "-t", "=view:", "#{pane_dead}"])).toBe("0");
+      process.kill(Number(await viewer(["display-message", "-p", "-t", "=view:", "#{pane_pid}"])), "SIGTERM");
+    }
     await until(async () => (await viewer(["display-message", "-p", "-t", "=view:", "#{pane_dead}"])) === "1");
+    expect(await viewer(["capture-pane", "-p", "-t", "=view:"])).not.toContain("OTHER-SEAT");
   });
 });
 

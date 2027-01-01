@@ -55,7 +55,15 @@ function herdr(launch?: { socketPath: string }) {
         const tab_id = `${workspace_id}:t${tabs.filter(tab => tab.workspace_id === workspace_id).length}`;
         tabs.push({ workspace_id, tab_id, label: String(params["tab_label"]) });
         for (const label of leafLabels(params["root"])) panes.push({ workspace_id, tab_id, pane_id: `${tab_id}-${label}`, label });
-        return { type: "layout_apply", layout: { workspace_id, tab_id } };
+        const echoed = (node: unknown): unknown => {
+          if (!node || typeof node !== "object") throw new Error("invalid fixture layout");
+          if ("type" in node && node.type === "pane" && "label" in node) {
+            return { ...node, pane_id: `${tab_id}-${node.label}` };
+          }
+          if ("first" in node && "second" in node) return { ...node, first: echoed(node.first), second: echoed(node.second) };
+          throw new Error("invalid fixture branch");
+        };
+        return { type: "layout_apply", layout: { workspace_id, tab_id, root: echoed(params["root"]) } };
       }
       if (method === "pane.list") return { type: "pane_list", panes: panes.filter(pane => pane.workspace_id === params["workspace_id"]) };
       if (method === "pane.focus") { focusedPanes.push(String(params["pane_id"])); return { type: "pane_focused" }; }
@@ -180,6 +188,7 @@ describe("#3052 --provider herdr reuses a live workspace for the same view", () 
       // CodeRabbit (PR 3068): the kept-workspace note claims nothing about this open; the creation says so itself
       "Workspace w1 has this view, but its tiles' live attachments could not be confirmed, so it was kept.",
       'A view named "demo" is already open, so this one is "demo (2)".',
+      "OpenRig couldn't keep the restart script for operator, advisor, so those tiles have no restart command; after a Herdr restart, reopen this view.",
     ]);
   });
 
@@ -197,6 +206,7 @@ describe("#3052 --provider herdr reuses a live workspace for the same view", () 
     expect(second.notes).toEqual([
       "Workspace w1 shows this view with tiles an OpenRig before 0.7.10 opened, which keep a fixed size and attach that way again after every seat restart; it was kept. Close it to remove those tiles (its agents keep running): herdr workspace close 'w1'",
       'A view named "demo" is already open, so this one is "demo (2)".',
+      "OpenRig couldn't keep the restart script for operator, advisor, so those tiles have no restart command; after a Herdr restart, reopen this view.",
     ]);
     expect(h.socket).not.toContain("workspace.close");
   });

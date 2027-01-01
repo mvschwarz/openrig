@@ -5,6 +5,7 @@ import json
 import os
 import pty
 import shutil
+import shlex
 import signal
 import struct
 import subprocess
@@ -123,7 +124,15 @@ def cell(root, name, body, command=None):
 
 
 def read_only_alone(server):
-    tile = server.tile(readonly, 40, 30)
+    wrapper, missing = server.socket + "-tmux", server.socket + "-missing"
+    with open(wrapper, "w") as stream:
+        stream.write("#!/bin/sh\nif [ \"$3\" = -u ] && [ \"$4\" = display-message ] && ! " + shlex.quote(tmux)
+                     + " -S " + shlex.quote(server.socket) + " has-session -t =seat 2>/dev/null; then\n"
+                     + "echo missing >> " + shlex.quote(missing) + "\nfi\nexec " + shlex.quote(tmux) + " \"$@\"\n")
+    os.chmod(wrapper, 0o700)
+    argv = list(readonly)
+    argv[5] = wrapper
+    tile = server.tile(argv, 40, 30)
     server.wait_for(lambda: LINE in server.seen(tile), "a read-only tile shows the whole line")
     # The tile is no client of the seat, so the seat keeps its own size.
     assert server.client_ttys() == [], "a read-only tile must not attach"
@@ -143,7 +152,15 @@ def read_only_alone(server):
     assert tile[0].poll() is None, "typing must not end a read-only tile"
     assert server.client_ttys() == [], "a read-only tile must not attach when typed in"
     server.call("kill-session", "-t", "seat")
-    server.wait_for(lambda: tile[0].poll() is not None, "a read-only tile ends when its seat goes and none replaces it", 8)
+    def missing_probes():
+        if not os.path.exists(missing):
+            return 0
+        with open(missing) as stream:
+            return len(stream.readlines())
+    server.wait_for(lambda: missing_probes() >= 3, "a read-only tile keeps probing for its missing seat", 10)
+    assert tile[0].poll() is None, "a missing seat leaves its read-only tile waiting"
+    tile[0].terminate()
+    assert tile[0].wait(timeout=3) == 0, "closing a waiting tile exits cleanly"
     return {"window": "160x20"}
 
 

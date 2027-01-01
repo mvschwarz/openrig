@@ -194,7 +194,7 @@ export function projectTaskOwners(
     owners.set(id, { key: { hostId: seat?.hostId ?? null, nodeId: seat?.nodeId ?? null }, seat: seat?.seat ?? address,
       obligations: [{ qitemId: row.qitem_id, state: row.state }], availability, ...(reason ? { reason } : {}), viewerStatus: "not-provisioned" });
     if (availability === "available" && seat) inputs.set(id, {
-      seat: seat.seat, label: seat.seat, ...(seat.runtime ? { runtime: seat.runtime } : {}),
+      seat: seat.seat, nodeId: seat.nodeId, label: seat.seat, ...(seat.runtime ? { runtime: seat.runtime } : {}),
       tmuxSession: seat.tmuxSession, host: null, alive: true,
       // A task can span rigs. Membership is not authority to type; retain the
       // existing derived-scope read-only policy, independent of owner ensure.

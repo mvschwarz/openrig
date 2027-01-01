@@ -290,19 +290,22 @@ export function tileScriptFile(dir: string, script: string): string | null {
  * its seat. Herdr takes it only for an agent it recognises, as an argv whose first element is a plain
  * command and with no apostrophe or control character. `OPENRIG_TILE` makes each tile's command
  * distinct: Herdr keeps one restore per identical command, so two views of one seat would otherwise
- * lose one. Null when there is none to give: an ssh tile, a runtime Herdr doesn't recognise, or a name
- * Herdr would refuse. Those tiles come back as shells.
+ * lose one. A local runtime without a Herdr detector reports the tile itself, with unknown state.
+ * SSH tiles and names Herdr would refuse have no local restart command.
  */
 function herdrResumeArgv(pane: ComposedPane, tile: string, scriptDir: string | undefined): string[] | null | "unkept" {
   const agent = herdrAgent(pane);
-  if (!agent || !pane.attachArgv) return null;
-  // A local tile is ["/bin/sh", "-c", <script>, "openrig-tile", <session>, <tmux>, ...<server>]: run as a file, the script gets the
-  // same $1, $2... (it never reads $0), and the typed command stays a short line.
-  const [shell, flag, script, , ...args] = pane.attachArgv;
+  if (!pane.attachArgv) return null;
+  // Keep the script in a file so the typed command stays short. A node-bound tile also needs its original $0:
+  // source the file under that tag, with the same $1, $2... after removing the file argument.
+  const [shell, flag, script, tag, ...args] = pane.attachArgv;
   if (shell !== "/bin/sh" || flag !== "-c" || typeof script !== "string") return null;
   const file = scriptDir ? tileScriptFile(scriptDir, script) : null;
   if (!file) return "unkept";
-  const argv = ["env", `HERDR_AGENT=${agent}`, `OPENRIG_TILE=${tile}`, "/bin/sh", file, ...args];
+  const command = tag?.startsWith("openrig-tile:")
+    ? ["/bin/sh", "-c", 'tile_script=$1; shift; . "$tile_script"', tag, file, ...args]
+    : ["/bin/sh", file, ...args];
+  const argv = ["env", ...(agent ? [`HERDR_AGENT=${agent}`] : []), `OPENRIG_TILE=${tile}`, ...command];
   return argv.some((arg) => /['\u0000-\u001f\u007f]/.test(arg)) ? null : argv;
 }
 
@@ -444,11 +447,13 @@ function appliedPaneIds(requested: HerdrLayoutNode, applied: unknown): string[] 
 }
 
 /** A tile whose reattach command is reported to Herdr once its page has applied. */
-interface ResumeReport { seat: string; paneId: string; agent: string; argv: string[] }
+type ResumeReport = { seat: string; paneId: string; argv: string[] } & (
+  { kind: "detected"; agent: "claude" | "codex" | "pi" } | { kind: "tile" }
+);
 
 /** The reports a page's tiles get, matched to their panes by the tree Herdr's reply echoes. */
 function pageResumeReports(applied: HerdrResult, requested: HerdrLayoutNode, pagePanes: ComposedPane[], gone: Set<string>, unmatched: string[], scriptDir: string | undefined, unkept: string[]): ResumeReport[] {
-  const wanted = pagePanes.filter((pane) => !gone.has(pane.seat) && herdrAgent(pane) && pane.attachArgv);
+  const wanted = pagePanes.filter((pane) => !gone.has(pane.seat) && pane.attachArgv);
   if (wanted.length === 0) return [];
   const layout = applied["layout"];
   const paneIds = layout && typeof layout === "object" ? appliedPaneIds(requested, (layout as Record<string, unknown>)["root"]) : null;
@@ -460,7 +465,10 @@ function pageResumeReports(applied: HerdrResult, requested: HerdrLayoutNode, pag
   for (const [index, pane] of pagePanes.entries()) {
     const argv = wanted.includes(pane) ? herdrResumeArgv(pane, paneIds[index]!, scriptDir) : null;
     if (argv === "unkept") unkept.push(pane.seat);
-    else if (argv) reports.push({ seat: pane.seat, paneId: paneIds[index]!, agent: herdrAgent(pane)!, argv });
+    else if (argv) {
+      const agent = herdrAgent(pane);
+      reports.push({ seat: pane.seat, paneId: paneIds[index]!, argv, ...(agent ? { kind: "detected", agent } : { kind: "tile" }) });
+    }
   }
   return reports;
 }
@@ -472,7 +480,8 @@ function pageResumeReports(applied: HerdrResult, requested: HerdrLayoutNode, pag
  * reruns the command only for an agent label it recognises. Herdr accepts it only after its detector has
  * recognised that agent in the pane (`resume_not_accepted` until then), so a refused report is retried
  * in rounds while detection catches up. Herdr before 0.9.2 ignores the command. Whatever stays
- * unreported is a note, never a failed seat.
+ * unreported is a note, never a failed seat. An unsupported runtime reports only an unknown-state tile,
+ * with its own attach command; it never claims the agent is idle or resumes an agent outside OpenRig.
  */
 async function reportResumeCommands(
   transport: HerdrTransport,
@@ -482,11 +491,21 @@ async function reportResumeCommands(
   notes: string[],
   unkept: string[] = [],
 ): Promise<void> {
-  let pending = reports;
+  let pending: Extract<ResumeReport, { kind: "detected" }>[] = [];
   const refused: string[] = [];
+  for (const report of reports) {
+    if (report.kind === "detected") { pending.push(report); continue; }
+    try {
+      await transport.request("pane.report_agent", {
+        pane_id: report.paneId, source: "openrig-tile", agent: "openrig-tile", state: "unknown", resume_argv: report.argv,
+      });
+    } catch (err) {
+      refused.push(`${report.seat} (${err instanceof Error ? err.message : String(err)})`);
+    }
+  }
   for (let round = 1; pending.length > 0 && round <= RESUME_REPORT_ROUNDS; round++) {
     if (round > 1) await sleep(RESUME_REPORT_INTERVAL_MS);
-    const waiting: ResumeReport[] = [];
+    const waiting: typeof pending = [];
     for (const report of pending) {
       try {
         await transport.request("pane.report_agent_session", {

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
 import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 // A Herdr server restart restores its layout but not the pane processes, so OpenRig's tiles came back
@@ -81,10 +82,42 @@ const TILE_DIR = fs.mkdtempSync(`${fs.realpathSync(os.tmpdir())}/herdr-tiles-`);
 /** The resume argv a local tile now carries: its attach script kept as a file (Herdr types the command, and a terminal line is short). */
 const resumeOf = (agent: string, tile: string, session: string, readOnly: boolean) => {
   const [, , script, , ...args] = tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], session, readOnly);
-  return ["env", `HERDR_AGENT=${agent}`, `OPENRIG_TILE=${tile}`, "/bin/sh", tileScriptFile(TILE_DIR, script!)!, ...args];
+  return ["env", ...(agent ? [`HERDR_AGENT=${agent}`] : []), `OPENRIG_TILE=${tile}`, "/bin/sh", tileScriptFile(TILE_DIR, script!)!, ...args];
 };
 
 describe("Herdr tiles carry their reattach command, so a Herdr restart brings them back", () => {
+  it.each([true, false])("the file-backed restart retains its intended node identity (matching %s)", async matching => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-node-"));
+    try {
+      const tmux = path.join(dir, "tmux");
+      fs.writeFileSync(tmux, `#!/bin/sh
+case "$*" in *'#{pid} #{session_id}:#{session_name}'*) echo '123 $1:local@r'; exit 0;; esac
+case "$*" in *show-environment*) echo OPENRIG_NODE_ID=${matching ? "intended-node" : "different-node"}; exit 0;; esac
+case "$*" in *attach*) echo REATTACHED;; esac
+exit 0
+`, { mode: 0o700 });
+      const { adapter, requests } = herdr();
+      const view = composeView("v", [member("local@r", "terminal", { nodeId: "intended-node" })],
+        { resolveHost: () => null, localTmux: tmux, localTmuxServer: [] });
+      await adapter.openView(view);
+      const argv = requests.find(r => r.method === "pane.report_agent")!.params["resume_argv"] as string[];
+      const result = spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8", timeout: 4000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(matching ? 0 : 1);
+      if (matching) expect(result.stdout).toContain("REATTACHED");
+      else { expect(result.stdout).toContain("Seat identity changed"); expect(result.stdout).not.toContain("REATTACHED"); }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each(["terminal", "custom-harness"])("a local %s tile keeps a restart command without claiming to detect its agent", async runtime => {
+    const { adapter, requests } = herdr();
+    await adapter.openView(compose(member("local@r", runtime)));
+    expect(requests.filter(r => r.method === "pane.report_agent").map(r => r.params)).toEqual([{
+      pane_id: "w1:p1", source: "openrig-tile", agent: "openrig-tile", state: "unknown",
+      resume_argv: resumeOf("", "w1:p1", "local@r", false),
+    }]);
+  });
+
   it("the command Herdr types on restart is a short line: the tile's script is a kept file, run with the tile's own arguments", async () => {
     const { adapter, reports } = herdr();
     await adapter.openView(compose(member("dev-impl@r", "claude-code")));

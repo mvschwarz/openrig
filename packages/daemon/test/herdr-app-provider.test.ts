@@ -390,6 +390,8 @@ describe("HerdrAppProvider.openView", () => {
       const composedTile = pane("dev.build@demo").attachArgv!;
       // The composer's real tile gives the same seat's read-only tile.
       expect(readOnlyTile(composedTile)).toEqual(tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "dev.build@demo", true));
+      const bound = tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "dev.build@demo", false, 30, 30, "intended-node");
+      expect(readOnlyTile(bound)).toEqual(tileAttachArgv("/usr/bin/tmux", ["-L", "openrig"], "dev.build@demo", true, 30, 30, "intended-node"));
       // Shapes this code can't read give nothing to build from.
       for (const odd of [["tmux", "attach", "-t", "=dev.build@demo"], composedTile.slice(0, 5), [...composedTile.slice(0, 3), "other-tag", ...composedTile.slice(4)]]) {
         expect(readOnlyTile(odd)).toBeNull();
