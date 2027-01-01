@@ -63,6 +63,15 @@ describe("Rig CRUD routes", () => {
     expect(body[0].name).toBeDefined();
   });
 
+  it("GET /api/rigs excludes archived rigs unless requested", async () => {
+    const archived = repo.createRig("old-rig");
+    const active = repo.createRig("active-rig");
+    repo.archiveRig(archived.id);
+    expect((await (await app.request("/api/rigs")).json()).map((rig: { id: string }) => rig.id)).toEqual([active.id]);
+    expect((await (await app.request("/api/rigs?includeArchived=true")).json()).map((rig: { id: string }) => rig.id))
+      .toEqual([archived.id, active.id]);
+  });
+
   it("GET /api/rigs/:id -> full graph with nodes, edges, bindings", async () => {
     const rig = repo.createRig("test-rig");
     const n1 = repo.addNode(rig.id, "orchestrator", { role: "orchestrator" });
