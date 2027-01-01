@@ -26,7 +26,6 @@ import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { ReportWatch } from "../src/domain/network/report-watch.js";
-import { HubSessionPool } from "../src/domain/network/hub-sessions.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, closedOnHubWords, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
@@ -492,107 +491,6 @@ describe("network connector", () => {
     // Still waiting on the hub, still given back: nothing else changed for it.
     expect(hub.items.get("hub-quiet")!.state).toBe("pending");
   });
-  it("kept sessions: a send-only pass retires a spent show even when reconciliation returns the error", async () => {
-    const b = bind();
-    const sent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-kept-answer", body: "Send the answer." });
-    let made = 0, expired = false;
-    const connect: HubConnect = async (url, token) => {
-      const session = await hub.connect(url, token), generation = ++made;
-      const scoped = (): HubSession => ({ ...session, offers: async () => false, end: async () => {}, show: async (id) => {
-        if (expired && generation === 1) throw new HubError("unavailable", "Session gone", undefined, undefined, { status: 404 });
-        return session.show(id);
-      } });
-      return { ...session, scoped };
-    };
-    const sessions = new HubSessionPool(connect), pooled = { ...deps, sessions };
-    try {
-      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBeUndefined();
-      expired = true;
-      Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Answered." });
-      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBe("unavailable");
-      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBeUndefined();
-      expect([made, repo.getById("qitem-kept-answer")!.state]).toEqual([2, "done"]);
-    } finally { sessions.endAll(); }
-  });
-
-  it("kept sessions: a spent discovery error returned by a pass retires its acquired session", async () => {
-    const b = bind(); let made = 0;
-    const connect: HubConnect = async (url, token) => {
-      const session = await hub.connect(url, token), generation = ++made;
-      return { ...session, scoped: () => ({ ...session, end: async () => {}, offers: async () => {
-        if (generation === 1) throw new HubError("unavailable", "Session gone", undefined, undefined, { status: 404 });
-        return false;
-      } }) };
-    };
-    const sessions = new HubSessionPool(connect), pooled = { ...deps, sessions };
-    try {
-      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBe("unavailable");
-      expect((await runNetworkBindingPass(pooled, bindings.get(b.id)!)).error).toBeUndefined();
-      expect(made).toBe(2);
-    } finally { sessions.endAll(); }
-  });
-
-  it("kept sessions: a deliberately canceled look cannot close the healthy session its following pass acquired", async () => {
-    const b = bind(); let made = 0, scopes = 0, closed = 0;
-    let lookAsked!: () => void, releaseLook!: () => void, passAsked!: () => void, releasePass!: () => void;
-    const looking = new Promise<void>(r => { lookAsked = r; });
-    const looked = new Promise<void>(r => { releaseLook = r; });
-    const passing = new Promise<void>(r => { passAsked = r; });
-    const passed = new Promise<void>(r => { releasePass = r; });
-    const connect: HubConnect = async (url, token) => {
-      made++; const session = await hub.connect(url, token);
-      return { ...session, end: async () => { closed++; }, scoped: () => {
-        const scope = ++scopes;
-        return { ...session, end: async () => {}, listOwned: async (state, limit) => {
-          if (scope === 2) { lookAsked(); await looked; throw new HubError("unavailable", "Scoped request canceled"); }
-          if (closed) throw new HubError("unavailable", "Shared transport closed");
-          return session.listOwned(state, limit);
-        }, offers: async (tool, property) => {
-          if (scope === 3) { passAsked(); await passed; }
-          if (closed) throw new HubError("unavailable", "Shared transport closed");
-          return session.offers(tool, property);
-        } };
-      } };
-    };
-    const sessions = new HubSessionPool(connect), pooled = { ...deps, sessions }, abort = new AbortController();
-    try {
-      await checkNetworkInbound(pooled, bindings.get(b.id)!);
-      const look = checkNetworkInbound(pooled, bindings.get(b.id)!, { signal: abort.signal });
-      await looking; abort.abort();
-      const pass = runNetworkBindingPass(pooled, bindings.get(b.id)!);
-      await passing; releaseLook();
-      expect(await look).toEqual({ error: "ended" });
-      releasePass();
-      expect((await pass).error).toBeUndefined();
-      expect([made, closed]).toEqual([1, 0]);
-    } finally { releaseLook(); releasePass(); sessions.endAll(); }
-  });
-
-  it("kept sessions: a late old-credential failure cannot retire the replacement entry", async () => {
-    const b = bind(); let made = 0, rejectLook!: () => void, lookAsked!: () => void;
-    const asked = new Promise<void>(r => { lookAsked = r; });
-    const released = new Promise<void>(r => { rejectLook = r; });
-    const closed: number[] = [];
-    const connect: HubConnect = async (url, token) => {
-      const session = await hub.connect(url, token), generation = ++made;
-      return { ...session, end: async () => { closed.push(generation); }, scoped: () => ({ ...session, end: async () => {}, listOwned: async (state, limit) => {
-        if (generation === 1) { lookAsked(); await released; throw new HubError("unavailable", "Old transport failed late"); }
-        return session.listOwned(state, limit);
-      } }) };
-    };
-    const sessions = new HubSessionPool(connect), pooled = { ...deps, sessions };
-    try {
-      const look = checkNetworkInbound(pooled, bindings.get(b.id)!);
-      await asked;
-      const current = bindings.rotateCredential(b.id, { expectedRevision: b.credentialRevision, token: "tok-2" });
-      await sessions.acquire(b.id, b.hubUrl, "tok-2", current.credentialRevision);
-      rejectLook(); expect(await look).toEqual({ error: "ended" });
-      await sessions.acquire(b.id, b.hubUrl, "tok-2", current.credentialRevision);
-      expect(made).toBe(2);
-      expect(closed).not.toContain(2);
-    } finally { rejectLook(); sessions.endAll(); }
-  });
-
   for (const change of ["claim", "result", "successor result"] as const) it(`given-back watch: ${change} is reported before the old 15-minute read deadline`, async () => {
     refusingRepo();
     let at = Date.now(), hidePending = false; const { connect } = counting();
@@ -2316,18 +2214,6 @@ describe("network connector", () => {
         expect(requests.filter((r) => r.includes("tools/list"))).toHaveLength(0);
         expect(requests.filter((r) => r.startsWith("GET")).length).toBeLessThanOrEqual(1);
         expect(requests.length).toBeLessThanOrEqual(4);
-
-        // Kept across looks (the connector's own pool): ten more looks open no new session, so each is just its list call.
-        requests.length = 0;
-        const sessions = new HubSessionPool(connectMcpHub);
-        try {
-          for (let i = 0; i < 10; i++) expect(await checkNetworkInbound({ ...deps, connect: connectMcpHub, sessions }, bindings.get(b.id)!)).toEqual({ pending: [], listed: 0 });
-          console.log(`[ten kept looks requests] ${requests.length}: ${requests.join(", ")}`);
-          expect(requests.filter((r) => r === "POST initialize")).toHaveLength(1);
-          expect(requests.filter((r) => r === "POST tools/call")).toHaveLength(10);
-          expect(requests.filter((r) => r.startsWith("GET")).length).toBeLessThanOrEqual(1);
-          expect(requests.length).toBeLessThanOrEqual(13);
-        } finally { sessions.endAll(); }
       } finally {
         await new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); });
       }

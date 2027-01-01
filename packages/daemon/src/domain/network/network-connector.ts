@@ -22,7 +22,6 @@ import { QueueRepositoryError, type KeptWake, type QueueItem, type QueueReposito
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
-import { HubSessionPool } from "./hub-sessions.js";
 import { hubFingerprint, ReportWatch } from "./report-watch.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
@@ -108,8 +107,6 @@ export interface NetworkConnectorDeps {
   bindings: NetworkBindingStore;
   home: string;
   connect?: HubConnect;
-  /** Each binding's hub session, kept across its looks and passes (hub-sessions.ts). None: a session per look or pass, as before. */
-  sessions?: HubSessionPool;
   /** How often a pass reads the hub items it only watches (report-watch.ts). None: every pass reads them, as before. */
   watch?: ReportWatch;
   removalFetch?: typeof fetch;
@@ -173,9 +170,8 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
   // Counted on the wall clock too, so a machine suspended under the look ends it when it resumes (hub-deadline.ts).
   const deadline = hubDeadline(timeoutMs, { signal: opts.signal, wallNow: () => (deps.now ?? (() => new Date()))().getTime(), checkMs: deps.deadlineCheckMs });
   let hub: HubSession | null = null;
-  let kept = false;
   try {
-    ({ hub, kept } = await openHub(deps, binding, token, deadline.signal));
+    hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
     const items = await hub.listOwned("pending", INBOUND_CHECK_LIMIT);
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
@@ -187,14 +183,8 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     return { error: error instanceof HubError ? error.kind : "unavailable" };
   } finally {
     deadline.end();
-    if (!kept) await hub?.end().catch(() => {});
+    await hub?.end().catch(() => {});
   }
-}
-
-/** This binding's hub for one look or pass: its kept session when the connector keeps them, else a new one, ended by the caller. */
-async function openHub(deps: NetworkConnectorDeps, binding: NetworkBinding, token: string, signal: AbortSignal): Promise<{ hub: HubSession; kept: boolean }> {
-  if (deps.sessions) return deps.sessions.acquire(binding.id, binding.hubUrl, token, binding.credentialRevision ?? 0, signal);
-  return { hub: await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, signal), kept: false };
 }
 
 /** The seat's current address: the node's latest session, as the queue's other node lookups read it. */
@@ -420,9 +410,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   };
 
   let hub: HubSession | null = null;
-  let kept = false;
   try {
-    ({ hub, kept } = await openHub(deps, binding, token, deadline.signal));
+    hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
     // Work goes to the seat at its current address. With no session there's nobody to give it to, so nothing is taken.
     const destination = currentSession(deps.db, binding.nodeId);
     // Taking work needs the hub's queue list. A grant for sending only (team, create and show) doesn't offer it; there's
@@ -619,7 +608,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     return { ...result, error: error.kind, ...(settingUp ? { settingUp } : {}) };
   } finally {
     deadline.end();
-    if (!kept) await hub?.end();
+    await hub?.end();
   }
 }
 
@@ -1478,8 +1467,8 @@ export class NetworkConnectorService {
   private readonly deps: NetworkConnectorDeps;
   constructor(deps: NetworkConnectorDeps,
     opts: { intervalMs?: number; maxBackoffMs?: number; random?: () => number; inboundCheckMs?: number } = {}) {
-    // Each binding keeps one hub session across its looks and passes (hub-sessions.ts), unless the caller brings its own pool.
-    this.deps = { ...deps, sessions: deps.sessions ?? new HubSessionPool(deps.connect ?? connectMcpHub), watch: deps.watch ?? new ReportWatch() };
+    // The hub items a pass only watches are read less often while they're unchanged (report-watch.ts), unless the caller brings its own.
+    this.deps = { ...deps, watch: deps.watch ?? new ReportWatch() };
     this.intervalMs = opts.intervalMs ?? 30_000;
     this.inboundCheckMs = opts.inboundCheckMs ?? INBOUND_CHECK_MS;
     this.maxBackoffMs = Math.max(this.intervalMs, opts.maxBackoffMs ?? 300_000);
@@ -1544,7 +1533,6 @@ export class NetworkConnectorService {
     const settled = await Promise.allSettled([this.inFlight, this.removalInFlight, this.startResync, ...checks]);
     if (grace) clearTimeout(grace);
     cutoff?.abort();
-    this.deps.sessions?.endAll();
     const failed = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
     if (failed) throw failed.reason;
   }
@@ -1697,8 +1685,6 @@ export class NetworkConnectorService {
       this.hasBindings = active.length > 0;
       this.activeBindings = active;
       for (const id of [...this.due.keys()]) if (!active.some((b) => b.id === id)) this.due.delete(id);
-      // A binding no longer active (unbound, revoked, carried away) gives up its hub session.
-      this.deps.sessions?.keepOnly(active.map((b) => b.id));
       for (const id of [...this.readySignals.keys()]) if (!active.some((b) => b.id === id)) this.readySignals.delete(id);
       for (const id of [...closedOnHubCursor.keys()]) if (!active.some((b) => b.id === id)) closedOnHubCursor.delete(id);
       for (const binding of active) {
