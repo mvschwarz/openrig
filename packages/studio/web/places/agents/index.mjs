@@ -1121,7 +1121,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (Array.isArray(saved)) pictureBindings = saved.filter((b) => b?.recordPath === true && typeof b.scope === "string" && typeof b.id === "string" && Array.isArray(b.names) && b.names.every((n) => typeof n === "string"));
   } catch { /* unavailable browser storage: the native record still has its plain picture marker */ }
   const pictureScopes = new WeakMap();
-  const sentPictures = (/** @type {any} */ m) => pictureBindings.find((b) => b.scope === pictureScopes.get(m) && b.id === m.id)?.names ?? null;
+  const sentPictures = (/** @type {any} */ m) => pictureScope ? pictureBindings.find((b) => b.scope === pictureScope && b.scope === pictureScopes.get(m) && b.id === m.id)?.names ?? null : null;
   // A message waiting for the record: its pictures and words, never the bare paths.
   const echoBody = (/** @type {string} */ text) => { const p = api.pictureUrl ? picturesOf(text) : { words: text, names: [] };
     return html`${p.names.length ? shownTpl(p.names, api.pictureUrl) : nothing}${p.words ? html`<span style="white-space:pre-wrap">${p.words}</span>` : nothing}`; };
@@ -1778,7 +1778,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const loaded = older.pages.length ? older.pages.flatMap((p) => p.messages) : [];
     const view = loaded.length ? [...loaded, ...messages] : messages;
     if (!local) {
-      const scope = typeof r.generation === "string" && r.generation ? JSON.stringify([a.conversation ?? null, r.generation]) : typeof a.conversation === "string" && a.conversation ? JSON.stringify([a.conversation, null]) : "";
+      const scope = typeof r.generation === "string" && r.generation ? JSON.stringify([a.conversation ?? null, r.generation]) : "";
       pictureScope = scope;
     }
     if (pictureScope) {
