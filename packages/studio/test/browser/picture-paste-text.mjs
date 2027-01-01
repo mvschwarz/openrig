@@ -17,13 +17,17 @@ export async function run() {
     try {
       if (network) await networkAgent(root, "mixed-peer", { tab: "conv" }, ctx, ac.signal);
       else { _forgetConversations(); await conversation(root, { id: "mixed@sample", name: "Reader", conversation: "mixed-session", capabilities: {} }, {}, ctx, ac.signal); }
-      const box = root.querySelector("textarea"); box.value = "Before OLD after"; box.dispatchEvent(new Event("input")); box.focus(); box.setSelectionRange(7, 10);
+      const box = root.querySelector("textarea"); box.focus(); document.execCommand("insertText", false, "Before OLD after"); box.setSelectionRange(7, 10);
       const clipboard = new DataTransfer(); clipboard.items.add(file()); clipboard.setData("text/plain", "Kept\nwords");
       const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: clipboard }); box.dispatchEvent(event);
       const expected = "Before Kept\nwords after";
       check(label + " mixed paste keeps text at the selection", box.value === expected, box.value);
       check(label + " mixed paste also queues one picture", event.defaultPrevented && root.querySelectorAll("[data-pics] img").length === 1);
       check(label + " mixed paste updates the durable draft and caret", [...store.values()].includes(expected) && box.selectionStart === 17 && box.selectionEnd === 17, box.selectionStart);
+      document.execCommand("undo");
+      check(label + " Undo restores the typed draft and its saved copy", box.value === "Before OLD after" && [...store.values()].includes("Before OLD after"), box.value);
+      document.execCommand("redo");
+      check(label + " Redo restores the mixed paste and its saved copy", box.value === expected && [...store.values()].includes(expected), box.value);
       root.querySelector("form").dispatchEvent(new Event("submit", { cancelable: true })); await until(() => sends.length === 1);
       check(label + " sends the kept words with the picture", sends.length === 1 && (network ? sends[0].text === expected && !!sends[0].picture : sends[0].text.startsWith(expected + "\n\n/work/.openrig/uploads/")), sends[0]?.text);
       // An image-only paste keeps words already there and leaves a selected word intact.

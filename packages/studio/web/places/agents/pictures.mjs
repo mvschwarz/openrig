@@ -92,6 +92,9 @@ export const withPictures = (words, paths) => [String(words ?? "").trim(), paths
  * @param {HTMLTextAreaElement} box @param {string} text */
 export function insertPastedText(box, text) {
   if (!text) return;
+  // The browser's editing command joins Undo/Redo and emits the input that saves the draft. A direct value edit does neither history step.
+  box.focus();
+  try { if (box.ownerDocument.execCommand?.("insertText", false, text)) return; } catch { /* older browser without this editing command */ }
   box.setRangeText(text, box.selectionStart, box.selectionEnd, "end");
   box.dispatchEvent(new Event("input", { bubbles: true }));
 }
