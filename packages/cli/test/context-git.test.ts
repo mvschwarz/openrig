@@ -1,12 +1,35 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as childProcess from "node:child_process";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { addGitContext, inspectGitContext, updateGitContext } from "../src/lib/context-git.js";
 
 const homes: string[] = [];
-afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }); });
+const background: childProcess.ChildProcess[] = [];
+const hooks: Array<{ started: string; finished: string }> = [];
+vi.mock("node:child_process", { spy: true });
+const { execFileSync: realExecFileSync, spawn: realSpawn } = await vi.importActual<typeof childProcess>("node:child_process");
+const trackSpawn = ((...args) => {
+  const child = realSpawn(...args);
+  background.push(child);
+  return child;
+}) as typeof childProcess.spawn;
+vi.mocked(childProcess.spawn).mockImplementation(trackSpawn);
+afterEach(async () => {
+  for (const hook of hooks.splice(0)) {
+    if (existsSync(hook.started)) await vi.waitFor(() => expect(existsSync(hook.finished)).toBe(true), { timeout: 5_000 });
+  }
+  for (const child of background.splice(0)) {
+    await vi.waitFor(() => expect(child.exitCode !== null || child.signalCode !== null).toBe(true), { timeout: 5_000 });
+  }
+  vi.mocked(childProcess.execFileSync).mockImplementation(realExecFileSync);
+  vi.mocked(childProcess.spawn).mockImplementation(trackSpawn);
+  vi.clearAllMocks();
+  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+});
 function git(path: string, ...args: string[]) {
   return execFileSync("git", ["-C", path, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
@@ -27,6 +50,115 @@ function fixture() {
   git(add.selected.checkout, "config", "user.email", "context@example.invalid");
   return { home, upstream, pack, root, target: add.installedAt, checkout: add.selected.checkout, a: add.selected.revision };
 }
+
+describe("Git context update housekeeping", () => {
+  it.each(["fetch", "merge", "legacy gc"])("serves the updated pack before slow %s housekeeping completes", async (step) => {
+    const f = fixture();
+    git(f.checkout, "-c", "maintenance.auto=false", "repack", "-d");
+    writeFileSync(join(f.checkout, f.pack, "local.md"), "Local improvement\n"); commit(f.checkout, "local");
+    git(f.checkout, "-c", "maintenance.auto=false", "repack", "-d");
+    expect(git(f.checkout, "count-objects", "-v")).toMatch(/^packs: 2$/m);
+    writeFileSync(join(f.upstream, f.pack, "upstream.md"), "Revision B\n"); commit(f.upstream, "B");
+    // Two real packs make Git's own automatic housekeeping due on either step.
+    git(f.checkout, "config", "gc.autoPackLimit", "1");
+    git(f.checkout, "config", "gc.auto", "1");
+    git(f.checkout, "config", "maintenance.gc.enabled", "true");
+    git(f.checkout, "config", "maintenance.auto", "true");
+    git(f.checkout, "config", "maintenance.autoDetach", "false");
+    const started = join(f.home, "maintenance-started");
+    const finished = join(f.home, "maintenance-finished");
+    const release = join(f.home, "maintenance-release");
+    hooks.push({ started, finished });
+    const hookProgram = join(f.home, "slow-maintenance.cjs");
+    writeFileSync(hookProgram, `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(started)}, fs.readFileSync(${JSON.stringify(join(f.target, "upstream.md"))}));
+const until = Date.now() + 30000;
+while (!fs.existsSync(${JSON.stringify(release)}) && Date.now() < until) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+}
+fs.writeFileSync(${JSON.stringify(finished)}, 'finished');
+process.exit(1); // Refuse GC after the delay: even failed housekeeping must not undo selection.
+`);
+    const hook = join(f.checkout, ".git/hooks/pre-auto-gc");
+    const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+    writeFileSync(hook, `#!/bin/sh\nexec ${quote(process.execPath.replace(/\\/g, "/"))} ${quote(hookProgram.replace(/\\/g, "/"))}\n`);
+    chmodSync(hook, 0o755);
+    const legacySteps: string[] = [];
+    vi.mocked(childProcess.execFileSync).mockImplementation(((file, args, options) => {
+      if (file === "git" && args?.includes("--list-cmds=main,others") && step === "legacy gc") {
+        // Capability list of a pre-maintenance Git; all repository operations stay real.
+        return "fetch\ngc\nmerge\n";
+      }
+      const updating = file === "git" && (args?.includes("fetch") || args?.includes("merge"));
+      // Isolate merge's own maintenance from fetch's in the second regression.
+      const argv = step === "merge" && args?.includes("fetch") ? ["-c", "maintenance.auto=false", ...args] : args;
+      const bounded = { ...options, ...(updating ? { timeout: 1_000, killSignal: "SIGKILL" as const } : {}) };
+      const result = realExecFileSync(file, argv, bounded);
+      if (step === "legacy gc" && updating) {
+        // Git 2.28 invokes gc --auto directly; maintenance.auto does not suppress it.
+        const command = args!.findIndex((arg) => arg === "fetch" || arg === "merge");
+        legacySteps.push(args![command]);
+        realExecFileSync(file, [...args!.slice(0, command), "gc", "--auto"], bounded);
+      }
+      return result;
+    }) as typeof execFileSync);
+    try {
+      const result = updateGitContext(f.target);
+      expect(result.checkout).toMatchObject({ status: "", selectedRevisionMatches: true });
+      expect(readFileSync(join(f.target, "upstream.md"), "utf8")).toBe("Revision B\n");
+      expect(readFileSync(join(f.target, "local.md"), "utf8")).toBe("Local improvement\n");
+      if (step === "legacy gc") {
+        expect(legacySteps).toEqual(["fetch", "merge"]);
+        expect(git(f.checkout, "config", "gc.auto")).toBe("1");
+        expect(git(f.checkout, "config", "maintenance.auto")).toBe("true");
+      }
+      await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 5_000 });
+      expect(existsSync(finished)).toBe(false);
+      expect(readFileSync(started, "utf8")).toBe("Revision B\n");
+    } finally { writeFileSync(release, "release"); }
+    await vi.waitFor(() => expect(existsSync(finished)).toBe(true), { timeout: 5_000 });
+    expect(existsSync(`${f.target}.update-lock`)).toBe(false);
+    // The refusing hook above must never trigger a second command as a fallback.
+    expect(childProcess.spawn).toHaveBeenCalledExactlyOnceWith("git",
+      ["-C", f.checkout, ...(step === "legacy gc" ? ["gc", "--auto"] : ["maintenance", "run", "--auto"])],
+      expect.objectContaining({ detached: true, stdio: "ignore" }));
+  }, 60_000);
+
+  it.each(["gc", "maintenance"])("respects the automatic maintenance opt-out with %s available", (command) => {
+    const f = fixture();
+    git(f.checkout, "config", "maintenance.auto", "false");
+    vi.mocked(childProcess.execFileSync).mockImplementation((file, args, options) => {
+      if (file === "git" && Array.isArray(args) && args.includes("--list-cmds=main,others")) return `${command}\n`;
+      return realExecFileSync(file, args, options);
+    });
+    writeFileSync(join(f.upstream, f.pack, "upstream.md"), "Revision B\n"); commit(f.upstream, "B");
+    const spawn = vi.mocked(childProcess.spawn);
+    expect(updateGitContext(f.target).served.revision).toBe(git(f.upstream, "rev-parse", "HEAD"));
+    expect(spawn).not.toHaveBeenCalled();
+    expect(git(f.checkout, "config", "--bool", "--get", "maintenance.auto")).toBe("false");
+  });
+
+  it("keeps selection without housekeeping when capability discovery fails", () => {
+    const f = fixture();
+    writeFileSync(join(f.upstream, f.pack, "upstream.md"), "Revision B\n"); commit(f.upstream, "B");
+    vi.mocked(childProcess.execFileSync).mockImplementation((file, args, options) => {
+      if (file === "git" && Array.isArray(args) && args.includes("--list-cmds=main,others")) throw new Error("probe unavailable");
+      return realExecFileSync(file, args, options);
+    });
+    expect(updateGitContext(f.target).served.revision).toBe(git(f.upstream, "rev-parse", "HEAD"));
+    expect(childProcess.spawn).not.toHaveBeenCalled();
+  });
+
+  it("keeps a successful selection when background maintenance cannot start", () => {
+    const f = fixture();
+    writeFileSync(join(f.upstream, f.pack, "upstream.md"), "Revision B\n"); commit(f.upstream, "B");
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    vi.mocked(childProcess.spawn).mockReturnValue(child as unknown as childProcess.ChildProcess);
+    expect(updateGitContext(f.target).served.revision).toBe(git(f.upstream, "rev-parse", "HEAD"));
+    expect(() => child.emit("error", new Error("maintenance unavailable"))).not.toThrow();
+    expect(child.unref).toHaveBeenCalled();
+  });
+});
 
 describe("Git context selections preserve author work", () => {
   it("discovers a repository pack, merges upstream B with a local commit and serves both", () => {

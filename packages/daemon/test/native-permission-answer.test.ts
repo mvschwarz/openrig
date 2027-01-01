@@ -32,6 +32,7 @@ import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { nativeAskHoldsPrompt, openStagedAsk, withdrawStagedSuccessorAsks } from "../src/domain/runner-permissions.js";
+import { TEXT_PROVENANCE } from "../src/domain/gateway/text-route-store.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const require = createRequire(import.meta.url);
@@ -164,7 +165,7 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
     const read = await (await app.request(`/api/attention?kind=action${opened ? `&item=${encodeURIComponent(`queue:${askId}`)}` : ""}`)).json() as AttentionRead;
     return opened ? read.detail?.item : read.items.find((item) => item.id === `queue:${askId}`);
   };
-  return { db, app, node, queueRepo, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
+  return { db, app, node, queueRepo, contract, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
     createAs, notes, asks, rowsTo, permits, card, relaunch: () => occupy("handover") };
 }
 
@@ -551,7 +552,13 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.body).toContain(`--person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`);
     // A standing answer lives only in the conversation it was given in, so the person is offered to keep it for the seat
     // (read-only and scratch-run choices didn't survive a new conversation).
-    expect(ask.body).toContain(`The first time you decide under their words, ask them: "Do you want me to keep that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for ${SEAT} with \`rig seat set-permissions ${SEAT} --rules <file>\`, scoped exactly as they said it`);
+    expect(ask.body).toContain(`The first time you decide under their words, ask them: "Do you want me to keep that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for ${SEAT} with \`rig seat set-permissions ${SEAT} --rules <file> --reason='<why>'\`, scoped exactly as they said it`);
+    // --rules replaces the seat's whole saved rule set, so the file has to carry the entries it already has.
+    expect(ask.body).toContain("`--rules` replaces the seat's saved rules, so put its current allow, ask and deny entries in `<file>` with the new one");
+    // The saved rules are what an export reads (rigspec-exporter), not the authored spec, which an earlier --rules can leave behind.
+    expect(ask.body).toContain("with the new one: `rig export <its rig> -o <a new file>` writes them as that seat's `claude_permissions` (a seat listed without it has none saved), and its authored spec can be out of date.");
+    // A seat pool's agents are left out of the export (#3395), so a missing seat isn't "no rules": its denies are read from seat status.
+    expect(ask.body).toContain(`A seat pool's agent isn't in the export: it took its model's \`claude_permissions\` there when the pool added it, and \`rig seat status ${SEAT} --json\` shows its saved denies exactly, as \`permissions.account.openRigAdds.claudeDeny\` (the allow and ask lists beside it can also hold OpenRig's own entries).`);
     expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
     expect(ask.body).toContain("which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it");
     expect(ask.body).toContain("or pausing or stopping the work (do that, rather than muting the prompts)");
@@ -785,6 +792,18 @@ describe("the person answers their conversation's prompt from its Needs you card
     expect((await f.read(denied)).body).toMatchObject({ state: "answered", optionId: "deny", native: { answeredAs: "person", said: "No." } });
     expect(await f.card(denied, true)).toMatchObject({ answered: { place: "studio", answeredAs: "person", said: "No." } });
     expect(answersTo(f, denied)).toHaveLength(0);
+  });
+
+  it("a plain yes that came by text goes to the conversation's agent to judge, as other words do; it allows nothing", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    // The relay's act for a text reply: text provenance and the person's bare words.
+    await f.contract.act({ verb: "answer", qitemId: askId, actorSession: "human@host", identityProvenance: TEXT_PROVENANCE, decision: "yes" });
+    // Failure: the seat's hook reading "answered, allow" from a texted yes (a text is easily mistyped or autocorrected).
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    expect(answersTo(f, askId)).toHaveLength(1);
+    expect(answersTo(f, askId)[0]).toMatchObject({ destinationSession: ROUTE });
   });
 
   it("records other words as the person's answer and delivers them to their conversation's agent to judge; they allow or deny nothing", async () => {

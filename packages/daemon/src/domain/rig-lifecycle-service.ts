@@ -1,3 +1,5 @@
+import { seatStorageKey } from "./seat-storage-key.js";
+import { hasPendingSeatRenamePaths } from "./seat-rename-paths.js";
 import fs from "node:fs";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
@@ -84,7 +86,7 @@ export type RemoveNodeResult =
     }
   | {
       ok: false;
-      code: "rig_not_found" | "node_not_found" | "active_qitems" | "fallback_not_running" | "fallback_in_target" | "kill_failed";
+      code: "rig_not_found" | "node_not_found" | "active_qitems" | "fallback_not_running" | "fallback_in_target" | "kill_failed" | "seat_path_move_pending";
       error: string;
       activeQitemIds?: string[];
       fallbackDestination?: string;
@@ -132,7 +134,7 @@ export type ReleaseRigResult =
     }
   | {
       ok: false;
-      code: "rig_not_found" | "contains_launched_nodes";
+      code: "rig_not_found" | "contains_launched_nodes" | "seat_path_move_pending";
       error: string;
       launchedLogicalIds?: string[];
     };
@@ -152,7 +154,7 @@ export type ShrinkPodResult =
     }
   | {
       ok: false;
-      code: "rig_not_found" | "pod_not_found" | "active_qitems" | "fallback_not_running" | "fallback_in_target" | "kill_failed";
+      code: "rig_not_found" | "pod_not_found" | "active_qitems" | "fallback_not_running" | "fallback_in_target" | "kill_failed" | "seat_path_move_pending";
       error: string;
       activeQitemIds?: string[];
       fallbackDestination?: string;
@@ -321,7 +323,7 @@ export class RigLifecycleService {
     return success;
   }
 
-  /** Release adopted seats under their lifecycle leases, optionally deleting the rig. */
+  /** Release adopted seats under custody; unfinished rename recovery needs a lifecycle lease. */
   async releaseRig(rigId: string, opts?: { delete?: boolean }): Promise<ReleaseRigResult> {
     const rig = this.rigRepo.getRig(rigId);
     if (!rig) {
@@ -371,6 +373,10 @@ export class RigLifecycleService {
       && row.session_origin === target.session_origin && row.logical_id === target.logical_id
       && row.session_status === target.session_status && row.tmux_session === target.tmux_session;
     const release = async (): Promise<ReleaseRigResult> => {
+      if (opts?.delete) {
+        try { this.rigRepo.prepareNodeRemoval(leaseTargets.map(row => row.node_id)); }
+        catch (error) { return { ok: false, code: "seat_path_move_pending", error: error instanceof Error ? error.message : String(error) }; }
+      }
       const current = new Map(readRows().map(row => [row.node_id, row]));
       for (const target of targets) {
         if (!matches(target, current.get(target.node_id))) changed.set(target.node_id, "Release target changed while waiting; no cleanup performed for this seat.");
@@ -474,6 +480,9 @@ export class RigLifecycleService {
       };
     };
     const guard = this.tmuxAdapter?.deliveryGuard;
+    const pending = leaseTargets.filter(row => opts?.delete && hasPendingSeatRenamePaths(this.db, row.node_id));
+    if (guard && pending.length) return guard.lifecycle(pending.map(row => row.node_id), release,
+      leaseTargets.filter(row => !pending.includes(row)).map(row => row.node_id));
     return guard ? guard.custody(leaseTargets.map(row => row.node_id), release,
       opts?.delete ? undefined : (nodeId, error) => { changed.set(nodeId, error.message); }) : release();
   }
@@ -510,6 +519,8 @@ export class RigLifecycleService {
     if (guard && !guard.ownsLifecycle(node.node_id)) {
       return guard.lifecycle([node.node_id], () => this.removeNodeWithin(rigId, nodeRef, fallbackDestination, shrinkTarget));
     }
+    try { this.rigRepo.prepareNodeRemoval([node.node_id]); }
+    catch (error) { return { ok: false, code: "seat_path_move_pending", error: error instanceof Error ? error.message : String(error) }; }
 
     const targetNodeIds = shrinkTarget ?? new Set([node.node_id]);
     if (fallbackDestination !== undefined && !shrinkTarget) {
@@ -588,6 +599,7 @@ export class RigLifecycleService {
     }
 
     // Read before the node row goes. A released claimed session may still run and read the seat's skills.
+    const savedStorageKey = seatStorageKey(this.db, node.node_id);
     const skillSeat = this.db.prepare(`SELECT runtime,
         EXISTS (SELECT 1 FROM sessions s WHERE s.node_id = n.id AND s.origin = 'claimed' AND s.status = 'detached'
           AND s.intentionally_stopped = 0) AS held
@@ -687,7 +699,7 @@ export class RigLifecycleService {
       };
     }
 
-    const { kept: keptSkills, warnings: skillWarnings } = this.cleanupRemovedSeatSkills(rigId, node.logical_id, skillSeat, consumerStopped);
+    const { kept: keptSkills, warnings: skillWarnings } = this.cleanupRemovedSeatSkills(rigId, node.logical_id, skillSeat, consumerStopped, savedStorageKey);
 
     return {
       ok: true,
@@ -729,6 +741,8 @@ export class RigLifecycleService {
     const guard = this.tmuxAdapter?.deliveryGuard;
     const ids = nodes.map(node => node.id);
     if (guard && ids.some(id => !guard.ownsLifecycle(id))) return guard.lifecycle(ids, () => this.shrinkPod(rigId, podRef, opts));
+    try { this.rigRepo.prepareNodeRemoval(ids); }
+    catch (error) { return { ok: false, code: "seat_path_move_pending", error: error instanceof Error ? error.message : String(error) }; }
 
     const fallbackDestination = opts?.fallbackDestination;
     if (fallbackDestination !== undefined) {
@@ -881,9 +895,10 @@ export class RigLifecycleService {
     logicalId: string,
     seat: { runtime: string | null; held: number } | undefined,
     consumerStopped: boolean,
+    storageKey?: string,
   ): { kept: string[]; warnings: string[] } {
     if (!seat || (seat.runtime !== "claude-code" && seat.runtime !== "codex")) return { kept: [], warnings: [] };
-    const paths = seatSkillPaths({ rigId, logicalId, runtime: seat.runtime });
+    const paths = seatSkillPaths({ rigId, logicalId, storageKey, runtime: seat.runtime });
     if (!fs.existsSync(paths.root)) return { kept: [], warnings: [] };
     if (!consumerStopped || seat.held === 1) {
       return { kept: [], warnings: [`Seat skills for ${logicalId} kept: its consumer isn't confirmed stopped (${paths.root})`] };

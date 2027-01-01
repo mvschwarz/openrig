@@ -216,9 +216,11 @@ export class SeatMoveWorkService {
     // when it registers and routes: its admission check (another seat's current physical name or derived address, apart
     // from a stopped earlier generation of the same seat) and its saved-history check (another seat saved the name before).
     // An address the registry would give another seat is refused, rather than taking that seat's rows.
-    const conflict = [session, logical].find((address) => hasOtherSeatHistory(this.deps.db, address, nodeId)) ?? this.admissionConflict(nodeId, session);
+    const history = [session, logical].find((address) => hasOtherSeatHistory(this.deps.db, address, nodeId));
+    const conflict = history ? { code: "seat_address_conflict", message: history } : this.admissionConflict(nodeId, session);
     if (conflict) {
-      return { ok: false, code: "seat_address_conflict", message: `${side}: seat ${name}: ${conflict}; its work can't be told apart from another seat's, so nothing was moved` };
+      return { ok: false, code: conflict.code, message: `${side}: seat ${name}: ${conflict.message}; `
+        + (conflict.code === "rename_committed_moves_pending" ? "nothing was moved" : "its work can't be told apart from another seat's, so nothing was moved") };
     }
     // A watchdog timer and its parked row need the '<member>@<rig>' form; an adopted seat's session name may lack it.
     if (side === "destination" && !session.includes("@")) session = logical;
@@ -267,12 +269,12 @@ export class SeatMoveWorkService {
 
   /** The registry's admission check for the seat under `session` (both its session name and its derived address): the
    *  conflict's message, or undefined when the registry admits it (or none is wired). */
-  private admissionConflict(nodeId: string, session: string): string | undefined {
+  private admissionConflict(nodeId: string, session: string): { code: string; message: string } | undefined {
     try {
       this.deps.admitAddress?.(nodeId, session);
       return undefined;
     } catch (err) {
-      if (err instanceof SessionAddressConflict) return err.message;
+      if (err instanceof SessionAddressConflict) return { code: err.code === "address_conflict" ? "seat_address_conflict" : err.code, message: err.message };
       throw err;
     }
   }

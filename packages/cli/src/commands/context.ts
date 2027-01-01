@@ -11,6 +11,9 @@
 // matches `rig specs add` shape (regular files only; no symlinks).
 
 import { Command } from "commander";
+import { DaemonGuardError } from "../daemon-reachability.js";
+import { statusGuardCode } from "../daemon-lifecycle.js";
+import { renderDaemonGuardError } from "../cli-error.js";
 import {
   cpSync,
   existsSync,
@@ -30,7 +33,7 @@ import { assertSafeInstallRef, assertTreeHasNoSymlinks, assertDestinationNamespa
 import { addGitContext, inspectGitContext, updateGitContext } from "../lib/context-git.js";
 import { ConfigStore } from "../config-store.js";
 import { DaemonClient, formatDaemonHostForUrl } from "../client.js";
-import { enumArg, renderCaughtTransportError } from "../cli-error.js";
+import { enumArg, renderCaughtTransportError, writeStdout } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
 import { resolveWorkPosition, type WorkInstallPlan } from "../lib/work-install.js";
@@ -434,7 +437,7 @@ Examples:
     }
     if (!daemonMayAnswer(status)) {
       // B8-1b: epistemic-matched language via the one helper (down ≠ busy).
-      const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
+      throw new DaemonGuardError(statusGuardMessage(status), statusGuardCode(status));
     }
     return deps.clientFactory(getDaemonUrl(status));
   }
@@ -469,12 +472,10 @@ Examples:
     });
   }
 
-  /** The selected mission and slice, for a world profile that composes them. The profile route reads them only from the
-   *  default workspace's own missions folder (`<workspace.root>/missions/<mission>/slices/<slice>`, with
-   *  workspace.slices_root set to it), so a mission elsewhere, or a mission without a slice, is named as the limit. */
+  /** Pass the selected project identity so the daemon resolves the same catalog mission, not the workspace's copy. */
   function selectedWork(result: WorkInstallPlan): WorldWork | undefined {
     const position = result.position;
-    if (!position.missionRoot) return undefined;
+    if (!position.missionRoot || !position.mission) return undefined;
     if (!position.sliceRoot) return { limit: "the profile route needs a slice as well as the mission; pass --slice" };
     const store = new ConfigStore();
     const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -484,18 +485,25 @@ Examples:
     const sliceRoot = real(position.sliceRoot);
     const readable = real(position.projectRoot) === workspaceRoot && slicesRoot === join(workspaceRoot, "missions")
       && dirname(missionRoot) === slicesRoot && dirname(sliceRoot) === join(missionRoot, "slices");
+    // Unbounded manifest/catalog IDs keep the legacy workspace readability check below.
+    if (position.projectId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(position.projectId)) {
+      if (dirname(sliceRoot) !== join(missionRoot, "slices")) return { limit: "the profile route needs a conventional mission/slices/<slice> layout" };
+      return { project: position.projectId, mission: position.mission, slice: basename(sliceRoot),
+        outsideLegacyWorkTree: !readable };
+    }
     return readable
-      ? { mission: basename(missionRoot), slice: basename(sliceRoot) }
-      : { limit: `the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
+      ? { mission: position.mission, slice: basename(sliceRoot) }
+      : { limit: `${position.projectId ? `project '${position.projectId}' has an id the profile route cannot accept; ` : ""}the profile route reads missions only under ${join(workspaceRoot, "missions")}, and the selected mission is at ${missionRoot}` };
   }
 
   /** A rig's seats as the daemon records them, for mapping a recap's --seat by identity. Never starts the daemon. */
   async function rigSeats(rig: string): Promise<RigSeat[] | { unavailable: string }> {
     try {
       const client = await getClient();
-      const rigs = await client.get<Array<{ rigId: string; name: string }>>("/api/ps");
+      // The daemon's rig list is enough to resolve a name; /api/ps also builds every seat's projection.
+      const rigs = await client.get<Array<{ id: string; name: string }>>("/api/rigs");
       if (rigs.status !== 200 || !Array.isArray(rigs.data)) return { unavailable: `the daemon's rig list returned HTTP ${rigs.status}` };
-      const ids = rigs.data.filter((entry) => entry.name === rig).map((entry) => entry.rigId);
+      const ids = rigs.data.filter((entry) => entry.name === rig).map((entry) => entry.id);
       if (ids.length !== 1) return { unavailable: ids.length ? `${ids.length} rigs are named ${rig}` : `the daemon has no rig named ${rig}` };
       const nodes = await client.get<Array<{ logicalId: string; podNamespace?: string | null; canonicalSessionName: string | null }>>(
         `/api/rigs/${encodeURIComponent(ids[0]!)}/nodes`);
@@ -621,7 +629,7 @@ Examples:
           console.log(`${e.relativePath.padEnd(36)} ${e.name.padEnd(24)} v${String(e.version).padEnd(6)} ${(e.taxonomy ?? "—").padEnd(8)} ${String(e.files.length).padStart(2)} files  ~${String(e.derivedEstimatedTokens).padStart(6)} tokens  ${e.sourceType}  ${e.sourcePath}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -657,7 +665,7 @@ Examples:
           if (f.summary) console.log(`    ${f.summary}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -687,7 +695,7 @@ Examples:
         console.log("# ---");
         console.log(preview.bundleText);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -717,7 +725,7 @@ Examples:
             throw new Error(res.data?.message ?? res.data?.error ?? `Daemon returned HTTP ${res.status} for resolve-address`);
           }
           if (opts.json) console.log(JSON.stringify(res.data, null, 2));
-          else console.log(res.data.text);
+          else writeStdout(res.data.text ?? "");
           return;
         }
         let entry: ContextPackEntryWire;
@@ -733,7 +741,7 @@ Examples:
               throw new Error(res.data?.message ?? res.data?.error ?? `Daemon returned HTTP ${res.status} for resolve-address`);
             }
             if (opts.json) console.log(JSON.stringify(res.data, null, 2));
-            else process.stdout.write(res.data.text ?? "");
+            else writeStdout(res.data.text ?? "");
             return;
           }
           if (exact.status === 400) throw new Error(exact.data?.message ?? `Unsafe context pack ref '${nameOrRef}'.`);
@@ -754,9 +762,9 @@ Examples:
           console.error(`Warning: ${bundle.missingFiles.length} file(s) referenced by manifest are missing on disk.`);
           for (const m of bundle.missingFiles) console.error(`  - ${m.path} (role: ${m.role})`);
         }
-        console.log(bundle.bundleText);
+        writeStdout(bundle.bundleText);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -776,10 +784,11 @@ Examples:
     .option("--budget <tokens>", "Situation token budget — overage is REPORTED, never truncated")
     .option("--rig <rig>", "With --seat: grant read access to that seat's tree (seat: atoms)")
     .option("--seat <seat>", "With --rig: the seat whose tree seat: atoms may read")
+    .option("--project <id>", "Catalog project for mission/slice context")
     .option("--mission <mission>", "Grant read access to that mission's tree (mission: atoms)")
-    .option("--slice <slice>", "With --mission: compose the legacy default project/mission/slice SPEC walk")
+    .option("--slice <slice>", "With --mission: compose the selected project's conventional mission/slice SPEC walk")
     .option("--json", "JSON output (the full composed profile)")
-    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; mission?: string; slice?: string; json?: boolean }) => {
+    .action(async (nameOrRef: string, opts: { situation: string; runtime?: string; profile?: string; budget?: string; rig?: string; seat?: string; project?: string; mission?: string; slice?: string; json?: boolean }) => {
       try {
         const client = await getClient();
         const entry = await resolvePack(client, nameOrRef);
@@ -791,6 +800,7 @@ Examples:
         if (opts.budget !== undefined) params.set("budget", opts.budget);
         if (opts.rig !== undefined) params.set("rig", opts.rig);
         if (opts.seat !== undefined) params.set("seat", opts.seat);
+        if (opts.project !== undefined) params.set("project", opts.project);
         if (opts.mission !== undefined) params.set("mission", opts.mission);
         if (opts.slice !== undefined) params.set("slice", opts.slice);
         const res = await client.get<{
@@ -841,7 +851,7 @@ Examples:
           console.log("");
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });

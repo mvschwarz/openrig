@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +10,7 @@ import {
   PI_ACTIVITY_RUNG_INVENTORY,
   runtimeRungInventory,
 } from "../src/domain/activity-taxonomy.js";
-import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type ClaudeSelfReportRead } from "../src/adapters/claude-code-adapter.js";
+import { claudeDialogHeldByCurrentProcess, readClaudeSelfReportEvidence, verifiedSelfReportPid, type ClaudeSelfReportRead } from "../src/adapters/claude-code-adapter.js";
 import { SeatActivityService } from "../src/domain/seat-activity-service.js";
 
 // OPR.0.5.5.19 A5 — per-harness rung inventories + the Claude self-report rung (r3) +
@@ -75,10 +75,103 @@ describe("S19 A5 — readClaudeSelfReportEvidence: the pid.json rung, undocument
     expect(readClaudeSelfReportEvidence(input(readOf({ "1.json": record({ status: "busy" }) })))!.backgroundWork).toBeUndefined();
   });
 
-  it("waiting → needs-input count+reason (Claude's dialog state — kept OUT of the activity enum)", () => {
-    const ev = readClaudeSelfReportEvidence(input(readOf({ "1.json": record({ status: "waiting" }) })))!;
+  // A dialog owns input (Claude's `waiting`) only by the current process's own report: the verified PID's file, written at
+  // or after that process started. A name match, or a PID file older than its process, may be a leftover, and reads unknown.
+  const started = "2026-12-29T01:30:00Z";
+  const bound = (mtime: number) => ({ ...readOf({ "123.json": record({ status: "waiting" }) }), isAlive: () => true, mtimeMs: () => mtime });
+  it("waiting from the current process's own file → needs-input count+reason (kept OUT of the activity enum)", () => {
+    const ev = readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) + 5_000)), pid: 123, pidStartedAt: started })!;
     expect(ev.activity).toBeUndefined();
     expect(ev.needsInput!.count).toBe(1);
+  });
+
+  it("waiting matched only by name, or from a PID file written before its process started, reads unknown", () => {
+    expect(readClaudeSelfReportEvidence(input(readOf({ "1.json": record({ status: "waiting" }) })))).toBeNull();
+    expect(readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) - 60_000)), pid: 123, pidStartedAt: started })).toBeNull();
+    expect(readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) + 5_000)), pid: 123 })).toBeNull();
+  });
+
+  it("a PID file written before its process started, even within that second, isn't the process's", () => {
+    expect(readClaudeSelfReportEvidence({ ...input(bound(Date.parse(started) - 500)), pid: 123, pidStartedAt: started })).toBeNull();
+  });
+
+  it("a dialog holds a send only while fresh process reads before and after find the verified PID with its own start", async () => {
+    const owns = () => true;
+    const at = (startedAt: string) => async () => [{ pid: 123, startedAt }];
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns })).toBe(true);
+    // The PID now belongs to a process that started later: its leftover file isn't this one's.
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at("2026-12-29T02:00:00Z"), owns })).toBe(false);
+    // Replaced during the read.
+    let reads = 0;
+    const replaced = async () => [{ pid: 123, startedAt: reads++ === 0 ? started : "2026-12-29T02:00:00Z" }];
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: replaced, owns })).toBe(false);
+    // The seat's verified identity moves to another process while a census runs: the report `owns` reads is that process's,
+    // while both censuses check the first, so the hold doesn't stand. The same identity throughout still holds.
+    const other = { pid: 456, startedAt: "2026-12-29T02:00:00Z" };
+    for (const moveAt of [1, 2]) {
+      let censuses = 0;
+      const census = async () => { censuses++; return [{ pid: 123, startedAt: started }, { pid: 456, startedAt: other.startedAt }]; };
+      const identity = () => (censuses >= moveAt ? other : { pid: 123, startedAt: started });
+      expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census, owns, identity })).toBe(false);
+    }
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns, identity: () => ({ pid: 123, startedAt: started }) })).toBe(true);
+    // Same PID, a different start: a different process.
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns, identity: () => ({ pid: 123, startedAt: other.startedAt }) })).toBe(false);
+    // Unread, or no verified start: unknown delivers.
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: async () => { throw new Error("EIO"); }, owns })).toBe(false);
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: undefined, census: at(started), owns })).toBe(false);
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: at(started), owns: () => false })).toBe(false);
+    // A newer report that clears the dialog while a census runs ends the hold, whichever census it arrives during.
+    for (const clearAt of [1, 2]) {
+      let censuses = 0;
+      const census = async () => { censuses++; return [{ pid: 123, startedAt: started }]; };
+      expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census, owns: () => censuses < clearAt })).toBe(false);
+    }
+  });
+
+  // The bytes and their write time come from one descriptor: a report that replaces the file between two path reads can't
+  // pair its new time with the old file's `waiting`.
+  it("a report that replaces the file mid-read can't pair its new time with the old file's waiting", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-sessions-fd-"));
+    try {
+      const file = path.join(dir, "123.json");
+      const start = new Date(Date.now() - 10_000).toISOString();
+      fs.writeFileSync(file, record({ status: "waiting" }));
+      const before = (Date.now() - 60_000) / 1000;
+      fs.utimesSync(file, before, before); // the old report, written before this process started
+      const replace = () => { const tmp = `${file}.tmp`; fs.writeFileSync(tmp, record({ status: "busy" })); fs.renameSync(tmp, file); };
+      const read: ClaudeSelfReportRead = {
+        listFiles: () => [], isAlive: () => true,
+        // Two path reads: the old bytes, then the replacement's time.
+        readFile: (p) => { const text = fs.readFileSync(p, "utf8"); replace(); return text; },
+        mtimeMs: (p) => fs.statSync(p).mtimeMs,
+        // One descriptor: the old file's bytes with the old file's time, whatever replaces the path meanwhile.
+        readWithStat: (p) => {
+          const fd = fs.openSync(p, "r");
+          try { const stat = fs.fstatSync(fd); replace(); return { text: fs.readFileSync(fd, "utf8"), mtimeMs: stat.mtimeMs }; }
+          finally { fs.closeSync(fd); }
+        },
+      };
+      expect(readClaudeSelfReportEvidence({ sessionsDir: dir, sessionName: NAME, seatNodeId: SEAT, read, pid: 123, pidStartedAt: start })).toBeNull();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  // An optional observation: a census that never answers lets the send go ahead within its deadline, and an ordinary send
+  // (no dialog reported) runs no census at all.
+  it("a census that never answers lets the send go ahead within its deadline", async () => {
+    const held = await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census: () => new Promise(() => {}),
+      owns: () => true, censusTimeoutMs: 30 });
+    expect(held).toBe(false);
+  }, 2_000);
+
+  it("runs no process read when no dialog is reported", async () => {
+    const census = vi.fn(async () => [{ pid: 123, startedAt: started }]);
+    expect(await claudeDialogHeldByCurrentProcess({ pid: 123, startedAt: started, census, owns: () => false })).toBe(false);
+    expect(census).not.toHaveBeenCalled();
+  });
+
+  it("a name-matched report still says what the seat does (busy), as before", () => {
+    expect(readClaudeSelfReportEvidence(input(readOf({ "1.json": record({ status: "busy" }) })))!.activity).toBe("working");
   });
 
   it("resolves by the seat's canonical NAME; other seats' files never match; the freshest record wins", () => {
@@ -145,6 +238,74 @@ describe("S19 A5 — production wiring: the sweep auto-declares, consults self-r
     const s = svc.getSeatState(SEAT)!;
     expect(s.activity).toBe("working");
     expect(s.decidedBy).toBe("self-report"); // pid.json above sampling (r3 over r1)
+  });
+
+  // A dialog opened after the last hook (Claude's /config settings panel fires none): the seat's own current-process
+  // report of it, newer than the idle hook's explicit zero, decides needs-input, and the send gate's question says so too.
+  // A hook newer than that report (a new turn after the dialog closed) decides again; an unread report holds nothing.
+  it("a dialog the seat reports after its last idle hook reads as needs-input, and the send gate holds on it", async () => {
+    const clock = { now: 5_000_000 };
+    let report: "waiting" | "none" = "waiting";
+    let reportedAt = clock.now;
+    const svc = new SeatActivityService({
+      tmux: { readPaneLastActivity: async () => clock.now / 1000 - 10 }, defaultWindowSeconds: 3, now: () => new Date(clock.now),
+      selfReportReader: (sessionName, seatNodeId) => report === "waiting"
+        ? { seatNodeId, sessionName, rung: "self-report", sourceId: "claude:pid-json", seq: reportedAt,
+          observedAt: new Date(reportedAt).toISOString(), needsInput: { count: 1, reason: "dialog owns input" } }
+        : null,
+    });
+    const db = { prepare: () => ({ all: () => [{ session_name: NAME, node_id: SEAT, runtime: "claude-code", attachment_type: "tmux" }] }) } as unknown as Database.Database;
+    const hook = (at: number, seq: number) => svc.reportEvidence({ seatNodeId: SEAT, sessionName: NAME, rung: "lifecycle-hooks", sourceId: "claude:hooks",
+      seq, observedAt: new Date(at).toISOString(), activity: "idle-at-prompt", needsInput: { count: 0, reason: null } });
+    await svc.pollAllRunningTmuxSeats(db);
+    hook(clock.now - 30_000, 1);
+    clock.now += 1_000; reportedAt = clock.now; await svc.pollAllRunningTmuxSeats(db);
+    let state = svc.getSeatState(SEAT)!;
+    expect(state.needsInput.count).toBe(1);
+    expect(state.needsInputEvidence?.rung).toBe("self-report");
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(true);
+    // A new turn's hook after the dialog's report decides again.
+    clock.now += 1_000; hook(clock.now, 2); await svc.pollAllRunningTmuxSeats(db);
+    state = svc.getSeatState(SEAT)!;
+    expect(state.needsInput.count).toBe(0);
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(false);
+    // Nothing read holds nothing.
+    report = "none";
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(false);
+  });
+
+  // A newer screen read that finds nothing asked (a seen prompt cleared) outranks the same retained report, as in the
+  // arbiter; a dialog Claude reports after that read still holds.
+  it("a newer screen read that finds nothing asked outranks an older dialog report; a later dialog still holds", async () => {
+    const clock = { now: 6_000_000 };
+    let reportedAt = clock.now;
+    const svc = new SeatActivityService({
+      tmux: { readPaneLastActivity: async () => clock.now / 1000 - 10 }, defaultWindowSeconds: 3, now: () => new Date(clock.now),
+      selfReportReader: (sessionName, seatNodeId) => ({ seatNodeId, sessionName, rung: "self-report", sourceId: "claude:pid-json", seq: reportedAt,
+        observedAt: new Date(reportedAt).toISOString(), needsInput: { count: 1, reason: "dialog owns input" } }),
+    });
+    const db = { prepare: () => ({ all: () => [{ session_name: NAME, node_id: SEAT, runtime: "claude-code", attachment_type: "tmux" }] }) } as unknown as Database.Database;
+    await svc.pollAllRunningTmuxSeats(db);
+    svc.reportEvidence({ seatNodeId: SEAT, sessionName: NAME, rung: "lifecycle-hooks", sourceId: "claude:hooks", seq: 1,
+      observedAt: new Date(clock.now - 60_000).toISOString(), activity: "idle-at-prompt", needsInput: { count: 0, reason: null } });
+    clock.now += 1_000;
+    svc.reportEvidence({ seatNodeId: SEAT, sessionName: NAME, rung: "needs-input-chrome", sourceId: "claude:chrome", seq: 1,
+      observedAt: new Date(clock.now).toISOString(), needsInput: { count: 0, reason: null } });
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(false);
+    await svc.pollAllRunningTmuxSeats(db);
+    expect(svc.getSeatState(SEAT)!.needsInput.count).toBe(0);
+    clock.now += 1_000; reportedAt = clock.now;
+    expect(svc.claudeDialogOwnsInput(SEAT, NAME)).toBe(true);
+    // The seat's state agrees with the send gate: the later dialog report reads as needs-input, not the older clear read.
+    await svc.pollAllRunningTmuxSeats(db);
+    expect(svc.getSeatState(SEAT)!.needsInput.count).toBe(1);
+    expect(svc.getSeatState(SEAT)!.needsInput.reason).toBe("dialog owns input");
+    // A screen read newer than that report decides again.
+    clock.now += 1_000;
+    svc.reportEvidence({ seatNodeId: SEAT, sessionName: NAME, rung: "needs-input-chrome", sourceId: "claude:chrome", seq: 2,
+      observedAt: new Date(clock.now).toISOString(), needsInput: { count: 0, reason: null } });
+    await svc.pollAllRunningTmuxSeats(db);
+    expect(svc.getSeatState(SEAT)!.needsInput.count).toBe(0);
   });
 
   it("reader null (unreadable file) → SILENT fall to sampling, no error, honest idle", async () => {

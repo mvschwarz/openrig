@@ -16,10 +16,10 @@ import { layoutGraph, installCanvas } from "./graph-canvas.mjs";   // the Graph 
 import { sparkline } from "../../kit/sparkline.mjs";
 import { sinceWords, shortAsOf } from "../../shell/times.mjs";
 import { HOSTED_RIG } from "./agent-page.mjs";
-import { herdrAppHref } from "./agent-page.mjs";
+import { herdrWhere } from "./agent-page.mjs";
 import { EWORDS } from "./everything.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
-import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
+import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf, teamOf, teamsOf } from "./locations.mjs";
 import { kernelNameOf } from "./kernel-team.mjs";
 import { cardAddress } from "./address-view.mjs";   // a network agent's card: its address under the name
 import { notesAction } from "./setup-notes.mjs";   // an agent that started without its setup notes: its card's one action
@@ -27,7 +27,7 @@ import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, parseMachineAgent } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_RIG_LABEL, HERDR_RIG_ARIA, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -434,7 +434,10 @@ function drillRows(model) {
 }
 /** A Hosted box's generic rig (agent-page.mjs HOSTED_RIG, "hosted") is never shown as a name: it reads as its machine's ("General team").
  *  @param {string} rig @param {any} l */
-const rigName = (rig, l) => (rig === HOSTED_RIG && (l?.team || l?.name) ? String(l.team || l.name) : LWORDS.team(rig));
+/** A team as a person reads it: a Hosted box's generic rig by its machine's team; any other by its spec's own name where Core reports one
+ *  (its rows' rigLabel, "Build and check"), else its team's name (LWORDS.team). The kernel always by its own name. l: the location its agents are under. */
+export const rigName = (/** @type {string} */ rig, /** @type {any} */ l) => rig === HOSTED_RIG && (l?.team || l?.name) ? String(l.team || l.name)
+  : (rig !== KERNEL_RIG && Array.isArray(l?.rows) ? l.rows.find((/** @type {any} */ r) => r?.rig === rig && typeof r?.rigLabel === "string" && r.rigLabel)?.rigLabel : null) || LWORDS.team(rig);
 /** The kernel's Queue worker: part of the person's team, but off the first view (it sorts requests in the background). A paired machine's
  *  row carries its machine in the id (m:<machine>:<seat>), so the seat is read from it. @param {any} r */
 export const isQueueWorker = (r) => r?.rig === KERNEL_RIG && (r?.a?.about?.logicalId === "queue.worker" || kernelNameOf(parseMachineAgent(r?.id)?.seat ?? r?.id) === "Queue worker");
@@ -461,9 +464,12 @@ export function firstAction(model, lead) {
   /** @type {{ r: any, team: string, rig: boolean }[]} */ const leads = [];
   for (const l of model?.locations ?? []) for (const r of l.rows ?? []) {
     // The kernel's lead by its identity (its seat's rig, pod-seat@kernel), never by a location's display name: "Talk to Advisor" whatever
-    // its location is called ("Kernel (Manager)", or an older name). Any other lead's row as before (its rig's team name, else its team's name).
+    // its location is called ("Kernel (Manager)", or an older name): its team stays KERNEL_RIG, so the action reads "Talk to <name>". Any other
+    // lead's row by its team's name (its spec's own name, else its rig's team name, else its location's). A team with its own name is
+    // "your Build and check team"; only a team without one reads with its rig ("the Starter team's lead").
     const rig = String(r.rig || (String(r.id ?? "").split("@")[1] === KERNEL_RIG ? KERNEL_RIG : ""));
-    if (lead && r.id === lead && !r.net) leads.push({ r, team: String((rig && rig !== KERNEL_RIG ? LWORDS.team(rig) : rig) || l.team || l.name || ""), rig: !!rig });
+    if (lead && r.id === lead && !r.net) leads.push({ r, team: rig === KERNEL_RIG ? KERNEL_RIG : String(r.rigLabel || (rig ? LWORDS.team(rig) : "") || l.team || l.name || ""),
+      rig: !!rig && rig !== KERNEL_RIG && !r.rigLabel });
   }
   if (!leads.length) return { kind: "add" };
   const t = (/** @type {any} */ x) => { const v = Date.parse(x ?? ""); return Number.isFinite(v) ? v : -Infinity; };
@@ -475,7 +481,7 @@ export function firstAction(model, lead) {
 export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ locName) {
   const app = appName(r.app);
   // A view-only agent: "<App> · <rig> · <its machine>" (a machine its primary reaches names that machine, not the primary).
-  if (r.viewOnly) return [app, r.rig === KERNEL_RIG ? "" : r.rig, r.machine || locName].filter(Boolean).join(" · ");
+  if (r.viewOnly) return [app, r.rig === KERNEL_RIG ? "" : teamOf(r), r.machine || locName].filter(Boolean).join(" · ");
   // A network agent placed under the machine it runs on: "<App> · <that machine>", never "on the internet" under a machine.
   if (r.net && /^[rh]:/.test(r.loc)) return [app, locName].filter(Boolean).join(" · ");
   if (r.net) {
@@ -485,7 +491,7 @@ export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @ty
   }
   // A Hosted box's generic rig ("hosted") is left out, and so is its pod: the location's name says which team (e.g. "Claude Code ·
   // hosted · General team" on the card while the header read "Claude Code · General team").
-  return [app, r.rig === HOSTED_RIG || r.rig === KERNEL_RIG ? "" : (r.rig && LWORDS.team(r.rig)) || r.pod, locName].filter(Boolean).join(" · ");
+  return [app, r.rig === HOSTED_RIG || r.rig === KERNEL_RIG ? "" : teamOf(r) || r.pod, locName].filter(Boolean).join(" · ");
 }
 /** A network location's section line (e.g. "Chat apps · 1 · <person>'s ChatGPT"): whose each agent is and its app, each pair once
  *  ("Rosa's ChatGPT", "your Claude", "shared ChatGPT"). Left out past three pairs, where a short line would leave some out. */
@@ -597,7 +603,7 @@ export function tableTpl(/** @type {any} */ model, /** @type {import("./location
   const who = (/** @type {any} */ r) => html`<span class="v2-who">${cardMark(r.app)}${r.viewOnly ? html`<span data-view-only title=${LWORDS.seenThrough}>${r.name}</span>` : html`<a class="or-row-link" href=${agentHref(ctx, r.id)}>${r.name}</a>`}</span>`;
   const byPod = scope.kind === "rig" || scope.kind === "pod";
   const body = byPod ? podsOf(rows, ctx.lead).flatMap((p) => p.rows.map((r, i) => html`<tr data-agent=${r.id}><td class="v2-pod">${i === 0 ? html`${p.pod || "—"} <span class="v2-dim">${p.rows.length}</span>` : nothing}</td><td>${who(r)}</td><td>${state(r)}</td><td class="v2-doing">${r.says}</td></tr>`))
-    : rows.map((r) => { const l = byKey.get(r.loc); return html`<tr data-agent=${r.id}><td>${who(r)}</td><td class="v2-where">${[r.rig === KERNEL_RIG ? "" : r.rig, r.viewOnly ? r.machine || l?.name : l?.name].filter(Boolean).join(" · ")}</td><td>${state(r)}</td><td class="v2-doing">${r.says}</td></tr>`; });
+    : rows.map((r) => { const l = byKey.get(r.loc); return html`<tr data-agent=${r.id}><td>${who(r)}</td><td class="v2-where">${[r.rig === KERNEL_RIG ? "" : r.rig === HOSTED_RIG ? r.rig : rigName(r.rig, l), r.viewOnly ? r.machine || l?.name : l?.name].filter(Boolean).join(" · ")}</td><td>${state(r)}</td><td class="v2-doing">${r.says}</td></tr>`; });
   return html`<div class="or-table-wrap"><table class="or-table dense v2-table"><thead><tr>${byPod ? html`<th class="v2-pod">${VWORDS.pod}</th><th>${VWORDS.seat}</th>` : html`<th>${VWORDS.agent}</th><th class="v2-where">${VWORDS.where}</th>`}<th>${VWORDS.state}</th><th class="v2-doing">${VWORDS.doing}</th></tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
@@ -615,7 +621,7 @@ export function graphTpl(/** @type {any} */ model, /** @type {import("./location
   const side = model.locations.filter((/** @type {any} */ l) => mine(l).length ? !isMachine(l) : empties && scope.kind === "all" && !l.rows.length);
   if (!machines.length && !side.length) return html`<p class="v2-none">${scope.kind === "pinned" ? VWORDS.pinnedNone : VWORDS.noneMatch}</p>`;
   const byKey = new Map(model.locations.map((/** @type {any} */ l) => [l.key, l]));
-  const regions = [...machines.map((/** @type {any} */ l) => ({ key: l.key, title: l.name, sub: l.sub ?? "", rigs: rigsOf(mine(l), ctx.lead).map((g) => ({ key: `${l.key}|${g.rig}`, name: g.rig || "—", rows: g.rows })) })),
+  const regions = [...machines.map((/** @type {any} */ l) => ({ key: l.key, title: l.name, sub: l.sub ?? "", rigs: rigsOf(mine(l), ctx.lead).map((g) => ({ key: `${l.key}|${g.rig}`, name: rigName(g.rig, l) || "—", rows: g.rows })) })),
     ...side.map((/** @type {any} */ l) => ({ key: l.key, title: l.name, sub: l.sub ?? "", rigs: [], loose: mine(l) }))];
   const lay = layoutGraph(regions, ctx.lead);
   const px = (/** @type {{ x: number, y: number, w?: number, h?: number }} */ b) => `left:${Math.round(b.x)}px;top:${Math.round(b.y)}px${b.w ? `;width:${Math.round(b.w)}px` : ""}${b.h ? `;height:${Math.round(b.h)}px` : ""}`;
@@ -766,19 +772,18 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
     l.kind === "machine" ? html`<div data-forget-machine></div>` : nothing}</div>`;
 }
 
-// ---- Herdr's "Open all terminals", for this machine's location and a rig on it --------------------------------------------------
+// ---- Herdr's "Open in Herdr", for this machine's location and a rig on it --------------------------------------------------
+// The same one answer as the agent page (herdrWhere): only when the real Herdr runs on this machine and opens from this browser.
+// Studio's Herdr app isn't needed, and this never opens it.
 async function herdrAt(/** @type {any} */ ctx, /** @type {AbortSignal} */ signal) {
-  const h = await ctx.api("/api/studio/terminal/herdr", { signal }).catch(() => null);
-  // The Herdr app on this Studio: the terminals open here, in Studio.
-  if (h?.app === true) return "app";
-  if (h?.herdr === "desktop") return "desktop";
-  if (h?.herdr === "forwarded" && (await ctx.api("/api/studio/place", { signal }).catch(() => null))?.team === "/team/") return "forwarded";
-  return null;
+  const w = await herdrWhere(ctx); if (signal.aborted || !w.show) return null;
+  return w.at;
 }
 function herdrButton(/** @type {any} */ ctx, /** @type {string | null} */ at, /** @type {string} */ rig, /** @type {{ busy: boolean, said: string }} */ st, /** @type {() => void} */ redraw, /** @type {AbortSignal} */ signal) {
   if (!at) return nothing;
-  if (at === "app") return html`<a class="or-btn small" href=${herdrAppHref(rig)} title=${HERDR_APP_TIP}>${HERDR_LABEL}</a>`;
-  if (at === "forwarded") return rig ? nothing : html`<a class="or-btn small" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`;
+  // A phone has no Herdr to open (as the agent page's header): each form is desktop only.
+  // Through /team/ only the machine's Location links to Herdr: a link can't add one rig's workspace, so a rig's section offers nothing there.
+  if (at === "forwarded") return rig ? nothing : html`<a class="or-btn small v2a-desk-only" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`;
   const where = ctx.workspace || "this computer";
   const go = async () => {
     st.busy = true; st.said = ""; redraw();
@@ -786,7 +791,8 @@ function herdrButton(/** @type {any} */ ctx, /** @type {string | null} */ at, /*
     st.busy = false; if (signal.aborted) return;
     st.said = r?.ok ? (r.absent > 0 ? HERDR_OPENED_SOME(where) : HERDR_OPENED(where)) : r?.kind === "herdr_down" ? HERDR_DOWN(where) : herdrFailed(r?.why); redraw();
   };
-  return html`${st.said ? html`<span class="v2-dim" role="status">${st.said}</span>` : nothing}<button class="or-btn small" type="button" title=${HERDR_DESKTOP_TIP(where)} ?disabled=${st.busy} aria-busy=${st.busy ? "true" : "false"} @click=${go}>${HERDR_LABEL} ↗</button>`;
+  // A rig's button says it's the whole rig: its space, nine to a tab, or that space in front if it's already open.
+  return html`${st.said ? html`<span class="v2-dim v2a-desk-only" role="status">${st.said}</span>` : nothing}<button class="or-btn small v2a-desk-only" type="button" title=${HERDR_DESKTOP_TIP(where, rig)} aria-label=${rig ? HERDR_RIG_ARIA(rig) : nothing} ?disabled=${st.busy} aria-busy=${st.busy ? "true" : "false"} @click=${go}>${rig ? HERDR_RIG_LABEL : HERDR_LABEL} ↗</button>`;
 }
 
 // ---- what each agent says: the latest read (this machine's agents only), on screen first, every SAY_MS while the page shows --------------

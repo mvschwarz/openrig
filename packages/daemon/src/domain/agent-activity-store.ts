@@ -1,5 +1,5 @@
 import { FRESHNESS_THRESHOLD_MS } from "./context-usage-store.js";
-import { recordClaudeCompactionReading } from "./compaction-observations.js";
+import { recordClaudeCompactionReading, SUBAGENT_REPORT_EXCLUDED } from "./compaction-observations.js";
 import { ActivityGrantStore, type ActivityGrant } from "./activity-grants.js";
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
@@ -339,8 +339,12 @@ export class AgentActivityStore {
     if (input.sourceSequence) activity.sourceSequence = input.sourceSequence;
     if (input.livenessSeconds) activity.livenessSeconds = input.livenessSeconds;
     // #4219: a Claude SessionStart(compact) keeps the session it came from and whether that was the seat's own when it was
-    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later.
-    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact";
+    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later. A sub-agent's
+    // compaction runs the seat's hooks with the seat's own session id and names its agent (hookAgentId): it isn't the seat's,
+    // so it makes no reading, and the count and the enforcer's read skip it (SUBAGENT_REPORT_EXCLUDED). With no agent named
+    // (null, or a relay that doesn't send it), it's read as the seat's, as before.
+    const subAgent = typeof input.hookAgentId === "string" && input.hookAgentId.trim() !== "";
+    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact" && !subAgent;
     const ownership = compactReport ? this.compactReportOwnership(session.node_id, input.sessionId) : null;
     if (compactReport && ownership) {
       activity.hookSessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim() : null;
@@ -454,6 +458,7 @@ export class AgentActivityStore {
                             ORDER BY seq DESC LIMIT 1), 0)
         AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart'
         AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
+        AND ${SUBAGENT_REPORT_EXCLUDED}
         AND json_extract(payload, '$.activity.generation') IS NOT NULL
         AND json_extract(payload, '$.activity.eventAt') >= ?
       ORDER BY seq DESC LIMIT 200`).all(nodeId, nodeId, recordedBefore, new Date(input.sinceMs).toISOString()) as EventPayloadRow[];
@@ -609,7 +614,14 @@ export class AgentActivityStore {
     const nodeId = input.nodeId ?? (input.sessionName ? this._resolveSession({ sessionName: input.sessionName })?.node_id : null);
     if (!nodeId) return null;
 
-    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : (() => {
+    const record = input.order === "source" ? (() => {
+      const newest = this.latestBySourceOrder(nodeId, input.sessionName ?? null);
+      let occupant: string | null | undefined;
+      try { occupant = this.resolveOccupantGeneration?.(nodeId); } catch { occupant = null; }
+      return occupant && newest?.payload?.activity?.generation !== occupant
+        ? this.latestBySourceOrder(nodeId, input.sessionName ?? null, payload => payload?.activity?.generation === occupant) ?? newest
+        : newest;
+    })() : (() => {
       const row = this.db.prepare(
         "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1"
       ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
@@ -987,11 +999,8 @@ export class AgentActivityStore {
   resolveSession(input: { sessionName?: string | null; nodeId?: string | null; runtime?: string | null }): { sessionId: string; rigId: string; nodeId: string; sessionName: string; runtime: string | null } | null {
     const row = this._resolveSession(input);
     if (!row) return null;
-    // OMP identity is node-scoped so a reused session name on another node can
-    // never receive this seat's resume token. Other runtimes keep main's lookup.
-    const sessionRow = ((row.runtime === "omp" || row.runtime === "omp-tui")
-      ? this.db.prepare("SELECT id FROM sessions WHERE session_name = ? AND node_id = ? ORDER BY id DESC LIMIT 1").get(row.session_name, row.node_id)
-      : this.db.prepare("SELECT id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1").get(row.session_name)) as { id: string } | undefined;
+    const sessionRow = this.db.prepare("SELECT id FROM sessions WHERE session_name = ? AND node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(row.session_name, row.node_id) as { id: string } | undefined;
     if (!sessionRow) return null;
     return { sessionId: sessionRow.id, rigId: row.rig_id, nodeId: row.node_id, sessionName: row.session_name, runtime: row.runtime };
   }
@@ -1100,7 +1109,7 @@ export function hookEventState(rawEvent: string | null | undefined, rawSubtype: 
     if (rawSubtype === "permission_prompt" || rawSubtype === "elicitation_dialog" || ((seatRuntime === "omp" || seatRuntime === "omp-tui" || piRpc) && rawSubtype === "runtime_error")) return "needs_input";
     return rawSubtype === "idle_prompt" ? "idle" : "unknown";
   }
-  // The runner posts Stop when its child process exits: nothing is at a prompt, so it isn't idle.
+  // An exit Stop means the process ended, including for a plain community preset's own hooks.
   if (rawEvent === "Stop" && isRunnerExit(rawSubtype, seatRuntime, communityRunner)) return "unknown";
   if (rawEvent === "Stop" || rawEvent === "SessionEnd" || rawEvent === "stop" || rawEvent === "idle") return "idle";
   return "unknown";
@@ -1116,11 +1125,11 @@ export function hookPrecedes(a: { eventAt?: string | null; sourceSequence?: numb
   return !!a.sourceSequence && !!b.sourceSequence && a.sourceSequence < b.sourceSequence;
 }
 
-/** The runner's Stop for its child's process exit (`pi_exited`, `omp_exited`), on that runtime's seat. A community app's
- *  `<runtime>_exited` means the same only on a session recorded as launched for a runner; any other seat keeps its
- *  existing reading. */
+/** An exact exit Stop for this seat's runtime. Community presets can post one from their own hooks even without a
+ *  runner; a normal end-of-turn Stop remains idle. */
 export function isRunnerExit(rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false): boolean {
-  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui" || (communityRunner && !!seatRuntime))
+  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui"
+    || isCommunityHarnessRuntime(seatRuntime) || (communityRunner && !!seatRuntime))
     && rawSubtype === `${seatRuntime}_exited`;
 }
 

@@ -13,10 +13,10 @@
 // says so before sending; it never invents an author for typed input. The network's PEOPLE aren't on the hub (rig_team lists agent
 // seats), so they're never read from here.
 import crypto from "node:crypto";
-import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName } from "./server.mjs";
+import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, hubAgentId, ADDRESS_ONLY, unlistedName, hubKeyOf } from "./server.mjs";
 import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
-import { GROUPS } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf)
+import { GROUPS, placeOf, groupOf } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf), and where an app's agents run
 
 // An agent's address on a network: <pod-seat>@<rig>@<location>, three parts, compared byte-exact (a computer seat's is its Core session
 // name and its machine's id, e.g. advisor-lead@kernel@host-1a2b3c4d; a chat's is the hub's, e.g. ada@chats@claude). The same address with
@@ -131,7 +131,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
   const opaque = (kind, value) => crypto.createHmac("sha256", secret).update(`openrig studio network ${kind} v1:${value}`).digest("base64url").slice(0, 22);
   // A member's opaque id: from its join-issued connection when the hub gives one, so a rename keeps its id (and its conversation) and a
   // later holder of its old address gets an id of its own; from its address only for a member with no connection.
-  const memberId = (session, connection) => (connection ? opaque("connection", connection) : opaque("seat", session));
+  // The hub's own id for it (rig_team's agentId, the id openrig.ai's Studio keys the same agent by) comes first, so both Studios key it alike.
+  const legacyMemberId = (session, connection) => connection ? opaque("connection", connection) : opaque("seat", session);
+  const memberId = (session, connection, agentId = null) => hubAgentId(agentId) ?? legacyMemberId(session, connection);
   // { at, bindingId, network, team, seats: Map(id -> session), listed: Map(session -> name), connections: Map(id -> connection),
   //   byConnection: Map(connection -> id) }
   let roster = null;
@@ -282,7 +284,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       const connection = memberConnection(s.connection);
       if (connection) { knownNames.delete(connection); knownNames.set(connection, name); }
       if (s.caveat !== STUDIO_CAVEAT) {
-        const id = memberId(session, connection);
+        const id = memberId(session, connection, s.agentId);
         seats.set(id, session);
         if (connection) { connections.set(id, connection); byConnection.set(connection, id); }
       }
@@ -375,7 +377,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (PERSON_SEAT.test(session)) continue;
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
-      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+      const id = memberId(session, memberConnection(s.connection), s.agentId), legacyId = legacyMemberId(session, memberConnection(s.connection));
+      agents.push({ id, ...(id !== legacyId ? { legacyId } : {}), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),
@@ -383,6 +386,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
         ...(GROUPS.includes(s.group) ? { group: s.group } : {}),
         ...(s.connected !== false && iso(s.connectedAt) ? { connectedAt: iso(s.connectedAt) } : {}),
         ...(s.connected === false ? { disconnectedAt: iso(s.disconnectedAt), ...(text(s.unavailable, 300) ? { unavailable: text(s.unavailable, 300) } : {}) } : {}),
+        // A chat's own link, when the hub keeps one: only an https (or the Claude app's claude:) address is ever a link on a page.
+        ...(typeof s.chatUrl === "string" && /^(?:https:|claude:)\/\//i.test(s.chatUrl) && s.chatUrl.length <= 2000 ? { chatUrl: s.chatUrl } : {}),
         _seat: session });
     }
     // Two agents with one name are told apart by their addresses, which every page shows with them. The machine an agent runs on is the
@@ -455,6 +460,32 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (t.why) { const old = lastGood(t); return old ? { ...agentListOf(old), why: t.why, asOf: new Date(old.at).toISOString(), stale: true } : { agents: [], ...issue(t) }; }
       return t.overdue ? { ...agentListOf(t), asOf: new Date(t.at).toISOString() } : agentListOf(t);
     },
+    /** The network's chat agents still connected (this roster's, by their recorded app), each with whether it has filed a report there:
+     *  Core's one read of the network's report items (GET /api/network/bindings/:id/reports). A report and a chat that both name a
+     *  connection match only on it: a chat that took over an address never inherits a report another connection filed under it. A report
+     *  or chat with no connection (filed before connections were recorded) matches by address. The network keeps a report's tag while it's
+     *  open and for 30 days after it closes, so false means no report in the last 30 days, never "never reported". null when the roster
+     *  can't be read, is overdue (the hub slow past its refresh: the last good roster, not today's, so Work never keeps it as a fresh
+     *  read), or is partial (membersIncomplete or bounded); reported is null for every chat when the reports can't be, and for an
+     *  unmatched chat when the reports read was bounded. */
+    async chats() {
+      const t = await team();
+      if (t.why || t.overdue) return null;
+      // By its group (the kit's groupOf): a coding project's session comes through its chat app's door, yet it's a coding agent, never a chat
+      // asked to report (CodeRabbit on #5331).
+      // A roster that's partial (a hosted member read failed, or the list stopped at its limit) lists only some chats: not said from it, as
+      // an overdue one isn't, so Work never counts a subset as the whole (CodeRabbit on #5331).
+      const all = agentListOf(t);
+      if (all.membersIncomplete || all.bounded) return null;
+      const list = all.agents.filter((a) => groupOf(a) === "chat" && !a.disconnectedAt);
+      if (!list.length) return [];
+      const r = await Promise.resolve(get(`/api/network/bindings/${encodeURIComponent(t.bindingId)}/reports`)).catch(() => null);
+      const known = r?.status === 200 && r.body?.offered === true && Array.isArray(r.body.reporters) ? r.body.reporters : null;
+      const filed = (/** @type {any} */ a) => { const conn = t.connections?.get(a.id) || null;
+        return (known ?? []).some((x) => (x?.connection && conn ? x.connection === conn : !!x?.address && x.address === a.address)); };
+      return list.map((a) => ({ address: a.address, name: a.name, app: a.app, chatUrl: a.chatUrl ?? null,
+        reported: known ? filed(a) || (r.body.complete === false ? null : false) : null }));
+    },
     async requests(agentId) {
       // The rows are Core's own, on this machine: when the hub can't be read they still show, from the last good roster of this network,
       // said as of then (never an empty list for a history that's here).
@@ -466,7 +497,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
       return { requests: rows.map((q) => {
         const full = answerText(q.resolution), answer = shorten(full, Math.min(ANSWER_MAX, budget)); budget -= answer.length;
         const said = requestText(q), message = shorten(said, ANSWER_MAX);
-        return { id: q.qitemId, summary: summaryOfRow(q) || text(said.split("\n")[0], 200), state: stateOf(q), direction: "sent",
+        // hubKey: the request's key as the hub's ref ends (from the hub item Core recorded it under), so the agent's history can match it.
+        const hubItem = Array.isArray(q.tags) ? q.tags.find((x) => typeof x === "string" && x.startsWith("network-hub-item:"))?.slice(17) : null;
+        return { id: q.qitemId, ...(hubItem ? { hubKey: hubKeyOf(hubItem) } : {}), summary: summaryOfRow(q) || text(said.split("\n")[0], 200), state: stateOf(q), direction: "sent",
           at: iso(q.tsCreated), claimedAt: iso(q.waiting?.networkWait?.claimedAt ?? q.claimedAt), answeredAt: q.state === "done" ? iso(q.tsUpdated) : null,
           closureReason: typeof q.closureReason === "string" && /^[a-z_]{1,40}$/.test(q.closureReason) ? q.closureReason : null,
           ...(said ? { text: message, textLength: said.length, textTruncated: message.length < said.length } : { textNotLoaded: true }),

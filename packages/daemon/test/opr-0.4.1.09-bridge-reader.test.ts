@@ -8,7 +8,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -125,6 +125,22 @@ describe("OPR.0.4.1.09 part 2b — bridge reader resolves ONLY this seat's marke
     expect(first.stdout).toContain(`${SEAT}.md`);
     const second = runBridge(home, { hook_event_name: "UserPromptSubmit" });
     expect(second.stdout.trim()).toBe(""); // deliver-once (deliveryCount > 0)
+  });
+
+  it("a sub-agent's compaction (its hooks carry agent_id) neither takes nor stamps this seat's marker; the seat's own start still gets it", () => {
+    writeMarker(home, SEAT, {
+      version: 1, sessionName: SEAT,
+      outputDir: "/tmp/claude-compaction-restore/sess-x",
+      expectedAck: "restored from packet at <path>; resumed at step <X>",
+      postCompactInstruction: "",
+      deliveryCount: 0, deliveredAt: null,
+    });
+    expect(runBridge(home, { hook_event_name: "PostCompact", agent_id: "agent-1" }).stdout.trim()).toBe("");
+    expect(runBridge(home, { hook_event_name: "SessionStart", source: "compact", agent_id: "agent-1" }).stdout.trim()).toBe("");
+    const marker = JSON.parse(readFileSync(join(home, "compaction", "restore-pending", `${SEAT}.json`), "utf8"));
+    expect(marker).toMatchObject({ deliveryCount: 0, deliveredAt: null });
+    expect(marker.postCompactAt).toBeUndefined();
+    expect(runBridge(home, { hook_event_name: "SessionStart", source: "compact" }).stdout).toContain("additionalContext");
   });
 
   it("omits the restore-map line when the marker has no restoreMapPath (back-compat)", () => {

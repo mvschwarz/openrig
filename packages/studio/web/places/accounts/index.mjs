@@ -47,6 +47,8 @@ const W = Object.freeze({
   notYet: "Not finished yet. Finish signing in on OpenAI's page, then check again.",
   // After a sign-in, the agents that were waiting for it are started again.
   startedWaiting: (n) => `Started ${n === 1 ? "the agent that was" : `the ${n} agents that were`} waiting for this sign-in.`,
+  // Started though Core couldn't check everything a fresh start needs (#5247's unknown): named, with Core's own warnings.
+  startedUnchecked: (/** @type {string} */ who, /** @type {string[]} */ w) => `For ${who}, some of what it needs couldn't be checked first: ${w.join(" ")}`,
   // An agent that had worked and then sat at 'Not logged in' gets one message from Studio to carry on.
   toldWaiting: (n) => `Told ${n === 1 ? "the agent that was" : `the ${n} agents that were`} waiting for this sign-in to carry on.`,
   // Core says this provider refused the sign-in some agents had, even if this page reads
@@ -72,7 +74,12 @@ const W = Object.freeze({
     // No comma before "since", and the shared date shape (when() below).
     // The account it signed in as, when the Sign in app names one; never the app's own name ("Signed in as Claude.").
     // Nothing when it would only repeat the chip ("Signed in · Signed in." with no account or time known: a staged login).
-    signedIn: (who, when) => (who || when ? `Signed in${who ? ` as ${who}` : ""}${when ? ` since ${when}` : ""}.` : ""), again: "Sign in again", add: "+ Add another Claude account" },
+    signedIn: (who, when) => (who || when ? `Signed in${who ? ` as ${who}` : ""}${when ? ` since ${when}` : ""}.` : ""), again: "Sign in again", add: "+ Add another Claude account",
+    // The sign-in worked and the account is saved, but putting it in place for the agents didn't finish (placingOf): said as that, with
+    // the one way on, never as a login that ended elsewhere.
+    placingFailed: (/** @type {string} */ who) => `Signed in${who ? ` as ${who}` : ""}, but your agents couldn't switch to it yet.`,
+    // Half done and stopped: nothing is running; the next account action (Finish) completes it. Never said as work in progress.
+    placingUnfinished: (/** @type {string} */ who) => `Switching your agents to ${who || "this account"} stopped before it finished. Finish completes it.`, finishPlacing: "Finish" },
   codex: { name: "Codex", what: "Your agents use Codex with this ChatGPT account.", none: "Not signed in yet.", start: "Sign in with ChatGPT",
     open: "Open OpenAI's sign-in page →", type: "Type this code there:", back: "This page notices when you're done.", check: "Check",
     signedIn: (label) => (label ? `Signed in. Your agents use the account called ${label}.` : ""), add: "+ Add another ChatGPT account" },
@@ -213,8 +220,8 @@ const W = Object.freeze({
     approve: "Approve this machine in Tailscale to finish.", admin: "Waiting for your Tailscale admin to approve this machine.",
     connected: (net, machine, ip, n) => `On ${net} as ${machine}${ip ? ` (${ip})` : ""}. ${n} device${n === 1 ? "" : "s"} online.`,
     off: "Tailscale is turned off on this machine.",
-    // A machine the person runs, where Tailscale exists but its owner hasn't switched it on (the provider's off: true).
-    offHere: "Tailscale is turned off on this machine. Ask your operator agent to turn it on, then connect it here.", operator: "Run this once on the machine, then come back:",
+    // Joining from Studio isn't switched on here (the provider's off: true). It didn't run Tailscale, so it can't say whether it's running.
+    offHere: "Joining a Tailscale network from Studio isn't switched on for this machine, so Studio hasn't checked whether Tailscale is running. To join from here, ask your operator agent to switch it on.", operator: "Run this once on the machine, then come back:",
     askAdmin: "Tailscale changes need permission on this machine first. Ask your operator agent to allow them, then connect it here.",
     warn: (port) => `Every device on your Tailscale network can use this machine's agents. To limit that, edit your Tailscale access rules: remove or narrow the default rule that allows everything, then add this rule so only your devices can reach this machine on port ${port}.`,
     // One link beside the access-rule notice, to openrig.ai's own Tailscale help.
@@ -258,6 +265,23 @@ const RUNTIME = Object.freeze({ claude: "claude-code", codex: "codex" });
  *  finished starting (Core's startupCompletedAt) and isn't waiting for a sign-in (Core's startup or provider-auth facts, about.signinNeeded).
  *  @param {any} roster /api/studio/agents @param {"claude" | "codex"} p */
 /** How often an open Accounts page reads its accounts again while it's in view (a change made elsewhere shows without a reload). */
+/**
+ * Accounts' note after a sign-in started the agents waiting for it: who started, each started agent's unchecked warnings (a fresh start
+ * whose preview read unknown, #5247), who couldn't start, and who was told to carry on. A failed start never drops another agent's
+ * warnings: both are said.
+ * @param {any[]} list the host's relaunched answers @param {number} told how many were told to carry on
+ * @param {(seat: string) => string} seatNm a seat's name as the page shows it
+ * @returns {{ text: string, bad?: true, asIs?: boolean }}
+ */
+export function afterSignInNote(list, told, seatNm) {
+  const started = list.filter((x) => x.launched).length;
+  const missed = list.filter((x) => !x.launched).map((x) => (x.seat ? seatNm(String(x.seat)) : "")).filter(Boolean);
+  const unchecked = list.filter((x) => x.launched && Array.isArray(x.warnings) && x.warnings.length)
+    .map((x) => W.startedUnchecked(x.seat ? seatNm(String(x.seat)) : "this agent", x.warnings.filter((/** @type {unknown} */ w) => typeof w === "string")));
+  const toldLine = told ? W.toldWaiting(told) : "";
+  if (!missed.length) return { text: [started ? W.startedWaiting(started) : "", ...unchecked, toldLine].filter(Boolean).join(" ") };
+  return { text: [W.someNotStarted(missed), ...unchecked, toldLine].filter(Boolean).join(" "), bad: true, asIs: missed.length <= 3 };
+}
 export { W as SIGNIN_WORDS };   // the cards' words, for their tests
 export const ACCOUNTS_REFRESH_MS = 30_000;
 export function seatSignedIn(roster, p) {
@@ -327,6 +351,9 @@ export function nextSignin(d) {
 export function startFromLink(d, want, now = Date.now()) {
   if (want !== "claude" && want !== "codex") return "";
   if (!d || d.signin?.ok === false) return "";
+  // A Claude sign-in waiting to be put in place (waitsToPlace) keeps its Finish or Try again: a stale ?start=claude link (an old page, a kept
+  // link, a typed address) never starts a new login over it (CodeRabbit on #5331).
+  if (want === "claude" && waitsToPlace(d.signin)) return "";
   if (nextSignin(d) !== want) return "";
   const a = latest(d.signin?.attempts, want);
   if (a && (openNow(a, now) || a.status === "verifying")) return "";
@@ -398,6 +425,27 @@ function draw(el, tpl) { if (slots.get(el)?.parentNode !== el) slots.set(el, mou
 
 /** The newest attempt for a provider. */
 export const latest = (attempts, p) => (attempts || []).filter((a) => a.provider === p).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0] || null;
+/** A Claude sign-in that worked but isn't the agents' yet: the latest attempt verified, the Sign in app saved its account, and putting it
+ *  in place for the agents failed (the agents' config stayed locked, or wasn't JSON) or is half done (activation "failed" | "unfinished",
+ *  the Sign in app's own word on the attempt). Use puts it in place and clears the word. Null otherwise, and for Codex (no such step).
+ *  @param {any} s the Sign in app's read (signin) @param {"claude" | "codex"} p
+ *  @returns {{ accountId: string, label: string, unfinished: boolean } | null} */
+export function placingOf(s, p) {
+  if (p !== "claude") return null;
+  // The newest attempt that placed an account or still may (open, or checking): a later attempt that ended without one (canceled, failed,
+  // its link expired, a stale check) never hides an earlier placement still waiting, and one that placed its account ends the wait
+  // (CodeRabbit on #5331).
+  const a = (s?.attempts || []).filter((/** @type {any} */ x) => x?.provider === p).sort((x, y) => Date.parse(y.createdAt) - Date.parse(x.createdAt))
+    .find((/** @type {any} */ x) => x.status === "verified" || openNow(x) || (x.status === "verifying" && !x.stale)) || null;
+  if (!a || a.status !== "verified" || (a.activation !== "failed" && a.activation !== "unfinished") || typeof a.accountId !== "string") return null;
+  const x = (Array.isArray(s?.accounts?.[p]) ? s.accounts[p] : []).find((/** @type {any} */ y) => y?.accountId === a.accountId);
+  if (!x || x.active) return null;
+  return { accountId: x.accountId, label: x.label || a.account || "", unfinished: a.activation === "unfinished" };
+}
+/** A Claude sign-in waiting to be put in place: the verified unfinished or failed placement (placingOf) while the agents' own sign-in isn't
+ *  read as in. Mid-change the Sign in app reads Claude's status as unknown (studio-apps 0.3.0-pre.4: signedIn null while its placing journal
+ *  exists), so false and null both lead to it; signed in never does (CodeRabbit on #5331). @param {any} s */
+export const waitsToPlace = (s) => s?.current?.claude?.signedIn !== true && placingOf(s, "claude") !== null;
 export const openNow = (a, now = Date.now()) => a?.status === "waiting" && Boolean(a.link) && Date.parse(a.expiresAt || "") > now;
 /** The rebind's promise ("within a minute or two") is kept for 5 minutes; after that the card says who can restart it. The clock is Sign
  *  in's joinedAt when it has one (when this machine's join completed, the same on a reload; the rebind follows the join), else
@@ -559,15 +607,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Every open Studio tab hears it: a lead page opened before this sign-in re-reads its roster now, while the host waits
       // behind this answer for the relaunched seats' tokens.
       announceSignIn(p);
-      const list = Array.isArray(r.relaunched) ? r.relaunched : [], started = list.filter((x) => x.launched).length;
+      const list = Array.isArray(r.relaunched) ? r.relaunched : [];
       const told = (Array.isArray(r.woke) ? r.woke : []).filter((x) => x.sent).length;
       if (!list.length && !told) return;   // a wake that didn't go says nothing: the agent's line still says what to do (sayOf)
       // The roster this page drew was read BEFORE this ask, so its line still said "stopped working" while the agent's own card (read after
       // the host acted) said "Checking Claude's sign-in…". Read again now: the host's checking state shows here too.
       if (!signal.aborted) load();
-      const seatNm = namesOf(list.map((x) => String(x.seat ?? "")).filter(Boolean)), missed = list.filter((x) => !x.launched).map((x) => (x.seat ? seatNm(String(x.seat)) : "")).filter(Boolean);
-      const both = [started ? W.startedWaiting(started) : "", told ? W.toldWaiting(told) : ""].filter(Boolean).join(" ");
-      st.notes[p] = !missed.length ? { text: both } : { text: [W.someNotStarted(missed), told ? W.toldWaiting(told) : ""].filter(Boolean).join(" "), bad: true, asIs: missed.length <= 3 };
+      st.notes[p] = afterSignInNote(list, told, namesOf(list.map((x) => String(x.seat ?? "")).filter(Boolean)));
       paint();
     };
     // Either signal aborts (AbortSignal.any where the browser has it).
@@ -738,11 +784,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Signed out, with saved copies still here: said plainly, each with Sign out only (a login ended elsewhere is never put back by Use).
     // After THIS page's own Sign out, the others are ordinary saved accounts (Use and Sign out), and the "ended elsewhere"
     // line isn't said; only a sign-in that ended with no sign-out recorded here gets the plain line and Sign out only.
-    const savedRows = (d, p, can) => {
+    // placing: a placement waiting (placingOf) keeps each saved account's Sign out, without the "ended elsewhere" line (CodeRabbit on #5331).
+    const savedRows = (d, p, can, placing = false) => {
       const list = pool(d, p);
       if (!list.length || d.signin?.accounts?.[`${p}Other`] === true) return nothing;
       const ours = d.signin?.accounts?.[`${p}SignedOutHere`] === true;
-      return html`${ours ? nothing : html`<p class="or-hint acct-say bad" role="status">${W.loginGone(W[p].name)}</p>`}<ul class="acct-list">${repeat(list, (x) => x.accountId, (x) => html`<li>
+      return html`${ours || placing ? nothing : html`<p class="or-hint acct-say bad" role="status">${W.loginGone(W[p].name)}</p>`}<ul class="acct-list">${repeat(list, (x) => x.accountId, (x) => html`<li>
         <span>${x.label || W[p].name}${addedTpl(d, x)}</span>${can ? html`<span class="or-actions">${ours ? btn(W.use, () => act(p, "/api/signin/use", { provider: p, accountId: x.accountId }), { busy: st.busy.has(p), attr: "use" }) : nothing}${signOutBtn(p, x)}</span>${signOutAsk(p, x)}` : nothing}</li>`)}</ul>`;
     };
     const accountRows = (d, p, can) => {
@@ -759,10 +806,19 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A live attempt belonging to someone else has its link redacted. That does not make it an expired or failed attempt.
     const lastTry = (a, otherOpen = false) => (!otherOpen && a && (a.status === "failed" || (a.status === "waiting" && !openNow(a))) ? html`<p class="or-hint acct-say bad">${a.ambiguous === true ? W.ambiguous(a.account || W.codex.name) : REASON[a.reason] || REASON.failed}</p>` : nothing);
     // A provider signed in with a token from the environment: one state of its own, no Sign in, Sign out or account list.
-    const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>`);
-    // The card's state word, by the same branch its body takes: an open sign-in waits for you, one being finished is signing in.
+    // Its note too (what a sign-in started, or what couldn't be checked for an agent that started): a token-backed card still runs the
+    // after-sign-in start, so it says what that did, as the other cards do.
+    const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>${say(st.notes[p])}`);
+    // The card's state word, by the same branch its body takes: an open sign-in waits for you, one being finished is signing in. A sign-in
+    // waiting to be placed (placingOf) is the card's one state whether Claude's own reads false or unknown: its line leads, with no chip,
+    // never "Couldn't check" beside it (CodeRabbit on #5331); the unknown chip stays where there's no placement evidence.
     const signinState = (cur, a, can, p) => (can && openNow(a) ? status("wait", W.state.waiting) : a?.status === "verifying" && !a.stale ? status("wait", W.state.finishing)
-      : cur.signedIn ? status("ok", W.state.in) : cur.signedIn === false ? (seatSaysIn(st.data, p) ? status("ok", W.state.here) : null) : status("wait", "Couldn't check"));
+      : cur.signedIn ? status("ok", W.state.in) : cur.signedIn === false ? (seatSaysIn(st.data, p) && !endedElsewhere(st.data, p) && !placingOf(st.data?.signin, /** @type {any} */ (p)) ? status("ok", W.state.here) : null)
+      : placingOf(st.data?.signin, /** @type {any} */ (p)) ? null : status("wait", "Couldn't check"));
+    // The card says a login ended elsewhere (savedRows' line): Core's own reading of the seat can lag a logout, so the chip never says
+    // "Signed in on this computer" beside "aren't signed in ... any more".
+    const endedElsewhere = (/** @type {any} */ d, /** @type {string} */ p) => pool(d, p).length > 0 && d?.signin?.accounts?.[`${p}Other`] !== true
+      && d?.signin?.accounts?.[`${p}SignedOutHere`] !== true && !placingOf(d?.signin, /** @type {any} */ (p));
     // The agents a provider's sign-in holds, named on its card (Core's reading; the Sign in app can read an expired login as
     // signed in, so "stopped working" leads even then, with the card's own Sign in again).
     const heldTpl = (/** @type {{ lost: string[], waiting: string[], checking?: string[] }} */ h, /** @type {string} */ p) => html`${
@@ -798,6 +854,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
           ${active?.cameBack ? say({ text: W.cameBack(active.label || P.name), bad: true, asIs: true }) : nothing}`;
         acts = can ? html`${!checking ? btn(P.again, () => act("claude", "/api/signin/start", startBody("claude", active ? { mode: "reauth", account: active.accountId } : {})), { busy }) : nothing}
           ${linkBtn(P.add, () => act("claude", "/api/signin/start", startBody("claude", { mode: "add" })), "add")}${signOutBtn("claude", active ?? (d.signin?.accounts?.claudeOther === true ? OTHER_ROW : null))}` : nothing;
+      } else if (cur.signedIn !== true && placingOf(s, "claude")) {
+        // Signed in, but not yet the agents' sign-in: that, and the one way on (Use), never "Not signed in yet." or a login ended elsewhere.
+        const pl = /** @type {{ accountId: string, label: string, unfinished: boolean }} */ (placingOf(s, "claude"));
+        body = html`<p class="or-hint acct-say bad" role="status" data-placing>${pl.unfinished ? P.placingUnfinished(pl.label) : P.placingFailed(pl.label)}</p>${savedRows(d, "claude", can, true)}`;
+        acts = can ? btn(pl.unfinished ? P.finishPlacing : W.tryAgain, () => act("claude", "/api/signin/use", { provider: "claude", accountId: pl.accountId }), { primary: true, busy, attr: "placing" }) : nothing;
       } else if (cur.signedIn === false) {
         // "Not signed in yet." is the Sign in app's own answer; under "Signed in on this computer" it would contradict the state word. So
         // would an old attempt's failure line ("The sign-in stopped before it finished."): left out too.
@@ -944,8 +1005,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         r?.state === "needs_operator" ? ((st.tsOperator = r.command || ""), null) : (st.tsOperator = null, r?.state === "bad_key") ? { text: "That doesn't look like a Tailscale auth key.", bad: true } : r?.state === "key_refused" ? { text: "Tailscale didn't accept that key. Check that it hasn't expired, or make a new one.", bad: true } : null });
       let chip = status("off", "Not connected"), body, acts = /** @type {any} */ (nothing);
       switch (t.ok === false ? "error" : t.state) {
-        // 'Coming soon' only where this machine's version really doesn't offer it; switched off on a self-hosted machine reads 'Off'.
-        case "not_set_up": if (t.off === true) { chip = status("off", "Off"); body = html`<p>${P.offHere}</p>`; } else { chip = status("off", "Coming soon"); body = html`<p>Coming soon.</p>`; } break;
+        // 'Coming soon' only where this machine's version really doesn't offer it; not switched on on a self-hosted machine reads 'Not set up'.
+        case "not_set_up": if (t.off === true) { chip = status("off", "Not set up"); body = html`<p>${P.offHere}</p>`; } else { chip = status("off", "Coming soon"); body = html`<p>Coming soon.</p>`; } break;
         case "not_installed": body = html`<p>${P.notInstalled}</p>`; break;
         case "not_running": body = html`<p>${P.notRunning}</p>`; break;
         case "off": body = html`<p>${P.off}</p>`; break;

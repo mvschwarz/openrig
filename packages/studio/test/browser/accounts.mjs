@@ -191,10 +191,10 @@ window.harness.run = async () => {
   ctx = world(base({ "/api/signin/tailscale": { state: "not_set_up" } })); c = await run(ctx);
   check("Tailscale not set up: Coming soon", card("ts").textContent.includes("Coming soon.") && !button("Join your Tailscale network"));
   c.abort();
-  // 7c. Switched off on a self-hosted machine (the provider says off: true): 'Off', and who turns it on; never 'Coming soon'.
+  // 7c. Not switched on on a self-hosted machine (the provider says off: true): 'Not set up', never 'Off' or 'Coming soon'.
   ctx = world(base({ "/api/signin/tailscale": { state: "not_set_up", off: true } })); c = await run(ctx);
-  check("Tailscale off here: Off, and ask your operator", card("ts").textContent.includes("Tailscale is turned off on this machine. Ask your operator agent to turn it on, then connect it here.")
-    && card("ts").textContent.includes("Off") && !card("ts").textContent.includes("Coming soon") && !button("Join your Tailscale network"));
+  check("Tailscale join not switched on: Not set up, and ask your operator", card("ts").textContent.includes("Joining a Tailscale network from Studio isn't switched on for this machine")
+    && card("ts").textContent.includes("Not set up") && !card("ts").textContent.includes("Coming soon") && !button("Join your Tailscale network"));
   c.abort();
 
   // 8. 1Password not on this machine (local Studio before the next update): 1Password and Vercel both say so.
@@ -289,6 +289,38 @@ window.harness.run = async () => {
   check("12: the owner (canJoin true): Join, and no owner-only line", !!button("Join your Tailscale network") && !$("#acct-ts [data-ts-owner-only]"));
   c.abort();
 
+  // A Claude sign-in saved, but putting it in place for the agents failed (the Sign in app's activation "failed"): the card says so and
+  // offers Try again (Use), never "Not signed in yet." or a login ended elsewhere; after Use, the account is the agents'.
+  {
+    const acct = { accountId: "claude-aaaaaaaaaaaa", label: "maya@example.invalid", active: false };
+    const placing = { box: "box", current: { claude: { signedIn: false }, codex: { signedIn: false } },
+      attempts: [{ attemptId: "p1", provider: "claude", status: "verified", createdAt: new Date(Date.now() - 60_000).toISOString(), accountId: acct.accountId, account: acct.label, activation: "failed" }],
+      accounts: { claude: [acct], codex: [] } };
+    const st = base({ "/api/signin": placing });
+    const ctx = world(st, (path, body, s) => { if (path === "/api/signin/use") s["/api/signin"] = { ...placing, current: { ...placing.current, claude: { signedIn: true, account: acct.label } },
+      attempts: [{ ...placing.attempts[0], activation: "set" }], accounts: { claude: [{ ...acct, active: true }], codex: [] } }; return { ok: true }; });
+    const c = await run(ctx);
+    const words = card("claude")?.textContent.replace(/\s+/g, " ") ?? "";
+    check("placing: the card says the sign-in worked but isn't the agents' yet", words.includes("Signed in as maya@example.invalid, but your agents couldn't switch to it yet."), words);
+    check("placing: never 'Not signed in yet.' or a login ended elsewhere", !/Not signed in yet|any more|\/logout/.test(words), words);
+    check("placing: Try again is offered", !!button("Try again"));
+    button("Try again")?.click(); await wait(60);
+    const used = ctx.posts.find((p) => p.path === "/api/signin/use");
+    check("placing: Try again asks the Sign in app to use that account", !!used && (typeof used.body === "string" ? JSON.parse(used.body) : used.body).accountId === acct.accountId, JSON.stringify(ctx.posts));
+    c.abort();
+  }
+  // A login ended elsewhere (claude auth logout): Core's reading of the running seat can lag it, so the chip never says "Signed in on this
+  // computer" beside "aren't signed in ... any more".
+  {
+    const acct = { accountId: "claude-bbbbbbbbbbbb", label: "maya@example.invalid", active: false };
+    const ended = { box: "box", current: { claude: { signedIn: false }, codex: { signedIn: false } }, attempts: [], accounts: { claude: [acct], codex: [] } };
+    const roster = { agents: [{ app: "claude-code", state: "running", about: { thisMachine: true, startedAt: new Date(Date.now() - 600_000).toISOString() } }] };
+    const c = await run(world(base({ "/api/signin": ended, "/api/studio/agents": roster })));
+    const words = card("claude")?.textContent.replace(/\s+/g, " ") ?? "";
+    check("ended elsewhere: the line says so", /any more/.test(words), words);
+    check("ended elsewhere: no 'Signed in on this computer' chip beside it", !words.includes("Signed in on this computer"), words);
+    c.abort();
+  }
   return out;
 };
 window.harnessReady = true;

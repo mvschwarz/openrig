@@ -14,6 +14,9 @@ import { isNetworkInstructionsNotice } from "./network/network-instructions-noti
 import { genuineRelayOf } from "./return-route.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { reusedStatement } from "../db/reused-statement.js";
+import { isHumanSeatSessionRef } from "./session-name.js";
+import { isOpenRigSender } from "../lib/pane-envelope.js";
+import { USAGE_LIMIT_BLOCKER_TAG } from "./queue-wake-repository.js";
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
 
@@ -23,12 +26,20 @@ export const NO_TIMED_BACKSTOP = "UNVERIFIED: no timed backstop";
 // This module's statements are prepared once per connection and reused (`db/reused-statement.ts`).
 export { reusedStatement };
 
+function transitionTables(db: Database.Database): Set<string> {
+  const rows = reusedStatement(db, "SELECT name FROM sqlite_master WHERE name IN ('queue_transitions', 'queue_transition_wakes', 'network_requests')")
+    .all() as Array<{ name: string }>;
+  return new Set(rows.map((row) => row.name));
+}
+
 /** Compare with the immediately preceding row, including fired wakes, before excluding bookkeeping.
  * Inbox scans can also see new observations on rows whose tag lets intake fold work into them.
  * The existing (qitem_id, transition_id) index serves both newest-first reads
  * and predecessor lookups; no history-wide window is needed. A long excluded tail still has to be visited. */
-function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false): string {
-  return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false, hasNetworkRequests = false): string {
+  return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system', 'system:seat-rename')
+    ${hasNetworkRequests ? `OR (t.actor_session = 'daemon@kernel' AND EXISTS
+      (SELECT 1 FROM network_requests n WHERE n.local_qitem_id = t.qitem_id))` : ""}
     ${includeIntakeUpdates ? `OR (t.actor_session = 'daemon@kernel'
       AND t.transition_note GLOB 'Stream observation added: *'
       AND EXISTS (SELECT 1 FROM queue_items q, json_each(q.tags) tag
@@ -39,15 +50,15 @@ function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates =
 }
 
 /** A read of the existing transition log, not another progress receipt. Machine
- * actors and typed wake receipts are bookkeeping, never task progress. Historical
+ * actors and typed wake receipts are bookkeeping, except the connector's status changes on a network request. Historical
  * untyped author notes remain author testimony; their text is not classified.
  * Delivery bookkeeping uses the reserved daemon actors and must not reset the
  * ladder before it can join its dispatch marker to the delivery receipt. */
 export function lastMeaningfulTransition(db: Database.Database, id: string): { id: number; at: string } | null {
-  if (!reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transitions'").get()) return null;
-  const hasWakes = reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transition_wakes'").get() !== undefined;
+  const tables = transitionTables(db);
+  if (!tables.has("queue_transitions")) return null;
   const row = reusedStatement(db, `SELECT t.transition_id, t.ts FROM queue_transitions t
-    WHERE t.qitem_id = ? AND ${meaningfulTransitionPredicate(hasWakes)}
+    WHERE t.qitem_id = ? AND ${meaningfulTransitionPredicate(tables.has("queue_transition_wakes"), false, tables.has("network_requests"))}
     ORDER BY t.transition_id DESC LIMIT 1`).get(id) as { transition_id: number; ts: string } | undefined;
   return row ? { id: row.transition_id, at: row.ts } : null;
 }
@@ -71,12 +82,12 @@ export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonl
   const unique = [...new Set(ids)];
   const out = new Map<string, { id: number; at: string } | null>(unique.map((id) => [id, null]));
   if (unique.length === 0) return out;
-  if (!reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transitions'").get()) return out;
-  const hasWakes = reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transition_wakes'").get() !== undefined;
+  const tables = transitionTables(db);
+  if (!tables.has("queue_transitions")) return out;
   const rows = reusedStatement(db, `SELECT found.qitem_id, found.transition_id, found.ts
     FROM json_each(?) requested JOIN queue_transitions found ON found.transition_id = (
       SELECT t.transition_id FROM queue_transitions t
-      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(hasWakes, options !== undefined)}
+      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(tables.has("queue_transition_wakes"), options !== undefined, tables.has("network_requests"))}
       ORDER BY t.transition_id DESC LIMIT 1
     )`).all(JSON.stringify(unique), ...(options ? [options.inboxIntakeTag] : [])) as Array<{ qitem_id: string; transition_id: number; ts: string }>;
   for (const row of rows) out.set(row.qitem_id, { id: row.transition_id, at: row.ts });
@@ -182,13 +193,19 @@ function sweepSeconds(): number {
   } catch { return 300; }
 }
 
-/** A hub's observed wait, already projected for this network participant. Receipts contain no question text. */
+/** A hub's observed wait, already projected for this network participant. Receipts contain no question text.
+ *  `outside-unavailable`: the hub couldn't reach the request's outside contact just now, so nothing was sent, and the request
+ *  waits under its id; `message` says so, with the hub's words. It holds only until the hub has the request. */
 export interface NetworkWait {
-  kind: "requester-question" | "another-request";
+  /** not-taken: the agent it went to was woken for it and hasn't taken it, or hasn't been heard from since it was sent (blockerState
+   *  says which: "woken-not-taken" or "quiet"; since: from when). */
+  kind: "requester-question" | "another-request" | "not-taken" | "outside-unavailable";
   hubQitemId: string | null;
   localQitemId: string | null;
   blockerState: string | null;
+  message?: string;
   observedAt: string;
+  since?: string | null;
 }
 
 /** What this daemon last read of a blocker on another host's item (`host:<hostId>/<qitemId>`). Kept in memory only, so a
@@ -337,4 +354,77 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   }
   if (!["pending", "in-progress", "blocked"].includes(row.state)) view.nextBackstop = { owner: row.destination_session, mechanism: "none (terminal obligation)", dueAt: null, intervalSeconds: null };
   return view;
+}
+
+/** A blocked task's direct wait on another open agent task, projected from the existing waiting view (#5289). */
+export interface DependencyWaitView {
+  qitemId: string;
+  summary: string | null;
+  continuation: string | null;
+  dependency: {
+    qitemId: string;
+    state: "pending" | "in-progress" | "blocked";
+    owner: string;
+    activity: string;
+    needsInput: { count: number; reason: string | null };
+    confidence: "oracle" | "unknown";
+  };
+}
+
+export interface DependencyWaitReadDeps {
+  readWaitingView: (qitemId: string) => WaitingView | null;
+  currentParkContinuation: (qitemId: string) => string | null;
+  isPersonAddress?: (address: string) => boolean;
+}
+
+const OPEN_TASK_STATES = new Set<string>(["pending", "in-progress", "blocked"]);
+
+/**
+ * Read a blocked row's direct wait on another open agent task from the existing waiting view (#5289).
+ * Skips waits on people (direct or via a human-owned task/question), external events, typed gates,
+ * synthetic usage-limit or daemon-owned gates, network waits, self-blocks, and closed/missing blockers.
+ * Does not walk a dependency graph or infer unknown activity.
+ */
+export function readDependencyWaitView(
+  db: Database.Database,
+  id: string,
+  deps: DependencyWaitReadDeps,
+): DependencyWaitView | null {
+  const view = deps.readWaitingView(id);
+  if (!view || view.state !== "blocked" || !view.blocker) return null;
+  const depId = view.blocker.ref;
+  const depOwner = view.blocker.owner;
+  const depState = view.blocker.state;
+  if (!depId || depId === id || isTypedGateBlocker(depId) || view.blocker.networkWait) return null;
+  if (!depOwner || !depState || !OPEN_TASK_STATES.has(depState)) return null;
+  const isPerson = deps.isPersonAddress ?? isHumanSeatSessionRef;
+  if (isPerson(depId) || isPerson(depOwner) || isOpenRigSender(depOwner)) return null;
+
+  const metaStmt = reusedStatement(
+    db,
+    "SELECT qitem_id, source_session, tags, summary, human_intent FROM queue_items WHERE qitem_id = ?",
+  );
+  type MetaRow = { qitem_id: string; source_session: string; tags: string | null; summary: string | null; human_intent: string | null };
+  const depRow = metaStmt.get(depId) as MetaRow | undefined;
+  if (!depRow || depRow.human_intent !== null || hasTags(depRow.tags, [USAGE_LIMIT_BLOCKER_TAG])
+    || isRosterReadyNotice(depRow) || isNetworkInstructionsNotice(depRow)) {
+    return null;
+  }
+  const waitingRow = metaStmt.get(id) as MetaRow | undefined;
+  if (!waitingRow || waitingRow.human_intent !== null || hasTags(waitingRow.tags, [USAGE_LIMIT_BLOCKER_TAG])) {
+    return null;
+  }
+  return {
+    qitemId: id,
+    summary: waitingRow.summary ?? null,
+    continuation: deps.currentParkContinuation(id),
+    dependency: {
+      qitemId: depId,
+      state: depState as "pending" | "in-progress" | "blocked",
+      owner: depOwner,
+      activity: view.liveness.activity,
+      needsInput: view.liveness.needsInput,
+      confidence: view.liveness.confidence,
+    },
+  };
 }

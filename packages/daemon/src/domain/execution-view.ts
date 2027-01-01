@@ -7,7 +7,7 @@ import { lifecycleObligations } from "./lifecycle-obligations.js";
 import { renderWorkflowProjectCommand } from "./workflow-projector.js";
 import { QueueWakeRepository } from "./queue-wake-repository.js";
 import { localQueueWakeSource, readWithCurrentParkBoundary } from "./current-park-arm.js";
-import { isTypedGateBlocker } from "./queue-repository.js";
+import { isTypedGateBlocker, placeTagOf } from "./queue-repository.js";
 // S27 (OPR.0.5.6.27) — the execution view: one JSON document answering the six
 // execution questions (who-where, sequencing, care-dial, done-ness-by-rung, park
 // honesty, parallelism health), EVERY field derived at read time.
@@ -714,7 +714,7 @@ function readReviewDrop(file: string): ReviewDrop | null {
 }
 
 function listReviewFiles(dir: string): string[] | null {
-  try { return fs.readdirSync(dir).filter((f) => f.endsWith(".md")).map((f) => path.join(dir, f)); }
+  try { return fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith(".md")).map((f) => path.join(dir, f)); }
   catch { return null; }
 }
 
@@ -821,12 +821,13 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       .all() as Array<{ tags: string | null; body: string | null }>;
     for (const row of active) {
       if (membershipIds && !belongsToProject(row.tags, membershipIds)) continue;
-      const tag = parseTags(row.tags).find((value) => value.startsWith("mission:"));
+      // The row's newest mission tag is where it is now (placeTagOf): a handoff that names a new mission keeps the older ones before it.
+      const tag = placeTagOf(parseTags(row.tags), "mission:");
       // Canonical tags win; the conventional handoff line keeps older/body-only batons visible.
       const bodyMissions = [...new Set(
         [...(row.body?.matchAll(/^Mission:[ \t]+(\S+)[ \t]*$/gm) ?? [])].map((match) => match[1]!),
       )];
-      const candidate = tag?.slice("mission:".length) ?? (bodyMissions.length === 1 ? bodyMissions[0] : undefined);
+      const candidate = tag ?? (bodyMissions.length === 1 ? bodyMissions[0] : undefined);
       const matches = candidate ? resolveWorkNodeDirs(missionsRoot, candidate) : [];
       if (matches.length === 1) {
         mission = matches[0]!.dir;

@@ -7,12 +7,17 @@
 // versions or update times, so none are drawn.
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
-import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
+import { agentPartTpl, openPick, PWORDS } from "./agent-pick.mjs";   // an app's agent: the header part and the pick step
+import { kernelRole } from "../agents/names.mjs";
+import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 
+/** The lead as people know it: a kernel member by its name ("your Advisor", never its address advisor-lead@kernel); another team's
+ *  lead by its session name's short form. The sidebar's New app and the empty state say it the same way. @param {string} lead */
+export const leadName = (lead) => kernelRole(lead) ?? String(lead ?? "").split("@")[0];
 /** Apps with none yet (not a failed read): what lands here and the one way to get one, asking the team's lead. @param {any} ctx */
-export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", k = kernelNameOf(lead), name = k ? `your ${k}` : lead.split("@")[0];
+export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" && ctx.lead ? ctx.lead : "", name = leadName(lead);
   return html`<div class="ap-empty" data-apps-empty><span class="ap-empty-ic" aria-hidden="true"><or-icon name="apps" size="22"></or-icon></span><h2 class="ap-empty-t">${AWORDS.emptyTitle}</h2><p class="v2-sub">${AWORDS.emptyLede}</p>${
     lead ? html`<a class="or-btn small" href=${ctx.href({ agent: lead })} data-apps-ask>${AWORDS.askTitle(name)}</a>` : nothing}</div>`; };
 export const AWORDS = Object.freeze({
@@ -20,8 +25,12 @@ export const AWORDS = Object.freeze({
   title: "Apps", lede: "Small apps here, from OpenRig and from your agents",
   count: (/** @type {number} */ n, /** @type {number} */ groups) => `${n} app${n === 1 ? "" : "s"}${groups > 1 ? ` in ${groups} groups` : ""}`,
   find: "Find an app", all: "All apps", noMatch: "No app matches.", archived: "Archived",
+  // An archive whose agent clear wasn't confirmed (refused, or no answer: Core may still have done it): said as only that.
+  archivedAgentUnconfirmed: "Moved to Archived. Studio couldn't confirm the agent was cleared. Choose Change to check it.",
+  // An archive in a Studio that makes no changes: the app is archived here, and its agent (Core's) is as it was.
+  archivedAgentUnchanged: "Moved to Archived in this Studio. Its agent was left unchanged, because this Studio can't change Core.",
   newApp: "New app", ask: (/** @type {string} */ lead) => `ask ${lead}`, askTitle: (/** @type {string} */ lead) => `Ask ${lead} to build one`,
-  open: "Open", keptBy: (/** @type {string} */ who) => `Kept by ${who}`, talk: (/** @type {string} */ who) => `Talk to ${who}`,
+  open: "Open", keptBy: (/** @type {string} */ who) => `Kept by ${who}`, talk: (/** @type {string} */ who) => `Talk to ${who}`, talkChoose: "Talk to",
   newTab: "Open in a new tab", archive: "Archive", restore: "Restore", isArchived: "archived",
   none: "No apps yet.", gone: "This app isn’t available here.",
   // An empty Apps says what it's for and how to get one ("No apps are registered" read as broken).
@@ -51,6 +60,19 @@ export const AWORDS = Object.freeze({
 const short = (/** @type {unknown} */ who) => String(who ?? "").split("@")[0];
 /** An agent as a person reads it: a kernel seat by its KERNEL-WORDS name ("Operator" for operator-agent@kernel), else its short name. */
 export const seatName = (/** @type {unknown} */ who) => kernelNameOf(String(who ?? "")) ?? short(who);
+/** What the last pick moved, said once on the app's next draw (agent-pick.mjs's lines). */
+const AGENT_LINE = new Map();
+/** The agent a pick from Talk to chose: its conversation opens beside the app once the app is drawn with it. */
+const TALK_AFTER = new Map();
+/** An archive that took the app's agent away redraws the app; its line ("Moved to Archived…") is said on that draw. */
+const ARCH_LINE = new Map();
+/** The open app drawn again from Core's record (after a pick, or an archive that took its agent away). With the drawer open, going to the
+ *  address without it only closes the drawer (the shell leaves the page as it is), so the same address is asked for again: that is a
+ *  page asking to be drawn again. @param {(to: string, o: { replace: boolean }) => void} go @param {string} to @param {string} now */
+export function drawAgain(go, to, now) {
+  if (new URL(now).searchParams.has("peek")) go(to, { replace: true });
+  go(to, { replace: true });
+}
 
 // Apps draws through the template layer: the sidebar keeps one render root, so drawing it again (Archived opened, a search, the
 // list refreshed after Archive) updates only what changed; rows are keyed, so the control you pressed stays the same element.
@@ -66,12 +88,14 @@ async function list(ctx, signal) {
   if (r.status) console.warn(`studio-ui: apps read failed (${r.status})`);
   return { ...r, apps: [], why: LOAD_FAILED, failed: true };
 }
-/** The apps this Studio ships that are off and not already listed: [{ id, name }]. Any failed read is none (the place stays as it was). */
+/** The apps this Studio ships that are off and not already listed: [{ id, name, summary? }], summary the app's own one line (its manifest's).
+ *  Any failed read is none (the place stays as it was). */
 async function offApps(ctx, signal, apps) {
   const r = await Promise.resolve(ctx.api("/api/studio/apps/shipped", { signal })).catch(() => null);
   if (!r || r.ok === false || !Array.isArray(r.apps)) return [];
   const listed = new Set((apps ?? []).map((a) => a.id));
-  return r.apps.filter((a) => a && typeof a.id === "string" && a.on !== true && !listed.has(a.id)).map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id }));
+  return r.apps.filter((a) => a && typeof a.id === "string" && a.on !== true && !listed.has(a.id)).map((a) => ({ id: a.id, name: typeof a.name === "string" && a.name ? a.name : a.id,
+    ...(typeof a.summary === "string" && a.summary.trim() ? { summary: a.summary.trim() } : {}) }));
 }
 /** How long Turn on waits for Studio to come back from its restart with the app listed: a read every pollMs, for up to limitMs. */
 export const TURN_ON = { pollMs: 2000, limitMs: 120_000, finalMs: 10_000, answerMs: 30_000 };
@@ -121,8 +145,8 @@ function offSection(slot, off, ctx, signal, { heading = true, open = (/** @type 
     else st.set(a.id, { msg: typeof r?.why === "string" && r.why ? r.why : AWORDS.turnUnknown });
     draw();
   };
-  const row = (/** @type {{ id: string, name: string }} */ a) => { const s = st.get(a.id) ?? {};
-    return html`<li class="ap-offrow" data-app-off=${a.id}><span class="ap-offname">${a.name}</span>${s.done ? nothing : html`<button class="or-btn small" type="button" data-turn-on=${a.id} aria-disabled=${s.busy ? "true" : nothing} @click=${() => turn(a)}>${s.busy ? AWORDS.turningOn : AWORDS.turnOn}</button>`}<span class="ap-msg" role="status">${s.msg ?? ""}</span></li>`; };
+  const row = (/** @type {{ id: string, name: string, summary?: string }} */ a) => { const s = st.get(a.id) ?? {};
+    return html`<li class="ap-offrow" data-app-off=${a.id}><span class="ap-offtext"><span class="ap-offname">${a.name}</span>${a.summary ? html`<span class="ap-offsum">${a.summary}</span>` : nothing}</span>${s.done ? nothing : html`<button class="or-btn small" type="button" data-turn-on=${a.id} aria-disabled=${s.busy ? "true" : nothing} @click=${() => turn(a)}>${s.busy ? AWORDS.turningOn : AWORDS.turnOn}</button>`}<span class="ap-msg" role="status">${s.msg ?? ""}</span></li>`; };
   const draw = () => { if (!signal.aborted) show(slot, html`${heading ? html`<div class="v2-sec"><h2 class="v2-sech"><b>${AWORDS.offTitle}</b></h2></div><p class="v2-sub">${AWORDS.offLede}</p>` : nothing}<ul class="ap-offlist">${repeat(off, (a) => a.id, row)}</ul>`); };
   draw();
 }
@@ -133,7 +157,7 @@ export const appMark = (a, size = 14) => a?.icon && Object.hasOwn(ICONS, a.icon)
 // An app's group: its app.json category. "studio" is the Apps manifests' generic built-in marker (about 35 of them; nothing else reads it),
 // shown as "Machine": a machine is never "a Studio".
 export const folderOf = (a) => (a.folder === "product" ? "Your product" : a.folder === "studio" ? "Machine" : a.folder || "Tools");
-/** An app framed by this Studio's own path gets the page's #… too, so a link such as /apps/herdr#rig=team opens the app on that rig.
+/** An app framed by this Studio's own path gets the page's #… too, so a link such as /apps/terminal#agents&rig=team opens the app on that rig.
  *  An app on its own origin gets only its own address. @param {string} frame */
 export const frameAt = (frame, hash = typeof location === "object" ? location.hash : "") =>
   String(frame ?? "").startsWith("/") && /^#./.test(String(hash ?? "")) ? `${String(frame).split("#")[0]}${hash}` : frame;
@@ -442,7 +466,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const archived = apps.filter((a) => a.archived);
     // Who builds a new app, in the person's words: a kernel seat by its KERNEL-WORDS name ("your Operator", not
     // "ask operator-agent"), else the lead's short name.
-    const lead = ctx.lead ? ((k) => (k ? `your ${k}` : short(ctx.lead)))(kernelNameOf(ctx.lead)) : "";
+    const lead = ctx.lead ? leadName(ctx.lead) : "";
     // The board's "/" shows in the field (its .or-key hint); the shell's one installSearchKey (kit 1.13.0) moves focus there.
     const draw = () => {
       if (signal.aborted) return;
@@ -497,7 +521,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const off = (await offApps(ctx, signal, apps)).find((x) => x.id === route.app); if (signal.aborted) return;
       fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub" data-app-off-intro>${off ? AWORDS.offHere(off.name) : why || AWORDS.gone}</p>${off ? html`<div class="ap-offsec" data-apps-off></div>` : nothing}</div>`);
       const slot = off ? el.querySelector("[data-apps-off]") : null;
-      // Turned on, it opens at the link's own place: the page's #… (an app's deep link, /apps/herdr#rig=pm&seat=build) goes with it.
+      // Turned on, it opens at the link's own place: the page's #… (an app's deep link, /apps/terminal#agents&rig=pm&seat=build) goes with it.
       if (off && slot) offSection(/** @type {HTMLElement} */ (slot), [off], ctx, signal, { heading: false, open: (id) => ctx.go(ctx.href({ app: id }) + (typeof location === "object" ? location.hash : ""), { replace: true }) });
       return;
     }
@@ -519,13 +543,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const signin = a.own ? ((back) => back
       ? html`<p class="ap-note">Blank, or asking you to sign in? <a class="or-link" href=${back} data-app-signin>Sign in to ${a.name}</a> and you’ll come back here, or <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`
       : html`<p class="ap-note">Blank, or asking you to sign in? Open it in its own tab once, then <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`)(authReturnHref(a, location.origin)) : "";
-    const by = a.by ? short(a.by) : "";
+    const by = a.by ? short(a.by) : "", agentable = a.id !== "local-preview" && !a.own;
     // Talk to <keeper>: its conversation beside the app (the drawer), so the app stays on screen and keeps running. The row's button is
     // pressed while that conversation is open, and pressing it again closes it (as its ✕ does); the phone's menu item opens it (the sheet
     // then covers the menu, and its own way back closes it).
     // An app with no keeper (Core's registered apps carry none) talks to this Studio's lead, as its own open-agent does (chatRef); the
     // lead isn't named as its keeper.
-    const talkTo = chatRef(undefined, a, ctx.lead), talker = talkTo === "-" ? "" : seatName(talkTo);
+    // An app that can have an agent (app skills) talks only to its picked agent: with none, Talk to opens the pick step first (one click
+    // picks, gives the app's skill and opens the conversation), so no app is quietly given to the lead.
+    const talkTo = agentable ? (a.by || "-") : chatRef(undefined, a, ctx.lead), talker = talkTo === "-" ? "" : seatName(talkTo);
     const talkHref = talker ? ctx.href({ app: route.app, peek: { kind: "app-agent", ref: talkTo } }) : "";
     const talkKey = talker ? `app-agent:${talkTo}` : "";
     let talking = !!talkKey && new URL(location.href).searchParams.get("peek") === talkKey;
@@ -538,13 +564,19 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const st = a.frame && !popout ? keptStage(el) : null;
     if (!st) kept?.hideAll();
     fresh(el, html`<div class="ap-open" data-staged=${st ? "" : nothing}><header class="ap-head"><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title"><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><p class="ap-sub"><span class="ap-part" id="appcrumb">${a.sub ?? ""}</span>${
-      by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p></div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span><span class="ap-markup" id="appmarkup"></span>${
+      !agentable && by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p>${
+      // An app's agent (agent-pick.mjs): Core's record, changeable by anyone here; beside the line, never cut by its ellipsis. The project
+      // preview has none.
+      agentable ? html`<span class="ap-agentwrap" id="appagent">${agentPartTpl(a, a.by ? seatName(a.by) : "")}</span>` : nothing}</div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span><span class="ap-markup" id="appmarkup"></span>${
       a.readme === true ? html`<a class="or-btn small" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}${
-      talker ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)}>${AWORDS.talk(talker)}</button>` : nothing}${
+      talker ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)} aria-label=${AWORDS.talk(talker)} title=${AWORDS.talk(talker)}>${AWORDS.talkChoose}</button>`
+        : agentable ? html`<button class="or-btn small" type="button" data-app-talk-choose>${AWORDS.talkChoose}</button>` : nothing}${
       a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button class="or-btn small" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button>${
       // On a phone the row is the name and Open in a new tab; Talk to and Archive move into this menu, so nothing is out of reach.
       html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}>${
-        talker ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(talker)}</a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${
+        talker ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(talker)}</a>`
+          : agentable ? html`<button role="menuitem" type="button" data-app-talk-menu data-app-talk-choose-menu>${AWORDS.talkChoose}</button>` : nothing}${
+        agentable ? html`<button role="menuitem" type="button" data-app-agent-menu>${a.agentUnread === true ? `${PWORDS.agent} ${PWORDS.unknown} · ${PWORDS.change}` : a.by ? `${PWORDS.agent} ${seatName(a.by)} · ${PWORDS.change}` : `${PWORDS.agent} ${PWORDS.none} · ${PWORDS.choose}`}</button>` : nothing}${a.url ? html`<a role="menuitem" href=${a.url} target="_blank" rel="noopener" data-app-newtab-menu>${AWORDS.newTab}<span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${agentable ? html`<div id="apppick"></div><p class="ap-msg ap-agentmsg" id="agentmsg" role="status"></p>` : nothing}${
       // The box owner's one-line note for the preview (why this Studio has two apps; the host passes it as a.note), plain text.
       a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${
       !a.frame && !popout ? html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`
@@ -562,6 +594,31 @@ export default /** @satisfies {import("../../types").Place} */ ({
     } else { frame = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe")); isNew = true; }
     el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = frame; if (f) { f.style.colorScheme = "normal"; f.src = frameAt(a.frame); } });
     el.querySelector("[data-app-talk-menu]")?.addEventListener("click", (e) => /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"));
+    const redrawApp = () => drawAgain(ctx.go, ctx.href({ app: route.app }), location.href);
+    if (agentable) {
+      // The pick step opens in place under the header. A pick redraws the app from Core's record (header, Talk to, the phone menu) and
+      // says what moved once, on that draw; from Talk to, the redraw opens the picked agent's conversation beside the app.
+      const slot = /** @type {HTMLElement} */ (el.querySelector("#apppick")), said = /** @type {HTMLElement} */ (el.querySelector("#agentmsg"));
+      // A pick from Talk to redraws the app too (its header names the agent at once), then opens that agent's conversation beside it.
+      const opened = (/** @type {boolean} */ talk) => openPick(slot, a, ctx, signal, { talk, computer: "", done: (seat, line) => {
+        if (line) AGENT_LINE.set(a.id, line);
+        if (talk && seat) TALK_AFTER.set(a.id, seat);
+        redrawApp();
+      } });
+      const after = TALK_AFTER.get(a.id); TALK_AFTER.delete(a.id);
+      if (after && a.by === after) ctx.peek?.({ kind: "app-agent", ref: after });
+      const line = AGENT_LINE.get(a.id); AGENT_LINE.delete(a.id);
+      // Just picked: the line says what moved, and the keyboard is back on the agent part (or, on a phone, the menu it was opened from).
+      if (line) {
+        said.textContent = line;
+        const back = /** @type {HTMLElement | null} */ (el.querySelector("[data-app-agent-open]"));
+        (back && back.offsetParent !== null ? back : /** @type {HTMLElement | null} */ (el.querySelector(".ap-more summary")))?.focus();
+      }
+      el.querySelector("[data-app-agent-open]")?.addEventListener("click", () => opened(false));
+      el.querySelector("[data-app-talk-choose]")?.addEventListener("click", () => opened(true));
+      el.querySelector("[data-app-talk-choose-menu]")?.addEventListener("click", (e) => { /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"); opened(true); });
+      el.querySelector("[data-app-agent-menu]")?.addEventListener("click", (e) => { /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"); opened(false); });
+    }
     const talk = /** @type {HTMLButtonElement | null} */ (el.querySelector("[data-app-talk]"));
     if (talk) {
       const press = (/** @type {boolean} */ on) => { talking = on; talk.setAttribute("aria-pressed", String(on)); };
@@ -644,7 +701,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       btn.title = a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes";
       msg.textContent = unknown ? ARCHIVE_UNKNOWN : why; recheck.hidden = !unknown;
     };
-    draw(archive?.state === "unknown");
+    const archLine = ARCH_LINE.get(a.id) ?? ""; ARCH_LINE.delete(a.id);
+    draw(archive?.state === "unknown", archLine);
+    // After the redraw that carries an archive's line, the keyboard goes to the visible … menu that runs Archive (the row's own button is hidden).
+    if (archLine) /** @type {HTMLElement | null} */ (el.querySelector(".ap-more summary"))?.focus();
     recheck.onclick = async () => {
       const r = await list(ctx, signal); if (signal.aborted) return;
       const fresh = r.apps?.find((x) => x.id === a.id);
@@ -657,8 +717,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const r = await ctx.api(`/api/studio/apps/${encodeURIComponent(a.id)}/${a.archived ? "restore" : "archive"}`, { method: "POST", body: {} });
       if (signal.aborted) return;
       if (r.ok === false) { draw(true, r.why); msg.textContent = r.why || ARCHIVE_UNKNOWN; return; }
-      a.archived = r.archived; draw(false, a.archived ? "Moved to Archived. The app is still open." : "Restored to your apps.");
+      a.archived = r.archived;
+      const said = a.archived ? (r.agentUnchanged === true ? AWORDS.archivedAgentUnchanged : r.agentCleared === false ? AWORDS.archivedAgentUnconfirmed : "Moved to Archived. The app is still open.") : "Restored to your apps.";
       ctx.refreshSidebar();
+      // Archiving takes the app's agent away (no agent, no skill): the header and Talk to are drawn again from the record, with this line.
+      // An unconfirmed clear redraws too: the header and Change then show Core's record as read now (or that it couldn't be read).
+      if (a.archived && a.by) { ARCH_LINE.set(a.id, said); redrawApp(); return; }
+      draw(false, said);
     };
     const btn2 = /** @type {HTMLButtonElement | null} */ (el.querySelector("#archbtn2"));
     if (btn2) btn2.onclick = () => { if (!btn.disabled) btn.click(); };   // the menu's Archive is the row's Archive

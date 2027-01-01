@@ -155,6 +155,14 @@ describe("FR-6 restore-plan token state", () => {
     expect(p.mutated).toBe(false);
   });
 
+  it("starts a seat declared fresh, whatever its Pi session file holds (#5224)", () => {
+    const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "pi" }]);
+    const rows = [row("n1", { restorePolicy: "relaunch_fresh", resumeType: null, resumeToken: null })];
+    const result = buildRestorePlanPreview(rig, null, rows, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      () => ({ written: true, record: null }));
+    expect(result.nodes[0]!.intendedAction).toBe("fresh-primed");
+  });
+
   it.each(["relaunch_fresh", "resume_if_possible"] as const)("tokenless declaration decides whether fresh is required (%s)", policy => {
     const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "claude-code" }]);
     rig.nodes[0]!.restorePolicy = policy;
@@ -168,7 +176,8 @@ describe("FR-6 restore-plan token state", () => {
   it("forecasts a tokenless Pi occupant's written session file as restore does: resumed, not a decision (#5224)", () => {
     const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "pi" }, { id: "n2", logicalId: "b", runtime: "pi" }]);
     const tokenless = { resumeToken: null, resumeType: null, resumeProvenance: null };
-    const written = vi.fn((occupant: PreviewSessionRow, runtime: string | null) => occupant.nodeId === "n1" && runtime === "pi");
+    const written = vi.fn((occupant: PreviewSessionRow, runtime: string | null) =>
+      ({ written: occupant.nodeId === "n1" && runtime === "pi", record: null }));
     const preview = buildRestorePlanPreview(rig, null, [row("n1", tokenless), row("n2", tokenless)], undefined, NOW,
       {}, undefined, undefined, undefined, undefined, written);
     expect(preview.nodes[0]).toMatchObject({ intendedAction: "resume-original", freshRequired: false,
@@ -366,5 +375,49 @@ describe("whole-rig drained pool forecast", () => {
       expect(plan.nodes[0]!.intendedAction).toBe("resume-original");
       expect(plan.warnings).toEqual(["Restore: the seat pool read failed for a (fixture read failed); restore treats it as ordinary seats."]);
     } finally { read.mockRestore(); db.close(); }
+  });
+});
+
+describe("#5224 the preview's conversation record line", () => {
+  const tokenless = { resumeToken: null, resumeType: null, resumeProvenance: null };
+  const today = "Prior occupant has no usable native resume identity. No session will be started without a fresh-start decision.";
+  const preview = (runtime: string, over: Partial<PreviewSessionRow>, record: "known-unused" | "used" | "unknown" | null, rig = rigWith([{ id: "n1", logicalId: "a", runtime }])) =>
+    buildRestorePlanPreview(rig, null, [row("n1", over)], undefined, NOW, {}, undefined, undefined, undefined, undefined,
+      () => ({ written: false, record })).nodes[0]!;
+
+  it.each([["known-unused", "unused"], ["used", "used"], ["unknown", "unknown"]] as const)("adds a %s record after today's reason", (answer, word) => {
+    const node = preview("pi", tokenless, answer);
+    expect(node.intendedAction).toBe("awaiting-decision");
+    expect(node.reason).toBe(`${today} Conversation record: ${word}.`);
+  });
+
+  it("leaves the reason as it is when there is no record to state", () => {
+    expect(preview("claude-code", tokenless, null).reason).toBe(today);
+  });
+
+  it("adds nothing for a seat with a token or an attached seat", () => {
+    expect(preview("pi", {}, "known-unused").reason ?? "").not.toContain("Conversation record");
+    const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "pi" }]);
+    (rig.nodes[0] as { binding?: unknown }).binding = { attachmentType: "external_cli", externalSessionName: "x" };
+    expect(preview("pi", tokenless, "known-unused", rig).reason).not.toContain("Conversation record");
+  });
+
+  it.each([
+    ["a runtime mismatch", { activeSessionIdByNode: { n1: "s-n1" }, nodeStartupContext: { n1: { runtime: "claude-code" } } }],
+    ["an ambiguous occupant", { activeOccupantsByNode: { n1: { kind: "ambiguous", candidateIds: ["s-n1", "other"] } } }],
+  ])("adds nothing for %s", (_name, data) => {
+    const rows = [row("n1", tokenless)];
+    const snapshot = { id: "snap", kind: "manual", createdAt: "now", data: { sessions: rows, ...data } } as unknown as Snapshot;
+    const node = buildRestorePlanPreview(rigWith([{ id: "n1", logicalId: "a", runtime: "pi" }]), snapshot, rows, undefined, NOW, {}, undefined, undefined, undefined, undefined,
+      () => ({ written: false, record: "known-unused" })).nodes[0]!;
+    expect(node.intendedAction).toBe("awaiting-decision");
+    expect(node.reason).not.toContain("Conversation record");
+  });
+
+  it("adds nothing for a seat restore keeps down", () => {
+    const node = buildRestorePlanPreview(rigWith([{ id: "n1", logicalId: "a", runtime: "pi" }]), null, [row("n1", tokenless)], undefined, NOW, {}, undefined, undefined, undefined,
+      new Set(["n1"]), () => ({ written: false, record: "known-unused" })).nodes[0]!;
+    expect(node.reason ?? "").not.toContain("Conversation record");
+    expect(node.intendedAction).not.toBe("awaiting-decision");
   });
 });

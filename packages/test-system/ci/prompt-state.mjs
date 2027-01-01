@@ -47,8 +47,13 @@ export function verifyPromptState(proof) {
     assert.ok(row.wake.pane.includes(row.wake.id), `${row.kind}: wake did not reach pane`);
   }
   const waiting = proof.waiting;
-  assert.notEqual(waiting.send.code, 0, 'real prompt admitted send');
-  assert.match(waiting.send.stdout + waiting.send.stderr, /target_needs_input/);
+  // #5108: a plain send refused at the prompt, nothing typed, is kept as a queue row for the seat's next turn.
+  assert.equal(waiting.send.code, 0, `kept send failed: ${waiting.send.stdout}${waiting.send.stderr}`);
+  const kept = JSON.parse(waiting.send.stdout);
+  assert.equal(kept.outcome, 'queued');
+  assert.equal(kept.reason, 'target_needs_input');
+  assert.equal(kept.sent, false);
+  assert.match(kept.qitemId ?? '', /\S/, 'kept send has no queue row');
   assert.ok(!waiting.pane.includes(waiting.marker), 'send typed into real prompt');
   assert.equal(waiting.wake.fired, false, 'retryable refusal consumed the one-shot timer');
   assert.equal(waiting.wake.job?.state, 'active');

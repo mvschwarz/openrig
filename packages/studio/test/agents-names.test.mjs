@@ -100,3 +100,13 @@ test("the kernel's members: the pod's name (Advisor, Operator, Queue worker) and
   assert.deepEqual([by["queue-worker"].name, by["queue-worker"].about.whatFor], ["Queue worker", "Core's own line."], "Core's own summary wins");
   for (const a of Object.values(by)) assert.ok(/@kernel$/.test(a.id), "the address stays the address");
 });
+
+test("an agent whose node carries its rig's team name (Core's rigLabel): it reads by it; one without it carries none, and nothing extra is read", async (t) => {
+  const nodes = [{ logicalId: "staff.lead", canonicalSessionName: "staff-lead@staff", runtime: "claude-code", label: "Builder", rigLabel: " Build and check " },
+    { logicalId: "staff.organizer", canonicalSessionName: "staff-organizer@staff", runtime: "codex", label: "Checker", rigLabel: null }];
+  const asked = [];
+  const read = await serve(t, async (url) => { asked.push(new URL(String(url)).pathname); return String(url).endsWith("/api/ps") ? res(200, nodes) : res(404, {}); });
+  const got = await read();
+  assert.deepEqual(got.map((a) => [a.name, a.rigLabel ?? null]), [["Builder", "Build and check"], ["Checker", null]]);
+  assert.equal(asked.filter((p) => p === "/api/ps").length, 1, "the nodes' own read: no second read for team names");
+});

@@ -312,8 +312,7 @@ describe("web UI default off (ui.enabled)", () => {
     const seen: string[] = [];
     deps.shippedStudioApps = () => [{ id: "files", name: "Files", on: true }, { id: "observatory", name: "Observatory", on: false }];
     let restarted: (v: { id: string; name: string; state: "active" }) => void = () => {};
-    const asked: unknown[] = [];
-    deps.enableStudioApp = async (id, opts) => { seen.push(id); asked.push(opts); return { app: { id, name: "Observatory", on: false }, done: new Promise((resolve) => { restarted = resolve; }) }; };
+    deps.enableStudioApp = async (id) => { seen.push(id); return { app: { id, name: "Observatory", on: false }, done: new Promise((resolve) => { restarted = resolve; }) }; };
     const auth = { Authorization: `Bearer ${TOKEN}` };
     expect((await app.request("http://127.0.0.1/api/studio/apps/shipped")).status).toBe(401);
     const listed = await app.request("http://127.0.0.1/api/studio/apps/shipped", { headers: auth });
@@ -340,8 +339,8 @@ describe("web UI default off (ui.enabled)", () => {
     expect(accepted.status).toBe(202);
     expect(await accepted.json()).toEqual({ id: "observatory", name: "Observatory", state: "restarting" });
     expect(seen).toEqual(["observatory", "observatory"]);
-    // The host's ask restarts a moment after it's answered, so the answer reaches the page before the host stops; the CLI's starts at once.
-    expect(asked).toEqual([undefined, { startAfterMs: 1_000 }]);
+    // Both asks are the same turn-on: Core says it's restarting on its event stream and waits a moment before Studio stops
+    // (announceTurningOn), which also lets the host's 202 reach its page.
     // Already on: the runtime's own report on it, even to a background ask (here it's on but failing), never an assumed "active".
     const report = { id: "files", name: "Files", state: "failed" as const, error: "files: surface entry missing (files.html)", already: true as const };
     deps.enableStudioApp = async (id) => ({ app: { id, name: "Files", on: true }, done: Promise.resolve(report) });
@@ -353,23 +352,23 @@ describe("web UI default off (ui.enabled)", () => {
   it("turning an app on: an unconfigured Studio, one it doesn't ship, no installed release, and other failures", async () => {
     const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
     const post = () => app.request("http://127.0.0.1/api/studio/apps/enable", { method: "POST",
-      headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "herdr" }) });
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "board" }) });
     expect((await post()).status).toBe(503);
     expect((await app.request("http://127.0.0.1/api/studio/apps/shipped")).status).toBe(503);
-    deps.enableStudioApp = async () => { throw Object.assign(new Error("This Studio doesn't ship an app called herdr. It ships: files, observatory."), { name: "StudioAppNotShipped" }); };
+    deps.enableStudioApp = async () => { throw Object.assign(new Error("This Studio doesn't ship an app called board. It ships: files, observatory."), { name: "StudioAppNotShipped" }); };
     const notShipped = await post();
     expect(notShipped.status).toBe(404);
-    expect(await notShipped.json()).toEqual({ error: "app_not_shipped", message: "This Studio doesn't ship an app called herdr. It ships: files, observatory." });
-    deps.enableStudioApp = async (id) => ({ app: { id, name: "Herdr", on: false }, done: Promise.reject(new Error("studio.json's profileKeep isn't a list, so nothing was changed.")) });
+    expect(await notShipped.json()).toEqual({ error: "app_not_shipped", message: "This Studio doesn't ship an app called board. It ships: files, observatory." });
+    deps.enableStudioApp = async (id) => ({ app: { id, name: "Board", on: false }, done: Promise.reject(new Error("studio.json's profileKeep isn't a list, so nothing was changed.")) });
     const failed = await post();
     expect(failed.status).toBe(500);
     expect(await failed.json()).toEqual({ error: "studio_app_enable_failed", message: "studio.json's profileKeep isn't a list, so nothing was changed." });
     // Refusals before anything stops: a page missing from the release, and a restart this platform can't do safely.
-    deps.enableStudioApp = async () => { throw Object.assign(new Error("Herdr can't be turned on here: its page isn't in this Studio's release. Nothing was changed."), { name: "StudioAppIncomplete" }); };
+    deps.enableStudioApp = async () => { throw Object.assign(new Error("Board can't be turned on here: its page isn't in this Studio's release. Nothing was changed."), { name: "StudioAppIncomplete" }); };
     const incomplete = await post();
     expect(incomplete.status).toBe(409);
     expect((await incomplete.json()).error).toBe("app_incomplete");
-    deps.enableStudioApp = async () => { throw Object.assign(new Error("Turning Herdr on needs Studio to restart, which OpenRig can't do safely on Windows yet. Nothing was changed."), { name: "StudioRestartUnsupported" }); };
+    deps.enableStudioApp = async () => { throw Object.assign(new Error("Turning Board on needs Studio to restart, which OpenRig can't do safely on Windows yet. Nothing was changed."), { name: "StudioRestartUnsupported" }); };
     const unsupported = await post();
     expect(unsupported.status).toBe(409);
     expect((await unsupported.json()).error).toBe("restart_unsupported");

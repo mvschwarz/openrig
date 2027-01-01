@@ -63,6 +63,30 @@ describe("checkSeat and applyRepair", () => {
     expect(fs.readFileSync(culture, "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
   });
 
+  it("handles '..'-prefixed startup files consistently inside vs outside specsRoot", () => {
+    const dotdotCulture = write(path.join(rigDir, "..CULTURE.md"), `# Team culture\nRead ${home}/docs/playbook.md first.`);
+    fs.writeFileSync(guidance, `# dev1-impl\n\n${block("..CULTURE.md", fs.readFileSync(dotdotCulture, "utf8"))}\n`);
+    const node = db.prepare("SELECT id FROM nodes WHERE logical_id = ?").get("dev1.impl") as { id: string };
+    const files = [
+      { path: "..CULTURE.md", absolutePath: dotdotCulture, ownerRoot: rigDir, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] },
+    ];
+    db.prepare("UPDATE node_startup_context SET resolved_files_json = ? WHERE node_id = ?").run(JSON.stringify(files), node.id);
+
+    const before = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === dotdotCulture)!;
+    expect(before).toBeTruthy();
+
+    // When specsRoot is rigDir, ..CULTURE.md is inside specsRoot (built into OpenRig) and refused.
+    const shipped = { ...deps(), specsRoot: rigDir };
+    expect(checkSeat(shipped, rigId, "dev1.impl")!.findings.some((f) => f.repair?.file === dotdotCulture)).toBe(false);
+    expect(applyRepair(shipped, before.repair!.id)).toMatchObject({
+      ok: false, code: "not_allowed", message: expect.stringContaining("built into OpenRig"),
+    });
+
+    // Outside specsRoot, applying the repair to ..CULTURE.md succeeds normally.
+    expect(applyRepair(deps(), before.repair!.id)).toMatchObject({ ok: true, gone: true });
+    expect(fs.readFileSync(dotdotCulture, "utf8")).toContain(`Read ${home}/docs/team/playbook.md first.`);
+  });
+
   it("refuses a source whose folder is a link into OpenRig's files: where the write lands decides, not the name (#5439)", () => {
     const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!.repair!.id;
     const inside = path.join(assets, "rigs", "shared");
@@ -318,6 +342,14 @@ describe("checkSeat and applyRepair", () => {
     const resolve = libraryResolver(lib);
     expect(resolve("team", "get")).toEqual({ ok: true });
     expect(resolve("team", "profile")).toMatchObject({ ok: false, message: expect.stringMatching(/declares no atoms/) });
+  });
+
+  // Two packs with one name: the reference needs qualifying, nothing is missing. A name no pack has is missing, as before.
+  it("a name more than one pack has is ambiguous, not missing; a name no pack has is missing", () => {
+    const a = { sourcePath: "/l/a/team", relativePath: "a/team", name: "team" }, b = { sourcePath: "/l/b/team", relativePath: "b/team", name: "team" };
+    const resolve = libraryResolver({ getByRef: () => null, list: () => [a, b], resolveFileWithinPack: () => null } as never);
+    expect(resolve("team", "get")).toEqual({ ok: false, message: "more than one pack is named 'team'.", candidates: ["a/team", "b/team"], ambiguous: true });
+    expect(resolve("crew", "get")).not.toHaveProperty("ambiguous");
   });
 
   it("checks every seat of a rig", () => {

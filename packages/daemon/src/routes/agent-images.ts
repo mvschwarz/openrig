@@ -90,7 +90,7 @@ interface ForkSourceShape {
   label: string | null;
 }
 
-function resolveForkSourceNode(db: Database.Database, sourceSession: string): ForkSourceShape | null {
+export function resolveForkSourceNode(db: Database.Database, sourceSession: string): ForkSourceShape | null {
   sourceSession = physicalSessionName(db, sourceSession);
   // SELECT n.* so an older DB missing codex_config_profile simply yields
   // undefined for that key rather than throwing.
@@ -118,6 +118,21 @@ function resolveForkSourceNode(db: Database.Database, sourceSession: string): Fo
 
 function redactResumeToken<T extends Pick<AgentImageEntry, "sourceResumeToken">>(entry: T): Omit<T, "sourceResumeToken"> & { sourceResumeToken: string } {
   return { ...entry, sourceResumeToken: "(redacted)" };
+}
+
+const AGENT_IMAGE_ERROR_STATUS: Record<AgentImageError["code"], 400 | 404 | 409 | 500> = {
+  image_not_found: 404,
+  manifest_missing: 404,
+  runtime_mismatch: 400,
+  manifest_invalid: 400,
+  manifest_parse_error: 400,
+  image_referenced: 409,
+  image_pinned: 409,
+  stats_write_failed: 500,
+};
+
+function agentImageErrorStatus(code: AgentImageError["code"]): 400 | 404 | 409 | 500 {
+  return Object.hasOwn(AGENT_IMAGE_ERROR_STATUS, code) ? AGENT_IMAGE_ERROR_STATUS[code] : 500;
 }
 
 export interface AgentImageRoutesDeps {
@@ -170,11 +185,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       });
     } catch (err) {
       if (err instanceof AgentImageError) {
-        const status = err.code === "image_not_found" ? 404
-          : err.code === "runtime_mismatch" ? 400
-          : err.code === "image_referenced" ? 409
-          : 500;
-        return c.json({ error: err.code, message: err.message, details: err.details ?? null }, status);
+        return c.json({ error: err.code, message: err.message, details: err.details ?? null }, agentImageErrorStatus(err.code));
       }
       return c.json({ error: "snapshot_failed", message: (err as Error).message }, 500);
     }
@@ -274,11 +285,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         keptImage = { id: cap.imageId, name: imageName, version, pinned: true };
       } catch (err) {
         if (err instanceof AgentImageError) {
-          const status = err.code === "image_not_found" ? 404
-            : err.code === "runtime_mismatch" ? 400
-            : err.code === "image_referenced" ? 409
-            : 500;
-          return c.json({ error: err.code, message: err.message, details: err.details ?? null }, status);
+          return c.json({ error: err.code, message: err.message, details: err.details ?? null }, agentImageErrorStatus(err.code));
         }
         return c.json({ error: "fork_snapshot_failed", message: (err as Error).message }, 500);
       }
@@ -470,8 +477,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       lib.pin(id);
       return c.json({ ok: true, id, pinned: true });
     } catch (err) {
-      if (err instanceof AgentImageError && err.code === "image_not_found") {
-        return c.json({ error: err.code, message: err.message }, 404);
+      if (err instanceof AgentImageError) {
+        return c.json({ error: err.code, message: err.message }, agentImageErrorStatus(err.code));
       }
       return c.json({ error: "pin_failed", message: (err as Error).message }, 500);
     }
@@ -485,8 +492,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       lib.unpin(id);
       return c.json({ ok: true, id, pinned: false });
     } catch (err) {
-      if (err instanceof AgentImageError && err.code === "image_not_found") {
-        return c.json({ error: err.code, message: err.message }, 404);
+      if (err instanceof AgentImageError) {
+        return c.json({ error: err.code, message: err.message }, agentImageErrorStatus(err.code));
       }
       return c.json({ error: "unpin_failed", message: (err as Error).message }, 500);
     }

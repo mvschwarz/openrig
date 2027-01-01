@@ -13,7 +13,7 @@ const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const { recordRefocusResult } = require("./refocus-health.cjs");
 const { openRefocusState, processExists } = require("./refocus-state.cjs");
-const { boundForClaude, saveFullText } = require("./context-output.cjs");
+const { boundForClaude, saveFullText, launchProject } = require("./context-output.cjs");
 
 // Keep the operator's command lookup order; env-node CLI scripts can also use this hook's Node.
 const childEnv = { ...process.env, PATH: [process.env.PATH, path.dirname(process.execPath)].filter(Boolean).join(path.delimiter) };
@@ -722,6 +722,9 @@ function runsForThisSeatsProject(env = process.env) {
   // Fresh-session orientation is the default onboarding pack's job. Even a manually invoked hook must
   // no-op here, so a stale registration cannot corrupt the world install.
   if (event === "SessionStart") process.exit(0);
+  // A sub-agent's compaction runs this seat's PostCompact too and names its agent (agent_id; the seat's own names none). It
+  // isn't the seat's compaction, so it owes the seat no post-compaction refocus.
+  if (event === "PostCompact" && typeof input.agent_id === "string" && input.agent_id) process.exit(0);
 
   const seat = process.env.OPENRIG_SESSION_NAME || "unknown-seat";
   const home = process.env.OPENRIG_HOME || path.join(process.env.HOME || "/tmp", ".openrig");
@@ -1023,6 +1026,7 @@ function runsForThisSeatsProject(env = process.env) {
     // whole field within its cap: the notice and the saved file's path first, then as much of the refocus as fits.
     const bounded = boundForClaude(payload, {
       base: stateFile,
+      projectDir: launchProject(),
       notice: ({ originalChars, location, saved }) => `[REFOCUS SHORTENED: this refocus (${originalChars} characters) is too long to pass to Claude whole through a hook, so only its beginning follows. ${location}${saved ? " Read that file before your next action: it holds the complete trace, role and standing instructions." : ""}]`,
     });
     additionalContext = bounded.text;

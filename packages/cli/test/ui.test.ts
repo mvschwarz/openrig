@@ -449,7 +449,7 @@ describe("rig ui disable-extension", () => {
     }
   });
 
-  // Turn on an app the Studio ships (Observatory and Herdr ship off): the daemon runs the release's own SDK steps.
+  // Turn on an app the Studio ships (Observatory, for one, ships off): the daemon runs the release's own SDK steps.
   describe("rig ui enable-app and rig ui apps", () => {
     async function withDaemon(answer: { status: number; body: unknown }, run: (port: number, seen: Array<{ path?: string; method?: string; authorization?: string; body: unknown }>) => Promise<void>) {
       const seen: Array<{ path?: string; method?: string; authorization?: string; body: unknown }> = [];
@@ -494,6 +494,19 @@ describe("rig ui disable-extension", () => {
       });
     });
 
+    it("enable-app ends with the app's own link when Core gives Studio's address, so an agent can hand the person a link", async () => {
+      await withDaemon({ status: 200, body: { id: "observatory", name: "Observatory", state: "active", url: "http://127.0.0.1:24463/" } }, async port => {
+        expect(await runIn(port, ["enable-app", "observatory"])).toContain("Observatory is on in Studio's Apps. Studio restarted to start it; open pages reconnect by themselves. Open it: http://127.0.0.1:24463/apps/observatory");
+      });
+      await withDaemon({ status: 200, body: { id: "observatory", name: "Observatory", state: "active", already: true, url: "http://127.0.0.1:24463" } }, async port => {
+        expect(await runIn(port, ["enable-app", "observatory"])).toContain("Observatory is already on in Studio's Apps. Open it: http://127.0.0.1:24463/apps/observatory");
+      });
+      // An address that isn't a plain http(s) one is never printed as a link.
+      await withDaemon({ status: 200, body: { id: "observatory", name: "Observatory", state: "active", url: "javascript:alert(1)" } }, async port => {
+        expect((await runIn(port, ["enable-app", "observatory"])).join("\n")).not.toContain("Open it");
+      });
+    });
+
     it("already configured but not confirmed running: says so rather than 'already on'", async () => {
       await withDaemon({ status: 200, body: { id: "observatory", name: "Observatory", state: "pending", already: true } }, async port => {
         expect(await runIn(port, ["enable-app", "observatory"])).toContain("Observatory is on, but Studio hasn't confirmed it's running yet. Open Apps in a moment.");
@@ -519,12 +532,12 @@ describe("rig ui disable-extension", () => {
     });
 
     it("an app the Studio doesn't ship: the daemon's words, exit 1; under --json, refused", async () => {
-      const words = "This Studio doesn't ship an app called herdr. It ships: files, observatory.";
+      const words = "This Studio doesn't ship an app called board. It ships: files, observatory.";
       await withDaemon({ status: 404, body: { error: "app_not_shipped", message: words } }, async port => {
-        expect(await runIn(port, ["enable-app", "herdr"])).toContain(words);
+        expect(await runIn(port, ["enable-app", "board"])).toContain(words);
         expect(process.exitCode).toBe(1);
         process.exitCode = undefined;
-        expect(parsed(await runIn(port, ["enable-app", "herdr", "--json"]))).toContainEqual({ state: "refused", status: 404, error: "app_not_shipped", message: words });
+        expect(parsed(await runIn(port, ["enable-app", "board", "--json"]))).toContainEqual({ state: "refused", status: 404, error: "app_not_shipped", message: words });
         expect(process.exitCode).toBe(1);
       });
     });

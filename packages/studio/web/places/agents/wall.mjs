@@ -64,9 +64,11 @@ export function rigSections(agents, needs = new Set(), lead = null) {
   const where = (a) => a.remote?.id ?? (a.net ? "net" : "here");
   return [...(first.length ? [{ key: "needs", title: WWORDS.needsHead(first.length), meta: WWORDS.always, list: first }] : []),
     ...rigGroups(rest, lead).map((g) => { const all = agents.filter((a) => (a.rig || "") === g.rig);
-      // Its action: 'Open all terminals' when the rig runs on this machine, else 'Open on <machine> ↗' to a machine it runs on.
+      // Its action: 'Open in Herdr' when the rig runs on this machine, else 'Open on <machine> ↗' to a machine it runs on.
       const there = all.find((a) => a.remote?.page)?.remote ?? null;
-      return { key: `rig:${g.rig}`, title: WWORDS.rigHead(g.rig || "Unknown rig", g.list.length), meta: WWORDS.rigMeta(new Set(all.map(where)).size, all.filter(working).length), list: g.list,
+      // The team by its spec's own name where Core reports one (an agent's rigLabel), else its rig name.
+      const team = all.find((a) => typeof a.rigLabel === "string" && a.rigLabel)?.rigLabel || g.rig;
+      return { key: `rig:${g.rig}`, title: WWORDS.rigHead(team || "Unknown rig", g.list.length), meta: WWORDS.rigMeta(new Set(all.map(where)).size, all.filter(working).length), list: g.list,
         rig: g.rig, here: all.some((a) => !a.remote && !a.net), there: there ? { name: there.name, page: there.page } : null }; })];
 }
 /** 'Asked you · <age>' for a remote tile, keyed as Everything keys it (id at home, '<machine>/<seat>'). */

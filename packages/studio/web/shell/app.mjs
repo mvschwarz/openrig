@@ -8,7 +8,8 @@ import { esc } from "./html.mjs";
 import { api } from "./api.mjs";
 import { peopleOutcome } from "./people.mjs";
 import { swrCache, busyTyping } from "./cache.mjs";
-import { updateWatch, onReach, UPDATE_WORDS, reloadKeepingTyped, resumeCarry } from "./update.mjs";
+import { updateWatch, onReach, UPDATE_WORDS, TURN_ON_WORDS, TURNING_FRESH_MS, turningOf, bandOf, watchAdded, reloadKeepingTyped, resumeCarry } from "./update.mjs";
+import { liveClient } from "../live.mjs";
 import "../kit/or-icon.mjs";   // <or-icon>: the rail's icons, by name from the UI kit's registry
 import "./openrig-shell.mjs";
 import { wipBand, installWip } from "./wip.mjs";   // the work-in-progress line until launch (one switch there)  // <openrig-shell>: the one Studio shell's frame (header, switcher, tool strip, sidebar, drawer, phone bar)
@@ -36,6 +37,7 @@ import { makeRouter } from "./router.mjs";
 import { waiting } from "../kit/waiting.mjs";   // the kit's one waiting mark: any page or sidebar slow to draw shows it
 import { machineName } from "./machine-name.mjs";
 import { column } from "./column.mjs";
+import { reportOwnerZone } from "./owner-zone.mjs";
 const R = makeRouter(PLACES, location.origin);
 const placeOf = R.placeOf;
 export const parse = () => R.parse(location.href);
@@ -98,10 +100,17 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     get me() { return S.info.me; },
     // Who signed in, as the account menu shows them ({ email, name? }; null on a Studio with no sign-in): People's "(you)" card.
     get viewer() { return S.info.viewer ?? null; },
+    // The sign-in door in front of this Studio (its info carries a Sign out): it serves the sign-in routes, so People invites in place and
+    // lists who can open it. Core on its own has none (local only). access: the viewer's role at the door ("owner", "collaborator", ...).
+    get behindDoor() { return !!S.info.signOut; },
+    // A door of the host's own (info.door: Core configured with a door's server hooks): it decides who is admitted, but serves none of
+    // the sign-in door's routes, so People neither lists nor invites through it; it only never says "anyone can open it".
+    get ownDoor() { return !!S.info.door; },
+    get access() { return typeof S.info.access === "string" ? S.info.access : ""; },
     // The chosen person's id (the You menu; null until one is chosen). Anything kept per person keys on this, never on the owner's name.
     get person() { return S.info.person?.id ?? null; },
     get lead() { return S.info.lead; },
-    // The team's saved time zone (studio-ui.json owner.timeZone): its daily schedule follows it. null when none was saved.
+    // The team's saved time zone (studio-ui.json owner.timeZone, else the one a browser recorded): its daily schedule follows it. null when none.
     get teamZone() { return typeof S.info.teamZone === "string" ? S.info.teamZone : null; },
     get workspace() { return workspaceName(); },
     // The workspace as configured (a name or a folder path): the stable key for what this browser keeps per workspace (pins, drafts, open
@@ -361,15 +370,39 @@ const onInfo = (/** @type {any} */ next) => {
 };
 const upd = updateWatch({ readInfo: () => api("/api/studio/info"), visible: () => document.visibilityState !== "hidden", onInfo });
 onReach((status) => upd.noteAnswer(status));
+// A turn-on restarting Studio (Apps' Turn on, or an agent's rig ui enable-app): Core says so on its event stream a moment before Studio
+// stops, heard here on the page's one live client, so the band says "Studio is restarting to add <app>" rather than "isn't answering".
+// Back, once Apps lists it, the band offers it ("<app> is on." Open), until it's opened or dismissed; a page already on it never shows that.
+const turnOn = { turning: /** @type {{ id: string, name: string, at: number } | null} */ (null), added: /** @type {{ id: string, name: string } | null} */ (null),
+  expires: /** @type {any} */ (null) };
+const onAppPage = (/** @type {string} */ id) => location.pathname === `/apps/${encodeURIComponent(id)}`;
+liveClient(window)?.listen((m) => {
+  for (const e of m.events ?? []) {
+    const t = turningOf(e); if (!t) continue;
+    turnOn.turning = { ...t, at: Date.now() }; turnOn.added = null;
+    // While Studio stays away the watcher says nothing more, so the band redraws itself when the restart's words go stale (bandOf's
+    // TURNING_FRESH_MS), one timer for the turn-on now tracked.
+    clearTimeout(turnOn.expires); turnOn.expires = setTimeout(drawUpdate, TURNING_FRESH_MS);
+    upd.expectAway(); drawUpdate();
+  }
+});
 // "updated" promises typed words only when the version a Reload goes to says it puts them back (upd.carries); "away" never offers Reload.
-const updatedWords = () => (upd.carries ? UPDATE_WORDS.updated : UPDATE_WORDS.updatedNoCarry);
-const updateBand = () => (upd.state === "ok" ? "" : `<div class="or-notice ${upd.state === "updated" ? "accent" : "warn"} band upd" role="status"><p>${esc(upd.state === "updated" ? updatedWords() : UPDATE_WORDS.away)}</p>${upd.state === "updated" ? `<button class="or-btn small" type="button" data-update-reload>${esc(UPDATE_WORDS.reload)}</button>` : ""}</div>`);
+const updateBand = () => { const b = bandOf({ state: upd.state, carries: upd.carries, turning: turnOn.turning, added: turnOn.added, now: Date.now() }); return !b ? ""
+  : `<div class="or-notice ${b.tone} band upd" role="status"><p>${esc(b.text)}</p>${b.reload ? `<button class="or-btn small" type="button" data-update-reload>${esc(UPDATE_WORDS.reload)}</button>` : ""}${
+    b.open ? `<a class="or-btn small" href="/apps/${encodeURIComponent(b.open.id)}" data-turned-open>${esc(TURN_ON_WORDS.open(b.open.name))}</a><button class="or-btn small ghost" type="button" data-turned-dismiss>${esc(TURN_ON_WORDS.dismiss)}</button>` : ""}</div>`; };
 function drawUpdate() {
   const sh = app.querySelector(":scope > openrig-shell"); if (!sh) return;
   sh.querySelector(":scope > .upd")?.remove();
-  if (upd.state !== "ok") sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", updateBand());
+  const band = updateBand(); if (band) sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", band);
 }
-upd.events.addEventListener("change", drawUpdate);
+upd.events.addEventListener("change", () => {
+  // Back after a turn-on's restart: offered only once Apps lists it (a turn-on that failed offers nothing; the Apps row or the agent says
+  // why). Not listed yet, Apps is asked again a few times (watchAdded); still not, the restart's words stay for the next time it's away.
+  const t = turnOn.turning;
+  if (upd.state === "ok" && t) void watchAdded({ t, current: (x) => turnOn.turning === x && upd.state === "ok", list: () => api("/api/studio/apps"),
+    done: (x) => { turnOn.turning = null; turnOn.added = onAppPage(x.id) ? null : { id: x.id, name: x.name }; drawUpdate(); } });
+  drawUpdate();
+});
 installWip();
 
 // The sidebar column (column.mjs): the person's collapse choice (S.col) and the route's own "no sidebar" (S.sideless, ctx.sideless).
@@ -380,6 +413,10 @@ export async function render({ soft = false } = {}) {
   // A place this Studio doesn't show isn't reachable by its URL either: it opens Home instead.
   if (!shownPlaces().includes(place)) { history.replaceState(null, "", landing()); return render(); }
   S.ctrl?.abort(); S.ctrl = new AbortController(); const signal = S.ctrl.signal;
+  // The turn-on band's app opened by any route (Apps opens it itself after its own Turn on): its offer is done.
+  if (turnOn.added && onAppPage(turnOn.added.id)) { turnOn.added = null; drawUpdate(); }
+  // A turn-on's restart isn't over because a page asked for the app's URL (an answer from before the restart is ok too): it ends only once
+  // Apps lists the app (watchAdded's done), which then skips the offer for a page already on it.
   const t0 = performance.now();
   // A redraw keeps where the person was scrolled.
   const scrolls = soft ? [...app.querySelectorAll(".vmain, .vside")].map((el) => el.scrollTop) : null;
@@ -480,6 +517,8 @@ document.addEventListener("click", (e) => {
     });
     return;
   }
+  // The turn-on band's Open (a link, followed below) and Dismiss: either way it's done.
+  if (t.dataset.turnedOpen !== undefined || t.dataset.turnedDismiss !== undefined) { turnOn.added = null; drawUpdate(); if (t.dataset.turnedDismiss !== undefined) return; }
   if (t.dataset.sidebar) { toggleSidebar(t); return; }
   if (t.id === "vx") { go(withPeek(null), { replace: true }); return; }
   if (t.dataset.peopleRetry) { loadPeople(); drawYouMenu(); return; }
@@ -517,6 +556,14 @@ addEventListener("pagehide", saveScroll);
 // Who and where: the host's own answer (workspace name, the lead, the resolved person). Missing: neutral words, never invented.
 S.info = await api("/api/studio/info").then((r) => (r.ok === false ? S.info : r)).catch(() => S.info); drawExposed();
 upd.start(S.info);   // the version this page's code came with
+// A Studio that knows no owner's zone yet (its config names none) takes this browser's, once: its Press then follows the person's day.
+let ownerZoneReady = false;
+await reportOwnerZone(S.info, { post: api, onZone: (timeZone) => {
+  S.info.teamZone = timeZone; delete S.info.ownerZoneKnown;
+  cache.reset();   // no Press answer from before the write stands in for the owner's new day
+  if (ownerZoneReady && parse().place.id === "home" && !S.touched && !S.live && !busyTyping(app.querySelector(".vmain"), document.activeElement)) render({ soft: true }).catch(() => {});
+} }).catch(() => {});
+ownerZoneReady = true;
 // Studio opens on Home. /?s=<app> is the SDK project-app server's return from its sign-in round trip: Apps,
 // with that app open.
 if (location.pathname === "/") {
