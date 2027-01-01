@@ -221,8 +221,12 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       // Only a check that answers on or off decides; one with no answer (or "unknown") leaves it unknown, so the box stays open (fail open).
       if (t && (t.typing === "on" || t.typing === "off")) canSend = t.typing === "on";
       if (typeof t?.typedAs === "string") typedAs = t.typedAs;
-      // box-chat's code passes on (a read too slow for the link has its own words on the page).
-      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine), ...(typeof c?.error === "string" ? { error: c.error } : {}) };
+      // A read that never reached this Studio (status 0: a restart to add an app) or that a gateway answered for (unreached) says so, as a
+      // local agent's does, so the Conversation's line stays blank under the shell's band (readLine). box-chat's code passes on (a read too
+      // slow for the link has its own words on the page). Any other failure keeps its words only.
+      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine),
+        ...(c?.status === 0 || c?.unreached === true ? { status: c.status, unreached: c.unreached === true } : {}),
+        ...(typeof c?.error === "string" ? { error: c.error } : {}) };
       // The seat stopped or started while the tab is open: the page reads its state again (its chip and About).
       const now = c.none === true ? "none" : "live";
       if (session !== null && session !== now) onSession?.();

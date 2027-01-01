@@ -178,6 +178,12 @@ describe("Claude provider interruptions (#99)", () => {
       ["2025-03-09T06:00:00.000Z", "resets 2:30am (America/New_York)", null], // 2:30 never happens that night
       ["2025-03-09T06:00:00.000Z", "resets 3:30am (America/New_York)", "2025-03-09T07:30:00.000Z"],
       ["2025-11-02T05:00:00.000Z", "resets 3am (America/New_York)", "2025-11-02T08:00:00.000Z"],
+      // Claude names the year too (#99, seen natively on 30 Dec 2026): the stated year is the one read, never another.
+      ["2026-12-31T00:23:47.000Z", "You've hit your weekly limit · resets Jan 4, 2027, 9am (UTC)", "2027-01-04T09:00:00.000Z"],
+      ["2026-12-30T12:00:00.000Z", "resets Dec 31, 2026, 4pm (UTC)", "2026-12-31T16:00:00.000Z"],
+      ["2026-12-31T00:23:47.000Z", "resets Jan 4, 2026, 9am (UTC)", null], // a stated year already past: no reset
+      ["2026-12-31T00:23:47.000Z", "resets Jan 4, 2029, 9am (UTC)", null], // more than a week away
+      ["2027-02-27T12:00:00.000Z", "resets Feb 29, 2027, 4pm (UTC)", null], // 2027 has no Feb 29
     ])("at %s reads %j as %j", (now, text, expected) => {
       expect(relay.claudeLimitResetAt(text, new Date(now))).toBe(expected);
     });
@@ -479,6 +485,55 @@ describe("Claude provider interruptions (#99)", () => {
       report({ hook_event_name: "StopFailure", error });
       expect(latest()).toMatchObject({ state: "unknown", reason, rawEvent: "StopFailure", rawSubtype: error, evidence: error, stale: false });
       expect(await events()).toEqual([]);
+    });
+
+    // A sign-in or billing failure after an earlier usage limit, with no turn between, is the seat's current state: the
+    // oracle still holds the limit (its reset is beside it), but waiting for that reset won't fix a sign-in or a bill. The
+    // row keeps the failure's typed reason and its attention, live and when a restarted daemon reads the same records.
+    it.each([
+      ["authentication_failed", "provider_auth_error"],
+      ["billing_error", "provider_billing_error"],
+    ])("a %s after a usage limit keeps %s and its attention under the held limit, before and after a restart", async (error, reason) => {
+      reportLimit();
+      const limitAt = new Date().toISOString();
+      vi.setSystemTime(Date.parse(T0) + 60_000);
+      report({ hook_event_name: "StopFailure", error });
+      vi.setSystemTime(Date.parse(T0) + 61_000);
+      const held = { rung: "lifecycle-hooks", observedAt: limitAt, resetsAt: "2025-01-02T08:00:00.000Z" };
+      const oracle = { getSeatActivity: () => null, getSeatStateBySession: () => ({ activity: "unknown", needsInput: { count: 0, reason: null },
+        decidedBy: "lifecycle-hooks", seq: 2, lastSwap: null, usageLimit: held }) };
+      const read = async (activityStore: AgentActivityStore) => {
+        const [withActivity] = await attachAgentActivity([{ ...seat }] as Parameters<typeof attachAgentActivity>[0],
+          { tmuxAdapter: { capturePaneContent: async () => null } as never, activityStore, now: new Date() });
+        const [entry] = attachTerminalActivityAndWork([withActivity!], { db, seatActivity: oracle as never, agentActivity: activityStore, now: new Date() });
+        return entry!;
+      };
+      for (const activityStore of [store, new AgentActivityStore({ db, eventBus: new EventBus(db),
+        resolveOccupantGeneration: () => liveGeneration, isRegisteredOccupantGeneration: (_n, g) => g === GENERATION })]) {
+        const entry = await read(activityStore);
+        expect(entry.agentActivity).toMatchObject({ state: "unknown", reason, rawSubtype: error });
+        expect(entry.needsAttention).toBe(true);
+        expect(entry.activityState!.usageLimit).toMatchObject({ observedAt: limitAt, resetsAt: held.resetsAt });
+      }
+    });
+
+    // The same failure, then Claude's limit menu captured after it: the row's served reading is the menu (a selection prompt
+    // read from the pane), and the oracle counts no question. The failure is still the seat's state: the row and the rig
+    // total read it from the store, never from the menu reading. A question the oracle counts keeps the pane's reading.
+    it.each([[false], [true]])("a sign-in failure after the limit, with the limit's menu captured after it (oracle counts a question: %s)", async (questionCounted) => {
+      reportLimit();
+      const limitAt = new Date().toISOString();
+      vi.setSystemTime(Date.parse(T0) + 60_000);
+      report({ hook_event_name: "StopFailure", error: "authentication_failed" });
+      vi.setSystemTime(Date.parse(T0) + 61_000);
+      const held = { rung: "lifecycle-hooks", observedAt: limitAt, resetsAt: "2025-01-02T08:00:00.000Z" };
+      const oracle = { getSeatActivity: () => null, getSeatStateBySession: () => ({ activity: "unknown",
+        needsInput: { count: questionCounted ? 1 : 0, reason: questionCounted ? "permission_prompt" : null },
+        decidedBy: "lifecycle-hooks", seq: 2, lastSwap: null, usageLimit: held }) };
+      const menu = { state: "needs_input", reason: "selection_prompt", evidenceSource: "pane_heuristic", sampledAt: new Date().toISOString(), evidence: "❯ 1. Stop and wait for limit to reset" };
+      const [entry] = attachTerminalActivityAndWork([{ ...seat, agentActivity: menu } as never], { db, seatActivity: oracle as never, agentActivity: store, now: new Date() });
+      expect(entry!.agentActivity).toMatchObject(questionCounted ? { state: "needs_input", reason: "selection_prompt" } : { reason: "provider_auth_error" });
+      expect(entry!.needsAttention).toBe(true);
     });
 
     it("keeps rate_limit the usage limit, and another runtime's claim on the seat unmapped", () => {

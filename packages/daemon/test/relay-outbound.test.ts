@@ -649,6 +649,7 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     const bridge = recordingBridgeFixture({ failFirstHttp: true, commitBeforeDropOnFirst: true });
     const receipts: RelayAcceptedReceiptInfo[] = [];
     const failures: Array<{ failureClass: string; detail: string }> = [];
+    const logs: string[] = [];
 
     let mutableRevision = "dr1-initial-rev-001";
     const reg = {
@@ -685,6 +686,7 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
       onAccepted: (info) => {
         receipts.push(info);
       },
+      log: (line) => logs.push(line),
       onTransportFailed: (_p, failureClass, detail) => {
         failures.push({ failureClass, detail });
       },
@@ -770,6 +772,9 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
     expect(delivered.load().has("dec-replay-1")).toBe(true);
     expect(outboundSeen.load().has("q-replay-1:1")).toBe(true);
     expect(new DispatchBuffer(home).pending()).toHaveLength(0);
+    // The log says what a 2xx is: the bridge took custody. Failure: "relay delivered", which claims arrival.
+    expect(logs).toContain(`relay handed dec-replay-1 (qitem q-replay-1) to the bridge for "wa-main", which accepted it (custody, not arrival)`);
+    expect(logs.filter((line) => line.startsWith("relay delivered"))).toEqual([]);
 
     // Verify no secrets or plaintext body/answers in SeenStore metadata files
     for (const content of fsx.files.values()) {
