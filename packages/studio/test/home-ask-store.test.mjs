@@ -1,0 +1,22 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { placeStore } from "../web/shell/place-store.mjs";
+import { kept, setConversationDraft, takeArrival } from "../web/places/agents/index.mjs";
+const storage = () => { const m = new Map(); return { getItem: k => m.get(k) ?? null, setItem: (k,v) => m.set(k,v), removeItem: k => m.delete(k) }; };
+for (const blocked of [false, true]) test(`Home Ask crosses real place stores with localStorage ${blocked ? "blocked" : "working"}`, t => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "localStorage"), local = storage(), session = storage();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, get() { if (blocked) throw Error("storage blocked"); return local; } });
+  t.after(() => { if (prior) Object.defineProperty(globalThis, "localStorage", prior); else delete globalThis.localStorage; });
+  const ctx = (place, workspaceKey = "/team/a") => ({ workspaceKey, workspace: "Team", store: placeStore(place, () => session) });
+  const home = ctx("home"), agents = ctx("agents"), other = ctx("agents", "/team/b"), id = "advisor@kernel", key = "draft:" + JSON.stringify([id, ""]);
+  assert.equal(setConversationDraft(home, id, "Plan the weekend", { send: true }), true);
+  assert.equal(kept(agents).get(key, ""), "Plan the weekend");
+  assert.equal(kept(other).get(key, ""), "", "equal shown names never share another workspace's words");
+  assert.equal(takeArrival(other, id), null);
+  assert.deepEqual(takeArrival(agents, id), { kept: false, send: true, words: "Plan the weekend" });
+  assert.equal(takeArrival(ctx("agents"), id), null, "a new context cannot repeat the arrival");
+  kept(agents).set(key, "My own draft");
+  assert.equal(setConversationDraft(home, id, "Replace it", { send: true }), false);
+  assert.equal(kept(agents).get(key, ""), "My own draft");
+  assert.deepEqual(takeArrival(agents, id), { kept: true, send: false });
+});

@@ -16,7 +16,7 @@ import { currentClaudeResumePicker, looksLikeCodexHookReviewPrompt } from "./nat
 import stringWidth from "string-width";
 import { CODEX_LIVE_WORKING_FRAME_PATTERN, CODEX_TURN_STATUS_PATTERN } from "./codex-pane-patterns.js";
 import { createHash, randomUUID } from "node:crypto";
-import { CLAUDE_CLEAR_HINT, CLAUDE_NOT_STATUS_LINE_ROW, CLAUDE_REMOTE_CONTROL_ROWS, CLAUDE_STATUS_DECORATIONS, CLAUDE_STATUS_WARNINGS, COLLAPSED_PASTE, composerRegion, isComposerFooter, isClaudePasteHint, inspectStartupStagedText, QUEUED_PLACEHOLDER, startupLonePasteLabel, startupNoInputLine, startupOwnCollapsedPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, type StartupSubmissionEvidence } from "./startup-submission-evidence.js";
+import { CLAUDE_CLEAR_HINT, CLAUDE_NOT_STATUS_LINE_ROW, CLAUDE_REMOTE_CONTROL_ROWS, CLAUDE_STATUS_DECORATIONS, CLAUDE_STATUS_WARNINGS, CLAUDE_TRY_SUGGESTION, COLLAPSED_PASTE, composerRegion, isComposerFooter, isClaudePasteHint, inspectStartupStagedText, QUEUED_PLACEHOLDER, startupLonePasteLabel, startupNoInputLine, startupOwnCollapsedPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, type StartupSubmissionEvidence } from "./startup-submission-evidence.js";
 import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch.js";
 import {
   composerContainsOwnedText,
@@ -1302,6 +1302,40 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   };
 }
 
+/** The daemon's read of whether a permission prompt is on a seat's screen; null when the pane can't establish it. */
+export function makeLivePermissionPromptReader(deps: {
+  tmuxAdapter: TmuxAdapter;
+  /** Claude is read only while its seat is bound to a tmux pane. */
+  claudeInTmux: (sessionName: string) => boolean;
+  /** The seat's tmux binding. A Codex screen is read only in its pane, never in whichever window is current. */
+  binding: (sessionName: string) => { tmuxSession: string | null; tmuxPane: string | null } | null;
+  /** The transport once it's built, for enlarging a Codex pane too small to read. */
+  transport: () => Pick<SessionTransport, "readEnlarged"> | undefined;
+}): (sessionName: string, runtime: string, opts?: { enlarge: boolean }) => Promise<boolean | null> {
+  return async (sessionName, runtime, opts) => {
+    if (runtime === "claude-code" && !deps.claudeInTmux(sessionName)) return null;
+    const binding = runtime === "codex" ? deps.binding(sessionName) : null;
+    // A handed-over node's binding names its new session while the old name can still be polled.
+    const pane = binding?.tmuxSession === sessionName ? binding.tmuxPane : null;
+    if (runtime === "codex") {
+      // A pane id kept across a tmux server restart can belong to another session now.
+      const panes = pane ? await listNamedSessionPanes(deps.tmuxAdapter, sessionName, true).catch(() => []) : [];
+      if (!panes.some((candidate) => candidate.id === pane)) return null;
+    }
+    const probe = () => probeSessionActivity({ sessionName, runtime, attachmentType: "tmux", tmuxAdapter: deps.tmuxAdapter,
+      visibleScreenOnly: runtime === "claude-code", ...(pane ? { binding: { nodeId: null, occupant: null, pane } } : {}) });
+    let activity = await probe();
+    const transport = deps.transport();
+    if (activity.state === "unknown" && runtime === "codex" && opts?.enlarge && transport) {
+      activity = await transport.readEnlarged(pane!, probe);
+    }
+    if (activity.state === "unknown") return null;
+    if (runtime === "claude-code" && activity.state === "needs_input"
+        && !["permission_prompt", "selection_prompt"].includes(activity.reason)) return null;
+    return activity.state === "needs_input" && ["permission_prompt", "selection_prompt", "hook_trust_gate"].includes(activity.reason);
+  };
+}
+
 export async function probeSessionActivity(input: {
   sessionName: string | null;
   runtime: string | null;
@@ -2119,10 +2153,6 @@ function claudeTurnRunning(pane: string): boolean {
   return findClaudeComposer(pane, { timerlessStatusIsLive: true })?.liveStatus != null;
 }
 
-// Claude's faint `Try "…"` suggestion in an empty box. The capture is unstyled, so it is read as other text and
-// never as the sent text, even when the text is the suggestion itself.
-const CLAUDE_TRY_SUGGESTION = /^Try"[^"]*"$/;
-
 // Codex 0.160 lists messages waiting for a running turn above its input box under one of these headers, with
 // `↳ <text>` rows (tui/src/bottom_pane/pending_input_preview.rs). Like Claude's queued label, such a row is generic:
 // it says a message waits, not which one.
@@ -2453,6 +2483,9 @@ export interface SendOpts {
    *  id) with the admission it was queued with, taken back from the bridge under the seat's lease. Never accepted from the
    *  public transport route. */
   hookBridgeFallback?: { nodeId: string; reason: string; admission: AdmissionInput | null;
+    /** A plain message: not a queue wake (its ladder sends it again) nor a watchdog duty (its own receipt retries it). Its
+     *  sender already has the bridge's receipt, so one that wrote nothing is kept to be delivered once. */
+    plain?: boolean;
     /** Told the attempt's result while the seat's lease is still held: the fallback puts its row back there, so nothing
      *  queued behind it is claimed first. */
     whileLeased?: (result: SendResult) => void };
@@ -3851,17 +3884,17 @@ export class SessionTransport {
         // bridge already tries (its next turn boundary, or a later typed-fallback sweep), each typing nothing while the
         // prompt holds; the seat's loop stops at it (below), so nothing behind it overtakes it.
         let keptForBridge = false;
+        const plain = !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX);
         const keepForBridge = (attempt: SendResult) => {
           const why = attempt.reason === "tmux_unavailable" ? "the seat's tmux server didn't answer, so nothing was typed"
             : attempt.reason === "target_needs_input" ? "the seat is at a prompt or dialog, so nothing was typed" : null;
-          if (why && attempt.sent === false && attempt.inputPhase === "not_reached"
-            && !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)) {
+          if (why && attempt.sent === false && attempt.inputPhase === "not_reached" && plain) {
             keptForBridge = bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)
               || bridge.requeue(nodeId, entry.destinationSession, row, why);
           }
         };
         const result = await this.send(entry.destinationSession, entry.body, { committedOutboxIds: [outboxId],
-          hookBridgeFallback: { nodeId, reason, admission: row.admission, whileLeased: keepForBridge }, actorSession: entry.senderSession,
+          hookBridgeFallback: { nodeId, reason, admission: row.admission, plain, whileLeased: keepForBridge }, actorSession: entry.senderSession,
           wake: { decider: "hook-bridge-fallback", kind: "message", subject: outboxId, evidenceKey: "fallback" },
           ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
           ...(admitted ? { retryAdmission: () => admitted(entry.destinationSession) } : {}) });
@@ -6189,6 +6222,17 @@ export class SessionTransport {
     ) {
       return hookActivity;
     }
+    // A screen read takes time, and enlarging takes seconds: a request recorded meanwhile isn't on what was read.
+    // Every return after a read asks the store again, so an older report never lets a send past that request.
+    const latestHook = () => this.agentActivityStore?.getLatestForNode({
+      sessionName: input.sessionName,
+      now: this.now(),
+      order: input.runtime === "claude-code" ? "source" : "arrival",
+    });
+    const requestSince = (latest: ReturnType<typeof latestHook>): AgentActivity | null =>
+      latest && latest.eventSeq !== hookActivity?.eventSeq
+        && (latestHookPermissionPending(latest, input.runtime) || latestHookWaitsOnPerson(latest, input.runtime))
+        ? { ...latest, state: "needs_input" } : null;
     // Use the fresh runtime-hook as the authoritative signal ONLY within the tight send-readiness
     // window. Beyond it (but still inside the looser display freshness) the hook is too old to prove
     // "safe to send now" — fall through to the real-time capture-pane probe (also Codex's sole guard).
@@ -6262,7 +6306,7 @@ export class SessionTransport {
           });
           if (paneVeto.state === "needs_input" && (paneVeto.reason === "selection_prompt" || paneVeto.reason === "permission_prompt")) return paneVeto;
         }
-        return hookActivity;
+        return requestSince(latestHook()) ?? hookActivity;
       }
       // OPR.0.4.3.28 Part A — a stale-but-latest `idle` hook (older than the 15s
       // send window but still within the 5-min store window, so stale!==true) is
@@ -6293,7 +6337,7 @@ export class SessionTransport {
         if (paneVeto.state === "needs_input") {
           return paneVeto;
         }
-        return hookActivity;
+        return requestSince(latestHook()) ?? hookActivity;
       }
     }
 
@@ -6313,9 +6357,29 @@ export class SessionTransport {
       postCompactTurnBoundary: input.postCompactTurnBoundary === true,
     });
     // Managed compaction must read a tiled Claude pane at the same size as a readable capture.
-    const probe = input.readinessFromPaneOnly && input.runtime === "claude-code"
-      ? (await this.readAtReadableSize(input.sessionName, { width: 120, height: 40 }, { remainingMs: CAPTURE_READABLE_BUDGET_MS }, readPane)).value
-      : await readPane();
+    let enlarged = input.readinessFromPaneOnly === true && input.runtime === "claude-code";
+    // Enlarge the window holding the pane that is read; the session may be showing another one.
+    const enlargeTarget = binding?.pane ?? input.sessionName;
+    let probe = enlarged ? await this.readEnlarged(enlargeTarget, readPane) : await readPane();
+    // A Codex permission hook fires whether or not a person is asked, and a pane tiled to a few rows reads unknown:
+    // read it at a readable size before refusing on that hook.
+    if (probe.state === "unknown" && input.runtime === "codex"
+        && (permissionPending || (hookActivity && latestHookWaitsOnPerson(hookActivity, input.runtime)))) {
+      probe = await this.readEnlarged(enlargeTarget, readPane);
+      enlarged = true;
+    }
+    const latest = latestHook();
+    const arrived = requestSince(latest);
+    if (arrived) return arrived;
+    if (enlarged) {
+      // Nor is a turn that started meanwhile. It lifts no hold: a prompt on screen, or a request the screen can't settle.
+      const held = probe.state === "needs_input" || (probe.state === "unknown"
+        && (permissionPending || (hookActivity != null && latestHookWaitsOnPerson(hookActivity, input.runtime))));
+      if (!held && latest && latest.eventSeq !== hookActivity?.eventSeq && latest.evidenceSource === "runtime_hook"
+          && latest.stale !== true && latest.state === "running" && this.hookFreshForSend(latest, this.now())) {
+        return latest;
+      }
+    }
     // A Codex empty-composer placeholder is also on screen while Codex streams with its status
     // row hidden, so a placeholder-only idle verdict must not override a display-fresh (<5min)
     // running/needs_input hook such as UserPromptSubmit: keep it until it ages out. An `unknown`
@@ -6597,6 +6661,13 @@ export class SessionTransport {
     return value.ok ? { ...value, readable } : value;
   }
 
+  /** `read` with a small seat window briefly enlarged, for a pane reader that got nothing from it. `target` is a session
+   *  (its current window) or a pane id. */
+  async readEnlarged<T>(target: string, read: () => Promise<T>): Promise<T> {
+    return (await this.readAtReadableSize(target, { width: 120, height: 40 },
+      { remainingMs: CAPTURE_READABLE_BUDGET_MS }, read)).value;
+  }
+
   /**
    * Run `read` with the seat's window enlarged to at least `size`, then put the window back: its size, and its own
    * `window-size` exactly. resize-window sets that to manual, which would stop the window's clients (Herdr, attach)
@@ -6617,7 +6688,7 @@ export class SessionTransport {
     try {
       // Spent: no readable setup at all (no queue wait or sizing reads), so a long fan-out still returns in time.
       if (late()) return await asItIs(spent);
-      const window = (await this.tmuxAdapter.readWindow(sessionName, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.id;
+      const window = (await this.tmuxAdapter.readWindow?.(sessionName, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.id;
       if (!window) return await asItIs("the window's sizing couldn't be read, so it couldn't be given back");
       const pin = await withWindowPin(window, async () => {
         const sizing = await readPinSizing(this.tmuxAdapter, window);
@@ -6692,7 +6763,9 @@ export class SessionTransport {
     let last: string | null = null;
     for (let look = 0; look < 12 && this.monotonicNow() + 150 <= deadline; look++) {
       await this.sleep(150);
-      const screen = await captureNamedSessionScreen(this.tmuxAdapter, sessionName).catch(() => null);
+      // A pane id is a target of its own; only a session name takes the exact-name read.
+      const screen = await (/^%\d+$/.test(sessionName) ? this.tmuxAdapter.capturePaneScreen(sessionName)
+        : captureNamedSessionScreen(this.tmuxAdapter, sessionName)).catch(() => null);
       if (screen !== null && screen === last) return;
       last = screen;
     }

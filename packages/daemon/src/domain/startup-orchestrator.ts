@@ -62,6 +62,9 @@ import { launchedRigRecord } from "./seat-rig-cli.js";
 const UNCONFIRMED_STAGED = STARTUP_UNCONFIRMED_REASON.staged;
 const UNCONFIRMED_UNOBSERVABLE = STARTUP_UNCONFIRMED_REASON.unobservable;
 const UNCONFIRMED_UNCLEAR = STARTUP_UNCONFIRMED_REASON.unclear;
+// A lone collapsed label after the terminal was used since OpenRig's paste: it may be a person's paste, so no Enter is pressed.
+const LONE_LABEL_NOT_PROVEN = "Startup submission is unverified: the terminal was used after OpenRig's paste, so the collapsed paste label "
+  + "in the input box may not be OpenRig's, and nothing more was pressed.";
 const UNCONFIRMED_RETRY_REFUSED = STARTUP_UNCONFIRMED_REASON.retryRefused;
 const UNCONFIRMED_NOT_REPORTED = STARTUP_UNCONFIRMED_REASON.notReported;
 /** The most a community harness's launch-time first input folds (UTF-8 bytes). Its launcher gets it as one file, and the
@@ -2220,9 +2223,12 @@ export class StartupOrchestrator {
     }
     const sendOrder = input.sendOrder + 1;
     const tmuxSession = input.binding.tmuxSession!;
+    // A seat started with only its session bound (`rig up` and the kernel's boot) is read by that session. Unread, the paste
+    // went in while Claude was still starting, and Claude could take the Enter into the paste: a label one line longer, unsent.
     const firstPane = input.binding.tmuxPane;
-    if (input.adapter.runtime === "claude-code" && sendOrder === 1 && !input.isRestore && firstPane) {
-      await waitForClaudeInputBox(() => this.tmuxAdapter.capturePaneScreen(firstPane), this.sleep);
+    if (input.adapter.runtime === "claude-code" && sendOrder === 1 && !input.isRestore) {
+      await waitForClaudeInputBox(() => firstPane ? this.tmuxAdapter.capturePaneScreen(firstPane)
+        : this.tmuxAdapter.captureSessionScreen(tmuxSession), this.sleep);
     }
     if (skipPaste?.()) return null;
     const exited = await this.holdForExitedAgent(input);
@@ -2373,7 +2379,8 @@ export class StartupOrchestrator {
         if (evidence?.reason === "unrecognized_composer_boundary" && ownsLoneLabel && sendOrder === 1 && !input.isRestore) {
           const taken = await this.claudeTookPrompt(input, promptSubmit);
           if (taken === true) { input.lastSubmissionConfirmed = true; return null; }
-          if (taken === false) {
+          // Nobody typed since the paste when this started; a person may have since, so that's read again right before the Enter.
+          if (taken === false && await this.nothingTypedSince(tmuxSession, pastedAt)) {
             phase = "guarded_retry";
             const sent = await this.tmuxAdapter.sendKeys(tmuxSession, ["Enter"]);
             diagnostic.retry = sent.ok ? "ok" : "refused_or_failed";
@@ -2386,10 +2393,19 @@ export class StartupOrchestrator {
         UNCONFIRMED_UNCLEAR);
       }
       let retry: Awaited<ReturnType<SessionTransport["send"]>>;
-      let after: string | null;
+      let after: string | null = null;
       let observed: ReturnType<typeof inspectStartupStagedText>;
       let retries = 0;
+      let current: ReturnType<typeof inspectStartupStagedText> = before;
       do {
+        // A lone label is ours only while nobody has typed since our paste. That was read after the first Enter; a person can
+        // type or paste during the looks since, so it's read again right before each Enter. When the terminal was used, a label
+        // that isn't our exact text gets no Enter: nothing is pressed on a paste that may be a person's, and it's reported.
+        const loneStillOurs = ownsLoneLabel && await this.nothingTypedSince(tmuxSession, pastedAt);
+        if (ownsLoneLabel && !loneStillOurs && current !== "staged") {
+          record(after ?? pane);
+          return unverified(LONE_LABEL_NOT_PROVEN, UNCONFIRMED_UNCLEAR);
+        }
         phase = "guarded_retry";
         diagnostic.retry = "threw"; // Replaced when the transport returns normally.
         retry = await this.sessionTransport.send(tmuxSession, "", {
@@ -2398,7 +2414,7 @@ export class StartupOrchestrator {
           expectedStagedText: text,
           submitOnlyCaptureLines: STARTUP_SUBMIT_CAPTURE_LINES,
           requireFullStagedText: true,
-          ...(ownsLoneLabel ? { acceptLonePasteLabel: true } : {}),
+          ...(loneStillOurs ? { acceptLonePasteLabel: true } : {}),
           onStartupMismatch: (evidence) => { diagnostic.observations.push({ ...evidence, phase: "guarded_retry" }); },
         });
         diagnostic.retry = retry.ok ? "ok" : "refused_or_failed";
@@ -2414,6 +2430,7 @@ export class StartupOrchestrator {
           after = resettled.pane;
           observed = resettled.state;
         } else observed = inspectStartupStagedText(after, text, input.adapter.runtime);
+        current = observed;
         // A refused retry is not repeated; only a retry whose Enter went in and was lost again is.
       } while ((observed === "staged" || (observed === "unverified" && loneLabel(after))) && retry.ok && ++retries < STARTUP_SUBMIT_RETRIES);
       if (observed === "staged" || (observed === "unverified" && loneLabel(after))) {

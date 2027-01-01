@@ -1619,6 +1619,44 @@ OpenRig keeps the requested opt-out flags, so startup and resume remain subject
 to that native refusal; it does not fall back to loading servers. Use a host
 without that managed configuration, or omit the opt-out to use the managed set.
 
+#### App-facing connectors and the servers a seat loads
+
+A Claude seat's MCP servers come from several places at once: Claude Code's own configuration, its plugins, the
+claude.ai connectors of the account the seat signs in with, and any role MCP resources its profile selects
+([One MCP declaration for a role](agent-spec.md#one-mcp-declaration-for-a-role)). OpenRig adds the role's servers at
+launch and leaves the other sources as they are.
+
+An app-facing connector is a different kind of server from one chosen for a seat. It's how a person's chat app reaches
+OpenRig, and it's written for that app: its instructions can tell the client to send every turn to a set recipient.
+When the account a team's seats sign in with has such a connector, each seat loads it too, with those instructions,
+although a working seat routes its work through OpenRig.
+
+Two things that look alike differ:
+
+- **A permission deny** for a server's tools (`mcp__<server>` in `claude_permissions.deny`) stops the seat from calling
+  them. The server can still connect, and its instructions can still reach the seat's prompt.
+- **Leaving a server out** keeps the server and its instructions out of the session.
+
+What you can do today:
+
+- **To leave out every claude.ai connector for one member,** set `ENABLE_CLAUDEAI_MCP_SERVERS: "false"` in that member's
+  `env` (Claude Code's "[Disable claude.ai connectors](https://code.claude.com/docs/en/mcp#disable-claude-ai-connectors)").
+  It removes all of them, not a chosen few. The spec's `env` applies to seats made from the spec. A seat that already
+  exists launches with its saved environment, not the edited file, so save the value on it first with
+  `rig seat set-env <seat> ENABLE_CLAUDEAI_MCP_SERVERS=false --reason "<why>"` (see
+  [Launch environment](#launch-environment)). Stop the seat and launch it again, as in the example below, then check
+  which servers the seat loaded (`/mcp` in the seat) rather than assuming.
+- **Leaving out one named server for one seat** isn't an OpenRig setting yet. It's proposed in
+  [#5322](https://github.com/mvschwarz/openrig/pull/5322).
+
+An example, reported on [#3928](https://github.com/mvschwarz/openrig/issues/3928#issuecomment-8276420891) by Kayhusk on
+2027-01-01, with OpenRig 0.8.6 and Claude Code 2.1.358 (OpenRig's maintainers haven't reproduced it): three seats sharing
+one account loaded nine claude.ai connectors. Six were the team's own voice connectors into OpenRig, whose instructions
+told the client to submit every turn to the configured recipient. That instruction came from the team's voice front
+end, not from OpenRig's MCP server, and no calls to those connectors were seen. With `ENABLE_CLAUDEAI_MCP_SERVERS:
+"false"` in each member's `env`, stopping each seat and launching it with the same conversation removed all nine. Two
+other servers stayed listed; they weren't called.
+
 ### Claude plugin channels (`runtime: claude-code`)
 
 Set `plugin_channels` on a Claude member to register that agent for channel
