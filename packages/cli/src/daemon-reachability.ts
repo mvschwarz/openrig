@@ -71,13 +71,14 @@ export function getOfflineHelpPath(): string | undefined {
 /** Whether a command should make its real request: false only when the daemon is confirmed down
  *  (stopped, a stale record, or a refused health probe, meaning nothing is listening, including one under a
  *  pending start, whose `startPending` is set only on a refused probe), when this
- *  machine blocked the health probe, when a live sibling home suggests the request would reach
- *  another home's daemon, or when the daemon that answered is another home's. A daemon that is alive but busy (its health
- *  check slow, failing or reporting a starved loop) gets the request, under its normal timeout. */
+ *  machine blocked the health probe, or when a live sibling home suggests the request would reach
+ *  another home's daemon. A daemon that is alive but busy (its health check slow, failing or
+ *  reporting a starved loop) gets the request, under its normal timeout, and so does another home's daemon that answered at
+ *  this home's address (getDaemonUrl says whose it is). */
 export function daemonMayAnswer(status: DaemonStatus): boolean {
   if (status.state === "stopped" || status.state === "stale") return false;
   if (status.probeErrorCode === "ECONNREFUSED" || status.startPending || status.pidUnseen) return false;
-  if (status.siblingHint || status.otherHome || isBlockedConnectionCode(status.probeErrorCode)) return false;
+  if (status.siblingHint || isBlockedConnectionCode(status.probeErrorCode)) return false;
   return true;
 }
 

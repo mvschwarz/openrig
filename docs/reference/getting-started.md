@@ -1623,8 +1623,6 @@ For anything that watches the daemon, and for a script that starts it with
   JSON (such as `rig archive --json`), print the same shape with outcome
   `not_delivered`:
   - `daemon_not_running`: stopped, or its record is stale;
-  - `daemon_other_home`: this home has no daemon record, and the daemon at its
-    address belongs to another OpenRig home on this machine;
   - `daemon_starting`: a start is in progress and nothing listens yet;
   - `daemon_connection_blocked`: this machine blocked the health check;
   - `daemon_unreachable`: no connection.
@@ -2066,13 +2064,15 @@ or VPS.
 Two homes on one machine also need two daemon ports. A home with no daemon record
 (no `daemon.json`, and no `OPENRIG_URL`) checks whose daemon answers at its
 `daemon.port`, comparing the host id that daemon reports with the one in this home's
-database. Its commands use that daemon only when it's this home's. Another home's
-daemon there isn't used: commands stop with the code `daemon_other_home`, say whose it
-is (naming the home beside this one that records it, when there is one), and say how to
-go on: set `OPENRIG_HOME` to that home to work in it, or give this home its own port
-with `rig config set daemon.port <port>` and run `rig daemon start`. When whose daemon
-it is can't be told (it reports no host id, or this home has no database yet), commands
-use it as before, and the first one to use it warns that OpenRig couldn't tell.
+database. Its commands use whatever daemon answers there. When it's another home's, the
+first command to use it warns whose it is (naming the home beside this one that records
+it, when there is one) and how to go on: set `OPENRIG_HOME` to that home to work in it,
+or give this home its own port with `rig config set daemon.port <port>` and run
+`rig daemon start`. `rig daemon status` and `rig status` say the same, and
+`rig status --json` reports `state: "unverified"` with the other home under
+`daemon.otherHome`. When whose daemon it is can't be told (it reports no host id, or
+this home has no database yet), the first command to use it warns that OpenRig
+couldn't tell.
 
 ## Daemon start wait
 

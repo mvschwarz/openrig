@@ -223,7 +223,10 @@ export class SystemPreflight {
           : {
             name: "port_available",
             ok: false,
-            error: `Port ${effectivePort} is already in use on ${effectiveHost}.`,
+            // A daemon this home has no record of, shown to be another home's, is named as whose it is.
+            error: `Port ${effectivePort} is already in use on ${effectiveHost}${status.otherHome && status.port === effectivePort
+              ? `, by another OpenRig home's daemon (${status.otherHome.pid !== undefined ? `pid ${status.otherHome.pid}, ` : ""}`
+                + `${status.otherHome.home ?? "a home this one doesn't know"})` : ""}.`,
             reason: "The daemon cannot bind to a port that is already occupied.",
             fix: `Run rig config set daemon.port ${effectivePort + 1} and retry, or find the existing process with ${process.platform === "win32" ? `Get-NetTCPConnection -LocalPort ${effectivePort} -State Listen | Select-Object OwningProcess` : `lsof -nP -iTCP:${effectivePort} -sTCP:LISTEN`}.`,
           });

@@ -208,8 +208,9 @@ export interface DaemonStatus {
    *  home (or a HOME-MOVED marker) exists — callers name BOTH paths, never assert down. */
   siblingHint?: { resolvedHome: string; siblingHome: string; /** an explicit HOME-MOVED marker, not just a live adjacent home */ moved?: true };
   /** This home has no daemon record, and the daemon answering at its configured address is another home's: its /healthz
-   *  host id differs from this home's own (the comparison DaemonClient.localInstanceId makes). Commands don't use it.
-   *  `home` is a home beside this one whose daemon.json names the PID that answered, when there is one. */
+   *  host id differs from this home's own (the comparison DaemonClient.localInstanceId makes). Commands still use it, and
+   *  the first to do so says whose it is. `home` is a home beside this one whose daemon.json names the PID that answered,
+   *  when there is one. */
   otherHome?: { resolvedHome: string; hostId: string; ownHostId: string; pid?: number; home?: string };
   /** This home has no daemon record, and whose daemon answers at its configured address couldn't be checked: it reported
    *  no host id ("daemon"), or this home's own couldn't be read ("home"). It's used as before, with a warning. */
@@ -269,15 +270,17 @@ function isPlainHttpOrigin(url: string): boolean {
   }
 }
 
-let ownerUnreadSaid = false;
+let daemonOwnerSaid = false;
 
 /** Build the daemon HTTP URL from status. Uses persisted host or defaults to 127.0.0.1. A command reaches the daemon at
- *  this URL, so a daemon whose home couldn't be checked (status.ownerUnread) is said here: once per process, on stderr. */
+ *  this URL, so a daemon this home has no record of is said here when it's another home's (status.otherHome) or whose it
+ *  is couldn't be checked (status.ownerUnread): once per process, on stderr. The command goes on either way. */
 export function getDaemonUrl(status: DaemonStatus): string {
   if (status.origin) return status.origin;
-  if (status.ownerUnread && !ownerUnreadSaid) {
-    ownerUnreadSaid = true;
-    console.error(`Warning: ${ownerUnreadWords(status)}`);
+  if ((status.otherHome || status.ownerUnread) && !daemonOwnerSaid) {
+    daemonOwnerSaid = true;
+    const whose = status.otherHome ? statusGuardMessage(status) : undefined;
+    console.error(`Warning: ${whose ? `${whose.fact} ${whose.consequence} ${whose.action}` : ownerUnreadWords(status)}`);
   }
   return `http://${formatDaemonHostForUrl(status.host ?? DEFAULT_HOST)}:${status.port}`;
 }
@@ -343,13 +346,14 @@ export function statusGuardMessage(status: DaemonStatus): DaemonNotRunningError 
   if (status.state === "stopped" || status.state === "stale") {
     return daemonNotRunningError();
   }
-  // Another home's daemon holds this home's address, and this home has no record of its own: nothing is sent to it.
+  // Another home's daemon holds this home's address, and this home has no record of its own. Only rig daemon status and
+  // rig status say it this way, and the first command to use that daemon warns with it: commands still use it.
   if (status.otherHome) {
     const other = status.otherHome;
     return {
       fact: `The daemon at ${daemonAddress(status)}${other.pid !== undefined ? ` (pid ${other.pid})` : ""} belongs to another OpenRig home`
         + `${other.home ? `, ${other.home}` : ""}, not this one (${other.resolvedHome}).`,
-      consequence: `Its identity is ${other.hostId} and this home's is ${other.ownHostId}, and this home has no daemon record. Nothing was sent to it.`,
+      consequence: `Its identity is ${other.hostId} and this home's is ${other.ownHostId}, and this home has no daemon record. Commands from this home use it.`,
       action: `To work in that home, ${other.home ? `set OPENRIG_HOME=${other.home}` : "set OPENRIG_HOME to its folder"}. `
         + `To run this home's own daemon beside it on another port: ${ownPortStep(status.port)}.`,
     };
@@ -404,9 +408,8 @@ export function daemonStatusGuard(status: DaemonStatus, opts?: { json?: boolean;
 
 /** #4101: the guard's stable code for a `--json` caller, one per case of {@link statusGuardMessage}. The guard stops
  *  before the command makes its request, so its outcome is always `not_delivered`. */
-export function statusGuardCode(status: DaemonStatus): "daemon_not_running" | "daemon_other_home" | "daemon_connection_blocked" | "daemon_starting" | "daemon_unreachable" {
+export function statusGuardCode(status: DaemonStatus): "daemon_not_running" | "daemon_connection_blocked" | "daemon_starting" | "daemon_unreachable" {
   if (status.state === "stopped" || status.state === "stale") return "daemon_not_running";
-  if (status.otherHome) return "daemon_other_home";
   if (isBlockedConnectionCode(status.probeErrorCode)) return "daemon_connection_blocked";
   if (status.startPending) return "daemon_starting";
   return "daemon_unreachable";
@@ -2483,7 +2486,7 @@ export async function getDaemonStatus(
     try {
       const res = await probeHealthzWithSettle(deps, `http://${formatDaemonHostForUrl(configured.host)}:${configured.port}/healthz`);
       const ev = await readHealthEvidence(res);
-      // Only an address answered: whose daemon is it? Another home's isn't used; one that can't be told is, as before.
+      // Only an address answered: whose daemon is it? Another home's is said (status reads unverified); commands use it either way.
       const owner = await noRecordOwner(deps, ev);
       if (owner.otherHome) return { state: "unverified", port: configured.port, host: configured.host, otherHome: owner.otherHome };
       return {
