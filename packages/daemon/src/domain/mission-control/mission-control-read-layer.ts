@@ -121,7 +121,7 @@ export class MissionControlReadLayer {
   private readonly viewProjector: ViewProjector;
   private readonly streamStore: StreamStore | undefined;
   private readonly fleetCliCapability: MissionControlFleetCliCapability;
-  private readonly defaultOperatorSession: string;
+  private defaultOperatorSession: string;
 
   constructor(deps: ReadLayerDeps) {
     this.queueRepo = deps.queueRepo;
@@ -129,6 +129,11 @@ export class MissionControlReadLayer {
     this.streamStore = deps.streamStore;
     this.fleetCliCapability = deps.fleetCliCapability;
     this.defaultOperatorSession = deps.defaultOperatorSession ?? "";
+  }
+
+  /** Rename updates the running binding; ordinary hand-edited settings retain their startup-only behavior. */
+  applySeatRenameMove(from: string, to: string): void {
+    if (this.defaultOperatorSession === from) this.defaultOperatorSession = to;
   }
 
   /** V0.3.1 slice 05 — public getter for the resolved operator seat

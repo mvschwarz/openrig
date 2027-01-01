@@ -54,8 +54,8 @@ printf '{}'
   };
   let compactEvent = 0;
   return { root, env, notes, transcript,
-    run: (event: string, prompt = "continue", extra: NodeJS.ProcessEnv = {}) => invoke(hook, {
-      hook_event_name: event, prompt, ...(event === "PostCompact" ? { event_id: `compact-${++compactEvent}` } : {}),
+    run: (event: string, prompt = "continue", extra: NodeJS.ProcessEnv = {}, input: object = {}) => invoke(hook, {
+      hook_event_name: event, prompt, ...(event === "PostCompact" ? { event_id: `compact-${++compactEvent}` } : {}), ...input,
     }, extra),
     prepare: (managed: boolean) => invoke(join(plugin, "skills/claude-compaction-restore/scripts/precompact-hook.mjs"), {
       hook_event_name: "PreCompact", trigger: "manual",
@@ -167,6 +167,15 @@ describe("managed refocus and trace results", () => {
     expect(f.state().firedAt).toBeTruthy();
     expect(f.run("UserPromptSubmit", "continue", { OPENRIG_REFOCUS_DEPTH: depth })).toBe("");
     expect(f.calls()).toEqual([]);
+  });
+
+  it("a sub-agent's PostCompact (it names its agent id) owes the seat no refocus; the seat's own does", () => {
+    const f = fixture();
+    const stateFile = join(f.root, "refocus/seat@test__occupant.json");
+    f.run("PostCompact", "continue", {}, { agent_id: "agent-1" });
+    expect(existsSync(stateFile) ? f.state().pendingOn : undefined).toBeUndefined();
+    f.run("PostCompact");
+    expect(f.state().pendingOn).toBe("PostCompact");
   });
 
   it("retains real trace failures and resets the episode when the trace recovers", () => {

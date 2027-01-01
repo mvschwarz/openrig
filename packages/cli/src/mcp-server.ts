@@ -444,6 +444,22 @@ function namesParty(fields: Record<string, unknown>): boolean {
     || fields.state === "blocked" || (typeof fields.closureTarget === "string" && /^qitem-|@/.test(fields.closureTarget));
 }
 
+/** An outside contact's wait as an external caller reads it: the fact, without the contact or the hub's words. */
+const OUTSIDE_UNAVAILABLE_WAIT = "The hub can't reach this request's outside contact just now, so nothing was sent. It's tried again under the same id.";
+const OUTSIDE_WAIT_OVER = "The wait for this request's outside contact is over: the hub has the request now, and its answer comes back here.";
+/** An outside contact's address (`outside:lnk…`), wherever a note names one. */
+const OUTSIDE_ADDRESS = /outside:[A-Za-z0-9._-]+/g;
+/** A transition note as an external caller reads it. The daemon's own notes on a wait for an outside contact (noteOutsideWait and
+ *  endOutsideWait, network-requests.ts) name the contact and can carry the hub's words, so each reads as its fact; the local history
+ *  keeps them whole. Any other note keeps its words, with no outside contact's address. */
+function externalNote(note: string, fields: Record<string, unknown>, names: (seat: string) => boolean): string {
+  if (fields.actorSession === "daemon@kernel") {
+    if (note.startsWith("The hub can't reach the outside contact ")) return OUTSIDE_UNAVAILABLE_WAIT;
+    if (/^The wait for \S+ is over: /.test(note)) return OUTSIDE_WAIT_OVER;
+  }
+  return maskNote(note, fields.qitemId, names).replace(OUTSIDE_ADDRESS, "(an outside contact)");
+}
+
 /** What a hidden closure target's note says instead: the fact, without the party. */
 const OUT_OF_SCOPE_NOTE: Readonly<Record<string, string>> = {
   handed_off_to: "handed off (out of scope)", escalation: "escalated (out of scope)", superseded: "superseded (out of scope)",
@@ -469,7 +485,7 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   if (!row || typeof row !== "object" || Array.isArray(row)) return row;
   const { shows, names } = view;
   const fields = { ...(row as Record<string, unknown>) };
-  if (typeof fields.transitionNote === "string") fields.transitionNote = maskNote(fields.transitionNote, fields.qitemId, names);
+  if (typeof fields.transitionNote === "string") fields.transitionNote = externalNote(fields.transitionNote, fields, names);
   // The daemon clips previews before this projection. Keep only counts and timestamps here.
   if ("notesSinceClaim" in fields) {
     const notes = structured(fields.notesSinceClaim);
@@ -495,9 +511,16 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   }
   if (fields.blockedOn != null && !shows(fields.blockedOn)) fields.blockedOn = null;
   // A network wait can refer to another daemon's item. This caller's view grants no reach by such a reference.
+  // Not-taken and outside-unavailable waits name no other item, so they keep their kind and safe status details.
   const genericNetworkWait = (value: unknown) => value && typeof value === "object"
-    ? { kind: "another-request", hubQitemId: null, localQitemId: null, blockerState: null,
-      observedAt: (value as { observedAt?: unknown }).observedAt } : undefined;
+    ? (value as { kind?: unknown }).kind === "not-taken"
+      ? { kind: "not-taken", hubQitemId: null, localQitemId: null, blockerState: (value as { blockerState?: unknown }).blockerState ?? null,
+        observedAt: (value as { observedAt?: unknown }).observedAt, since: (value as { since?: unknown }).since ?? null }
+      : (value as { kind?: unknown }).kind === "outside-unavailable"
+        ? { kind: "outside-unavailable", hubQitemId: null, localQitemId: null, blockerState: null, message: OUTSIDE_UNAVAILABLE_WAIT,
+          observedAt: (value as { observedAt?: unknown }).observedAt }
+        : { kind: "another-request", hubQitemId: null, localQitemId: null, blockerState: null,
+          observedAt: (value as { observedAt?: unknown }).observedAt } : undefined;
   if (fields.networkWait) fields.networkWait = genericNetworkWait(fields.networkWait);
   if (fields.closingTransition) fields.closingTransition = projectForExternal(fields.closingTransition, view);
   // The daemon's custody advisory names the target in its target and its message.
@@ -1026,6 +1049,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_queue_decide", routes: ["POST /api/queue/:qitemId/delegated-decision"], effect: "destructive", access: "work" },
   { tool: "rig_queue_handoff", routes: ["POST /api/queue/:qitemId/handoff", "GET /api/attention"], effect: "destructive", access: "work" },
   { tool: "rig_queue_unclaim", routes: ["POST /api/queue/:qitemId/unclaim"], effect: "destructive", access: "work" },
+  { tool: "rig_queue_tag", routes: ["POST /api/queue/:qitemId/tags"], effect: "destructive", access: "work" },
   { tool: "rig_seat_decide_permission", routes: ["POST /api/activity/permission-requests/:askId/decide"], effect: "destructive", access: "work", lean: true },
 ];
 
@@ -1410,6 +1434,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   /** An HTTP grant's further seats, beside `seat`, that its caller may choose to act as (rig_join). Without `seat`, the
    *  stdio server's come from OPENRIG_SEATS beside OPENRIG_SESSION_NAME. */
   seats?: readonly string[];
+  /** Pinned nodes beside the current acting names, carried through one call including its chosen as seat. */
+  seatNodes?: Readonly<Record<string, string>>;
   /** The credential's secret that rig_join's handles are signed with, so a handle verifies only for the credential that was
    *  given it: an HTTP grant's token digest. Without it, the stdio server uses this home's terminal token. */
   handleKey?: string;
@@ -1622,17 +1648,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     const given = Buffer.from(mac);
     return given.length === expected.length && timingSafeEqual(given, expected) ? seat : null;
   };
-  if (severalSeats) {
+  const ownNode = readOpenRigEnv("OPENRIG_NODE_ID", "RIGGED_NODE_ID")?.trim();
+  const seatNodes = options.seatNodes ?? (options.seat === undefined && own && ownNode
+    ? { [own]: ownNode } : undefined);
+  if (severalSeats || seatNodes) {
     const others = (seat: string | undefined) => seatChoices.filter((choice) => choice !== seat);
     const asField = z.string().optional().describe(`Which of this connection's seats this call acts as: the handle rig_join returned for it. Pass the same handle on every call in this conversation. Without it, the call acts as ${own ?? "no seat"}.`);
     const register = server.registerTool.bind(server) as unknown as (name: string, config: Record<string, unknown>, handler: (...args: unknown[]) => unknown) => unknown;
     (server as unknown as { registerTool: typeof register }).registerTool = (name, config, handler) => {
       if (name === "rig_join" || name === "rig_startup_proof_submit") return register(name, config, handler);
-      const schema = config.inputSchema instanceof z.ZodObject ? config.inputSchema.extend({ as: asField }) : config.inputSchema;
+      const schema = severalSeats && config.inputSchema instanceof z.ZodObject ? config.inputSchema.extend({ as: asField }) : config.inputSchema;
       return register(name, { ...config, inputSchema: schema }, async (args: unknown, ctx: unknown) => {
         const { as, ...rest } = (args ?? {}) as Record<string, unknown>;
         let seat = own;
-        if (as !== undefined) {
+        if (severalSeats && as !== undefined) {
           const chosen = handleSeat(as);
           if (chosen === null) {
             const message = `That handle isn't one this connection gave for one of its seats (${seatChoices.join(", ")}), so nothing was done. Call rig_join with the seat this conversation acts as for its handle${own ? `, or leave out as to act as ${own}` : ""}.`;
@@ -1640,15 +1669,23 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           }
           seat = chosen;
         }
-        const run = () => handler(rest, ctx) as Promise<TextResult>;
-        const result = seat !== undefined && seat !== own ? await actingAsSeat(seat, own, run) : await run();
+        const run = async () => {
+          const result = await (handler(rest, ctx) as Promise<TextResult>);
+          seat = currentActingSeat() ?? seat;
+          return result;
+        };
+        const nodeId = seat === undefined ? undefined : seatNodes?.[seat];
+        // Only a stdio call for this process's own seat keeps its generation, including after the name is refreshed.
+        const ownProcess = options.seat === undefined && seat === own;
+        const result = seat !== undefined && (seat !== own || nodeId !== undefined) ? await actingAsSeat(seat, own, run, nodeId, ownProcess) : await run();
+        if (!severalSeats) return result;
         const said = as !== undefined ? `Acted as ${seat}.`
-          : `Acted as ${own ?? "no seat"}, this connection's own seat. To act as another of its seats (${others(own).join(", ")}), call rig_join and pass its handle as as.`;
+          : `Acted as ${seat ?? "no seat"}, this connection's own seat. To act as another of its seats (${others(own).join(", ")}), call rig_join and pass its handle as as.`;
         return { ...result, content: [...result.content, { type: "text" as const, text: said }],
           structuredContent: { ...(result.structuredContent ?? {}), effectiveSeat: seat ?? null, ...(as === undefined ? { joinHint: said } : {}) } };
       });
     };
-    server.registerTool(
+    if (severalSeats) server.registerTool(
       "rig_join",
       {
         description: `Choose which of this connection's seats this conversation acts as, so it keeps its own requests, claims and answers apart from other conversations on this connection. Without seat, lists the seats. With seat, returns a handle: pass it as as on every later call in this conversation. A call without as acts as ${own ?? "no seat"}.`,
@@ -2866,7 +2903,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async ({ since, waitSeconds }, ctx) => {
       try {
-        const seat = seatOf();
+        let seat = seatOf();
         if (!seat) {
           const message = "Waiting for work needs this server's seat (rig_whoami says how to give it one).";
           return errorResult(JSON.stringify({ ok: false, code: "seat_required", error: message }), "seat_required", message);
@@ -2884,6 +2921,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           const params = new URLSearchParams({ seat, waitSeconds: String(chunk), ...(cursor !== null ? { since: String(cursor) } : {}) });
           const res = await hostGet(target, `/api/queue/wait?${params.toString()}`, { timeoutMs: chunk * 1000 + WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS, signal });
           if (res.status >= 400) return mapResult(res);
+          seat = currentActingSeat() ?? seat;
           const answer = structured(res.data) as { items?: unknown; cursor?: unknown };
           if (typeof answer.cursor !== "number" || !Array.isArray(answer.items)) {
             const message = "The daemon's answer to the wait had no cursor or items; it may be older than this CLI.";
@@ -3955,7 +3993,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         body: z.string().optional().describe("The task as the next seat should read it (default: the item's own text)"),
         note: z.string().optional().describe("Transition note on the item passed on: why it goes there"),
         summary: z.string().optional().describe("One-line summary for the new item"),
-        tags: z.array(z.string()).optional().describe("Tags for the new item (default: the item's own)"),
+        tags: z.array(z.string()).optional().describe("Tags for the new item (default: the item's own). Replaces the item's other tags; its project:, mission: and slice: tags stay unless these name a level, which replaces that level and the ones under it (a row in two missions keeps both and adds a named mission; a named project replaces both)"),
         priority: z.string().optional().describe("Priority for the new item (default: the item's own)"),
         evidenceRef: z.string().optional().describe("Pointer to the durable artifact, which a new item for a person needs"),
         host: HOST_ARG,
@@ -4009,6 +4047,46 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const denied = await itemOutOfScope(qitemId, "owner");
         if (denied) return denied;
         return mapResult(await client.post(`/api/queue/${encodeURIComponent(qitemId)}/unclaim`, { reason }), undefined, { structured: true });
+      } catch (err) {
+        return caught(err);
+      }
+    },
+  );
+
+  // 36a. rig_queue_tag — add tags to an item, and correct where it's filed, as rig queue tag does
+  if (offered("rig_queue_tag")) server.registerTool(
+    "rig_queue_tag",
+    {
+      description: "Add tags to a queue item in any state, and correct where it's filed, as rig queue tag does. remove takes away project:, mission: or slice: tags in the same write as add, on this same item (no other tag can be removed), so a misfiled item moves without a second create. Its state, claim and return route stay, and a closed item stays closed. If a tag you remove is already gone, its filing changed since you read it: nothing is written, and the error carries its tags now. With remove, pass expectFilingTransitionId from your rig_queue_show to catch any filing change since that read, one back to the same tags included; without it, only a removed tag that's already gone is caught, and an addition alone isn't checked. A retry of a correction already in place changes nothing (changed: false).",
+      inputSchema: z.object({
+        qitemId: z.string().describe("The queue item to tag or correct"),
+        add: z.array(z.string()).optional().describe("Exact tags to add, such as mission:<id>"),
+        remove: z.array(z.string()).optional().describe("project:, mission: or slice: tags to take away in the same write"),
+        expectFilingTransitionId: z.number().int().positive().nullable().optional().describe("With remove: the filingTransitionId from the rig_queue_show you decided on (null when it had no correction). Then any change to the item's filing since, even one back to the same tags, means nothing is written and you're told what it has now; without it, only a removed tag that's already gone is caught. An addition alone isn't checked"),
+      }),
+      annotations: DESTRUCTIVE,
+    },
+    async ({ qitemId, add, remove, expectFilingTransitionId }) => {
+      try {
+        // Changing an item's tags changes the item, so its owner must be in scope, as rig_queue_update and rig_queue_handoff need.
+        const denied = await itemOutOfScope(qitemId, "owner");
+        if (denied) return denied;
+        // The caller's tags pass as create's and handoff's do (callerTags): never a conversation-key tag, which only OpenRig adds. A dropped
+        // tag is never a refusal: with nothing left to write, the answer says so and nothing is sent.
+        const kept = callerTags(add, !!access?.external) ?? [];
+        if (!kept.length && !remove?.length && add?.length) {
+          const data = { qitemId, added: [], dropped: add, message: "Nothing was written: these tags are OpenRig's own record (a conversation's key, or a provenance tag) and aren't added by a caller." };
+          return { content: [{ type: "text" as const, text: JSON.stringify(data) }], structuredContent: data };
+        }
+        const res = await client.post(`/api/queue/${encodeURIComponent(qitemId)}/tags`, { add: kept, ...(remove?.length ? { remove } : {}),
+          ...(expectFilingTransitionId !== undefined ? { expectFilingTransitionId } : {}) });
+        // A daemon from before remove adds the tags and answers without `removed`: the removal didn't happen, and the answer says so.
+        if (remove?.length && res.status < 400 && !Array.isArray((res.data as { removed?: unknown } | null)?.removed)) {
+          const data = { ...(res.data as Record<string, unknown>), notRemoved: remove,
+            message: `Nothing was removed: this daemon doesn't take remove (it's older than this server), so ${remove.join(", ")} stayed as they were.` };
+          return { content: [{ type: "text" as const, text: JSON.stringify(data) }], structuredContent: data };
+        }
+        return mapResult(res, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }

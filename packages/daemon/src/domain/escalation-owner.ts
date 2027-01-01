@@ -1,5 +1,7 @@
 import type Database from "better-sqlite3";
 import { orchestratorOfNode, resolveSessionNodeId } from "./queue-owner.js";
+import { escalationTargetHost } from "./escalation-target-ref.js";
+import { resolvesToLocalHost } from "./hosts/fanout-contract.js";
 
 export const ESCALATION_HOP_TAG = "escalation-route:one-hop";
 /** A consumed hop belongs to this recovery's handoff ancestry, never its recipient's other work. */
@@ -29,6 +31,24 @@ export interface EscalationOwnerOptions {
    * existing caller keeps the established parent precedence.
    */
   escalateAfterRejectedParent?: boolean;
+  /**
+   * The caller can deliver to another host (through the queue's cross-host create). A declared `escalates_to` naming a seat
+   * on another host (`member@rig@host`) is then routed to that address, whose liveness this daemon can't read. Without it
+   * that destination is `unavailable`, as any destination outside this daemon's topology is, so every caller that delivers
+   * only here keeps its answer and its own fallback.
+   */
+  allowRemote?: boolean;
+}
+
+/** The `escalates_to` target an arc names on another host, or null: a same-daemon target, or one naming this host. */
+function remoteTarget(arc: { target_ref: string | null }): string | null {
+  const host = arc.target_ref ? escalationTargetHost(arc.target_ref) : null;
+  return host && !resolvesToLocalHost(host) ? arc.target_ref : null;
+}
+
+/** A target that names this host by its id is the same-daemon address. */
+function localAddress(ref: string): string {
+  return escalationTargetHost(ref) ? ref.split("@").slice(0, 2).join("@") : ref;
 }
 
 /** Resolve one delivery hop. Graph inspection is topology-only, including stopped seats;
@@ -65,14 +85,21 @@ export function resolveEscalationOwnerOfNode(db: Database.Database, source: stri
   const fail = (outcome: EscalationOwner["outcome"], detail: string): EscalationOwner =>
     ({ owner: null, outcome, reason: `escalates_to ${outcome}: ${detail}; existing fallback retained` });
   if (declared.length !== 1) return fail("ambiguous", "multiple declared destinations");
+  const remote = remoteTarget(declared[0]!);
+  if (remote) {
+    return options?.allowRemote
+      ? { owner: remote, outcome: "routed", reason: `escalates_to routed: ${session} -> ${remote} (one hop, on another host; its liveness isn't read here)` }
+      : fail("unavailable", "destination is on another host");
+  }
   const seats = db.prepare(`SELECT n.id, replace(n.logical_id,'.','-') || '@' || r.name AS address,
       s.session_name, s.status FROM nodes n JOIN rigs r ON r.id=n.rig_id
       LEFT JOIN sessions s ON s.id=(SELECT id FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1)
       WHERE r.archived_at IS NULL`).all() as Seat[];
   const endpoints = (arc: Arc): Seat[] => arc.target_ref
     ? (() => {
-      const exact = seats.filter(s => s.session_name === arc.target_ref);
-      return exact.length ? exact : seats.filter(s => s.address === arc.target_ref);
+      const ref = localAddress(arc.target_ref);
+      const exact = seats.filter(s => s.session_name === ref);
+      return exact.length ? exact : seats.filter(s => s.address === ref);
     })()
     : seats.filter(s => s.id === arc.target_id);
   const targets = endpoints(declared[0]!);
@@ -90,7 +117,7 @@ export function resolveEscalationOwnerOfNode(db: Database.Database, source: stri
     visiting.add(id);
     const parents = arcs.filter(a => a.kind === "delegates_to" && a.target_id === id);
     const next = parents.length ? parents.map(a => seats.filter(s => s.id === a.source_id))
-      : arcs.filter(a => a.kind === "escalates_to" && a.source_id === id).map(endpoints);
+      : arcs.filter(a => a.kind === "escalates_to" && a.source_id === id && !remoteTarget(a)).map(endpoints);
     if (next.length > 1) unknown = true;
     for (const matches of next) {
       if (matches.length !== 1) unknown = true;

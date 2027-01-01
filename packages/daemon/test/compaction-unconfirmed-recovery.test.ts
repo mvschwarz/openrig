@@ -40,8 +40,8 @@ function fixture() {
   const since = vi.fn((_session: string, sinceMs: number, gen: string): CompactSignal | null =>
     signals.filter((s) => s.observedAt >= sinceMs && s.generation === gen).sort((a, b) => a.observedAt - b.observedAt)[0] ?? null);
   // A daemon process: a new one shares the instance home, the seat, the clock and the recorded reports, and nothing in memory.
-  const daemon = () => new ClaudeCompactionEnforcer(settings as any, transport, {openrigHome: home, daemonInstance: randomUUID(), now: () => clock,
-    sleep: async (ms) => { clock += ms; }, resolveOccupantGeneration: () => generation, compactSignalSince: since});
+  const daemon = (options: NonNullable<ConstructorParameters<typeof ClaudeCompactionEnforcer>[2]> = {}) => new ClaudeCompactionEnforcer(settings as any, transport, {openrigHome: home, daemonInstance: randomUUID(), now: () => clock,
+    sleep: async (ms) => { clock += ms; }, resolveOccupantGeneration: () => generation, compactSignalSince: since, ...options});
   return {daemon, transport, tmux, writes, signals, policy, now: () => clock, advance: (ms: number) => { clock += ms; }, generation: (g: string | null) => { generation = g; }};
 }
 type F = ReturnType<typeof fixture>;
@@ -237,6 +237,53 @@ it('a restart while a newer attempt is still preparing keeps the older attempt\'
   report(f);
   for (let i = 0; i < 3; i++) await tick(restarted);
   expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+});
+
+// The older watch is judged by its own occupant relation, not the newest record's: the newest attempt's occupant reads the
+// same as the live one, the older attempt's can't be read yet. Its watch is kept for a later read, and recovered once it reads.
+it('a restart keeps an older owed watch whose own occupant relation can\'t be read yet, and recovers it once it reads', async () => {
+  const f = fixture(); const e = await ended(f);
+  const owed = recordOf(e).attemptId;
+  // The seat's occupant is registered again (an adoption): a newer attempt begins for it and is still preparing.
+  f.generation('generation-two');
+  const adopted = f.daemon({sameOccupantByAdoption: () => true});
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  await adopted.maybeAutoCompact(conv);
+  expect(adopted.getPreparationState(seat)).toMatchObject({mode: 'automatic', status: 'waiting'});
+  // A restart under a third registration: the newest attempt's occupant reads the same; the older attempt's can't be read.
+  f.generation('generation-three');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: (_s: string, a: string, b: string) =>
+    [a, b].includes('generation-one') ? (readable ? true : null) : true});
+  await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)).toBeNull();
+  readable = true;
+  await tick(restarted);
+  expect(restarted.getUnconfirmedCompaction(seat)).toMatchObject({attemptId: owed, reason: 'no_compact_boundary'});
+});
+
+// An older watch deferred at restart for an unread relation is ended by a newer /compact that goes out, as on disk: once the
+// relation reads, the older attempt's late report owes nothing, and no second restore goes with its map.
+it('a newer /compact that goes out ends an older watch held back for an unread relation', async () => {
+  const f = fixture(); const e = await ended(f);
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: (_s: string, a: string, b: string) => [a, b].includes('generation-one') ? (readable ? true : null) : true});
+  await tick(restarted);
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  await restarted.maybeAutoCompact(conv); completeMap(restarted); await restarted.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(2);
+  // The newer attempt's own report: its restore goes once.
+  f.signals.push({observedAt: f.now(), generation: 'generation-two'});
+  for (let i = 0; i < 6; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  // The relation reads, and the older attempt's late report comes: it owes nothing now, so no second restore goes.
+  readable = true;
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT * 3);
+  report(f);
+  for (let i = 0; i < 8; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  void e;
 });
 
 // Red before: restart recovery checked only the newest attempt for a /compact, so it brought the older watch back beside a newest

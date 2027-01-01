@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { podSeatsWithRetries, seatRetryDelaysFrom, draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const studio = await loadStudio(STUDIO_DIR);
@@ -112,6 +112,9 @@ test("a team's draft has a line only where a record shows the work, with who, wh
   assert.equal(calls.filter((c) => c.startsWith("stream show")).length, 1, "one stream read per decision id seen");
   const empty = draftTeam(fakeRig({}), { pod: "app-team", date: DAY, seats: ["builder@demo"], author: "builder@demo" });
   assert.equal(empty.lines.length, 0); assert.match(empty.empty, /no digest to write/);
+  // The same work drafted for a team on another machine marks its change as elsewhere.
+  const remote = draftTeam(run, { pod: "app-team", date: DAY, seats: ["builder@demo", "checker@demo"], author: "builder@demo", remote: true });
+  assert.equal(remote.lines[0].links[0].elsewhere, true);
 });
 
 test("a request that came through the network is the team's work, though its rig's daemon relayed it; the daemon's own notices aren't", () => {
@@ -256,6 +259,9 @@ test("link labels name the kind of work; a code result becomes <repo>@<base>..<r
   assert.equal(urlLink("https://ci.example.com/x/actions/runs/1").text, "Test run");
   assert.equal(urlLink("https://numbers.example.com/q3.").target, "https://numbers.example.com/q3");
   assert.equal(changeLink({ repo: "/home/me/app", base: BASE, revision: REV }).target, `app@${BASE}..${REV}`);
+  // A team on another machine: the link says so, so its page is the forge's (or none), never this Studio's Change page.
+  assert.equal(changeLink({ repo: "/home/me/app", base: BASE, revision: REV }).elsewhere, undefined);
+  assert.equal(changeLink({ repo: "/home/me/app", base: BASE, revision: REV }, { remote: true }).elsewhere, true);
   // A hosted repo keeps its host, so Studio can open the change there.
   for (const repo of ["https://github.com/demo/app.git", "git@github.com:demo/app.git", "ssh://git@GitHub.com/demo/app", "https://github.com/demo/app/"])
     assert.equal(changeLink({ repo, base: BASE, revision: REV }).target, `github.com/demo/app@${BASE}..${REV}`, repo);
@@ -469,6 +475,42 @@ test("Needs you is read on the Studio's own local socket when its config names o
     fs.writeFileSync(cfg, JSON.stringify({ port: 9440 }));
     assert.equal(configOf(cfg, "/home/x").localSocket, undefined, "none named: the default socket, then the port, as before");
     const src = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8");
-    assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\) \}\)/);
+    assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\), alone: studioHostsRunning\(\) === 1 \}\)/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// At the 05:00 reminder every team drafts at once, and a seat read that times out works a minute or two later: the read is tried
+// again after short, jittered waits, and only the last failure is given up on.
+test("the team's seat read is tried again after a jittered wait, and the last failure still comes through", async () => {
+  const waits = [];
+  let calls = 0;
+  const flaky = () => { calls++; if (calls < 3) throw new Error("rig ps timed out"); return { pod: "crew", seats: ["crew-lead@x"] }; };
+  assert.deepEqual(await podSeatsWithRetries(flaky, { delaysMs: [100, 200], sleep: async (ms) => { waits.push(ms); }, random: () => 0.5 }), { pod: "crew", seats: ["crew-lead@x"] });
+  assert.deepEqual(waits, [100, 200]);
+  const always = () => { throw new Error("rig ps timed out"); };
+  calls = 0;
+  await assert.rejects(podSeatsWithRetries(() => { calls++; return always(); }, { delaysMs: [1, 1], sleep: async () => {}, random: () => 0 }), /timed out/);
+  assert.equal(calls, 3);
+  // The jitter keeps each wait within 75-125% of its delay.
+  const one = [];
+  await podSeatsWithRetries((() => { let n = 0; return () => { if (n++ === 0) throw new Error("x"); return 1; }; })(), { delaysMs: [1000], sleep: async (ms) => { one.push(ms); }, random: () => 0.999 });
+  assert.ok(one[0] >= 750 && one[0] <= 1250, String(one[0]));
+});
+
+// Node runs a timer longer than 2,147,483,647 ms after 1 ms, so a wait is capped there: a configured huge delay, or one
+// jitter pushes over, still waits (the longest a timer can), never retries at once.
+test("a retry wait is never longer than Node's longest timer, whatever the delay or its jitter", async () => {
+  const waits = [];
+  const failing = () => { throw new Error("timed out"); };
+  await assert.rejects(podSeatsWithRetries(failing, { delaysMs: [3_000_000_000, 2_000_000_000, 1000], sleep: async (ms) => { waits.push(ms); }, random: () => 1 }));
+  assert.deepEqual(waits, [2_147_483_647, 2_147_483_647, 1250]);
+});
+
+// The retry waits from the environment: a blank value (or only spaces and commas) is the default backoff, never a single
+// zero wait; real values are kept, and anything else dropped.
+test("a blank DIGESTS_SEAT_RETRY_DELAYS_MS is the default backoff, not one zero wait", () => {
+  for (const blank of [undefined, "", "   ", ",", " , "]) assert.equal(seatRetryDelaysFrom(blank), undefined, JSON.stringify(blank));
+  assert.deepEqual(seatRetryDelaysFrom("0,0"), [0, 0]);
+  assert.deepEqual(seatRetryDelaysFrom(" 100 , 250 "), [100, 250]);
+  assert.deepEqual(seatRetryDelaysFrom("100,soon,-5"), [100]);
 });

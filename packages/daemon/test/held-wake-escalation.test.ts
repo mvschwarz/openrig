@@ -337,6 +337,22 @@ it("the reader keeps the oracle's verdicts; only a newer, generation-valid moved
   expect(clearReader(g.name, refusedAt)).toBe("clear");
 });
 
+// After a daemon restart a Claude seat's hook evidence doesn't come back into the oracle, so a permission prompt asked before it
+// shows there only as the seat's own `waiting` report. That report alone isn't blocked or clear: the stored hook still waiting
+// on a person holds the wake, and with none the prompt reads unknown (no alert, and nothing recorded as cleared).
+it("a prompt only the seat's own report shows: the stored hook decides, blocked while it waits on a person, else unknown", async () => {
+  const selfReported = (fx: ReturnType<typeof fixture>) => makePromptStateReader({ db: fx.db,
+    getSeatState: () => ({ activity: "idle-at-prompt", needsInput: { count: 1, reason: "dialog owns input" },
+      needsInputEvidence: { rung: "self-report", observedAt: new Date(fx.clock.value.getTime() - 600_000).toISOString() } }) as never,
+    getLatestHook: (sessionName) => fx.store.getLatestForNode({ sessionName }) });
+  const asked = fixture();
+  await asked.hook("Notification", "permission_prompt", 600_000);
+  expect(selfReported(asked)(asked.name, new Date(asked.clock.value.getTime() - 30_000).toISOString())).toBe("blocked");
+  const closed = fixture();
+  await closed.hook("Stop", null, 600_000); // a settings panel opened after the turn: the last hook is idle
+  expect(selfReported(closed)(closed.name, new Date(closed.clock.value.getTime() - 30_000).toISOString())).toBe("unknown");
+});
+
 it("the production scheduler keeps a current Claude prompt alert when an older Stop arrives later", async () => {
   const f = fixture();
   await f.hook("Notification", "permission_prompt", 600_000);

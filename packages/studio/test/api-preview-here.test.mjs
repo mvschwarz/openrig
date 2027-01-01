@@ -9,7 +9,7 @@ const real = globalThis.fetch;
 test.after(() => { globalThis.fetch = real; });
 globalThis.document = globalThis.document ?? { cookie: "" };
 const { api } = await import("../web/shell/api.mjs");
-const { default: apps, PWORDS } = await import("../web/places/apps/index.mjs");
+const { default: apps, PREVIEW_WORDS: PWORDS } = await import("../web/places/apps/index.mjs");
 const answer = (status, body) => { globalThis.fetch = async () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }); };
 
 const card = { id: "shed-site/feature-quote", project: "shed-site", branch: "feature/quote", label: "shed-site · feature/quote", state: "running" };

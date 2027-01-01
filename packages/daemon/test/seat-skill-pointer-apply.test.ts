@@ -7,14 +7,14 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
-import { seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog } from "../src/domain/seat-skill-storage.js";
+import { recordSeatSkillWrite, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog } from "../src/domain/seat-skill-storage.js";
 import { applySeatSkills, inspectSeatSkills, type SeatRef, type SeatSkillSender } from "../src/domain/seat-skill-apply.js";
 import { reanchorBuiltinStartupFile } from "../src/domain/builtin-startup-files.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -186,6 +186,42 @@ describe("B: `rig skill loadout --seat` reconciles a seat's own selection and te
     expect(f.sent[1]!.text).toContain("with its row.");
   });
 
+  it("#5420: with the seat's selection as its spec declares it today, reconciles that loadout and brings its agent-spec skills up to their sources; an edit is kept and named", async () => {
+    const f = seatFixture();
+    f.ids["review-pr"] = "Use when reviewing a pull request.";
+    f.cat.commit();
+    const resolved = resolveSkillLoadout({ catalogRoot: f.cat.catalog, topologySkills: ["queue-handoff", "review-pr"] });
+    if (!resolved.ok) throw new Error(JSON.stringify(resolved.errors));
+    const src = scratch("seat-apply-src-");
+    const skill = (id: string, trigger: string) => `---\nname: ${id}\ndescription: ${trigger}\n---\n\n# ${id}\n`;
+    const put = (file: string, text: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text); };
+    // Two agent-spec skills an earlier launch copied in and recorded. tdd's source changed since; notes was edited in the seat.
+    for (const id of ["tdd", "notes"]) {
+      const text = skill(id, `Use when ${id} v1.`);
+      put(join(src, id, "SKILL.md"), text);
+      put(join(f.paths.skillsRoot, id, "SKILL.md"), text);
+      recordSeatSkillWrite(f.paths.skillsRoot, join(f.paths.skillsRoot, id, "SKILL.md"), join(src, id, "SKILL.md"), text);
+    }
+    put(join(src, "tdd", "SKILL.md"), skill("tdd", "Use when tdd v2."));
+    put(join(src, "notes", "SKILL.md"), skill("notes", "Use when notes v2."));
+    put(join(f.paths.skillsRoot, "notes", "SKILL.md"), "the seat's own notes");
+    put(join(src, "aws", "SKILL.md"), skill("aws", "Use when deploying to AWS."));
+    const today = { selected: new Set(["tdd", "notes", "aws"]), following: [], loadout: resolved.loadout,
+      declared: ["tdd", "notes", "aws"].map((id) => ({ id, source: join(src, id) })) };
+
+    const out = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered"), today });
+
+    expect(out.disk).toMatchObject({ ok: true, selection: "reconciled", errors: [], declared: { added: ["aws"], refreshed: ["tdd"],
+      kept: [`Apply: kept ${join(f.paths.skillsRoot, "notes")}: ${join(f.paths.skillsRoot, "notes", "SKILL.md")} was edited; it is declared today, but an edit is never overwritten`] } });
+    expect(readFileSync(join(f.paths.skillsRoot, "review-pr", "SKILL.md"), "utf8")).toContain("reviewing a pull request");
+    expect(readFileSync(join(f.paths.skillsRoot, "tdd", "SKILL.md"), "utf8")).toContain("tdd v2");
+    expect(readFileSync(join(f.paths.skillsRoot, "aws", "SKILL.md"), "utf8")).toContain("deploying to AWS");
+    expect(readFileSync(join(f.paths.skillsRoot, "notes", "SKILL.md"), "utf8")).toBe("the seat's own notes");
+    // The occupant is sent the list as the seat's storage now has it.
+    expect(f.sent).toHaveLength(1);
+    for (const text of ["reviewing a pull request", "deploying to AWS", "tdd v2."]) expect(f.sent[0]!.text).toContain(text);
+  });
+
   it("reads without changing anything, and says why it sends nothing to a seat it can't tell", async () => {
     const f = seatFixture();
     writeSeatSkillCatalog(f.paths);
@@ -227,6 +263,32 @@ describe("B: the seat routes", () => {
       expect((await get("")).status).toBe(400);
       rmSync(paths.root, { recursive: true, force: true });
     } finally {
+      db.close();
+    }
+  });
+
+  it("#5420: when the seat's spec can't be read today, apply takes the stored selection and says why", async () => {
+    const { createFullTestDb, createTestApp } = await import("./helpers/test-app.js");
+    const { RigRepository } = await import("../src/domain/rig-repository.js");
+    const { SessionRegistry } = await import("../src/domain/session-registry.js");
+    const db = createFullTestDb();
+    migrate(db, ALL_MIGRATIONS);
+    const rigRepo = new RigRepository(db);
+    const rig = rigRepo.createRig("seat-routes-today");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex", cwd: "/project" }); // no launch recipe
+    new SessionRegistry(db).registerSession(node.id, "dev-impl@seat-routes-today");
+    const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "codex" });
+    try {
+      const { app } = createTestApp(db);
+      const applied = await app.request("/api/skills/seat/apply", { method: "POST", headers: { Host: "127.0.0.1:7433", "Content-Type": "application/json" },
+        body: JSON.stringify({ session: "dev-impl@seat-routes-today" }) });
+      expect(applied.status).toBe(200);
+      const body = await applied.json() as { disk: { ok: boolean; selection: string; declared?: unknown }; todayUnavailable?: string };
+      expect(body.disk).toMatchObject({ ok: true, selection: "none" });
+      expect(body.disk.declared).toBeUndefined();
+      expect(body.todayUnavailable).toBe("dev.impl has no launch recipe");
+    } finally {
+      rmSync(paths.root, { recursive: true, force: true });
       db.close();
     }
   });

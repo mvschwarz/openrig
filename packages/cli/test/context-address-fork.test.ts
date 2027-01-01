@@ -128,12 +128,14 @@ describe("rig context — address fork + profile verb (Atom 4d)", () => {
     const withAddr = await run(port, ["get", "packs/smoke/notes.md#welcome"]);
     expect(hits.some((h) => h.startsWith("/api/context-packs/library/resolve-address"))).toBe(true);
     expect(hits.some((h) => h.startsWith("/api/context-packs/library/by-ref"))).toBe(false);
-    expect(withAddr.logs.join("\n")).toBe("THE SPAN BYTES");
+    expect(withAddr.logs).toEqual([]);
+    expect(withAddr.writes.join("")).toBe("THE SPAN BYTES");
 
     hits.length = 0;
     const bare = await run(port, ["get", "packs/smoke"]);
     expect(hits.some((h) => h.startsWith("/api/context-packs/library/resolve-address"))).toBe(false);
-    expect(bare.logs.join("\n")).toContain("WHOLE PACK BUNDLE");
+    expect(bare.logs).toEqual([]);
+    expect(bare.writes.join("")).toBe("WHOLE PACK BUNDLE");
 
     hits.length = 0;
     const wholeFile = await run(port, ["get", "packs/smoke/notes.md"]);

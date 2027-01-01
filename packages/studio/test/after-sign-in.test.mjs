@@ -21,7 +21,7 @@ const NODES = {
   "rig-h": [node("workshop-lead@hosted", "claude-code", "attention_required"), node("helper@hosted", "claude-code", "ready", "2026-11-23T10:00:00Z")],
 };
 
-function core({ notLaunchable = [], blockerMessage = "", tokenAfter = {}, nodesDelayMs = 0, snapDelayMs = 0, recapCore = false } = {}) {
+function core({ notLaunchable = [], unknownLaunch = [], blockerMessage = "", tokenAfter = {}, nodesDelayMs = 0, snapDelayMs = 0, recapCore = false } = {}) {
   // tokenAfter: seat -> how many reads of its rig's nodes AFTER its launch until Core's record has its resume token (Infinity: never;
   // a snapshot fills it). Absent: the record never says (the older tests).
   const writes = [], reads = {}, launchedAt = {}, snapshotted = new Set(), snaps = [];
@@ -47,7 +47,8 @@ function core({ notLaunchable = [], blockerMessage = "", tokenAfter = {}, nodesD
       at.end = Date.now(); snapshotted.add(snap[1]); return new Response(JSON.stringify({ id: "snap-1" }), { status: 201 });
     }
     const plan = p.match(/^\/api\/seat\/launch-plan\/(.+)$/);
-    if (plan) return new Response(JSON.stringify({ ok: true, launchable: !notLaunchable.includes(decodeURIComponent(plan[1])), blockers: blockerMessage ? [{ message: blockerMessage }] : [], ...(recapCore === "unavailable" ? { recap: { available: false, reason: "no predecessor record" } } : recapCore ? { recap: { available: true, runtime: "claude-code" } } : {}) }), { status: 200 });
+    if (plan) return new Response(JSON.stringify({ ok: true, launchable: unknownLaunch.includes(decodeURIComponent(plan[1])) ? null : !notLaunchable.includes(decodeURIComponent(plan[1])), blockers: blockerMessage ? [{ message: blockerMessage }] : [],
+      ...(unknownLaunch.includes(decodeURIComponent(plan[1])) ? { warnings: ['Required startup file "/dev/null" could not be verified; its availability is unknown.'] } : {}), ...(recapCore === "unavailable" ? { recap: { available: false, reason: "no predecessor record" } } : recapCore ? { recap: { available: true, runtime: "claude-code" } } : {}) }), { status: 200 });
     if (p.startsWith("/api/seat/launch/")) {
       const seat = decodeURIComponent(p.slice("/api/seat/launch/".length)), rig = Object.keys(NODES).find((r) => NODES[r].some((n) => n.canonicalSessionName === seat));
       launchedAt[seat] = reads[rig] ?? 0;
@@ -94,6 +95,15 @@ test("a recap Core's plan says isn't available for the seat is never asked for",
   const d = core({ recapCore: "unavailable" }), post = await serve(t, d);
   assert.equal((await post({ provider: "claude" })).status, 200);
   assert.ok(d.writes.filter((w) => w.p.startsWith("/api/seat/launch/")).every((w) => !("recap" in w.body)));
+});
+
+test("a seat whose preview reads unknown (launchable null) starts anyway, as the CLI does, with Core's warnings on its result (#5247's unknown)", async (t) => {
+  const d = core({ unknownLaunch: ["research-scout@research"] }), post = await serve(t, d);
+  const r = await post({ provider: "claude" });
+  const x = r.body.relaunched.find((y) => y.seat === "research-scout@research");
+  assert.equal(x?.launched, true, JSON.stringify(r.body.relaunched));
+  assert.deepEqual(x.warnings, ['Required startup file "/dev/null" could not be verified; its availability is unknown.']);
+  assert.equal(d.writes.filter((w) => w.p === "/api/seat/launch/research-scout%40research").length, 1, "launched once");
 });
 
 test("a seat whose preview isn't launchable is left alone and said; Codex only after its own sign-in; nothing before Accounts says signed in", async (t) => {

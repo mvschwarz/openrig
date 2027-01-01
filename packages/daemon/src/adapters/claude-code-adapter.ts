@@ -4,7 +4,7 @@ import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js
 import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
-import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
+import { readSettingsFile, transportClaudeSettings, withClaudeSeatFolder } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry, ClaudeLocalSettingsCleanup } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, claudeMcpLaunchEnv } from "../domain/claude-mcp.js";
 import { ROLE_MCP_RESOURCE, claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader, type RoleMcpLaunch } from "../domain/role-mcp.js";
@@ -50,7 +50,8 @@ import { seatStartExecutable, type ClaudeLaunchRecord } from "../domain/claude-l
 import type { OwnedSettingSelection } from "../domain/claude-restart-compose.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs } from "../domain/seat-launch-additions.js";
-import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal } from "../domain/seat-skill-storage.js";
+import type { PrepareCodexSeatFolder } from "../domain/codex-team-workspace.js";
+import { recordUnchangedSeatSkillFollowing, recordSeatSkillFolderCopied, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal } from "../domain/seat-skill-storage.js";
 
 export interface ClaudeAdapterFsOps {
   readFile(path: string): string;
@@ -174,6 +175,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private stateDir: string | null;
   private seatStartPath: ((nodeId: string) => ClaudeLaunchRecord | null) | null;
   private restoreReadPolicy: (() => RestoreReadPolicy | null) | null;
+  private prepareSeatFolder?: PrepareCodexSeatFolder;
   private hookBridgeLaunch: ((nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>) | null;
   private remoteControlLaunch: ((nodeId: string) => boolean | null) | null;
   private launchTelemetry?: ClaudeLaunchTelemetry;
@@ -207,6 +209,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     seatStartPath?: (nodeId: string) => ClaudeLaunchRecord | null;
     /** The compaction settings the restore reads from, so the launch grants those files too. */
     restoreReadPolicy?: () => RestoreReadPolicy | null;
+    /** The same canonical own-folder preparation used by Codex; never the topology parent or a sibling. */
+    prepareSeatFolder?: PrepareCodexSeatFolder;
     /** Slice 13: whether this launch adds a seat's hook bridge (opted in, on a Claude with asyncRewake), read at each
      *  launch; absent, no launch adds it. */
     hookBridgeLaunch?: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>;
@@ -245,6 +249,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.stateDir = deps.stateDir ?? null;
     this.seatStartPath = deps.seatStartPath ?? null;
     this.restoreReadPolicy = deps.restoreReadPolicy ?? null;
+    this.prepareSeatFolder = deps.prepareSeatFolder;
     this.hookBridgeLaunch = deps.hookBridgeLaunch ?? null;
     this.remoteControlLaunch = deps.remoteControlLaunch ?? null;
     this.launchTelemetry = deps.launchTelemetry;
@@ -552,6 +557,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (binding.permissionMode !== undefined) {
       try {
         if (!this.claudeManagedLaunch) await unresolvedClaudePermissionModes();
+        // Settings composition shares bootstrap/prepare's stored-node cwd when the binding omits it.
+        if (binding.cwd === undefined) binding.cwd = this.claudeManagedLaunch!.boundCwd(binding.nodeId);
         managed = await this.claudeManagedLaunch!.prepare({ nodeId: binding.nodeId, cwd: binding.cwd,
           ...(binding.claudeExecutable ? { executable: binding.claudeExecutable } : {}),
           ...(binding.claudeScript ? { script: binding.claudeScript } : {}),
@@ -651,8 +658,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const autoMode = claudeAutoModeForLaunch(binding.claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
+    let claudeNotesFolder: string | null = null;
     const appliedWith = (claudeAutoMode: import("../domain/claude-auto-mode.js").AppliedClaudeAutoMode) =>
-      ({ ...observeClaudePermission(posture), claudeAutoMode, ...(statusLineDecision ? { statusLineDecision } : {}) });
+      ({ ...observeClaudePermission(posture), claudeAutoMode, ...(claudeNotesFolder ? { claudeNotesFolder } : {}), ...(statusLineDecision ? { statusLineDecision } : {}) });
     // The bridge's version gate reads the Claude this launch runs: the managed launch's selection, and a Node-run script
     // rather than its Node.
     const runs = managed ? managed.selectedScript ?? managed.executable : binding.claudeScript ?? binding.claudeExecutable;
@@ -660,12 +668,18 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const restorePolicy = this.restoreReadPolicy?.() ?? {};
     const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, session) : undefined;
     const settingsSeat = { openrigHome: this.stateDir, session: opts.name };
-    const transportSettings = async (args: string[]) => transportClaudeSettings(await this.launchTelemetry?.({
-      args, nodeId: binding.nodeId, cwd: binding.cwd, session: opts.name,
-      paneSession: binding.tmuxSession!, onStatusLineDecision: decision => { statusLineDecision = decision; },
-      configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
-      executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
-    }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
+    const seatFolder = this.prepareSeatFolder ? () => this.prepareSeatFolder!(opts.name, true) : undefined;
+    const transportSettings = async (args: string[]) => {
+      if (!this.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, binding.cwd, tokenWarnings, {
+        configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined, onSeatFolderAdded: folder => { claudeNotesFolder = folder; },
+      });
+      return transportClaudeSettings(await this.launchTelemetry?.({
+        args, nodeId: binding.nodeId, cwd: binding.cwd, session: opts.name, seatFolder,
+        paneSession: binding.tmuxSession!, onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; },
+        configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
+        executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
+      }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
+    };
     const restoreContext = (nativeSessionId: string) => ({
       openrigHome: this.stateDir, session: opts.name, cwd: binding.cwd, nativeSessionId, ...restorePolicy, userHome,
     });
@@ -798,8 +812,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const launchApplied = appliedWith(sentAutoMode === undefined ? { unknown: "settings_file" } : sentAutoMode);
 
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Claude launch preparation; no native command was sent.", recovery: "attention_required" };
-    const textResult = managed ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput)
-      : await sendClassic(classicCommand);
+    const inPlace = opts.inPlace === true && !opts.resumeToken;
+    let shellInvocation = managed ? cmd : classicCommand;
+    const onInvocation = inPlace ? (invocation: string) => { shellInvocation = invocation; } : undefined;
+    const textResult = managed
+      ? (onInvocation
+        ? await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput, { onInvocation })
+        : await this.tmux.sendShellCommand(binding.tmuxSession, cmd, beforeManagedInput))
+      : await sendClassic(classicCommand, onInvocation);
     if (!textResult.ok) {
       return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
     }
@@ -811,7 +831,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
 
     const launch: ClaudeLaunch = { binding, token: opts.resumeToken ?? generatedSessionId!,
-      inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
+      inPlace, ...(inPlace ? { shellInvocation } : {}), executable: recordedExecutable,
       scriptLaunch: recordedIsScript, selectedScript: recordedScript };
     launches.set(binding.nodeId, launch);
     if (opts.resumeToken) {
@@ -862,12 +882,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     mcpEnv?: Readonly<Record<string, string>>;
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; claudeNotesFolder?: string | null; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const session = binding.tmuxSession;
     const warnings: string[] = [];
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null | undefined = this.launchTelemetry && binding.cwd ? null : undefined;
-    const decisionResult = () => statusLineDecision === undefined ? {} : { statusLineDecision };
+    let claudeNotesFolder: string | null = null;
+    const decisionResult = () => ({ claudeNotesFolder, ...(statusLineDecision === undefined ? {} : { statusLineDecision }) });
     const settingsSeat = { openrigHome: this.stateDir, session: session };
     let fellBack = false;
     let appliedLaunch: import("../domain/permission-drift.js").AppliedLaunchObservation | undefined;
@@ -905,11 +926,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
     // and activity hooks are composed into this launch's own settings, and an earlier launch's are replaced. The project's
     // shared settings aren't cleaned here: the running Claude may still read them, and the stop can still be refused.
+    const seatFolder = this.prepareSeatFolder ? () => this.prepareSeatFolder!(session, true) : undefined;
     if (this.launchTelemetry && binding.cwd) {
       composed = await this.launchTelemetry({ args: composed, nodeId: binding.nodeId, cwd: binding.cwd, session: session,
-        paneSession: session, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
-        warnings, keepProjectSettings: true, onStatusLineDecision: decision => { statusLineDecision = decision; } });
-    }
+        paneSession: session, seatFolder, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
+        warnings, keepProjectSettings: true, onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; } });
+    } else composed = withClaudeSeatFolder(composed, seatFolder, settingsSeat, binding.cwd, warnings, {
+      configDir: opts.configDir ?? undefined, onSeatFolderAdded: folder => { claudeNotesFolder = folder; },
+    });
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
     if (fellBack) {
       const autoMode = sentClaudeAutoMode(nativeArgs, settingsSeat);
@@ -1125,7 +1149,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       status: "inconclusive" as const, code: "awaiting_runtime",
       detail: "The in-place launch's current Claude prompt could not be observed.",
     };
-    // A retained frame can precede the shell's echo while the fork already owns the foreground.
+    // A retained frame can precede the shell's echo while the new Claude already owns the foreground.
     // Use the command sent to this pane so the boundary works with any shell prompt.
     if (shellInvocation) {
       const rows = screen.split(/\r?\n/);
@@ -1536,6 +1560,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         error: `Claude resume did not finish within ${Math.round(attempts * pollMs / 1000)}s; Claude may still be starting, so the launch was kept`,
         probe: probeEvidence,
         recovery: "attention_required",
+        // No gate and no other occupant was seen, only no proof yet: the conversation is unverified, not lost.
+        resumeUnproven: true,
         evidence: finalContent.split("\n").slice(-12).join("\n"),
       };
     }
@@ -1675,6 +1701,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         this.preserveMode(src, dest);
         record(dest, src, content);
       }
+      // Copied whole: a file its source gains later makes the copy behind it (seatSkillsBehindSource).
+      if (seatSkillsRoot && entry.category === "skill" && notProjected.length === 0) recordSeatSkillFolderCopied(seatSkillsRoot, targetDir, entry.absolutePath);
       const pluginLoss = seatSkillsRefused ? seatPluginSkillsLossNote(entry.effectiveId, skippedPluginSkills, seatSkillsRefused) : undefined;
       if (pluginLoss) warnings.push(pluginLoss);
     } else {
@@ -2326,22 +2354,76 @@ export interface ClaudeSelfReportRead {
   readFile(path: string): string;
   /** Whether a process with this PID is running. Default: signal 0 (a process we may not signal still exists). */
   isAlive?(pid: number): boolean;
+  /** When the file was last written (ms). Default: its stat. Binds a PID's file to the process that holds the PID now. */
+  mtimeMs?(path: string): number;
+  /** The file's bytes and its write time read through one open descriptor (as readClaudePidSessionId reads), so a report
+   *  that replaces the file between two path reads can't pair its new time with the old bytes. Preferred when present. */
+  readWithStat?(path: string): { text: string; mtimeMs: number };
 }
 
 const defaultSelfReportRead: ClaudeSelfReportRead = {
   listFiles: (dir) => fs.readdirSync(dir),
   readFile: (p) => fs.readFileSync(p, "utf8"),
   isAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; } },
+  mtimeMs: (p) => fs.statSync(p).mtimeMs,
+  readWithStat: (p) => {
+    const fd = fs.openSync(p, "r");
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 64 * 1024) throw new Error("not a session file");
+      return { text: fs.readFileSync(fd, "utf8"), mtimeMs: stat.mtimeMs };
+    } finally { fs.closeSync(fd); }
+  },
 };
 
 /** The seat's verified native Claude PID for the self-report read: only from a verified verdict for this same session.
  *  It names the last verified process, until the next completed reconciliation. The reconciler polls every 5 s but runs
- *  one pass at a time, so a slow pass leaves the stored verdict older than that. Until then the reader checks only that
- *  some process holds the PID (signal 0) and that its `<pid>.json` records the same `pid`; nothing binds the file to the
- *  process's start. So if the process ended and its number was reused, a surviving old file for that PID still reads as
- *  the seat's. */
+ *  one pass at a time, so a slow pass leaves the stored verdict older than that. With the same verdict's start time
+ *  (`pidStartedAt`), the reader binds the file to the process: written at or after that start. A dialog's `waiting` holds
+ *  a send only after the send gate also finds that PID with that start in fresh process reads before and after it. */
 export function verifiedSelfReportPid(verdict: SeatIdentityVerdict | null | undefined, sessionName: string): number | undefined {
   return verdict?.verdict === "verified" && verdict.sessionName === sessionName ? verdict.evidence.observedPid ?? undefined : undefined;
+}
+
+/** Whether a Claude dialog holds a send, bracketed by fresh process reads: the verified PID holds the verdict's own start
+ *  time in a census before `owns` is asked and in another after, so a reused PID's leftover `waiting` file can't hold a
+ *  send. Anything unread or different is false: unknown still delivers. */
+export async function claudeDialogHeldByCurrentProcess(input: {
+  pid: number | undefined;
+  startedAt: string | undefined;
+  /** A census that begins now (readProcessTableCensusNow), not a shared read already in flight. */
+  census: () => Promise<Array<{ pid: number; startedAt?: string }>>;
+  owns: () => boolean;
+  /** The seat's verified identity as it stands now (the PID and start `owns` reads by). Read after each census: when it no
+   *  longer names this PID with this start, the report `owns` reads isn't the process the censuses checked, so nothing holds. */
+  identity?: () => { pid: number | undefined; startedAt: string | undefined };
+  /** Each census's deadline: one that hasn't answered by then (or fails) counts as unread, so the send goes ahead. */
+  censusTimeoutMs?: number;
+}): Promise<boolean> {
+  const { pid, startedAt } = input;
+  if (pid === undefined || !startedAt || Number.isNaN(Date.parse(startedAt))) return false;
+  // The in-memory check first: an ordinary send to a seat with no dialog reported runs no process read.
+  if (!input.owns()) return false;
+  const deadline = input.censusTimeoutMs ?? 1_000;
+  const current = async () => {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), deadline); timer.unref?.(); });
+    try {
+      const rows = await Promise.race([input.census(), late]);
+      if (!rows) return false; // late: unread, and a later answer is ignored
+      const row = rows.find((r) => r.pid === pid);
+      return !!row?.startedAt && Date.parse(row.startedAt) === Date.parse(startedAt);
+    } finally { clearTimeout(timer); }
+  };
+  const same = () => {
+    if (!input.identity) return true;
+    const now = input.identity();
+    return now.pid === pid && !!now.startedAt && Date.parse(now.startedAt) === Date.parse(startedAt);
+  };
+  // Bracketed: the verified process holds the PID before and after a fresh read of its report, and the identity `owns` reads
+  // by is still that process after each wait. The report is read again last: a clear that arrived during the second census
+  // ends the hold.
+  try { return await current() && same() && input.owns() && await current() && same() && input.owns(); } catch { return false; }
 }
 
 /** Read the freshest self-report for `sessionName` as ladder evidence, or null.
@@ -2357,17 +2439,32 @@ export function readClaudeSelfReportEvidence(input: {
   /** The seat's verified native Claude PID. Its own `<pid>.json` is the seat's, whatever its `name` (the conversation
    *  title, which `/rename` changes) says, while a process holds that PID; verifiedSelfReportPid names the limit. */
   pid?: number;
+  /** That process's start time, from the same verified verdict. With it, the PID's file counts as this process's only when
+   *  it was written at or after that start (as readClaudePidSessionId binds it), so a surviving file from an earlier process
+   *  that held the PID isn't read as this one's. */
+  pidStartedAt?: string;
   read?: ClaudeSelfReportRead;
 }): import("../domain/activity-taxonomy.js").ActivityEvidence | null {
   const read = input.read ?? defaultSelfReportRead;
   try {
-    let best: { status: string; statusUpdatedAt: number; file: string } | null = null;
+    // `bound`: read from the current process's own file, written at or after that process started. Only a bound report's
+    // `waiting` says a dialog owns input now; a name match (or a PID file older than its process) can be a leftover.
+    let best: { status: string; statusUpdatedAt: number; file: string; bound: boolean } | null = null;
     if (input.pid !== undefined && (read.isAlive ?? defaultSelfReportRead.isAlive!)(input.pid)) {
       try {
-        const record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, `${input.pid}.json`))) as
+        const file = nodePath.join(input.sessionsDir, `${input.pid}.json`);
+        // The bytes and their write time from one descriptor when the reader offers it (the default does).
+        const together = read.readWithStat ? read.readWithStat(file) : null;
+        const record = JSON.parse(together ? together.text : read.readFile(file)) as
           { pid?: unknown; status?: unknown; statusUpdatedAt?: unknown };
         if (record.pid === input.pid && typeof record.status === "string" && typeof record.statusUpdatedAt === "number") {
-          best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file: `${input.pid}.json` };
+          const started = input.pidStartedAt ? Date.parse(input.pidStartedAt) : Number.NaN;
+          let written = together ? together.mtimeMs : Number.NaN;
+          if (!together) { try { written = (read.mtimeMs ?? defaultSelfReportRead.mtimeMs!)(file); } catch { /* unread: not bound */ } }
+          // As readClaudePidSessionId binds it: written at or after the process's start, with no allowance. The send gate
+          // also re-reads the process table around its read (startup.ts), so a reused PID's leftover file can't hold a send.
+          const bound = Number.isFinite(started) && Number.isFinite(written) && written >= started;
+          best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file: `${input.pid}.json`, bound };
         }
       } catch { /* no file for this process: the name match below, as before */ }
     }
@@ -2382,7 +2479,7 @@ export function readClaudeSelfReportEvidence(input: {
       if (record.name !== input.sessionName) continue;
       if (typeof record.status !== "string" || typeof record.statusUpdatedAt !== "number") continue;
       if (!best || record.statusUpdatedAt > best.statusUpdatedAt) {
-        best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file };
+        best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file, bound: false };
       }
     }
     if (!best) return null;
@@ -2403,7 +2500,8 @@ export function readClaudeSelfReportEvidence(input: {
       case "shell":
         return { ...base, activity: "idle-at-prompt", backgroundWork: true };
       case "waiting":
-        return { ...base, needsInput: { count: 1, reason: "dialog owns input" } };
+        // Only the current process's own report says a dialog owns input now; any other `waiting` reads as unknown.
+        return best.bound ? { ...base, needsInput: { count: 1, reason: "dialog owns input" } } : null;
       default:
         return null; // unknown vocabulary — undocumented internal, never guess
     }

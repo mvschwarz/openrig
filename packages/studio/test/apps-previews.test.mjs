@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { toHtml } from "./browser/tpl-string.mjs";
-import place, { placeTpl, previewsTpl, previewHref, previewState, previewHeld, heldTpl, shareTpl, PWORDS, AWORDS, topTripNow, chosenAnyway, chooseAnyway } from "../web/places/apps/index.mjs";
+import place, { placeTpl, previewsTpl, previewHref, previewState, previewHeld, heldTpl, shareTpl, PREVIEW_WORDS as PWORDS, AWORDS, topTripNow, chosenAnyway, chooseAnyway } from "../web/places/apps/index.mjs";
 import { APP_PATH } from "../web/shell/markdown.mjs";
 import * as nodeFs from "node:fs"; import * as nodeOs from "node:os"; import * as nodePath from "node:path";
 const require_fs = () => nodeFs, require_os = () => nodeOs, require_path = () => nodePath;

@@ -23,6 +23,7 @@ import {
 } from "../lib/codex-auth.js";
 import { localSelfHostId, originFor, runOnSshHost, type RunOnHostDeps } from "../lib/run-on-host.js";
 import { realDeps } from "./daemon.js";
+import { markNeedsNoDaemon } from "../selected-home.js";
 
 export interface AuthCommandDeps {
   /** env source (default process.env) — tests point CODEX_HOME at a fixture. */
@@ -89,9 +90,12 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
     }, depsOverride?.host);
   };
 
-  const auth = new Command("auth").description(
+  // CLI-local: no auth command needs an OpenRig daemon (they work on a Codex home, and login starts the Codex CLI), so
+  // each runs for a selected home that names no daemon (#5755). With --host it runs on another machine, where the same
+  // holds.
+  const auth = markNeedsNoDaemon(new Command("auth").description(
     "Manage agent auth profiles (CLI-local; runtime via --runtime). Tokens are never printed, logged, or stored.",
-  );
+  ));
 
   withHome(withRuntime(auth.command("status")))
     .description("Auth-file presence + login state (no secrets).")
@@ -123,6 +127,8 @@ It copies the home's active login (auth.json) as it is now. It replaces a profil
 (replaced_profile). It waits briefly for another command saving that profile, and a note says if it went ahead without it.
 It starts no sign-in, activates nothing and restarts no seat: rig auth switch activates a profile.
 A home whose config.toml keeps the login in the OS keyring (cli_auth_credentials_store) has no auth.json to save.
+On Windows it saves only a login file that your account owns, or that the Administrators group owns when you run it in an
+administrator shell. Otherwise it names the owner and how to change it.
 
 With --host, the save runs on that machine, over its SSH entry, as the entry's user, and saves that machine's login there.
 Without --codex-home it uses that user's default Codex home there (its CODEX_HOME, else ~/.codex), the home
@@ -134,7 +140,7 @@ the login stays on that machine.`)
       const home = paths(opts.codexHome);
       const r = authSave(home, profile);
       if (!r.ok) {
-        return fail(r.store ? `${r.reason} (no auth.json in ${home.codexHome}, whose config.toml sets cli_auth_credentials_store = "${r.store}": Codex may keep this login in the OS keyring, which rig auth doesn't read)` : r.reason);
+        return fail(r.store ? `${r.reason} (no auth.json in ${home.codexHome}, whose config.toml sets cli_auth_credentials_store = "${r.store}": Codex may keep this login in the OS keyring, which rig auth doesn't read)` : r.detail ? `${r.reason} (${r.detail})` : r.reason);
       }
       console.log(`codex_home: ${home.codexHome}`);
       console.log(`user: ${accountName()}`);
@@ -204,11 +210,13 @@ home, account name, profile path, the switch to activate it and, when one is kep
             else if (event.state === "signed_in") console.log("state: signed in");
             else if (event.state === "earlier_attempt") {
               console.log(`earlier_attempt: ${event.name ?? "unnamed"} ${event.outcome}${event.attemptDir ? ` (kept: ${event.attemptDir})` : ""}`);
+              if (event.detail) console.log(`note: ${event.detail}`);
             }
           },
         });
         console.log(`outcome: ${r.outcome}${r.fromEarlierAttempt ? " (an earlier attempt's sign-in)" : ""}`);
         if (r.reason) console.log(`reason: ${r.reason}`);
+        if (r.detail) console.log(`note: ${r.detail}`);
         if (r.outcome === "saved") {
           console.log(`saved_profile: ${r.name}`);
           console.log(`replaced_profile: ${r.replaced ? "yes" : "no"}`);

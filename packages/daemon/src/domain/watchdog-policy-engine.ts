@@ -85,6 +85,8 @@ export interface DeliveryOutcome {
   sent?: boolean;
   /** Failed occurrence is finished; a recurring job can start its next normal cycle. */
   occurrenceComplete?: boolean;
+  /** The occurrence's duty was done elsewhere, as an operator recorded: complete and accounted once, never a delivery. */
+  fulfilledElsewhere?: boolean;
   /** A retained receipt or retry time was checked; no new input attempt happened. */
   deferred?: boolean;
   reconciled?: boolean;
@@ -94,6 +96,8 @@ export interface DeliveryOutcome {
   terminalReason?: string;
   /** The recipient actually used after the dispatch re-check. */
   targetSession?: string;
+  /** The transport's own attempt id on the send's delivery evidence, so the wake attempt's record names it. */
+  transportAttemptId?: string;
   /** A seat move changed the recipient before any input (#4420): nothing was written, and the occurrence is still owed
    *  to the current recipient without spending an attempt. */
   recipientChanged?: boolean;
@@ -149,6 +153,9 @@ export interface WatchdogDeliverySource {
 }
 
 /** The status a delivery is recorded under: at a queue-only seat, what the reminder became, never a typed `ok`. */
+/** The history's skip reason for an occurrence an operator recorded as fulfilled elsewhere (no reminder delivered). */
+export const OCCURRENCE_FULFILLED_ELSEWHERE = "occurrence_fulfilled_elsewhere";
+
 export function deliveryStatusLabel(delivery: Pick<DeliveryOutcome, "status" | "code">): string {
   return delivery.status === "ok" && isQueueOnlyDeliveryCode(delivery.code) ? delivery.code : delivery.status;
 }
@@ -298,6 +305,8 @@ const PHASE_C_BUILTIN_POLICIES: ReadonlyArray<Policy> = [
  */
 const QUIET_SKIP_REASONS = new Set<string>([
   "not_due",
+  // An idle lead notice job's pass with nothing new to tell (no idle seat past its threshold, or each already told).
+  "idle_lead_nothing_new",
   // Quiet hours: the window's release job while quiet is still on. Nothing changed, so no history row or event per minute.
   "quiet_hours_still_on",
   // A person's mode before its scheduled end (mode-scheduled-end): the same, for every minute it waits.
@@ -758,8 +767,19 @@ export class WatchdogPolicyEngine {
       // whether to record + emit.
       this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
       this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
-      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason) || (outcome.reason === "occupant_generation_unresolved"
-        && this.historyLog.listForJob(job.jobId, 1)[0]?.skipReason === outcome.reason);
+      // Told once, then quiet while it repeats: an unresolved occupant, and an idle seat with no lead to tell.
+      // An idle seat with no lead repeats only while the same seats are without a lead for the same reasons: a rig job's
+      // second such seat is recorded too.
+      const noLeadOf = (notes: unknown) => JSON.stringify(((notes as { noLead?: Array<{ seat: string; reason: string }> } | null | undefined)?.noLead ?? [])
+        .map((n) => [n.seat, n.reason]).sort());
+      // The job's last entry is read only for the reasons that repeat quietly, as before.
+      const repeats = (): boolean => {
+        const last = this.historyLog.listForJob(job.jobId, 1)[0];
+        return last?.skipReason === outcome.reason
+          && (outcome.reason !== "idle_lead_no_lead" || noLeadOf(last.evaluationNotes) === noLeadOf(outcome.notes));
+      };
+      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason)
+        || ((outcome.reason === "occupant_generation_unresolved" || outcome.reason === "idle_lead_no_lead") && repeats());
       if (isQuiet) {
         this.countQuiet(job.jobId, outcome.reason);
         return {
@@ -1265,12 +1285,14 @@ export class WatchdogPolicyEngine {
       history = this.historyLog.record({
         jobId: job.jobId,
         evaluatedAt,
-        outcome: delivery.reconciled ? "skipped" : delivery.status === "retained" ? "skipped" : delivery.status === "ok" ? "sent"
+        outcome: delivery.fulfilledElsewhere || delivery.reconciled ? "skipped" : delivery.status === "retained" ? "skipped" : delivery.status === "ok" ? "sent"
           : isRefusedInteractive(delivery.error) ? "refused" : "failed",
-        skipReason: delivery.reconciled ? "delivery_receipt_reconciled" : delivery.status === "retained" ? "typing_guard_retained" : null,
+        skipReason: delivery.fulfilledElsewhere ? OCCURRENCE_FULFILLED_ELSEWHERE
+          : delivery.reconciled ? "delivery_receipt_reconciled" : delivery.status === "retained" ? "typing_guard_retained" : null,
         deliveryTargetSession: actualTarget,
-        // `sent` with a queue-only status (watchdog-history-log.ts) means it reached the seat's queue, not typed.
-        deliveryStatus: deliveryStatusLabel(delivery),
+        // `sent` with a queue-only status (watchdog-history-log.ts) means it reached the seat's queue, not typed. An occurrence
+        // fulfilled elsewhere says so, never a delivery status of its own.
+        deliveryStatus: delivery.fulfilledElsewhere ? OCCURRENCE_FULFILLED_ELSEWHERE : deliveryStatusLabel(delivery),
         deliveryMessage: digest?.line ?? delivery.sentMessage ?? sentMessage ?? outcome.message,
         // OPR.0.5.6.24 — the delivery error/reason string survives into the
         // durable record so a policy can distinguish an interactive-prompt

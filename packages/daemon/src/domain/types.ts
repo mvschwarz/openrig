@@ -29,6 +29,8 @@ export interface ContinuityState {
 }
 
 export interface Node {
+  /** Immutable seat-owned file placement when its current logical name differs from the storage key. */
+  seatStorageKey?: string;
   inputRoute?: "typed" | "native";
   id: string;
   rigId: string;
@@ -247,11 +249,16 @@ export type RigEvent =
   | { type: "restore.completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "restore.subset_completed"; rigId: string; snapshotId: string; result: RestoreResult }
   | { type: "node.held"; rigId: string; nodeId: string; logicalId: string; reason: string }
+  // A person acknowledged one full-restore attempt's attention for one occupant session when the strict reconciler
+  // couldn't prove recovery. Not a recovery: the outcome stays, and `unproven` names what the reconciler couldn't show.
+  // Its own type, so no reader of `restore.outcome_reconciled` takes it for one.
+  | { type: "restore.outcome_acknowledged"; rigId: string; nodeId: string; attemptId: number; from: "failed" | "attention_required"; sessionId: string; reason: string; unproven: { code: string; detail: string; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence } }
   // L3: appended (never replaces) when reconcileNodeRuntimeTruth upgrades a
   // failed/attention_required restoreOutcome to operator_recovered after
   // visible-runtime-evidence preconditions hold. The original failure event
   // is preserved in the log; this event records the audit trail of the upgrade.
-  | { type: "restore.outcome_reconciled"; rigId: string; nodeId: string; attemptId: number; from: "failed" | "attention_required"; to: "operator_recovered"; evidence: import("./runtime-recovery.js").RecoveryEvidence | { source: string; reason?: string; kind?: string; state?: string; runtimeCwdVerified?: boolean } }
+  /** `to: "resumed"` is a later proof of an unproven resume (evidence source `later_proof`), never an operator recovery. */
+  | { type: "restore.outcome_reconciled"; rigId: string; nodeId: string; attemptId: number; from: "failed" | "attention_required"; to: "operator_recovered" | "resumed"; evidence: import("./runtime-recovery.js").RecoveryEvidence | { source: string; reason?: string; kind?: string; state?: string; runtimeCwdVerified?: boolean } }
   | ({ type: "agent.runner_observation"; rigId: string } & RunnerObservation)
   | { type: "agent.activity"; rigId: string; nodeId: string; sessionName: string; runtime: string | null; activity: AgentActivity }
   /** What one send's own result says was admitted, written and seen on screen, for the seat and
@@ -382,6 +389,9 @@ export type RigEvent =
   | { type: "pod.created"; rigId: string; podId: string; namespace: string; label: string }
   | { type: "pod.deleted"; rigId: string; podId: string }
   | { type: "node.startup_pending"; rigId: string; nodeId: string; startupProof?: StartupProofSelection }
+  /** A resumed start typed its resume notice (resume-notice.ts); `resumedAfter` names the run it resumed after, so a retry
+   *  of the same resume isn't told again. */
+  | { type: "node.startup_resume_notice"; rigId: string; nodeId: string; sessionId: string; resumedAfter: string }
   | { type: "node.startup_first_input_passed"; rigId: string; nodeId: string; sessionId: string; path: string; submission: "unconfirmed" }
   | { type: "node.startup_model_passed"; rigId: string; nodeId: string; sessionId: string; model: string; resume: boolean }
   | { type: "node.startup_ready"; rigId: string; nodeId: string; previousStatus?: "failed" | "attention_required";
@@ -441,7 +451,9 @@ export type RigEvent =
   // closure transitions, etc.). Lets the view-event-bridge wake SSE
   // consumers on /api/views/:name/sse when ANY queue state mutation
   // changes a view result-set, not just create/handoff/claim/unclaim.
-  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[] }
+  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[];
+      /** A filing correction (queue tag --remove): what it took away and added, so a log reader rebuilds the tags. */
+      tagsRemoved?: string[]; tagsAdded?: string[] }
   // A person's clicked answer recorded on an ask with questions: `answered` of `questions` now have an answer, and
   // `complete` says whether that's all of them. A partial set is a change to the ask, not its answer: the ask stays open
   // until the set is complete and returned.
@@ -465,6 +477,8 @@ export type RigEvent =
   // settings.changed: an HTTP caller set or reset a setting that defines what this daemon may reach.
   // Stored, so a person asking later why the file surface changed has something to find.
   | { type: "settings.changed"; key: string; action: "set" | "reset" }
+  // A turn-on is about to restart Studio to add this app (studio-enable-app.ts announceTurningOn); open Studio pages say so.
+  | { type: "studio.app_turning_on"; id: string; name: string }
   // PL-004 Phase C: daemon-native Watchdog supervision tree events.
   // Three policies in scope (periodic-reminder, artifact-pool-ready,
   // edge-artifact-required); workflow-keepalive deferred to Phase D.
@@ -734,6 +748,10 @@ export interface RestoreNodeResult {
   error?: string;
   /** Pane evidence captured when status is `attention_required` (L3, optional). */
   attentionEvidence?: string | null;
+  /** With `attention_required`: the resume was kept but couldn't be proven (no gate, no proof of another conversation). The
+   *  seat's conversation is unverified, not lost. On the managed launch path a later proof settles it; the legacy direct
+   *  restore path marks it but can't be settled later. */
+  resumeUnproven?: true;
   /** Managed guidance block ids the seat's guidance file still lacks after restore. The seat keeps
    *  its own status (a resumed session is still running); this only discloses the gap. */
   guidanceGaps?: string[];
@@ -1149,7 +1167,10 @@ export interface NodeInventoryEntry {
     seq: number;
     lastSwap: { generation: string; at: string } | null;
     /** A typed usage limit ended the last turn (the activity reads unknown): when it was seen and its stated reset. */
-    usageLimit?: { rung: string; observedAt: string; resetsAt: string | null };
+    usageLimit?: { rung: string; observedAt: string; resetsAt: string | null;
+      /** Where the stated reset stands at this read: ahead (pending), passed with recovery unconfirmed until newer
+       *  evidence (passed), or not stated (unknown). See heldUsageLimitOf. */
+      reset: "pending" | "passed" | "unknown" };
   } | null;
   /**
    * ARCH RULING 3a947fb1 (FR-7 additive) — the seat's RAW `lastActivityAt`
@@ -1207,6 +1228,9 @@ export interface NodeInventoryEntry {
    *  this keeps the failure's text as the receipt (`since` is its UTC time). It is not attention: the session runs and
    *  takes work. Absent otherwise, which claims nothing. Read from records already kept; nothing new is probed. */
   conversationUnverified?: { since: string; detail: string };
+  /** Present when a person acknowledged this occupant's current full-restore attention without proof of recovery:
+   *  `restoreOutcome` and `continuityOutcome` are unchanged, and `unproven` says what the reconciler couldn't show. */
+  restoreAcknowledgment?: { attemptId: number; reason: string; unproven: { code: string; detail: string } };
   /** A running agent seat's `rig` command against the daemon's own (seat-rig-cli.ts), from the first `rig` on its agent's
    *  PATH: a seat link its launch put there, or for a managed launch without one whatever the daemon's PATH found. `stale`
    *  when that is another OpenRig CLI than the daemon's (a seat launched before an upgrade keeps its rig), `broken` when
@@ -1850,7 +1874,8 @@ export interface EnvReceipt {
   kind: "compose";
   composeFile: string;
   projectName: string;
-  services: Array<{ name: string; status: string; health?: string | null }>;
+  /** `kind` is set when Docker didn't say whether the container is a replica or a one-off of `docker compose run`. */
+  services: Array<{ name: string; status: string; health?: string | null; kind?: "unknown" }>;
   waitFor: Array<{ target: RigServicesWaitTarget; status: "healthy" | "unhealthy" | "pending"; detail?: string | null }>;
   capturedAt: string;
 }

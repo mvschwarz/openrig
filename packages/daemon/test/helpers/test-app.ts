@@ -99,7 +99,6 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "203_outbox_runner_receipts_index.sql": "indexes outbox_entries' runner receipts (027 and 100 are excluded); runner and outbox suites migrate ALL_MIGRATIONS.",
   "089_classification_identity_provenance.sql": "extends project_classifications (028 is excluded); classifier fixtures migrate it inline.",
   "129_stream_dispositions.sql": "companion of project_classifications (028 is excluded); stream-disposition suites migrate it inline.",
-  "130_stream_subscriptions.sql": "stream reader subscriptions and retention marks; stream suites migrate it inline.",
   "131_stream_retention_floor.sql": "stream retention's pre-upgrade floor; stream suites migrate it inline.",
   "133_stream_reader_actions.sql": "stream reader actions; stream suites migrate it inline.",
   "030_views_custom.sql": "custom-views subsystem table — views suites migrate it inline.",
@@ -150,6 +149,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "239_outbox_text_scrubbed.sql": "extends outbox_entries (027 is excluded) with the send log's text-scrubbed time and its index; send-log retention suites use ALL_MIGRATIONS.",
 };
 
+// Seat identity migration 241 extends stream_subscriptions, so its prerequisite 130 now travels with this fixture.
 /** Seam B R6: the full-fixture migration list, exported so file-backed DB-reopen tests migrate IDENTICALLY to
  *  createFullTestDb: every shipped migration except the declared exclusions above. */
 export const migrationsForFullTestDb = ALL_MIGRATIONS.filter((migration) => !(migration.name in migrationsForFullTestDbExclusions));
