@@ -152,6 +152,33 @@ window.harness = { async run() {
     check("another reload retains its words and Work warning without resend", !!w.host.querySelector("[data-queue-unknown]") && /couldn't confirm.*queue/.test(w.host.textContent) && !w.host.querySelector("[data-queue-unknown] button"));
     check("the uncertain Retry never repeats the original send", w.H.sent.length === 1 && w.H.held.length === 2);
   } finally { w.close(); }
+  for (const unknown of [false, true]) for (const alreadyWaiting of [false, true]) {
+    w = world();
+    const label = `${unknown ? "uncertain" : "refused"} conversion, ${alreadyWaiting ? "existing" : "later"} duplicate`;
+    try {
+      await w.open(); await w.send("retired duplicate");
+      if (alreadyWaiting) await w.send("retired duplicate");
+      w.H.answer = { ok: false, status: 502, retired: true, ...(unknown ? { unknown: true } : {}) }; await w.act(0, true);
+      await w.open(false, true);
+      if (!alreadyWaiting) await w.send("retired duplicate");
+      check(`${label}: saved retirement excludes a native copy`, w.saved().some((e) => e.phase === (unknown ? "queueUnknown" : "failed") && e.noNativeCopy === true));
+      check(`${label}: the remaining send expects one copy`, w.saved().find((e) => e.phase === "held")?.before === 0, JSON.stringify(w.saved()));
+      await w.open(false, true);
+      check(`${label}: reload does not adjust the baseline twice`, w.saved().find((e) => e.phase === "held")?.before === 0);
+      w.H.messages = [{ from: "me", by: "you", text: "retired duplicate", at: new Date().toISOString() }]; await w.open(false, true);
+      check(`${label}: one native copy clears only the later send`, w.held().length === 0 && w.saved().length === 1, JSON.stringify(w.saved()));
+      check(`${label}: the conversion keeps its recovery control`, unknown ? !!w.host.querySelector("[data-queue-unknown]") : !!w.host.querySelector("[data-failed] [data-resend]"), w.host.textContent);
+      if (!unknown) {
+        await w.send("retired duplicate");
+        w.H.answer = { ok: false, status: 502, retired: true }; await w.act(0, true);
+        check(`${label}: refused Retry does not subtract another expected copy`, w.saved().find((e) => e.phase === "held")?.before === 1);
+        w.H.answer = { ok: true }; await w.act(0, true);
+        check(`${label}: successful Retry leaves an older native copy unmatched`, w.held().length === 1 && w.saved().find((e) => e.phase === "held")?.before === 1);
+        w.H.messages.push({ from: "me", by: "you", text: "retired duplicate", at: new Date().toISOString() }); await w.open();
+        check(`${label}: the next new copy clears the remaining send`, w.held().length === 0);
+      }
+    } finally { w.close(); }
+  }
   return out;
 } };
 </script></body></html>
