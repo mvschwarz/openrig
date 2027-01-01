@@ -8,6 +8,22 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
+
 /** The skill's starter front pages (templates/): the default page a writer fills, or sets aside for its own. */
 export const TEMPLATES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
 /** The starter page for a day, with the draft's header, band and dateline (the day and its writer) in: busy or quiet. null when the
@@ -644,9 +660,10 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
   const desk = new Map();
   for (const j of inBandJournals) { const had = desk.get(j.slug); if (!had || j.date > had.date || (j.date === had.date && Date.parse(j.at ?? "") > Date.parse(had.at ?? ""))) desk.set(j.slug, j); }
   const journals = [...desk.values()];
-  // A journal's drewOn names its own day's posts by id and the day before's as <that day>/<id>. Every journal in the band counts, so a post
-  // the set-aside one used isn't told again as another post.
-  const used = new Set(inBandJournals.flatMap((x) => (x.drewOn ?? []).map((id) => (String(id).includes("/") ? String(id) : `${x.date}/${id}`))));
+  // A journal's drewOn names its own day's posts by id and the day before's as <that day>/<id>. Only the journals shown count: a post only
+  // the set-aside one drew on (the day before's correction) is in no journal on this page, and today's journal starts after that
+  // correction, so it's told here as another post or nowhere.
+  const used = new Set(journals.flatMap((x) => (x.drewOn ?? []).map((id) => (String(id).includes("/") ? String(id) : `${x.date}/${id}`))));
   const other = posts.filter((x) => !used.has(`${x.date}/${x.slug}`));
   // What's waiting on people: every open Needs you item (its title and workstream), plus any ref the band's pieces link that isn't open now.
   // From every journal in the band, not only the one shown per workstream: a ref only the day before's in-band correction links still counts.
@@ -720,7 +737,7 @@ export function studioGet(pathname, { port, socket = null, timeoutMs = 8000, alo
 
 /** The default local socket paths, in the order they're tried: where a Studio with a sign-in listens when its config names none, then
  *  <home>/.openrig/studio/run/local.sock, where a Studio started with that environment listens. */
-const DEFAULT_SOCKETS = () => [path.join(os.homedir(), ".studio-ui", "local.sock"), path.join(os.homedir(), ".openrig", "studio", "run", "local.sock")];
+const DEFAULT_SOCKETS = () => [path.join(userHomeOf(), ".studio-ui", "local.sock"), path.join(userHomeOf(), ".openrig", "studio", "run", "local.sock")];
 /**
  * Which way to reach THIS Studio: the local socket its config names, else its own port. Only when there's no port, or the port can't be
  * reached at all, the default socket: on a machine running several Studios that path is whichever Studio took it last, so reading it first

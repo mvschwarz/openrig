@@ -1155,6 +1155,16 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(live.id)).toEqual({ status: "superseded" });
     });
 
+    it("#5222: the shell it starts in the kept pane is a login shell, as a fresh pane's is", async () => {
+      const { rigId, nodeIds } = seedPodAwareRig();
+      seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+      liveDriver(rigId, nodeIds[0]!);
+      const result = await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": readyAdapter("claude-code") }, keepPane: true });
+      expect(result.launched).toEqual([expect.objectContaining({ logicalId: "dev.driver", status: "fresh-primed" })]);
+      // The command stays the explicit default shell (KI-14); the option starts it with -l.
+      expect((tmux as any).respawnPane).toHaveBeenCalledWith("%7", "/bin/zsh", expect.objectContaining({ loginShell: true }));
+    });
+
     it("#3253: a takeover chooses its path before the process is ended, and goes ahead without a limit it can't apply", async () => {
       const { rigId, nodeIds } = seedPodAwareRig();
       seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
@@ -1362,6 +1372,35 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
         expect(JSON.stringify(result)).not.toContain("transient-only");
         expect(JSON.stringify(db.prepare("SELECT * FROM snapshots").all())).not.toContain("transient-only");
       } finally { child.kill("SIGTERM"); await once(child, "close"); fs.rmSync(root, { recursive: true, force: true }); }
+    }, 15_000);
+
+    // #3245: the token-only provider switch relaunches the running Claude's own arguments; with launch.claude_sideload
+    // off they leave off what a fresh launch would, so Claude doesn't refuse them under managed disableSideloadFlags.
+    it.skipIf(!["darwin", "linux"].includes(process.platform))("provider takeover with launch.claude_sideload off leaves the plugin-backed agent and plugin folders off the captured launch", async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-sideload-"));
+      const executable = path.join(root, "claude"), script = path.join(root, "owned-child.cjs");
+      fs.writeFileSync(executable, '#!/bin/sh\nprintf "  --agent <agent>  Agent\\n  --plugin-dir <path>  Plugin\\n  --settings <file>  Settings\\n  --model <model>  Model\\n  --resume <id>  Resume\\n"\n', { mode: 0o755 });
+      fs.writeFileSync(script, 'console.log("ready");setInterval(()=>{},1000)');
+      const child = spawn(process.execPath, [script, "--agent", "openrig:reviewer", "--plugin-dir", "/seat/plugin", "--plugin-dir=/extra", "--model", "opus"], {
+        env: { PATH: process.env.PATH!, HOME: root }, stdio: ["ignore", "pipe", "ignore"],
+      });
+      vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+      try {
+        await once(child.stdout!, "data");
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        liveDriver(rigId, nodeIds[0]!);
+        (tmux as any).differingSessionEnv = vi.fn(async () => []);
+        tmux.getPanePid.mockResolvedValue(child.pid! as never);
+        processes = [{ pid: child.pid!, ppid: process.pid, pgid: child.pid!, tpgid: child.pid!, command: `${executable} --session-id original`, executableName: "claude", startedAt: "Fri Oct 9 07:00:00 2026" }];
+        const adapter = readyAdapter("claude-code");
+        (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
+        const result = await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true, keepClaudeLaunch: true });
+        expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ claudeLaunch: expect.objectContaining({
+          args: ["--model", "opus"], dropped: ["--agent", "--plugin-dir"],
+        }) }), expect.anything());
+        expect(result.warnings?.join(" ")).toContain("claude_sideload_off: not carried from the running Claude, because launch.claude_sideload is off and each loads through a plugin: --agent openrig:reviewer, --plugin-dir /seat/plugin, --plugin-dir /extra");
+      } finally { vi.unstubAllEnvs(); child.kill("SIGTERM"); await once(child, "close"); fs.rmSync(root, { recursive: true, force: true }); }
     }, 15_000);
 
     // #4797's kept model reaches the one route with captured arguments too: it goes with the captured launch, whose

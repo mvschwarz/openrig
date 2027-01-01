@@ -324,7 +324,7 @@ const skillOf = (w: ReturnType<typeof world>, logical: string, runtime: "claude-
 describe("a pick's moves hold under failure, overlap and a switch", () => {
   // Prepares a runtime switch's target materials up to the adapter's projection, which stops it: what's on disk then is the switch's.
   const switchTo = async (w: ReturnType<typeof world>, node: unknown, runtime: "claude-code" | "codex") => {
-    const m = planRuntimeSwitchMaterials({ db: w.db, node: node as never, rigName: "studio", canonicalSession: "dev-claude@studio", runtime, explicit: {}, saved: null,
+    const m = planRuntimeSwitchMaterials({ db: w.db, node: node as never, rigName: "studio", canonicalSession: "dev-claude@studio", claudeSideload: true, runtime, explicit: {}, saved: null,
       openrigHome: process.env["OPENRIG_HOME"], resolution: { skillsRoot: w.deps.catalogRoot } });
     await expect(m.prepare({} as never, { project: async () => { throw new Error("stop here"); } } as never)).rejects.toThrow("stop here");
   };
@@ -502,7 +502,7 @@ describe("an app's skills across stale owners, an edited copy and a target that 
   const claudeOwners = (w: ReturnType<typeof world>) => w.manifest("dev.claude", "claude-code").topologySelections;
   const doodleText = (w: ReturnType<typeof world>) => readFileSync(join(w.claudeSkill, "SKILL.md"), "utf8");
   const switchTo = async (w: ReturnType<typeof world>, runtime: "claude-code" | "codex") => {
-    const m = planRuntimeSwitchMaterials({ db: w.db, node: w.claude as never, rigName: "studio", canonicalSession: "dev-claude@studio", runtime, explicit: {}, saved: null,
+    const m = planRuntimeSwitchMaterials({ db: w.db, node: w.claude as never, rigName: "studio", canonicalSession: "dev-claude@studio", claudeSideload: true, runtime, explicit: {}, saved: null,
       openrigHome: process.env["OPENRIG_HOME"], resolution: { skillsRoot: w.deps.catalogRoot } });
     await expect(m.prepare({} as never, { project: async () => { throw new Error("stop here"); } } as never)).rejects.toThrow("stop here");
   };

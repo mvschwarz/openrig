@@ -27,6 +27,9 @@ export const TALK_WORDS = Object.freeze({
   leave: (key: string) => `Talk doesn't send ${key}, which would leave a command line behind. Switch to Full terminal if you mean it.`,
   quit: "The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.",
   plain: "A plain terminal is view-only in Talk. Full terminal lets you type.",
+  // What's in front, said in Full terminal: typing goes through there, so there's nothing to switch to.
+  quitFull: "The agent has quit, so this is now a plain command line. Restart it to talk to it again.",
+  plainFull: "This is a plain command line.",
   unread: "Talk couldn't read yet what's running in this terminal, so it didn't send that. Try again in a moment, or switch to Full terminal.",
   unchecked: "Talk couldn't check that line before it ran, so none of it was sent. Send it one key at a time, or switch to Full terminal.",
   // After a refusal at Enter (decision.clear): what was typed on that line was in the agent's input, where the next message would join it.

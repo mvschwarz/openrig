@@ -5,7 +5,8 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { TmuxAdapter, defaultTmuxFileOps } from "../src/adapters/tmux.js";
-import { describeUnrunLaunch, withUnrunLaunch } from "../src/domain/unrun-launch.js";
+import { describeFailedLaunchScreen, describePaneTail, describeUnrunLaunch, withUnrunLaunch } from "../src/domain/unrun-launch.js";
+import { hasTranscriptSecret, redactTranscriptContent } from "../src/domain/transcript-redaction.js";
 
 const run = promisify(execFile);
 const quote = (s: string) => "'" + s.replaceAll("'", "'\"'\"'") + "'";
@@ -18,6 +19,68 @@ const PRESENT = "OpenRig typed its launch line, and its launch script is still p
 // A surviving script isn't proof the line wasn't run: the message never says it wasn't.
 const NOT_RUN_CLAIM = /hasn't run it|never ran|didn't run|wasn't run|still unread/;
 
+// A long private key whose BEGIN line scrolled above the captured lines: its body and END line are in the capture, and the
+// tail masks them, recognized from the closing marker. Built at run time, so no key-shaped literal sits in the source.
+describe("a private key whose BEGIN line is outside the captured lines", () => {
+  const body = Array.from({ length: 30 }, (_, i) => `${"MIIEv" + String.fromCharCode(65 + (i % 26))}${"Q".repeat(58)}`);
+  const end = ["-----END", "PRIVATE", "KEY-----"].join(" ");
+  it("masks its body and END line in the described error", async () => {
+    // What tmux returns for the last 40 lines: no BEGIN line, the body, the END line and a prompt after it.
+    const capture = [...body, end, "$ "].join("\n");
+    const said = await describePaneTail({ capturePaneContent: vi.fn(async () => capture) }, "%3");
+    for (const line of body) expect(said).not.toContain(line.slice(0, 20));
+    expect(said).toContain("[REDACTED]");
+    expect(said).not.toContain("-----END");
+    const failed = await describeFailedLaunchScreen({ capturePaneContent: vi.fn(async () => capture) }, "seat@rig", "%3");
+    for (const line of body) expect(failed).not.toContain(line.slice(0, 20));
+  });
+  // The same key in a JSON-serialized line, its lines broken with escaped "\\n": every chunk goes, in both quote paths.
+  it("masks it when its lines break with escaped line breaks, on one line", async () => {
+    const capture = `{"out":"${body.slice(0, 3).join("\\n")}\\n${end}\\n"}\n$ `;
+    const said = await describePaneTail({ capturePaneContent: vi.fn(async () => capture) }, "%3");
+    const failed = await describeFailedLaunchScreen({ capturePaneContent: vi.fn(async () => capture) }, "seat@rig", "%3");
+    for (const text of [said, failed]) {
+      expect(text).toContain("[REDACTED]");
+      for (const line of body.slice(0, 3)) expect(text).not.toContain(line.slice(0, 20));
+    }
+  });
+  // A long base64-alphabet run followed by other text before the marker: one bounded scan, not a rescan from each start.
+  it("reads a long run with punctuation before the marker in bounded time", () => {
+    const text = `${"A".repeat(40_000)}!${end}`;
+    const started = Date.now();
+    redactTranscriptContent(text);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+  it("leaves a word before a bare marker, and plain text above it, as written", () => {
+    expect(redactTranscriptContent(`docs say ${end} here`)).toBe(`docs say ${end} here`);
+    expect(redactTranscriptContent(`ok\n${body[0]}\n${end}`)).toBe("ok\n[REDACTED]");
+  });
+  // The detector matches the redactor: a truncated key it masks is counted as a secret (a restore packet's redacted_secrets).
+  it("is detected as a secret wherever it's masked, and a bare marker isn't", () => {
+    expect(hasTranscriptSecret([...body.slice(0, 3), end].join("\n"))).toBe(true);
+    expect(hasTranscriptSecret(`{"out":"${body.slice(0, 2).join("\\n")}\\n${end}"}`)).toBe(true);
+    expect(hasTranscriptSecret(`docs say ${end} here`)).toBe(false);
+  });
+  // An encrypted traditional key has its Proc-Type and DEK-Info headers, then one blank line, then its body (RFC 1421). With
+  // its BEGIN line scrolled out, the headers above that blank line go with the body. A blank line above anything else
+  // still ends the key: base64 text never holds a blank line.
+  it("masks an encrypted key's headers across the blank line above its body, and stops at a blank line above other text", () => {
+    const headers = ["Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF"];
+    expect(redactTranscriptContent(["$ cat key.pem", ...headers, "", ...body.slice(0, 3), end, "$ "].join("\n"))).toBe("$ cat key.pem\n[REDACTED]\n$ ");
+    expect(redactTranscriptContent(["notes", "", ...body.slice(0, 2), end].join("\n"))).toBe("notes\n\n[REDACTED]");
+    // The same across escaped line breaks, inside a JSON string: the IV and the body go. The Proc-Type line shares its line with
+    // the field's opening quote, so it isn't a whole header line; its text is the fixed "4,ENCRYPTED", no key material.
+    const json = `{"out":"${[...headers, "", ...body.slice(0, 2), end].join("\\n")}"}`;
+    const masked = redactTranscriptContent(json);
+    expect(masked).toBe(`{"out":"Proc-Type: 4,ENCRYPTED\\n[REDACTED]"}`);
+    expect(masked).not.toContain("0123456789ABCDEF");
+  });
+  it("leaves a hash, a commit, a path and an id with no key marker as written", () => {
+    const plain = ["sha256 " + "ab".repeat(32), "commit 0f0e0d0c0b0a09080706050403020100ffeeddcc", "/home/ann/work/notes/a.md", "id 01KDW4TWF09TDHYYK6MJN5K21B"].join("\n");
+    expect(redactTranscriptContent(plain)).toBe(plain);
+  });
+});
+
 describe("describeUnrunLaunch (#4347)", () => {
   it("says the launch script is still present and quotes the pane's last lines, without saying which possibility holds", async () => {
     const capturePaneContent = vi.fn(async () => "first\n\nWould you like to update? [Y/n] /\n$ bin/sh '/tmp/x'\nbash: bin/sh: No such file or directory\n\n$ \n");
@@ -26,7 +89,7 @@ describe("describeUnrunLaunch (#4347)", () => {
       + `"bash: bin/sh: No such file or directory" / "$". Look at the pane with rig capture seat@rig.`);
     expect(said).not.toMatch(NOT_RUN_CLAIM);
     // The pane it reads is the bound one, when there is one.
-    expect(capturePaneContent).toHaveBeenCalledWith("%3", 40);
+    expect(capturePaneContent).toHaveBeenCalledWith("%3", 40, { joinWrappedLines: true });
   });
 
   it("keeps the last five non-blank lines and shortens a long one", async () => {
@@ -159,6 +222,47 @@ describe.skipIf(!hasTmux || process.platform === "win32")("a typed launch and it
       expect(said).not.toMatch(NOT_RUN_CLAIM);
     } finally {
       fs.chmodSync(locked, 0o755);
+      try { await f.tm(["kill-server"]); } catch { /* already gone */ }
+      fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  // #5222: a credential printed wider than the pane wraps at its edge, and the tail still masks it whole.
+  it("masks a credential the pane wrapped at its edge, quoting no piece of it", async () => {
+    const f = fixture();
+    const transport = new TmuxAdapter(f.exec);
+    // Built at run time, so no credential-shaped literal sits in the source.
+    const token = ["ghp", "B".repeat(36)].join("_");
+    try {
+      const rc = path.join(f.root, "narrow-rc");
+      fs.writeFileSync(rc, `PS1='ready$ '\nprintf 'export GITHUB_TOKEN=%s\\n' '${token}'\n`);
+      await f.tm(["new-session", "-d", "-s", "narrow", "-x", "30", "-y", "10", `/bin/bash --noprofile --rcfile ${quote(rc)} -i`]);
+      await f.until("narrow", "ready$");
+      // A plain capture shows the 60-character line as two 30-column rows, so the token is split there.
+      expect(await f.screen("narrow")).not.toContain(token);
+      const said = await describePaneTail(transport, "narrow");
+      expect(said).toContain('"export GITHUB_TOKEN=[REDACTED]"');
+      for (const piece of ["ghp_", "B".repeat(16)]) expect(said).not.toContain(piece);
+    } finally {
+      try { await f.tm(["kill-server"]); } catch { /* already gone */ }
+      fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  // A successor that didn't become ready, with no launch script left, quotes its pane through the same masked read.
+  it("a successor's failed start quotes its pane masked too, a wrapped credential included", async () => {
+    const f = fixture();
+    const transport = new TmuxAdapter(f.exec);
+    const token = ["ghp", "C".repeat(36)].join("_");
+    try {
+      const rc = path.join(f.root, "narrow-rc");
+      fs.writeFileSync(rc, `PS1='ready$ '\nprintf 'export GITHUB_TOKEN=%s\\n' '${token}'\n`);
+      await f.tm(["new-session", "-d", "-s", "narrow", "-x", "30", "-y", "10", `/bin/bash --noprofile --rcfile ${quote(rc)} -i`]);
+      await f.until("narrow", "ready$");
+      const failed = await describeFailedLaunchScreen(transport, "narrow");
+      expect(failed).toContain('"export GITHUB_TOKEN=[REDACTED]"');
+      for (const piece of ["ghp_", "C".repeat(16)]) expect(failed).not.toContain(piece);
+    } finally {
       try { await f.tm(["kill-server"]); } catch { /* already gone */ }
       fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

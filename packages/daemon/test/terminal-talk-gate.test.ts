@@ -644,16 +644,16 @@ describe("TalkGate: review round (Codex lines, literal keys, blank rows, ordinar
 });
 
 describe("terminal mode", () => {
-  it("is Talk until someone changes it, and records who and when", () => {
+  it("Talk isn't available in this release: always Full terminal, a saved Talk isn't applied, and Talk can't be turned on", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "tmode-"));
     try {
-      expect(readTerminalMode(home)).toEqual({ mode: "talk", by: null, at: null });
-      const rec = writeTerminalMode("full", "maya@external", home, () => new Date("2026-12-25T08:00:00Z"));
-      expect(rec).toEqual({ mode: "full", by: "maya@external", at: "2026-12-25T08:00:00.000Z" });
-      expect(readTerminalMode(home)).toEqual(rec);
-      fs.writeFileSync(path.join(home, "terminal-mode.json"), "{not json");
-      expect(readTerminalMode(home).mode).toBe("talk");
-      expect(() => writeTerminalMode("open" as never, null, home)).toThrow();
+      expect(readTerminalMode(home)).toEqual({ mode: "full", by: null, at: null });
+      fs.writeFileSync(path.join(home, "terminal-mode.json"), JSON.stringify({ mode: "talk", by: "maya@external", at: "2026-12-25T08:00:00.000Z" }));
+      expect(readTerminalMode(home)).toEqual({ mode: "full", by: null, at: null });
+      expect(() => writeTerminalMode("talk", "maya@external", home)).toThrow(expect.objectContaining({ code: "talk_unavailable" }));
+      expect(JSON.parse(fs.readFileSync(path.join(home, "terminal-mode.json"), "utf8")).by).toBe("maya@external");
+      expect(writeTerminalMode("full", "maya@external", home).mode).toBe("full");
+      expect(() => writeTerminalMode("open" as never, null, home)).toThrow(expect.objectContaining({ code: "bad_mode" }));
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 });

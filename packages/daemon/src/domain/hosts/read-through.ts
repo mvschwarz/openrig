@@ -21,6 +21,9 @@
 // the person (`x-openrig-by`, unchanged) and this daemon's relay stamp, as the mission-control forward does for an
 // actor; the origin records both as claims, never as verified.
 //
+// An ssh-registered host gets two of these reads, over ssh (SSH_READ_THROUGH_ALLOWLIST), and only their named fields
+// come back (ssh-read-fields.ts): these are the exception to "verbatim".
+//
 // local / absent host param short-circuits to the existing handler before
 // any of this logic runs — the local path is unchanged by construction
 // (FR-2 zero-regression negative).
@@ -29,6 +32,8 @@ import type { Context, Next } from "hono";
 import { getSelfHostId, resolvesToLocalHost } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost } from "./hosts-registry-reader.js";
 import { remoteRawRequest, requestNeverConnected, type RemoteRawBytesResult, type RemoteRawResult } from "./remote-daemon-http.js";
+import { SSH_REMOTE_DAEMON_URL, sshDaemonFetch, type SshSpawn } from "./ssh-daemon-fetch.js";
+import { filterSshRead } from "./ssh-read-fields.js";
 import { authBearerTokenMiddleware } from "../../middleware/auth-bearer-token.js";
 import { BY_HEADER, resolveActorWithDeferral, transportSenderSession } from "../../routes/require-sender-identity.js";
 
@@ -139,6 +144,11 @@ export const READ_THROUGH_ALLOWLIST = [
   "/api/files/asset",
 ] as const;
 
+/** The reads that also cross to an ssh-registered host: its rigs and a rig's seats, what the topology view lists. They go
+ *  over ssh to that machine's loopback daemon (ssh-daemon-fetch.ts) and are cut to the fields
+ *  that view draws (ssh-read-fields.ts). Everything else still needs an http entry. */
+export const SSH_READ_THROUGH_ALLOWLIST: readonly string[] = ["/api/rigs/summary", "/api/rigs/:rigId/nodes"];
+
 /** Allowlisted reads that serve raw native records: terminal-class at their route, so forwarding them needs the same
  *  terminal credential here, before anything is dialed (this edge runs before the route table and its guard). */
 const TERMINAL_CLASS_READS = [/^\/api\/sessions\/[^/]+\/generation-record(-session|-expected)?$/];
@@ -170,6 +180,11 @@ export function isReadThroughWrite(method: string, path: string): boolean {
   return method === "POST" && (READ_THROUGH_WRITES as readonly string[]).includes(path);
 }
 
+function isSshReadThroughPath(path: string): boolean {
+  return isReadThroughPath(path) && SSH_READ_THROUGH_ALLOWLIST.some((pattern) =>
+    new RegExp(`^${pattern.replace(/:[^/]+/g, "[^/]+")}$`).test(path));
+}
+
 export function isReadThroughPath(path: string): boolean {
   const parts = path.split("/").filter((s) => s !== "");
   if ((READ_THROUGH_EXCLUDED as readonly string[]).includes(`/${parts.join("/")}`)) return false;
@@ -197,6 +212,10 @@ export function hostReadThrough() {
     // (remote-terminal.ts). Only the upgrade: a plain GET on a terminal path with a remote host stays refused below.
     if (c.req.method === "GET" && /^\/api\/terminal\/[^/]+$/.test(c.req.path)
       && c.req.header("upgrade")?.toLowerCase() === "websocket") return next();
+    // A picture for a registered machine's seat (routes/terminal-ws.ts): its two image handlers forward to that machine's own image route with
+    // this daemon's credential for it, behind this daemon's terminal guard, as the terminal socket above relays. Only these two shapes.
+    if ((c.req.method === "POST" && /^\/api\/terminal\/[^/]+\/image$/.test(c.req.path))
+      || (c.req.method === "GET" && /^\/api\/terminal\/[^/]+\/image\/[^/]+$/.test(c.req.path))) return next();
     const hostParam = c.req.query("host");
     // local / absent host param short-circuits to the existing handler. 51-09
     // incr 2: the daemon's OWN self-host id resolves home too (a distinct
@@ -253,8 +272,14 @@ export function hostReadThrough() {
     if (!reg.ok) return fail(reg.error, "registry");
     const resolved = resolveHost(reg.registry, hostId);
     if (!resolved.ok) return fail(resolved.error, "unknown-host");
-    if (resolved.host.transport !== "http") {
-      return fail(`host '${hostId}' is SSH-declared; the read-through requires an http-transport registry entry (url; bearer optional)`, "unsupported-transport");
+    let host = resolved.host.transport === "http" ? resolved.host : undefined;
+    let sshFetch: typeof fetch | undefined;
+    if (resolved.host.transport === "ssh" && !write && isSshReadThroughPath(path)) {
+      host = { id: resolved.host.id, transport: "http", url: SSH_REMOTE_DAEMON_URL };
+      sshFetch = sshDaemonFetch(resolved.host, c.get("sshSpawnImpl" as never) as SshSpawn | undefined);
+    }
+    if (!host) {
+      return fail(`host '${hostId}' is SSH-declared; this ${write ? "save" : "read"} requires an http-transport registry entry (url; bearer optional)`, "unsupported-transport");
     }
 
     // Arch P2 leg 2: STRIP IS TOTAL — the forwarded request carries no host
@@ -271,12 +296,21 @@ export function hostReadThrough() {
     const record = TERMINAL_CLASS_READS.some((shape) => shape.test(path));
     const timeoutMs = write ? READ_THROUGH_WRITE_TIMEOUT_MS : asset ? READ_THROUGH_ASSET_TIMEOUT_MS
       : record ? READ_THROUGH_RECORD_TIMEOUT_MS : history ? READ_THROUGH_HISTORY_TIMEOUT_MS : READ_THROUGH_TIMEOUT_MS;
-    const common = { timeoutMs, fetchImpl, passHeaders: asset ? ASSET_RESPONSE_HEADERS : READ_THROUGH_RESPONSE_HEADERS };
+    const common = { timeoutMs, fetchImpl: sshFetch ?? fetchImpl, passHeaders: asset ? ASSET_RESPONSE_HEADERS : READ_THROUGH_RESPONSE_HEADERS };
     const res: RemoteRawResult | RemoteRawBytesResult = write
-      ? await remoteRawRequest(resolved.host, forwardPath, { ...common, method: "POST", ...await forwardedSave(c) })
+      ? await remoteRawRequest(host, forwardPath, { ...common, method: "POST", ...await forwardedSave(c) })
       : asset
-        ? await remoteRawRequest(resolved.host, forwardPath, { ...common, as: "bytes", ...(range ? { headers: { Range: range } } : {}) })
-        : await remoteRawRequest(resolved.host, forwardPath, common);
+        ? await remoteRawRequest(host, forwardPath, { ...common, as: "bytes", ...(range ? { headers: { Range: range } } : {}) })
+        : await remoteRawRequest(host, forwardPath, common);
+    if (res.ok && sshFetch) {
+      // Nothing of an ssh host's own headers or body crosses: the named fields of a 200, and otherwise only the status.
+      if (NULL_BODY_STATUSES.has(res.status)) return c.body(null, res.status as never);
+      if (res.status !== 200) {
+        return c.json({ error: "remote_read_failed", hostId, failureClass: "remote-error", remoteStatus: res.status }, res.status as never);
+      }
+      const rows = "bodyText" in res ? filterSshRead(path, res.bodyText) : null;
+      return rows ? c.json(rows) : fail("the remote daemon's answer wasn't a list this view reads", "bad-answer", res.status);
+    }
     if (res.ok) {
       // Arch P3: the origin ANSWERED — its status/content-type/body ARE the
       // answer, passed through untouched (its own 404/409/500 included), with the
@@ -287,6 +321,11 @@ export function hostReadThrough() {
       return c.body("bodyBytes" in res ? res.bodyBytes : res.bodyText, res.status as never, headers);
     }
     const verb = write ? "save" : "read";
+    if (sshFetch && res.kind === "network") {
+      // The transport's error carries ssh's stderr, which can hold a server's banner and local paths: log it here only.
+      console.warn(`[read-through] ssh read of host '${hostId}' failed: ${res.detail}`);
+      return fail(sshFailureDetail(res.detail), "unreachable");
+    }
     switch (res.kind) {
       case "bearer":
         return fail(res.detail, "auth-failed");
@@ -303,6 +342,13 @@ export function hostReadThrough() {
         return fail(res.detail, "unreachable", undefined, requestNeverConnected(res) ? "not_sent" : "indeterminate");
     }
   };
+}
+
+/** What an ssh failure says to the caller: one of our own sentences, never ssh's text. */
+function sshFailureDetail(stderr: string): string {
+  if (stderr.includes("Permission denied")) return "ssh authentication was refused";
+  if (stderr.includes("Host key verification failed")) return "ssh did not accept the host key";
+  return "ssh did not complete the read";
 }
 
 /** The forwarded save: its body as sent, the person (`x-openrig-by`) unchanged, and this daemon's relay stamp. When the

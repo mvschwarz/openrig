@@ -2,7 +2,7 @@
    detail's own parts. Tokens from the kit; rings, not borders. */
 .dec-page { max-width: 1120px; }
 .dec-split { margin-top: 2px; }
-.or-split-list > [data-status="changed"], .or-split-list > [data-status="retired"] { opacity: 0.7; }
+.or-split-list > [data-status="changed"], .or-split-list > [data-status="retired"] { color: var(--or-muted); }   /* the row says CHANGED or RETIRED in words too */
 .or-split-list > .dec-more { color: var(--or-muted); font: 400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans); text-align: left; background: none; cursor: pointer; }
 .or-split-list > .dec-more:hover { color: var(--or-text); }
 .dec-none { margin: 0; padding: 12px 14px; color: var(--or-muted); font-size: var(--or-meta-size); line-height: var(--or-meta-lh); }
@@ -31,7 +31,7 @@
 .dec-change label { display: flex; flex-direction: column; gap: 4px; color: var(--or-muted); font-size: var(--or-meta-size); }
 .dec-change label.row { flex-direction: row; align-items: center; gap: 8px; color: var(--or-text); }
 .dec-change input:not([type="checkbox"]), .dec-change textarea { box-sizing: border-box; width: 100%; padding: 7px 10px; border: 0; border-radius: var(--or-radius-control);
-  background: var(--or-base); box-shadow: var(--or-edge); color: var(--or-text); font: inherit; font-size: var(--or-body-size); }
+  background: var(--or-base); box-shadow: var(--or-field-edge); color: var(--or-text); font: inherit; font-size: var(--or-body-size); }
 .dec-formacts { display: flex; gap: 8px; }
 /* The Standing hint says what OFF means, so it shows only while the box is off. */
 label:has(input[name=standing]:checked) + .dec-hint { display: none; }
