@@ -107,7 +107,7 @@ describe("agent terminal: Talk and Full terminal", () => {
     try {
       await vi.waitFor(() => expect(frames).toContainEqual({ type: "talk-front", shell: false }), { timeout: 1000 });
       fg = "zsh";
-      await vi.waitFor(() => expect(frames).toContainEqual({ type: "talk-front", shell: true, why: "quit", line: TALK_WORDS.quit }), { timeout: 5000 });
+      await vi.waitFor(() => expect(frames).toContainEqual({ type: "talk-front", shell: true, why: "quit", line: TALK_WORDS.quitFull }), { timeout: 5000 });
     } finally { ws.close(); fg = "claude"; mode = "talk"; }
   }, 10_000);
 

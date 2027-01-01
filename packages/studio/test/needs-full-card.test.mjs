@@ -32,8 +32,9 @@ test("the page: a closed card's option answers in one click (that option, one-ti
 test("a bare id opens its card on another machine; a read that missed a machine says the card couldn't be read, never 'not waiting'", () => {
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   // One search across views (searchViews), shared by Go to a ref, ?ref= and a bare id; filters cleared.
-  assert.match(src, /const s = await searchViews\(ctx, r, d, byOpenId\(r\.open\), signal\); if \(!s\) return;\n\s+if \(s\.item\) \{ ctx\.go\(ctx\.href\(\{ needs: \{ layer: s\.layer, open: keyOf\(s\.item\) \} \}\), \{ replace: true \}\); return; \}/);
-  assert.match(src, /bareRef = r\.open; bareViewsFailed = s\.failed;/, "in no view: find's fallback, even when a view failed (its 'not here' then isn't definite)");
+  assert.match(src, /const s = await searchViews\(ctx, r, awayNow\?\.size \? \{ \.\.\.d, items: d\.items\.filter\(\(i\) => !awayNow\.has\(keyOf\(i\)\)\) \} : d, byOpenKey\(r\.open\), signal, byOpenId\(r\.open\)\); if \(!s\) return;\n\s+if \(s\.item\) \{ ctx\.go\(ctx\.href\(\{ needs: \{ layer: s\.layer, open: keyOf\(s\.item\) \} \}\), \{ replace: true \}\); return; \}/);
+  assert.match(src, /if \(!String\(r\.open\)\.includes\("\/"\)\) \{ bareRef = r\.open; bareViewsFailed = s\.failed; \} else if \(s\.failed\) viewsUnread = true;/, "in no view: find's fallback for a bare id, even when a view failed (its 'not here' then isn't definite); a machine's key that a failed view may hold: the unread note");
+  assert.match(src, /if \(r\.open && d\?\.known && !\(d\.items \?\? \[\]\)\.some\(\(i\) => keyOf\(i\) === r\.open && !awayNow\?\.has\(keyOf\(i\)\)\)\)/, "any key is searched in every view, another machine's <machine>/<id> included");
   assert.match(src, /\? \(viewsUnread \|\| incompleteRead\(d\)/, "a failed view is a read that may be missing it");
   assert.equal((src.match(/for \(const layer of \[r\.layer, \.\.\./g) ?? []).length, 1, "one copy of the view search");
   assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\) \|\| offMayHold\(d, r\.open\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);
@@ -81,7 +82,7 @@ test("a secondary button is never styled as a section; an opened card is scrolle
   const home = fs.readFileSync(new URL("../web/places/home/home.css", import.meta.url), "utf8");
   assert.match(home, /\.ask-card \.qa \.btn \.rec\{/, "the closed card's Recommended is the open card's tag");
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(r\.open\) el\.querySelector\(`\[data-open="\$\{CSS\.escape\(r\.open\)\}"\]`\)\?\.closest\("\.ask-card"\)\?\.scrollIntoView\(\{ block: "nearest" \}\);/);
+  assert.match(src, /if \(r\.open && openSeen\.get\(d\.viewKey\) !== r\.open\) el\.querySelector\(`\[data-open="\$\{CSS\.escape\(r\.open\)\}"\]`\)\?\.closest\("\.ask-card"\)\?\.scrollIntoView\(\{ block: "nearest" \}\);/);
 });
 
 // With every option on the closed card (and Later), the options bar never shrank
@@ -210,4 +211,22 @@ test("a card's asker and Apps' New app line name an agent, never its address", a
   const { leadName } = await import("../web/places/apps/index.mjs");
   assert.equal(leadName("operator-agent@kernel"), "your Operator"); assert.equal(leadName("dev-build@starter"), "dev-build");
   assert.equal(leadName("queue-worker@kernel"), "your Queue worker", "Apps reads the same mapping");
+});
+
+test("a link's exact key is looked for in every view before another machine's card with the same id: a home card's link never opens a remote one", async () => {
+  const { searchViews, byOpenKey, byOpenId } = await import("../web/places/needs/index.mjs");
+  const home = { id: "qitem-same", title: "Home's" }, remote = { id: "qitem-same", machine: "laptop", title: "The laptop's" };
+  const views = { current: [remote], later: [home] };
+  const ctx = { api: async (u) => ({ known: true, items: /layer=later/.test(u) ? views.later : /layer=/.test(u) ? [] : views.current }) };
+  const r = { layer: "current" }, signal = new AbortController().signal, d = { known: true, items: views.current };
+  const hit = await searchViews(ctx, r, d, byOpenKey("qitem-same"), signal, byOpenId("qitem-same"));
+  assert.equal(hit?.layer, "later"); assert.equal(hit?.item, home, "the home card, in Saved for later, not the laptop's in Current");
+  // No home card anywhere: the one remote card with that id is still found (a bare id's old link).
+  views.later = [];
+  const lone = await searchViews(ctx, r, d, byOpenKey("qitem-same"), signal, byOpenId("qitem-same"));
+  assert.equal(lone?.item, remote);
+  // A view that couldn't be read may hold the home card: never the remote one then.
+  const ctx2 = { api: async (u) => (/layer=later/.test(u) ? null : { known: true, items: /layer=/.test(u) ? [] : [remote] }) };
+  const unsure = await searchViews(ctx2, r, d, byOpenKey("qitem-same"), signal, byOpenId("qitem-same"));
+  assert.equal(unsure?.item, undefined); assert.equal(unsure?.failed, true);
 });

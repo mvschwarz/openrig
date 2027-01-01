@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Command } from "commander";
-import { SETUP_PERSON_NEXT, setupCommand, type SetupDeps, type SetupResult } from "../src/commands/setup.js";
+import { SETUP_PERSON_NEXT, goldenPathNextSteps, installingAgentReminderLines, setupCommand, type SetupDeps, type SetupResult } from "../src/commands/setup.js";
 
 // Exercise the real command/result path without probing or changing this host. A case can set the doctor checks.
 const doctor = vi.hoisted(() => ({ checks: [] as Array<Record<string, unknown>> }));
@@ -122,7 +122,9 @@ describe("the installer's setup boundary", () => {
     const deps: SetupDeps = { platform: "darwin", env: {}, exec: vi.fn(exec), readFile: () => null, exists: () => false, writeFile: vi.fn(), mkdirp: vi.fn() };
     await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
     const output = logs.join("\n");
-    return { exitCode: process.exitCode, output, attention: output.slice(output.indexOf("Some steps need attention:")) };
+    // The list itself, up to the line after it: setup's closing lines repeat each item's Fix at the very end.
+    const attention = output.slice(output.indexOf("Some steps need attention:"), output.indexOf("A harness needs a login only"));
+    return { exitCode: process.exitCode, output, attention };
   };
   const ok = (cmd: string) => cmd === "cmux capabilities --json" ? '{"capabilities":[]}' : "available";
 
@@ -420,5 +422,211 @@ describe("setup's ending, by who reads it", () => {
     expectConversationRoute(text);
     expect(text).toContain(SETUP_PERSON_NEXT);
     expect(text.trimEnd().split("\n").at(-1)).toContain("SKILL.md");
+  });
+});
+
+// #5371, in #5833's reader model: the person at the terminal finds the outcome last, with what's still to fix or their next
+// step. When setup can't tell who reads, the same lines sit just above the installing agent's reminder, which stays last
+// and whole, so an agent that reads only the end (`rig setup | tail -40`) still meets it.
+describe("setup's end: the person's outcome last, and the installing agent's reminder whole after it when setup can't tell who reads", () => {
+  const TAIL = 40;
+  // A Claude-only setup ends with the team to ask for (the single-provider cases are below).
+  const ADAPT = "Then, for a first team, ask your Operator in Studio to adapt starter to Claude Code: as shipped, starter's reviewer runs on Codex, so rig up starter alone would stop at it.";
+  const ok = (cmd: string) => cmd === "cmux capabilities --json" ? '{"capabilities":[]}' : "available";
+  const notReady = (cmd: string) => {
+    if (cmd === "claude auth status") throw new Error("Not logged in");
+    if (cmd === "codex --version" || cmd === "npm install -g @openai/codex") throw new Error("npm ERR! network");
+    return ok(cmd);
+  };
+  // A person: a terminal with no agent marker. Can't tell: no terminal and no marker.
+  const run = async (exec: (cmd: string) => string, flags: readonly string[], isTTY = true) => {
+    process.exitCode = undefined;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
+    const deps: SetupDeps = {
+      platform: "darwin", env: {}, isTTY, exec: vi.fn(exec), readFile: () => null, exists: () => false, writeFile: vi.fn(), mkdirp: vi.fn(),
+      routerLineStore: { resolveWithSource: () => ({ value: false, source: "default", defaultValue: false }), set: vi.fn() },
+      recordProviders: vi.fn(), daemonBind: () => ({ explicit: false, tailscaleIp: null }),
+    };
+    await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
+    const lines = logs.join("\n").split("\n");
+    return { exitCode: process.exitCode, logs, lines, said: lines.filter((line) => line.trim()) };
+  };
+  // The reminder's last whole copy: how many lines from the end it starts, and the non-blank lines just before it, back to
+  // the permission menu's last line.
+  const lastReminder = (lines: string[]) => {
+    const reminder = installingAgentReminderLines();
+    for (let at = lines.length - reminder.length; at >= 0; at--) {
+      if (reminder.every((line, k) => lines[at + k] === line)) {
+        let menuEnd = at - 1;
+        while (menuEnd >= 0 && !lines[menuEnd]!.includes("rig setup --policy <")) menuEnd--;
+        return { fromEnd: lines.length - at, before: lines.slice(menuEnd + 1, at).filter((line) => line.trim()) };
+      }
+    }
+    return { fromEnd: Number.POSITIVE_INFINITY, before: [] as string[] };
+  };
+
+  it("ready: a person's last lines are Setup complete, the next step and, for one provider, the team to ask for", async () => {
+    const r = await run(ok, ["--providers", "claude"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(r.said.slice(-3)).toEqual(["Setup complete.", SETUP_PERSON_NEXT, ADAPT]);
+  });
+
+  it("ready, when setup can't tell who reads: the same lines, then the reminder whole and last, within the tail", async () => {
+    const r = await run(ok, ["--providers", "claude"], false);
+    const end = lastReminder(r.lines);
+    expect(end.before).toEqual(["Setup complete.", SETUP_PERSON_NEXT, ADAPT]);
+    expect(end.fromEnd).toBe(installingAgentReminderLines().length);
+  });
+
+  it("ready with a warning: Setup complete, the warning with its Fix, then the next step", async () => {
+    doctor.checks = [{ name: "rig_login_shell", status: "warn",
+      message: "rig runs in this shell (/home/sam/.npm-global/bin/rig), but a login shell (zsh -l) doesn't find it.",
+      fix: "Add its folder to PATH in ~/.zprofile: export PATH=\"/home/sam/.npm-global/bin:$PATH\", then restart the app." }];
+    try {
+      const r = await run(ok, ["--providers", "claude"]);
+      expect(r.exitCode).toBeUndefined();
+      expect(r.said.slice(-5)).toEqual([
+        "Setup complete.",
+        "Also worth fixing (details above):",
+        "  rig_login_shell: Add its folder to PATH in ~/.zprofile: export PATH=\"/home/sam/.npm-global/bin:$PATH\", then restart the app.",
+        SETUP_PERSON_NEXT,
+        ADAPT,
+      ]);
+    } finally {
+      doctor.checks = [];
+    }
+  });
+
+  it("not ready: the last lines name each step still to fix with its Fix", async () => {
+    const r = await run(notReady, []);
+    expect(r.exitCode).toBe(1);
+    expect(r.said.slice(-3)).toEqual([
+      "Setup isn't complete. Still to fix (details above):",
+      "  claude_auth: Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.",
+      "  codex_install: Install Codex with `npm install -g @openai/codex`.",
+    ]);
+    expect(r.lines.join("\n")).not.toContain(SETUP_PERSON_NEXT);
+  });
+
+  // A failed `brew install tmux` records the exec error, which carries the command's whole stderr, and has no Fix. The
+  // closing lines give its first line only, so a long diagnostic can't push the reminder out of the tail.
+  it("not ready with a long install error: the step's first line in the closing lines, its full message above, the reminder within the tail", async () => {
+    const message = ["Command failed: brew install tmux", ...Array.from({ length: 40 }, (_, k) => `Error: brew diagnostic line ${k + 1}`)].join("\n");
+    const r = await run((cmd) => {
+      if (cmd === "tmux -V") throw new Error("tmux: command not found");
+      if (cmd === "brew install tmux") throw new Error(message);
+      return ok(cmd);
+    }, ["--providers", "claude"], false);
+    expect(r.exitCode).toBe(1);
+    const end = lastReminder(r.lines);
+    expect(end.before).toEqual([
+      "Setup isn't complete. Still to fix (details above):",
+      "  tmux_install: Failed to install tmux: Command failed: brew install tmux",
+    ]);
+    expect(end.fromEnd).toBeLessThanOrEqual(TAIL);
+    expect(r.lines.slice(0, r.lines.length - end.fromEnd).join("\n")).toContain(`  tmux_install: Failed to install tmux: ${message}`);
+  });
+
+  it("--json is unchanged: one JSON result, its nextSteps exactly the golden path, and none of the closing lines", async () => {
+    for (const [exec, flags] of [[ok, ["--providers", "claude"]], [notReady, []], [ok, ["--dry-run"]]] as const) {
+      const r = await run(exec, ["--json", ...flags]);
+      expect(r.logs).toHaveLength(1);
+      const result = JSON.parse(r.logs[0]!) as SetupResult & { nextSteps: string[] };
+      expect(result.nextSteps).toEqual(goldenPathNextSteps());
+      expect(r.logs[0]).not.toMatch(/Setup isn't complete|Still to fix|Also worth fixing|Plan only: no setup changes were made\. Next/);
+    }
+  });
+});
+
+// A first-run journey: someone with Claude Code signed in, and Codex installed but signed out, runs bare `rig setup`, then
+// `rig up starter`. Bare setup checks both providers, so Codex's sign-in fails, and it did so before the person met the
+// Claude-only route. And `starter` runs its reviewer on Codex, so a Claude-only setup has to say how to get a first team before
+// the person reaches `rig up starter`. Both are ordering and wording: no check, readiness or exit status changes.
+describe("a single-provider newcomer: the provider choice before the failure, and the team to ask for before rig up starter", () => {
+  const signedOut = (...providers: Array<"claude" | "codex">) => (cmd: string) => {
+    if (cmd === "cmux capabilities --json") return '{"capabilities":[]}';
+    if (providers.includes("codex") && cmd === "codex login status") throw new Error("Not logged in");
+    if (providers.includes("claude") && cmd === "claude auth status") throw new Error("Not logged in");
+    return "available";
+  };
+  const run = async (exec: (cmd: string) => string, flags: readonly string[], env: NodeJS.ProcessEnv = {}) => {
+    process.exitCode = undefined;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
+    const deps: SetupDeps = {
+      platform: "darwin", env, isTTY: true, exec: vi.fn(exec), readFile: () => null, exists: () => false, writeFile: vi.fn(), mkdirp: vi.fn(),
+      routerLineStore: { resolveWithSource: () => ({ value: false, source: "default", defaultValue: false }), set: vi.fn() },
+      recordProviders: vi.fn(), daemonBind: () => ({ explicit: false, tailscaleIp: null }),
+    };
+    await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
+    const text = logs.join("\n");
+    return { exitCode: process.exitCode, text, said: text.split("\n").filter((line) => line.trim()) };
+  };
+  const CLAUDE_ROUTE = "Setup isn't complete. Claude Code is ready and Codex isn't: if you use only Claude Code, run rig setup --providers claude, and Codex then reads not selected instead of failed.";
+
+  it("bare rig setup with Codex signed out: the Claude-only route comes before Codex's failure, and the failure stays", async () => {
+    const r = await run(signedOut("codex"), []);
+    const route = r.text.indexOf("Claude Code is ready and Codex isn't");
+    expect(route, "the provider choice names the person's route").toBeGreaterThan(-1);
+    expect(route).toBeLessThan(r.text.indexOf("[FAIL] codex_auth"));
+    expect(r.text.indexOf("rig setup --providers claude")).toBeLessThan(r.text.indexOf("[FAIL] codex_auth"));
+    // Bare setup chose both, so Codex's failure is still reported, and setup still isn't ready.
+    expect(r.exitCode).toBe(1);
+    expect(r.said.slice(-3)).toEqual([
+      CLAUDE_ROUTE,
+      "Still to fix (details above):",
+      "  codex_auth: Run `codex login` and complete authentication, then rerun `rig setup`.",
+    ]);
+  });
+
+  it("the same for Codex alone: the Codex-only route, with the person's other choices kept", async () => {
+    const r = await run(signedOut("claude"), ["--no-herdr"]);
+    expect(r.text.indexOf("Codex is ready and Claude Code isn't")).toBeGreaterThan(-1);
+    expect(r.text.indexOf("Codex is ready and Claude Code isn't")).toBeLessThan(r.text.indexOf("[FAIL] claude_auth"));
+    expect(r.said.at(-3)).toBe("Setup isn't complete. Codex is ready and Claude Code isn't: if you use only Codex, run rig setup --no-herdr --providers codex, and Claude Code then reads not selected instead of failed.");
+  });
+
+  it("an installing agent meets the person's route before the failure too, and its ending is unchanged", async () => {
+    const r = await run(signedOut("codex"), [], { CLAUDECODE: "1" });
+    const route = r.text.indexOf("Claude Code is ready and Codex isn't. If the person uses only Claude Code,");
+    expect(route).toBeGreaterThan(-1);
+    expect(route).toBeLessThan(r.text.indexOf("[FAIL] codex_auth"));
+    expect(r.text).not.toContain("Setup isn't complete.");
+    expect(r.said.slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
+  });
+
+  it("both ready, or neither: the general provider choice, still before the steps, and no route of its own", async () => {
+    const both = await run(signedOut(), []);
+    expect(both.text.indexOf("If you use only one, pass it,")).toBeGreaterThan(-1);
+    expect(both.text.indexOf("If you use only one, pass it,")).toBeLessThan(both.text.indexOf("[OK] claude_install"));
+    expect(both.said.slice(-2)).toEqual(["Setup complete.", SETUP_PERSON_NEXT]);
+    const neither = await run(signedOut("claude", "codex"), []);
+    expect(neither.text).not.toMatch(/is ready and .* isn't/);
+    expect(neither.said.at(-3)).toBe("Setup isn't complete. Still to fix (details above):");
+  });
+
+  it("a Claude-only setup: after the next step, the person asks the Operator to adapt starter, before rig up starter", async () => {
+    const r = await run(signedOut("codex"), ["--providers", "claude"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(r.said.slice(-3)).toEqual([
+      "Setup complete.",
+      SETUP_PERSON_NEXT,
+      "Then, for a first team, ask your Operator in Studio to adapt starter to Claude Code: as shipped, starter's reviewer runs on Codex, so rig up starter alone would stop at it.",
+    ]);
+  });
+
+  it("a Codex-only setup: the same, for starter's Claude Code builder", async () => {
+    const r = await run(signedOut("claude"), ["--providers", "codex"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(r.said.at(-1)).toBe("Then, for a first team, ask your Operator in Studio to adapt starter to Codex: as shipped, starter's builder runs on Claude Code, so rig up starter alone would stop at it.");
+  });
+
+  it("both providers chosen: no adaptation, and the next step stays last", async () => {
+    const r = await run(signedOut(), ["--providers", "both"]);
+    expect(r.said.slice(-2)).toEqual(["Setup complete.", SETUP_PERSON_NEXT]);
+    expect(r.text).not.toContain("adapt starter");
   });
 });

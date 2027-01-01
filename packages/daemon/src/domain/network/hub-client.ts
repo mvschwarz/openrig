@@ -43,6 +43,14 @@ export interface HubItem {
   holderPickup?: HubHolderPickup;
   /** How many files a read of it brings, as a list row says (the hub's `files`): a row with any is read whole for them. */
   fileCount?: number;
+  /** A question to a person: each question's chosen option (questionId -> optionId), as the hub recorded the answer. */
+  humanAnswers?: Record<string, unknown> | null;
+  /** When the hub last changed the item (its answer, for a closed one). */
+  updatedAt?: string | null;
+  /** rig_queue_show's: the person who answered, by the id this machine registered them under (only to the machine that did). */
+  answeredByPersonId?: string | null;
+  /** rig_queue_show's: who answered, by the name they chose (left out when they chose none). */
+  answeredBy?: string | null;
 }
 
 /** A pending request's holder, as the hub observed it. */
@@ -142,6 +150,9 @@ export interface HubSession {
    *  declares it; the answer says what became of each file. */
   close(qitemId: string, input: { state: "done" | "failed"; closureReason: string | null; resolution: string; note?: string;
     attachments?: HubAttachmentInput[] }): Promise<HubCloseResult | void>;
+  /** Its source closing its own question to a person as answered elsewhere (the hub's rig_queue_update path for it: done,
+   *  superseded, the answer line, and who answered by the team's name): -> whether it was already closed. */
+  answeredElsewhere?(qitemId: string, input: { resolution: string; answeredBy?: string | null; note?: string }): Promise<{ already: boolean }>;
   /** The team this participant may address, and the participant itself (`you`, see teamYou). Asked without a rig, the
    *  hub answers its sole granted one. */
   team(rigId?: string): Promise<HubTeam>;
@@ -438,6 +449,8 @@ const item = (value: unknown): HubItem => {
     ...((l) => (l ? { outsideLabel: l } : {}))(outsideLabelOf(row.outside)),
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
+    ...(row.humanAnswers && typeof row.humanAnswers === "object" && !Array.isArray(row.humanAnswers) ? { humanAnswers: row.humanAnswers as Record<string, unknown> } : {}),
+    ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
   };
 };
 
@@ -495,7 +508,10 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     show: async (qitemId) => {
       const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
       const files = hubAttachments(shown?.attachments), holder = holderPickupOf(shown?.holderPickup);
-      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}), ...(holder ? { holderPickup: holder } : {}) };
+      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}),
+        ...(holder ? { holderPickup: holder } : {}),
+        ...(typeof shown?.answeredByPersonId === "string" && shown.answeredByPersonId ? { answeredByPersonId: shown.answeredByPersonId } : {}),
+        ...(typeof shown?.answeredBy === "string" && shown.answeredBy.trim() ? { answeredBy: shown.answeredBy.trim() } : {}) };
     },
     file: async (qitemId, fileId) => {
       const read = await call("rig_queue_show", { qitemId, fileId }) as Record<string, unknown> | null;
@@ -508,6 +524,11 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     release: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "pending", note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
+    answeredElsewhere: async (qitemId, input) => {
+      const closed = await call("rig_queue_update", { qitemId, state: "done", closureReason: "superseded", resolution: input.resolution,
+        ...(input.answeredBy ? { closureTarget: input.answeredBy } : {}), ...(input.note ? { note: input.note } : {}) }) as Record<string, unknown> | null;
+      return { already: closed?.already === true };
+    },
     hold: async (qitemId, note, blockedOn = "person") => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn, ...(note ? { note } : {}) }); },
     resume: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "in-progress", note }); },
     close: async (qitemId, input) => {

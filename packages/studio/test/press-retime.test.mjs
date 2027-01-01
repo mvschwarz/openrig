@@ -122,3 +122,28 @@ test("retimes: a front page keeps 07:00 in the zone its own reminder names, what
   const r = retimes([j], { tz: LA, now: Date.parse("2026-12-20T08:00:00Z") });
   assert.equal(r.length, 1); assert.equal(r[0].at, "2026-12-21T07:00:00.000Z", "07:00 in UTC, not 07:00 in Los Angeles");
 });
+
+// The skill's own reminder text (digests.mjs reminder(), as a self-hosted Studio's setup registers it, read back from a Linux test machine's
+// watchdog): the --config word is followed by ", write", ", then" or the sentence's last "." inside the JSON message, never a space or the end.
+// A Studio started with --config re-times its own duties only if it knows these as its own; before, it knew none and moved nothing.
+const CFG = "/home/owner/studio/studio-ui.json";
+const SKILL = "/home/owner/.openrig/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+const skillPost = `policy: periodic-reminder\ntarget:\n  session: lab-lead@lab\nmessage: "Write today's post for lab in the Press (digests skill): node ${SKILL} draft post --pod lab --config ${CFG}, write each line's sentence from its facts and a title, then node ${SKILL} write post <your draft> --config ${CFG}."\n`;
+const skillFront = (tz) => `policy: periodic-reminder\ntarget:\n  session: lab-lead@lab\nmessage: "Write today's front page in the Press (digests skill). Run node ${SKILL} draft front-page --tz ${tz} --config ${CFG}, then write the page in your own words from the draft. Then node ${SKILL} write front-page <your page> --config ${CFG}."\n`;
+
+test("retimes: a Studio started with --config knows its duties by the skill's own reminder text, and puts them back on their times", () => {
+  const now = Date.parse("2026-12-19T13:10:00Z");
+  const post = job({ jobId: "wd-p", specYaml: skillPost, lastEvaluationAt: "2026-12-19T13:00:05Z", intervalSeconds: 172761 });
+  assert.deepEqual(retimes([post], { tz: LA, now, configFile: CFG }).map((x) => [x.jobId, x.at]), [["wd-p", "2026-12-20T13:00:00.000Z"]], "the post, drifted to two days");
+  const front = job({ jobId: "wd-f", specYaml: skillFront(LA), lastEvaluationAt: "2026-12-19T15:00:00Z", intervalSeconds: 3600 });
+  assert.deepEqual(retimes([front], { tz: LA, now: Date.parse("2026-12-19T15:10:00Z"), configFile: CFG }).map((x) => [x.jobId, x.at]), [["wd-f", "2026-12-20T15:00:00.000Z"]], "the front page, an hour out");
+  // Another Studio's config in the same words is still never this one's.
+  assert.deepEqual(retimes([{ ...post, specYaml: skillPost.replaceAll(CFG, "/home/owner/other/studio-ui.json") }], { tz: LA, now, configFile: CFG }), []);
+  assert.deepEqual(retimes([{ ...post, specYaml: skillPost.replaceAll(CFG, `${CFG}.bak`) }], { tz: LA, now, configFile: CFG }), [], "a longer path that starts the same");
+});
+
+test("retimes: after a restart the front page keeps 07:00 in its own reminder's --tz, in the skill's real words, when the owner zone differs", () => {
+  // The reminder says New York; the Studio's owner zone is now Chicago. 07:00 New York is 12:00Z; an hour out, it goes back to 12:00Z, not 13:00Z.
+  const front = job({ jobId: "wd-f", specYaml: skillFront("America/New_York"), lastEvaluationAt: "2026-12-19T12:00:00Z", intervalSeconds: 90000 });
+  assert.deepEqual(retimes([front], { tz: "America/Chicago", now: Date.parse("2026-12-19T12:10:00Z"), configFile: CFG }).map((x) => [x.jobId, x.at]), [["wd-f", "2026-12-20T12:00:00.000Z"]]);
+});

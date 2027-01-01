@@ -175,11 +175,12 @@ test("a prompt card's Since is when the wait began (the agent's last activity), 
   assert.equal(signin.note([{ id: "recovery:signin:here:claude", kind: "signin", last: "2026-12-08T10:00:00Z" }]).current[0].at, "2026-12-08T12:56:24.000Z", "other cards: when first read");
 });
 
+// Its own view: a view whose team check a read has finished doesn't show "Still checking" again for a while (the line held steady).
 test('a first read that didn\'t wait for the team check says it is still checking, and an empty list isn\'t "Nothing is waiting on you"', async () => {
   const prev = globalThis.document; globalThis.document = { querySelector: () => ({}) };
   try {
     const draw = async (over) => { const el = fakeEl({ innerHTML: '', addEventListener() {} }); const ac = new AbortController();
-      await needsPlace.main(el, { stream: 'all', layer: 'current' }, { api: async () => ({ known: true, viewKey: 'p-1', items: [], counts: { current: 0 }, workstreams: [], canWrite: true, ...over }), store: { get: (_k, f) => f }, href: () => '/', badge() {} }, ac.signal);
+      await needsPlace.main(el, { stream: 'all', layer: 'current' }, { api: async () => ({ known: true, viewKey: 'p-first-check', items: [], counts: { current: 0 }, workstreams: [], canWrite: true, ...over }), store: { get: (_k, f) => f }, href: () => '/', badge() {} }, ac.signal);
       ac.abort(); return el.innerHTML; };
     const checking = await draw({ conditionsRefreshing: true });
     assert.match(checking, /Still checking whether any of your agents is stuck\. Anything that needs you will show here in a moment\./);
