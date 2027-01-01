@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
+import { hostNoteName } from "../src/domain/hosts/machine-name.js";
 import { NetworkBindingError, NetworkBindingStore, writePrivateToken, type NetworkBinding } from "../src/domain/network/network-bindings.js";
 import { NetworkInstallationStore, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import {
@@ -170,6 +171,38 @@ it("sends one whole snapshot: this daemon and an http host read whole, an ssh ho
   expect(body.sharing).toBe("own");
   expect(exp.status().installations[0]).toMatchObject({ state: "accepted", lastAcceptedAt: "2026-12-03T19:00:00.000Z", nextAt: "2026-12-03T19:05:00.000Z",
     refreshSeconds: 300, staleAfterSeconds: 900, sent: { origins: 4, complete: 2, expected: 4, seats: 3 } });
+});
+
+// Each origin carries the name a person gave the machine, or null: never its registration id or host id, which stay in
+// their own fields. A registered machine's name is its hosts.yaml note "name <label>" (the one reader, hostNoteName); this
+// daemon's is its display name (host.name, else the operating system's).
+it("names each origin as a person named the machine, or null, never by its id", async () => {
+  const box2 = routes([{ id: "rig-b", name: "build", nodes: [nodeRow("rig-b", 1, { hostSelfId: "host-box2" })] }]);
+  const hosts = [{ id: "box2", transport: "http", url: "http://10.0.0.2:7433", notes: "name Dev box; ssh dev@10.0.0.2" },
+    { id: "box3", transport: "ssh", target: "10.0.0.3", hostId: "host-box3" },
+    { id: "box4", transport: "ssh", target: "10.0.0.4", notes: "ssh ops@10.0.0.4" }];
+  const pullReceivers = [{ id: "laptop", queue_delivery: "pull", notes: "name Ada's laptop" }];
+  const named = await buildFleetInventory(readDeps({ loadRegistry: () => registry({ hosts, pullReceivers }),
+    fetchImpl: remote({ "http://10.0.0.2:7433": box2 }), selfName: async () => "Core Builder B" }));
+  if (!named.ok) throw new Error("not built");
+  expect(named.snapshot.origins.map((o) => [o.registration, o.name])).toEqual([
+    [null, "Core Builder B"], ["box2", "Dev box"], ["box3", null], ["box4", null], ["laptop", "Ada's laptop"]]);
+  // No display name, or one that can't be read: null, not the host id.
+  for (const selfName of [undefined, async () => null, async () => { throw new Error("settings unreadable"); }]) {
+    const built = await buildFleetInventory(readDeps({ ...(selfName ? { selfName } : {}) }));
+    if (!built.ok) throw new Error("not built");
+    expect(built.snapshot.origins[0]).toMatchObject({ origin: SELF, name: null });
+  }
+});
+
+it("reads a machine's name from its notes as Studio does: 'name <label>' up to 60 characters, plain text, else null", () => {
+  expect(hostNoteName("name Dev box; ssh dev@10.0.0.2")).toBe("Dev box");
+  expect(hostNoteName("ssh dev@10.0.0.2; name  Build VM ")).toBe("Build VM");
+  expect(hostNoteName("ssh dev@10.0.0.2")).toBeNull();
+  expect(hostNoteName("rename Dev box")).toBeNull();
+  expect(hostNoteName(`name ${"x".repeat(61)}`)).toBeNull();
+  expect(hostNoteName("name ")).toBeNull();
+  expect(hostNoteName(undefined)).toBeNull();
 });
 
 it("an origin that couldn't be read whole is listed without rigs: a failed seat read is partial, a dead host unreachable, a refused bearer auth-failed", async () => {
@@ -734,7 +767,7 @@ it("a registration whose address answers as another machine isn't read as that r
 
 it("registrations alone over the byte cap send nothing, and say why", async () => {
   const account = new Account();
-  const { exp } = await exporter(account, { loadRegistry: () => registry({ pullReceivers: [{ id: "p".repeat(130_000) }] }) });
+  const { exp } = await exporter(account, { loadRegistry: () => registry({ pullReceivers: [{ id: "p".repeat(260_000) }] }) });
   await exp.round();
   expect(account.puts).toHaveLength(0);
   expect(exp.status()).toMatchObject({ lastRound: { skipped: "too_large" }, installations: [{ state: "unavailable", reason: "too_large" }] });
@@ -1028,13 +1061,13 @@ it("an empty seat list counts as a registration's only when that daemon says it'
 });
 
 /** A registry whose one pull receiver puts the shared snapshot just under the byte cap: less under it than the final
- *  copy's `,"sharing":"own"` (16 bytes) adds. The receiver's id appears twice in the snapshot. */
+ *  copy's `,"sharing":"own"` (16 bytes) adds. The receiver's id appears once in the snapshot (its name is null). */
 async function justUnderCap(readLocal: FleetInventoryReadDeps["readLocal"]) {
   let pad = 1000;
   const reg = () => registry({ pullReceivers: [{ id: "p".repeat(pad) }] });
   const first = await buildFleetInventory(readDeps({ readLocal, loadRegistry: reg }));
   if (!first.ok) throw new Error("not built");
-  pad += Math.floor((INVENTORY_CAPS.bytes - 8 - first.bytes) / 2);
+  pad += INVENTORY_CAPS.bytes - 8 - first.bytes;
   const built = await buildFleetInventory(readDeps({ readLocal, loadRegistry: reg }));
   if (!built.ok) throw new Error("not built");
   expect(INVENTORY_CAPS.bytes - built.bytes).toBeGreaterThan(0);

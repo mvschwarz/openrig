@@ -13,6 +13,7 @@ import { lstatSync } from "node:fs";
 import { getSelfHostId, resolvesToLocalHost } from "../hosts/fanout-contract.js";
 import { defaultHostRegistryPath, loadHostRegistry, type HostRegistryLoadResult, type HttpHostEntry } from "../hosts/hosts-registry-reader.js";
 import { remoteJsonRequest } from "../hosts/remote-daemon-http.js";
+import { hostNoteName } from "../hosts/machine-name.js";
 import type { NetworkBinding } from "./network-bindings.js";
 import { NetworkBindingError } from "./network-bindings.js";
 import type { NetworkInstallation } from "./network-installations.js";
@@ -58,7 +59,10 @@ export interface InventorySeat {
 }
 export interface InventoryRig { rig: string; name: string; seats: InventorySeat[] }
 export interface InventoryOrigin {
-  origin: string | null; registration: string | null; name: string; via: "self" | "http" | "ssh" | "pull";
+  origin: string | null; registration: string | null;
+  /** The name a person gave the machine (its notes' `name <label>`; this daemon's display name), or null when none is
+   *  known: never its id, which `origin` and `registration` carry. */
+  name: string | null; via: "self" | "http" | "ssh" | "pull";
   read: InventoryRead; complete: boolean; why: InventoryWhy; observedAt: string; rigs?: InventoryRig[];
 }
 export interface InventorySnapshot {
@@ -87,6 +91,8 @@ export interface FleetInventoryReadDeps {
   /** The local bindings: a seat connected through an enrollment carries its participant name. */
   activeBindings: () => NetworkBinding[];
   selfHostId?: () => string | null;
+  /** This machine's display name (thisMachineDisplayName): null, absent or unreadable sends no name. */
+  selfName?: () => Promise<string | null>;
   fetchImpl?: typeof fetch;
   env?: Record<string, string | undefined>;
   readFile?: (path: string) => string;
@@ -282,13 +288,14 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
     }
   };
   legs.push(async () => {
-    const found = await readOrigin(local, budget, participants);
-    return { origin: self, registration: null, name: self, via: "self", read: found.read, complete: found.complete, why: found.why,
+    const [found, name] = await Promise.all([readOrigin(local, budget, participants),
+      (async () => { try { return (await deps.selfName?.())?.trim() || null; } catch { return null; } })()]);
+    return { origin: self, registration: null, name, via: "self", read: found.read, complete: found.complete, why: found.why,
       observedAt: now(), ...(found.rigs ? { rigs: found.rigs } : {}) };
   });
   for (const host of registry.registry.hosts) {
     if (namesSelf(host)) continue;
-    const base = { origin: host.hostId ?? null, registration: host.id, name: host.id, via: host.transport } as const;
+    const base = { origin: host.hostId ?? null, registration: host.id, name: hostNoteName(host.notes), via: host.transport } as const;
     legs.push(async () => {
       if (host.transport !== "http") {
         return { ...base, read: "unsupported-transport", complete: false, why: "unsupported_transport", observedAt: now() };
@@ -314,7 +321,7 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
   }
   for (const receiver of registry.registry.pullReceivers ?? []) {
     if (namesSelf(receiver)) continue;
-    const base = { origin: receiver.hostId ?? null, registration: receiver.id, name: receiver.id, via: "pull" } as const;
+    const base = { origin: receiver.hostId ?? null, registration: receiver.id, name: hostNoteName(receiver.notes), via: "pull" } as const;
     legs.push(async () => ({ ...base, read: "unsupported-transport", complete: false, why: "no_read_route", observedAt: now() }));
   }
 
