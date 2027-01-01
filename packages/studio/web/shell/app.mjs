@@ -18,7 +18,7 @@ import { wipBand, installWip } from "./wip.mjs";   // the work-in-progress line 
 import "../kit/drawer.mjs";     // <or-drawer>: the one drawer (beside for reading)
 import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
-import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, mergeDoorInfo, productLabel } from "./frame.mjs";
 import { titleSync } from "./title.mjs";   // the Needs-you count in the tab title and the opt-in app-icon badge
 import { needsWatch } from "./needs-watch.mjs";
 import { needsAlerts } from "./needs-alerts.mjs";
@@ -470,6 +470,9 @@ const onInfo = (/** @type {any} */ next) => {
   // The Funnel exposure band follows every accepted read (Core restarts the same Studio build when its funnels change): added, kept or
   // removed in place, never remounting the page.
   const ex = mergeExposed(S.info, next); if (ex.changed) { S.info = ex.info; drawExposed(); }
+  // The person the door admits now, and whether a door is in front (a first read that failed left none): the account menu names them,
+  // and a door's sign-in refusal reads as signed out only behind a door.
+  const dr = mergeDoorInfo(S.info, next); if (dr.changed) { S.info = dr.info; setBehindDoor(S.info.door === true); drawHeader(); }
   const m = mergeNetworkInfo(S.info, next); if (!m.changed) return;
   S.info = m.info; drawHeader(); document.dispatchEvent(new CustomEvent("studio-network"));
 };
