@@ -689,7 +689,7 @@ ever run). Left-out rigs don't change the exit code.
       // ---- PHASE 5: restore each selected rig via id-based route (compose slice-02 path) ----
       if (!opts.json) console.log(`\nRestoring ${selectedCandidates.length} rig(s)...\n`);
 
-      const results: Array<{ rigId: string; rigName: string; status: string; nodes: Array<{ logicalId: string; status: string; error?: string }>; keptDown?: unknown; error?: string; warnings?: string[]; freshRequestedNotApplied?: string[]; freshOutcomeUnknown?: string[]; followUpFailures?: Array<{ logicalId: string; error: string }> }> = new Array(selectedCandidates.length);
+      const results: Array<{ rigId: string; rigName: string; status: string; nodes: Array<{ logicalId: string; status: string; error?: string }>; keptDown?: unknown; leftInPlace?: unknown; error?: string; warnings?: string[]; freshRequestedNotApplied?: string[]; freshOutcomeUnknown?: string[]; followUpFailures?: Array<{ logicalId: string; error: string }> }> = new Array(selectedCandidates.length);
       // Prompts may not overlap even when restores do. Release the next prompt on every exit path.
       let promptTail = Promise.resolve();
       const serializePrompt = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -790,6 +790,7 @@ ever run). Left-out rigs don't change the exit code.
 
           const confirmed: (typeof results)[number] = { rigId, rigName, status: rigResult ?? resStatus, nodes, ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}),
             ...(res.data["keptDown"] !== undefined ? { keptDown: res.data["keptDown"] } : {}),
+            ...(res.data["leftInPlace"] !== undefined ? { leftInPlace: res.data["leftInPlace"] } : {}),
             ...(notApplied.length ? { freshRequestedNotApplied: notApplied } : {}) };
           results[index] = confirmed;
           // Handle the awaiting-decision ASK (compose the slice-02 TTY flow). A seat with no saved startup context can't be

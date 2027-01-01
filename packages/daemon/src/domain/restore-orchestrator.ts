@@ -68,6 +68,7 @@ import type {
   NodeStartupSnapshot,
   RestoreExcludedNode,
   RestoreKeptDownNode,
+  RestoreLeftInPlaceNode,
   RestoreValidationBlocker,
   NodeInventoryEntry,
 } from "./types.js";
@@ -161,6 +162,12 @@ export interface SelectedRestoreHistory {
 
 /** Restore outcomes that leave a session running (or parked on a prompt), the seats whose continuity notice is armed again. */
 const CONTINUITY_ARMED_STATUSES: ReadonlySet<RestoreNodeResult["status"]> = new Set(["resumed", "rebuilt", "fresh-primed", "attention_required", "operator_recovered"]);
+
+/** A seat launched although its tmux liveness probe failed: a failed probe isn't proof of a live seat, so the launch goes on
+ *  and says so (subset launch and whole-rig restore alike). */
+function probeUnknownWarning(logicalId: string): string {
+  return `liveness_probe_unknown: launched '${logicalId}' despite a failed tmux liveness probe — verify no live seat was squatted`;
+}
 
 export function rollupRestoreRigResult(nodes: RestoreNodeResult[]): RestoreRigResult {
   if (nodes.length === 0) return "failed";
@@ -579,9 +586,31 @@ export class RestoreOrchestrator {
     // changes occur — critical for pre_restore snapshot ordering (snapshot
     // must capture original DB state, not post-reconciliation state).
     const classification = await this.classifyRunningSessions(rigId, replacements.length ? selectedIds : undefined);
-    if (classification.unknown.length > 0 || classification.live.some(id => !replacements.some(target => target.sessionId === id))) {
+    // An explicit replacement of startup's exact occupants keeps its own check: any other live or unknown session refuses it.
+    if (replacements.length && (classification.unknown.length > 0 || classification.live.some(id => !replacements.some(target => target.sessionId === id)))) {
       return { ok: false, code: "rig_not_stopped", message: `Rig ${rigId} has live sessions. Stop the rig with 'rig down' before restoring, or use the latest auto-pre-down snapshot.` };
     }
+    // A whole-rig restore doesn't stop for one seat. A seat whose session is confirmed live is left as it is, named, and
+    // not launched, detached or stopped; a live terminal isn't proof its agent runs, so it isn't reported as restored or
+    // running. A seat whose liveness probe failed goes through the ordinary restore, as a subset launch does, with a warning
+    // (probeUnknownWarning): a failed probe isn't proof of a live seat.
+    const rigSessions = new Map(this.sessionRegistry.getSessionsForRig(rigId).map(session => [session.id, session]));
+    const leftInPlace: RestoreLeftInPlaceNode[] = [];
+    if (!replacements.length) {
+      for (const sessionId of classification.live) {
+        const session = rigSessions.get(sessionId);
+        const node = session && rig.nodes.find(current => current.id === session.nodeId);
+        if (!session || !node || leftInPlace.some(seat => seat.nodeId === node.id)) continue;
+        leftInPlace.push({ nodeId: node.id, logicalId: node.logicalId, sessionName: session.sessionName, reason: "its session is live, so restore left it as it is" });
+      }
+    }
+    const leftInPlaceIds = new Set(leftInPlace.map(seat => seat.nodeId));
+    const probeUnknownLogicalIds = [...new Set(classification.unknown.flatMap(sessionId => {
+      const nodeId = rigSessions.get(sessionId)?.nodeId;
+      const node = nodeId && !leftInPlaceIds.has(nodeId) ? rig.nodes.find(current => current.id === nodeId) : undefined;
+      return node ? [node.logicalId] : [];
+    }))];
+    const withLeftInPlace = leftInPlace.length > 0 ? { leftInPlace } : {};
     // Recheck the interrupted attempt with the seat leases held, before any restore mutation.
     let kernelRecovery: KernelRestoreWitness | undefined;
     if (opts?.interruptedKernelRestore) {
@@ -690,14 +719,14 @@ export class RestoreOrchestrator {
         ...notIntended.filter(skippedDrained).map((excluded) => excluded.nodeId),
         ...planned.flatMap((entry) => keptDownByLogicalId.get(entry.node.logicalId) ?? []),
       ]);
-      const keptDown: RestoreKeptDownNode[] = liveNodes.filter((current) => keptDownIds.has(current.id))
+      const keptDown: RestoreKeptDownNode[] = liveNodes.filter((current) => keptDownIds.has(current.id) && !leftInPlaceIds.has(current.id))
         .map((current) => ({ nodeId: current.id, logicalId: current.logicalId,
           reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started"
             : stoppedAfterStart.has(current.logicalId) ? "deliberately stopped, not started"
             : unclaimed.has(current.logicalId) ? "unclaimed, not started" : "drained pool agent, not started",
           ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rigId} ${current.id}` } : {}) }));
       const withKeptDown = keptDown.length > 0 ? { keptDown } : {};
-      const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster");
+      const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster" && !leftInPlaceIds.has(excluded.nodeId));
       // A required startup file that is missing holds only its own seat. That seat isn't launched, because it would start
       // without its startup content; it's reported failed with the reason, and the rest of the rig restores. Any other
       // blocker, or holds on every seat this restore would launch, still stops the whole restore before any mutation.
@@ -709,11 +738,11 @@ export class RestoreOrchestrator {
         const reason = `${blocker.message} ${blocker.remediation}`;
         heldForStartup.set(blocker.nodeId, heldForStartup.has(blocker.nodeId) ? `${heldForStartup.get(blocker.nodeId)} ${reason}` : reason);
       }
-      const planIds = planned.filter(entry => !keptDownByLogicalId.has(entry.node.logicalId)).map(entry => entry.node.id);
+      const planIds = planned.filter(entry => !keptDownByLogicalId.has(entry.node.logicalId) && !leftInPlaceIds.has(entry.node.id)).map(entry => entry.node.id);
       const rigWide = validation.blockers.some((blocker) => !SEAT_STARTUP_BLOCKERS.has(blocker.code) || !blocker.nodeId);
       // A selection whose every seat is kept down has nothing to launch: not a validation failure, but a restore that
       // keeps them down (below). A rig-wide blocker still fails it first.
-      const nothingToLaunch = planIds.length === 0 && keptDown.length > 0;
+      const nothingToLaunch = planIds.length === 0 && (keptDown.length > 0 || leftInPlace.length > 0);
       if (rigWide || (!nothingToLaunch && planIds.every((id) => heldForStartup.has(id)))) {
         const result: RestoreResult = {
           snapshotId,
@@ -726,6 +755,7 @@ export class RestoreOrchestrator {
           intendedRoster: topology.intendedRoster,
           excludedNodes,
           ...withKeptDown,
+          ...withLeftInPlace,
         };
         return {
           ok: false,
@@ -784,6 +814,7 @@ export class RestoreOrchestrator {
               excludedNodes,
               // A single-seat launch does not rerun this service gate. Keep the facts without recommending it.
               ...(keptDown.length > 0 ? { keptDown: keptDown.map(({ nodeId, logicalId, reason }) => ({ nodeId, logicalId, reason })) } : {}),
+              ...withLeftInPlace,
             };
             this.eventBus.emit({
               type: "restore.completed",
@@ -805,11 +836,16 @@ export class RestoreOrchestrator {
       const restoreWarnings: string[] = [...validation.warnings];
       const heldLogicalIds = snapshot.data.nodes.filter((node) => heldForStartup.has(node.id)).map((node) => node.logicalId);
       restoreWarnings.push(...this.conversationPartners(rigId, reportData, observed, opts?.freshLogicalIds, currentRuntimes,
-        [...heldLogicalIds, ...keptLogicalIds]));
+        [...heldLogicalIds, ...keptLogicalIds, ...leftInPlace.map(seat => seat.logicalId)]));
+      for (const seat of leftInPlace) {
+        restoreWarnings.push(`Restore: ${seat.logicalId} has a live session (${seat.sessionName}), so restore left it as it is. `
+          + "A live session doesn't show its agent is running: check it with rig ps.");
+      }
+      for (const logicalId of probeUnknownLogicalIds) restoreWarnings.push(probeUnknownWarning(logicalId));
       if (this.rigRepo.getRigNonInterruptive(rigId)) restoreWarnings.push(nonInterruptiveSummary(true));
       else if (opts?.nonInterruptive === false) restoreWarnings.push(nonInterruptiveSummary(false));
       for (const entry of plan) {
-        if (keptDownByLogicalId.has(entry.node.logicalId)) continue;
+        if (keptDownByLogicalId.has(entry.node.logicalId) || leftInPlaceIds.has(entry.node.id)) continue;
         const held = heldForStartup.get(entry.node.id);
         if (held) {
           nodeResults.push({ nodeId: entry.node.id, logicalId: entry.node.logicalId, status: "failed", error: `Not launched: ${held}` });
@@ -848,6 +884,7 @@ export class RestoreOrchestrator {
           + `${drainedKept.length === 1 ? "is a drained seat pool agent" : "are drained seat pool agents"}, kept down until the pool brings `
           + `${drainedKept.length === 1 ? "it" : "them"} back.`);
       }
+      if (nothingToLaunch && keptDown.length === 0) restoreWarnings.push("Restore: nothing needed restoring: every seat has a live session, left as it is.");
       const rolledUp = nothingToLaunch ? "fully_restored" : rollupRestoreRigResult(nodeResults);
       const restoreResult: RestoreResult = {
         snapshotId,
@@ -859,6 +896,7 @@ export class RestoreOrchestrator {
         intendedRoster: topology.intendedRoster,
         excludedNodes,
         ...withKeptDown,
+        ...withLeftInPlace,
       };
       const notice = await this.noticeBareShells(rigId, `restore attempt ${attemptId}`, nodeResults, restoreWarnings);
       if (notice) restoreResult.harnessNotStarted = notice;
@@ -1285,9 +1323,7 @@ export class RestoreOrchestrator {
         // launch this node (same path as stale/no-session below) and surface the uncertainty as a
         // NON-blocking warning so an operator/agent can verify no live seat was squatted. isLive stays
         // the no-squat guard.
-        subsetWarnings.push(
-          `liveness_probe_unknown: launched '${node.logicalId}' despite a failed tmux liveness probe — verify no live seat was squatted`,
-        );
+        subsetWarnings.push(probeUnknownWarning(node.logicalId));
       }
 
       // Stale or no session (or probe-unknown, per the inversion above) — launchable. Accumulate this

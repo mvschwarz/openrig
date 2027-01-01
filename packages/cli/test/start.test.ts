@@ -708,6 +708,24 @@ describe("rig start (OPR.0.3.4.1)", () => {
     expect(jsonResult(logs).keptDown).toEqual([]);
   });
 
+  // A current daemon doesn't refuse such a rig: it leaves the live seat as it is, names it, and restores the rest.
+  it("--last carries a restore's seats left in place, live and not launched, into --json and prints why", async () => {
+    const leftInPlace = [{ nodeId: "n1", logicalId: "dev.seat1", sessionName: "dev-seat1@partial-live", reason: "its session is live, so restore left it as it is" }];
+    const warning = "Restore: dev.seat1 has a live session (dev-seat1@partial-live), so restore left it as it is. A live session doesn't show its agent is running: check it with rig ps.";
+    const rig = rigFixture("partial-live", [S("exited", true), S("running", false)], {
+      apply: () => ({ status: "restored", rigId: "rig-partial-live", rigName: "partial-live", rigResult: "fully_restored",
+        nodes: [{ logicalId: "dev.seat0", status: "resumed" }], leftInPlace, warnings: [warning] }),
+    });
+    setupStoppedRigs([rig]);
+    const { logs, exitCode } = await runStart("--last", "--json");
+    expect(exitCode).toBeUndefined();
+    expect(jsonResult(logs).restoredRigs).toEqual([expect.objectContaining({ rigId: "rig-partial-live", status: "fully_restored", leftInPlace,
+      nodes: [{ logicalId: "dev.seat0", status: "resumed" }] })]);
+    upBodies = [];
+    const human = await runStart("--last");
+    expect(human.logs.join("\n")).toContain(`Warning: ${warning}`);
+  });
+
   it("--last selects a rig whose rig down failed to kill a seat, and reports rig_not_stopped", async () => {
     setupStoppedRigs([PARTIAL_LIVE]);
     const { logs, exitCode } = await runStart("--last", "--json");

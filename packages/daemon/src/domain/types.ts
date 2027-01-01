@@ -675,6 +675,18 @@ export interface RestoreResult {
   /** Seats this restore left stopped on purpose, outside `nodes` so they don't count in `rigResult`: a seat pool agent
    *  the pool drained (#3395) stays down until the pool brings it back. Present only when there is one. */
   keptDown?: RestoreKeptDownNode[];
+  /** Seats whose session was confirmed live, left as they are: not launched, detached or stopped, and outside `nodes` so they
+   *  don't count in `rigResult`. A live session isn't proof its agent runs, so they aren't counted as restored or running.
+   *  Present only when there is one. */
+  leftInPlace?: RestoreLeftInPlaceNode[];
+}
+
+export interface RestoreLeftInPlaceNode {
+  nodeId: string;
+  logicalId: string;
+  /** The live tmux session left in place. */
+  sessionName: string;
+  reason: "its session is live, so restore left it as it is";
 }
 
 export interface RestoreKeptDownNode {

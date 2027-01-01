@@ -211,6 +211,8 @@ async function renderExistingRestore(
     excludedNodes: result.result.excludedNodes,
     // Seats this restore left stopped on purpose (a drained seat pool agent), outside `nodes` and the rig result.
     keptDown: result.result.keptDown,
+    // Seats whose session was confirmed live, left as they are, outside `nodes` and the rig result.
+    leftInPlace: result.result.leftInPlace,
     warnings: [...joinedWarning, ...(capturedCurrentState
       ? [staleSnapshot
           ? "The selected restore snapshot did not match current occupant state; captured current DB state as auto-rehydrate snapshot for reboot recovery."

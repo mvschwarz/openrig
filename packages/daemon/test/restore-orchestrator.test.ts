@@ -2229,21 +2229,91 @@ describe("RestoreOrchestrator", () => {
     if (!result.ok) expect(result.code).toBe("snapshot_not_found");
   });
 
-  it("running rig with live tmux sessions -> { ok: false, code: 'rig_not_stopped' }", async () => {
+  it("a running rig with live tmux sessions is left as it is: nothing launched, each seat named (no rig_not_stopped)", async () => {
     const rig = rigRepo.createRig("r99");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
     const session = sessionRegistry.registerSession(node.id, "r99-worker");
     sessionRegistry.updateStatus(session.id, "running");
     const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
 
-    // tmux session IS alive — restore should block
+    // tmux session IS alive — restore leaves it as it is
     const tmux = { ...mockTmux(), hasSession: vi.fn(async () => true) } as unknown as TmuxAdapter;
     const orch = createOrchestrator({ tmux });
     const result = await orch.restore(snap.id);
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.code).toBe("rig_not_stopped");
-    expect(snapshotRepo.listSnapshots(rig.id)).toHaveLength(1);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.nodes).toEqual([]);
+    expect(result.result.leftInPlace?.map((seat) => seat.sessionName)).toEqual(["r99-worker"]);
+    expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(session.id)).toEqual({ status: "running" });
+    expect(tmux.createSession).not.toHaveBeenCalled();
+  });
+
+  // A whole-rig restore after a reboot or crash where one seat is already back: that live session is left as it is and named,
+  // and the rest of the rig restores. A live terminal isn't proof its agent runs, so it isn't reported as restored or running.
+  it("a rig with one live seat and one lost one restores the lost one and leaves the live one as it is, named", async () => {
+    const rig = rigRepo.createRig("mixed-rig");
+    const live = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const lost = rigRepo.addNode(rig.id, "dev.qa", { role: "worker", runtime: "codex" });
+    const liveSession = sessionRegistry.registerSession(live.id, "dev-impl@mixed-rig");
+    const lostSession = sessionRegistry.registerSession(lost.id, "dev-qa@mixed-rig");
+    sessionRegistry.updateStatus(liveSession.id, "running");
+    sessionRegistry.updateStatus(lostSession.id, "running");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "pre-crash");
+    const tmux = { ...mockTmux(), hasSession: vi.fn(async (name: string) => name === "dev-impl@mixed-rig") } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["dev.qa"]);
+    expect(result.result.leftInPlace).toEqual([{ nodeId: live.id, logicalId: "dev.impl", sessionName: "dev-impl@mixed-rig",
+      reason: "its session is live, so restore left it as it is" }]);
+    expect(result.result.warnings.join("\n")).toContain("Restore: dev.impl has a live session (dev-impl@mixed-rig), so restore left it as it is.");
+    // The live seat's session is untouched: still running, nothing launched or killed in its place.
+    expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(liveSession.id)).toEqual({ status: "running" });
+    expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(lostSession.id)).toEqual({ status: "detached" });
+    const created = (tmux.createSession as ReturnType<typeof vi.fn>).mock.calls.map((call) => String(call[0]));
+    expect(created.some((name) => name.includes("impl"))).toBe(false);
+    expect((tmux.killSession as ReturnType<typeof vi.fn>).mock.calls.some((call) => String(call[0]).includes("impl"))).toBe(false);
+  });
+
+  it("a rig whose every seat is live restores nothing and says so, with each seat named", async () => {
+    const rig = rigRepo.createRig("all-live-rig");
+    const a = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const b = rigRepo.addNode(rig.id, "dev.qa", { role: "worker", runtime: "claude-code" });
+    for (const [node, name] of [[a, "dev-impl@all-live-rig"], [b, "dev-qa@all-live-rig"]] as const) {
+      sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, name).id, "running");
+    }
+    const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
+    const tmux = { ...mockTmux(), hasSession: vi.fn(async () => true) } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.nodes).toEqual([]);
+    expect(result.result.leftInPlace?.map((seat) => seat.logicalId)).toEqual(["dev.impl", "dev.qa"]);
+    expect(result.result.warnings).toContain("Restore: nothing needed restoring: every seat has a live session, left as it is.");
+    expect(tmux.createSession).not.toHaveBeenCalled();
+  });
+
+  // A failed liveness probe is not proof a seat is live: the seat goes through the ordinary restore, as a subset launch does,
+  // with a warning saying the probe failed. It's never named as live or running on the probe alone.
+  it("a seat whose liveness probe fails is restored as usual, with a warning, and isn't named as left in place", async () => {
+    const rig = rigRepo.createRig("probe-rig");
+    const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, "worker@probe-rig").id, "running");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
+    const tmux = { ...mockTmux(), hasSession: vi.fn(async () => { throw new Error("error connecting to /tmp/tmux-501/default (Permission denied)"); }) } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["worker"]);
+    expect(result.result.leftInPlace).toBeUndefined();
+    expect(result.result.warnings).toContain("liveness_probe_unknown: launched 'worker' despite a failed tmux liveness probe — verify no live seat was squatted");
   });
 
   // --- Scenario A: stale DB sessions after tmux crash ---
@@ -2530,7 +2600,7 @@ describe("RestoreOrchestrator", () => {
     });
   });
 
-  it("still blocks restore when tmux sessions are genuinely alive (inverse invariant)", async () => {
+  it("never launches over a seat whose tmux session is genuinely alive (inverse invariant)", async () => {
     const rig = rigRepo.createRig("live-rig");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
     const sess = sessionRegistry.registerSession(node.id, "worker@live-rig");
@@ -2542,8 +2612,12 @@ describe("RestoreOrchestrator", () => {
 
     const result = await orch.restore(snap.id);
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.code).toBe("rig_not_stopped");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.nodes).toEqual([]);
+    expect(result.result.leftInPlace?.map((seat) => seat.logicalId)).toEqual(["worker"]);
+    expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(sess.id)).toEqual({ status: "running" });
+    expect(tmux.createSession).not.toHaveBeenCalled();
   });
 
   it("pre_restore snapshot preserves original running session status (captured before mutation)", async () => {
@@ -2571,7 +2645,7 @@ describe("RestoreOrchestrator", () => {
     }
   });
 
-  it("blocks when older running session is live even if newer same-node session is detached", async () => {
+  it("leaves a seat in place when its older running session is live even if a newer same-node session is detached", async () => {
     const rig = rigRepo.createRig("multi-sess-rig");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
     // Older session: running + tmux alive
@@ -2588,11 +2662,15 @@ describe("RestoreOrchestrator", () => {
 
     const result = await orch.restore(snap.id);
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.code).toBe("rig_not_stopped");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.nodes).toEqual([]);
+    expect(result.result.leftInPlace).toEqual([{ nodeId: node.id, logicalId: "worker", sessionName: "worker@multi-sess-rig",
+      reason: "its session is live, so restore left it as it is" }]);
+    expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(oldSess.id)).toEqual({ status: "running" });
   });
 
-  it("blocks and does not mutate when tmux check throws (fail-closed unknown)", async () => {
+  it("restores a seat whose tmux check throws, as a subset launch does, with the probe warning (no rig_not_stopped)", async () => {
     const rig = rigRepo.createRig("unknown-rig");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
     const sess = sessionRegistry.registerSession(node.id, "worker@unknown-rig");
@@ -2607,20 +2685,19 @@ describe("RestoreOrchestrator", () => {
 
     const result = await orch.restore(snap.id);
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.code).toBe("rig_not_stopped");
-    // Session must NOT be detached — fail-closed preserves original state
-    const sessions = sessionRegistry.getSessionsForRig(rig.id);
-    const runningSess = sessions.find((s) => s.id === sess.id);
-    expect(runningSess?.status).toBe("running");
-    // No pre_restore snapshot should have been created
-    expect(snapshotRepo.listSnapshots(rig.id)).toHaveLength(snapshotCountBefore);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["worker"]);
+    expect(result.result.leftInPlace).toBeUndefined();
+    expect(result.result.warnings).toContain("liveness_probe_unknown: launched 'worker' despite a failed tmux liveness probe — verify no live seat was squatted");
+    // The restore went ahead: its pre-restore snapshot was captured.
+    expect(snapshotRepo.listSnapshots(rig.id).length).toBeGreaterThan(snapshotCountBefore);
   });
 
-  it("production TmuxAdapter probe error reaches restore fail-closed path (end-to-end)", async () => {
+  it("production TmuxAdapter probe error reaches restore as an unknown probe, with its warning (end-to-end)", async () => {
     // Uses a REAL TmuxAdapter with a mock exec — not a mocked hasSession vi.fn.
     // Proves the actual adapter error-classification contract propagates through
-    // classifyRunningSessions to produce rig_not_stopped on unexpected errors.
+    // classifyRunningSessions as an unknown probe, which restore reports in its warning instead of refusing the rig.
     const rig = rigRepo.createRig("e2e-probe-rig");
     const node = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
     const sess = sessionRegistry.registerSession(node.id, "worker@e2e-probe-rig");
@@ -2645,14 +2722,11 @@ describe("RestoreOrchestrator", () => {
 
     const result = await orch.restore(snap.id);
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.code).toBe("rig_not_stopped");
-    // Original session preserved — no mutation
-    const sessions = sessionRegistry.getSessionsForRig(rig.id);
-    const runningSess = sessions.find((s) => s.id === sess.id);
-    expect(runningSess?.status).toBe("running");
-    // No pre_restore snapshot created
-    expect(snapshotRepo.listSnapshots(rig.id)).toHaveLength(snapshotCountBefore);
+    expect(result.ok ? null : result.code).not.toBe("rig_not_stopped");
+    if (!result.ok) return;
+    expect(result.result.warnings).toContain("liveness_probe_unknown: launched 'worker' despite a failed tmux liveness probe — verify no live seat was squatted");
+    expect(result.result.leftInPlace).toBeUndefined();
+    expect(snapshotRepo.listSnapshots(rig.id).length).toBeGreaterThan(snapshotCountBefore);
   });
 
   // --- Scenario B: partial failure doesn't drop pods ---
