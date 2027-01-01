@@ -2923,8 +2923,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // A message that didn't go: kept (words) in this browser; its picture, when it had one, in memory with it for its Retry (hadPic is kept, so
   // after a reload its Retry says to add the picture again rather than sending the words alone).
   const netPics = /** @type {Map<number, any>} */ (new Map());
-  const addUnsent = (/** @type {string} */ text, /** @type {"failed" | "unconfirmed"} */ phase, why, /** @type {number} */ at, /** @type {any} */ pic = null) => {
-    const key = ++unsentKeys; unsentList().push({ key, text, phase, why: why ?? "", at, ...(pic ? { hadPic: true } : {}) }); if (pic) netPics.set(key, pic); keepUnsent(); };
+  const addUnsent = (/** @type {string} */ text, /** @type {"failed" | "unconfirmed"} */ phase, why, /** @type {number} */ at, /** @type {any} */ pic = null, /** @type {string | null} */ sourceId = null) => {
+    const key = ++unsentKeys; unsentList().push({ key, text, phase, why: why ?? "", at, ...(pic ? { hadPic: true } : {}) }); if (pic) netPics.set(key, { picture: pic, sourceId }); keepUnsent(); };
   // An unconfirmed message that did land: once the thread has it (a request you sent, the same words, made at or after it was sent, a
   // minute's clock skew allowed), its "Not confirmed yet" bubble and its kept copy go, as the local path drops an echo the conversation has.
   const landed = (/** @type {any[]} */ rows) => {
@@ -3053,7 +3053,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (text.length > 4000) { send.status = "This message is too long. The limit is 4,000 characters. Shorten it and try again."; controls(); return; }
     // Hold from the first await, including conversion. New typing/pictures belong to the next send, not this one.
     send.pending = true; send.status = ""; controls();
-    let pic = again ? (netPics.get(again.key) ?? null) : null;
+    const sourceId = taken?.id ?? (again ? netPics.get(again.key)?.sourceId ?? null : null);
+    let pic = again ? (netPics.get(again.key)?.picture ?? null) : null;
     try {
       if (taken) {
         const fit = await fitForNetwork(taken.file);
@@ -3062,20 +3063,20 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       }
       if (signal.aborted) return;
       // On its way: never kept (a reload cannot offer Retry for a message that may land).
-      if (again) { again.phase = "sending"; again.why = ""; if (pic) netPics.set(again.key, pic); keepUnsent(); }
+      if (again) { again.phase = "sending"; again.why = ""; if (pic) netPics.set(again.key, { picture: pic, sourceId }); keepUnsent(); }
       else send.echo = { text, phase: "sending" };
       if (sentDraft !== null) { if (readDraft() === sentDraft) saveDraft(""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
       controls(); paint(); toThreadEnd(history);
       const sentAt = Date.now();
       // An absent/lost request response stays unconfirmed; no automatic resend.
       const r = await Promise.resolve().then(() => ctx.api(reqUrl, { method: "POST", body: { text, ...(pic ? { picture: pic } : {}) } })).catch(() => ({ unknown: true }));
-      if (pic && (r?.ok === true && r.id || r?.saved === true) && taken && npic === taken) {
-        URL.revokeObjectURL(taken.url); npic = null; drawNpic();
+      if (pic && (r?.ok === true && r.id || r?.saved === true) && sourceId && npic?.id === sourceId) {
+        URL.revokeObjectURL(npic.url); npic = null; drawNpic();
       }
       // A refusal keeps the message, marked Not sent with why; anything that may have gone leaves the thread to the request's own row.
       // A Retry's own bubble takes the answer: refused, it stays where it was; accepted, it's gone. An unconfirmed one is dated from this send.
       const settle = (/** @type {"failed" | "unconfirmed" | null} */ phase, why = "") => {
-        if (!again) { if (phase) addUnsent(text, phase, why, sentAt, pic); return; }
+        if (!again) { if (phase) addUnsent(text, phase, why, sentAt, pic, sourceId); return; }
         if (phase) Object.assign(again, { phase, why, at: sentAt }); else { send.unsent = unsentList().filter((x) => x !== again); netPics.delete(again.key); }
         keepUnsent(); };
       const failed = (why) => { send.echo = null; send.status = ""; settle("failed", why); };
@@ -3103,7 +3104,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const takeNpic = (/** @type {File[]} */ files) => {
     const pics = files.filter((x) => /^image\//.test(x.type)); if (!pics.length) { if (files.length) { send.status = PIC_WORDS.notPicture; controls(); } return false; }
     if (npic) URL.revokeObjectURL(npic.url);
-    npic = { id: String(Date.now()), url: URL.createObjectURL(pics[0]), name: pics[0].name || "picture", file: pics[0] }; drawNpic();
+    npic = { id: Math.random().toString(36).slice(2, 12), url: URL.createObjectURL(pics[0]), name: pics[0].name || "picture", file: pics[0] }; drawNpic();
     if (pics.length > 1) { send.status = NET_ONE_PICTURE; controls(); }
     return true;
   };

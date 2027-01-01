@@ -74,6 +74,9 @@ export async function run() {
     netAnswer = "refused"; type(el, "Old failure"); submit(el); await until(() => el.querySelector("[data-net-retry]"));
     pick(el, png("future.png"), true); type(el, "Future words"); netAnswer = "sent"; el.querySelector("[data-net-retry]")?.click(); await wait(150);
     check("retry owns its old bytes, not next composer's picture", el.querySelector("[data-pics] img")?.alt === "future.png" && el.querySelector("textarea").value === "Future words", el.textContent.slice(-100));
+    netAnswer = "refused"; type(el, "Retry this same attachment"); submit(el); await until(() => el.querySelector("[data-net-retry]"));
+    netAnswer = "sent"; el.querySelector("[data-net-retry]")?.click(); await until(() => !el.querySelector("[data-net-retry]")); await wait();
+    check("an accepted retry clears its own still-selected picture", !el.querySelector("[data-pics] img"));
     const beforeBroken = posts.length; pick(el, png("broken.png"), true); type(el, "Kept after conversion failure"); submit(el); await wait(120);
     check("failed conversion releases hold and keeps words and picture", posts.length === beforeBroken && el.querySelector("textarea").value === "Kept after conversion failure" && el.querySelector("button[type=submit]").disabled === false && el.querySelector("[data-pics] img")?.alt === "broken.png");
     // Legacy storage is imported both at initial load and while the view is already open.
