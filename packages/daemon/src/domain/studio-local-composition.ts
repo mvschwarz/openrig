@@ -255,11 +255,16 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     // Studio UI's preview slots: each slot's loopback origin first, then the owner's Serve address for it (never a funneled one). `origin` stays for a Studio UI that reads only that one (before previews.slots[].origins).
     // An environment file's previews names the slot ports itself; without one, Core places them beside the UI port.
     // A slot the environment file gives an https origin (a door's own name for it) opens there first.
-    previews: { slots: (options.environmentFile?.previews ?? previewSlotPorts(options.uiPort).map((port) => ({ port }))).map(({ port, origin }: { port: number; origin?: string }) => {
-      const local = `http://127.0.0.1:${port}`;
-      const all = [...(origin ? [origin] : []), local, ...admitted(served.slots?.[port] ?? { origins: [], publicOrigins: [] })];
-      return { port, origin: all[0]!, origins: [...new Set(all)].slice(0, 4) };
-    }) },
+    previews: (() => {
+      const seeds = options.environmentFile?.previews ?? previewSlotPorts(options.uiPort).map((port) => ({ port }));
+      const face = ({ port, origin }: { port: number; origin?: string }) => {
+        const local = `http://127.0.0.1:${port}`;
+        const all = [...(origin ? [origin] : []), local, ...admitted(served.slots?.[port] ?? { origins: [], publicOrigins: [] })];
+        return { port, origin: all[0]!, origins: [...new Set(all)].slice(0, 4) };
+      };
+      const routes = Object.keys(served.slots ?? {}).map(Number).filter(port => !seeds.some(s => s.port === port)).map(port => face({ port }));
+      return { slots: seeds.map(face), ...(routes.length ? { routes } : {}) };
+    })(),
     // An environment file's door (a server hooks module the UI loads, as the SDK does, for every request and upgrade) and the
     // settings that go with it, as the UI reads them. Only with a file: without one, the UI's config is the local Studio's, key for key.
     ...(options.environmentFile ? environmentFileUiConfig(options.environmentFile) : {}),
@@ -283,6 +288,10 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     sdkEnvironment: {
       OPENRIG_AUTH_BEARER_TOKEN: undefined, OPENRIG_TERMINAL_BEARER_TOKEN: undefined, OPENRIG_STUDIO_DAEMON_KEY: undefined,
       STUDIO_PROFILE: "", STUDIO_LOCAL_OWNER: "1",
+      // The apps' marks (annotations) are kept in a file in Studio's own data, so a person's and an agent's marks survive a restart;
+      // without it the SDK keeps them in memory and its panel says they aren't saved. An operator who already names a file in Core's
+      // environment keeps it (an upgrade never moves their marks out of sight).
+      OPENRIG_STUDIO_ANNOTATIONS: options.environment.OPENRIG_STUDIO_ANNOTATIONS || path.join(options.studioDir, "data", "annotations.json"),
       // The hosts provider (Connections, live state) needs to know which daemon is this box's own.
       STUDIO_HOSTS_DAEMON: options.daemonUrl,
       // STUDIO_ALLOWED_ORIGINS, the SDK's own check on writes and sockets through the UI's proxy, gets the whole list.

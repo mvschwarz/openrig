@@ -264,6 +264,14 @@ function createMockDaemon() {
         res.end(JSON.stringify({ error: "Install not found" }));
         return;
       }
+      if (installId === "edited") {
+        const discard = body.discardEdits === true;
+        res.writeHead(discard ? 200 : 409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(discard
+          ? { installId, restored: ["/repo/CLAUDE.md"], deleted: [], discardedEdits: ["/repo/CLAUDE.md"] }
+          : { error: "Cannot roll back: changed since install: /repo/CLAUDE.md", code: "rollback_conflict", editedFiles: ["/repo/CLAUDE.md"] }));
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ installId, restored: ["/repo/CLAUDE.md"], deleted: ["/repo/.claude/skills/helper/SKILL.md"] }));
       return;
@@ -446,6 +454,16 @@ describe("rig package", () => {
     expect(output).toContain("inst-1");
     expect(output).toContain("1 restored");
     expect(output).toContain("1 deleted");
+  });
+
+  it("rollback of an edited install: stops and names the file and the option; with --discard-edits names what it threw away", async () => {
+    const rollback = (...extra: string[]) => captureLogs(() => makeProgram().parseAsync(["node", "rig", "package", "rollback", "edited", ...extra]));
+    const stopped = await rollback();
+    expect(stopped.exitCode).toBe(1);
+    expect(stopped.logs.join("\n")).toMatch(/changed since install: \/repo\/CLAUDE\.md[\s\S]*Nothing was changed\. .*--discard-edits/);
+    const discarded = await rollback("--discard-edits");
+    expect(discarded.exitCode).toBeUndefined();
+    expect(discarded.logs).toContain("Discarded the edits in /repo/CLAUDE.md");
   });
 
   // Test 13: rollback not found (404) → exitCode 1

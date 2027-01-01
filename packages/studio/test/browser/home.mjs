@@ -40,7 +40,7 @@ window.harness.run = async () => {
   const s = clean(side);
   check("sidebar: today's row, open", /<b>Thu 3 Dec<\/b><span class="or-tree-sub"> · today<\/span>/.test(s), s);
   check("sidebar: the front page is current on opening", side.querySelector('a[aria-current="page"]')?.getAttribute("href") === `/home/${D}/front-page`);
-  check("sidebar: a journal with how many posts it used", /Booking journal<\/span><span class="or-tree-count">1<\/span>/.test(s), s);
+  check("sidebar: a journal with how many posts it used", /Booking<\/span><span class="or-tree-count">1<\/span>/.test(s), s);
   check("sidebar: Other posts · N and the unreadable file", /Other posts<\/span><span class="or-tree-count">1<\/span>/.test(s) && /bad\.md<span class="or-tree-sub"> · can't be read/.test(s), s);
   side.querySelector('[data-ptoggle="o:2026-12-03"]').click(); await wait(30);
   check("sidebar: Other posts opens, and markup in a title is text", side.textContent.includes(XSS) && !side.querySelector("img"), clean(side));

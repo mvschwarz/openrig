@@ -8,7 +8,7 @@ import { localStudioComposition, localStudioInitialConfig, type LocalStudioCompo
 import { prepareStudioWorkspace, type StudioWorkspaceExplanation } from "./studio-workspace.js";
 import { startStudioRuntime, type StudioRuntime } from "./studio-runtime.js";
 import { studioTeamPlan } from "./studio-team-terminal.js";
-import { NO_SERVED_ORIGINS, previewSlotPorts, type ServedOrigins } from "./studio-origins.js";
+import { NO_SERVED_ORIGINS, previewOriginPorts, previewSlotPorts, type ServedOrigins } from "./studio-origins.js";
 import { studioMovedLine } from "./operator-guidance-notice.js";
 import type { AppDeps } from "../server.js";
 import { agentPortRefusal, type StudioEnvironment } from "./studio-environment.js";
@@ -124,6 +124,7 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
   };
   try {
     if (fixed !== undefined) {
+      if (avoid.includes(fixed)) throw new StudioStaysOff(`Studio's configured port ${fixed} belongs to a preview origin. Choose another Studio port; that origin cannot be reassigned`);
       if (!(await free(fixed))) throw new StudioStaysOff(`Studio's port ${fixed} (the environment file's port) is in use by another program, so Studio stays off. Free that port, or choose another in the environment file`);
       return { ui: fixed, sdk: await pair(fixed) };
     }
@@ -297,10 +298,12 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
   // Keep the browser origin through daemon restarts while its pair is free; a taken pair moves the UI once (helperPorts), and
   // the person is told the new address.
   const door = options.environmentFile;
-  const ports = await helperPorts(preferred, undefined, undefined, door?.port, door?.agentPort, (door?.previews ?? []).map((slot) => slot.port));
-  // The agent port beside a declared UI port may still be one of the UI's default preview slots: said here, before anything starts.
+  const ownedPreviewPorts = previewOriginPorts(path.join(options.studioDir, "data", "studio-ui", "preview-origins.json"), true);
+  const ports = await helperPorts(preferred, undefined, undefined, door?.port, door?.agentPort, [...ownedPreviewPorts, ...(door?.previews ?? []).map((slot) => slot.port)]);
+  // The agent port beside a declared UI port may still be one of the UI's default preview slots, or a port a preview already owns: said
+  // here, before anything starts.
   const agentClash = door ? agentPortRefusal(door, { ui: ports.ui, sdk: ports.sdk,
-    previews: (door.previews ?? previewSlotPorts(ports.ui).map((port) => ({ port }))).map((s) => s.port) }) : undefined;
+    previews: [...ownedPreviewPorts, ...(door.previews ?? previewSlotPorts(ports.ui).map((port) => ({ port }))).map((s) => s.port)] }) : undefined;
   if (agentClash) throw agentClash;
   const moved = ports.moved !== undefined ? studioMovedLine(`http://127.0.0.1:${ports.ui}`) : undefined;
   if (moved) console.log(`[studio] ${moved} (its saved port ${ports.moved} was in use)`);

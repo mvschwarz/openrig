@@ -74,8 +74,23 @@ export function unsubscribe(db: Database.Database, reader: string): boolean {
   return db.prepare("DELETE FROM stream_subscriptions WHERE reader_session = ?").run(reader).changes > 0;
 }
 
+/** Rename only exact self-id filters; authored topics and the cursor remain the reader's own. */
+export function carrySubscription(db: Database.Database, from: string, to: string, oldLogical: string, newLogical: string): void {
+  const subscription = getSubscription(db, from);
+  if (!subscription) return;
+  // Freeze exactly the unread matches at cutover, not an alias for later old-name items.
+  const match = matching(db, subscription, subscription.readThrough);
+  const carried = db.prepare(`SELECT stream_item_id FROM stream_items WHERE ${match.where}`).all(...match.params) as Array<{ stream_item_id: string }>;
+  const cutover = db.prepare("SELECT ts_emitted AS ts, stream_sort_key AS key FROM stream_items ORDER BY ts_emitted DESC, stream_sort_key DESC LIMIT 1")
+    .get() as Position | undefined;
+  const ids = new Map([[from, to], [from.split("@")[0]!, to.split("@")[0]!], [oldLogical, newLogical]]);
+  const tags = [...new Set(subscription.hintTags.map(tag => ids.get(tag) ?? tag))];
+  db.prepare("UPDATE stream_subscriptions SET reader_session=?, hint_tags=?, carried_items=?, carried_through=? WHERE reader_session=?")
+    .run(to, JSON.stringify(tags), JSON.stringify(carried.map(item => item.stream_item_id)), JSON.stringify(cutover ?? subscription.readThrough), from);
+}
+
 /** The subscription's match over unarchived items after a position. */
-function matching(s: StreamSubscription, after: Position): { where: string; params: unknown[] } {
+function matching(db: Database.Database, s: StreamSubscription, after: Position): { where: string; params: unknown[] } {
   const parts: string[] = [];
   const partParams: unknown[] = [];
   if (s.hintTags.length) {
@@ -83,12 +98,19 @@ function matching(s: StreamSubscription, after: Position): { where: string; para
     partParams.push(...s.hintTags);
   }
   if (s.hintType) { parts.push("hint_type = ?"); partParams.push(s.hintType); }
-  return { where: `archived_at IS NULL AND (ts_emitted, stream_sort_key) > (?, ?) AND (hint_destination = ? OR (${parts.join(" AND ") || "0"}))`,
-    params: [after.ts, after.key, s.readerSession, ...partParams] };
+  const carry = db.prepare("SELECT 1 FROM pragma_table_info('stream_subscriptions') WHERE name='carried_through'").get()
+    ? db.prepare("SELECT carried_items, carried_through FROM stream_subscriptions WHERE reader_session=?").get(s.readerSession) as
+      { carried_items: string; carried_through: string | null } | undefined : undefined;
+  const cutover = carry?.carried_through ? JSON.parse(carry.carried_through) as Position : null;
+  // Before cutover only the frozen unread set belongs to this reader; changed filters apply after it.
+  const live = `${cutover ? "(ts_emitted, stream_sort_key) > (?, ?) AND " : ""}(hint_destination = ? OR (${parts.join(" AND ") || "0"}))`;
+  return { where: `archived_at IS NULL AND (ts_emitted, stream_sort_key) > (?, ?) AND ((${live})${cutover ? " OR stream_item_id IN (SELECT value FROM json_each(?))" : ""})`,
+    params: [after.ts, after.key, ...(cutover ? [cutover.ts, cutover.key] : []), s.readerSession, ...partParams,
+      ...(cutover ? [carry!.carried_items] : [])] };
 }
 
 function unread(db: Database.Database, s: StreamSubscription, after: Position): { items: number; bytes: number } {
-  const m = matching(s, after);
+  const m = matching(db, s, after);
   const r = db.prepare(`SELECT COUNT(*) AS items, COALESCE(SUM(length(CAST(body AS BLOB))), 0) AS bytes FROM stream_items WHERE ${m.where}`)
     .get(...m.params) as { items: number; bytes: number };
   return { items: r.items, bytes: r.bytes };
@@ -148,7 +170,7 @@ export function readPage(db: Database.Database, reader: string, opts: { limit?: 
   const s = getSubscription(db, reader);
   if (!s) return null;
   const limit = Math.min(Math.max(1, Math.trunc(opts.limit ?? READ_PAGE_ITEMS)), READ_PAGE_ITEMS);
-  const m = matching(s, s.readThrough);
+  const m = matching(db, s, s.readThrough);
   const rows = db.prepare(`SELECT stream_item_id, ts_emitted, stream_sort_key, source_session, body, hint_type, hint_urgency, hint_destination,
     hint_tags, interrupt, body_kept_bytes, body_original_bytes FROM stream_items WHERE ${m.where} ORDER BY ts_emitted, stream_sort_key LIMIT ?`)
     .all(...m.params, limit + 1) as ItemRow[];

@@ -483,6 +483,50 @@ describe("PL-slice-story-view-v0 slices routes", () => {
       const body = (await res.json()) as { error: string };
       expect(body.error).toBe("proof_packet_not_found");
     });
+
+    it("serves proof assets for a slice named 'proof-asset' including a nested proof-asset/ folder", async () => {
+      writeSlice(slicesRoot, "proof-asset", { "README.md": "---\n---\n" });
+      const dir = path.join(dogfoodRoot, "proof-asset-20260504");
+      fs.mkdirSync(path.join(dir, "screenshots"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "proof-asset"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "screenshots", "shot.png"), "shot-bytes");
+      fs.writeFileSync(path.join(dir, "proof-asset", "nested.png"), "nested-bytes");
+
+      const top = await app.request("/api/slices/proof-asset/proof-asset/screenshots/shot.png");
+      expect(top.status).toBe(200);
+      expect(await top.text()).toBe("shot-bytes");
+
+      const nested = await app.request("/api/slices/proof-asset/proof-asset/proof-asset/nested.png");
+      expect(nested.status).toBe(200);
+      expect(await nested.text()).toBe("nested-bytes");
+    });
+
+    it("serves proof asset filenames containing '..' or percent signs", async () => {
+      writeSlice(slicesRoot, "punct-proof", { "README.md": "---\n---\n" });
+      const dir = path.join(dogfoodRoot, "punct-proof-20260504", "screenshots");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "before..after.png"), "dots-bytes");
+      fs.writeFileSync(path.join(dir, "100%.png"), "pct-bytes");
+
+      const dots = await app.request("/api/slices/punct-proof/proof-asset/screenshots/before..after.png");
+      expect(dots.status).toBe(200);
+      expect(await dots.text()).toBe("dots-bytes");
+
+      const pct = await app.request("/api/slices/punct-proof/proof-asset/screenshots/100%25.png");
+      expect(pct.status).toBe(200);
+      expect(await pct.text()).toBe("pct-bytes");
+    });
+
+    it("returns 400 proof_asset_path_invalid on malformed percent-encoding", async () => {
+      writeSlice(slicesRoot, "malformed-proof", { "README.md": "---\n---\n" });
+      const dir = path.join(dogfoodRoot, "malformed-proof-20260504");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "ok.md"), "");
+
+      const res = await app.request("/api/slices/malformed-proof/proof-asset/%ZZ");
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "proof_asset_path_invalid" });
+    });
   });
 
   describe("GET /api/slices/:name/doc/* (Docs tab)", () => {
@@ -499,6 +543,44 @@ describe("PL-slice-story-view-v0 slices routes", () => {
       writeSlice(slicesRoot, "doc-trav", { "README.md": "---\n---\n" });
       const res = await app.request("/api/slices/doc-trav/doc/..%2F..%2Fetc%2Fpasswd");
       expect(res.status).toBe(400);
+    });
+
+    it("serves docs for a slice named 'doc' including a nested doc/ folder", async () => {
+      writeSlice(slicesRoot, "doc", {
+        "README.md": "---\n---\n# Root doc\n",
+        "doc/guide.md": "# Nested guide\n",
+      });
+
+      const rootRes = await app.request("/api/slices/doc/doc/README.md");
+      expect(rootRes.status).toBe(200);
+      expect(await rootRes.json()).toEqual({ relPath: "README.md", content: "---\n---\n# Root doc\n" });
+
+      const nestedRes = await app.request("/api/slices/doc/doc/doc/guide.md");
+      expect(nestedRes.status).toBe(200);
+      expect(await nestedRes.json()).toEqual({ relPath: "doc/guide.md", content: "# Nested guide\n" });
+    });
+
+    it("serves doc filenames containing '..' or percent signs", async () => {
+      writeSlice(slicesRoot, "punct-doc", {
+        "README.md": "---\n---\n",
+        "diff-v1..v2.md": "# Diff notes\n",
+        "100%.md": "# Full score\n",
+      });
+
+      const dots = await app.request("/api/slices/punct-doc/doc/diff-v1..v2.md");
+      expect(dots.status).toBe(200);
+      expect(await dots.json()).toEqual({ relPath: "diff-v1..v2.md", content: "# Diff notes\n" });
+
+      const pct = await app.request("/api/slices/punct-doc/doc/100%25.md");
+      expect(pct.status).toBe(200);
+      expect(await pct.json()).toEqual({ relPath: "100%.md", content: "# Full score\n" });
+    });
+
+    it("returns 400 doc_path_invalid on malformed percent-encoding", async () => {
+      writeSlice(slicesRoot, "malformed-doc", { "README.md": "---\n---\n" });
+      const res = await app.request("/api/slices/malformed-doc/doc/%ZZ");
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "doc_path_invalid" });
     });
   });
 

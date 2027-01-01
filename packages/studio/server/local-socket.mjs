@@ -5,8 +5,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
 
-/** An agent seat address, `member@rig`: what an agent on this machine names itself with. */
-export const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+/** An agent seat address, `member@rig`: what an agent on this machine names itself with. Core's longest seat name is a 40-character
+ *  pod, a dash and a 40-character member (81) before the @. */
+export const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
 /** The local socket's folder and path, checked strictly before listening. The folder is under the
  * Studio user's home, owned by this process's uid, mode exactly 0700, and not a link; no folder above it is writable by another user

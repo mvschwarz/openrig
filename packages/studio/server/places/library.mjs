@@ -9,7 +9,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import nodePath from "node:path";
-import { projectDirOf, findMission, libraryOf, readText, readCatalog, catalogEntries } from "./work.mjs";
+import { projectDirOf, findMission, libraryOf, readText, operatorNodeOf } from "./work.mjs";
 import { parseSpec } from "./lib/planproof.mjs";
 import { redact } from "./lib/redact.mjs";
 import { actingAs, actedByOf, writerFor } from "./needs.mjs";
@@ -251,14 +251,12 @@ export async function readExchange(s, { more = 0 } = {}) {
 export const CORRECTION_TAG = "studio-correction";
 export const CHOICES = Object.freeze({ done: "Already done", notMine: "Not mine", wrongProject: "Wrong project", edit: "Edit" });
 const DIR = /^[A-Za-z0-9][\w.-]{0,120}$/;
-const SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
-/** The library's filer: the kernel's Operator (its pod operator, member agent). The person's library lists the kernel under rigs. */
-export const OPERATOR = "operator.agent";
 export const NWORDS = Object.freeze({
   who: "Sign in to this machine first.",
   bad: "That isn't a correction Studio can send.",
   gone: "That line has changed since the page was drawn. Reload the page and try again.",
   noOperator: "Studio can't find your Operator on this machine, so the correction wasn't sent.",
+  unread: "Studio couldn't check your Operator just now, so the correction wasn't sent. Try again in a moment.",
   refused: "Your Operator didn't take the correction. Try again.",
   folderName: (/** @type {string} */ name) => `This project's folder is named “${name}”, which a correction can't name (only letters, digits, dots, dashes and underscores), so it wasn't sent. Ask your Operator to rename the folder.`,
   unknown: "Studio couldn't confirm the correction was sent. Check the thread's work before sending it again.",
@@ -273,28 +271,12 @@ export const signedIn = (v) => !!v && !!(v.actorEntityId || v.actorSession || (t
 const TAG_NAME = /^[A-Za-z0-9][\w.-]{0,120}$/;
 const SECTION = { done: "Done", open: "Open", next: "Next" };
 
-/** The library's Operator: the one `operator.agent` seat of the rig Core's workspace catalog associates with the library's project (the
- *  kernel). null when Core names no rig for it, or not exactly one such seat. @param {(p: string) => Promise<any>} get @param {string} project */
+/** The library's Operator's seat: the one `operator.agent` seat of the rig Core's workspace catalog associates with the library's project
+ *  (the kernel), found as a correction finds it (work.mjs operatorNodeOf, passing over a rig whose nodes can't be read). null when Core
+ *  names no rig for it, not exactly one such seat, or Core couldn't be read to tell. @param {(p: string) => Promise<any>} get
+ *  @param {string} project */
 export async function operatorOf(get, project) {
-  // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
-  await readCatalog(get);
-  const list = catalogEntries();
-  const entry = list.find((x) => x.id === project) ?? list.find((x) => x.aliases.includes(project));
-  const rigs = Array.isArray(entry?.rigs) ? entry.rigs.filter((r) => typeof r === "string" && r) : [];
-  if (!rigs.length) return null;
-  const ps = await Promise.resolve(get("/api/ps")).catch(() => null);
-  if (ps?.status !== 200 || !Array.isArray(ps.body)) return null;
-  const seats = new Set();
-  for (const r of ps.body.slice(0, 50)) {
-    if (!r || r.isArchived || typeof r.rigId !== "string" || !rigs.includes(r.rigName ?? r.name)) continue;
-    const n = await Promise.resolve(get(`/api/rigs/${encodeURIComponent(r.rigId)}/nodes`)).catch(() => null);
-    const nodes = Array.isArray(n?.body) ? n.body : Array.isArray(n?.body?.nodes) ? n.body.nodes : [];
-    for (const x of nodes) {
-      const lid = typeof x?.logicalId === "string" ? x.logicalId : "", seat = x?.canonicalSessionName;
-      if (lid === OPERATOR && (!x.nodeKind || x.nodeKind === "agent") && typeof seat === "string" && SEAT.test(seat)) seats.add(seat);
-    }
-  }
-  return seats.size === 1 ? [...seats][0] : null;
+  return (await operatorNodeOf(get, project, { skipUnread: true }))?.canonicalSessionName ?? null;
 }
 
 /** The queue row a correction sends: exactly these fields (host.mjs's studioCorrection lets nothing else through). */
@@ -379,7 +361,11 @@ export function createLibrary({ claudeRoot = claudeProjects, codexRoot = codexSe
     const c = await checkCorrection(cfg?.roots ?? {}, b);
     if (!c.parts) return say(c.status, { ok: false, outcome: "notSent", why: c.why });
     const get = (x) => daemon.get(x);
-    const operator = await operatorOf(get, c.parts.project);
+    // A rig whose nodes can't be read is passed over, and the correction goes to the one Operator found among the rest. Only when
+    // Core's catalog, its rig list or every one of the project's rigs couldn't be read is it not sent, and it says so.
+    const node = await operatorNodeOf(get, c.parts.project, { skipUnread: true }).catch(() => ({ unread: true }));
+    if (node?.unread === true) return say(503, { ok: false, outcome: "notSent", why: NWORDS.unread });
+    const operator = node?.canonicalSessionName ?? null;
     if (!operator) return say(409, { ok: false, outcome: "noOperator", why: NWORDS.noOperator });
     const r = await daemon.post("/api/queue/create", correctionRow({ actor, actedBy, operator, ...c.parts }));
     // A timeout or a 5xx after sending may have been recorded: never "sent".

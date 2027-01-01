@@ -6,6 +6,7 @@
 // fallback (Codex's sole prompt guard — exact render from qa-codex-approval-render-research-20260627).
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -46,7 +47,7 @@ function mockTmux(overrides?: Partial<{
   hasSession: (name: string) => Promise<boolean>;
   sendText: (target: string, text: string) => Promise<TmuxResult>;
   sendKeys: (target: string, keys: string[]) => Promise<TmuxResult>;
-  capturePaneContent: (paneId: string, lines?: number) => Promise<string | null>;
+  capturePaneContent: TmuxAdapter["capturePaneContent"];
   getPaneCommand: (paneId: string) => Promise<string | null>;
 }>): TmuxAdapter {
   return {
@@ -695,6 +696,56 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     expect(sendText).not.toHaveBeenCalled();
   });
 
+  // Reconstructed from #5071. These choices have no numbers and the mode bar can still be visible.
+  const heldMessage = "Held message from another session\nFrom: worker@demo-rig\nSynthetic greeting.\n\n❯ Deny\n  Deliver this message to Claude";
+  const modeBar = "⏵⏵ bypass permissions on (shift+tab to cycle)";
+  it.each([
+    ["after the permission hook ages out", true, heldMessage + "\n" + modeBar],
+    ["without a hook or mode bar", false, heldMessage],
+  ] as const)("refuses a send at Claude's held message question %s", async (_label, withHook, pane) => {
+    const seat = "dev-impl@my-rig";
+    if (withHook) {
+      agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: seat, hookEvent: "Notification", subtype: "permission_prompt" });
+    }
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => pane, sendText, sendKeys }),
+      { now: () => new Date(Date.now() + 36_000) });
+    expect(await transport.send(seat, "Status update")).toMatchObject({
+      ok: false, reason: "target_needs_input", activity: { state: "needs_input", reason: "permission_prompt" },
+    });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("recognizes either highlighted answer but not a quoted or incomplete held message menu", () => {
+    const deliver = heldMessage.replace("❯ Deny\n  Deliver", "  Deny — drop it and tell the sender it was declined\n❯ Deliver");
+    expect(classifyPaneActivity(deliver + "\n" + modeBar + "\n──── worker@demo-rig ─", { runtime: "claude-code" }))
+      .toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const idle = heldMessage + "\n──────────\n❯ \n──────────\n" + modeBar;
+    expect(classifyPaneActivity(idle, { runtime: "claude-code" }).state).toBe("agent_idle");
+    expect(classifyPaneActivity(heldMessage.replace("❯ ", "  "), { runtime: "claude-code" }).state).not.toBe("attention");
+    expect(classifyPaneActivity(heldMessage, { runtime: "codex" }).state).not.toBe("attention");
+  });
+
+  // A real held-message question from Claude Code 2.1.358 at 80 columns (socket path and pid replaced): the question replaces
+  // the input area, and a key-hint row ending "esc to cancel" sits under the choices. A send to it is refused, with nothing typed.
+  const realHeld = readFileSync(join(import.meta.dirname, "fixtures/held-message/claude-2.1.358-80col.txt"), "utf8");
+  it("refuses a send at a real held message question drawn by Claude Code 2.1.358, with its key-hint row", async () => {
+    expect(classifyPaneActivity(realHeld, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const { sendText, sendKeys } = spies();
+    const transport = makeTransport(mockTmux({ capturePaneContent: async () => realHeld, sendText, sendKeys }));
+    expect(await transport.send("dev-impl@my-rig", "Status update")).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("allows only that hint row under the choices: a row that only mentions cancelling isn't it", () => {
+    const deliverFocused = realHeld.replace(" ❯ Deny", "   Deny").replace("   Deliver this message to Claude", " ❯ Deliver this message to Claude");
+    expect(classifyPaneActivity(deliverFocused, { runtime: "claude-code" })).toMatchObject({ state: "attention", reason: "permission_prompt" });
+    const other = realHeld.replace("ctrl+x a to always deliver › · esc to cancel", "press esc to cancel the build");
+    expect(classifyPaneActivity(other, { runtime: "claude-code" }).reason).not.toBe("permission_prompt");
+  });
+
   // K-3 (footgun separation): --force does NOT bypass the prompt guard.
   it("K-3: --force to an interactive prompt is STILL refused (force does not bypass the prompt guard)", async () => {
     const { sendText, sendKeys } = spies();
@@ -850,6 +901,229 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     });
     // Only the retained request says so: the refusal names the way out for a prompt that's gone.
     expect(refused.error).toContain(`rig seat clear-attention ${seat} --reason "<what you saw>"`);
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["PermissionRequest", "a working screen", true],
+    ["PermissionRequest", "an approval", false],
+    ["PermissionPromptConfirmed", "a working screen", true],
+    ["PermissionPromptConfirmed", "an approval", false],
+  ])("a 59x2 Codex pane behind a %s hook is read enlarged: %s", async (hook, shows, delivered) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, hook, 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    let height = 2, own: string | null = null, recorded = "";
+    const full = shows === "an approval" ? CODEX_APPROVAL : "› \n\n  test-model · ~/code";
+    const tmux = Object.assign(mockTmux({ capturePaneContent: async () => height < 24 ? "\n\n" : full, sendText, sendKeys }), {
+      readWindow: async () => ({ id: "@2", userOption: recorded }),
+      listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+      getWindowLocalOption: async () => own,
+      setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+      resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+        if (option === "window-size") own = value; else recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: async () => full,
+    });
+    const transport = makeTransport(tmux, { now: () => fixedNow });
+    const result = await transport.send(seat, "follow up", { force: true });
+    expect(result.ok).toBe(delivered);
+    if (!delivered) expect(sendText).not.toHaveBeenCalled();
+    expect({ height, own, recorded }).toEqual({ height: 2, own: null, recorded: "" });
+  });
+
+  it.each([
+    ["codex", "a pending permission", { force: true }],
+    ["claude-code", "a managed compaction", { readinessFromPaneOnly: true, waitForIdleMs: 1_000 }],
+  ])("enlarges the window holding the %s seat's pane, not the session's current one, for %s", async (runtime, _why, options) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = "dev-qa@my-rig";
+    const node = rigRepo.addNode(rigId, "dev.qa", { role: "worker", runtime });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, seat).id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%42" });
+    if (runtime === "codex") seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    // The seat's pane %42 is in window @5; the session is showing @2.
+    const windowOf = (target: string) => target === "%42" || target === "@5" ? "@5" : "@2";
+    const windows: Record<string, { height: number; own: string | null; recorded: string }> = {
+      "@2": { height: 2, own: null, recorded: "" }, "@5": { height: 2, own: null, recorded: "" },
+    };
+    const resized: string[] = [];
+    const read = async (target: string) =>
+      windows[windowOf(target)]!.height < 24 ? "\n\n" : "› \n\n  test-model · ~/code";
+    const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+      readWindow: async (t: string) => ({ id: windowOf(t), userOption: windows[windowOf(t)]!.recorded }),
+      listPanes: async (t: string) => [{ id: windowOf(t) === "@5" ? "%42" : "%1", index: 0, cwd: "/", width: 59, height: windows[windowOf(t)]!.height, active: true }],
+      getWindowLocalOption: async (t: string) => windows[windowOf(t)]!.own,
+      setWindowOption: async (t: string, _o: string, value: string) => { windows[windowOf(t)]!.recorded = value; return { ok: true as const }; },
+      resizeWindow: async (t: string, _w: number, h: number) => {
+        resized.push(windowOf(t));
+        Object.assign(windows[windowOf(t)]!, { height: h, own: "manual" });
+        return { ok: true as const };
+      },
+      restoreWindowOption: async (t: string, option: string, value: string | null) => {
+        if (option === "window-size") windows[windowOf(t)]!.own = value; else windows[windowOf(t)]!.recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: read,
+    });
+    const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", options);
+    expect(new Set(resized)).toEqual(new Set(["@5"]));
+    if (runtime === "codex") expect(result.ok).toBe(true);
+    expect(windows["@5"]).toEqual({ height: 2, own: null, recorded: "" });
+  });
+
+  it.each(["during the enlarged read", "while the window is given back"])(
+    "holds the message when an approval request arrives %s", async (when) => {
+      const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+      const seat = seedCodexSeat();
+      seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+      const { sendText, sendKeys } = spies();
+      let height = 2, own: string | null = null, recorded = "", asked = false;
+      const ask = () => {
+        if (asked) return;
+        asked = true;
+        seedCodexHook(fixedNow, "PermissionRequest", 0, seat);
+      };
+      const read = async () => {
+        if (height < 24) return "\n\n";
+        if (when === "during the enlarged read") ask();
+        return "› \n\n  test-model · ~/code";
+      };
+      const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+        readWindow: async () => ({ id: "@2", userOption: recorded }),
+        listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+        getWindowLocalOption: async () => own,
+        setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+        resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+        restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+          if (option === "window-size") { own = value; if (when === "while the window is given back") ask(); }
+          else recorded = value ?? "";
+          return { ok: true as const };
+        },
+        capturePaneScreen: read,
+      });
+      const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", { force: true });
+      expect(asked).toBe(true);
+      expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    });
+
+  it.each([
+    ["codex", { waitForIdleMs: 1_000 }],
+    ["claude-code", { readinessFromPaneOnly: true, waitForIdleMs: 1_000 }],
+  ])("a %s turn that starts during the enlarged read means the seat isn't idle", async (runtime, options) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = "dev-qa@my-rig";
+    const node = rigRepo.addNode(rigId, "dev.qa", { role: "worker", runtime });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, seat).id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%1" });
+    if (runtime === "codex") seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    let height = 2, own: string | null = null, recorded = "", started = false;
+    const read = async () => {
+      if (height < 24) return "\n\n";
+      if (!started) {
+        started = true;
+        agentActivityStore.recordHookEvent({ runtime, sessionName: seat, hookEvent: "UserPromptSubmit",
+          occurredAt: fixedNow.toISOString(), now: fixedNow });
+      }
+      return "› \n\n  test-model · ~/code";
+    };
+    const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+      readWindow: async () => ({ id: "@2", userOption: recorded }),
+      listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+      getWindowLocalOption: async () => own,
+      setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+      resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+        if (option === "window-size") own = value; else recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: read,
+    });
+    const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", options);
+    expect(started).toBe(true);
+    expect(result.ok).toBe(false);
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  // A screen read takes time. A request recorded while it runs isn't on the frame that was read.
+  it.each([
+    ["codex", "Stop", 0],
+    ["codex", "Stop", 60_000],
+    ["codex", "Stop", 600_000],
+    ["codex", "UserPromptSubmit", 0],
+    ["codex", "SessionStart", 0],
+    ["claude-code", "Stop", 0],
+    ["claude-code", "Stop", 60_000],
+  ])("a %s permission request that arrives during the screen read holds the send (%s, %d ms old)", async (runtime, hookEvent, age) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = "dev-qa@my-rig";
+    const node = rigRepo.addNode(rigId, "dev.qa", { role: "worker", runtime });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, seat).id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat });
+    const record = (event: string, ageMs: number) => {
+      const at = new Date(fixedNow.getTime() - ageMs);
+      agentActivityStore.recordHookEvent({ runtime, sessionName: seat, hookEvent: event, occurredAt: at.toISOString(), now: at });
+    };
+    record(hookEvent, age);
+    const { sendText, sendKeys } = spies();
+    let asked = false;
+    const read = async () => {
+      if (!asked) {
+        asked = true;
+        record("PermissionRequest", 0);
+      }
+      return "\n\n";
+    };
+    const result = await makeTransport(mockTmux({ capturePaneContent: read, sendText, sendKeys }), { now: () => fixedNow })
+      .send(seat, "follow up", { force: true });
+    expect(asked).toBe(true);
+    expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an approval on screen", CODEX_APPROVAL],
+    ["a pending request the screen can't settle", "\n\n"],
+  ])("a turn that starts during the enlarged read doesn't lift %s", async (_case, screen) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    let height = 2, own: string | null = null, recorded = "", started = false;
+    const read = async () => {
+      if (height < 24) return "\n\n";
+      if (!started) {
+        started = true;
+        agentActivityStore.recordHookEvent({ runtime: "codex", sessionName: seat, hookEvent: "UserPromptSubmit",
+          occurredAt: fixedNow.toISOString(), now: fixedNow });
+      }
+      return screen;
+    };
+    const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+      readWindow: async () => ({ id: "@2", userOption: recorded }),
+      listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+      getWindowLocalOption: async () => own,
+      setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+      resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+        if (option === "window-size") own = value; else recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: read,
+    });
+    const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", { force: true });
+    expect(started).toBe(true);
+    expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
     expect(sendText).not.toHaveBeenCalled();
     expect(sendKeys).not.toHaveBeenCalled();
   });
@@ -1178,6 +1452,98 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
     const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
     expect(r.ok).toBe(true);
     expect(sendText).toHaveBeenCalled();
+  });
+
+  // Codex 0.177.3 draws its box between two rules (recorded frame). Edit: its status line wrapped onto a second row, as Codex
+  // wraps it in a narrower pane, so the prompt row stays above the last three rows even where the rules read as blank rows.
+  const tallFooter = (frame: string) => frame.replace(/^.*GPT-6\.3-Astra default.*$/m, "$&\n  identity context (not a project task)");
+  const CODEX_0177_IDLE = tallFooter(readFileSync(new URL("./fixtures/input-box/codex-0.177.3/idle.J.txt", import.meta.url), "utf8"));
+  const CODEX_0177_STYLED = tallFooter(readFileSync(new URL("./fixtures/input-box/codex-0.177.3/idle.styled.txt", import.meta.url), "utf8"));
+  const captureCodexIdle: TmuxAdapter["capturePaneContent"] = async (_pane, _lines, opts) =>
+    opts?.escapeSequences ? CODEX_0177_STYLED : CODEX_0177_IDLE;
+
+  it("Codex 0.177.3: --wait-for-idle sends to an idle seat with no hook on record", async () => {
+    const seat = seedCodexSeat();
+    const { sendText } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: captureCodexIdle, sendText }));
+    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(r).toMatchObject({ ok: true, activity: { state: "idle", evidenceSource: "pane_heuristic" } });
+    expect(sendText).toHaveBeenCalled();
+  });
+
+  it("Codex 0.177.3: --wait-for-idle does not send to the empty box while a running hook is display-fresh", async () => {
+    const fixedNow = new Date("2026-06-27T12:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "UserPromptSubmit", 90_000, seat);
+    const { sendText } = spies();
+    const t = makeTransport(mockTmux({ capturePaneContent: captureCodexIdle, sendText }), { now: () => fixedNow });
+    const r = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(r).toMatchObject({ ok: false, reason: "wait_for_idle_timeout", activity: { state: "running" } });
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it("waits for queued Codex input even without styling", async () => {
+    const seat = seedCodexSeat();
+    const { sendText, sendKeys } = spies();
+    const pane = CODEX_0177_IDLE.replace(/^─+/m, "• Queued follow-up inputs\n  ↳ check the tests\n$&");
+    const t = makeTransport(mockTmux({ sendText, sendKeys, capturePaneContent: async () => pane }));
+    const result = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(result).toMatchObject({ ok: false, reason: "wait_for_idle_timeout", activity: { state: "running" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  // Bug: a status row clipped before its ")" far above the ruled box (any header) didn't count, so the seat read idle.
+  it.each([
+    ["• Exploring the test fixtures (6m 1", false],
+    ["◦ Working (6m 12s • esc to interrupt", false],
+    // Codex 0.177.3 cuts a long row with "…" and, with animations off, draws no bullet (status_indicator_widget.rs).
+    ["• Exploring the test fix…", false],
+    ["• Working on the test fixtures (…", false],
+    ["Working on the test fixtures (6m 12s…", false],
+    ["Exploring (6m 12s • esc to interrupt)", false],
+    ["• Exploring (6m 12s)", false],
+    ["• All tests passed (123 unit", true],
+    ["• Ran 12 tests (all green)", true],
+    ["  └ a long tool result…", true],
+  ] as const)("a --wait-for-idle send with %j far above the ruled box sends: %s", async (row, sends) => {
+    const seat = seedCodexSeat();
+    const { sendText, sendKeys } = spies();
+    const t = makeTransport(mockTmux({ sendText, sendKeys, capturePaneContent: async (...args) => `${row}\n${await captureCodexIdle(...args)}` }));
+    const result = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    if (sends) {
+      expect(result).toMatchObject({ ok: true, activity: { state: "idle" } });
+    } else {
+      expect(result).toMatchObject({ ok: false, reason: "target_activity_unknown", activity: { reason: "no_activity_signal" } });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    }
+  });
+
+  // Bug: a clipped "• Working … (6m 12s" row far above the ruled box read running, so a send skipped a pending permission.
+  it("refuses at a send-stale pending Codex permission when a clipped status row sits far above the ruled box", async () => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = seedCodexSeat();
+    seedCodexHook(fixedNow, "PermissionRequest", 90_000, seat);
+    const { sendText, sendKeys } = spies();
+    const t = makeTransport(mockTmux({ sendText, sendKeys,
+      capturePaneContent: async (...args) => `• Working on the test fixtures (6m 12s\n${await captureCodexIdle(...args)}` }), { now: () => fixedNow });
+    expect(await t.send(seat, "follow up")).toMatchObject({ ok: false, reason: "target_needs_input",
+      activity: { reason: "permission_request_unverified" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it.each(["normal", "missing"])("waits on the typed Codex placeholder with %s styling", async (style) => {
+    const seat = seedCodexSeat();
+    const { sendText, sendKeys } = spies();
+    const typed = CODEX_0177_STYLED.replace("\x1b[0;2mAsk Codex", "Ask Codex");
+    const t = makeTransport(mockTmux({ sendText, sendKeys,
+      capturePaneContent: async (_pane, _lines, opts) => opts?.escapeSequences && style === "normal" ? typed : CODEX_0177_IDLE }));
+    const result = await t.send(seat, "hi", { waitForIdleMs: 50 });
+    expect(result).toMatchObject({ ok: false, reason: "target_activity_unknown", activity: { reason: "no_activity_signal" } });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
   });
 
   it("--wait-for-idle sends to an idle Codex seat whose finished turn ended with 'Working tree is clean' right above the prompt (#3544)", async () => {

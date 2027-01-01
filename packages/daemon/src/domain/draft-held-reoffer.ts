@@ -10,11 +10,13 @@ export function attachDraftHeldReoffer(
     draftHeldWakeSeats(): Array<{ session: string; lastTry: string }>;
     retryDraftHeldWakesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd>;
     withheldPasteSeats?(): Array<{ session: string; since: number; tries: number }>;
-    retryWithheldPaste?(sessionName: string): Promise<WithheldPasteTryEnd> },
+    retryWithheldPaste?(sessionName: string): Promise<WithheldPasteTryEnd>;
+    standbyKeptSeats?(): string[];
+    deliverStandbyKeptMessages?(sessionName: string): Promise<unknown> },
   stateOf: (sessionName: string) => AgentActivity["state"] | undefined,
   opts: Pick<DraftHeldReofferDeps, "now" | "intervalMs" | "onError" | "quietUntil" | "withheldTries" | "withheldIntervalMs"> = {},
 ): void {
-  structural.attachSweepCompleted(createDraftHeldReoffer({ ...opts,
+  const reoffer = createDraftHeldReoffer({ ...opts,
     heldSeats: () => repo.draftHeldSeats(),
     deliver: sessionName => repo.deliverDraftHeldMessagesOnIdle(sessionName, stateOf(sessionName)),
     paneActivity: sessionName => structural.paneActivity(sessionName),
@@ -24,7 +26,17 @@ export function attachDraftHeldReoffer(
       withheldSeats: () => repo.withheldPasteSeats!(),
       retryWithheld: (sessionName: string) => repo.retryWithheldPaste!(sessionName),
     } : {}),
-  }));
+  });
+  // Messages kept from a seat's sleep are offered once a sweep too: a pass that ended behind a queue notice goes again
+  // when that notice has settled, though the seat's activity reading never changed. A seat still asleep, or a pass
+  // already running, ends it at once.
+  structural.attachSweepCompleted(() => {
+    reoffer();
+    if (!repo.standbyKeptSeats || !repo.deliverStandbyKeptMessages) return;
+    let seats: string[] = [];
+    try { seats = repo.standbyKeptSeats(); } catch (error) { opts.onError?.(error); }
+    for (const session of seats) void repo.deliverStandbyKeptMessages(session).catch(error => opts.onError?.(error));
+  });
 }
 
 /** How one bounded follow-up try for a paste the draft-aware guard left unsubmitted ended (QueueRepository

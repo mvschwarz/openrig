@@ -3,6 +3,7 @@ import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSe
 import { initWorkspaceCommand } from "./config-init-workspace.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
+import { markNeedsNoDaemon } from "../selected-home.js";
 
 /** The settings `rig daemon startup on` writes into the unit or agent (daemon-startup.ts): a daemon the OS manager starts
  *  takes them from there, not from config.json. */
@@ -154,7 +155,9 @@ Keys:
   policies.idle_gate_qitem.scan_interval_seconds
   policies.idle_gate_qitem.active_wake_interval_seconds
   policies.seat_scale.*  enabled, observe, idle_threshold_minutes (60–525600, default 240),
-                         max_reaps_per_24h (1–10000, default 12), protected_rigs, opt_in_rigs
+                         max_reaps_per_24h (1–10000, default 12), protected_rigs, opt_in_rigs,
+                         on_demand_quiet_seconds (30–86400, default 120: how long an on_demand seat
+                         waits after its work before it sleeps)
                          (the idle-seat reaper's opt-in policy; off by default)
   snapshots.periodic.*   enabled, interval_seconds, retention_keep
   queue.*                pickup_stall_threshold_minutes (S04 pickup-receipt stall threshold),
@@ -206,7 +209,8 @@ Keys:
                          If the scoped boundary is unavailable, launch continues with its previous environment and a diagnostic.
   terminal.fixed_geometry  use 90x27 web geometry while subscribed (default off; other viewers share the pinned size)
   terminal.status_bar    show the inner tmux status bar on launch (default off)
-  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required)
+  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required). Unset, a new home
+                         whose first kernel boot finds another home's seats on that server isolates itself
   terminal.history_limit rows of tmux scrollback per pane in the ~/.tmux.conf block rig setup writes (2000-1000000; default 10000).
                          To keep more: rig config set terminal.history_limit 50000, then rig setup. A running tmux server keeps
                          its old limit until it restarts or you run tmux source-file ~/.tmux.conf; before tmux 3.7 that changes new panes only
@@ -371,7 +375,8 @@ Precedence: CLI flag > environment variable > config file > default`)
       }
     });
 
-  cmd.addCommand(getCmd);
+  // `config get` only reads the store, so it runs for a selected home that names no daemon; `config set` probes one.
+  cmd.addCommand(markNeedsNoDaemon(getCmd));
   cmd.addCommand(setCmd);
   cmd.addCommand(resetCmd);
   cmd.addCommand(initWorkspaceCommand(configPath));

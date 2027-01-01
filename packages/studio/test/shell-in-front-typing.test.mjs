@@ -97,7 +97,7 @@ test("through the host, unchanged elsewhere: a running agent where there's no sh
   const running = await host(t, { noShell: true, n: node() });
   assert.equal(running.agents[0].about.shellBlocked, false); assert.equal(running.term.type, true); assert.equal(running.term.typing, undefined);
   const desk = await host(t, { noShell: false, n: node(SHELL) });
-  assert.equal(desk.agents[0].about.agentGone, true, "still Not running");
+  assert.equal(desk.agents[0].about.agentGone, true, "still Stopped");
   assert.equal(desk.agents[0].about.shellBlocked, false); assert.equal(desk.term.type, true); assert.equal(desk.term.typing, undefined);
   const none = await host(t, { n: node(SHELL) });
   assert.equal(none.agents[0].about.shellBlocked, false); assert.equal(none.term.type, true);
@@ -118,7 +118,8 @@ test("the pane itself first: a shell in front is read from tmux at once, before 
 });
 
 test("isShellCommand and paneCommand: Core's shells (a login shell's '-' taken off); tmux's answer read safely", async () => {
-  assert.deepEqual([...SHELL_COMMANDS], ["bash", "zsh", "sh", "fish", "nu", "dash", "ksh", "tcsh", "csh"], "Core's shell-classifier list");
+  // Core's talk gate's shells (the test below holds them equal to its source; CodeRabbit on #5770 added ash, mksh, pwsh and the rest).
+  assert.ok(["bash", "zsh", "sh", "fish", "nu", "dash", "ksh", "tcsh", "csh"].every((c) => SHELL_COMMANDS.includes(c)), "every shell it counted before");
   for (const c of ["zsh", "-bash", "sh", "fish", "tcsh"]) assert.equal(isShellCommand(c), true, c);
   for (const c of ["claude", "node", "codex", "", null, "zsh2"]) assert.equal(isShellCommand(c), false, String(c));
   const run = (out, err = null) => (_cmd, args, _o, cb) => { cb(err, out, ""); return args; };
@@ -256,17 +257,18 @@ test("the page: an exit while it's open redraws it stopped (Restart in place); i
   const fs = await import("node:fs");
   const index = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const ap = fs.readFileSync(new URL("../web/places/agents/agent-page.mjs", import.meta.url), "utf8");
-  assert.match(index, /const stoppedNow = \(\/\*\* @type \{any\} \*\/ x\) => OFFLINE_STATES\.has\(x\?\.state\) \|\| x\?\.about\?\.shellBlocked === true;/);
+  assert.match(index, /const stoppedNow = \(\/\*\* @type \{any\} \*\/ x\) => OFFLINE_STATES\.has\(x\?\.state\) \|\| x\?\.about\?\.shellBlocked === true \|\| x\?\.about\?\.agentGone === true;/);
   assert.match(index, /if \(!stopped && !need && stoppedNow\(a\)\) \{ refreshStopped\(\); return; \}/);
   assert.match(index, /r\?\.agents\?\.some\(\(x\) => x\.id === a\.id && stoppedNow\(x\)\)/);
-  assert.match(ap, /cur\?\.about\?\.shellBlocked === true\n\s+&& \(await ctx\.api\(`\/api\/studio\/agents\/\$\{encodeURIComponent\(a\.id\)\}\/typing\?fresh=1`/);
+  // Its Restart looks at the pane first: shell-blocked, or (CodeRabbit on #5770) its socket saw it quit and a roster that may be older says running.
+  assert.match(ap, /\(cur\?\.about\?\.shellBlocked === true \|\| \(sawQuit && runsNow\(cur\)\) \|\| goneButRuns\)\n\s+&& \(await ctx\.api\(`\/api\/studio\/agents\/\$\{encodeURIComponent\(a\.id\)\}\/typing\?fresh=1`, \{ signal, fresh: true \}\)\.catch\(\(\) => null\)\)\?\.front === "agent"\);/);
   const term = index.slice(index.indexOf("async function terminal("), index.indexOf("\n}\n", index.indexOf("async function terminal(")));
   assert.match(term, /const unsure = !paired && r\.typing === "unknown";/);
   assert.match(term, /const said = t\?\.typing \?\? \(paired \? null : "unknown"\);/, "a failed local ask is unknown");
   assert.match(term, /if \(typingAt && \(mode === "type" \|\| unsure\)\) typeTimer = setTimeout\(recheckTyping, typingEvery\);/);
 });
 
-test("a live read whose enrichment didn't read the seat carries neither flag, so a Not running page stays Not running (CodeRabbit 5030828375)", async (t) => {
+test("a live read whose enrichment didn't read the seat carries neither flag, so a Stopped page stays Stopped (CodeRabbit 5030828375)", async (t) => {
   const latest = async (h) => (await h.get("/api/studio/agents/latest?ids=lead%40team")).agents[0];
   const unread = await latest(await host(t, { noShell: true, n: null }));
   assert.equal(Object.hasOwn(unread, "agentGone"), false, "unknown: no agentGone at all"); assert.equal(Object.hasOwn(unread, "shellBlocked"), false);
@@ -275,7 +277,7 @@ test("a live read whose enrichment didn't read the seat carries neither flag, so
   const ac = new AbortController(); t.after(() => ac.abort());
   nowLine({ addEventListener() {} }, a, { api: async () => ({ agents: [{ ...unread, chat: { changed: false } }] }) }, ac.signal, () => {}, { win: { document: { visibilityState: "visible" } }, paint: () => {}, everyMs: 10 });
   await settle(40); ac.abort();
-  assert.equal(a.about.agentGone, true); assert.equal(a.about.shellBlocked, true, "the page keeps Not running and Restart");
+  assert.equal(a.about.agentGone, true); assert.equal(a.about.shellBlocked, true, "the page keeps Stopped and Restart");
 });
 
 test("a still-listed seat that drops out of Core's enrichment keeps Not running on the next roster; a confirmed reading still clears it", async (t) => {
@@ -308,4 +310,16 @@ test("a terminal that opened unknown redraws once its reading is known, \"on\" (
   for (const said of ["off", "unknown", "gone"]) assert.equal(typingRedraws(said, false), true, said);
   assert.equal(typingRedraws("on", false), false);
   assert.equal(typingRedraws(null, false), false, "a paired machine's failed ask keeps its state");
+});
+
+// CodeRabbit on #5770: an agent quit into ash or mksh read as still running (front "agent"), which could clear its quit mark and make a
+// confirmed Restart send nothing. Studio's shells are Core's talk gate's, read from its source so the two never drift.
+test("Studio counts as a shell exactly what Core's talk gate does: ash, mksh, pwsh and a login shell's '-' included", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../../daemon/src/terminal/talk-gate.ts", import.meta.url), "utf8");
+  const core = /const SHELL = \/\^-\?\(([^)]+)\)\$\//.exec(src)?.[1]?.split("|");
+  assert.ok(core?.length, "the talk gate's SHELL list is readable");
+  assert.deepEqual([...SHELL_COMMANDS].sort(), [...core].sort());
+  for (const c of ["ash", "mksh", "pwsh", "-zsh", "-mksh"]) assert.equal(isShellCommand(c), true, c);
+  for (const c of ["claude", "codex", "node"]) assert.equal(isShellCommand(c), false, c);
 });

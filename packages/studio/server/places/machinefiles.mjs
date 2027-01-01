@@ -9,11 +9,18 @@
 //   GET /<machine>/versions?root=&path=  -> { store: "git", versions: [{ rev, at, by, note }] } | { versions: [] }
 //   GET /<machine>/raw?root=&path=       -> the bytes (Range kept)
 //   POST /<machine>/write { root, path, content, baseMtime } (by: who, from this Studio's sign-in) -> the local Files write's answers
+//   GET /<machine>/resolve?target=<an absolute path on that machine>[&entry=1] -> { ok: true, file: { root, path }, dir? } | { ok: false }
+//     (the shared folder that holds it, the most specific, and its path there: how a path an agent there wrote becomes a link here; the
+//     path is read as home's Files reads one, reference-name.mjs, and a folder answers only when entry=1 asks for one, as home's does)
 // Failures in the Files page's own shapes: an older Core (its read-through refuses files) is "needs a newer OpenRig"; a machine Core can't
 // reach is 503 with its name (the page offers Try again); the origin's own refusal (a path outside its folders) comes back as its status.
 // Never sent to the page: the origin's absolute or resolved paths.
 import machinesDefault from "./machines.mjs";
+import { mirrorFile, localAnswer } from "./lib/mirror-files.mjs";
+import { referenceName, withoutLine } from "../reference-name.mjs";
 
+// An absolute path with "." and ".." folded and no trailing slash ("/" stays "/"): how a path an agent wrote is matched to a shared folder.
+const absNorm = (/** @type {string} */ p) => { const out = []; for (const seg of p.split("/")) { if (!seg || seg === ".") continue; if (seg === "..") out.pop(); else out.push(seg); } return `/${out.join("/")}`; };
 export const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const GIT_REV = /^[0-9a-f]{40}$/, MAX_TEXT = 512 * 1024;
 const OLDER_REVS = "Earlier versions aren't read across machines yet.";
@@ -35,12 +42,29 @@ export const MWORDS = Object.freeze({
   notSaved: (/** @type {string} */ m) => `${m} couldn't be reached to save it, so nothing was saved. Try again in a moment.`,
   folderReadOnly: (/** @type {string} */ m) => `${m} doesn't take changes in this folder.`,
   noWrites: (/** @type {string} */ m) => `${m}'s OpenRig doesn't take changes from here yet. It needs a newer OpenRig.`,
+  tooSlow: (/** @type {string} */ m) => `This file took too long to come from ${m}. A film plays a part at a time; a whole download this big doesn't fit yet.`,
 });
+
+/** How much of another machine's file one long range asks for (a browser's video starts with bytes=0-; Safari's asks for the whole file):
+ *  home Core's read-through reads the whole answer before passing it on, at well under 1 MB/s between machines, and gives up at 30 s, so a
+ *  part of 2 MB comes in about 3-6 s and a film's first frame waits for one part. The 206 says which part came (that Core's own
+ *  Content-Range, its end held to the file's size), so the player asks for the next part itself. */
+export const RAW_CHUNK = 2 * 1024 * 1024;
+/** A range as it goes to that machine: an open-ended one (bytes=N-, Chrome's), or a bounded one longer than one chunk (bytes=0-<size-1>,
+ *  Safari's and an iPhone's), as one chunk from its start; a shorter bounded one and the last bytes (bytes=-N) as they came.
+ *  @param {unknown} range */
+const boundedRange = (range) => {
+  const m = /^bytes=(\d+)-(\d*)$/.exec(String(range ?? "")); if (!m) return range;
+  const start = Number(m[1]), end = m[2] === "" ? Infinity : Number(m[2]);
+  return end - start + 1 > RAW_CHUNK ? `bytes=${start}-${start + RAW_CHUNK - 1}` : range;
+};
 
 /** A paired root id: m:<machine>:<root name>. @param {string} id */
 export const machineRootOf = (id) => { const m = /^m:([^:]{1,64}):([^:]{1,120})$/.exec(String(id ?? "")); return m && HOST_ID.test(m[1]) && ROOT.test(m[2]) ? { machine: m[1], root: m[2] } : null; };
 /** The forward's own failure class (Core read-through's 502 body). @param {any} r */
 const failureOf = (r) => String(r?.body?.failureClass ?? "");
+/** An origin or its authentication door's own 401, or Core's wrapped failure to sign in there. @param {any} r */
+const refusedSignIn = (r) => r?.status === 401 || failureOf(r) === "auth-failed";
 /** Core's refusal of the read-through itself (an older Core, before files crossed). @param {any} r */
 const older = (r) => r?.status === 403 && /read_through/.test(String(r.body?.error ?? ""));
 const unreachable = (/** @type {any} */ r) => !r || r.status === 0 || ((r.status === 502 || r.status === 504) && failureOf(r) !== "auth-failed");
@@ -48,12 +72,13 @@ const unreachable = (/** @type {any} */ r) => !r || r.status === 0 || ((r.status
  *  "unreachable" (no answer, or Core couldn't reach it), "older" (a Core on either side that doesn't carry files across), "refused" (this
  *  Studio's OpenRig couldn't sign in there), "none" (that OpenRig shares no files), else "answer" (the machine answered no: not there, or
  *  outside what it shares). @param {any} r */
-export const readFailureOf = (r) => unreachable(r) ? "unreachable" : older(r) ? "older" : failureOf(r) === "auth-failed" ? "refused"
+export const readFailureOf = (r) => unreachable(r) ? "unreachable" : older(r) ? "older" : refusedSignIn(r) ? "refused"
   : r.status === 503 && r.body?.error === "files_routes_unavailable" ? "none" : "answer";
 
+/** @param {{ machines?: any }} [o] */
 export function createMachineFiles({ machines = machinesDefault } = {}) {
-  return async function handle(/** @type {any} */ req, /** @type {any} */ res, /** @type {any} */ { path: p, daemon, json, by = null, body = null, bytes = null, noBytes = null }) {
-    const m = /^\/([^/]+)\/(roots|tree|read|versions|raw|write)$/.exec(p ?? ""); if (!m) return false;
+  return async function handle(/** @type {any} */ req, /** @type {any} */ res, /** @type {any} */ { path: p, daemon, json, by = null, body = null, bytes = null, noBytes = null, mirror = null }) {
+    const m = /^\/([^/]+)\/(roots|tree|read|versions|raw|write|resolve)$/.exec(p ?? ""); if (!m) return false;
     if (m[2] === "write" ? req.method !== "POST" : req.method !== "GET") return false;
     let machine = ""; try { machine = decodeURIComponent(m[1]); } catch { return json(404, { ok: false, why: MWORDS.unknown }), true; }   // a malformed % is no machine
     const verb = m[2];
@@ -70,7 +95,7 @@ export function createMachineFiles({ machines = machinesDefault } = {}) {
     const down = known.reach === "unreachable";
     const fail = (/** @type {any} */ r) => down || unreachable(r) ? json(503, { ok: false, status: 503, why: MWORDS.unreachable(name) })
       : older(r) ? json(409, { ok: false, status: 409, older: true, why: MWORDS.older(name) })
-      : failureOf(r) === "auth-failed" ? json(502, { ok: false, status: 502, why: MWORDS.refused(name) })
+      : refusedSignIn(r) ? json(502, { ok: false, status: 502, why: MWORDS.refused(name) })
       : r.status === 503 && r.body?.error === "files_routes_unavailable" ? json(200, { ok: false, none: true, why: MWORDS.noFiles(name) })
       : json(r.status === 400 || r.status === 403 || r.status === 404 ? 404 : 502, { ok: false, why: MWORDS.notHere(name) });
     if (verb === "roots") {
@@ -82,6 +107,29 @@ export function createMachineFiles({ machines = machinesDefault } = {}) {
         ...(x.writes === true ? { writes: true } : {}), ...(typeof x.versioned === "boolean" ? { versioned: x.versioned } : {}) }));
       // "Shares no folders" only when Core listed none; a listed folder this Studio can't name is said as such, never as none.
       return json(200, roots.length ? { roots } : listed.length ? { ok: false, why: MWORDS.notHere(name) } : { ok: false, none: true, why: MWORDS.noneShared(name) }), true;
+    }
+    // A path an agent on that machine wrote (its answer in a Needs you card): the shared folder holding it (the most specific, by that Core's
+    // own folder paths) and its path there, checked in its folder's listing. The folder's absolute path never goes to the page; a relative
+    // name, a path outside every shared folder, or one that isn't there is no file (the page leaves it as words); a folder only when entry=1.
+    if (verb === "resolve") {
+      const name = referenceName(q("target")), entry = q("entry") === "1";
+      if (name === null || !name.startsWith("/") || /[\x00-\x1f\x7f]/.test(name)) return json(200, { ok: false }), true;
+      const r = await get(`/api/files/roots?${host}`).catch(() => null);
+      if (r?.status !== 200 || !Array.isArray(r.body?.roots)) return fail(r), true;
+      const roots = r.body.roots.filter((/** @type {any} */ x) => typeof x?.name === "string" && ROOT.test(x.name) && typeof x.path === "string" && x.path.startsWith("/"))
+        .map((/** @type {any} */ x) => ({ name: String(x.name), base: absNorm(String(x.path)) })).sort((/** @type {any} */ a, /** @type {any} */ b) => b.base.length - a.base.length);
+      // The exact name first, then without a trailing :line[:column] (a file only).
+      for (const cand of [...new Set([absNorm(name), absNorm(withoutLine(name))])]) {
+        const hit = roots.find((/** @type {any} */ x) => cand === x.base || cand.startsWith(x.base === "/" ? "/" : `${x.base}/`)); if (!hit) continue;
+        const inside = cand === hit.base ? "" : cand.slice(hit.base === "/" ? 1 : hit.base.length + 1), root = `m:${machine}:${hit.name}`;
+        if (!inside) { if (entry) return json(200, { ok: true, file: { root, path: "" }, dir: true }), true; continue; }
+        const cut = inside.lastIndexOf("/"), parent = cut < 0 ? "" : inside.slice(0, cut), leaf = inside.slice(cut + 1);
+        const l = await get(`/api/files/list?root=${encodeURIComponent(hit.name)}&path=${encodeURIComponent(parent)}&${host}`).catch(() => null);
+        if (l?.status !== 200 || !Array.isArray(l.body?.entries)) { if (l && (l.status === 400 || l.status === 404) && !older(l)) continue; return fail(l), true; }
+        const e = l.body.entries.find((/** @type {any} */ x) => x?.name === leaf);
+        if (e && (e.type !== "dir" || entry)) return json(200, { ok: true, file: { root, path: inside }, ...(e.type === "dir" ? { dir: true } : {}) }), true;
+      }
+      return json(200, { ok: false }), true;
     }
     // A save names its folder and file in its body; every read in its query.
     const named = (/** @type {string} */ k) => (verb === "write" ? String(body?.[k] ?? "") : q(k));
@@ -124,8 +172,60 @@ export function createMachineFiles({ machines = machinesDefault } = {}) {
       return json(200, { store: "git", versions }), true;
     }
     if (verb === "raw") {
-      const r = typeof daemon.raw === "function" ? await daemon.raw(`/api/files/asset?${where}`, req.headers?.range ? { range: req.headers.range } : {}).catch(() => null) : null;
-      if (!r || (!r.ok && r.status !== 206) || typeof bytes !== "function") { if (typeof noBytes === "function") noBytes(r ? 404 : 503); else { res.writeHead(r ? 404 : 503); res.end(); } return true; }
+      // This Studio's mirror of that folder (cfg.mirrors): the file is served from here when the copy is the same file, the size and
+      // change time that machine lists for it now; anything else reads through as below. Only a file inside the mirror, by its real path
+      // (a link out of it is never followed), is ever served; a path that climbs out of the folder is refused.
+      if (typeof mirror === "string" && mirror && typeof bytes === "function") {
+        const copy = mirrorFile(mirror, rel);
+        if (copy === "outside") return json(404, { ok: false, why: MWORDS.notHere(name) }), true;
+        if (copy) {
+          // That machine's listing of the folder, asked now on every read (as itself, however its path is spelled): a file changed there since
+          // the last read is never served from an older copy. A machine that can't be asked reads through, and says so.
+          const norm = rel.split("/").filter((x) => x && x !== ".").join("/"), cut = norm.lastIndexOf("/");
+          const dir = cut < 0 ? "" : norm.slice(0, cut), leaf = norm.slice(cut + 1);
+          const l = await get(`/api/files/list?root=${encodeURIComponent(at.root)}&path=${encodeURIComponent(dir)}&${host}`).catch(() => null);
+          const entries = l?.status === 200 && Array.isArray(l.body?.entries) ? l.body.entries : null;
+          // Only a plain file there: a link (listed as "other") is that machine's Core's call, so it reads through.
+          const e = entries?.find((/** @type {any} */ x) => x?.name === leaf && x.type === "file");
+          // Size exactly; the change time to the whole second, as a copy keeps it (rsync's and cp -p's own check). The copy opened is the one
+          // compared: localAnswer re-checks its device, inode, size and change time.
+          const same = e && e.size === copy.size && typeof e.mtime === "string" && Math.floor(Date.parse(e.mtime) / 1000) === Math.floor(copy.mtimeMs / 1000);
+          const local = same ? localAnswer(copy, req.headers?.range, RAW_CHUNK) : null;
+          if (local) { await bytes(local, rel); return true; }
+        }
+      }
+      const range = req.headers?.range ? boundedRange(req.headers.range) : null;
+      const r = typeof daemon.raw === "function" ? await daemon.raw(`/api/files/asset?${where}`, range ? { range } : {}).catch(() => null) : null;
+      // A read that didn't come is said as what happened, never as a file that isn't there: too slow (home Core's read-through gave up), not
+      // reached, or an older Core; only that machine's own "no" is a 404.
+      // A start past the end is that machine's own 416, passed on with its Content-Range (taken before any failure's body is read).
+      if (r?.status === 416 && typeof bytes === "function") { await bytes(r, rel); return true; }
+      // An origin's authentication door may answer 401 itself (JSON or HTML), passed through by Core without a failure-class wrapper.
+      if (refusedSignIn(r)) {
+        await r.body?.cancel().catch(() => {});
+        return json(502, { ok: false, why: MWORDS.refused(name) }), true;
+      }
+      if (r && !r.ok && r.status !== 206 && r.status !== 404) {
+        const b = await r.json().catch(() => null), failed = { status: r.status, body: b };
+        if (down) return json(503, { ok: false, why: MWORDS.unreachable(name) }), true;
+        if (older(failed)) return json(409, { ok: false, why: MWORDS.older(name) }), true;
+        if (unreachable(failed)) return json(/timed out/.test(String(b?.detail ?? "")) ? 504 : 503, { ok: false, why: /timed out/.test(String(b?.detail ?? "")) ? MWORDS.tooSlow(name) : MWORDS.unreachable(name) }), true;
+        // That machine's own answer (a path outside its folders, a file it couldn't read, no files shared) and a sign-in refused there are
+        // said as its other reads say them (fail, above), never as "couldn't be reached"; a read of bytes never answers 200 here.
+        if (typeof b?.error === "string") {
+          const refused = refusedSignIn(failed), none = r.status === 503 && b.error === "files_routes_unavailable";
+          return json(refused ? 502 : none ? 503 : r.status === 400 || r.status === 403 ? 404 : 502, { ok: false, why: refused ? MWORDS.refused(name) : none ? MWORDS.noFiles(name) : MWORDS.notHere(name) }), true;
+        }
+      }
+      if (!r) return json(503, { ok: false, why: MWORDS.unreachable(name) }), true;
+      // A missing file is that machine's own no. The media player's retry read needs these words too, not an empty byte response.
+      if (r.status === 404) {
+        await r.body?.cancel().catch(() => {});
+        return json(404, { ok: false, why: MWORDS.notHere(name) }), true;
+      }
+      // Any other failure but its own 404 is not reached.
+      if (!r.ok && r.status !== 206 && r.status !== 404) return json(503, { ok: false, why: MWORDS.unreachable(name) }), true;
+      if ((!r.ok && r.status !== 206) || typeof bytes !== "function") { if (typeof noBytes === "function") noBytes(404); else { res.writeHead(404); res.end(); } return true; }
       await bytes(r, rel); return true;
     }
     await write(); return true;

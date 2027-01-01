@@ -59,7 +59,10 @@ import type { FollowControls } from "./terminal-follow-policy.js";
 // herdr 0.7.1's socket API (`herdr tab focus|close <tab_id>`); a refusal of either
 // is reported as a note, never as a failed seat.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { writeResumeScript } from "./rex-tile-files.js";
 import type {
   AbsentSeat,
   ComposedPane,
@@ -80,7 +83,7 @@ import { blankShellArgv } from "./login-shell.js";
 import { findLiveHerdrWorkspace, fixedSizeWorkspaceNote, type LiveWorkspaceReaders, type LiveWorkspaceSearch } from "./herdr-live-workspace.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { sameIdSet } from "./rig-viewer-records.js";
-import { buildTileGrid, planTileLabels, type TileGrid, type TileNodes } from "./tile-layout.js";
+import { buildTileGrid, KERNEL_ROLE_LABELS, KERNEL_SPACE_LABEL, planTileLabels, type TileGrid, type TileNodes } from "./tile-layout.js";
 
 /** Sentinel host for herdr-surface degrades (a pane herdr itself failed to render). */
 const HERDR_SURFACE_HOST = "herdr";
@@ -94,10 +97,48 @@ export const HERDR_PANES_UNCONFIRMED_NOTE = "herdr could not confirm these panes
 const normalLabel = (label: string): string => label.trim().replace(/\s+/g, " ");
 
 /** A listed label matches a composed one exactly, or as a prefix (a truncated label, with or without a trailing ellipsis). */
+/** A listed label that can be `label`'s and not `other`'s: exactly `label`, or shortened (with an ellipsis, so strictly shorter) from it. */
+function onlyFor(listed: string, label: string, other: string): boolean {
+  const could = (full: string) => {
+    const l = normalLabel(listed), f = normalLabel(full);
+    if (l === f) return true;
+    const shown = l.replace(/(…|\.\.\.)$/, "").trimEnd();
+    return shown !== l && shown.length > 0 && shown.length < f.length && f.startsWith(shown);
+  };
+  return could(label) && !could(other);
+}
+
 function labelMatches(listed: string, composed: string): boolean {
   const shown = normalLabel(listed).replace(/(…|\.\.\.)$/, "").trimEnd();
   const full = normalLabel(composed);
   return shown.length > 0 && (shown === full || full.startsWith(shown));
+}
+
+/**
+ * An open that names a seat (an agent's own "Open in Herdr") lands on that seat's pane: the workspace's panes are listed and the one
+ * whose label is that seat's, and no other seat's, is focused. Anything less certain leaves the view on its first tab and says so; the
+ * open itself has already succeeded.
+ */
+export async function focusSeatPane(transport: HerdrTransport, workspaceId: string, view: ComposedView, seat: string, notes: string[]): Promise<boolean> {
+  const panes = view.pages.flat();
+  const target = panes.find((p) => p.seat === seat);
+  if (!target) { notes.push(`${seat} isn't in this view, so it opened on its first tab.`); return false; }
+  const others = panes.filter((p) => p.seat !== seat);
+  let listed: unknown;
+  try { listed = (await transport.request("pane.list", { workspace_id: workspaceId }))["panes"]; } catch { listed = null; }
+  const labelled = (Array.isArray(listed) ? listed : []).filter((p): p is Record<string, unknown> =>
+    !!p && typeof p === "object" && typeof (p as Record<string, unknown>)["pane_id"] === "string" && typeof (p as Record<string, unknown>)["label"] === "string");
+  // Its exact label first, unless that label may be another seat's shortened one and that seat shows no other pane that could only be
+  // its own; else a shortened label that could be no other seat's.
+  const exact = labelled.filter((p) => normalLabel(p["label"] as string) === normalLabel(target.label)
+    && !others.some((o) => normalLabel(o.label) !== normalLabel(target.label) && labelMatches(p["label"] as string, o.label)
+      && !labelled.some((q) => q !== p && onlyFor(q["label"] as string, o.label, target.label))));
+  const matches = exact.length > 0 ? exact
+    : labelled.filter((p) => labelMatches(p["label"] as string, target.label) && !others.some((o) => labelMatches(p["label"] as string, o.label)));
+  if (matches.length !== 1) { notes.push(`Herdr's panes didn't show which one is ${target.label}, so it opened on its first tab.`); return false; }
+  try { await transport.request("pane.focus", { pane_id: matches[0]!["pane_id"] }); }
+  catch (err) { notes.push(`herdr did not focus ${target.label}'s pane: ${err instanceof Error ? err.message : String(err)}`); return false; }
+  return true;
 }
 
 /**
@@ -227,6 +268,24 @@ function herdrPaneCommand(pane: ComposedPane): string {
 }
 
 /**
+ * A tile's attach script, kept in `dir` and named by its content. Herdr types a tile's resume command into the restored shell, and a
+ * terminal takes only a few KB as one typed line: the inline script (several KB) arrived cut short and left the shell in an open quote.
+ * The script is the same for every tile of its kind (the tile's own session and server are its arguments), so one file serves them all and
+ * stays valid across reboots. Written as Rex's tile files are (writeResumeScript: temp then rename, rewriting a file that holds anything
+ * else, which under a content name can only put the right text back). Null when it can't be written.
+ */
+export function tileScriptFile(dir: string, script: string): string | null {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, `${createHash("sha256").update(script).digest("hex").slice(0, 24)}.sh`);
+    writeResumeScript(file, script);
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The command Herdr reruns in a restored pane after a Herdr server restart, so the tile reattaches to
  * its seat. Herdr takes it only for an agent it recognises, as an argv whose first element is a plain
  * command and with no apostrophe or control character. `OPENRIG_TILE` makes each tile's command
@@ -234,10 +293,16 @@ function herdrPaneCommand(pane: ComposedPane): string {
  * lose one. Null when there is none to give: an ssh tile, a runtime Herdr doesn't recognise, or a name
  * Herdr would refuse. Those tiles come back as shells.
  */
-function herdrResumeArgv(pane: ComposedPane, tile: string): string[] | null {
+function herdrResumeArgv(pane: ComposedPane, tile: string, scriptDir: string | undefined): string[] | null | "unkept" {
   const agent = herdrAgent(pane);
   if (!agent || !pane.attachArgv) return null;
-  const argv = ["env", `HERDR_AGENT=${agent}`, `OPENRIG_TILE=${tile}`, ...pane.attachArgv];
+  // A local tile is ["/bin/sh", "-c", <script>, "openrig-tile", <session>, <tmux>, ...<server>]: run as a file, the script gets the
+  // same $1, $2... (it never reads $0), and the typed command stays a short line.
+  const [shell, flag, script, , ...args] = pane.attachArgv;
+  if (shell !== "/bin/sh" || flag !== "-c" || typeof script !== "string") return null;
+  const file = scriptDir ? tileScriptFile(scriptDir, script) : null;
+  if (!file) return "unkept";
+  const argv = ["env", `HERDR_AGENT=${agent}`, `OPENRIG_TILE=${tile}`, "/bin/sh", file, ...args];
   return argv.some((arg) => /['\u0000-\u001f\u007f]/.test(arg)) ? null : argv;
 }
 
@@ -354,6 +419,9 @@ export interface HerdrAdapterDeps {
   tabPrefix?: string;
   /** The wait between restart-command report rounds. Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Where tiles' attach scripts are kept for Herdr's restart command (the daemon: <OPENRIG_HOME>/run/herdr-tiles). Without it a
+   *  tile gets no restart command, and the open says so. */
+  tileScriptDir?: string;
   /** Reads Herdr's CLI on this endpoint and the tmux server's clients, for an open that may reuse a live workspace.
    *  Without it every open creates a workspace. */
   liveWorkspace?: Omit<LiveWorkspaceReaders, "serverArgs">;
@@ -379,7 +447,7 @@ function appliedPaneIds(requested: HerdrLayoutNode, applied: unknown): string[] 
 interface ResumeReport { seat: string; paneId: string; agent: string; argv: string[] }
 
 /** The reports a page's tiles get, matched to their panes by the tree Herdr's reply echoes. */
-function pageResumeReports(applied: HerdrResult, requested: HerdrLayoutNode, pagePanes: ComposedPane[], gone: Set<string>, unmatched: string[]): ResumeReport[] {
+function pageResumeReports(applied: HerdrResult, requested: HerdrLayoutNode, pagePanes: ComposedPane[], gone: Set<string>, unmatched: string[], scriptDir: string | undefined, unkept: string[]): ResumeReport[] {
   const wanted = pagePanes.filter((pane) => !gone.has(pane.seat) && herdrAgent(pane) && pane.attachArgv);
   if (wanted.length === 0) return [];
   const layout = applied["layout"];
@@ -390,8 +458,9 @@ function pageResumeReports(applied: HerdrResult, requested: HerdrLayoutNode, pag
   }
   const reports: ResumeReport[] = [];
   for (const [index, pane] of pagePanes.entries()) {
-    const argv = wanted.includes(pane) ? herdrResumeArgv(pane, paneIds[index]!) : null;
-    if (argv) reports.push({ seat: pane.seat, paneId: paneIds[index]!, agent: herdrAgent(pane)!, argv });
+    const argv = wanted.includes(pane) ? herdrResumeArgv(pane, paneIds[index]!, scriptDir) : null;
+    if (argv === "unkept") unkept.push(pane.seat);
+    else if (argv) reports.push({ seat: pane.seat, paneId: paneIds[index]!, agent: herdrAgent(pane)!, argv });
   }
   return reports;
 }
@@ -411,6 +480,7 @@ async function reportResumeCommands(
   unmatched: string[],
   sleep: (ms: number) => Promise<void>,
   notes: string[],
+  unkept: string[] = [],
 ): Promise<void> {
   let pending = reports;
   const refused: string[] = [];
@@ -431,13 +501,14 @@ async function reportResumeCommands(
     pending = waiting;
   }
   const reopen = "after a Herdr restart, reopen this view.";
+  if (unkept.length > 0) notes.push(`OpenRig couldn't keep the restart script for ${unkept.join(", ")}, so those tiles have no restart command; ${reopen}`);
   if (unmatched.length > 0) notes.push(`herdr's reply didn't show which pane is which, so these tiles have no restart command: ${unmatched.join(", ")}; ${reopen}`);
   if (pending.length > 0) notes.push(`herdr hadn't recognised the agent in ${pending.map((r) => r.seat).join(", ")} yet, so those tiles have no restart command; ${reopen}`);
   if (refused.length > 0) notes.push(`herdr didn't take the restart command for ${refused.join(", ")}; ${reopen}`);
 }
 
-/** Herdr lays out 4×4 per tab (OPR.0.6.0.8); cmux keeps the composer default. */
-export const HERDR_PANES_PER_PAGE = 16;
+/** Herdr lays a rig out 3×3 per tab, in the fewest tabs, each pod kept whole in one tab where that costs no tab (herdr-rig-tabs.ts). */
+export const HERDR_PANES_PER_PAGE = 9;
 
 /** A `tab_id` from a herdr result body (`result.tab.tab_id`, `result.layout.tab_id`, or top-level). */
 export function extractTabId(result: HerdrResult | null | undefined): string | null {
@@ -466,6 +537,7 @@ export class HerdrAdapter implements TerminalProvider {
   readonly panesPerPage = HERDR_PANES_PER_PAGE;
   /** A view shows many seats at once, and watching one must not resize its agent. */
   readonly pinsWritableSeats = true;
+  readonly packsPods = true;
   private readonly transport: HerdrTransport;
   private readonly newLaunchToken: () => string;
   private readonly tabPrefix: string;
@@ -582,6 +654,43 @@ export class HerdrAdapter implements TerminalProvider {
     return (await this.openViewTracked(view, options, false)).result;
   }
 
+  /**
+   * An agent's own Open in Herdr: is its terminal already open in one of its rig's Herdr spaces (the rig's, a numbered copy of it, or the
+   * agent's own)? Then that pane is focused, and nothing new opens. `view` is the agent's whole rig, so its pane is told apart from its
+   * teammates' by label (focusSeatPane). Anything uncertain answers not focused, and the caller opens the agent alone.
+   */
+  async focusSeatAnywhere(view: ComposedView, seat: string): Promise<{ focused: boolean }> {
+    const rigName = view.rigName ?? (view.id.startsWith("rig:") ? view.id.slice(4) : view.id);
+    const rigId = view.id.startsWith("rig:") ? view.id.slice(4) : rigName;
+    try { if (!(await this.transport.probe()).alive) return { focused: false }; } catch { return { focused: false }; }
+    let list: unknown;
+    try { list = (await this.transport.request("workspace.list", {}))["workspaces"]; } catch { return { focused: false }; }
+    const copyOf = (name: string) => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(\\d+\\)$`);
+    const copy = copyOf(rigName), kernelCopy = copyOf(KERNEL_SPACE_LABEL);
+    // The kernel's default space (`rig terminal open saved:kernel`) shows its seats too, under their role names.
+    const kernelSpace = (label: string) => rigName === "kernel" && (label === KERNEL_SPACE_LABEL || kernelCopy.test(label));
+    // The agent's own space is the one labelled for exactly this agent (or a numbered copy of it), never another agent's whose name it
+    // starts: dev.impl2 is never found in dev.impl's space.
+    const lid = view.pages.flat().find((p) => p.seat === seat)?.label ?? "";
+    const ownLabels = lid ? [`seat:${rigId}/${lid}`, `seat:${rigName}/${lid}`] : [];
+    const own = (label: string) => ownLabels.some((o) => label === o || copyOf(o).test(label));
+    const ours = (label: string) => label === rigName || copy.test(label) || own(label) || kernelSpace(label);
+    const spaces = (Array.isArray(list) ? list : []).filter((w): w is Record<string, unknown> => !!w && typeof w === "object"
+      && typeof (w as Record<string, unknown>)["workspace_id"] === "string" && typeof (w as Record<string, unknown>)["label"] === "string"
+      && ours((w as Record<string, unknown>)["label"] as string));
+    // Its rig's space first (where its teammates are), then the agent's own.
+    spaces.sort((x, y) => Number(String(x["label"]).startsWith("seat:")) - Number(String(y["label"]).startsWith("seat:")));
+    // In the agent's own space only it can be there, so its teammates' names can't make its pane ambiguous.
+    const alone: ComposedView = { ...view, pages: view.pages.map((page) => page.filter((p) => p.seat === seat)).filter((page) => page.length > 0) };
+    const byRole: ComposedView = { ...view, pages: view.pages.map((page) => page.map((p) => ({ ...p, label: KERNEL_ROLE_LABELS[p.label] ?? p.label }))) };
+    for (const w of spaces) {
+      const label = w["label"] as string;
+      const seen = label.startsWith("seat:") ? alone : kernelSpace(label) ? byRole : view;
+      if (await focusSeatPane(this.transport, w["workspace_id"] as string, seen, seat, [])) return { focused: true };
+    }
+    return { focused: false };
+  }
+
   async openViewTracked(view: ComposedView, options?: OpenViewOptions, collectCreated = true): Promise<HerdrTrackedOpen> {
     const absent: AbsentSeat[] = [...view.absent];
     const degraded: DegradedSeat[] = [...view.degraded];
@@ -625,7 +734,10 @@ export class HerdrAdapter implements TerminalProvider {
     const notes: string[] = [];
     if (options?.reuseLive) {
       const reused = await this.reuseLiveWorkspace(view, notes);
-      if (reused) return { result: reused };
+      if (reused) {
+        if (options.focusSeat && await focusSeatPane(this.transport, reused.reusedWorkspace!.id, view, options.focusSeat, notes)) reused.focusedSeat = options.focusSeat;
+        return { result: reused };
+      }
     }
 
     // A fresh workspace per open (BR-5 fresh-on-relaunch, strongest form).
@@ -727,6 +839,7 @@ export class HerdrAdapter implements TerminalProvider {
     let everyPageKnown = true;
     const resumeReports: ResumeReport[] = [];
     const unmatchedResume: string[] = [];
+    const unkeptResume: string[] = [];
     for (let pageIndex = 0; pageIndex < plan.pages.length; pageIndex++) {
       const pagePlan = plan.pages[pageIndex]!;
       const pagePanes = view.pages[pageIndex]!;
@@ -758,7 +871,7 @@ export class HerdrAdapter implements TerminalProvider {
           for (const pane of pagePanes) uncertain.add(pane.seat);
           if (!notes.includes(HERDR_PANES_UNCONFIRMED_NOTE)) notes.push(HERDR_PANES_UNCONFIRMED_NOTE);
         }
-        resumeReports.push(...pageResumeReports(applied, pagePlan.root, pagePanes, new Set([...gone, ...uncertain]), unmatchedResume));
+        resumeReports.push(...pageResumeReports(applied, pagePlan.root, pagePanes, new Set([...gone, ...uncertain]), unmatchedResume, this.deps.tileScriptDir, unkeptResume));
         if (tabId) {
           appliedTabIds.push(tabId);
           collectedTabLabels.push(pagePlan.tabLabel);
@@ -806,8 +919,15 @@ export class HerdrAdapter implements TerminalProvider {
       }
     }
 
+    // An agent's own open lands on its pane, once the view is on screen.
+    let focusedSeat: string | undefined;
+    // A seat that didn't open (absent or degraded) is already said; one that isn't in the view at all is said by focusSeatPane.
+    const wanted = options?.focusSeat;
+    if (wanted && (opened.includes(wanted) || !view.pages.flat().some((p) => p.seat === wanted))
+      && await focusSeatPane(this.transport, workspaceId, view, wanted, notes)) focusedSeat = wanted;
+
     // After the view is on screen: Herdr needs a moment to detect each tile's agent before it takes the command.
-    await reportResumeCommands(this.transport, resumeReports, unmatchedResume, this.deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), notes);
+    await reportResumeCommands(this.transport, resumeReports, unmatchedResume, this.deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))), notes, unkeptResume);
 
     let created: HerdrCreatedIds | { incomplete: true } | undefined;
     if (
@@ -860,6 +980,7 @@ export class HerdrAdapter implements TerminalProvider {
         absent,
         degraded,
         pages: plan.pages.length,
+        ...(focusedSeat ? { focusedSeat } : {}),
         ...(notes.length ? { notes } : {}),
       },
       ...(created ? { created } : {}),

@@ -133,7 +133,7 @@ export class RigDeliveryDrainStore {
       WHERE delivery_state='pending' AND substr(outbox_id,1,?)=? GROUP BY destination_session`)
       .all(WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as { session: string; n: number }[] : [];
     const pendingWakeIntents = active ? pending.filter(x => inRig(x.session)).reduce((n, x) => n + x.n, 0) : 0;
-    const dueJobs = active ? jobs.listActive().filter(job => !this.isReviewJob(job.jobId) && inRig(job.targetSession)
+    const dueJobs = active ? jobs.listActive().filter(job => job.pausedAt === null && !this.isReviewJob(job.jobId) && inRig(job.targetSession)
       && (nextDueAt(job) ?? 0) <= this.now().getTime()).length : 0;
     return { rigId, active, drain, retainedWorkCount: pendingWakeIntents + dueJobs,
       retained: { pendingWakeIntents, dueWatchdogJobs: dueJobs }, nativeStartsDeferred: false as const };

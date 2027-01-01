@@ -21,6 +21,8 @@ export const WORDS = Object.freeze({
   atDesk: "At my desk", away: "Away", soon: "Coming soon", backToDefault: "Back to this browser's default", browserDefault: "this browser's default",
   // Behind a door that names where people are invited (the host's info.invite).
   invitePeople: "Invite people",
+  iconBadge: "Count on app icon",   // the account menu's opt-in for the app-icon badge; the tab title needs no switch
+  needsAlerts: "Desktop alerts for new Needs-you items",   // the account menu's opt-in for the desktop alert
 });
 
 /** The header's label beside the O mark: "Studio · <machine>" on a machine's Studio, plain "Studio" when its name isn't known yet (openrig.ai,
@@ -201,7 +203,7 @@ export function peopleHtml({ people = [], state = "", cur = "", source = "", ids
  * menu is the kit's <or-menu> over a plain <details>, as the network side's.
  * invite: the door's own Invite people link (info.invite), "" for none. signOut: whether the door names a sign-out (info.signOut).
  */
-export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false, invite = "", signOut = false }) {
+export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false, invite = "", signOut = false, iconBadge = null, needsAlerts = null }) {
   // Who: the admitted person's e-mail when the host names one (behind a door), else a name (this computer's owner, with no door).
   const who = String(email || name || "").trim(), first = (who[0] || "?").toUpperCase();
   const item = (href, words, extra = "") => (href ? `<a role="menuitem" href="${esc(href)}">${esc(words)}${extra}</a>` : "");
@@ -216,6 +218,8 @@ export function accountHtml({ email = "", name = "", links = { account: "", help
     + links1 + (links1 ? sep : "")
     + (choosable ? `<span class="st-mlab">${WORDS.viewingAs}</span><div class="st-mpeople" data-viewing-list>${viewing}</div>` : "")
     + (mode ? `<span class="st-mlab">${WORDS.mode}</span><div class="st-mmode"><div class="or-tabs segmented" role="group" aria-label="${WORDS.mode}" data-mode><button type="button" aria-pressed="true">${WORDS.atDesk}</button><button type="button" aria-pressed="false" disabled>${WORDS.away} <small>· ${WORDS.soon}</small></button></div></div>` : "")
+    + (iconBadge?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-icon-badge aria-label="${esc(WORDS.iconBadge)}"${iconBadge.on ? " checked" : ""}><span>${WORDS.iconBadge}</span></label>${iconBadge.why ? `<p class="st-mnote" data-icon-badge-note>${esc(iconBadge.why)}</p>` : ""}` : "")
+    + (needsAlerts?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-needs-alerts aria-label="${esc(WORDS.needsAlerts)}"${needsAlerts.on ? " checked" : ""}><span>${WORDS.needsAlerts}</span></label>${needsAlerts.why ? `<p class="st-mnote" data-needs-alerts-note>${esc(needsAlerts.why)}</p>` : ""}` : "")
     + (links.help ? `<a role="menuitem" class="ors-narrow-only" href="${esc(links.help)}">${WORDS.help}</a>` : "")
     + (signOut ? `${sep}<button role="menuitem" type="button" data-signout>${WORDS.signOut}</button>` : "")
     + `</div></details></or-menu><span class="sub st-msg" id="youmsg" role="status"></span></span>`;

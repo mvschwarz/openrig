@@ -504,7 +504,7 @@ registered root, while restore retains the saved resolved cwd.
 ### Launch directly
 
 ```bash
-rig up <bundle-path-or-github-link> [--target <root>] [--cwd <dir>] [--plan] [--yes] [--preset <name>] [--seat <pod.member=runtime>]... [--non-interruptive | --no-non-interruptive] [--host <id>] [--json]
+rig up <bundle-path-or-github-link> [--target <root>] [--cwd <dir>] [--plan] [--yes] [--preset <name>] [--seat <pod.member=runtime>]... [--non-interruptive | --no-non-interruptive] [--host <id>] [--skip-version-check] [--json]
 ```
 
 `rig up` auto-detects `.rigbundle` files and GitHub folder links and prints the behaviour view before it acts. Every
