@@ -172,8 +172,10 @@ describe.skipIf(!tmux || process.platform === "win32")("the tmux server OpenRig 
     cleanup.push(() => { try { process.kill(pid, "SIGCONT"); } catch { /* gone */ } });
     // A 3 s budget stands in for the daemon's 10 s one; the client's own deadline stays tmux's usual 30 s.
     const stop = await daemonShutdown(s.adapter, 3_000);
-    expect(stop.receipt, "the daemon's stop with its tmux server not answering").toMatchObject({ outcome: "clean", phase: "complete" });
-    expect(stop.ran).toEqual(["recorder", "sqlite-checkpointer", "clean-stop record"]);
+    // The label says how the stop ended and where, so a failure's message shows that beside what ran.
+    expect(stop.ran, `the stop with tmux not answering ended ${String(stop.receipt.outcome)} at ${String(stop.receipt.phase)}, and ran after its tmux steps`)
+      .toEqual(["recorder", "sqlite-checkpointer", "clean-stop record"]);
+    expect(stop.receipt).toMatchObject({ outcome: "clean", phase: "complete" });
     expect(stop.code).toBe(0);
   });
 });
@@ -224,15 +226,16 @@ describe.skipIf(process.platform === "win32")("the stop's request, within what's
   it("is ended once all but 2 s of the budget is spent, the time the steps after it keep", async () => {
     const r = recording();
     await r.adapter.endEmptyStartedServer({ budgetMs: 9_500.7 });
-    expect(r.argvCalls).toEqual([{ timeoutMs: 7_500, argv: ["tmux", "-S", "/tmp/or-stop.sock", "if-shell", "-F",
-      "#{&&:#{==:#{@openrig-started-server},#{pid}},#{==:#{S:1},}}", "set-option -g exit-empty on"] }]);
+    expect(r.argvCalls.map(call => call.timeoutMs), "the request's deadline").toEqual([7_500]);
+    expect(r.argvCalls.map(call => call.argv)).toEqual([["tmux", "-S", "/tmp/or-stop.sock", "if-shell", "-F",
+      "#{&&:#{==:#{@openrig-started-server},#{pid}},#{==:#{S:1},}}", "set-option -g exit-empty on"]]);
   });
 
   it("isn't sent with 2 s or less left, nor through the shell transport, which can't end a tmux client sooner", async () => {
     for (const budgetMs of [2_000, 500, 0]) {
       const r = recording();
       await r.adapter.endEmptyStartedServer({ budgetMs });
-      expect(r.argvCalls, `${budgetMs} ms left`).toEqual([]);
+      expect(r.argvCalls.map(call => call.argv[3]), `${budgetMs} ms left`).toEqual([]);
     }
     const shell = recording(false);
     await shell.adapter.endEmptyStartedServer({ budgetMs: DAEMON_SHUTDOWN_TIMEOUT_MS });
