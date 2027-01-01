@@ -27,7 +27,7 @@ import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
 import { WakeGate, recordWatchdogWakes, wakeSeatResolver } from "./domain/wake-gate.js";
-import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "./domain/wake-records.js";
+import { ProviderHoldsStore, WakeAttemptsStore, providerHoldReader, wakeDecisionReader } from "./domain/wake-records.js";
 import { ProviderHoldReconciler, providerHoldSeedSeats } from "./domain/provider-hold-reconciler.js";
 import { makeWatchdogDeliver, remoteSeatOfTarget, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
@@ -4083,9 +4083,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
     const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId,
       // Each listed seat's provider hold goes with its runtime: the hold in force for the seat's current occupant, as the wake
-      // decision reads it. A seat whose occupant the ledger can't name is held by none.
-      providerHold: (nodeId, now) => providerHoldsStore.shown({ nodeId, sessionName: "",
-        generation: sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null }, now) });
+      // decision reads it. A seat whose occupant the ledger can't name reads unknown, and is left out of the map (never a clear).
+      providerHold: providerHoldReader(providerHoldsStore, (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null) });
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
       // Each enrollment's seat runtimes and provider holds, in the same rounds, shared or not: runtimes when they changed, holds

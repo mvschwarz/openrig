@@ -518,10 +518,10 @@ export class NetworkInstallationStore {
       /** A binding this store ended on its own (the account refused its seat): its open requests say their answer can't be
        *  read through it (network-requests.ts noteEndedBindingRequests). */
       onBindingEnded?: (binding: NetworkBinding) => void;
-      /** A seat's provider hold in force now, by its node (wake-records.ts ProviderHoldsStore.shown for its current
-       *  occupant), sent with its runtime (refreshRuntimes); null when none holds it. It throws when the holds can't be read.
-       *  Without it, no holds are sent. */
-      providerHold?: (nodeId: string, now: Date) => ProviderHoldShown | null },
+      /** A seat's provider hold in force now, by its node (wake-records.ts providerHoldReader), sent with its runtime
+       *  (refreshRuntimes); null when Core can say none holds it, "unknown" when it can't (that seat is left out of the map). It
+       *  throws when the holds can't be read. Without it, no holds are sent. */
+      providerHold?: (nodeId: string, now: Date) => ProviderHoldShown | null | "unknown" },
   ) {
     this.fetch = opts.fetch ?? ((url, init) => fetch(url, init));
   }
@@ -1279,15 +1279,20 @@ export class NetworkInstallationStore {
     return Object.fromEntries(found.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   }
 
-  /** Each listed seat's provider hold in force now, keyed by the name it's listed by (`local`), in name order: every listed
-   *  seat, with null for one no hold holds (an explicit clear). null when there's nothing to say: no reader, no listed seat,
-   *  or the holds couldn't be read (the account is then told nothing, rather than told every seat is clear). */
+  /** Each listed seat's provider hold in force now, keyed by the name it's listed by (`local`), in name order, with null for one
+   *  Core can say no hold holds (an explicit clear). A seat whose hold Core can't say ("unknown") is left out, which the account
+   *  reads as unknown, never a clear. null when there's nothing to say: no reader, no seat Core can say anything about, or the
+   *  holds couldn't be read (the account is then told nothing, rather than told every seat is clear). */
   private holdsFor(listed: Listed[], now: Date): Record<string, ProviderHoldShown | null> | null {
     const read = this.opts.providerHold;
     if (!read) return null;
     const found: Array<[string, ProviderHoldShown | null]> = [];
     try {
-      for (const participant of listed) if (participant.local) found.push([participant.local, read(participant.nodeId, now)]);
+      for (const participant of listed) {
+        if (!participant.local) continue;
+        const hold = read(participant.nodeId, now);
+        if (hold !== "unknown") found.push([participant.local, hold]);
+      }
     } catch (error) {
       this.opts.log?.(`provider holds: couldn't be read (${(error as Error).message}); none sent`);
       return null;
@@ -1302,7 +1307,8 @@ export class NetworkInstallationStore {
    *    start's own list (resync) included. A send that fails waits five minutes before the same runtimes go again; a refusal
    *    waits an hour, and a repeat refusal isn't thrown again. Changed runtimes go sooner, except after bad_names, the answer
    *    of an account that doesn't take runtimes on their own, which waits the hour whatever they are.
-   *  - **Provider holds** (`providerHolds: { observedAt, seats }`, every listed seat, null for a clear) go when they changed,
+   *  - **Provider holds** (`providerHolds: { observedAt, seats }`, every listed seat Core can say, null for a clear, a seat it
+   *    can't left out) go when they changed,
    *    and otherwise once a minute after the account last acknowledged them, each time read fresh, with `observedAt` the time of
    *    that read. The account acknowledges them by answering `providerHolds: { accepted: true, observedAt }` with the same
    *    time. An answer without it (an account from before holds) isn't an acknowledgement, so they go again a minute later; an

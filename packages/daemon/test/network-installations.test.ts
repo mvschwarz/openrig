@@ -1114,7 +1114,7 @@ describe("each listed seat's provider hold", () => {
   type Shown = { kind: "usage_limit" | "signed_out" | "provider_error" | "billing"; until: string; since: string; resetStated: boolean };
   const LIMIT: Shown = { kind: "usage_limit", until: "2027-01-01T15:00:00.000Z", since: "2027-01-01T10:00:00.000Z", resetStated: true };
   let clock: Date;
-  const holds = new Map<string, Shown>();
+  const holds = new Map<string, Shown | "unknown">();
   let unreadable = false;
   /** The store as a newly started daemon has it (nothing sent from this process), reading holds from `holds`. */
   const store = async () => {
@@ -1239,6 +1239,27 @@ describe("each listed seat's provider hold", () => {
     later(15_000);
     expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("unchanged");
     expect(account.runtimeOnly.length).toBe(calls);
+  });
+
+  it("a seat whose hold Core can't say is left out of the map, never sent as a clear; with none it can say, no holds go", async () => {
+    const { a, bindings } = await twoSeats();
+    const b = db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.b'").get() as { id: string };
+    holds.set(b.id, "unknown");
+    account.holdsAck = "echo";
+    const s = await store();
+    expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("sent");
+    // Red before: "dev-b@lab": null, an explicit clear. The account reads a seat absent from seats as unknown.
+    expect(account.holdsSeen.at(-1)).toEqual({ observedAt: "2027-01-01T10:00:00.000Z", seats: { "dev-a@lab": LIMIT } });
+    expect(account.runtimeOnly.at(-1)!.runtimes).toEqual({ "dev-a@lab": "claude-code", "dev-b@lab": "claude-code" });
+    // Known again (clear): that's a change, so it goes at once.
+    later(15_000);
+    holds.delete(b.id);
+    expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("sent");
+    expect(account.holdsSeen.at(-1)).toMatchObject({ seats: { "dev-a@lab": LIMIT, "dev-b@lab": null } });
+    // Neither seat sayable: no providerHolds block at all (and nothing else changed, so nothing goes).
+    holds.set(a, "unknown"); holds.set(b.id, "unknown");
+    later(60_000);
+    expect(await s.refreshRuntimes(bindings, enrolled(s))).toBe("unchanged");
   });
 
   it("without a holds reader, nothing about holds is sent", async () => {
