@@ -40,6 +40,8 @@ describe("help output when the reader has closed", () => {
       try { expect(await runProgram(program, ["node", "rig", "--help"])).toBe(0); } finally { process.stdout.write = write; }
       expect(written.join("")).toContain("Usage: rig");
       expect(() => process.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))).not.toThrow();
+      // macOS: stdout is a socket there, and a reader that has shut down can surface as ENOTCONN rather than EPIPE.
+      expect(() => process.stdout.emit("error", Object.assign(new Error("write ENOTCONN"), { code: "ENOTCONN" }))).not.toThrow();
       expect(() => process.stdout.emit("error", Object.assign(new Error("write EIO"), { code: "EIO" }))).toThrow("write EIO");
     });
   });

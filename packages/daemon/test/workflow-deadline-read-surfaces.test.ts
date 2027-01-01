@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -206,5 +206,38 @@ describe("WF-1 FR-2 completion fixback — deadline on the read surfaces", () =>
     };
     expect(show.status).toBe("failed");
     expect(show.deadline).toEqual({ state: "healthy", evidence: null });
+  });
+
+  it("list?finished=counts counts every instance and inspects only unfinished ones; the plain list is unchanged (#5295)", async () => {
+    const ids: string[] = [];
+    for (const status of ["active", "waiting", "failed", "completed", "completed", "aborted"]) {
+      const id = await instantiate();
+      db.prepare("UPDATE workflow_instances SET status = ?, workflow_name = ?, created_at = ? WHERE instance_id = ?")
+        .run(status, ids.length % 2 ? "odd" : "even", `2026-01-0${ids.length + 1}`, id);
+      ids.push(id);
+    }
+    const reader = new WorkflowRuntime({ db, eventBus: bus, queueRepo, now: () => new Date("2026-07-01T00:00:00.000Z") });
+    const app = buildApp({ eventBus: bus, runtime: reader });
+    const inspect = vi.spyOn(reader, "inspect");
+    type Row = { instanceId: string; status: string };
+    const read = async (query: string) => (await app.request(`/api/workflow/list${query}`)).json() as Promise<{ counts: unknown; instances: Row[] }>;
+
+    const full = await (await app.request("/api/workflow/list")).json() as Row[];
+    expect(full.map((row) => row.instanceId)).toEqual(ids);
+    inspect.mockClear();
+
+    const brief = await read("?finished=counts");
+    expect(inspect.mock.calls.map(([id]) => id)).toEqual(ids.slice(0, 3));
+    expect(brief.counts).toEqual({ total: 6, active: 1, waiting: 1, failed: 1, completed: 2, aborted: 1 });
+    // The rows it returns are the plain list's own, verdict and all, in the same order.
+    expect(brief.instances).toEqual(full.filter((row) => row.status !== "completed" && row.status !== "aborted"));
+
+    // Filters choose what is counted; the limit bounds only the rows.
+    expect(await read("?finished=counts&name=even&limit=1")).toMatchObject({
+      counts: { total: 3, active: 1, waiting: 0, failed: 1, completed: 1, aborted: 0 }, instances: [{ instanceId: ids[0] }],
+    });
+    expect(await read("?finished=counts&status=completed")).toEqual({
+      counts: { total: 2, active: 0, waiting: 0, failed: 0, completed: 2, aborted: 0 }, instances: [],
+    });
   });
 });

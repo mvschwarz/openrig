@@ -45,7 +45,7 @@ import { OMP_MAX_FRAME_BYTES, OmpFrameDecoder, ompProtocolV2Limit } from "./omp-
 import {
   piSeatPaths, buildPiChildArgs, buildPiChildEnv, buildPendingRunnerState, parsePiRunnerState,
   PI_RUNNER_READY_MARKER, PI_RUNNER_EXIT_MARKER, PI_RUNNER_ERROR_MARKER, PI_PROVIDER_ENV_VARS, PI_RUNNER_LAUNCH_PATH_ENV,
-  type PiRunnerState, type RunnerRuntime,
+  type PiRunnerState, type RunnerRuntime, type PiFinalRecord, type PiConversationOrigin,
 } from "./pi-runner-protocol.js";
 
 /** Bind the selected account's credentials while retaining the seat's own Pi resources. */
@@ -489,6 +489,13 @@ export function createPaneCompositor(out: NodeJS.WriteStream): PaneCompositor {
   return pane;
 }
 
+/** #5224: after a hangup the pty is gone, and restoring its modes throws EIO. */
+function ignoreGonePty(restore: () => unknown): void {
+  try { restore(); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EIO") throw error;
+  }
+}
+
 export function createRunnerInput(
   input: NodeJS.ReadableStream & { readonly isTTY?: boolean; readonly isRaw?: boolean; setRawMode: (raw: boolean) => unknown },
   output: NodeJS.WritableStream & { readonly isTTY?: boolean; readonly columns?: number; readonly rows?: number },
@@ -655,13 +662,13 @@ export function createRunnerInput(
   editor.once("close", () => {
     input.removeListener("data", receive);
     input.removeListener("end", end);
-    input.setRawMode(wasRaw);
-    input.pause();
+    ignoreGonePty(() => input.setRawMode(wasRaw));
+    ignoreGonePty(() => input.pause());
     keys.removeListener("keypress", keypress);
     keys.destroy();
-    pane?.detach();
+    ignoreGonePty(() => pane?.detach());
     if (editorInput !== keys) editorInput.destroy();
-    output.write("\u001b[?2004l");
+    ignoreGonePty(() => output.write("\u001b[?2004l"));
   });
   return editor;
 }
@@ -835,7 +842,7 @@ export interface RunnerIo {
   postActivity(payload: Record<string, unknown>): void | Promise<Record<string, unknown> | null>;
   /** Persist the runner-state sidecar. */
   writeSidecar(state: PiRunnerState): void;
-  /** OMP can announce a path before a session file exists. */
+  /** OMP and Pi can announce a path before a session file exists. */
   sessionFileExists?(path: string): boolean;
   /** Terminate OMP when get_state cannot establish a resumable seat. */
   stopChild?(): void;
@@ -856,10 +863,155 @@ export interface RunnerIo {
   now(): string;
 }
 
-export function writePiRunnerSidecar(path: string, state: PiRunnerState): void {
+/** #5224: whether the sidecar is still this launch's. A missing or unreadable one counts as another's. */
+function sidecarIsOwn(path: string, state: PiRunnerState, files: Pick<typeof fs, "readFileSync">): boolean {
+  try {
+    const current = parsePiRunnerState(files.readFileSync(path, "utf8"));
+    return current !== null && current.launchId === state.launchId;
+  } catch {
+    return false;
+  }
+}
+
+/** `onlyOwn`, set once a stop has begun, leaves a newer launch's sidecar in place. */
+export function writePiRunnerSidecar(path: string, state: PiRunnerState, onlyOwn = false): void {
   const temporary = `${path}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify(state), { mode: 0o600 });
-  fs.renameSync(temporary, path);
+  if (onlyOwn && !sidecarIsOwn(path, state, fs)) fs.unlinkSync(temporary);
+  else fs.renameSync(temporary, path);
+}
+
+/** #5224: how long a stop waits for Pi's exit and the close of its output. Every known shutdown limit is above it. */
+export const PI_STOP_WAIT_MS = 5_000;
+
+type SidecarFiles = Pick<typeof fs,
+  "openSync" | "writeFileSync" | "fsyncSync" | "closeSync" | "renameSync" | "readFileSync" | "unlinkSync">;
+
+/**
+ * #5224: the runner's last sidecar write. Synced before and after the rename, so it survives a power cut whole.
+ * It leaves a sidecar that is no longer this launch's as it is.
+ */
+export function writePiRunnerFinalSidecar(path: string, state: PiRunnerState, files: SidecarFiles = fs): void {
+  const temporary = `${path}.${process.pid}.tmp`;
+  const file = files.openSync(temporary, "w", 0o600);
+  try {
+    files.writeFileSync(file, JSON.stringify(state));
+    files.fsyncSync(file);
+  } finally {
+    files.closeSync(file);
+  }
+  if (!sidecarIsOwn(path, state, files)) {
+    files.unlinkSync(temporary);
+    return;
+  }
+  files.renameSync(temporary, path);
+  // Windows can't open a folder to sync it; the record is already in place there.
+  if (process.platform === "win32") return;
+  const folder = files.openSync(nodePath.dirname(path), "r");
+  try { files.fsyncSync(folder); } finally { files.closeSync(folder); }
+}
+
+type Listens = Pick<NodeJS.EventEmitter, "on">;
+
+export interface PiStopDeps {
+  core: Pick<RunnerCore, "beginStop" | "handlePiExit" | "sidecarState" | "finalRecord">;
+  /** The pane's input and output (the runner's stdin and stdout). */
+  input: Listens;
+  output: Listens;
+  child: Listens & { stdin: { end(): void }; stdout: Listens };
+  signals: Listens;
+  clock: { setTimeout(fn: () => void, ms: number): unknown; clearTimeout(timer: unknown): void };
+  /** Writes the sidecar that ends this launch. */
+  write(state: PiRunnerState): void;
+  /** Stop reading the pane and the managed channel. */
+  onStop(): void;
+  /** End the runner; `now` skips whatever is still pending. */
+  end(code: number, now: boolean): void;
+  waitMs?: number;
+}
+
+/**
+ * #5224: the Pi runner's stop. A signal, the end of pane input or Pi's own exit ends Pi's input, waits for Pi to exit
+ * and its output to close (so everything it wrote has been read), and then writes `exited` and the final record as one
+ * write. A repeated SIGTERM or a SIGINT ends the runner at once: before that write it leaves no final record, and
+ * after it the record stays.
+ */
+export function installPiStop(deps: PiStopDeps): void {
+  let stopping = false;
+  let terminated = false;
+  let done = false;
+  /** The code the finished stop ends with. */
+  let endingWith: number | null = null;
+  let outputClosed = false;
+  let exit: { code: number | null; at: string } | null = null;
+  let signal: string | null = null;
+  let timer: unknown;
+
+  const write = (withFinal: boolean) => {
+    if (!exit) return;
+    const state = deps.core.sidecarState({
+      ready: false, exited: exit, ...(withFinal ? { final: deps.core.finalRecord(signal) } : {}),
+    });
+    // A failed write leaves no final record, which reads unknown.
+    try { deps.write(state); } catch { /* best-effort, as every sidecar write is */ }
+  };
+  const finish = (withFinal: boolean, now = false, code?: number) => {
+    if (done) return;
+    done = true;
+    deps.clock.clearTimeout(timer);
+    write(withFinal);
+    // A stop someone asked for is a clean exit; Pi exiting by itself keeps its code.
+    endingWith = code ?? (signal !== null ? 0 : exit?.code ?? 1);
+    deps.end(endingWith, now);
+  };
+  const settle = () => { if (exit && outputClosed) finish(true); };
+  const begin = (cause: string | null) => {
+    if (stopping) return;
+    stopping = true;
+    signal = cause;
+    deps.signals.on("SIGINT", () => abort());
+    deps.onStop();
+    deps.core.beginStop();
+    try { deps.child.stdin.end(); } catch { /* Pi is already gone */ }
+    timer = deps.clock.setTimeout(() => finish(false), deps.waitMs ?? PI_STOP_WAIT_MS);
+  };
+  const abort = () => {
+    // Finished but not yet exited: end now, and leave what was written.
+    if (endingWith !== null) return deps.end(endingWith, true);
+    if (done) return;
+    done = true;
+    deps.clock.clearTimeout(timer);
+    deps.end(1, true);
+  };
+
+  deps.signals.on("SIGTERM", () => {
+    if (terminated) return abort();
+    terminated = true;
+    begin("SIGTERM");
+  });
+  // Hangups after a stop has begun are part of the same stop: a shutdown delivers them within milliseconds.
+  deps.signals.on("SIGHUP", () => begin("SIGHUP"));
+  deps.input.on("end", () => begin("pane-input-end"));
+  deps.input.on("error", () => begin("pane-input-error"));
+  // The pty may already be gone; a failed write to it must not end the runner.
+  deps.output.on("error", () => {});
+  deps.child.stdout.on("close", () => { outputClosed = true; settle(); });
+  const exited = (code: number | null) => {
+    if (exit || done) return;
+    exit = { code, at: new Date().toISOString() };
+    // Pi's exit begins the stop, so whatever handling it writes is already checked.
+    deps.core.beginStop();
+    deps.core.handlePiExit(code, { deferSidecar: true });
+    begin(null);
+    settle();
+  };
+  deps.child.on("exit", (code: number | null) => exited(code));
+  deps.child.on("error", (error: NodeJS.ErrnoException) => {
+    // Pi never ran: the launch's exit is recorded at once, with nothing to say about a conversation.
+    const code = error.code === "ENOENT" ? 127 : 1;
+    exited(code);
+    finish(false, false, code);
+  });
 }
 
 const GET_STATE_ID = "pi-runner-get-state";
@@ -1015,7 +1167,11 @@ export function readSessionTailEntryId(
 interface PiManagedEntry {
   frame: PiManagedRequest; acceptance?: Promise<void>; state: "accepting" | "queued" | "writing" | "submitted" | "terminal" | "unavailable";
   reports: Promise<unknown>; nativeAccepted?: boolean; terminalResult?: Record<string, unknown>; wakeOpened?: boolean; contaminated?: boolean; answer?: string[]; stopReason?: string;
-  disposition?: string; preDispositionEvents?: boolean; nativeTerminal?: boolean;
+  disposition?: string; preDispositionEvents?: boolean; nativeTerminal?: boolean; retryAnswerStart?: number;
+  /** A wake between a `willRetry` end and Pi's retry, with that attempt's ownership to carry over. The retry
+   *  correlation for other runtimes' attention is `retryOpeningPending`. */
+  retryPending?: boolean; retryOwned?: boolean; retryTurnId?: string;
+  /** The invocation that took the prompt. Core never lets it change; a retry's is `retryTurnId`. */
   acceptedTurnId?: string; nativeTurnId?: string;
 }
 
@@ -1155,6 +1311,13 @@ export class RunnerCore {
   private readonly oversizedSinceIds = new Set<string>();
   private readonly rejectedSinceIds = new Set<string>();
 
+  /** #5224, Pi only: what this launch did, for the final record. Kept in memory; input never waits on it. */
+  private usedConversation = false;
+  private unsureConversation = false;
+  private readonly openInputs = new Set<string>();
+  private inputSequence = 0;
+  private stopping = false;
+
   constructor(
     private io: RunnerIo,
     private identity: { sessionName: string; nodeId?: string; launchId?: string; generation?: string; runId?: string },
@@ -1166,13 +1329,66 @@ export class RunnerCore {
       /** K4: the credential observation taken before Pi was spawned. */
       launchCredentialEvidence?: PiCredentialEvidence;
       /** The session file this launch resumes (--session). */
-      requestedSessionFile?: string } = {},
+      requestedSessionFile?: string;
+      origin?: "fresh" | "resume" | "fork" } = {},
   ) {
     // The durable cursor seeds from the carried-over value (FR-5) so this
     // instance's own sidecar writes never regress it to undefined before a
     // newer entry supersedes it.
     this.lastEntryId = opts.catchUpSince;
   }
+
+  /** #5224: every command to Pi goes through here. An input gets an id of its own, so only its answer counts for it. */
+  private sendRpc(command: Record<string, unknown>): void {
+    if (this.runtime !== "pi" || ["get_state", "get_entries", "negotiate_protocol"].includes(command.type as string)) {
+      this.io.sendRpc(command);
+      return;
+    }
+    if (command.type === "extension_ui_response") {
+      this.unsureConversation = true;
+      this.io.sendRpc(command);
+      return;
+    }
+    const id = typeof command.id === "string" ? command.id : `openrig-input-${++this.inputSequence}`;
+    // An abort starts no conversation: its answer counts for nothing. A prompt it stops is an input of its own.
+    if (command.type !== "abort") this.openInputs.add(id);
+    this.io.sendRpc({ ...command, id });
+  }
+
+  /** #5224: a refusal of a named input started nothing; "handled" may have switched session, so it is never unused. */
+  private noteInputAnswer(record: Record<string, unknown>): void {
+    const named = typeof record.id === "string" && this.openInputs.delete(record.id);
+    if (record.success === false || record.error != null) return;
+    const data = record.data as { disposition?: unknown; agentInvoked?: unknown } | undefined;
+    if (!named) {
+      if (data?.disposition === "started" || data?.disposition === "queued") this.usedConversation = true;
+      return;
+    }
+    if (data?.disposition === "handled" || data?.agentInvoked === false) this.unsureConversation = true;
+    else this.usedConversation = true;
+  }
+
+  private get origin(): PiConversationOrigin {
+    return this.opts.origin ?? (this.opts.requestedSessionFile ? "resume" : "fresh");
+  }
+
+  finalRecord(signal: string | null): PiFinalRecord {
+    const used = this.origin !== "fresh" || this.usedConversation;
+    const unsure = this.unsureConversation || this.openInputs.size > 0;
+    return {
+      launchId: this.identity.launchId ?? "",
+      generation: this.identity.generation ?? null,
+      origin: this.origin,
+      outcome: used ? "used" : unsure ? "unknown" : "unused",
+      signal,
+      runnerPid: process.pid,
+      at: this.io.now(),
+    };
+  }
+
+  /** A stop has begun: nothing held or queued is sent any more. */
+  beginStop(): void { this.stopping = true; }
+  get isStopping(): boolean { return this.stopping; }
   /** Runner readiness is the sidecar's acknowledged get_state, not RPC transport ready. */
   isReady(): boolean { return this.ready; }
   /** A permanent reporting-authority refusal fences new managed dispatch, not person input or native work already in flight. */
@@ -1210,7 +1426,7 @@ export class RunnerCore {
   }
 
   private pumpPersonPrompts(): void {
-    if (this.streaming || this.pendingManagedStart || !this.ready || this.cancellation?.submitted || this.cancellation?.ended) return;
+    if (this.stopping || this.streaming || this.pendingManagedStart || !this.ready || this.cancellation?.submitted || this.cancellation?.ended) return;
     const command = this.heldPersonPrompts.shift();
     if (command) this.personPrompt(command.type === "follow_up" ? { type: "prompt", message: command.message, streamingBehavior: "steer" } : command);
   }
@@ -1230,7 +1446,7 @@ export class RunnerCore {
         clearTimeout(timer); resolve(reply);
       };
       this.recoveryRequests.set(id, { sessionFile, finish });
-      try { this.io.sendRpc({ type: "get_state", id }); }
+      try { this.sendRpc({ type: "get_state", id }); }
       catch { finish({ ok: false, code: "runner_rpc_unavailable", detail: "The RPC child could not be reached." }); }
     });
   }
@@ -1271,9 +1487,9 @@ export class RunnerCore {
       // #1275: v1 caps a stdout line at 1 MiB, so a longer history fails get_entries. When OMP advertises
       // protocol v2, negotiate it first: OMP runs commands in order, so the replies below can then arrive chunked.
       this.v2Limit = ready ? ompProtocolV2Limit(ready) : null;
-      if (this.v2Limit !== null) this.io.sendRpc({ type: "negotiate_protocol", protocolVersion: 2, id: NEGOTIATE_ID });
+      if (this.v2Limit !== null) this.sendRpc({ type: "negotiate_protocol", protocolVersion: 2, id: NEGOTIATE_ID });
     }
-    this.io.sendRpc({ type: "get_state", id: GET_STATE_ID });
+    this.sendRpc({ type: "get_state", id: GET_STATE_ID });
     this.unheldSavedCursor = false;
     this.unanchoredFullReadOversized = false;
     this.catchUpSuspectedOversizedDrop = false;
@@ -1286,7 +1502,7 @@ export class RunnerCore {
       // are live-only signals.
       this.catchUpPending = true;
       this.catchUpSentSeq = ++this.cursorSeq;
-      this.io.sendRpc({ type: "get_entries", since: this.opts.catchUpSince, id: CATCH_UP_ID });
+      this.sendRpc({ type: "get_entries", since: this.opts.catchUpSince, id: CATCH_UP_ID });
     }
     this.refreshPaneStatus();
   }
@@ -1450,7 +1666,7 @@ export class RunnerCore {
       this.rejectNativeCancellation(entry, "native_queue_ownership_unknown"); return;
     }
     // The state reply is correlated to this captured preparation. E is rechecked again after the await.
-    this.io.sendRpc({ type: "get_state", id: `openrig-cancel-preflight-${entry.frame.requestId}` });
+    this.sendRpc({ type: "get_state", id: `openrig-cancel-preflight-${entry.frame.requestId}` });
   }
 
   private ownsNativeCancellationQueue(pending?: number): boolean {
@@ -1501,14 +1717,14 @@ export class RunnerCore {
   }
 
   private pumpManaged(): void {
-    if (!this.ready || this.cancellationFence || this.managedQuarantined || this.managedWake || this.runtime === "pi" && this.pendingManagedStart && !this.streaming) return;
+    if (this.stopping || !this.ready || this.cancellationFence || this.managedQuarantined || this.managedWake || this.runtime === "pi" && this.pendingManagedStart && !this.streaming) return;
     const entry = this.managedQueue[0];
     if (!entry || this.personPreflights.size || [...this.managed.values()].some(prior => prior.state === "accepting" && prior.frame.sequence < entry.frame.sequence)
       || entry.frame.kind === "wake" && (this.streaming || this.pendingManagedStart)) return;
     if (entry.frame.kind === "wake" && this.idleRevision !== this.promptRevision) {
       if (!this.idleQuery) {
         this.idleQuery = { id: `openrig-native-idle-${this.promptRevision}`, revision: this.promptRevision };
-        this.io.sendRpc({ type: "get_state", id: this.idleQuery.id });
+        this.sendRpc({ type: "get_state", id: this.idleQuery.id });
       }
       return;
     }
@@ -1519,7 +1735,7 @@ export class RunnerCore {
     const id = `openrig-native-${entry.frame.requestId}`;
     this.managedRpc.set(id, entry);
     if (this.runtime === "pi" && this.streaming && entry.frame.kind === "input") this.epochSteers.add(entry.frame.payload.text!);
-    this.io.sendRpc({ id, type: "prompt", message: entry.frame.kind === "wake" ? entry.frame.payload.question! : entry.frame.payload.text!, streamingBehavior: "steer" });
+    this.sendRpc({ id, type: "prompt", message: entry.frame.kind === "wake" ? entry.frame.payload.question! : entry.frame.payload.text!, streamingBehavior: "steer" });
     this.acceptIntoOpenRun();
     if (this.runtime === "pi") {
       if (this.nativeTurn) { entry.nativeTurnId = this.nativeTurn.id; entry.acceptedTurnId = String(this.turn); }
@@ -1536,9 +1752,10 @@ export class RunnerCore {
     const ownershipUnknown = !["started", "handled"].includes(entry.disposition ?? "") || entry.preDispositionEvents === true;
     if (ownershipUnknown) this.managedQuarantined = true;
     const completion = ownershipUnknown || forced && !entry.nativeAccepted ? "unknown" : forced ?? (entry.contaminated || !entry.wakeOpened ? "unknown"
-      : entry.stopReason === "stop" && entry.answer?.some(text => text.length > 0) ? "completed" : entry.stopReason === "aborted" ? "interrupted" : entry.stopReason === "error" ? "failed" : "unknown");
+      : entry.stopReason === "stop" && entry.answer?.slice(entry.retryAnswerStart).some(text => text.length > 0) ? "completed" : entry.stopReason === "aborted" ? "interrupted" : entry.stopReason === "error" ? "failed" : "unknown");
     entry.state = "terminal";
-    entry.terminalResult = { kind: "wake", ...(entry.nativeTurnId ? { nativeTurnId: entry.nativeTurnId } : {}),
+    const answeringTurnId = entry.retryTurnId ?? entry.nativeTurnId;
+    entry.terminalResult = { kind: "wake", ...(answeringTurnId ? { nativeTurnId: answeringTurnId } : {}),
       completion, answer: completion === "completed" ? entry.answer?.join("\n") ?? "" : null,
       ...(ownershipUnknown ? { ownershipUnknown: true } : {}),
       ...(forced && !entry.nativeAccepted ? { submissionUnknown: true } : {}) };
@@ -1547,7 +1764,7 @@ export class RunnerCore {
   }
 
   private personPrompt(command: Record<string, unknown>): void {
-    if (this.runtime !== "pi" || !this.io.postRunner) { this.io.sendRpc(command); return; }
+    if (this.runtime !== "pi" || !this.io.postRunner) { this.sendRpc(command); return; }
     if (this.cancellation?.submitted || this.cancellation?.ended || command.type === "follow_up" && (this.streaming || this.pendingManagedStart)) {
       this.heldPersonPrompts.push(command); return;
     }
@@ -1555,7 +1772,7 @@ export class RunnerCore {
     this.personPreflights.add(id);
     if (!this.streaming) this.pendingManagedStart = true;
     if (this.streaming && typeof command.message === "string") this.personSteers.add(command.message);
-    this.io.sendRpc({ ...command, id });
+    this.sendRpc({ ...command, id });
     this.acceptIntoOpenRun();
   }
 
@@ -1574,12 +1791,12 @@ export class RunnerCore {
       // Persist the request before the RPC leaves: the id survives a daemon
       // restart, so the newest attempt reads uncertain, never an older result.
       this.writeSidecar({});
-      this.io.sendRpc({ type: "compact", id: COMPACT_ID + attemptId });
+      this.sendRpc({ type: "compact", id: COMPACT_ID + attemptId });
       return;
     }
     if (this.managedWake) this.managedWake.contaminated = true;
     if (block === "/abort") {
-      this.io.sendRpc({ type: "abort" });
+      this.sendRpc({ type: "abort" });
       this.diag("[pi-runner] abort sent");
       return;
     }
@@ -1724,7 +1941,7 @@ export class RunnerCore {
   }
 
   /** Child process exit — honest, loud, durable. */
-  handlePiExit(code: number | null): void {
+  handlePiExit(code: number | null, options: { deferSidecar?: boolean } = {}): void {
     this.ready = false;
     for (const request of this.recoveryRequests.values()) request.finish({ ok: false, code: "runner_rpc_unavailable", detail: "The RPC child exited during recovery verification." });
     this.paneExited = true;
@@ -1732,13 +1949,14 @@ export class RunnerCore {
     if (this.managedWake) this.finishManagedWake(this.managedWake, "failed");
     this.reportDroppedFrame(this.frameDecoder?.incomplete());
     this.io.mirrorLine(`[${this.runtime}-runner] EXITED ${this.runtime} exited (code ${code ?? "unknown"})`);
-    this.writeSidecar({ exited: { code, at: this.io.now() } });
+    if (!options.deferSidecar) this.writeSidecar({ exited: { code, at: this.io.now() } });
     this.postTurnResult(this.turnResults.exited(code), true);
     this.io.postActivity(this.activityPayload("Stop", `${this.runtime}_exited`));
     this.refreshPaneStatus();
   }
 
   private handleResponse(record: Record<string, unknown>): void {
+    if (this.runtime === "pi") this.noteInputAnswer(record);
     const recovery = typeof record.id === "string" ? this.recoveryRequests.get(record.id) : undefined;
     if (recovery) {
       void this.finishRecovery(record, recovery).catch(() => recovery.finish({ ok: false, code: "runner_identity_unconfirmed", detail: "Session identity could not be confirmed." }));
@@ -1758,7 +1976,7 @@ export class RunnerCore {
       }
       cancellation.pendingMessages = state.pendingMessageCount;
       cancellation.submitted = true; cancellation.entry.state = "submitted";
-      this.io.sendRpc({ type: "abort", id: `openrig-cancel-${cancellation.entry.frame.requestId}` });
+      this.sendRpc({ type: "abort", id: `openrig-cancel-${cancellation.entry.frame.requestId}` });
       this.reportManaged(cancellation.entry, "submitted", { kind: "cancel", outcome: "requested", confirmed: false, operationAccepted: false });
       this.diag(`Cancellation ${JSON.stringify(cancellation.entry.frame.requestId)} for ${JSON.stringify(cancellation.target.nativeTurnId)} is requested, not confirmed. Managed inputs ${JSON.stringify(this.managedQueue.map(entry => entry.frame.requestId))} remain recorded for ${this.identity.sessionName}. Inspect rig seat status ${this.identity.sessionName} --json. The named invocation settling releases the cancellation hold; a wake still waits for native idle and an empty queue. Continue with a new plain prompt in this pane, without resending retained words. This is distinct from /abort or stopping the seat; continuation is not cancellation proof and never restores withdrawn approvals. Person's /abort remains available, or explicitly choose rig seat stop ${this.identity.sessionName} --reason <reason>. Nothing restarts or replays automatically.`);
       return;
@@ -2122,7 +2340,7 @@ export class RunnerCore {
       ...(anchorId ? { anchorId } : {}),
       ...(isRecovery ? { isRecovery: true } : {}),
     });
-    this.io.sendRpc(since ? { type: "get_entries", since, id } : { type: "get_entries", id });
+    this.sendRpc(since ? { type: "get_entries", since, id } : { type: "get_entries", id });
   }
 
   private recordOversizedSince(since: string | undefined): void {
@@ -2389,6 +2607,10 @@ export class RunnerCore {
   private get style(): PaneStyle { return this.opts.style ?? STYLE; }
 
   private handleEvent(event: Record<string, unknown>): void {
+    const role = (event.message as { role?: unknown } | undefined)?.role;
+    if ((event.type === "message_start" || event.type === "message_end") && (role === "user" || role === "assistant")) {
+      this.usedConversation = true;
+    }
     this.postTurnResult(this.turnResults.observe(event));
     if (this.runtime === "pi" && (event.type === "compaction_start" || event.type === "compaction_end")) {
       const identity = {
@@ -2456,7 +2678,7 @@ export class RunnerCore {
       // RPC does not mount an interactive UI. Reply at once; otherwise the
       // child can wait forever for approval that cannot be given in the pane.
       if (typeof event.id === "string") {
-        this.io.sendRpc({ type: "extension_ui_response", id: event.id, cancelled: true });
+        this.sendRpc({ type: "extension_ui_response", id: event.id, cancelled: true });
       }
       if (dialog) {
         this.diag(this.runtime !== "omp"
@@ -2549,15 +2771,21 @@ export class RunnerCore {
       if (event.type === "turn_start") { this.assistantErrorShown = false; this.runEnded = false; }
     }
     const wake = this.managedWake;
+    const retriedWake = event.type === "agent_start" && wake?.retryPending ? wake : null;
     if (wake && wake.disposition === undefined && ["agent_start", "message_end", "agent_end"].includes(String(event.type))) wake.preDispositionEvents = true;
     if (event.type === "agent_start" && wake) {
-      if (wake.wakeOpened) wake.contaminated = true;
+      // Pi's own automatic retry reopens the same invocation.
+      if (wake.wakeOpened && !wake.retryPending) wake.contaminated = true;
+      // Earlier commentary stays in the answer, but the retried run has to add its own text to complete.
+      if (wake.retryPending) wake.retryAnswerStart = wake.answer!.length;
       wake.wakeOpened = true;
+      wake.retryPending = false;
     }
     if (event.type === "message_end" && wake && wake.disposition === "started" && !wake.preDispositionEvents && wake.wakeOpened) {
       const assistant = event.message as { role?: string; content?: Array<{ type: string; text?: string }>; stopReason?: string } | undefined;
       if (assistant?.role === "assistant") {
-        wake.answer!.push(...(Array.isArray(assistant.content) ? assistant.content : []).filter(part => part.type === "text" && typeof part.text === "string").map(part => part.text!));
+        // A failed attempt's partial text is no part of the answer a retry gives.
+        if (assistant.stopReason !== "error") wake.answer!.push(...(Array.isArray(assistant.content) ? assistant.content : []).filter(part => part.type === "text" && typeof part.text === "string").map(part => part.text!));
         wake.stopReason = assistant.stopReason;
       }
     }
@@ -2578,7 +2806,9 @@ export class RunnerCore {
       setImmediate(() => this.pumpManaged());
       this.turn += 1;
       this.epochSteers.clear(); this.personSteers.clear(); this.nativeQueues = null;
-      this.nativeTurn = { id: `pi-invocation-${++this.nativeEpoch}`, accepted: [String(this.turn)], owned: this.pendingManagedStart };
+      // A person who typed during the backoff may have started this run, and their prompt sets pendingManagedStart too.
+      this.nativeTurn = { id: `pi-invocation-${++this.nativeEpoch}`, accepted: [String(this.turn)], owned: !retriedWake?.contaminated && (this.pendingManagedStart || retriedWake?.retryOwned === true) };
+      if (retriedWake) retriedWake.retryTurnId = this.nativeTurn.id;
       this.reportNativeTurn("opened");
       for (const entry of this.pendingNativeInputs) {
         entry.nativeTurnId = this.nativeTurn.id; entry.acceptedTurnId = String(this.turn);
@@ -2604,9 +2834,18 @@ export class RunnerCore {
       }
       this.io.postActivity(this.activityPayload("UserPromptSubmit", "accepted", { turnId: String(this.turn) }));
     }
-    // OMP writes its JSONL lazily; re-announce identity after each turn until
-    // the daemon confirms the token. Pi's get_state identity is final.
-    if (event.type === "agent_end" && this.runtime === "omp") this.postSessionIdentity();
+    // OMP and Pi write their session file lazily; re-announce identity until
+    // the daemon confirms the token. Pi writes it at its first user message, just
+    // after reporting that message's end, so that is the earliest point to look;
+    // each turn's end and the retry tick follow until the token is stored.
+    if (event.type === "message_end" && this.runtime === "pi" && message?.role === "user") this.postSessionIdentity();
+    if (event.type === "agent_end" && (this.runtime === "omp" || this.runtime === "pi")) this.postSessionIdentity();
+    // A retry cancelled during its backoff starts no further run. A harness without agent_settled
+    // says so with a failed auto_retry_end.
+    if (wake?.retryPending && (event.type === "agent_settled" || event.type === "auto_retry_end" && event.success === false)) {
+      wake.nativeTerminal = true; this.finishManagedWake(wake);
+      setImmediate(() => this.pumpManaged());
+    }
     if (event.type === "agent_end") {
       // A retry that never reported its end must not outlive the turn it belonged to.
       if (this.paneRetrying) {
@@ -2615,9 +2854,14 @@ export class RunnerCore {
       }
       this.idleRevision = -1;
       this.pendingManagedStart = false;
+      if (wake) wake.retryOwned = this.nativeTurn?.owned;
       this.reportNativeTurn("closed"); this.nativeTurn = null;
       this.finishEndedNativeCancellation();
-      if (wake) { wake.nativeTerminal = true; this.finishManagedWake(wake); }
+      // With `willRetry`, this ends one attempt: the wake waits for the retried run, or agent_settled.
+      if (wake) {
+        wake.retryPending = (event as { willRetry?: unknown }).willRetry === true;
+        if (!wake.retryPending) { wake.nativeTerminal = true; this.finishManagedWake(wake); }
+      }
       setImmediate(() => { this.pumpPersonPrompts(); this.pumpManaged(); });
       // QA RED fold: live events do not reliably carry
       // session-entry ids, so the durable cursor starved (lastEntryId stayed
@@ -2737,12 +2981,12 @@ export class RunnerCore {
     }
   }
 
-  /** Re-deliver OMP or managed run identity until the daemon confirms the resume token.
+  /** Re-deliver OMP, Pi or managed run identity until the daemon confirms the resume token.
    *  Called from a timer so a daemon restart during the first turn cannot
    *  leave a seat with history but no restorable token. */
   retrySessionIdentity(): void {
     if (this.runtime === "omp") void this.retryTurnResults(); // OMP has no Pi heartbeat timer.
-    if ((this.runtime === "omp" || this.identity.runId) && this.ready) this.postSessionIdentity();
+    if ((this.runtime === "omp" || this.runtime === "pi" || this.identity.runId) && this.ready) this.postSessionIdentity();
   }
 
   /** A resume that came up on another session file started a different session: the requested one stays the seat's. */
@@ -2753,8 +2997,10 @@ export class RunnerCore {
   private postSessionIdentity(): void {
     // Never the identity of a session other than the one this launch resumes: it would replace the seat's resume token.
     if (this.resumedElsewhere()) return;
-    if (this.runtime === "omp" && (!this.sessionFile || !this.io.sessionFileExists?.(this.sessionFile))) return;
-    if ((this.runtime === "omp" || this.identity.runId) && (this.identityPersisted || this.identityInFlight)) return;
+    // OMP and Pi report a session file before they write it; until then there is no conversation to name.
+    const lazyFile = this.runtime === "omp" || this.runtime === "pi";
+    if (lazyFile && (!this.sessionFile || !this.io.sessionFileExists?.(this.sessionFile))) return;
+    if ((lazyFile || this.identity.runId) && (this.identityPersisted || this.identityInFlight)) return;
     const result = this.io.postActivity({
       eventFamily: "session_identity",
       ...(this.identity.runId ? { runId: this.identity.runId } : {}),
@@ -2767,7 +3013,7 @@ export class RunnerCore {
       sessionFile: this.sessionFile ?? null,
       occurredAt: this.io.now(),
     });
-    if ((this.runtime !== "omp" && !this.identity.runId) || !result) return;
+    if ((!lazyFile && !this.identity.runId) || !result) return;
     this.identityInFlight = true;
     void result.then(
       (body) => { if (body?.tokenPersisted === true) this.identityPersisted = true; },
@@ -2800,7 +3046,12 @@ export class RunnerCore {
   }
 
   private writeSidecar(patch: Partial<PiRunnerState>): void {
-    this.io.writeSidecar({
+    this.io.writeSidecar(this.sidecarState(patch));
+  }
+
+  /** The whole sidecar as this runner knows it now. */
+  sidecarState(patch: Partial<PiRunnerState>): PiRunnerState {
+    return {
       ready: this.ready,
       // Launch-attempt scope: every write is stamped so the daemon can
       // distinguish THIS runner instance's truth from stale artifacts.
@@ -2815,7 +3066,7 @@ export class RunnerCore {
       } : {}),
       updatedAt: this.io.now(),
       ...patch,
-    });
+    };
   }
 }
 
@@ -3434,6 +3685,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   });
 
   let recoveryPort: number | undefined;
+  const withRecovery = (state: PiRunnerState): PiRunnerState =>
+    ({ ...state, ...(recoveryPort && child.pid ? { recovery: { port: recoveryPort, pid: process.pid, childPid: child.pid } } : {}) });
   const nativePosts = new AbortController(), nativeStream = new AbortController();
   child.once("exit", () => { nativeStream.abort(); setTimeout(() => nativePosts.abort(), 2000).unref(); });
   child.once("error", () => { nativeStream.abort(); nativePosts.abort(); });
@@ -3468,7 +3721,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     },
     writeSidecar: (state) => {
       try {
-        writePiRunnerSidecar(paths.runnerStatePath, { ...state, ...(recoveryPort && child.pid ? { recovery: { port: recoveryPort, pid: process.pid, childPid: child.pid } } : {}) });
+        writePiRunnerSidecar(paths.runnerStatePath, withRecovery(state), core.isStopping);
       } catch { /* best-effort; adapter falls back to pane markers */ }
     },
     now: () => new Date().toISOString(),
@@ -3515,7 +3768,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     // Carry the emitting tenure; never infer it from a later daemon read or Pi event.
     generation: process.env.OPENRIG_OCCUPANT_GENERATION,
     runId: runId,
-  }, { catchUpSince, runtime, usageFacts: args.usageFacts === true, openRouterCharge: args.openRouterCharge === true, launchCredentialEvidence,
+  }, { origin: args.sessionFile ? "resume" : args.forkRef ? "fork" : "fresh", catchUpSince, runtime, usageFacts: args.usageFacts === true, openRouterCharge: args.openRouterCharge === true, launchCredentialEvidence,
     requestedSessionFile: args.sessionFile, model: args.model, thinking: args.thinking });
 
   if (endpoint && runId)
@@ -3549,8 +3802,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     }
     core.handlePiLine(line);
   });
-  // Re-deliver managed run identity after pending activation/cutover, and legacy OMP identity as before.
-  const identityRetry = runtime === "omp" || runId ? setInterval(() => core.retrySessionIdentity(), IDENTITY_RETRY_MS) : undefined;
+  // Re-deliver managed run identity after pending activation/cutover, and OMP and Pi identity until their file is kept.
+  const identityRetry = runtime === "omp" || runtime === "pi" || runId ? setInterval(() => core.retrySessionIdentity(), IDENTITY_RETRY_MS) : undefined;
   identityRetry?.unref();
   const heartbeatTimer = startHeartbeatTimer(core, runtime);
   // The last few stderr lines, so an OMP that exits during startup is
@@ -3578,6 +3831,30 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     }
   });
   const input = createRunnerInput(process.stdin, process.stdout, (block) => core.handleUserBlock(block), pane);
+
+  if (runtime === "pi") {
+    child.on("error", (err) => {
+      paneDiag(`${PI_RUNNER_ERROR_MARKER} failed to spawn ${args.launchWrapper?.length ? `launch_wrapper (${spawnFile})` : (args.command ?? "pi")}: ${err.message}`);
+    });
+    installPiStop({
+      core, input: process.stdin, output: process.stdout, child, signals: process,
+      clock: { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (timer) => clearTimeout(timer as NodeJS.Timeout) },
+      write: (state) => writePiRunnerFinalSidecar(paths.runnerStatePath, withRecovery(state)),
+      onStop: () => { nativeStream.abort(); input.close(); },
+      end: (code, now) => {
+        if (now) process.exit(code);
+        process.exitCode = code;
+        // Posts already on their way finish; a pane or a pipe still held open doesn't keep the runner.
+        process.stdin.destroy();
+        child.stdout.destroy();
+        setTimeout(() => process.exit(code), 3000).unref();
+      },
+    });
+    // readline passes its input's errors on; the stop owns them.
+    input.on("error", () => {});
+    core.start();
+    return;
+  }
 
   if (runtime !== "omp") {
     child.on("error", (err) => {

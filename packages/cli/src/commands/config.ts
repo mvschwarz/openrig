@@ -4,6 +4,10 @@ import { initWorkspaceCommand } from "./config-init-workspace.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 
+/** The settings `rig daemon startup on` writes into the unit or agent (daemon-startup.ts): a daemon the OS manager starts
+ *  takes them from there, not from config.json. */
+const STARTUP_RECORDED_KEYS = new Set(["daemon.port", "daemon.host", "db.path", "transcripts.enabled", "transcripts.path"]);
+
 function formatRow(key: string, value: unknown): string {
   const hint = key === "daemon.host" ? " — daemon.host is a configuration value, not a listener list. See rig daemon status." : "";
   return `${key.padEnd(28)} ${value}${hint}`;
@@ -128,13 +132,15 @@ Keys:
   progress.scan_roots    name:/abs/path,name:/abs/path
   ui.timezone            IANA timezone for the TUI's times, the Feed's included (default America/Los_Angeles; reopen TUI after changing)
   ui.enabled             serve the web UI: the Studio when this install ships it (default on; restart the daemon)
+  press.enabled          Studio's daily Press reminders (default on; restart the daemon). Off stops the ones Studio
+                         registered and keeps their history; anyone else's are left alone
   ui.topology_remote_seats  TUI topology: read a remote rig's seats through this daemon inside a reachable
                          http-transport host, instead of the rig ps pointer (default off; reopen the TUI after changing)
   ui.preview.*           refresh_interval_seconds, max_pins, default_lines
   ui.terminal.max_live_terminals
                          cap on simultaneously-live web-client terminals (effective default 2)
-  studio.environment_file  a sign-in door's settings file for Studio; this release has no sign-in door, so a set value
-                         keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
+  studio.environment_file  a JSON file that puts a door (a server hooks module) in front of Studio; a file that fails
+                         its checks keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
   recovery.*             auto_drive_provider_prompts, provider_auth_env_allowlist
   agents.*               advisor_session, operator_session
   feed.subscriptions.*   action_required, approvals, shipped, progress, audit_log
@@ -174,6 +180,15 @@ Keys:
   retention.closed_metadata_days  delete closed queue rows N days after they closed, keeping only their ids so a retry
                          can't recreate them. 0 keeps them (default). Both read at the next sweep; "rig queue erase
                          --routine --apply" runs them now
+  retention.send_log_text_days  remove a completed sent message's text N days after it was sent; who sent it, to whom,
+                         when and the outcome stay. 90 by default; 0 keeps the text. Nothing is removed in the first
+                         14 days after an install gets this setting. Held, pending and in-flight messages, queue
+                         notifications and native-route requests keep their text. To keep messages first, on each
+                         machine (each keeps its own send log): "rig queue outbox-list <seat> --limit -1 --json >
+                         <file>.json", or once for each rig "rig queue outbox-list --rig <rig> --limit -1 --json >
+                         <file>.json" for its sent and received; then check the file's count and that the bodies
+                         aren't empty. An older rig refuses this key; upgrade steps are in
+                         docs/reference/queue-erasure.md. Read at the next sweep
   retention.erasure_ledger  an absolute file where queue erasure appends each erased id and its action, one JSON
                          line each, before it commits them; keep it outside backups and replay it with "rig queue
                          erase --ids <file> --apply" after a restore. Empty keeps no ledger (default)
@@ -191,7 +206,8 @@ Keys:
                          If the scoped boundary is unavailable, launch continues with its previous environment and a diagnostic.
   terminal.fixed_geometry  use 90x27 web geometry while subscribed (default off; other viewers share the pinned size)
   terminal.status_bar    show the inner tmux status bar on launch (default off)
-  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required)
+  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required). Unset, a new home
+                         whose first kernel boot finds another home's seats on that server isolates itself
   terminal.history_limit rows of tmux scrollback per pane in the ~/.tmux.conf block rig setup writes (2000-1000000; default 10000).
                          To keep more: rig config set terminal.history_limit 50000, then rig setup. A running tmux server keeps
                          its old limit until it restarts or you run tmux source-file ~/.tmux.conf; before tmux 3.7 that changes new panes only
@@ -304,7 +320,8 @@ Precedence: CLI flag > environment variable > config file > default`)
             ? `note: this saved '${key}' in ${store.configPath}; '${key}' is read at daemon boot, so the daemon at ${target} (OPENRIG_URL) uses it after its next restart only if that is the config.json it reads and its own environment doesn't set it; for a daemon on another machine, set it there and restart it there.`
             : resolved.source === "env"
               ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
-              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`);
+              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`
+                + (STARTUP_RECORDED_KEYS.has(key) ? ` If OpenRig starts at login (rig daemon startup on), run rig daemon startup on instead: its unit or agent records '${key}', and a restart through it keeps the recorded value.` : ""));
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");
         }
         if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {

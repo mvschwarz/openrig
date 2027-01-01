@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -24,6 +24,7 @@ import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDra
 import { readSendOutcome } from "../src/domain/connection-contract.js";
 import { SeatDeliveryGuard, resolveGuardTarget, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { stepWallClock } from "./helpers/wall-step.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
@@ -623,6 +624,7 @@ describe("SessionTransport", () => {
     sleep?: (ms: number) => Promise<void>;
     waitForIdlePollMs?: number;
     now?: () => Date;
+    monotonicNow?: () => number;
     eventBus?: EventBus;
     runtimeAdapters?: Record<string, TransportReadinessChecker>;
     deliverOverDraft?: () => boolean;
@@ -1418,6 +1420,79 @@ describe("SessionTransport", () => {
       outcome: verified ? "delivered" : "rendered-unconfirmed" });
   });
 
+  // Codex draws a sent message as Markdown: the envelope's `---` rows make its header a heading (`› ## From: …`), and the
+  // body loses or redraws its markers. Frames of Codex 0.177.3 and 0.179.0 on native Windows.
+  describe("Codex's drawn envelope", () => {
+    const read = (name: string) => readFileSync(new URL(`./fixtures/input-box/${name}.txt`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    const verify = async (message: string, before: string, after: string, runtime: "codex" | "claude-code" = "codex", eventBus?: EventBus) => {
+      seedCanonicalRig(runtime);
+      let pasted = false, submitted = false;
+      const rule = "─".repeat(50);
+      const staged = [rule, "› " + message.replaceAll("\n", "\n  "), rule, "  GPT-6.3-Astra low · ~/project"].join("\n");
+      const tmux = mockTmux({ sendText: async () => { pasted = true; return { ok: true }; }, sendKeys: async () => { submitted = true; return { ok: true }; },
+        capturePaneContent: async () => submitted ? after : pasted ? staged : before });
+      return createTransport(tmux, { eventBus, sleep: async () => undefined }).send("dev-impl@my-rig", message, { verify: true });
+    };
+    const plain = [read("texts/sent-envelope"), read("codex-0.177.3/sent-envelope-before.J"), read("codex-0.177.3/sent-envelope-0.5s.J")] as const;
+    const markdown = [read("texts/sent-markdown"), read("codex-0.179.0/sent-markdown-before.J"), read("codex-0.179.0/sent-markdown-0.5s.J")] as const;
+    const example = markdown[0].replace("```ts", "````md\n```ts").replace("```\n>", "```\n````\n>");
+    const drawnExample = markdown[2].replace("  const a = 1 * 2;", "  ```ts\n  const a = 1 * 2;\n  ```");
+    // Edits: indented rows under the drawn message. Codex's turn row as the 0.171.0 capture draws it, and the footer
+    // left under an old copy when a redraw hides the box.
+    const workedUnder = plain[2].replace(/^( {2}↩ Reply.*)$/m, "$1\n\n  Worked for <1s • 05:42");
+    const footerUnder = plain[2].split("\n").filter(row => !/^(?:• Working|─|› Ask Codex)/.test(row)).join("\n");
+
+    it.each([["a plain body (0.177.3)", plain], ["a Markdown body (0.179.0)", markdown],
+      ["a nested code example", [example, markdown[1], drawnExample] as const],
+      ["an indented row under it", [plain[0], plain[1], workedUnder] as const]])("confirms a sent envelope with %s", async (_what, [message, before, after]) => {
+      expect(await verify(message, before, after)).toMatchObject({ ok: true, verified: true, outcome: "delivered" });
+    });
+    it.each([["another body", plain[0].replace("the word OK", "the word NO"), plain[1], plain[2]],
+      ["another sender", plain[0].replaceAll("orch-lead@", "orch-peer@"), plain[1], plain[2]],
+      ["a frame it was already in", plain[0], plain[2], plain[2]],
+      // More blank rows under the same copy after Enter.
+      ["a copy already on screen whose working row then clears", plain[0], plain[2], plain[2].replace(/^• Working.*$/m, "")],
+      ["a drawn message without its last row", plain[0], plain[1], plain[2].replace(/^  ↩ Reply.*\n/m, "")],
+      // With no composer drawn under it, the message may still be the input, as on a Claude seat.
+      ["a drawn message with no composer under it", plain[0], plain[1], plain[2].split("─")[0]!],
+      ["old history after a composer redraw", plain[0], plain[2].split("─")[0]!, plain[2]],
+      ["an old copy over the footer of a hidden box", plain[0], footerUnder, plain[2]],
+      ["history without a baseline", plain[0], "", plain[2]],
+      ["an indented prompt in a reply", plain[0], plain[1], plain[2].replace("› ## From", "• It said:\n\n  › ## From").replace(/^  (To:|Sent:|##|↩)/gm, "    $1")],
+      ["a Claude prompt in a Codex reply", plain[0], plain[1], plain[2].replace("› ## From", "• It said:\n\n❯ ## From")],
+      ["regrouped digits", plain[0].replace("the word OK", "set 1 234"), plain[1], plain[2].replace("the word OK", "set 12 34")],
+      ["a missing literal fence", example, markdown[1], markdown[2]],
+      ["an answer that quotes it", plain[0], plain[1], plain[2].replace("› ## From", "• It said:\n\n  ## From").replace(/^• Working.*$/m, "")],
+    ])("doesn't confirm %s", async (_what, message, before, after) => {
+      expect(await verify(message, before, after)).toMatchObject({ ok: true, verified: false, outcome: "rendered-unconfirmed" });
+    });
+    it.each([["plain", plain], ["Markdown", markdown]])("confirms the %s envelope with the event bus and no hook", async (_what, [message, before, after]) => {
+      expect(await verify(message, before, after, "codex", new EventBus(db))).toMatchObject({ ok: true, verified: true, outcome: "delivered" });
+    });
+    it.each([
+      ["fenced markers", "```\n## title\n> quote\n———\n```", "## title\n  > quote\n  ———", true],
+      ["an inline glob", "Run `git add *.*`", "Run git add *.*", true],
+      ["a different command", "Run `git add *.*`", "Run git add .", false],
+      ["bold text with code in it", "**Run `git add *.*` now**", "Run git add *.* now", true],
+      ["leading triple backticks", "```code``` text", "code text", true],
+      ["a literal backtick run", "Close the ``` fence.", "Close the ``` fence.", true],
+      ["a backtick run in bold code", "**Use ` ``` ` here**", "Use ``` here", true],
+    ])("compares %s in a drawn body", async (_what, sent, drawn, verified) => {
+      const message = markdown[0].replace("# First heading", sent);
+      const after = markdown[2].replace("# First heading", drawn);
+      expect(await verify(message, markdown[1], after)).toMatchObject({ ok: true, verified });
+    });
+    it("reads a drawn header only on a Codex seat", async () => {
+      expect(await verify(...plain, "claude-code")).toMatchObject({ ok: true, verified: false });
+      // Such a header in a Claude transcript starts no message, so what follows reads as it did.
+      const after = "❯ ## From: someone\n  To: someone else\n  quoted\n⏺ Agent reply\n" + plain[0] + "\n❯ ";
+      sessionRegistry.updateStatus(sessionRegistry.registerSession(rigRepo.addNode(rigRepo.createRig("other").id, "worker", { role: "worker", runtime: "claude-code" }).id, "worker@other").id, "running");
+      let submitted = false;
+      const tmux = mockTmux({ sendKeys: async () => { submitted = true; return { ok: true }; }, capturePaneContent: async () => submitted ? after : "❯ " });
+      expect(await createTransport(tmux, { sleep: async () => undefined }).send("worker@other", plain[0], { verify: true })).toMatchObject({ ok: true, verified: true });
+    });
+  });
+
   it("unknown-runtime verification keeps existing boundaries", async () => {
     const { node } = seedCanonicalRig();
     db.prepare("UPDATE nodes SET runtime = NULL WHERE id = ?").run(node.id);
@@ -1534,6 +1609,15 @@ describe("SessionTransport", () => {
     const result = await transport.send("dev-impl@my-rig", "hello");
     expect(result.ok).toBe(true);
     expect(result.outcome).toBeUndefined();
+  });
+
+  // The adapter's note on a text it delivered (psmux: a Windows Codex pane whose reader it couldn't confirm) reaches the
+  // sender with the result. Red when a delivered text's warnings are dropped.
+  it("passes the adapter's warning on a delivered text to the sender", async () => {
+    seedCanonicalRig("codex");
+    const transport = createTransport(mockTmux({ sendText: async () => ({ ok: true, warnings: ["reader not confirmed"] }) }));
+    const result = await transport.send("dev-impl@my-rig", "hello");
+    expect(result).toMatchObject({ ok: true, warning: expect.stringContaining("reader not confirmed") });
   });
 
   // Test 7: send with mid-work detected → DELIVER WITH ADVISORY (OPR.0.4.3.28 fast-follow —
@@ -1684,7 +1768,7 @@ describe("SessionTransport", () => {
         sendText: sendTextSpy,
       });
       const sleep = vi.fn(async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); });
-      const transport = createTransport(tmux, { sleep, waitForIdlePollMs: 1 });
+      const transport = createTransport(tmux, { sleep, waitForIdlePollMs: 1, monotonicNow: () => Date.now() });
 
       const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 1 });
 
@@ -1727,7 +1811,7 @@ describe("SessionTransport", () => {
         sendText: sendTextSpy,
       });
       const sleep = vi.fn(async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); });
-      const transport = createTransport(tmux, { sleep, waitForIdlePollMs: 1 });
+      const transport = createTransport(tmux, { sleep, waitForIdlePollMs: 1, monotonicNow: () => Date.now() });
 
       const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 1 });
 
@@ -1775,13 +1859,14 @@ describe("SessionTransport", () => {
   });
 
   // D2: an UNKNOWN observation is retried within the caller's ONE deadline and never
-  // authorizes the send. The wait loop reads Date.now(); a stepped clock makes the
-  // deadline and the attempt count exact.
+  // authorizes the send. The wait loop reads performance.now(); a stepped clock
+  // makes the deadline and the attempt count exact. Date.now() steps with it.
   function steppedClock() {
     let t = 1_000_000;
-    const spy = vi.spyOn(Date, "now").mockImplementation(() => t);
+    const spies = [vi.spyOn(Date, "now"), vi.spyOn(performance, "now")];
+    for (const spy of spies) spy.mockImplementation(() => t);
     const slept: number[] = [];
-    return { sleep: async (ms: number) => { slept.push(ms); t += ms; }, slept, restore: () => spy.mockRestore() };
+    return { sleep: async (ms: number) => { slept.push(ms); t += ms; }, slept, restore: () => spies.forEach((spy) => spy.mockRestore()) };
   }
   const IDLE_PANE = "› Use /skills to list available skills\n\n  gpt-5.5 high · Context [████ ] · ~/code/projects/openrig";
   const BUSY_PANE = "Working on task...\n⠋ Processing files\nesc to interrupt";
@@ -1931,7 +2016,7 @@ describe("SessionTransport", () => {
         sendText: sendTextSpy, sendKeys: sendKeysSpy,
         capturePaneContent: async () => { captures++; throw new Error("capture failed"); },
       });
-      const transport = createTransport(tmux, { waitForIdlePollMs: 10 });
+      const transport = createTransport(tmux, { waitForIdlePollMs: 10, monotonicNow: () => Date.now() });
       let result: Awaited<ReturnType<typeof transport.send>> | undefined;
       const pending = transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 60 }).then((r) => { result = r; });
 
@@ -1991,7 +2076,7 @@ describe("SessionTransport", () => {
           return step;
         },
       });
-      const transport = createTransport(tmux, { waitForIdlePollMs: 10, sleep: async (ms) => { t += oversleep || ms; } });
+      const transport = createTransport(tmux, { waitForIdlePollMs: 10, monotonicNow: () => t, sleep: async (ms) => { t += oversleep || ms; } });
       const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 50 });
       expect(result).toMatchObject({ ok: false, sent: false, reason: "target_activity_unknown", activity: { state: "unknown" } });
       expect(result.waitedMs).toBeLessThanOrEqual(50);
@@ -2157,7 +2242,7 @@ describe("SessionTransport", () => {
     const transport = createTransport(mockTmux({ sendText }), { agentActivityStore, now: () => now });
     const result = await transport.send("dev-impl@my-rig", "follow-on work");
     expect(result.ok).toBe(true);
-    expect(result.warning).toContain("producer-link: a recent activity hook exists");
+    expect(result.warning).toContain("producer-link: hook received — the latest activity hook reports state unknown for an event 1s ago");
     expect(sendText).toHaveBeenCalledOnce();
   });
 
@@ -2236,7 +2321,8 @@ describe("SessionTransport", () => {
 
     expect(result.ok).toBe(true);
     expect(result.warning).toContain("target pane appears mid-task");
-    expect(capture).toHaveBeenCalledTimes(1);
+    // The readiness check's read, then one more just before the Enter: a seat mid-turn can show a dialog meanwhile.
+    expect(capture).toHaveBeenCalledTimes(2);
     expect(sendTextSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -2305,6 +2391,7 @@ describe("SessionTransport", () => {
         agentActivityStore,
         sleep,
         waitForIdlePollMs: 1,
+        monotonicNow: () => Date.now(),
       });
 
       const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 1 });
@@ -3254,7 +3341,8 @@ describe("SessionTransport", () => {
     await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "status", { envelopeSender: "r00-legacy-worker-a", stampISO: "2026-08-06T17:42:09Z" });
 
     expect(sent.map((text) => text.split("\n").at(-1))).toEqual([
-      "↩ No reply by rig send: planner@global has no session.",
+      // rig send's path doesn't read the person registry, so the note only points to it.
+      `↩ No reply by rig send: ${["planner", "global"].join("@")} has no session. If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`,
       '↩ Reply: rig send r00-legacy-worker-a "..."',
     ]);
   });
@@ -3415,6 +3503,26 @@ describe("SessionTransport", () => {
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("guard_unavailable");
     expect(sendTextSpy).not.toHaveBeenCalled();
+  });
+
+  it("a wall clock that steps forward during the idle wait doesn't end it early", async () => {
+    seedCanonicalRig();
+    const wall = stepWallClock();
+    try {
+      let reads = 0;
+      const sendTextSpy = vi.fn(async () => ({ ok: true as const }));
+      const localTmux = mockTmux({
+        capturePaneContent: async () => {
+          if (++reads === 1) wall.step();
+          return reads > 3 ? IDLE_PANE : BUSY_PANE;
+        },
+        sendText: sendTextSpy,
+      });
+      attachGuard(localTmux);
+      const result = await createTransport(localTmux, { waitForIdlePollMs: 50 }).send("dev-impl@my-rig", "hello", { waitForIdleMs: 1_500 });
+      expect(result).toMatchObject({ ok: true, sent: true, activity: { state: "idle" } });
+      expect(sendTextSpy).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("#1084: idle at a dead budget still sends via one unraced observation", async () => {

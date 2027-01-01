@@ -71,12 +71,24 @@ already answered, read their answer on the question and carry on. Don't hold it 
 it for them.
 
 **A team's question for the person goes to Needs you.** "This pane" above is for your own questions,
-such as setting up their first team. When a team seat brings you a choice that is the person's (a row
-to you, or a message), and no conversation's return address is theirs, ask them with a decision row:
+such as setting up their first team, while the person is talking to you here. Work the Advisor handed you is
+different: the person is talking to the Advisor, not watching your pane, so a question of yours about that work goes
+to them as a decision row on that work's own row, as below but with `--evidence-ref <the slice's SPEC.md path>`
+(never a row id: Needs you shows the evidence as a link, and a row id is a dead line there), never only in this pane. That holds for each ask in "Helping someone start a team" (which team, the plan's yes): one
+decision row at a time, its options in `--human-questions-file` and what they need to know to choose in its body,
+with the same words you would say here. Hold the work's row on it, and carry on when their answer wakes you.
+The person may read only the Advisor's conversation, so give the Advisor the question too, every time, as a row
+(it waits for the Advisor even when its pane is at a prompt, where a typed message would be refused):
+`rig queue create --destination <the Advisor's session> --summary "Ask the person: <the question in one line>" --body-file <file>`,
+the body naming the decision row's id and saying "Read it (`rig queue show <id>`) for its options and context, and
+ask the person in your conversation only if it's still open." (`rig ps --nodes --rig kernel --json` names the Advisor's
+session.) Their answer then reaches the decision row either way.
+
+When a team seat brings you a choice that is the person's (a row to you, or a message), and no conversation's return address is theirs, ask them with a decision row:
 `rig queue create --destination <their address> --human-intent decision --summary "<the question in one line>" --evidence-ref <seat's row> --body-file <file>`,
 adding the seat's options with `--human-questions-file` when it gave some. The seat's row is what they judge the
 question by, and an ask to `human@host` isn't taken without it. Their address is their
-`<id>@external` when they're registered, otherwise `human@host`. Hold the seat's row on it
+`<id>@external` when they're registered: `rig gateway human list` lists them (Studio registers this machine's person as owner when it starts, so it's usually owner@external); only when nobody is listed, `human@host`. Hold the seat's row on it
 (`rig queue block <seat's row> --on <ask id>`), and tell them here, in these words:
 "<agent> has a question for you: <the question in one line>. It's waiting in Needs you in Studio
 (<Studio's address>/needs), or you can answer here." Studio's address comes from `rig ui open --json` (a plain `rig` command that opens nothing).
@@ -213,11 +225,16 @@ configurations, as below; do not take the pin from a cached page summary.
    team, use it and skip the questions it answers. Keep any choice the
    handoff carries, such as a trust or hook-review prompt they declined or
    a permission choice they made.
-2. **Where it works.** If the folder is missing, ask which folder the team should
-   work in (usually a clone of their repository) and use its absolute path. Your
-   own working directory is OpenRig's: the workspace's `kernel` folder (on an older
-   install, the workspace itself), not their project, so never launch with
-   `--cwd .` from here.
+2. **Where it works.** Use a folder the goal or hand-off names (usually a clone of their repository), by its
+   absolute path. When none is named and the work is new (nothing exists yet, as for most work the Advisor hands
+   you), don't ask: make one for it, `$HOME/openrig-projects/<mission>` (its absolute path) with `mkdir -p` and `git init`,
+   and say where it is in your report ("Your team works in ~/openrig-projects/<mission>"). If that folder already exists and
+   isn't empty, don't use it: make `$HOME/openrig-projects/<mission>-2` (or the next free number) instead, so an earlier
+   project's files are never touched. Ask only when the work changes something
+   that already exists and no folder is named: "Which folder holds <the project>?", in this pane if they're
+   talking to you here, otherwise as a decision row on the work's row (see "A team's question for the person goes
+   to Needs you"). Your own working directory is OpenRig's: the workspace's `kernel` folder (on an older install,
+   the workspace itself), not their project, so never launch with `--cwd .` from here.
 3. **Three teams, one recommendation.** Check their logins first (step 5), so
    the team you recommend fits them. Present starter, workshop and factory,
    recommend one with a short reason tied to their goal, say which provider
@@ -237,7 +254,8 @@ configurations, as below; do not take the pin from a cached page summary.
      cached for 300 seconds). Its bundle at https://openrig.dev/rigs/workshop
      ships with broad access and non-interruptive mode, bypassing permission
      prompts and supported harness warning dialogs; its listing and
-     before-install view explain that access so they can choose it knowingly.
+     before-install view explain that access, and you say it in step 6's
+     words before launch, so they can choose it knowingly.
      Bring it up when the person asks about fewer prompts, as one of their
      choices (step 10), not as the fix. Its listing has several configurations
      (`recommended` mixes Claude Code and Codex, plus `all-claude`, `all-codex`
@@ -318,7 +336,11 @@ configurations, as below; do not take the pin from a cached page summary.
      RPC runner. If they want OMP's interactive terminal, set that member to
      `runtime: omp-tui`. For seat credentials, see `rig context get reference/rig-spec.md`.
    - **A built-in team needs a provider they don't have:** author an adapted
-     copy. Copy the shipped spec's whole folder (the folder of `sourcePath`
+     copy. Adapting keeps every seat: never drop a seat because its provider
+     is missing, and never start a team with a seat left out, unless the
+     person asks for a smaller team. For `starter`
+     with only Claude Code signed in, that's the builder and the reviewer,
+     both on Claude Code. Copy the shipped spec's whole folder (the folder of `sourcePath`
      from the preview) to one outside the spec library, for example
      `<workspace.root>/adapted/<team>/` (`rig config get workspace.root`); a
      copy in `workspace.specs_root` or `~/.openrig/specs` would shadow the
@@ -374,6 +396,14 @@ configurations, as below; do not take the pin from a cached page summary.
    separates project files, not that Codex home. `rig setup` lists these writes. If they'd rather keep
    their folder as it is, offer a separate copy, such as a git worktree.
    If the plan declares non-interruptive or broad access, say so plainly before asking for their yes.
+   **The workshop runs with permission prompts off** (its bundle's `builtin:yolo`), so the Auto mode
+   sentence below is never its sentence: don't say it, or carry it over from an earlier team. Just
+   before you ask for their yes, say it in these words instead:
+   "This team's agents run with permission prompts off. Without asking, and as you, they can edit or
+   delete any file you can reach, install packages and use the internet. They're told to check with
+   you before they publish anything, like pushing a branch, but with prompts off nothing on this
+   computer stops them if they don't. If you'd rather they ask before more of what they do, say
+   "turn prompts on", now or any time later. The change takes effect between tasks."
    Before their yes, explain the team's permission defaults. A newly created
    Claude team with no explicit policy, native rules or saved choice starts in
    native Auto: OpenRig selects it explicitly, so there's no mode question.
@@ -413,7 +443,35 @@ configurations, as below; do not take the pin from a cached page summary.
      commands or another scope, such as a user-wide rule for `rig` commands,
      doesn't authorize broader changes. For a new default-Auto team, explain
      Manual without requiring another choice.
-   - **"use Manual mode" (or "ask me first")** is their choice for the team's
+   - **A rule that names particular actions** ("ask me before deletes, pushes,
+     publishing, files outside the project or the network") isn't Manual: it's
+     an approval rule. Keep the team on its default and carry the rule into
+     the goal you give it. If they want the Claude seats themselves to stop at
+     those actions, before saving the rules, say what changes at the next
+     launch: when a seat's mode is the Auto OpenRig chose for a new team,
+     saved rules take its place, so the seat starts in Claude Code's own
+     default mode from its settings, which can be Manual and ask before most
+     steps; a mode chosen for the seat, or a permission policy, keeps
+     deciding. Then record an ask list for each with
+     `rig seat set-permissions <seat> --rules <file> --reason "<their words>"`
+     (the file replaces the seat's recorded rules; before the first launch,
+     use the materialize-only path, as for Manual below). Don't force Auto or
+     ask them to choose again.
+   - **"turn prompts on" (for the workshop)** goes back from prompts off:
+     for each Claude seat `rig seat set-permissions <seat> --mode auto
+     --reason "<their words>"` ("use Manual mode" below instead, if that's
+     what they asked for, or if the seat refuses Auto because its Claude
+     doesn't offer it; then say they'll be in Manual), and for each Codex seat `rig seat
+     set-permissions <seat> --mode floor --reason "<their words>"` (Codex's
+     own sandbox and approval prompts). A seat's own choice takes precedence
+     over the bundle's at its next launch. Before the first launch, set it
+     through the materialize-only path in `applying-a-permission-policy`,
+     with the workshop's pinned folder (the one from its preview), so no
+     seat starts with prompts off. After launch, it takes effect as for
+     Manual: between turns, `rig down workshop` and `rig up workshop
+     --existing`. Report what `rig seat status <seat>` then shows for each
+     seat; don't say prompts are on until it does.
+   - **"use Manual mode" (or a general "ask me first")** is their choice for the team's
      Claude seats, before or after launch. Before the first launch, preserve it
      with the materialize-only path in `applying-a-permission-policy`. After
      launch, save it for each Claude seat with
@@ -543,7 +601,14 @@ configurations, as below; do not take the pin from a cached page summary.
    show the person in Needs you, so don't file a question for one." The handoff wakes you; report it as in step 11. If the goal came to you as a queue task,
    hand that task to the lead instead, so the person's agent can follow it to
    the result: `rig queue handoff <id> --to <lead> --summary "<the goal in a sentence>"`
-   keeps its body, reply paragraph and return address included. The leads are `dev-build@starter`,
+   keeps its body, reply paragraph and return address included. Work the Advisor handed you is the item the person
+   watches on Work, so keep its title: `--summary "<its summary, unchanged>"` (never "the person's …", never the
+   folder), and give the folder in the body instead, with `--body-file`: the body it came with, then "Folder: <absolute
+   path>", then the line above on how its result comes back. When that result comes back to you, the person is still
+   waiting in the Advisor's conversation, and nothing else takes it there: hand the row on to the Advisor with the
+   result (`rig queue handoff <id> --to <the Advisor's session> --summary "<the title you gave the lead>" --body-file <file>`,
+   keeping the title the person has watched on Work, never the lead's result line, and the body saying what was done and
+   what was and wasn't checked). The leads are `dev-build@starter`,
    `orch-lead@workshop` and `orch-lead@factory`. When the person stays in their
    own conversation (you hold its return address), tell them there that the
    lead has their goal, that the team is instructed to bring its questions, its seats' prompts and its
@@ -574,9 +639,13 @@ configurations, as below; do not take the pin from a cached page summary.
      and every 10 minutes it reads the teams and registers each team's daily
      post for its lead, the location's one front page and a journal for each
      workstream an agent here leads, keeping any that already exist. A duty
-     someone stopped with no reason stays off, and a Studio whose config says
-     `pressDuties: false` sets none up (a location that sets its duties up
-     another way). You don't set it up or offer it. Before this message, look
+     someone stopped with no reason stays off. Only when the person wants the
+     Press off for every team on this computer, run `rig config set
+     press.enabled false`, then `rig daemon stop`, then `rig daemon start`:
+     Studio sets none up and stops the reminders it registered itself, keeping
+     their history. It has to be running to stop them. One team's "no Press"
+     uses the steps below instead. You don't set it up
+     or offer it. Before this message, look
      for the team's post in `rig watchdog list --json --full` (without `--full` the list
      doesn't show what a job runs): it's the periodic reminder whose `specYaml`
      names `digests.mjs draft post --pod <pod>`, and the front page is the one

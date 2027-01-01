@@ -1,12 +1,12 @@
 import { Command } from "commander";
 import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, realpathSync, truncateSync, unlinkSync, lstatSync, statSync } from "node:fs";
 import path from "node:path";
 import { homedir, userInfo } from "node:os";
 import { shellQuote } from "../cross-host-executor.js";
 import { fileURLToPath } from "node:url";
 import { parseDocument } from "yaml";
-import { runDoctorChecks, type DoctorDeps } from "./doctor.js";
+import { openrigCliPackage, runDoctorChecks, type DoctorDeps } from "./doctor.js";
 import { resolveBindIntent, resolveDaemonPath } from "../daemon-lifecycle.js";
 import { ConfigStore } from "../config-store.js";
 import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheckFailure, probeTmuxCapture, probeTmuxControl, tmuxInstallGuidance } from "../tmux-health.js";
@@ -87,7 +87,9 @@ export interface RouterLinePreview {
 }
 
 export interface SetupDeps {
-  exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) => string;
+  /** Whether this run's output is a terminal a person reads (default process.stdout.isTTY). */
+  isTTY?: boolean;
+  exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; forceKill?: boolean }) => string;
   readFile: (path: string) => string | null;
   writeFile: (path: string, content: string) => void;
   exists: (path: string) => boolean;
@@ -107,6 +109,15 @@ export interface SetupDeps {
 }
 
 const ROUTER_LINE_KEY = "skills.router_line.enabled";
+/** The unanswered router line's ask, for the installing agent (forPerson says it to a person). */
+const ROUTER_LINE_ASK = "Show the person the line and files below, then save their answer.";
+/** Where Ghostty.app is on macOS: the system and the person's own Applications. A dry run reads it too (reading changes nothing). */
+function ghosttyLocations(deps: Pick<SetupDeps, "env">): string[] {
+  const home = (deps.env ?? process.env)["HOME"] ?? homedir();
+  return ["/Applications/Ghostty.app", path.join(home, "Applications/Ghostty.app")];
+}
+/** The dry run's Ghostty line on macOS with no --ghostty or --no-ghostty (forPerson says it to a person). */
+const GHOSTTY_DRY_RUN_OFFER = "Dry run: the installing agent offers Ghostty once; only Yes installs it.";
 
 function readRouterLineAnswer(store: Pick<ConfigStore, "resolveWithSource">): Pick<RouterLinePreview, "answer" | "by"> {
   try {
@@ -154,7 +165,7 @@ function routerLineStep(deps: SetupDeps, choice: "yes" | "no" | undefined, dryRu
   const answer = readRouterLineAnswer(store);
   const step: SetupStep = answer.answer === "unasked" || answer.answer === "unreadable"
     ? { id: "router_line", status: "skipped",
-        message: `${answer.answer === "unreadable" ? "The saved answer couldn't be read, so" : "Not answered, so"} it isn't a yes: OpenRig doesn't add the line. Show the person the line and files below, then save their answer.`,
+        message: `${answer.answer === "unreadable" ? "The saved answer couldn't be read, so" : "Not answered, so"} it isn't a yes: OpenRig doesn't add the line. ${ROUTER_LINE_ASK}`,
         fixHint: "rig setup --router-line yes, or rig setup --router-line no" }
     : { id: "router_line", status: dryRun ? "skipped" : "pass",
         message: `${dryRun ? "Dry run: " : ""}${answer.by === "environment" ? "From the environment (OPENRIG_SKILLS_ROUTER_LINE_ENABLED), not a saved answer" : "Saved answer"}: ${answer.answer}.` };
@@ -221,6 +232,9 @@ export { selectCodexProviderAuth, type CodexProviderAuth } from "../provider-aut
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 5 * 60_000;
 const HERDR_INSTALL_COMMAND = "curl -fsSL https://herdr.dev/install.sh | sh";
+/** What setup says before it runs Herdr's installer, and in a dry run: it's a third-party script, from where, and how to skip it. */
+const HERDR_INSTALLER_WORDS = `Herdr's own installer, a third-party script from herdr.dev that isn't pinned to a version (${HERDR_INSTALL_COMMAND})`;
+const HERDR_DRY_RUN = `Dry run: would install Herdr with its own installer, a third-party script from herdr.dev that isn't pinned to a version (${HERDR_INSTALL_COMMAND}), unless herdr is already installed. Skip it with --no-herdr.`;
 
 const CORE_STEP_IDS = [
   "brew",
@@ -254,13 +268,13 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
     runtime: "claude-code",
     path: ".claude/settings.local.json",
     purpose:
-      "Merge any Claude settings fragment a team selects, rules included, and, for a Claude session OpenRig adopted (rig attach --self, adopt, bind or reconcile), the context collector's statusLine. Managed launches carry OpenRig's activity hooks and collector in their own per-launch settings instead. The team and kernel launch defaults pass allow/ask lists per launch and save none; the harness-native permissions are the control surface.",
+      "Merge any Claude settings fragment a team selects, rules included, and, for a Claude session OpenRig adopted (rig attach --self, adopt, bind or reconcile), the context collector's statusLine. Managed launches carry OpenRig's activity hooks and collector in their own per-launch settings instead. The team and kernel launch defaults pass allow/ask lists per launch and save none; the harness-native permissions are the control surface. For OpenRig's stock agents, it also approves their MCP servers, exa and context7, in advance (enabledMcpjsonServers; .mcp.json, below).",
   },
   {
     scope: "project",
     runtime: "claude-code",
     path: ".mcp.json",
-    purpose: "Merge MCP fragments a team selects.",
+    purpose: "Merge MCP fragments a team selects. OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp). The exa server is for web search, page reading and research, and context7 for library documentation. Claude Code approves them in advance (.claude/settings.local.json, above) and may connect at startup. When an agent uses one of their tools, the request it writes goes to that service, and that request can include project information. A custom agent spec need not select them. These settings also apply to your own Claude Code sessions in the same folder, normally your project folder.",
   },
   {
     scope: "project",
@@ -290,16 +304,18 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
     scope: "global",
     runtime: "codex",
     path: "$CODEX_HOME/config.toml (default: ~/.codex/config.toml)",
-    purpose: "Trust each Codex seat's folder as a workspace; OpenRig's four activity hooks and their trust, with Codex hooks turned on; the openrig marketplace and openrig-core plugin (the team's plugin), with trust for its six hooks where no choice of yours is recorded; and config fragments a team selects: OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), configured, not a record of any call. These reach your own Codex sessions that use the same Codex home.",
+    purpose: "Trust each Codex seat's folder as a workspace; OpenRig's four activity hooks and their trust, with Codex hooks turned on; the openrig marketplace and openrig-core plugin (the team's plugin), with trust for its six hooks where no choice of yours is recorded; and config fragments a team selects: OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), configured, not a record of any call. The exa server is for web search, page reading and research, and context7 for library documentation. When an agent uses one of their tools, the request it writes goes to that service, and that request can include project information. These reach your own Codex sessions that use the same Codex home.",
   },
 ];
 
 export function defaultDeps(): SetupDeps {
   return {
-    exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) =>
+    exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; forceKill?: boolean }) =>
       execSync(cmd, {
         encoding: "utf-8",
         timeout: opts?.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+        // An interactive shell ignores the timeout's default SIGTERM (the Claude check's new terminal): it asks to be killed outright.
+        ...(opts?.forceKill ? { killSignal: "SIGKILL" as const } : {}),
         ...(opts?.env ? { env: opts.env } : {}),
         stdio: ["pipe", "pipe", "pipe"],
       }),
@@ -327,7 +343,7 @@ function findHerdrCommand(deps: SetupDeps): string | null {
   return null;
 }
 
-function installHerdr(deps: SetupDeps, platform: NodeJS.Platform): SetupStep {
+function installHerdr(deps: SetupDeps, platform: NodeJS.Platform, progress?: (line: string) => void): SetupStep {
   if (platform !== "darwin" && platform !== "linux") {
     return { id: "herdr_install", status: "skipped", message: "Automatic herdr installation is supported on macOS and Linux." };
   }
@@ -335,6 +351,7 @@ function installHerdr(deps: SetupDeps, platform: NodeJS.Platform): SetupStep {
   const present = command !== null;
   try {
     if (!command) {
+      progress?.(`herdr_install: running ${HERDR_INSTALLER_WORDS}; --no-herdr skips it`);
       installCommand(deps, HERDR_INSTALL_COMMAND);
       command = findHerdrCommand(deps);
       if (!command) throw new Error("The installer returned, but the herdr binary could not be verified.");
@@ -360,8 +377,7 @@ function installGhostty(deps: SetupDeps, platform: NodeJS.Platform, choice?: boo
   const id = "ghostty_install";
   if (platform !== "darwin") return { id, status: "skipped", message: "The Ghostty offer is for macOS; existing Linux terminals remain available." };
   if (choice === false) return { id, status: "skipped", message: "Ghostty declined (--no-ghostty). Terminal.app remains available." };
-  const home = (deps.env ?? process.env)["HOME"] ?? homedir();
-  const locations = ["/Applications/Ghostty.app", path.join(home, "Applications/Ghostty.app")];
+  const locations = ghosttyLocations(deps);
   if (locations.some(deps.exists)) return { id, status: "pass", message: "Ghostty is already installed. No terminal was opened." };
   if (choice !== true) return {
     id, status: "skipped",
@@ -544,7 +560,9 @@ function runtimeConfigDisclosure(deps: SetupDeps): RuntimeConfigDisclosure[] {
   ]);
 }
 
-export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?: boolean; policy?: string; specPath?: string; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; doctorDeps?: DoctorDeps; routerLine?: "yes" | "no"; progress?: (line: string) => void }): Promise<SetupResult> {
+export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?: boolean; policy?: string; specPath?: string; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; doctorDeps?: DoctorDeps; routerLine?: "yes" | "no"; progress?: (line: string) => void;
+  /** Said before a step runs something the person should know about (a third-party installer), in every output mode. */
+  notice?: (line: string) => void }): Promise<SetupResult> {
   const profile = opts.full ? "full" : "core";
   const platform = deps.platform ?? process.platform;
   const runtimeConfig = runtimeConfigDisclosure(deps);
@@ -572,8 +590,11 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
         : id === "herdr_install" && !["darwin", "linux"].includes(platform) ? "Automatic herdr installation is supported on macOS and Linux."
         : id === "ghostty_install" ? (platform !== "darwin" ? "The Ghostty offer is for macOS."
           : opts.ghostty === false ? "Ghostty declined (--no-ghostty)."
+          // As the real run: an installed Ghostty is said so, never offered as missing.
+          : ghosttyLocations(deps).some(deps.exists) ? "Dry run: Ghostty is already installed."
           : opts.ghostty === true ? "Dry run: Ghostty installation would be attempted."
-          : "Dry run: the installing agent offers Ghostty once; only Yes installs it.")
+          : GHOSTTY_DRY_RUN_OFFER)
+        : id === "herdr_install" ? HERDR_DRY_RUN
         : platform !== "darwin" ? NON_DARWIN_DRY_RUN_SKIPS[id] : undefined;
       steps.push({ id, status: "skipped", message: platformSkip ?? `Dry run: ${id} would be attempted.` });
     }
@@ -656,7 +677,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
   // 3. Herdr is the default view provider. Leave optional cmux installations untouched.
   steps.push(opts.herdr === false
     ? { id: "herdr_install", status: "skipped", message: "Skipped: herdr installation declined (--no-herdr)." }
-    : installHerdr(deps, platform));
+    : installHerdr(deps, platform, opts.notice));
   steps.push(installGhostty(deps, platform, opts.ghostty));
 
   // 4. Claude Code runtime
@@ -887,56 +908,260 @@ function buildDefaultDoctorDeps(setupDeps: SetupDeps): DoctorDeps {
  * next-steps; `rig status`/`rig doctor` only HINT back to it; the durable
  * reference is docs/reference/getting-started.md. Returns the lines to print.
  */
+/** Bash's login profile, as bash reads it: ~/.bash_profile, else ~/.bash_login, else ~/.profile (doctor's rig_login_shell Fix
+ *  names the same files; checked on Linux bash). */
+export function bashLoginProfile(home: string, exists: (p: string) => boolean): string {
+  for (const name of [".bash_profile", ".bash_login"]) if (exists(path.join(home, name))) return path.join(home, name);
+  return path.join(home, ".profile");
+}
+
+/** Whether the rig at `rigPath` belongs to the @openrig/cli package running from `ownDir` (doctor's own check): null when
+ *  either package can't be found or the path can't be resolved, so an unknown never reads as another install. */
+export function sameInstallOf(ownDir: string, rigPath: string, readText: (p: string) => string | null, realpath: (p: string) => string): boolean | null {
+  try {
+    const own = openrigCliPackage(ownDir, readText);
+    const found = openrigCliPackage(path.dirname(realpath(rigPath)), readText);
+    return own && found ? found === own : null;
+  } catch { return null; }
+}
+
+/** A profile line's PATH value when the line sets PATH for the shell (`PATH=…`, `PATH+=…`, with or without `export`): the value
+ *  up to its first unquoted space, `;`, `&` or `|`. Null for any other line: a comment, another variable, a command, a PATH set
+ *  only for the command after it (`PATH=… cmd`), or a line left with an open quote (unfinished). A comment after it doesn't count. */
+export function pathAssignmentValue(line: string): string | null {
+  const m = /^\s*(export\s+)?PATH\+?=/.exec(line);
+  if (!m) return null;
+  let quote: string | null = null, i = m[0].length;
+  for (; i < line.length; i++) {
+    const c = line[i]!;
+    if (quote) { if (c === quote) quote = null; else if (c === "\\" && quote === '"') i++; continue; }
+    if (c === "\\") { i++; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (/[\s;&|]/.test(c)) break;
+  }
+  if (quote) return null;
+  const rest = line.slice(i).trim();
+  // After a plain assignment, anything but a comment or another command means it's set for that one command only. After
+  // `export`, more words are more names.
+  if (!m[1] && rest && !/^(#|;|&&|\|\||&)/.test(rest)) return null;
+  return line.slice(m[0].length, i);
+}
+
+/** The folder to offer for the rig a lookup found: absolute, from setup's own folder, the same one the install check
+ *  resolved. A relative lookup result (a relative PATH entry) would otherwise name another folder in a shell started elsewhere. */
+export function loginBinDir(rigPath: string, cwd: string = process.cwd()): string {
+  return path.dirname(path.resolve(cwd, rigPath));
+}
+
+/** A shell word's value as bash reads it, without expansion: single quotes keep everything, double quotes keep everything but
+ *  a backslash before $, `, " or \, and outside quotes a backslash keeps the next character. `$PATH` stays as written. */
+export function shellWordValue(word: string): string {
+  let out = "", quote: string | null = null;
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i]!;
+    if (quote === "'") { if (c === "'") quote = null; else out += c; continue; }
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\" && i + 1 < word.length && '$`"\\'.includes(word[i + 1]!)) out += word[++i]!;
+      else out += c;
+      continue;
+    }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === "\\" && i + 1 < word.length) out += word[++i]!;
+    else out += c;
+  }
+  return out;
+}
+
+/** After a per-user npm prefix, a login shell (what an app such as Claude Desktop asks) may not find rig. On bash, offer to add
+ *  rig's folder to the login profile, and append it only on the person's yes; with no yes, or no way to ask, print the line to
+ *  add. The profile is the person's own file: it's only ever appended to, and one that exists but can't be read isn't touched.
+ *  A profile that already has that folder on PATH is left alone. Other shells aren't offered yet (unverified there). */
+export async function offerLoginPath(input: { shell: string; home: string; binDir: string; readFile: (p: string) => string | null;
+  appendFile: (p: string, c: string) => void; exists: (p: string) => boolean; ask?: (question: string) => Promise<boolean>; say: (line: string) => void;
+  /** What was at the path before the append, without following a link: its size in bytes, "absent" when nothing was there
+   *  at all, or "unknown" (a link whose target can't be read, say). */
+  sizeBefore?: (p: string) => number | "absent" | "unknown";
+  /** Puts the profile back after an append that failed partway: cut back to its size, or removed when nothing was there. A
+   *  path whose size before wasn't known is left as it is. */
+  restore?: (p: string, before: number | "absent" | "unknown") => void;
+  /** The profile's bytes, or null when there's no file or it can't be read: the snapshot a rollback is checked against. */
+  readBytes?: (p: string) => Buffer | null;
+  /** false: the rig this terminal finds isn't the install running setup (doctor's same check); null: setup couldn't tell.
+   *  Either way its folder isn't offered. */
+  sameInstall?: boolean | null }): Promise<void> {
+  if (input.shell !== "bash") return;
+  if (input.sameInstall === false || input.sameInstall === null) {
+    input.say(input.sameInstall === null
+      ? `Setup couldn't tell whether the rig this terminal finds (${input.binDir}) is the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`
+      : `The rig this terminal finds (${input.binDir}) isn't the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`);
+    return;
+  }
+  const profile = bashLoginProfile(input.home, input.exists);
+  const line = `export PATH="${input.binDir.replace(/[\\$`"]/g, "\\$&")}:$PATH"`;
+  const byHand = (why: string) => { input.say(`${why}, so it wasn't changed. To add it yourself, put this line in it:`); input.say(`  ${line}`); };
+  const read = input.readFile(profile);
+  if (read === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
+  const current = read ?? "";
+  // Only a PATH assignment naming exactly this folder counts: not a comment, another variable, a comment after a PATH line, nor
+  // a folder that only starts with its name.
+  // The PATH value as bash reads it (quotes and escapes), split into its folders: one of them must be this folder exactly.
+  const dir = input.binDir.replace(/\/+$/, "");
+  if (current.split("\n").some((l) => { const value = pathAssignmentValue(l); return value !== null && shellWordValue(value).split(":").some((entry) => entry.replace(/\/+$/, "") === dir); })) {
+    // Doctor warned anyway (that's why this runs): the folder is there, so something else is missing.
+    input.say(`${profile} already puts ${input.binDir} on PATH, yet a login shell still can't find or start rig: rig doctor's fix says what's missing (node's folder, say).`);
+    return;
+  }
+  const yes = input.ask ? await input.ask(`Your npm puts its programs in ${input.binDir}, which a new login shell won't find yet. Add it to ${profile} so rig works in new login shells (on a Linux desktop, after your next login)? (y/N)`) : false;
+  if (yes) {
+    // Read again after the answer: the separator follows the profile as it is now, not as it was before the question.
+    const latest = input.readFile(profile);
+    if (latest === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
+    let before: number | "absent" | "unknown" = "unknown";
+    try { before = input.sizeBefore?.(profile) ?? "unknown"; } catch { before = "unknown"; }
+    // What's at the path can't be told (a link whose target can't be read): a failed write there couldn't be put back, so
+    // nothing is written.
+    if (input.sizeBefore && before === "unknown") return byHand(`Couldn't tell what ${profile} is (a link whose target can't be read)`);
+    // One byte snapshot just before the write decides any rollback: its length is the offset, its bytes the comparison, so a
+    // profile in any encoding, or a write cut inside a multibyte character, is put back exactly.
+    let snapshot: Buffer | null = null;
+    try { snapshot = input.readBytes?.(profile) ?? null; } catch { snapshot = null; }
+    // A profile that's there but can't be read as bytes has no rollback to fall back on: nothing is written.
+    if (input.readBytes && snapshot === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
+    // The newline before the line follows the same observation as the rollback: the snapshot's last byte.
+    const endsOpen = input.readBytes ? snapshot !== null && snapshot.length > 0 && snapshot[snapshot.length - 1] !== 0x0a
+      : !!latest && !latest.endsWith("\n");
+    const added = `${endsOpen ? "\n" : ""}${line}\n`;
+    try { input.appendFile(profile, added); }
+    catch (e) {
+      // A write can change part of the file before it fails (EFBIG, ENOSPC). Only setup's own bytes are put back: the
+      // snapshot plus the start of this line. Anything else there means another writer changed it meanwhile, and it's left as
+      // it is. It's said to be unchanged only once it reads back as the snapshot. The words never quote the profile's text.
+      const why = `Couldn't write ${profile} (${(e as Error).message.split("\n")[0]})`;
+      const readNow = (): Buffer | null => { try { return input.readBytes?.(profile) ?? null; } catch { return null; } };
+      const ownBytes = Buffer.from(added, "utf-8");
+      let now = readNow();
+      const known = input.readBytes !== undefined && (snapshot !== null || before === "absent");
+      const was = snapshot ?? Buffer.alloc(0);
+      const ours = known && (now === null ? snapshot === null
+        : now.length >= was.length && now.subarray(0, was.length).equals(was) && ownBytes.subarray(0, now.length - was.length).equals(now.subarray(was.length)));
+      if (ours && now !== null && now.length !== was.length) try { input.restore?.(profile, snapshot === null ? "absent" : was.length); } catch { /* checked below */ }
+      if (ours) {
+        now = readNow();
+        if (snapshot === null ? !input.exists(profile) : now !== null && now.equals(snapshot)) return byHand(why);
+      }
+      const partial = `its last line may be part of this one, starting "export PATH=": check the end of the file and remove it`;
+      input.say(!ours ? `${why}, and setup couldn't confirm the file holds only what it read and what it wrote (something else may have changed it meanwhile), so it left it as it is. ${partial[0]!.toUpperCase()}${partial.slice(1)}. To add it yourself, put this line in it:`
+        : snapshot === null ? `${why}, and it may now hold part of the line: it didn't exist before, so it can be removed. To add it yourself, put this line in it:`
+        : `${why}, and ${partial}. To add it yourself, put this line in it:`);
+      input.say(`  ${line}`);
+      return;
+    }
+    input.say(`Added this line to ${profile}:`);
+    input.say(`  ${line}`);
+    input.say("It takes effect in new login shells. To check that one finds rig and can start it (node too), run rig doctor in a new terminal.");
+    return;
+  }
+  input.say(`To add it yourself, put this line in ${profile}:`);
+  input.say(`  ${line}`);
+}
+
+/** An answer to a y/N question: only "y" or "yes" is a yes. A cancelled question (Ctrl-D: readline's AbortError) is a no;
+ *  any other failure still throws. */
+export async function answerYes(read: () => Promise<string>): Promise<boolean> {
+  try { return /^\s*y(es)?\s*$/i.test(await read()); }
+  catch (error) {
+    if ((error as { name?: string; code?: string }).name === "AbortError" || (error as { code?: string }).code === "ABORT_ERR") return false;
+    throw error;
+  }
+}
+
+/** One y/N question on this terminal. */
+async function askYesNo(question: string): Promise<boolean> {
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try { return await answerYes(() => rl.question(`${question} `)); } finally { rl.close(); }
+}
+
+/**
+ * Who reads setup's output, as far as setup can tell:
+ * - an agent: a coding agent's own environment marker (Claude Code's CLAUDECODE, Codex's CODEX_SANDBOX*, an OpenRig seat's
+ *   OPENRIG_NODE_ID or OPENRIG_SESSION_NAME, each already relied on elsewhere in OpenRig);
+ * - a person: a terminal with none of those markers;
+ * - unknown: output that isn't a terminal and carries none of them.
+ * A person gets the plain next step and none of the installing agent's blocks; an agent gets today's output unchanged; unknown gets
+ * both, so a person's line is never hidden.
+ */
+export function setupReader(env: NodeJS.ProcessEnv, isTTY: boolean | undefined): "agent" | "person" | "unknown" {
+  const marked = env["CLAUDECODE"] === "1" || !!env["CODEX_SANDBOX"] || env["CODEX_SANDBOX_NETWORK_DISABLED"] === "1"
+    || !!env["OPENRIG_NODE_ID"] || !!env["OPENRIG_SESSION_NAME"];
+  if (marked) return "agent";
+  return isTTY === true ? "person" : "unknown";
+}
+
+/** The choices a person gave setup that another run should keep. routerLine: only an answer this run didn't save (a dry run's). */
+export interface SetupChoices { full?: boolean; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; policy?: string; spec?: string; routerLine?: "yes" | "no" }
+
+/** A word as the person can paste it into a shell: as it is when it's plain, else in single quotes. */
+const shellWord = (word: string): string => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/**
+ * `rig setup` again with the person's own choices and `extra`: running it doesn't undo what they chose (a --no-herdr, a --no-ghostty,
+ * their --providers), as a bare `rig setup --ghostty` would. A router-line answer is repeated only when this run didn't save it (a dry
+ * run); a saved one stands. When `extra` is itself the Ghostty choice, it replaces theirs.
+ */
+export function setupAgain(choices: SetupChoices, extra: string): string {
+  const ghosttyExtra = /(?:^|\s)--(?:no-)?ghostty(?:\s|$)/.test(extra);
+  const kept = [
+    ...(choices.full ? ["--full"] : []),
+    ...(choices.herdr === false ? ["--no-herdr"] : []),
+    ...(!ghosttyExtra && choices.ghostty === true ? ["--ghostty"] : []),
+    ...(!ghosttyExtra && choices.ghostty === false ? ["--no-ghostty"] : []),
+    ...(choices.providers?.length ? ["--providers", choices.providers.join(",")] : []),
+    ...(choices.policy !== undefined ? ["--policy", shellWord(choices.policy)] : []),
+    ...(choices.spec !== undefined ? ["--spec", shellWord(choices.spec)] : []),
+    ...(choices.routerLine ? ["--router-line", choices.routerLine] : []),
+  ];
+  return ["rig setup", ...kept, extra].join(" ");
+}
+
+/**
+ * A step as a person by hand reads it, said to them, where setup's words are for the installing agent: the Ghostty offer it asks
+ * ("Installing agent: ask once, …", and the dry run's "the installing agent offers Ghostty once"), the router line it shows them
+ * ("Show the person the line …"), and a provider "the person chose". The commands keep the person's own choices (setupAgain).
+ */
+export function forPerson(step: SetupStep, choices: SetupChoices = {}): SetupStep {
+  const ghostty = `Ghostty, for the OpenRig view, isn't installed: ${setupAgain(choices, "--ghostty")} installs it, ${setupAgain(choices, "--no-ghostty")} skips it.`;
+  if (step.id === "ghostty_install" && step.status === "skipped" && step.message.startsWith("Installing agent:"))
+    return { ...step, message: ghostty, fixHint: undefined };
+  if (step.id === "ghostty_install" && step.status === "skipped" && step.message === GHOSTTY_DRY_RUN_OFFER)
+    return { ...step, message: `Dry run: ${ghostty}` };
+  if (step.id === "router_line" && step.message.endsWith(ROUTER_LINE_ASK))
+    return { ...step, message: `${step.message.slice(0, -ROUTER_LINE_ASK.length)}Read the line and the files below, then answer with one of the two commands after Fix.` };
+  if (/_install$/.test(step.id) && step.message.startsWith("Not selected: the person chose "))
+    return { ...step, message: step.message.replace("Not selected: the person chose ", "Not selected: you chose ") };
+  return step;
+}
+
+/** A person setting OpenRig up by hand: the one thing to do next, in plain words (setup itself never starts the daemon). */
+export const SETUP_PERSON_NEXT = "Next: rig daemon start, then rig ui open.";
+
 export function goldenPathNextSteps(): string[] {
   return [
-    "Finish installing (full reference: rig context get reference/getting-started.md). Once setup has applied, steps 2 to 5 are",
-    "  part of the install, not extras: do them without stopping to ask whether to go on",
-    "  1. Check only selected logins: claude auth status or codex login status; one working provider is enough",
-    "  2. rig daemon start                 If stopped. Starting OpenRig finishes the install; it is not a step beyond setup",
-    "     A fresh instance also starts the kernel, including operator and advisor",
-    "     The kernel is part of installation. Keep it for normal setup; --no-kernel is for automation or when requested",
-    "  3. rig status                       Read the kernel boot state; rig ps --nodes --rig kernel checks its seats",
-    "     Started is not ready. The view may open while agents finish starting; report their actual state",
-    "     For an existing kernel or blocked startup: rig context get reference/getting-started.md#incomplete-setup-and-restart",
-    "     Then read OpenRig's world and the project's install: rig context work-install --deliver prints their content (a disabled world adds nothing); if it names several projects, ask the person which, don't pick one",
-    "  4. Show the person OpenRig: open the OpenRig TUI and operator for them now. Say so first; it's the next step, not a question",
-    "     It opens a NEW terminal tab/window, or a space in their current Herdr, and preserves this terminal",
-    "     rig terminal open saved:kernel --window --json (TUI and operator, advisor on its own tab; herdr, otherwise plain tmux)",
-    "     rig context get reference/getting-started.md#open-the-kernel-conversations",
-    "     If they said not now: give the command to open it later. Over headless SSH: ask the person to open a new terminal/tab and give the exact connection/attach command",
-    "     Herdr needs a terminal the person can see; switching the shared TUI to :terminals does not open one",
-    "     No, SSH and headless use are fine background outcomes; do not report an unseen window as opened",
-    "     On a desktop, no copying or typing for the person; check the result notes, not just CLI success",
-    "     On a Mac, offer Ghostty once: on Yes run rig setup --ghostty; preserve earlier choices such as --no-herdr and --providers",
-    "     On No use --no-ghostty; Terminal.app remains available",
-    "     Setup installs herdr by default; use --no-herdr if the person declines. Plain tmux remains available",
-    "     Only if the window cannot open: rig tui --shared is the dashboard-only fallback, not the operator's conversation",
-    "     If opening fails, inspect any new surface before retrying; report the error and finish the local action",
-    "     Do not replace a failed desktop action with commands for the person to copy or type",
-    "  5. Installing agent: ask the person's goal and project folder, then hand them to the ready operator",
-    "     Find operator.agent with rig ps --nodes --rig kernel --json; use its canonicalSessionName",
-    "     By default the person stays with you: hand the goal over as a queue task with a return route, so most of the team's questions come back to you (choice dialogs and other hosts keep their path), and the team sends its result there as a task",
-    "     rig queue create --destination <canonicalSessionName> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
-    "     Right after the handover, start the rigs skill's background wait (step 2), and keep it while the work is open, with the openrig plugin too, so the team's questions wake you",
-    "     (--return-route self if this session joined); what the task carries: the rigs skill's \"If the person stays with you\"",
-    "     Include any choice the person made that the operator must keep, such as a trust or hook-review prompt they declined",
-    "     Ask or relay any other open question to the person first (registering, the window, a commit author, the operator's first questions) and wait for the reply",
-    "     Once the person's answers to the operator's first questions are relayed (or, at your first turn after the handover, if no question from it is waiting then), offer its openrig plugin as its own question in your next message, unless this app already has it or, in Codex, you already offered it with the shared config writes before Codex seats started (after a no there, ask again only once the team's first question is answered and recorded): it brings the team's questions into this conversation; the rigs skill's step 2 has its words and activation",
-    "     Only if the person chose to answer in the operator pane: rig send it the goal and folder, saying: This is the agent that installed OpenRig. The person will answer in your pane",
-    "     Or they type the goal and folder in the operator pane; show where it answers",
-    "     Do not implement the person's project yourself. The operator helps them choose and start a team",
-    "     If the person gives you a goal later, forward it and the folder by the route they chose; leave the work with the operator's team",
-    "     Finish installation when the operator is ready and the person is talking to it, or, when they stay with you, once the goal has reached it as a task with your return route; daemon health alone is not completion",
-    "     If they choose to talk later, leave the exact connection step and name the pending handoff",
-    "     The operator handles team choice, launch and goal delivery. The installing agent stops at the handoff",
+    "Finish installing (full reference: rig context get reference/getting-started.md).",
+    "  Check only selected logins: claude auth status or codex login status; one working provider is enough",
+    "  Installing agent: if the person gave you their own setup steps (for example openrig.ai's setup.txt), keep following those, and don't describe this part.",
+    "  Otherwise, from here follow the rigs skill's step 2 (read its SKILL.md if your skill tool doesn't list rigs). It starts OpenRig, opens the view, and hands the person's goal to the operator with a return route.",
+    "  Don't describe these steps to the person.",
     "  Manual path (without the operator), for someone working the team by hand. Its rig send carries no return route,",
-    "  so the team's questions and result don't come back to an agent's conversation: an installing agent uses step 5 instead",
-    "  1. Pick a first team, then cd <your-repository>",
+    "  so the team's questions and result don't come back to an agent's conversation: an installing agent follows the person's own setup steps, or the rigs skill's step 2, instead",
+    "  1. rig daemon start, then rig status (started is not ready); rig terminal open saved:kernel --window opens the operator and the dashboard",
+    "  2. Pick a first team, then cd <your-repository>",
     "     Teams: starter (a Claude builder and a Codex reviewer), workshop (a rig bundle) or factory (seven agents)",
     "     With one provider, use a team adapted to it; first-project is starter's old name",
     "     Preview rig up <team> --cwd . --plan; with your yes, rig up <team> --cwd .",
     "     rig ps --nodes --rig <team> checks the project seats before giving them work",
-    "  2. rig send dev-build@starter '<one useful change, boundaries, and how to check it>' (workshop, factory: orch-lead@<team>)",
+    "  3. rig send dev-build@starter '<one useful change, boundaries, and how to check it>' (workshop, factory: orch-lead@<team>)",
     "  Next: rig queue list --destination dev-build@starter; rig workspace doctor; rig scope ...; rig workflow specs",
     ...installingAgentReminderLines(),
   ];
@@ -946,9 +1171,8 @@ export function goldenPathNextSteps(): string[] {
  * line and the permission menu, because an agent may read only the end of setup's output (`rig setup | tail -40`). */
 export function installingAgentReminderLines(): string[] {
   return [
-    "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one.",
-    "  Step 5's handover: find operator.agent's canonicalSessionName with rig ps --nodes --rig kernel --json, then rig queue create --destination <it> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
-    "  Then offer the plugin alone, unless this app has it or, in Codex, you already offered it with the shared config writes before Codex seats started (after a no there, ask again only once the team's first question is answered and recorded): once the person's answers to the operator's first questions are relayed, or, at your first turn after the handover, if no question from it is waiting then. Finish any question you've already put to the person first. Keep the handover message to the handover; at that point the offer is your very next message, on its own, and seat prompts that came in meanwhile follow it (in Codex, where the offer ends your turn, relay those first in the same reply and put the offer last, as its own question).",
+    "  Installing agent: the person's own setup steps, else the rigs skill's step 2, are your path, not the manual one.",
+    "  Its handover: find operator.agent's canonicalSessionName with rig ps --nodes --rig kernel --json, then rig queue create --destination <it> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
     "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }
@@ -1025,6 +1249,7 @@ export function setupCommand(depsOverride?: SetupDeps): Command {
     .option("--providers <list>", "The person's provider choice: claude, codex, or both. One not chosen is skipped (not installed or checked), never failed")
     .option("--policy <name>", `Record a deliberate permission-policy choice into an existing spec (${POLICY_CHOICES.join("|")})`)
     .option("--spec <path>", "Existing rig spec (file or directory) to record the --policy choice into")
+    .option("--guided", "Another guide gives the next steps (a setup paste or script): print what setup did and checked, without the installing-agent path, the manual path or the permission menu")
     .option("--router-line <answer>", "The person's yes or no on the one line (plus OpenRig's markers) OpenRig can add to shared guidance files; saved as skills.router_line.enabled. No answer is never a yes. With no other setup option, it saves just that answer and runs no other setup step")
     .addHelpText("after", `
 tmux scrollback:
@@ -1032,7 +1257,7 @@ tmux scrollback:
   To keep more:  rig config set terminal.history_limit 50000   then rerun  rig setup
   A running tmux server keeps its old limit until it restarts or you run
   tmux source-file ~/.tmux.conf; before tmux 3.7 that changes new panes only.`)
-    .action(async (opts: { dryRun?: boolean; json?: boolean; full?: boolean; herdr?: boolean; ghostty?: boolean; providers?: string; policy?: string; spec?: string; routerLine?: string }) => {
+    .action(async (opts: { dryRun?: boolean; json?: boolean; full?: boolean; herdr?: boolean; ghostty?: boolean; providers?: string; policy?: string; spec?: string; routerLine?: string; guided?: boolean }) => {
       const providers = opts.providers === undefined ? undefined : parseSetupProviders(opts.providers);
       if (providers && "error" in providers) {
         console.error(providers.error);
@@ -1049,7 +1274,7 @@ tmux scrollback:
       // Answering the router line is one answer, not another setup run: with no other setup option, save it and report
       // it. Beside another option (the person asked for setup too), setup runs as before and saves it as one of its steps.
       const otherSetupOption = opts.full === true || opts.herdr === false || opts.ghostty !== undefined
-        || providers !== undefined || opts.policy !== undefined || opts.spec !== undefined;
+        || providers !== undefined || opts.policy !== undefined || opts.spec !== undefined || opts.guided === true;
       if (routerLine !== undefined && !otherSetupOption) {
         const answer = runRouterLineAnswer(deps, routerLine, opts.dryRun === true);
         if (opts.json) console.log(JSON.stringify(answer, null, 2));
@@ -1062,11 +1287,40 @@ tmux scrollback:
       }
       // With --json, stdout stays one JSON result; stderr says what a long run is doing while it works.
       const progress = opts.json && !opts.dryRun ? (line: string) => console.error(`rig setup: ${line}`) : undefined;
+      // Before a step runs a third-party installer, in either mode (stderr, so --json's stdout stays one document).
+      const notice = opts.dryRun ? undefined : (line: string) => console.error(`rig setup: ${line}`);
       progress?.("running every setup step (installs and checks can take a few minutes); the JSON result prints when they finish.");
       const doctorDeps = opts.dryRun ? undefined : buildDefaultDoctorDeps(deps);
-      const result = await runSetup(deps, { dryRun: opts.dryRun, full: opts.full, policy: opts.policy, specPath: opts.spec, herdr: opts.herdr, ghostty: opts.ghostty, providers, doctorDeps, routerLine, progress });
+      const result = await runSetup(deps, { dryRun: opts.dryRun, full: opts.full, policy: opts.policy, specPath: opts.spec, herdr: opts.herdr, ghostty: opts.ghostty, providers, doctorDeps, routerLine, progress, notice });
+
+      // A login shell that can't find rig (a per-user npm prefix): on bash, offer to add its folder, on the person's yes only.
+      // With --json the line goes to stderr with nothing asked, so stdout stays one document.
+      const offerLogin = async (say: (line: string) => void, canAsk: boolean): Promise<void> => {
+        const loginShell = result.verification?.checks.find((c) => c.name === "rig_login_shell");
+        if (opts.dryRun || loginShell?.status !== "warn") return;
+        const env = deps.env ?? process.env;
+        let rigPath = "";
+        try { rigPath = deps.exec("command -v rig").trim(); } catch { rigPath = ""; }
+        if (!rigPath) return;
+        // Doctor's own check: the rig this terminal finds must be the install that's running, or its folder isn't the one to add.
+        const readText = (p: string) => deps.readFile(p);
+        const sameInstall = sameInstallOf(import.meta.dirname, rigPath, readText, realpathSync);
+        await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: loginBinDir(rigPath), sameInstall,
+          readFile: deps.readFile, appendFile: (p, c) => appendFileSync(p, c, "utf-8"), exists: deps.exists, say,
+          // An append only adds bytes, so cutting the file back to its size before restores it; a file the append made goes. A
+          // link is measured through to its target, and one whose target can't be read is never removed.
+          sizeBefore: (p) => {
+            const entry = lstatSync(p, { throwIfNoEntry: false });
+            if (!entry) return "absent";
+            try { return statSync(p).size; } catch { return "unknown"; }
+          },
+          restore: (p, before) => { if (before === "absent") unlinkSync(p); else if (typeof before === "number") truncateSync(p, before); },
+          readBytes: (p) => { try { return readFileSync(p); } catch { return null; } },
+          ...(canAsk && process.stdin.isTTY && process.stdout.isTTY ? { ask: askYesNo } : {}) });
+      };
 
       if (opts.json) {
+        await offerLogin((line) => console.error(`rig setup: ${line}`), false);
         console.log(JSON.stringify({ ...result, nextSteps: goldenPathNextSteps() }, null, 2));
         if (!opts.dryRun && !result.ready) process.exitCode = 1;
         return;
@@ -1080,10 +1334,16 @@ tmux scrollback:
       }
       console.log("  - Note: already-running adopted sessions may need restart to pick up runtime config changes.\n");
 
-      for (const line of result.steps.flatMap(setupStepLines)) console.log(line);
+      // Who reads this (setupReader): a person by hand gets none of the installing agent's lines, and ends on its one next step.
+      const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
+      const choices: SetupChoices = { full: opts.full, herdr: opts.herdr, ghostty: opts.ghostty, providers, policy: opts.policy, spec: opts.spec,
+        ...(opts.dryRun && routerLine ? { routerLine: routerLine as "yes" | "no" } : {}) };
+      for (const line of result.steps.map((step) => (reader === "person" ? forPerson(step, choices) : step)).flatMap(setupStepLines)) console.log(line);
       if (!providers) {
-        console.log("\n  Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,");
-        console.log("  for example rig setup --providers claude; the other then reads not selected instead of failed.");
+        console.log(reader === "person"
+          ? "\n  Providers: setup installs and checks both Claude Code and Codex. If you use only one, pass it,"
+          : "\n  Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,");
+        console.log(`  for example ${setupAgain({ ...choices, providers: ["claude"] }, "").trimEnd()}; the other then reads not selected instead of failed.`);
       }
 
       // OPR.0.3.3.04.2 (AC-1): the canonical ordered golden path. `rig setup` is
@@ -1121,10 +1381,15 @@ tmux scrollback:
       }
       // Every run, as doctor says it: a setup that's ready for the providers chosen can still meet a built-in team's other one.
       console.log("A harness needs a login only when a seat you start runs on it (rerun with --providers to leave it out). A built-in team can use one you didn't select: starter runs its reviewer on Codex.");
+      await offerLogin((line) => console.log(line), true);
       // Keep the conversation route available even after a dry run or incomplete setup,
-      // before the optional menu so a short output read still includes the handoff.
-      console.log("");
-      for (const line of goldenPathNextSteps()) console.log(line);
+      // before the optional menu so a short output read still includes the handoff. A guided run (--guided) leaves the next
+      // steps to its guide: none of the paths, the menu, the person's next step or the reminder below are printed, so the guide's agent
+      // meets no second path.
+      if (!opts.guided && reader !== "person") {
+        console.log("");
+        for (const line of goldenPathNextSteps()) console.log(line);
+      }
       // Before the daemon starts: why its default bind adds this machine's Tailscale address, and how to keep it local.
       if (result.daemonBind) {
         console.log(`\nDaemon address: ${result.daemonBind.why}`);
@@ -1132,12 +1397,20 @@ tmux scrollback:
       }
 
       // The router-line question the person answers; then the permission menu, which records no choice.
-      for (const line of routerLineLines(result.routerLine)) console.log(line);
-      console.log("");
-      for (const line of permissionPolicyMenuLines()) console.log(line);
+      // A guided run that already answered the router line (its guide passed --router-line) isn't asked it again.
+      const answered = routerLine !== undefined || result.routerLine.answer === "yes" || result.routerLine.answer === "no";
+      if (!(opts.guided && answered)) for (const line of routerLineLines(result.routerLine)) console.log(line);
+      if (!opts.guided && reader !== "person") {
+        console.log("");
+        for (const line of permissionPolicyMenuLines()) console.log(line);
+      }
+      // The person's next step: their whole ending by hand, and beside the agent's lines when setup can't tell who reads.
+      if (!opts.guided && reader !== "agent") console.log(`\n${SETUP_PERSON_NEXT}`);
       // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
-      console.log("");
-      for (const line of installingAgentReminderLines()) console.log(line);
+      if (!opts.guided && reader !== "person") {
+        console.log("");
+        for (const line of installingAgentReminderLines()) console.log(line);
+      }
       if (!opts.dryRun && !result.ready) process.exitCode = 1;
     });
 

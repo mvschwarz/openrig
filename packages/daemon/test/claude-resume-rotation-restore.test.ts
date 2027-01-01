@@ -82,9 +82,12 @@ describe("managed Claude full down/up", () => {
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({ tokenPersisted: true });
       };
-      // The relay forwards the marker the launched process's command carried, as the real one does.
+      // The relay forwards the marker the launched process's command carried, as the real one does. A shell launch starts a
+      // new process (with its marker, or none); typed text changes it only when the text is itself a launch command, never
+      // ordinary input such as a resumed conversation's notice.
       let launchMarker: string | undefined;
-      const launched = (cmd: string) => { launchMarker = /OPENRIG_RESUME_LAUNCH='?([^' ]+)/.exec(cmd)?.[1]; };
+      const markerOf = (cmd: string) => /OPENRIG_RESUME_LAUNCH='?([^' ]+)/.exec(cmd)?.[1];
+      const launched = (cmd: string) => { launchMarker = markerOf(cmd); };
       let live = true;
       const tmux = {
         hasSession: vi.fn(async () => live),
@@ -101,7 +104,7 @@ describe("managed Claude full down/up", () => {
         getPanePid: vi.fn(async () => mode === "unobserved-pane-process" ? 999 : 100),
         getPaneCommand: vi.fn(async () => mode === "bare-shell" ? "bash" : "sh"),
         capturePaneContent: vi.fn(async () => autoScreen),
-        sendText: vi.fn(async (_session: string, cmd: string) => { launched(cmd); return { ok: true }; }),
+        sendText: vi.fn(async (_session: string, cmd: string) => { if (markerOf(cmd)) launched(cmd); return { ok: true }; }),
         sendShellCommand: vi.fn(async (_session: string, cmd: string) => { launched(cmd); if (timing.endsWith("before-ready")) await hook(); return { ok: true }; }),
         sendKeys: vi.fn(async () => ({ ok: true })),
       } as unknown as TmuxAdapter;

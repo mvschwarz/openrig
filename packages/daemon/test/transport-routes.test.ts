@@ -662,6 +662,131 @@ describe("transport routes", () => {
     expect((await res.json()).reason).toBe("target_needs_input");
   });
 
+  // #5108: a plain send refused at an approval prompt, with nothing typed, is kept as one queue row to the same seat.
+  describe("a refused plain send is kept as a queue row", () => {
+    const promptTmux = (sendText: TmuxAdapter["sendText"]) =>
+      ({ ...mockTmux({ sendText }), capturePaneContent: async () => "❯ 1. Authorize\n  2. Hold" } as unknown as TmuxAdapter);
+    // The approval-prompt refusal the transport gives an ordinary send: nothing typed.
+    const promptRefusal = (extra: Record<string, unknown> = {}) => ({ ok: false, sessionName: "dev-impl@my-rig", reason: "target_needs_input",
+      sent: false, inputPhase: "not_reached", activity: { state: "needs_input", reason: "permission_prompt" },
+      error: "Refused: 'dev-impl@my-rig' is at an interactive prompt (permission_prompt). No text was sent.", ...extra });
+    let seeded = false;
+    beforeEach(() => { seeded = false; });
+    function keptApp(opts: { result?: Record<string, unknown>; create?: (input: Record<string, unknown>) => Promise<unknown>; queue?: boolean;
+      wakeNotRetained?: boolean } = {}) {
+      if (!seeded) { seedRig(); seeded = true; }
+      const created: Array<Record<string, unknown>> = [];
+      const typed: string[] = [];
+      const queueRepo = { create: opts.create ?? (async (input: Record<string, unknown>) => { created.push(input); return { qitemId: "qitem-kept-1" }; }),
+        wakeNotRetained: () => opts.wakeNotRetained === true };
+      const sessionTransport = new SessionTransport({ db, rigRepo, sessionRegistry,
+        tmuxAdapter: promptTmux(async (_target, text) => { typed.push(text); return { ok: true as const }; }) });
+      if (opts.result) vi.spyOn(sessionTransport, "send").mockResolvedValue(opts.result as never);
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        c.set("sessionTransport" as never, sessionTransport);
+        if (opts.queue !== false) c.set("queueRepo" as never, queueRepo);
+        await next();
+      });
+      app.route("/api/transport", transportRoutes());
+      const send = (extra: Record<string, unknown> = {}, sender: string | null = "orch@my-rig") => app.request("/api/transport/send", {
+        method: "POST", headers: { "Content-Type": "application/json", ...(sender ? { "X-OpenRig-Session": sender } : {}) },
+        body: JSON.stringify({ session: "dev-impl@my-rig", text: "one-way notice", ...extra }) });
+      return { created, typed, send };
+    }
+    // The same request's answer where nothing can be kept: the refusal that must come back unchanged.
+    async function refusalWithoutQueue(result: Record<string, unknown> | undefined, extra: Record<string, unknown>, sender: string | null) {
+      const res = await keptApp({ result, queue: false }).send(extra, sender);
+      return { status: res.status, body: await res.json() };
+    }
+
+    it("keeps the message once, for the same seat and source, and says so; nothing is typed or answers the prompt", async () => {
+      const { created, typed, send } = keptApp();
+      const res = await send();
+      const body = await res.json();
+      expect(res.status).toBe(200);
+      expect(body).toMatchObject({ ok: true, outcome: "queued", sent: false, verified: false, qitemId: "qitem-kept-1", reason: "target_needs_input" });
+      expect(body.warning).toMatch(/^Refused: 'dev-impl@my-rig' is at an interactive prompt \(/);
+      expect(body.warning).toContain("Nothing answered the prompt. The message is kept as queue row qitem-kept-1, which the queue delivers at the seat's next turn.");
+      expect(body.wakeNotRetained).toBeUndefined();
+      expect(created).toHaveLength(1);
+      expect(created[0]).toMatchObject({ sourceSession: "orch@my-rig", destinationSession: "dev-impl@my-rig", body: expect.stringContaining("one-way notice") });
+      expect(typed).toEqual([]);
+    });
+
+    const EXPECTED = { nodeId: "node-1", sessionName: "dev-impl@my-rig", runtime: "claude-code", nativeId: "conv-1" };
+    it.each<[string, Record<string, unknown> | undefined, Record<string, unknown>, string | null]>([
+      ["a send with no known sender", undefined, {}, null],
+      ["a wait for idle", undefined, { waitForIdleMs: 50 }, "orch@my-rig"],
+      ["a draft under transport.draft_delivery refuse", promptRefusal({ activity: { state: "needs_input", reason: "prompt_draft" } }), {}, "orch@my-rig"],
+      ["an expected agent", promptRefusal(), { expectedIdentity: EXPECTED }, "orch@my-rig"],
+      ["an expected activity", promptRefusal(), { expectedIdentity: EXPECTED, expectedActivity: { eventSeq: 1, occupantGeneration: "g-1" } }, "orch@my-rig"],
+      ["deliver now or not at all", promptRefusal(), { expectedIdentity: EXPECTED, deliverNowOrNotAtAll: true }, "orch@my-rig"],
+      ["deliver now or not at all, alone", promptRefusal(), { deliverNowOrNotAtAll: true }, "orch@my-rig"],
+      ["force", promptRefusal(), { force: true }, "orch@my-rig"],
+      ["--dangerously-interact", promptRefusal(), { dangerouslyInteract: true, reason: "operator drives the prompt" }, "orch@my-rig"],
+      ["--type-without-checking", promptRefusal(), { dangerouslyInteract: true, typeWithoutChecking: true, reason: "operator drives the prompt" }, "orch@my-rig"],
+      ["Enter alone", promptRefusal(), { submitOnly: true, expectedStagedText: "staged" }, "orch@my-rig"],
+      ["a delivery id", promptRefusal(), { deliveryId: "delivery-1" }, "orch@my-rig"],
+      ["--raw keystrokes", promptRefusal(), { raw: true }, "orch@my-rig"],
+    ])("keeps the refusal, and keeps nothing, for %s", async (_name, result, extra, sender) => {
+      const { created, send } = keptApp({ result });
+      const res = await send(extra, sender);
+      const body = await res.json();
+      const original = await refusalWithoutQueue(result, extra, sender);
+      expect(res.status).toBe(original.status);
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(body.reason).toBe(original.body.reason);
+      expect(body.outcome).not.toBe("queued");
+      expect(created).toEqual([]);
+    });
+
+    // Anything that may already have been typed, or already has its own record, is never sent again another way.
+    it.each<[string, Record<string, unknown>]>([
+      ["input was attempted", promptRefusal({ inputPhase: "attempted", sent: undefined })],
+      ["input was written", promptRefusal({ inputPhase: "written", sent: true })],
+      ["the send already has outbox rows", promptRefusal({ outboxIds: ["outbox-1"] })],
+      ["OpenRig's own earlier message is still staged, not a prompt", promptRefusal({ activity: undefined })],
+    ])("keeps nothing when %s, so it can't arrive twice", async (_name, result) => {
+      const { created, send } = keptApp({ result });
+      const res = await send();
+      expect(res.status).toBe(409);
+      expect((await res.json()).outcome).not.toBe("queued");
+      expect(created).toEqual([]);
+    });
+
+    it("keeps an urgent send as an urgent queue row", async () => {
+      const { created, send } = keptApp();
+      expect((await send({ urgent: true })).status).toBe(200);
+      expect(created[0]).toMatchObject({ priority: "urgent" });
+    });
+
+    it("says the row was saved but the seat wasn't told when its wake couldn't be kept, not that it comes at the next turn", async () => {
+      const { created, send } = keptApp({ result: promptRefusal(), wakeNotRetained: true });
+      const res = await send();
+      const body = await res.json();
+      expect(res.status).toBe(200);
+      expect(created).toHaveLength(1);
+      expect(body).toMatchObject({ outcome: "queued", qitemId: "qitem-kept-1", wakeNotRetained: true });
+      expect(body.warning).toContain("Refused: 'dev-impl@my-rig' is at an interactive prompt (permission_prompt). No text was sent.");
+      expect(body.warning).toContain("kept as queue row qitem-kept-1, but the seat wasn't told");
+      expect(body.warning).not.toContain("next turn");
+    });
+
+    it("returns the original refusal, never 'kept', when the queue row can't be written", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const { send } = keptApp({ create: async () => { throw new Error("queue storage unavailable"); } });
+      const res = await send();
+      const body = await res.json();
+      expect(res.status).toBe(409);
+      expect(body).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+      expect(body.outcome).not.toBe("queued");
+      expect(body.qitemId).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("queue storage unavailable"));
+      warn.mockRestore();
+    });
+  });
+
   it("POST /send to a Claude seat whose recorded pane is gone returns 409 and names the repair, not a 500", async () => {
     const { node1 } = seedRig();
     sessionRegistry.updateBinding(node1.id, { tmuxSession: "dev-impl@my-rig", tmuxPane: "%1" });
@@ -790,6 +915,7 @@ describe("transport routes", () => {
         tmuxAdapter: tmux,
         sleep,
         waitForIdlePollMs: 1,
+        monotonicNow: () => Date.now(),
       });
       const app = createApp({ sessionTransport: transport });
 
@@ -1122,6 +1248,89 @@ describe("transport routes", () => {
         actorSession: "orch@my-rig",
       });
     }
+  });
+
+  // Raw JSON, so a number too large for a double (1e999, read as Infinity) reaches the route as sent.
+  it.each([
+    ['"waitForIdleMs": -5'],
+    ['"waitForIdleMs": 0'],
+    ['"waitForIdleMs": "soon"'],
+    ['"waitForIdleMs": null'],
+    ['"waitForIdleMs": 1e999'],
+    ['"waitForIdleMs": 1000, "force": true'],
+  ])("POST /broadcast answers {%s} the way /send does, once, before any seat is sent to", async (wait) => {
+    seedRig();
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux({ sendText }) });
+    const broadcastSpy = vi.spyOn(transport, "broadcast");
+    const sendSpy = vi.spyOn(transport, "send");
+    const app = createApp({ sessionTransport: transport });
+    const post = (path: string, target: string) => app.request(`/api/transport/${path}`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" }, body: `{${target}, "text": "hello", ${wait}}` });
+
+    const single = await post("send", '"session": "dev-impl@my-rig"');
+    const fanOut = await post("broadcast", '"sessions": ["dev-impl@my-rig", "dev-qa@my-rig"]');
+
+    expect(single.status).toBe(400);
+    expect(fanOut.status).toBe(400);
+    const answer = await fanOut.json();
+    expect(answer).toMatchObject({ ok: false, reason: "invalid_wait_for_idle" });
+    expect(answer).toEqual(await single.json());
+    expect(broadcastSpy).not.toHaveBeenCalled();
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no reason", {}],
+    ["a blank reason", { reason: "   " }],
+    ["a reason that is not text", { reason: 42 }],
+  ])("POST /broadcast with dangerouslyInteract and %s still sends, and records and reports that no reason was given", async (_label, given) => {
+    seedRig();
+    const eventBus = new EventBus(db);
+    const agentActivityStore = new AgentActivityStore({ db, eventBus });
+    agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "Stop" });
+    const typed: string[] = [];
+    const tmux = mockTmux({ sendText: async (_target, text) => { typed.push(text); return { ok: true }; } });
+    const app = createApp({ sessionTransport: new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, agentActivityStore }) });
+
+    const res = await app.request("/api/transport/broadcast", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify({ sessions: ["dev-impl@my-rig", "dev-qa@my-rig"], text: "hello", dangerouslyInteract: true, ...given }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as { sent: number; results: Array<{ sessionName: string; warning?: string }> };
+    expect(body.sent).toBe(2);
+    expect(typed).toEqual(["hello", "hello"]);
+    for (const result of body.results) expect(result.warning).toContain("No reason was given for --dangerously-interact.");
+    const audit = (db.prepare("SELECT payload FROM events WHERE type = 'transport.prompt_override'").all() as Array<{ payload: string }>)
+      .map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+    expect(audit).toHaveLength(2);
+    for (const row of audit) expect(row).toMatchObject({ actorSession: "orch@my-rig", noReasonGiven: true });
+  });
+
+  it("POST /broadcast with dangerouslyInteract and a reason records the reason and reports no missing one", async () => {
+    seedRig();
+    const eventBus = new EventBus(db);
+    const agentActivityStore = new AgentActivityStore({ db, eventBus });
+    agentActivityStore.recordHookEvent({ runtime: "claude-code", sessionName: "dev-impl@my-rig", hookEvent: "Stop" });
+    const app = createApp({ sessionTransport: new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux(), eventBus, agentActivityStore }) });
+
+    const res = await app.request("/api/transport/broadcast", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+      body: JSON.stringify({ sessions: ["dev-impl@my-rig"], text: "hello", dangerouslyInteract: true, reason: "drive the stuck prompt" }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as { sent: number; results: Array<{ warning?: string }> };
+    expect(body.sent).toBe(1);
+    expect(body.results[0]!.warning ?? "").not.toContain("No reason was given");
+    const audit = (db.prepare("SELECT payload FROM events WHERE type = 'transport.prompt_override'").all() as Array<{ payload: string }>)
+      .map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ overrideReason: "drive the stuck prompt" });
+    expect(audit[0]).not.toHaveProperty("noReasonGiven");
   });
 
   it("POST /broadcast includes external_cli targets as explicit transport_unavailable failures", async () => {

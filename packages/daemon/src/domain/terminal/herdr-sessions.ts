@@ -6,6 +6,7 @@ import { createHerdrSocketRpc, createHerdrSocketTransport, resolveHerdrSocketPat
 import type { ProviderStatus } from "./terminal-provider.js";
 import { HerdrFollowView, type ReadFollowInput } from "./herdr-follow-view.js";
 import { execArgvCommand } from "../../adapters/tmux-exec.js";
+import { getOpenRigHome } from "../../openrig-compat.js";
 
 /** Keep the daemon's configured endpoint while selecting explicit sessions per
  * request. No request mutates process.env or another request's transport.
@@ -31,6 +32,9 @@ export function createHerdrProviders(env: NodeJS.ProcessEnv = process.env, input
     // The same Herdr CLI and tmux clients the daemon already uses, for an open that may reuse a live view.
     liveWorkspace: { herdr: createHerdrViewerRun(endpoint, env), exec: (file, args) => execArgvCommand([file, ...args]) },
     newLaunchToken: () => `l${++launch}-${randomUUID().slice(0, 8)}`,
+    // Tiles' attach scripts for Herdr's restart command, beside Rex's (run/rex-tiles).
+    // Absolute, so the saved restart command finds the same file from whatever folder Herdr restores the pane in.
+    tileScriptDir: path.resolve(getOpenRigHome(), "run", "herdr-tiles"),
   }); };
   const sessions = new Map<string, HerdrAdapter>();
   return {

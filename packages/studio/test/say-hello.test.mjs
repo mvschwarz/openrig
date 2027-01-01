@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { HELLO, helloShows, setConversationDraft, takeArrival, ARRIVE_WORDS } from "../web/places/agents/index.mjs";
+import { HELLO, helloShows, kept, setConversationDraft, takeArrival, ARRIVE_WORDS } from "../web/places/agents/index.mjs";
 import home, { WWORDS, TWORDS, madeApps, doneOf, todayTpl, todayTitle, askTargetOf } from "../web/places/home/index.mjs";
 import { needsCount } from "../web/places/home/find.mjs";
 import { fakeEl, toHtml } from "./browser/tpl-string.mjs";
@@ -71,12 +71,12 @@ test("Home before the first post opens on Today: the machine's name, one ask box
   let prevented = false;
   el.onsubmit({ target: form, preventDefault: () => { prevented = true; } });
   assert.ok(prevented);
-  assert.equal(stored.get("draft:" + JSON.stringify([LEAD, ""])), "Plan a beach weekend");
+  assert.equal(kept(ctx).get("draft:" + JSON.stringify([LEAD, ""])), "Plan a beach weekend");
   assert.deepEqual(went, [`/agents/${LEAD}?tab=conv`]);
   // An example ask still puts its words in the box (the Welcome's behaviour).
   const ask = { getAttribute: (k) => (k === "data-welcome-ask" ? WWORDS.asks[1] : k === "data-ask-to" ? LEAD : null), closest: (q) => (q === "[data-welcome-ask]" ? ask : null) };
   stored.clear(); el.onclick({ target: ask });
-  assert.equal(stored.get("draft:" + JSON.stringify([LEAD, ""])), WWORDS.asks[1]);
+  assert.equal(kept(ctx).get("draft:" + JSON.stringify([LEAD, ""])), WWORDS.asks[1]);
   const none = (await draw(null)).h;
   assert.match(none, /This machine has no team lead set up yet, so there's no one to ask\./);
   assert.doesNotMatch(none, /data-today-ask|data-welcome-ask/);
@@ -145,33 +145,33 @@ test("an example ask opens the Conversation ready to send: the box takes focus o
   assert.deepEqual(takeArrival(ctx, LEAD), { kept: false, send: false }, "the Conversation it opens: focus, nothing to say, nothing sent");
   assert.equal(takeArrival(ctx, LEAD), null, "once only: a later visit is an ordinary one");
   assert.equal(setConversationDraft(ctx, LEAD, "Fix the form"), true, "an earlier ask nobody changed is replaced");
-  assert.equal(stored.get("draft:" + JSON.stringify([LEAD, ""])), "Fix the form");
+  assert.equal(kept(ctx).get("draft:" + JSON.stringify([LEAD, ""])), "Fix the form");
   assert.deepEqual(takeArrival(ctx, LEAD), { kept: false, send: false });
-  stored.set("draft:" + JSON.stringify([LEAD, ""]), "Fix the form on the login page");   // the person changed it
+  kept(ctx).set("draft:" + JSON.stringify([LEAD, ""]), "Fix the form on the login page");   // the person changed it
   assert.equal(setConversationDraft(ctx, LEAD, "Build a page"), false, "the person's own words are kept");
   assert.deepEqual(takeArrival(ctx, LEAD), { kept: true, send: false });
   assert.equal(ARRIVE_WORDS.kept, "Your message box already had words in it, so nothing was added.");
   assert.equal(takeArrival(ctx, "other@team"), null, "another agent's Conversation: nothing");
   setConversationDraft(ctx, LEAD, "x");
-  for (const [k] of stored) if (String(k).includes("arrive:")) stored.set(k, { at: Date.now() - 120_000, kept: false });   // two minutes ago
+  kept(ctx).set("arrive:" + LEAD, { at: Date.now() - 120_000, kept: false });   // two minutes ago
   assert.equal(takeArrival(ctx, LEAD), null, "a click long ago doesn't steal focus later");
   // Both composers read it: the first one (before a conversation is recorded) and the full one (not a wall tile, not about an item).
   assert.ok(WEB.includes("const arrival = takeArrival(ctx, a.id);"));
   assert.ok(WEB.includes("let arrival = about || !v2 ? null : takeArrival(ctx, a.id);"));
-  assert.ok(WEB.includes("if (arrival && !form.text.disabled && !(arrival.send && state.pending)) {") && WEB.includes("arrival = null; focusEnd(form.text);"), "focus once the box can send");
+  assert.ok(WEB.includes("if (arrival && readSettled && !form.text.disabled && !(arrival.send && state.pending)) {") && WEB.includes("arrival = null; focusEnd(form.text);"), "focus once the box can send, after its first read has answered");
   // Home's "Ask your team" (send: true) is sent on arrival by both composers, once, never over the person's own words.
-  stored.set("draft:" + JSON.stringify([LEAD, ""]), "");
+  kept(ctx).set("draft:" + JSON.stringify([LEAD, ""]), "");
   assert.equal(setConversationDraft(ctx, LEAD, "Build a page", { send: true }), true);
   assert.deepEqual(takeArrival(ctx, LEAD), { kept: false, send: true, words: "Build a page" }, "the ask carries its own words: only those are sent");
   assert.equal(takeArrival(ctx, LEAD), null, "taken once");
-  stored.set("draft:" + JSON.stringify([LEAD, ""]), "my own words");
+  kept(ctx).set("draft:" + JSON.stringify([LEAD, ""]), "my own words");
   assert.equal(setConversationDraft(ctx, LEAD, "Build a page", { send: true }), false);
   assert.deepEqual(takeArrival(ctx, LEAD), { kept: true, send: false }, "the person's own words are never sent by an ask");
   // The full Conversation sends it through its own send, once nothing is still on its way (it waits, never drops it), and
   // only while the box still holds the asked words (another tab's or the person's edit waits for their Send).
-  assert.ok(WEB.includes("if (arrival && !form.text.disabled && !(arrival.send && state.pending)) {"), "an ask waits for a send in flight");
+  assert.ok(WEB.includes("if (arrival && readSettled && !form.text.disabled && !(arrival.send && state.pending)) {"), "an ask waits for a send in flight (and for the first read)");
   assert.ok(WEB.includes('const words = form.text.value.trim(), go = arrival.send === true && !arrival.kept && words === String(arrival.words ?? "").trim();'), "only the asked words");
-  assert.ok(WEB.includes("if (go && words) send(words, true);"));
+  assert.ok(WEB.includes("if (go && words) { if (onlyRequest) form.requestSubmit?.(); else send(words, true); }"), "an arrived ask on a request-only box submits, so it goes as a request");
   assert.equal(WEB.match(/arrival = null; focusEnd\(form\.text\);/g).length, 1, "consumed in one place, after the wait");
   const HOME = fs.readFileSync(new URL("../web/places/home/index.mjs", import.meta.url), "utf8");
   assert.ok(HOME.includes("setConversationDraft(ctx, askTo, words, { send: true });"), "Today's Ask your team asks to send");
@@ -249,11 +249,11 @@ test("Home's Ask goes to the kernel's Advisor when the agents answer lists it; t
   };
   const a = await draw(roster);
   assert.deepEqual(a.to?.slice(1), [`/agents/${ADVISOR}?tab=conv`, ADVISOR], "the box and its Conversation are the Advisor's");
-  assert.equal(a.stored.get("draft:" + JSON.stringify([ADVISOR, ""])), "Catch me up");
+  assert.equal(kept(a.ctx).get("draft:" + JSON.stringify([ADVISOR, ""])), "Catch me up");
   assert.deepEqual(a.went, [`/agents/${ADVISOR}?tab=conv`]);
   assert.equal(a.ctx.lead, OPERATOR, "the lead itself is unchanged");
   assert.match(a.h, new RegExp(`data-welcome-ask="[^"]+" data-ask-to="${ADVISOR}"`), "the examples go to the Advisor too");
   const b = await draw({ agents: [roster.agents[0]] });
   assert.deepEqual(b.to?.slice(1), [`/agents/${OPERATOR}?tab=conv`, OPERATOR], "no Advisor: the lead, as before");
-  assert.equal(b.stored.get("draft:" + JSON.stringify([OPERATOR, ""])), "Catch me up");
+  assert.equal(kept(b.ctx).get("draft:" + JSON.stringify([OPERATOR, ""])), "Catch me up");
 });

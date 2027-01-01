@@ -20,4 +20,6 @@ export function formatCliVersion(semver: string, info: BuildInfo): string {
   return info.dirty ? `${semver} (${short}, dirty)` : `${semver} (${short})`;
 }
 
-export const CLI_VERSION = formatCliVersion(readPackageVersion(), BUILD_INFO);
+/** The installed CLI's own version, without its build stamp. */
+export const CLI_SEMVER = readPackageVersion();
+export const CLI_VERSION = formatCliVersion(CLI_SEMVER, BUILD_INFO);

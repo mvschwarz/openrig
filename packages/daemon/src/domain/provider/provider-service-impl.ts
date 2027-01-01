@@ -20,6 +20,7 @@ import { readCodexAuthMetadata, type CodexAuthMetadata } from "./codex-auth-read
 import { collectFourBlockReadModel, type ProviderSeat } from "./provider-collect.js";
 import { configuredSeatAccounts } from "./provider-seat-accounts.js";
 import { precheckSwitch } from "./provider-policy.js";
+import { scopeReadModelToRig } from "./provider-read-model.js";
 import { collectReactiveEventSignals } from "./reactive-tap.js";
 import type { CodexUsageWindows } from "./codex-usage-windows.js";
 import type { ClaudeUsageWindows } from "./claude-usage-windows.js";
@@ -28,6 +29,7 @@ import type {
   AssignmentApplyRequest, AssignmentApplyResult, AssignmentApplyTools, AssignmentPlanRequest,
   AssignmentPlanResult,
   ProviderService,
+  RigReadModelResult,
   ProviderPrecheckInput,
   ProviderSwitchInput,
   ProviderSwitchResult,
@@ -54,7 +56,7 @@ import { operatorShellWord } from "../../adapters/shell-quote.js";
 export interface CodexHomeLogins {
   list(home: string): string[];
   /** Saves the home's active login under a new name; never replaces a saved login. */
-  save(home: string, name: string): { ok: true; name: string } | { ok: false; reason: string };
+  save(home: string, name: string): { ok: true; name: string } | { ok: false; reason: string; detail?: string };
   activate(home: string, name: string): { ok: true } | { ok: false; reason: string };
 }
 
@@ -64,16 +66,8 @@ type SeatCheck =
 
 const codexHomeLogins: CodexHomeLogins = {
   list: (home) => authList(resolveCodexHome({ CODEX_HOME: home })),
-  save: (home, name) => {
-    const paths = resolveCodexHome({ CODEX_HOME: home });
-    // An earlier switch's recovery copy stays its own, so its receipt's undo restores the bytes it saved.
-    try {
-      if (fs.lstatSync(nodePath.join(paths.profileDir, `${name}.json`), { throwIfNoEntry: false })) return { ok: false, reason: "name_taken" };
-    } catch {
-      return { ok: false, reason: "io_error" };
-    }
-    return authSave(paths, name);
-  },
+  // An earlier switch's recovery copy stays its own, so its receipt's undo restores the bytes it saved.
+  save: (home, name) => authSave(resolveCodexHome({ CODEX_HOME: home }), name, "absent"),
   activate: (home, name) => authSwitch(resolveCodexHome({ CODEX_HOME: home }), name),
 };
 
@@ -177,6 +171,19 @@ export class ProviderServiceImpl implements ProviderService {
   }
 
   async getReadModel(): Promise<FourBlockReadModel> {
+    return this.assembleReadModel().model;
+  }
+
+  /** #2771: the read model narrowed to one rig, resolved as an assignment resolves it (an id, or a unique active name). */
+  async getRigReadModel(handle: string): Promise<RigReadModelResult> {
+    const rig = this.resolveRig(handle);
+    if (!rig.ok) return rig;
+    const { model, rigIds } = this.assembleReadModel();
+    return { ok: true, model: scopeReadModelToRig(model, rigIds(), rig) };
+  }
+
+  /** The whole read model, with the rig id of each seat row in the order of `bindings[]` (the rows keep only its name). */
+  private assembleReadModel(): { model: FourBlockReadModel; rigIds: () => string[] } {
     const env = this.deps.env ?? process.env;
     const asOf = (this.deps.now ?? (() => new Date().toISOString()))();
     let auth: CodexAuthMetadata | undefined;
@@ -221,7 +228,8 @@ export class ProviderServiceImpl implements ProviderService {
     });
     // Slice 01: memory only. A read never starts a native probe (the wake ladder reads this every tick).
     const usage = this.usageWindowsEnabled() ? this.deps.usageWindows!.windows.project(asOf) : null;
-    if (!usage) return model;
+    const rigIds = () => listEntries().map(({ rigId }) => rigId);
+    if (!usage) return { model, rigIds };
     // The read covers only the login active in the daemon's CODEX_HOME: say so whenever saved rig auth
     // profiles exist, so a profile without a row never reads as fine.
     const profiles = model.accounts.filter((a) => a.provider === "codex").map((a) => a.accountId);
@@ -239,7 +247,7 @@ export class ProviderServiceImpl implements ProviderService {
       claudeSamples: this.deps.usageWindows!.claude?.seatSamples() ?? null,
       ...homes,
     }).map((row, i) => (assignmentsOf()[i] ? { ...row, assignment: assignmentsOf()[i]! } : row));
-    return { ...model, usage: allUsage, seatAccounts };
+    return { model: { ...model, usage: allUsage, seatAccounts }, rigIds };
   }
 
   async refreshUsage(provider: "codex" | "claude", token?: import("./claude-token-usage.js").ClaudeTokenSelection): Promise<UsageRefreshResult | { disabled: true } | { unavailable: true }> {
@@ -670,7 +678,7 @@ export class ProviderServiceImpl implements ProviderService {
     const saved = logins.save(home, `before-switch-${stamp}`);
     if (!saved.ok && saved.reason !== "not_configured") {
       return { outcome: "failed_safely", reasons: ["outgoing_login_not_saved"],
-        message: `The login active in ${home} couldn't be saved first (${saved.reason}), so nothing changed: no login was activated and the seat wasn't restarted.` };
+        message: `The login active in ${home} couldn't be saved first (${saved.reason}${saved.detail ? `: ${saved.detail}` : ""}), so nothing changed: no login was activated and the seat wasn't restarted.` };
     }
     const savedBefore = saved.ok ? saved.name : null;
     const report: SeatSwitchReport = { seat: input.seat, home, account: input.toAccount, loginChanged: false, savedBefore,

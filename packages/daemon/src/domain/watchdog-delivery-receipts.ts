@@ -1,4 +1,4 @@
-import { OutboxHandler } from "./outbox-handler.js";
+import { OutboxHandler, WATCHDOG_OCCURRENCE_PREFIX } from "./outbox-handler.js";
 import { QueueWakeRepository } from "./queue-wake-repository.js";
 import { resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./queue-wake-ladder.js";
 import type Database from "better-sqlite3";
@@ -6,7 +6,7 @@ import type { DeliveryFn, DeliveryOutcome, MissedDutyPhase, WatchdogDeliverySour
 import { isQueueOnlyDeliveryCode, QUEUED_AS_ROW, type QueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogUsageLimitState } from "./watchdog-usage-limit.js";
 
-const PREFIX = "watchdog-occurrence-";
+const PREFIX = WATCHDOG_OCCURRENCE_PREFIX;
 
 /** The id of the cold row a reminder occurrence becomes at a queue-only seat: a retried occurrence (or digest) finds the
  *  same row. */
@@ -293,8 +293,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         }
         if (!["pending", "failed"].includes(outbox.getById(member.id)!.deliveryState)) continue;
         // An owed receipt from an earlier no-input attempt at another seat follows the delivery, as a claim's does.
-        outbox.db.prepare("UPDATE outbox_entries SET destination_session = ? WHERE outbox_id = ?")
-          .run(delivery.targetSession ?? activeRequest.targetSession, member.id);
+        outbox.retargetUnstarted(member.id, delivery.targetSession ?? activeRequest.targetSession);
         const receipt = read(member.id);
         outbox.claimForDelivery(member.id);
         outbox.finalizeDelivery(member.id, "delivered");
@@ -303,7 +302,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
       }
     })();
     const initialTarget = resolveTarget();
-    if (!initialTarget) return { status: "failed", deferred: true, sent: false, inputPhase: "not_reached" };
+    if (!initialTarget) return { status: "failed", deferred: true, sent: false, inputPhase: "not_reached", recipientUnresolved: true };
     if (source.resolveTarget) activeRequest = { ...activeRequest, refreshTarget: resolveTarget };
     // Queue-only artifact receipts commit in the queue writer's transaction, before control returns to this wrapper.
     let queued: typeof selected = [];
@@ -338,8 +337,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
         } else if (["pending", "failed"].includes(existing.deliveryState) && existing.destinationSession !== activeRequest.targetSession) {
           // No input started for this receipt. Carry the same owed occurrence to the current recipient before claiming it;
           // an in-flight or uncertain row is never redirected or replayed here.
-          outbox.db.prepare("UPDATE outbox_entries SET destination_session = ? WHERE outbox_id = ? AND delivery_state IN ('pending', 'failed')")
-            .run(activeRequest.targetSession, member.id);
+          outbox.retargetUnstarted(member.id, activeRequest.targetSession);
         }
       }
       // Synchronous transaction: no other drainer can claim a subset between the check and these writes.
@@ -371,7 +369,8 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
       // Moved, or not resolvable (the job gone or changed, or its seat draining), before any input: not a failed attempt.
       // The next pass claims it again for the current recipient once it resolves.
       releaseClaim();
-      return { status: "failed", occurrenceTracked: true, deferred: true, sent: false, inputPhase: "not_reached", targetSession: activeRequest.targetSession };
+      return { status: "failed", occurrenceTracked: true, deferred: true, sent: false, inputPhase: "not_reached", targetSession: activeRequest.targetSession,
+        ...(result.transportAttemptId ? { transportAttemptId: result.transportAttemptId } : {}) };
     }
     // A reminder whose send can't reach its seat ends, as on main. An artifact job keeps its receipt for custody only: a
     // refusal before input leaves it owed and the job active, as main leaves an artifact job (#4420).

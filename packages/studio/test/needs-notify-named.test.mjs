@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { notifyPass, requestIdOf, othersOf, SETTLE_MS, mailsOf } from "../server/places/needs-notify.mjs";
+import { notifyPass, requestIdOf, othersOf, SETTLE_MS, RETRY_MS, mailsOf } from "../server/places/needs-notify.mjs";
 import createCoreNetwork from "../modules/network/core.mjs";
 import { storeFor, _closeStores } from "../server/places/lib/context.mjs";
 
@@ -17,12 +17,14 @@ function world(t, { byView = { owner: [A], blair: [B] }, humans = [{ entityId: "
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "needs-notify-named-"));
   t.after(() => { _closeStores(); fs.rmSync(dir, { recursive: true, force: true }); });
   const cfg = { dataDir: dir, origins: ["https://studio.example.test"] };
-  const state = { sends: /** @type {any[]} */ ([]) };
+  const state = { sends: /** @type {any[]} */ ([]), rows: /** @type {Record<string, any>} */ ({}) };
   const get = async (/** @type {string} */ p) => {
     const u = new URL(p, "http://d"), view = u.searchParams.get("view");
     if (u.pathname === "/api/attention" && !view) return { status: 200, body: { items: [], perspective: { actingAs: { person: "owner@external" } } } };
     if (u.pathname === "/api/attention") return { status: 200, body: { items: (byView[view] ?? []).map((id) => ({ kind: "action", id: `queue:${id}`, asker: "build@team", summary: `Question ${id.slice(-4)}?` })) } };
     if (u.pathname === "/api/gateway/connections") return humans === null ? { status: 503, body: null } : { status: 200, body: { humans } };
+    const id = decodeURIComponent(u.pathname.split("/").pop() ?? "");
+    if (u.pathname.startsWith("/api/queue/") && state.rows[id]) return { status: 200, body: { qitemId: id, ...state.rows[id] } };
     return { status: 404, body: null };
   };
   const net = { notifyOwner: async (/** @type {any} */ x) => { state.sends.push(x); const c = refuse[x.to ?? ""]; return c ? { ok: false, refused: true, why: `The hub refused it: no (${c}).`, code: c } : { ok: true, id: x.requestId }; } };
@@ -31,6 +33,18 @@ function world(t, { byView = { owner: [A], blair: [B] }, humans = [{ entityId: "
   return { cfg, state, pass, at: (/** @type {number} */ t) => { now = t; } };
 }
 const settle = async (/** @type {any} */ w) => { await w.pass(); w.at(T0 + SETTLE_MS); return w.pass(); };
+
+test("a named person's held notice stays final and leaves their question open", async (t) => {
+  const w = world(t, { byView: { owner: [], blair: [B] } });
+  await settle(w);
+  assert.equal(w.state.sends.length, 1); assert.equal(w.state.sends[0].to, "Blair");
+  const id = w.state.sends[0].requestId;
+  w.state.rows[id] = { state: "done", resolution: "The owner has had today's notices, so this goes in their daily email. It's in Needs you now.", tsUpdated: "2026-12-14T10:06:00Z" };
+  w.at(T0 + SETTLE_MS + 60_000); await w.pass();
+  assert.equal(mailsOf(w.cfg, "blair").get(B)?.state, "held");
+  w.at(T0 + 10 * RETRY_MS); await w.pass();
+  assert.equal(w.state.sends.length, 1, "the named person's daily email owns this notice now");
+});
 
 test("the owner's question goes to person:owner as before; Blair's to Blair, in a mail of its own", async (t) => {
   const w = world(t), r = await settle(w);

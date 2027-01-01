@@ -4,7 +4,9 @@
 // `running` session away from running/active across node-inventory (which
 // feeds `rig ps --nodes` + node detail) and the topology graph — carrying the
 // evidence. `verified`, `tmux_unavailable`, and an ABSENT verdict must leave
-// the existing projection unchanged (no false-green flip; no-regression).
+// the existing projection unchanged (no false-green flip; no-regression),
+// except a `tmux_unavailable` verdict for a server that answers nothing at all
+// (reason `tmux_not_answering`), which reads `not_answering`.
 
 import { describe, it, expect } from "vitest";
 import type Database from "better-sqlite3";
@@ -47,8 +49,15 @@ describe("deriveNodeLifecycleState identity gate (unit)", () => {
     expect(deriveNodeLifecycleState({ ...base, sessionStatus: "running", identityVerdict: null })).toBe("running");
     expect(deriveNodeLifecycleState({ ...base, sessionStatus: "running" })).toBe("running");
   });
-  it("running + tmux_unavailable → running (transient blip is not a mismatch)", () => {
+  // tmux_unavailable used to read running whatever stood behind it. A server that answers nothing at all (its listing
+  // ended at the deadline and a quick check got no answer) is positive evidence the seat can't be reached: it reads
+  // not_answering, still never stopped. Any other unavailable reading (an unreadable listing, a permission error) is
+  // still a blip, and reads running as before.
+  it("running + tmux_unavailable → running for an unreadable listing; not_answering when the server answers nothing", () => {
     expect(deriveNodeLifecycleState({ ...base, sessionStatus: "running", identityVerdict: "tmux_unavailable" })).toBe("running");
+    expect(deriveNodeLifecycleState({ ...base, sessionStatus: "running", identityVerdict: "tmux_unavailable", identityReason: "tmux_unavailable" })).toBe("running");
+    expect(deriveNodeLifecycleState({ ...base, sessionStatus: "running", identityVerdict: "tmux_unavailable", identityReason: "tmux_not_answering" })).toBe("not_answering");
+    expect(deriveNodeLifecycleState({ ...base, sessionStatus: "detached", identityVerdict: "tmux_unavailable", identityReason: "tmux_not_answering" })).not.toBe("not_answering");
   });
   it("running + binding_absent → running (live target with missing binding is named but non-down-ranking)", () => {
     expect(identityVerdictDownranksRunning("binding_absent")).toBe(false);
@@ -492,6 +501,31 @@ describe("agent liveness beside the lifecycle", () => {
       const status = new SeatStatusService({ rigRepo: new RigRepository(db) }).getStatusByNodeId("n1");
       expect(status.ok && status.status.agent_liveness).toEqual(entry.agentLiveness);
       expect(status.ok && status.status.lifecycle_state).toBe("running");
+    } finally {
+      db.close();
+    }
+  });
+
+  // A crashed Claude (kill -9, its pane back at a shell prompt): the identity poll's two-sample idle-shell proof records
+  // agent_exited_to_shell. The seat then reads its agent exited, and its activity unknown, never the last hook's "working".
+  it("a seat whose agent exited to its shell reads agent exited and activity unknown, not the last hook's working", async () => {
+    const db = createFullTestDb();
+    try {
+      seedRunningSeat(db);
+      new SeatIdentityStore(db).upsert(observed("mismatch", "agent_exited_to_shell" as never, "bash", { evidenceSource: "pane_process" }));
+      const entry = read(db);
+      expect(entry.agentLiveness).toEqual({ state: "exited", reason: "agent_exited_to_shell", command: "bash", observedAt: "2026-07-02T12:00:00.000Z" });
+      const [withActivity] = await attachAgentActivity([entry], {
+        tmuxAdapter: { capturePaneContent: () => { throw new Error("not captured"); } } as never,
+        activityStore: { getLatestForNode: () => ({ state: "running", reason: "hook" }) } as never,
+        now: new Date("2026-07-02T12:00:01.000Z"),
+      });
+      expect(withActivity!.agentActivity).toMatchObject({ state: "unknown", reason: "agent_exited_to_shell" });
+      const status = new SeatStatusService({ rigRepo: new RigRepository(db) }).getStatusByNodeId("n1");
+      expect(status.ok && status.status.agent_liveness).toEqual(entry.agentLiveness);
+      // An adopted seat (origin=claimed) says so, so rig ps can give it rig unclaim rather than steps rig seat stop refuses.
+      db.prepare("UPDATE sessions SET origin = 'claimed'").run();
+      expect(read(db).agentLiveness).toEqual({ state: "exited", reason: "agent_exited_to_shell", command: "bash", observedAt: "2026-07-02T12:00:00.000Z", adopted: true });
     } finally {
       db.close();
     }

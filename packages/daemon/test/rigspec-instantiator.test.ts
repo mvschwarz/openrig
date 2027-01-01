@@ -446,6 +446,20 @@ describe("RigInstantiator", () => {
     try { db.exec("DROP TRIGGER block_session_update"); } catch { /* may not exist */ }
   });
 
+  it.each([true, false])("launches and records a node whose id is __proto__ (with an edge: %s)", async (withEdge) => {
+    const result = await createInstantiator().instantiate(validSpec({
+      nodes: [
+        { id: "__proto__", runtime: "claude-code", cwd: "/" },
+        { id: "b", runtime: "claude-code", cwd: "/" },
+      ],
+      edges: withEdge ? [{ from: "__proto__", to: "b", kind: "delegates_to" }] : [],
+    }));
+
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+    const roster = db.prepare("SELECT payload FROM events WHERE type = 'topology.roster_recorded'").get() as { payload: string };
+    expect(JSON.parse(roster.payload).intendedNodeIds).toHaveLength(2);
+  });
+
   it("dependency cycle -> instantiate_error", async () => {
     const spec = validSpec({
       nodes: [

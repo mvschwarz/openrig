@@ -27,6 +27,7 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { mergeManagedBlock, MANAGED_BLOCK_START, MANAGED_BLOCK_END } from "../src/domain/managed-blocks.js";
+import { managedBlockRecords } from "../src/domain/managed-block-records.js";
 import { appendIsCleanupSafe, seatGuidance } from "../src/domain/restore-guidance.js";
 import type { ResolvedStartupFile, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { NodeStartupSnapshot } from "../src/domain/types.js";
@@ -40,6 +41,7 @@ import { replaceFile } from "../src/adapters/replace-file.js";
 import { ContextMonitor } from "../src/domain/context-monitor.js";
 import { folderPresent } from "../src/domain/cwd-resolution.js";
 import { getNodeDetail } from "../src/domain/node-inventory.js";
+import { restoreRefusalNext } from "../src/domain/existing-rig-restore.js";
 
 const TOKEN = "tok-lead";
 
@@ -219,7 +221,9 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
   async function downThenUpExisting(rigId: string, guidanceFile: string, opts: SeatOptions & { betweenDownAndUp?: () => void; noPane?: boolean; routerLine?: "yes" | "no"; paneCwd?: string; fsOps?: true;
     panesAfterLaunch?: Array<{ id: string; cwd: string }> | "fails"; realClaude?: ClaudeCodeAdapter; cwdOverride?: string;
     /** The pane's folder once the harness has started (a harness or startup step that changes directory). */
-    paneCwdAfterHarness?: string } = {}) {
+    paneCwdAfterHarness?: string;
+    /** The restore's seat freshness step (seat-freshness), when the test watches it. */
+    seatFreshness?: (input: unknown) => Promise<unknown> } = {}) {
     const runtime = opts.runtime ?? "claude-code";
     let harnessStarted = false;
     const tmux = mockTmux({ noPane: opts.noPane, panesAfterLaunch: opts.panesAfterLaunch,
@@ -257,6 +261,7 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
         createFolder: (dir: string) => { fs.mkdirSync(dir, { recursive: true }); } }),
       tmuxAdapter: tmux, claudeResume, codexResume,
       ...(opts.routerLine ? { routerLineSettings: { resolveOne: () => ({ value: opts.routerLine === "yes", source: "file", defaultValue: false }) } as never } : {}),
+      ...(opts.seatFreshness ? { seatFreshness: opts.seatFreshness } : {}),
       // The pane's process tree shows the same native session resumed (the joined-resume proof).
       listProcesses: async () => [
         { pid: 1234, ppid: 1, command: "zsh" },
@@ -286,6 +291,28 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     expect(result.rigResult).toBe("fully_restored");
   });
 
+  it("a resumed seat is told what OpenRig changed: a block put back from a changed source, not one put back as it was", async () => {
+    const { rigId, guidanceFile } = launchedSeat();
+    const records = managedBlockRecords(db);
+    records.set(guidanceFile, "lead-role", "You lead this team.");
+    records.set(guidanceFile, "SOP.md", "How work flows here.");
+    const seatFreshness = vi.fn(async () => "sent");
+    await downThenUpExisting(rigId, guidanceFile, { seatFreshness,
+      betweenDownAndUp: () => fs.writeFileSync(path.join(spec, "SOP.md"), "How work flows here, after the upgrade.") });
+    expect(seatFreshness).toHaveBeenCalledTimes(1);
+    expect(seatFreshness).toHaveBeenCalledWith(expect.objectContaining({ rigId, logicalId: "lead", runtime: "claude-code", cwd,
+      guidance: { file: guidanceFile, updated: ["SOP.md"], kept: [] } }));
+    // The resumed session is named, so the notice reads the seat's launch from before it (its rig command then).
+    expect(seatFreshness).toHaveBeenCalledWith(expect.objectContaining({ launchedSessionId: expect.any(String) }));
+    // The person's answer to the seat-skills line goes with it, so a Codex seat's blocks file follows the same rule.
+    expect(seatFreshness).toHaveBeenCalledWith(expect.objectContaining({ seatSkillsLineYes: expect.any(Boolean) }));
+    expect(fs.readFileSync(guidanceFile, "utf-8")).toContain("How work flows here, after the upgrade.");
+    // A second down and up with nothing changed: the blocks come back as they were, which isn't news.
+    const unchanged = vi.fn(async () => "unchanged");
+    await downThenUpExisting(rigId, guidanceFile, { seatFreshness: unchanged });
+    expect(unchanged).toHaveBeenCalledWith(expect.objectContaining({ guidance: { file: guidanceFile, updated: [], kept: [] } }));
+  });
+
   // OpenRig's home moved, so the seat's saved folder isn't on this machine and its terminal starts in the
   // tmux server's fallback folder. The restore names the folder the seat started in, doesn't recreate the old one just to
   // hold a guidance file nothing reads there, and reports the seat running without that guidance.
@@ -303,7 +330,7 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     expect(result.warnings).toContain(`Restore: lead's working directory ${cwd} doesn't exist on this machine, so it started in `
       + `${startedIn}. To launch this rig's seats in another directory for this run: rig up poc --existing --cwd <dir>.`);
     expect(result.warnings.join("\n")).toContain(`lacks the OpenRig blocks lead-role, SOP.md, because ${cwd} doesn't exist on this machine`);
-    expect(result.warnings.join("\n")).not.toContain("put back missing blocks");
+    expect(result.warnings.join("\n")).not.toContain("missing startup block");
   });
 
   // `rig up --existing --cwd <dir>` with a folder this machine doesn't have: a restore doesn't create it, so the terminal
@@ -567,7 +594,7 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
 
   it("only a missing block is put back: an existing block keeps its content, and user text is preserved", async () => {
     const { rigId, guidanceFile } = launchedSeat({ userText: "# My project notes\nKeep tests fast.\n" });
-    const { fileAtHarnessStart } = await downThenUpExisting(rigId, guidanceFile, {
+    const { fileAtHarnessStart, result } = await downThenUpExisting(rigId, guidanceFile, {
       betweenDownAndUp: () => {
         // After down: the user's text survived teardown. Someone re-adds the role block with
         // different words; the SOP block is still missing. The sources have changed since.
@@ -585,6 +612,8 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     // The missing block is rebuilt from the saved source path's CURRENT bytes (not a byte snapshot).
     expect(fileAtHarnessStart).toContain(MANAGED_BLOCK_START("SOP.md"));
     expect(fileAtHarnessStart).toContain("Current SOP text.");
+    // The restore says what it did, as done: not an instruction to put the block back by hand.
+    expect(result.warnings.join("\n")).toContain(`Restore guidance: lead: OpenRig put back 1 missing startup block (SOP.md) in ${guidanceFile}.`);
   });
 
   it.each([false, true])("replays nothing into the conversation (pod-aware: %s): no startup files delivered, no send_text, no actions", async (podAware) => {
@@ -944,5 +973,20 @@ describe("an older saved selection whose openrig-start.md has no ownerRoot", () 
   it("with its ownerRoot, the same entry anchors the block (control)", () => {
     const guidance = seatGuidance(snapshot(true), "/team/work", undefined, () => true, () => "text");
     expect(guidance?.items.map((item) => item.blockId)).toEqual(["SOP.md", "openrig-start.md", "openrig-context-entry.md"]);
+  });
+});
+
+// The refusal's next step names commands that run as written: the fresh start needs its reason (rig seat launch refuses it without).
+describe("rig up --existing's refusal names commands that run as written", () => {
+  it("names rig launch first, then the fresh start with its --reason and what it needs", () => {
+    // One seat per command: a launch with --seats resumes a stale snapshot's older conversation; the one-seat form follows the current one.
+    expect(restoreRefusalNext("poc")).toBe("Bring each seat back with: rig launch poc <seat>, one seat per command, which resumes its recorded "
+      + "conversation where its restore policy allows. Start a seat fresh only when it has none to resume, and only if it has saved "
+      + "startup context (without it a fresh launch refuses): rig seat launch <seat> --fresh --recap --reason \"<why>\"");
+  });
+  // rig launch needs a usable snapshot too, so with none the refusal says to take one first (launch's own refusal says the same).
+  it("with no usable snapshot, says to take one before rig launch", () => {
+    const text = restoreRefusalNext("poc", { noSnapshot: true });
+    expect(text.startsWith("rig launch needs a usable snapshot too: take one with rig snapshot poc. Then bring each seat back with: rig launch poc <seat>")).toBe(true);
   });
 });

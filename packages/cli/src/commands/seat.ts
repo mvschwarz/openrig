@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
 import { accountHomePlanMatches, switchOutcomeLines, switchPlanSettingLines } from "../lib/account-home-switch.js";
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
-import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, terminalAuthHeaders } from "../client.js";
+import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, SEAT_LAUNCH_TIMEOUT_MS, terminalAuthHeaders } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
@@ -34,6 +35,9 @@ function resumeTokenStdinExample(session: string, reason: string): string {
 
 interface SeatStatusResponse {
   nativeInput?: { input: boolean; wake: boolean; cancel: boolean; unresolved?: Record<string, unknown>[]; recovery?: string; target: { runId: string; nativeTurnId: string } | null };
+  /** #5208: the seat declares Codex PreToolUse or PostToolUse hooks; where each stands is read from its own route. */
+  declaresCodexToolHooks?: true;
+  codexToolHooks?: Array<{ resource: string; event?: string; matcher?: string; command?: string; written: string; trusted: string; enabled: string; inEffect: string; detail: string }>;
   /** What OpenRig's own refocus hook has recorded for this seat (Claude and Codex seats). */
   refocus?: { lastRecordedAt: string | null; currentConversation: boolean | "unknown"; noIdentity?: true; detail: string };
   permission_stop?: { state: "unavailable"; command: "unavailable"; origin: "unknown" }
@@ -106,7 +110,8 @@ interface SeatStatusResponse {
   /** The seat's state as `rig ps --nodes` shows it; absent from an older daemon. */
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
-  agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversation_unverified?: { since: string; detail: string };
   launch_cwd?: string | null;
@@ -146,6 +151,9 @@ interface SeatStatusError {
   processLimits?: Record<string, unknown>;
   /** #3915: a failed handover's warnings, raised before it failed. */
   warnings?: string[];
+  /** Stop progress returned by Core when a later launch check refuses. */
+  stopPhase?: string;
+  partialEffect?: boolean;
 }
 
 interface SeatHandoverPlan {
@@ -383,10 +391,17 @@ function printHuman(status: SeatStatusResponse): void {
       : last ? `${last.state} on ${last.qitemId} at ${last.at}` : "none recorded"}. Work sent to it waits until that program reads its queue.`);
   } else {
     console.log(`Session: ${status.standby_stopped ? "standby (wakes for queued work)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
-      ? "needs attention (its session record is running; rig ps shows it as att)" : display(status.session_status, "unknown")}`);
+      ? "needs attention (its session record is running; rig ps shows it as att)"
+      : status.lifecycle_state === "not_answering" ? "not answering (its session record is running, but its tmux server gives no answer)"
+      : display(status.session_status, "unknown")}`);
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
+  if (agent?.state === "exited") {
+    console.log(`Agent: exited: the pane holds an idle ${agent.command} with nothing running in it (identity check at `
+      + `${agent.observedAt}). ${status.origin === "claimed" ? adoptedExitedText(status.seat_ref)
+        : exitedRecoveryText({ seat: status.seat_ref, rig: status.rig_name, logicalId: status.logical_id })}`);
+  }
   if (agent?.state === "not_verified") {
     console.log(`Agent: not verified: the pane's foreground is ${agent.command}, not a verified ${status.runtime ?? "agent"} agent `
       + `(identity check at ${agent.observedAt}). It may have exited to its shell, or run behind a wrapper; rig capture `
@@ -428,6 +443,12 @@ function printHuman(status: SeatStatusResponse): void {
   } else if (observed) console.log(`Observed compactions: unknown (${observed.reason})`);
   if (observed?.managedAttemptContext) console.log(`  Managed attempt (${observed.managedAttemptContext.stage}, not counted above): ${observed.managedAttemptContext.detail}`);
   if (status.refocus) console.log(`Refocus: ${status.refocus.detail}`);
+  if (status.declaresCodexToolHooks && !status.codexToolHooks) console.log("Codex tool hooks: declared, but where they stand couldn't be read");
+  for (const hook of status.codexToolHooks ?? []) {
+    const what = !hook.event ? "" : ` ${hook.event}${hook.matcher !== undefined ? ` on ${terminalJson(hook.matcher)}` : ""} ${terminalJson(hook.command)} (${hook.event === "PreToolUse" ? "runs before the call and can stop it" : "runs after the call and can't prevent it"})`;
+    console.log(`Codex tool hook ${terminalJson(hook.resource)}${what}: written ${hook.written}, trusted ${hook.trusted}, turned on ${hook.enabled}, in effect ${hook.inEffect}`);
+    console.log(`  ${hook.detail}`);
+  }
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);
   if (status.permissions?.account) {
@@ -507,8 +528,8 @@ function printHuman(status: SeatStatusResponse): void {
 
 /** #4443: the runtime is ready, and the conversation it was asked to resume isn't proven yet. */
 export function conversationUnverifiedLine(unverified: { since: string; detail: string }): string {
-  return `Conversation: unverified since ${unverified.since}: the runtime is ready, but the conversation it was asked to `
-    + `resume isn't proven. A later match in Codex's own records marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
+  return `Conversation: unverified since ${unverified.since}: the seat is running, but the conversation it was asked to `
+    + `resume isn't proven. A later proof of that conversation marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
 }
 
 function printHumanHandoverPlan(plan: SeatHandoverPlan): void {
@@ -652,6 +673,12 @@ function printHumanSwitchClient(r: SeatSwitchClientResponse): void {
 
 function printSeatError(error: SeatStatusError, fallback: string): void {
   console.error(error.message ?? error.error ?? fallback);
+  if (error.partialEffect === true) {
+    console.error(`Stop progress: ${error.stopPhase?.replaceAll("_", " ") ?? "unknown"}; terminal changes may have occurred.`);
+  }
+  if (error.partialEffect === true) {
+    console.error("Detached clients may need their terminal view reopened.");
+  }
   if (error.guidance) {
     console.error(error.guidance);
   }
@@ -690,6 +717,33 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
     console.log(JSON.stringify(result.data, null, json ? undefined : 2));
     if (result.status >= 400) process.exitCode = result.status >= 500 ? 2 : 1;
   };
+  cmd.command("rename")
+    .argument("<seat>", "Canonical session, logical id or exact durable node id on this daemon")
+    .requiredOption("--to <pod.member>", "New logical name in the same rig; no alias remains")
+    .option("--dry-run", "List stopped-seat readiness, files, work, timers, bindings and omissions without changing anything")
+    .option("--rename-id <id>", "Retry this exact operation after a lost answer or an interrupted file move")
+    .option("--reason <text>", "Why the seat is renamed; required for apply")
+    .option("--operator <address>", "Operator when no managed sender identity is present")
+    .option("--json", "Print JSON for agents")
+    .description("Rename an intentionally stopped managed seat in place, preserving its identity and leaving its old name free")
+    .action(async (source: string, opts: { to: string; dryRun?: boolean; renameId?: string; reason?: string; operator?: string; json?: boolean }) => {
+      if (!opts.dryRun && !opts.reason?.trim()) { console.error("Apply needs --reason <text>; use --dry-run to inspect first."); process.exitCode = 1; return; }
+      const deps = getDeps(), daemon = await getDaemonStatus(deps.lifecycleDeps);
+      if (!daemonStatusGuard(daemon, { json: opts.json })) return;
+      const renameId = opts.dryRun ? undefined : opts.renameId ?? `rename-${randomUUID()}`;
+      if (renameId) console.error(`Rename id: ${renameId}. If the answer is lost, repeat this command with --rename-id ${renameId}; its recorded node is used even if the old name is reused.`);
+      try {
+        const result = await deps.clientFactory(getDaemonUrl(daemon)).post<Record<string, unknown>>("/api/seat/rename", {
+          source, to: opts.to, dryRun: !!opts.dryRun,
+          ...(renameId ? { renameId } : {}), ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.operator ? { operator: opts.operator } : {}),
+        }, { timeoutMs: 60_000 });
+        console.log(JSON.stringify(result.data, null, opts.json ? undefined : 2));
+        if (result.status >= 400 || result.data.ok !== true) process.exitCode = 1;
+      } catch (error) {
+        console.error(`Rename outcome is unknown: ${error instanceof Error ? error.message : "daemon request failed"}. ${renameId ? `Retry the same command with --rename-id ${renameId}.` : "Preview again."}`);
+        process.exitCode = 1;
+      }
+    });
   cmd.command("history")
     .requiredOption("--rig <rig>", "Rig name or ID")
     .requiredOption("--node-id <id>", "Exact durable node ID")
@@ -928,6 +982,12 @@ Examples:
 
       const client = deps.clientFactory(getDaemonUrl(daemon));
       const res = await client.get<SeatStatusResponse | SeatStatusError>(`/api/seat/status/${encodeURIComponent(seat)}`);
+      if (res.status < 400 && (res.data as SeatStatusResponse).declaresCodexToolHooks) {
+        // The daemon asks Codex here, so it gets longer, and a failed read leaves the rest of the status as it is.
+        const hooks = await client.get<{ hooks?: SeatStatusResponse["codexToolHooks"] }>(`/api/seat/codex-tool-hooks/${encodeURIComponent(seat)}`, { timeoutMs: 15_000 })
+          .then((answer) => answer.status < 400 ? answer.data.hooks : undefined, () => undefined);
+        if (hooks) (res.data as SeatStatusResponse).codexToolHooks = hooks;
+      }
 
       if (opts.json) {
         console.log(terminalJson(res.data, 2));
@@ -1033,7 +1093,7 @@ rig seat handover, THEN retarget the view. Examples:
   cmd
     .command("clear-attention")
     .argument("<session>", "Canonical session name (e.g. dev-impl@my-rig)")
-    .option("--reason <text>", "Attest startup or subset-restore attention, or that a prompt the latest hook names is gone; cannot bypass full-restore or pane-identity checks")
+    .option("--reason <text>", "Attest startup or subset-restore attention, acknowledge a full restore's attention its checks can't settle (recovery stays unproven), or say a prompt the latest hook names is gone; cannot bypass pane-identity checks")
     .option("--json", "JSON output for agents")
     .description("Reconcile seat attention using the checks for its attention class")
     .addHelpText("after", `
@@ -1046,9 +1106,13 @@ Examples:
 also say a prompt is gone: when the seat's latest hook still says it waits on a
 person (a permission prompt declined or answered with no hook after) and sends
 are refused, --reason "<what you saw>" records the prompt cleared. Each send
-still checks the pane for a prompt it recognizes. It does
-not bypass full-restore continuity or pane-identity checks. Acknowledgment alone
-does not prove that the original conversation resumed.
+still checks the pane for a prompt it recognizes. A full restore's attention is
+first checked against the live seat; when that check can't settle it, --reason
+acknowledges it and prints what stays unproven. The outcome stays as it was:
+acknowledgment never records the conversation as resumed. It covers only the
+attempt and occupant you addressed: a newer occupant, a changed binding or
+token, or a restore that includes the seat while it was checked is not
+acknowledged. It does not bypass pane-identity checks.
 If the recorded native token needs correction and you know the actual token:
 ${process.platform === "win32" ? "In PowerShell:\n" : ""}  ${resumeTokenStdinExample("dev-impl@my-rig", "verified native token")}
 Then rerun clear-attention to check the live evidence. Setting the token alone,
@@ -1082,6 +1146,13 @@ identity remains unverified; a version number alone cannot clear it.
         process.exitCode = 1;
         return;
       }
+      const ack = res.data["acknowledgment"] as { attemptId?: number; from?: string; unproven?: { code?: string; detail?: string };
+        paneIdentity?: string } | undefined;
+      if (ack) {
+        console.log(`Acknowledged ${session}'s full-restore attention (attempt ${ack.attemptId}, ${ack.from}): recovery not proven (${ack.unproven?.code}: ${ack.unproven?.detail})`
+          + (ack.paneIdentity === "unverified" ? ". Its pane identity is still unverified; only live evidence clears that." : ""));
+        return;
+      }
       const clearedBy = res.data["clearedBy"] as string | undefined;
       const from = res.data["from"] as string | undefined;
       console.log(`Cleared ${session}: ${from} -> ready (${clearedBy})`);
@@ -1092,7 +1163,7 @@ identity remains unverified; a version number alone cannot clear it.
   // Thin CLI over the daemon's SeatLifecycleService; refusals print message +
   // guidance + match list exactly as the daemon named them.
   const runLifecycleVerb = async (
-    path: "set-terminal-policy" | "set-model" | "set-env" | "set-startup-text" | "set-cwd" | "set-launch-wrapper" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
+    path: "set-terminal-policy" | "set-model" | "set-env" | "set-env-cas" | "set-startup-text" | "set-cwd" | "set-launch-wrapper" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
     seat: string,
     body: Record<string, unknown>,
     opts: { json?: boolean },
@@ -1108,8 +1179,11 @@ identity remains unverified; a version number alone cannot clear it.
     let res;
     try {
       const route = `/api/seat/${path}/${encodeURIComponent(seat)}`;
-      res = path === "launch" || path === "continue" || path === "restart" || path === "restart-verify"
-        ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 120_000 })
+      res = path === "stop" && body["stopScopes"] === true
+        ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 150_000 })
+        // set-model waits for any operation already holding the seat, such as a restart (it's saved after it).
+        : path === "launch" || path === "continue" || path === "restart" || path === "restart-verify" || path === "set-model"
+        ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: SEAT_LAUNCH_TIMEOUT_MS })
         // #260: a dynamic Claude mode waits up to 5 s for the capability query before the
         // daemon answers, so the 5 s default deadline would abort before its refusal arrives.
         // A Codex profile change runs the native profile check (up to 10 s) before answering.
@@ -1122,14 +1196,30 @@ identity remains unverified; a version number alone cannot clear it.
             : await client.post<Record<string, unknown>>(route, body);
       const plan = res.data["plan"];
       if (onPlanRequired && res.status === 400 && res.data["code"] === "plan_required" && plan && typeof plan === "object") {
-        res = await client.post<Record<string, unknown>>(route, onPlanRequired(plan as Record<string, unknown>), { timeoutMs: 120_000 });
+        res = await client.post<Record<string, unknown>>(route, onPlanRequired(plan as Record<string, unknown>), { timeoutMs: SEAT_LAUNCH_TIMEOUT_MS });
       }
     } catch (err) {
+      // #5036: a daemon older than compare-and-set has no /set-env-cas route and answers 404. Refuse loudly; never fall
+      // back to the unconditional /set-env route, which would apply the write without the expectation. Only affirmative
+      // framework-level 404 plain text counts as a missing route; an empty/unreadable body may be a current daemon's
+      // business 404 whose answer was lost, so let it reach the generic handler instead of blaming an old daemon.
+      if (path === "set-env-cas" && err instanceof DaemonResponseError && err.status === 404
+        && /^(?:404\s+)?not\s*found$/i.test(err.bodySnippet.trim())) {
+        const unsupported = {
+          ok: false as const, code: "env_cas_unsupported", status: 404,
+          message: "The daemon does not support compare-and-set for set-env (the /api/seat/set-env-cas endpoint is missing; it may be older than this CLI).",
+          guidance: "Upgrade and restart the daemon, or remove --expect/--expect-absent and retry without a condition. Nothing was saved: the conditional request was not applied through the unconditional endpoint.",
+        };
+        if (opts.json) console.log(JSON.stringify(unsupported, null, 2));
+        else printSeatError(unsupported as unknown as SeatStatusError, "Seat set-env failed (HTTP 404)");
+        process.exitCode = 1;
+        return;
+      }
       // A record's answer can be lost in more ways than a timeout: a connection lost after the request was sent, or a
       // response that couldn't be read. Each may follow a recorded home, so each keeps the operation id.
       const recordAnswerLost = (path === "record-runtime-home" || path === "set-startup-text") && (err instanceof DaemonConnectionError || err instanceof DaemonResponseError);
       if ((path !== "launch" && path !== "launch-plan" && path !== "continue" && path !== "restart" && path !== "set-cwd" && path !== "set-startup-text"
-        && path !== "record-runtime-home") || !(err instanceof DaemonTimeoutError || recordAnswerLost)) throw err;
+        && path !== "record-runtime-home" && path !== "set-model") || !(err instanceof DaemonTimeoutError || recordAnswerLost)) throw err;
       const lost = err instanceof DaemonTimeoutError ? "The CLI timed out waiting for the daemon"
         : err instanceof DaemonResponseError ? "The daemon's answer couldn't be read" : "The connection to the daemon was lost";
       const error = path === "set-startup-text" ? {
@@ -1142,6 +1232,12 @@ identity remains unverified; a version number alone cannot clear it.
         status: "unknown",
         message: `${lost}; the runtime home may or may not have been recorded.`,
         guidance: `Run the same command again with --operation-id ${String(body["operationId"])}: it returns what was recorded, or records it once.`,
+      } : path === "set-model" ? {
+        ok: false as const,
+        code: "set_model_outcome_unknown",
+        status: "unknown",
+        message: `${lost}. A model change waits for any operation holding the seat, such as a restart, so it may still be saved.`,
+        guidance: "Running the same command again is safe: it waits its turn, then says whether the change was already saved.",
       } : path === "restart" ? {
         ok: false as const,
         code: "restart_outcome_unknown",
@@ -1157,6 +1253,27 @@ identity remains unverified; a version number alone cannot clear it.
       };
       if (opts.json) console.log(JSON.stringify(error, null, 2));
       else printSeatError(error, error.message);
+      process.exitCode = 1;
+      return;
+    }
+    if (path === "stop" && body["stopScopes"] === true && res.status < 400 && !res.data["scopeStop"]) {
+      res = { ...res, status: 502, data: { ...res.data, ok: false, code: "scope_cleanup_unreported",
+        message: "The daemon did not report scope cleanup; the session may have stopped. Upgrade the daemon before using --stop-scopes." } };
+    }
+    // #5036: a JSON 404 from an older daemon's missing CAS route is the same unsupported signal as a thrown 404.
+    // A current daemon also answers 404 for a business error (seat_not_found) with a body code; that must surface as the
+    // real error rather than being misreported as a missing route. Only a 404 without a business code means the route is absent.
+    const casBusiness404 = res.status === 404
+      && !!res.data && typeof res.data === "object"
+      && typeof (res.data as { code?: unknown }).code === "string";
+    if (path === "set-env-cas" && res.status === 404 && !casBusiness404) {
+      const unsupported = {
+        ok: false as const, code: "env_cas_unsupported", status: 404,
+        message: "The daemon does not support compare-and-set for set-env (the /api/seat/set-env-cas endpoint is missing; it may be older than this CLI).",
+        guidance: "Upgrade and restart the daemon, or remove --expect/--expect-absent and retry without a condition. Nothing was saved: the conditional request was not applied through the unconditional endpoint.",
+      };
+      if (opts.json) console.log(JSON.stringify(unsupported, null, 2));
+      else printSeatError(unsupported as unknown as SeatStatusError, "Seat set-env failed (HTTP 404)");
       process.exitCode = 1;
       return;
     }
@@ -1189,7 +1306,7 @@ identity remains unverified; a version number alone cannot clear it.
           guidance: `Inspect its current state: rig seat status ${shellQuote(seat)}`,
         }
         : res.data;
-      printSeatError(error as unknown as SeatStatusError, `Seat ${path} failed (HTTP ${res.status})`);
+      printSeatError(error as unknown as SeatStatusError, `Seat ${path === "set-env-cas" ? "set-env" : path} failed (HTTP ${res.status})`);
       process.exitCode = res.status >= 500 ? 2 : 1;
       return;
     }
@@ -1334,7 +1451,7 @@ identity remains unverified; a version number alone cannot clear it.
     .option("--operator <address>", "Operator recorded on the audit event when no session identity is present")
     .option("--json", "JSON output for agents")
     .description("Select native permissions for future managed launches; no relaunch or work-posture change")
-    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\nClaude --mode changes apply at the next managed launch, including a restore that resumes the conversation. In-place restart --keep-conversation uses the launch-time arguments, even with --restart-anyway: permission flags apply again; with none, Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.\n--rules takes a JSON object with allow, ask and deny lists only; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request or untrusted), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.")
+    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\nClaude --mode changes apply at the next managed launch, including a restore that resumes the conversation. In-place restart --keep-conversation uses the launch-time arguments, even with --restart-anyway: permission flags apply again; with none, Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.\n--rules takes a JSON object with allow, ask and deny lists only; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request, or untrusted on Codex before 0.149.0), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.")
     .action(async (seat: string, opts: { mode?: string; rules?: string; autoMode?: string; clearAutoMode?: boolean; codexPermissions?: string; codexProfile?: string; reason: string; operator?: string; json?: boolean }) => {
       if ([opts.mode, opts.rules, opts.autoMode, opts.clearAutoMode, opts.codexPermissions, opts.codexProfile].filter(value => value !== undefined).length !== 1) {
         console.error("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --codex-permissions <file> or --codex-profile <name>."); process.exitCode = 1; return;
@@ -1485,6 +1602,8 @@ Examples:
     .argument("<seat>", "Canonical session name or logical seat ref")
     .argument("[assignments...]", "KEY=VALUE to save; the value is everything after the first =")
     .option("--unset <name>", "Remove a name from this seat's own env (repeatable)", (value: string, all: string[]) => [...all, value], [] as string[])
+    .option("--expect <KEY=VALUE>", "Compare-and-set: write only if KEY currently equals VALUE (repeatable); mismatch changes nothing", (value: string, all: string[]) => [...all, value], [] as string[])
+    .option("--expect-absent <KEY>", "Compare-and-set: write only if KEY is currently unset (repeatable)", (value: string, all: string[]) => [...all, value], [] as string[])
     .requiredOption("--reason <text>", "Audit reason recorded on the node.env_changed event")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--json", "JSON output for agents")
@@ -1510,14 +1629,20 @@ carries the saved values; a rig made again from a spec file takes that spec's
 env: instead, so change the spec too to keep them there.
 Examples:
   rig seat set-env dev-impl@my-rig CLAUDE_CODE_AUTO_COMPACT_WINDOW=180000 --reason "longer window"
-  rig seat set-env dev.impl --unset HTTPS_PROXY --reason "proxy retired" --json`)
-    .action(async (seat: string, assignments: string[], opts: { unset: string[]; reason: string; operator?: string; json?: boolean }) => {
+  rig seat set-env dev.impl --unset HTTPS_PROXY --reason "proxy retired" --json
+  rig seat set-env dev.impl RESOURCE_DIGEST=A --expect RESOURCE_DIGEST=B --reason "rollback"
+  rig seat set-env dev.impl NEW_KEY=1 --expect-absent NEW_KEY --reason "claim once"`)
+    .action(async (seat: string, assignments: string[], opts: { unset: string[]; expect: string[]; expectAbsent: string[]; reason: string; operator?: string; json?: boolean }) => {
       if (assignments.length === 0 && opts.unset.length === 0) {
         console.error("Pass at least one KEY=VALUE or --unset KEY.");
         process.exitCode = 1;
         return;
       }
-      await runLifecycleVerb("set-env", seat, { set: assignments, unset: opts.unset, reason: opts.reason, operator: opts.operator }, opts, (data) => {
+      const cas = opts.expect.length > 0 || opts.expectAbsent.length > 0;
+      await runLifecycleVerb(cas ? "set-env-cas" : "set-env", seat, {
+        set: assignments, unset: opts.unset, reason: opts.reason, operator: opts.operator,
+        ...(cas ? { expect: opts.expect, expectAbsent: opts.expectAbsent } : {}),
+      }, opts, (data) => {
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
         const name = `${s?.logicalId}@${s?.rigName}`;
         const listing = (env: Record<string, string>) => Object.keys(env).length === 0 ? "  (none)"
@@ -1853,25 +1978,47 @@ Example:
   cmd
     .command("set-model")
     .argument("<seat>", "Canonical session name or logical seat ref")
-    .requiredOption("--model <id>", "Target model id (e.g. the canonical id an alias pin migrates to)")
+    .option("--model <id>", "Target model id (e.g. the canonical id an alias pin migrates to)")
+    .option("--clear", "Remove this seat's saved model; the running process is unchanged")
     .requiredOption("--reason <text>", "Audit reason recorded on the node.model_changed event")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--json", "JSON output for agents")
-    .description("Persist a seat's model id (audited); subsequent managed resumes use the new model")
+    .description("Persist a seat's model id, or clear it (audited); no restart")
     .addHelpText("after", `
 Session lineage is untouched — only nodes.model changes, and every managed
-resume/successor launch reads it at call time. Examples:
+resume/successor launch reads it at call time. A Claude continuation that
+reuses the running launch's arguments (an in-place restart, a provider
+switch) keeps its own --model; with none, it carries the saved model.
+--clear removes the saved model: a fresh start that a restore makes takes
+the spec's model, else the runtime's default; rig seat launch --fresh
+passes no model, so the runtime's default applies there. A restore doesn't
+bring back an older snapshot's model. Words such as default are saved as model names,
+not as a clear. A change asked while another operation holds the seat, such as a
+restart, waits for it and is saved after it; a restart launches with the model it
+read. Past the CLI's 120 s, it says the change may still be saved. Examples:
   rig seat set-model dev-impl@my-rig --model claude-fable-5 --reason "alias fable -> canonical"
-  rig seat set-model dev.impl --model claude-fable-5 --reason "canonical migration" --json`)
-    .action(async (seat: string, opts: { model: string; reason: string; operator?: string; json?: boolean }) => {
-      await runLifecycleVerb("set-model", seat, { model: opts.model, reason: opts.reason, operator: opts.operator }, opts, (data) => {
+  rig seat set-model dev.impl --model claude-fable-5 --reason "canonical migration" --json
+  rig seat set-model dev.impl --clear --reason "stop pinning a model"`)
+    .action(async (seat: string, opts: { model?: string; clear?: boolean; reason: string; operator?: string; json?: boolean }) => {
+      if (Boolean(opts.clear) === (opts.model !== undefined)) {
+        console.error("Pass exactly one of --model <id> or --clear.");
+        process.exitCode = 1;
+        return;
+      }
+      const body = opts.clear ? { clear: true, reason: opts.reason, operator: opts.operator } : { model: opts.model, reason: opts.reason, operator: opts.operator };
+      await runLifecycleVerb("set-model", seat, body, opts, (data) => {
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+        const cleared = data["to"] === null;
         if (data["changed"] === false) {
-          console.log(`Model for ${s?.logicalId}@${s?.rigName} already ${String(data["to"])} — no change recorded.`);
+          console.log(cleared && data["recorded"] === true
+            ? `Model for ${s?.logicalId}@${s?.rigName}: none saved already — the clear is recorded (audited), so a restore doesn't bring back an older snapshot's model.`
+            : cleared ? `Model for ${s?.logicalId}@${s?.rigName}: none saved already — no change recorded.`
+            : `Model for ${s?.logicalId}@${s?.rigName} already ${String(data["to"])} — no change recorded.`);
+          if (cleared && data["effect"]) console.log(String(data["effect"]));
           return;
         }
-        console.log(`Model for ${s?.logicalId}@${s?.rigName}: ${String(data["from"] ?? "none")} -> ${String(data["to"])} (audited).`);
-        console.log("The next managed resume/successor launch composes the new model.");
+        console.log(`Model for ${s?.logicalId}@${s?.rigName}: ${String(data["from"] ?? "none")} -> ${cleared ? "none (cleared)" : String(data["to"])} (audited).`);
+        console.log(cleared && data["effect"] ? String(data["effect"]) : "The next managed resume/successor launch composes the new model.");
       });
     });
 
@@ -2207,7 +2354,10 @@ command from current settings; launch does not replay a stored wrapper command.
 The seat launch environment and managed executable selection still apply.
 Preview is a read-only snapshot, not a reservation or a native readiness check.
 A successful preview exits 0; inspect launchable to decide whether launch is allowed.
-Unreadable tmux produces complete:false and unknown eligibility unless already blocked.
+Required startup files are checked, including inherited and culture files: missing
+files block launch; an unverifiable file gives complete:false and a warning but doesn't
+change launchable, since execution also warns and proceeds. Unknown tmux state gives
+unknown eligibility unless already blocked. Execution rechecks files before stopping anything.
 Examples:
   rig seat launch dev.impl --fresh --plan --json
   rig seat launch dev-impl@my-rig --fresh --reason "deliberate blank restart"
@@ -2307,8 +2457,9 @@ path: the claude its launch went through, a wrapper or shim the pane's shell fou
 first included. A claude that is a shell alias or function can't be run this way;
 the plan says so. It doesn't choose an account: the relaunch uses
 the seat's current auth reference, shown in the plan by name. It never installs an
-update, changes the model or retries. Afterwards only the new Claude's hooks are
-accepted for the seat. Linux and macOS.
+update or retries. It keeps the running --model, and a launch with none carries
+the seat's saved model (the plan's Model line says which). Afterwards only the new
+Claude's hooks are accepted for the seat. Linux and macOS.
 
 Results: restarted and nothing_to_change exit 0. not_started, incomplete and
 native_unknown exit 1. incomplete and native_unknown give a recovery command where
@@ -2507,10 +2658,14 @@ Examples:
     .argument("<seat>", "Canonical session name or logical seat ref")
     .requiredOption("--reason <text>", "Audit reason recorded on the session.stopped event")
     .option("--operator <address>", "Operator recorded on the audit event")
+    .option("--stop-scopes", "Also stop this seat's observed systemd scope (Linux only); no process-name search")
     .option("--json", "JSON output for agents")
     .description("Stop exactly one managed seat: kills only a live seat's tmux session, or keeps a seat never started down (audited)")
     .addHelpText("after", `
-Siblings are untouched. A dead seat is refused (use rig seat clean), except a
+With --stop-scopes, also stop this seat's own systemd scope observed before the session kill (Linux only).
+If no own scope or running process is observed, cleanup is skipped; no leftovers are searched for. An unloaded unit counts as stopped.
+An already absent session succeeds with this flag, but cannot rediscover a scope from an earlier failed cleanup.
+Siblings are untouched. Without that flag a dead seat is refused (use rig seat clean), except a
 seat that declares keep_alive: its stop is recorded, so it stays down. A seat
 that has never started (created without launching, or whose starts all ended
 before they were ready) has nothing to kill: its stop and reason are recorded, so
@@ -2543,9 +2698,11 @@ Running counts still exclude the stopped seat; stopping every seat leaves the
 rig stopped. Examples:
   rig seat stop dev-impl@my-rig --reason "wave boundary retirement"
   rig seat stop dev.impl --reason "stuck occupant" --json`)
-    .action(async (seat: string, opts: { reason: string; operator?: string; json?: boolean }) => {
-      await runLifecycleVerb("stop", seat, { reason: opts.reason, operator: opts.operator }, opts, (data) => {
+    .action(async (seat: string, opts: { reason: string; operator?: string; json?: boolean; stopScopes?: boolean }) => {
+      await runLifecycleVerb("stop", seat, { reason: opts.reason, operator: opts.operator, ...(opts.stopScopes ? { stopScopes: true } : {}) }, opts, (data) => {
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+        const scope = data["scopeStop"] as { message?: string } | undefined;
+        if (scope?.message) console.log(scope.message);
         if (data["alreadyDown"] || data["beforeFirstStart"]) {
           console.log(`${String(data["message"])} (seat ${s?.logicalId}@${s?.rigName})`);
           return;
@@ -2973,14 +3130,17 @@ function printClaudeRestartReport(data: Record<string, unknown>): void {
   console.log(`Target version: ${versions.target.value ?? "unknown"}. ${versions.target.detail}`);
   if (versions.observedAfter) console.log(`After: ${versions.observedAfter.executable ?? "executable unknown"}. ${versions.observedAfter.detail}`);
   const launch = data["launch"] as { cwd: string; configDir: { value: string | null; detail: string }; auth: { reference: string | null; detail: string };
-    model: string | null; effort: string | null; permissionMode: string | null; options: string[]; notCarried: string[]; wrapper: string[] | null };
-  console.log(`Kept: cwd ${launch.cwd}; model ${launch.model ?? "(no flag)"}; effort ${launch.effort ?? "(no flag)"}; permissions ${launch.permissionMode ?? "(no flag)"}.`);
+    model: string | null; modelNote?: string; effort: string | null; permissionMode: string | null; options: string[]; notCarried: string[]; wrapper: string[] | null };
+  // A daemon that names the model's evidence says it on its own line; an older one reports only the running model.
+  console.log(`Kept: cwd ${launch.cwd};${launch.modelNote ? "" : ` model ${launch.model ?? "(no flag)"};`} effort ${launch.effort ?? "(no flag)"}; permissions ${launch.permissionMode ?? "(no flag)"}.`);
+  if (launch.modelNote) console.log(`Model: ${launch.modelNote}`);
   console.log(`Config: ${launch.configDir.value ?? "default"} (${launch.configDir.detail}) Auth: ${launch.auth.reference ?? "none of its own"} (${launch.auth.detail})`);
   if (launch.wrapper) console.log(`Launch wrapper: ${launch.wrapper.join(" ")}.`);
   console.log(`Options sent: ${launch.options.join(" ") || "(none)"}.`);
   if (launch.notCarried.length) console.log(`Not carried: ${launch.notCarried.join(", ")}.`);
   for (const setting of data["settings"] as Array<{ name: string; result: string; detail: string }>) console.log(`Setting ${setting.name}: ${setting.result}. ${setting.detail}`);
-  for (const note of (data["savedNotApplied"] as string[] | undefined) ?? []) console.log(`Saved choice: ${note}`);
+  // The model's own line already says a saved model isn't applied.
+  for (const note of (data["savedNotApplied"] as string[] | undefined) ?? []) if (note !== launch.modelNote) console.log(`Saved choice: ${note}`);
   const change = data["change"] as { applies: boolean; reasons: string[]; unknown: string[] };
   console.log(change.applies ? "Something to change:" : "Nothing to change.");
   for (const reason of change.reasons) console.log(`  - ${reason}`);

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import { createHost } from "../server/host.mjs";
-import { EARLIER_FOR_GOOD, SESSION_WORDS } from "../web/places/agents/index.mjs";
+import { EARLIER_FOR_GOOD, SESSION_WORDS, earlierSaid } from "../web/places/agents/index.mjs";
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: true, appsRoot: null, roots: {} };
 const AGENTS = [{ key: "agent-aaa", seat: "lead@team", runtime: "claude-code", logicalId: "lead.orch", available: true, conversation: "conv-1", state: "running" }];
@@ -40,10 +40,14 @@ test("the page: a refusal a retry can't change has no Try again; gone, unreadabl
   for (const c of ["record_unreadable", "record_gone"]) assert.equal(EARLIER_FOR_GOOD.has(c), false, `${c} keeps Try again`);
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const load = src.slice(src.indexOf("const load = async () => {"), src.indexOf("const toggle = () =>"));
-  assert.match(load, /else if \(typeof r\?\.error === "string" && EARLIER_FOR_GOOD\.has\(r\.error\)\) \{ err = SESSION_WORDS\.cantOpen\(a\.name\); retry = false; \}/);
-  assert.match(load, /else \{ err = SESSION_WORDS\.cant\(a\.name\); retry = r\?\.supported !== false; \}/, "everything else keeps Try again");
-  assert.ok(load.indexOf("EARLIER_FOR_GOOD") < load.indexOf("SESSION_WORDS.cant(a.name)"), "the definite refusal is decided first");
+  assert.match(load, /else \[err, retry\] = earlierSaid\(r, a\.name\);/, "every refusal is worded by earlierSaid");
+  // Core kept no record: its own sentence, for good. The other definite refusals: can't be opened, for good.
+  assert.deepEqual(earlierSaid({ ok: false, error: "unsupported_runtime" }, "lead"), ["lead's earlier session can't be opened here: no record of it was kept.", false]);
+  for (const c of ["session_not_for_node", "record_identity_mismatch", "record_truncated", "invalid_session_ref", "invalid_since_bytes"]) assert.deepEqual(earlierSaid({ ok: false, error: c }, "lead"), ["lead's earlier session can't be opened here.", false], c);
   // Gone reads as gone ("no longer available"), not "just now", and keeps Try again (a record moved aside and put back reads again).
-  assert.match(load, /else if \(r\?\.gone === true \|\| r\?\.error === "record_gone"\) \{ err = SESSION_WORDS\.gone\(a\.name\); retry = true; \}/);
-  assert.ok(load.indexOf('"record_gone"') < load.indexOf("SESSION_WORDS.cant(a.name)"), "gone is decided before the general line");
+  assert.deepEqual(earlierSaid({ ok: false, error: "record_gone" }, "lead"), ["lead's earlier session is no longer available.", true]);
+  assert.deepEqual(earlierSaid({ ok: false, gone: true }, "lead"), ["lead's earlier session is no longer available.", true]);
+  // Everything else keeps Try again; an older relay that said not supported doesn't.
+  for (const r of [{ ok: false, error: "record_unreadable" }, { ok: false }, null]) assert.deepEqual(earlierSaid(r, "lead"), ["Couldn't read lead's earlier session just now.", true], JSON.stringify(r));
+  assert.deepEqual(earlierSaid({ ok: false, supported: false }, "lead"), ["Couldn't read lead's earlier session just now.", false]);
 });
