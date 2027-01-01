@@ -402,6 +402,17 @@ test("finding Studio: flags, then the environment, then the UI host running here
   assert.equal(foldersOf(studio, cfg, { folder: "/x/b" }, "/home/demo").editions, "/x/b");
 });
 
+test("finding Studio: a chosen config or folder finds its running host however the path is written (relative, trailing slash)", () => {
+  const ONE = " 6 node /second/ui/server/host.mjs --config /second/studio-ui.json\n";
+  const rel = path.relative(process.cwd(), "/second/studio-ui.json");
+  assert.deepEqual(findStudio({ flags: { config: rel }, env: {}, uid: 1, exists: () => true, ps: () => ONE }), { dir: "/second/ui", config: rel, pid: "6" }, "a relative --config");
+  assert.deepEqual(findStudio({ flags: { studio: "/second/ui/" }, env: {}, uid: 1, exists: () => true, ps: () => ONE }), { dir: "/second/ui/", config: "/second/studio-ui.json", pid: "6" }, "a --studio folder with a trailing slash");
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/second/ui/" }, uid: 1, exists: () => true, ps: () => ONE }), { dir: "/second/ui/", config: "/second/studio-ui.json", pid: "6" }, "the environment's folder with a trailing slash");
+  // Still strict: a relative config naming another file isn't this host's.
+  const other = findStudio({ flags: { config: path.relative(process.cwd(), "/other/studio-ui.json") }, env: {}, uid: 1, exists: () => true, ps: () => ONE });
+  assert.equal(other.dir, null); assert.match(other.why, /no Studio running here uses /);
+});
+
 // Studio's workstream registry as Studio writes it: each workstream lists its slices.
 function registryDir(streams, raw) {
   const d = tmp();

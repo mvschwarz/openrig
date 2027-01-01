@@ -145,7 +145,7 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   }
   // The one running Studio is taken only when nothing chose one: a chosen config (or folder) takes only the host running THAT one, never
   // another instance's code with this config.
-  const pick = found.find((f) => (!dir || f.dir === dir) && (!config || f.config === config)) ?? (found.length === 1 && !dir && !config ? found[0] : null);
+  const pick = found.find((f) => (!dir || same(dir, f.dir)) && (!config || same(config, f.config))) ?? (found.length === 1 && !dir && !config ? found[0] : null);
   // A choice that found no running host to complete it says what was looked for, never "the validator is missing".
   const miss = !pick && (dir ? !config : !!config) ? `no Studio running here uses ${config ?? dir}${listWhy ? ` (${listWhy})` : ""}; pass both --studio <its code folder> and --config <its studio-ui.json>.`
     : !pick && !dir && !config && listWhy ? `${listWhy}, so the running Studio wasn't found; pass --studio and --config.` : "";
