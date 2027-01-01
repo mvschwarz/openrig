@@ -41,7 +41,7 @@ describe("wake records: inline review controls", () => {
     new WakeGate({ attempts, reader: wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false }), seatOf,
       readSendResult: (result) => sendReceipt(result as SendResult), ...(now ? { now } : {}) });
 
-  it("a queue wake whose route throws is completed as uncertain, and the error still reaches the caller", async () => {
+  it("a queue wake whose route throws before any input route is completed as not delivered (M1), and the error still reaches the caller", async () => {
     db = createFullTestDb();
     const rigRepo = new RigRepository(db);
     const registry = new SessionRegistry(db);
@@ -60,7 +60,7 @@ describe("wake records: inline review controls", () => {
     finally { log.mockRestore(); }
     expect(transport.send).not.toHaveBeenCalled();
     expect(db.prepare("SELECT fact, reporter, completed_at IS NOT NULL AS done FROM wake_attempts").get())
-      .toEqual({ fact: "failed-effect-unknown", reporter: "openrig-observed", done: 1 });
+      .toEqual({ fact: "not-delivered", reporter: "openrig-observed", done: 1 });
   });
 
   it("the bridge's settlement finds the deposit through an outbox index, not a scan", () => {

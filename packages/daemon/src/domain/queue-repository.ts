@@ -4123,9 +4123,11 @@ export class QueueRepository {
         committedOutboxIds, trigger, recheckMembers, explicit);
     }
     let transportAttemptId: string | null = null;
+    let inputRouteCalled = false;
     const sent: { result: Awaited<ReturnType<QueueNudgeTransport["send"]>> | null } = { result: null };
     return this.performWakeSendRoute(qitemId, destinationSession, sourceSession, bodyOverride, prebuiltText,
-      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; }, (res) => { sent.result = res; }).then((outcome) => {
+      committedOutboxIds, trigger, recheckMembers, explicit, (id) => { transportAttemptId = id; }, (res) => { sent.result = res; },
+      () => { inputRouteCalled = true; }).then((outcome) => {
       // The entry the bridge holds, when the caller didn't name one (a plain nudge): the one the send itself returned, so
       // the bridge's end joins this attempt. A grouped deposit is named by its first entry.
       const outboxId = committedOutboxIds?.[0] ?? sent.result?.outboxIds?.[0] ?? null;
@@ -4145,9 +4147,10 @@ export class QueueRepository {
       }
       return outcome;
     }, (err: unknown) => {
-      // The route threw (a standby preflight's read, for one) instead of returning an outcome. As the watchdog's record
-      // does, the attempt is completed as uncertain, never as not delivered, and the original error goes on to the caller.
-      gate.complete(attemptId, { fact: "failed-effect-unknown", reporter: "openrig-observed",
+      // The route threw (a standby preflight's read, for one) instead of returning an outcome. Before any input route was
+      // called nothing can have reached the seat: that is a positive not-delivered, so the wake is owed again. Once one
+      // was called the attempt is uncertain, never not delivered. The original error goes on to the caller either way.
+      gate.complete(attemptId, { fact: inputRouteCalled ? "failed-effect-unknown" : "not-delivered", reporter: "openrig-observed",
         outboxId: committedOutboxIds?.[0] ?? null, transportAttemptId });
       throw err;
     });
@@ -4167,6 +4170,8 @@ export class QueueRepository {
     onDeliveryEvidence?: (attemptId: string) => void,
     /** Told the terminal send's own result, before the queue classifies it. */
     onSendResult?: (result: Awaited<ReturnType<QueueNudgeTransport["send"]>>) => void,
+    /** Told just before a route that can put input into the seat is called (the terminal send, a hosted trigger). */
+    onInputRoute?: () => void,
   ): Promise<WakeAttemptOutcome> {
     const owed = () => {
       const row = this.getById(qitemId);
@@ -4213,6 +4218,7 @@ export class QueueRepository {
     // A hosted member with a trigger: ring it. Accepted is indeterminate, never verified: pickup is its claim.
     if (destClass.class === "hosted") {
       const row = this.getById(qitemId);
+      onInputRoute?.();
       return ringHostedWake({ qitemId, destination: destinationSession, summary: row?.summary ?? null, source: sourceSession ?? row?.sourceSession ?? null },
         destClass.wake, { fetchImpl: this.hostedWakeFetch });
     }
@@ -4259,6 +4265,7 @@ export class QueueRepository {
       // A holder's notice is checked once more at the write itself (every input route calls beforeWrite there): a scrub that blanked it after
       // the claim keeps its old text out of the pane, wherever the send waited (#4419).
       const noticeIds = (committedOutboxIds ?? []).filter((id) => id.startsWith(CLAIM_OVERRIDDEN_WAKE_PREFIX));
+      onInputRoute?.();
       const res = await this.transport!.send(destinationSession, text, { verify: true, stampISO, actorSession: sourceSession, committedOutboxIds,
         ...(onDeliveryEvidence ? { onDeliveryEvidence } : {}),
         ...(noticeIds.length > 0 ? { beforeWrite: () => {
