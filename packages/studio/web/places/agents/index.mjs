@@ -2,7 +2,8 @@
 // Agents place: the explorer and the one agent view (Conversation / Terminal / Work / What it knows / About).
 // Every tab is drawn only for a capability the host reports for THIS agent ): no pretend terminal, no invented chat.
 // About is on every agent; a network agent never has a Terminal.
-import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boards' mono chip
+import { stateChipTpl, stateMark, stateNote } from "./state-chip.mjs";   // a header's state: the boards' mono chip
+import { SEAT_WORDS, SEAT_KIND } from "./everything.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
 import { qs } from "../../shell/html.mjs";
 import { busyTyping } from "../../shell/cache.mjs";
@@ -29,6 +30,7 @@ import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
 import { termConnection, frameFor } from "./term-socket.mjs";
 import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
+import { base64Of, sendablePicture, picturesOf, picturePaths, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords, insertPastedText } from "./pictures.mjs";   // pictures sent with a message
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
@@ -132,7 +134,7 @@ const oneLine = (v) => { const t = String(v ?? "").split(/\r?\n/)[0].trim(); ret
 export const APP = { "claude-code": "Claude Code", codex: "Codex", claude: "Claude app", chatgpt: "ChatGPT", pi: "Pi", openrig: "OpenRig" };
 const pi = appIcon;
 // One render root per container, kept while it's still there: a later render updates it in place; a new container gets a fresh one.
-export const stateWord = (a) => ({ running: "Running", starting: "Starting", detached: "Detached", exited: "Exited", working: "Working", waiting: "Waiting", idle: "Idle", stopped: "Stopped" }[a.state] ?? "Unknown");
+export const stateWord = (a) => { const seat = SEAT_KIND[a.state]; return seat ? SEAT_WORDS[seat] : { running: "Running", starting: "Starting", working: "Working", waiting: "Waiting", idle: "Idle" }[a.state] ?? "Unknown"; };
 // [id, label, capability]: a null capability is always drawn (About).
 // "What it knows", what the agent's seat knows (its lessons and recap), kept by the seat when the agent is replaced.
 // "What it was told", what reached it when it last started and where each piece came from (told.mjs; Studio's own: the kit's list is
@@ -458,7 +460,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const stopped = !need && canSend && !asleep && stoppedNow(a);
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
-    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
+    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-state-slot></div><div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
       !stopped ? html`<p class="v2a-note" role="status" data-restart-result hidden></p>` : nothing}${
       // While the host checks a sign-in it just acted on, the line says so and offers no Sign in.
       need && a.about?.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking>${checkingLine(need, hereName(ctx))}</p>`
@@ -494,7 +496,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     drawTabs(); followCrumbs(el, a, ctx, signal); markShort(el.querySelector(".agentview"), signal);
     // The chip is its own render root (a render into a span the header's template owns would add a second chip), so
     // when the Now read finds Core's state moved, the chip follows, and the open tab hears it (the Terminal's LIVE line).
-    const chip = () => { const c = el.querySelector("#achip"); if (c) render(stateChip(a, asks), c); };
+    const chip = () => { const c = el.querySelector("#achip"), n = el.querySelector("[data-state-slot]"); if (c) render(stateChip(a, asks), c); if (n) render(stateNote(headState(a, asks)), n); };
     chip();
     needs.then((d) => { if (signal.aborted || askRead > 0) return; asks = asksFrom(d); chip(); });
     // An inline answer or Later changes Needs you without leaving this page. Read its current result: an answer may leave another
@@ -745,7 +747,7 @@ export const WORKING_SIGN_MS = 3 * 60_000;
 export function workingSign({ messages, echoes, a, now = Date.now() }) {
   if (echoes.some((e) => e.phase === "failed" || e.phase === "unconfirmed" || e.phase === "sending" || e.phase === "held" || e.phase === "queueUnknown")) return false;
   const st = a?.state, act = a?.about?.activity ?? a?.activity ?? null;
-  if (["offline", "stopped", "exited", "detached"].includes(st) || act === "needs-input") return false;
+  if (["offline", "stopped", "exited", "detached", "released"].includes(st) || act === "needs-input") return false;
   const sentEcho = echoes.filter((e) => e.phase === "sent").at(-1);
   // Any newer message that isn't the person's ends the wait: the agent's own reply is from "agent" (server/host.mjs), a notice "other".
   const last = [...(messages ?? [])].reverse().find((m) => typeof m?.from === "string");
@@ -756,10 +758,19 @@ export function workingSign({ messages, echoes, a, now = Date.now() }) {
 }
 /** How many of the person's own messages carry this text (a sent message may lead with an 'About …' line, so its end is matched).
  *  @param {any[]} messages @param {string} text */
-export const echoCount = (messages, text) => (messages ?? []).filter((m) => m?.from === "me" && typeof m.text === "string" && m.text.trim().endsWith(text)).length;
+// Words may carry an About prefix. A record carrying saved paths must carry the same paths. Claude's pathless copy matches by
+// words (or token count for pictures alone), as text-only sends do; this never supplies a picture's displayed file identity.
+export const echoCount = (messages, text) => {
+  const want = recordedWords(text), paths = picturePaths(text);
+  if (!want && !paths.length) return 0;
+  return (messages ?? []).filter((m) => m?.from === "me" && typeof m.text === "string"
+    && (!paths.length || !picturePaths(m.text).length || JSON.stringify(picturePaths(m.text)) === JSON.stringify(paths))
+    && (want ? recordedWords(m.text).endsWith(want) : recordedWords(m.text) === ""
+      && (picturePaths(m.text).length > 0 || imageTokens(m.text) === paths.length))).length;
+};
 /** Does the record have the sent message yet? One more match than when it was sent (so an earlier identical message doesn't count).
- *  @param {any[]} messages @param {{ text: string, before: number, noNativeCopy?: boolean }} echo */
-export const echoArrived = (messages, echo) => !echo.noNativeCopy && echoCount(messages, echo.text) > echo.before;
+ *  @param {any[]} messages @param {{ text: string, before: number, phase?: string, noNativeCopy?: boolean }} echo */
+export const echoArrived = (messages, echo) => !echo.noNativeCopy && !(echo.phase === "failed" && picturePaths(echo.text).length) && echoCount(messages, echo.text) > echo.before;
 /** The record is a sliding window, so an old identical copy can slide out of it. When the count falls below a bubble's
  *  before, before follows it down, so the next copy still counts as its arrival. @param {any[]} messages @param {{ text: string, before: number, noNativeCopy?: boolean }} echo */
 export const echoSlide = (messages, echo) => { if (echo.noNativeCopy) return false; const n = echoCount(messages, echo.text); if (n >= echo.before) return false; echo.before = n; return true; };
@@ -989,6 +1000,10 @@ export function boundaryWords(n, current, t) {
   if (current.continuity === "fresh" && current.recap === "none") return `${first} ${SESSION_WORDS.noMemory}`;
   return first;
 }
+/** A network message's picture: sent without it (an older Core), too big to make fit, or more than one. */
+const NET_PICTURE_NOT_SENT = "Sent, without the picture: this machine's OpenRig doesn't send pictures to the network yet.";
+const NET_PICTURE_TOO_BIG = "That picture can't be made small enough to send (2 MB). Try a smaller one.";
+const NET_ONE_PICTURE = "One picture goes with a network message; the first one is kept.";
 /** A network send Core saved under one id while the hub didn't confirm it (status words, pinned by two tests). */
 export const NET_SAVED = "Saved, but not confirmed yet. It goes when the network is back, so there's no need to send it again.";
 /** A network agent's exchanges as read: whether its rows show, and the line above them. The hub out of reach after a good read:
@@ -1180,11 +1195,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     later: /** @type {null | ((page: any, o: any) => Promise<any>)} */ ((page, o) => ctx.api(`${base}/conversation?${forwardQuery(page)}`, o)),
     machineName: /** @type {string | undefined} */ (undefined),   // the agent's machine, for a slow link's words (another machine's agent)
     latest: /** @type {null | ((cursor: string, o: any) => Promise<any>)} */ ((cursor, o) => ctx.api(`/api/studio/agents/latest?ids=${encA(a.id)}&c=${encA(cursor)}`, o)),
+    // A picture with a message (pictures.mjs): saved on the agent's machine, its path goes in the message; null where it can't be sent yet.
+    picture: /** @type {null | ((data: string) => Promise<any>)} */ ((data) => ctx.api(`${base}/picture`, { method: "POST", body: { data } })),
+    pictureUrl: /** @type {(name: string) => string} */ ((name) => `${base}/picture/${encodeURIComponent(name)}`),
     pathLinks: true, localFiles: true, appLinks: true, maxText: /** @type {number | undefined} */ (undefined), oneDelivery: true,
     plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined), ...(opts.api ?? {}) };
-  render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div><div class="v2a-search" id="csearch"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send"><textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
+  render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div><div class="v2a-search" id="csearch"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send">${api.picture ? html`<div data-pics-slot></div>` : nothing}<textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
     // The chat box: one rounded box, its bar inside: the request option where there is one, how to send, then Send.
-    v2 ? html`<div class="v2a-cbar">${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}</label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
+    v2 ? html`<div class="v2a-cbar">${api.picture ? html`<button type="button" class="or-btn ghost small v2a-picbtn" title=${PIC_WORDS.pickTitle} data-pic-pick>${PIC_WORDS.picture}</button><input type="file" accept="image/*" multiple hidden data-pic-input>` : nothing}${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}</label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
     : html`<button class="btn pri" type="submit" disabled>Send</button>`}</form>${about ? html`<span class="sub">Your message carries ${about.folder ? "the proposal's folder" : what}, so ${a.name} can look it up and answer here.</span>` : nothing}<span class="sub" id="read-status" role="status"></span><span class="sub" id="sent" role="status"></span></div>`, root);
   if (v2 && globalThis.document) { const off = installCopy(root); signal.addEventListener("abort", off, { once: true }); }   // the ask cards' ref chips
   const cv = root.querySelector("#cv"), cmp = root.querySelector("#cmp");
@@ -1198,6 +1216,19 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   const form = cmp.querySelector("#send"), out = cmp.querySelector("#sent"), readStatus = cmp.querySelector("#read-status");
   const drafts = kept(ctx);
+  // Browser-only associations name a native occurrence and its record, never the latest equal caption. Legacy caption maps
+  // cannot say which message owns a picture and are deliberately not imported.
+  const picsKey = "picture-records:" + a.id;
+  let pictureVersion = 0;
+  let pictureScope = "", pictureSends = /** @type {any[]} */ ([]), pictureBindings = /** @type {any[]} */ ([]);
+  try { const saved = JSON.parse(drafts.get(picsKey, "") || "[]");
+    if (Array.isArray(saved)) pictureBindings = saved.filter((b) => b?.recordPath === true && typeof b.scope === "string" && typeof b.id === "string" && Array.isArray(b.names) && b.names.every((n) => typeof n === "string"));
+  } catch { /* unavailable browser storage: the native record still has its plain picture marker */ }
+  const pictureScopes = new WeakMap();
+  const sentPictures = (/** @type {any} */ m) => pictureScope ? pictureBindings.find((b) => b.scope === pictureScope && b.scope === pictureScopes.get(m) && b.id === m.id)?.names ?? null : null;
+  // A message waiting for the record: its pictures and words, never the bare paths.
+  const echoBody = (/** @type {string} */ text) => { const p = api.pictureUrl ? picturesOf(text) : { words: text, names: [] };
+    return html`${p.names.length ? shownTpl(p.names, api.pictureUrl) : nothing}${p.words ? html`<span style="white-space:pre-wrap">${p.words}</span>` : nothing}`; };
   form.text.value = drafts.get(draftKey, "");
   // Opened from an ask (a Welcome example or a Press page; no item): the box takes focus once it can send, and says when the person's own
   // words kept the ask out.
@@ -1246,10 +1277,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (req && req.disabled !== onlyRequest) { req.disabled = onlyRequest; req.checked = onlyRequest; }
     const hint = form.querySelector(".v2a-chint"); if (hint) hint.textContent = onlyRequest ? CWORDS.requestOnly(a.name) : CWORDS.enterHint;
     form.text.disabled = !canSend && !onlyRequest;
-    form.querySelector("button").disabled = (!canSend && !onlyRequest) || state.pending || requestHeld();
+    form.querySelector("button[type=submit]").disabled = (!canSend && !onlyRequest) || state.pending || requestHeld() || savingPics;
+    // A request-only box takes no pictures (a queue request carries words only).
+    const picBtn = /** @type {HTMLElement | null} */ (form.querySelector(".v2a-picbtn")); if (picBtn) picBtn.hidden = onlyRequest;
     // One orange at a time: while the agent needs a sign-in (the head's Sign in is it) or a card in the thread asks (its action is it),
     // Send is quiet. A wall tile keeps its own button.
-    if (v2) form.querySelector("button").classList.toggle("primary", !needsSignIn(a) && !opts.asks?.items?.some((/** @type {any} */ x) => !x.done));
+    if (v2) form.querySelector("button[type=submit]").classList.toggle("primary", !needsSignIn(a) && !opts.asks?.items?.some((/** @type {any} */ x) => !x.done));
     // Home's "Ask your team" arrives to be sent: once this agent can take a message and no earlier message is still on its way (it then
     // waits for that one, so it's never dropped), the asked words go through the same send as the Send button (its bubble, Sending…, then
     // Sent or why not), once. Only while the box still holds exactly those words: an edit (here, or in another tab) is the person's own and
@@ -1282,6 +1315,11 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     ? (m.about.file ? html`<a class="about" href=${ctx.href({ file: m.about.file })}>About proposed ${m.about.kind}: ${oneLine(m.about.title) || `a ${m.about.kind}`}</a>` : html`<span class="about">About proposed ${m.about.kind}: ${oneLine(m.about.title) || `a ${m.about.kind}`}</span>`)
     : m.about ? html`<a class="about" href=${ctx.href({ item: m.about.item })}>About ${m.about.ref ? m.about.ref : html`<span class="gi" aria-hidden="true">▭</span> ${oneLine(m.about.title) || "an item"}`}</a>` : nothing;
   const body = (m) => bannerWords(a.app, m) ? html`<span class="sub" data-banner>${bannerWords(a.app, m)}</span>`
+    // The person's own message with pictures it carries (their paths, as the composer sends them): the pictures, then its words.
+    : m.from === "me" && api.pictureUrl && picturesOf(m.text).names.length ? (() => { const p = picturesOf(m.text); return html`${shownTpl(p.names, api.pictureUrl)}${p.words ? html`<span style="white-space:pre-wrap">${p.words}</span>` : nothing}`; })()
+    // Claude Code's copy: "[Image #N]" where the path was. Only this native occurrence's own association, else a plain line per picture.
+    : m.from === "me" && imageTokens(m.text) ? (() => { const words = recordedWords(m.text), names = api.pictureUrl ? sentPictures(m) : null;
+      return html`${names?.length ? shownTpl(names, api.pictureUrl) : html`<span class="sub" data-msg-pic-word>${imageTokens(m.text) === 1 ? PIC_WORDS.shown : `${imageTokens(m.text)} pictures`}</span>`}${words ? html`<span style="white-space:pre-wrap">${words}</span>` : nothing}`; })()
     : m.from === "other"
     ? html`<span style="white-space:pre-wrap">${m.text}</span>${m.original ? html`<details class="orig"><summary>Show details</summary><pre>${m.original}</pre></details>` : nothing}`
     : md.get(`${m.from}|${m.text}`) == null ? html`<span style="white-space:pre-wrap">${m.text}</span>` : trusted(md.get(`${m.from}|${m.text}`));
@@ -1357,8 +1395,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     ? html`<div class="msg me" data-pending data-held style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${HELD_WORDS.label}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="status" data-pending-held>${e.heldLine || HELD_WORDS.why(e.code, a.name)}${e.heldId && api.held ? html` <button class="or-link" type="button" data-request-held=${e.id}>${HELD_WORDS.toQueue}</button> · <button class="or-link" type="button" data-cancel-held=${e.id}>${HELD_WORDS.cancel}</button>` : nothing}</span></div>`
     : e.phase === "failed"
     // Refused: the message stays where it was written, with why and Retry (it never went, so Retry can't send it twice).
-    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${canSend ? ECHO_WORDS.retry : opts.request ? ECHO_WORDS.asRequest : ECHO_WORDS.backToBox}</button></span></div>`
-    : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS[e.phase]}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div>${isLate(e) ? html`<span class="sub" data-pending-late>${e.phase === "unconfirmed" && api.oneDelivery === false ? ECHO_WORDS.lateTwice : ECHO_WORDS.late}${e.phase === "unconfirmed" ? html` <button class="or-link" type="button" data-resend=${e.id}>${api.oneDelivery === false ? ECHO_WORDS.againAnyway : ECHO_WORDS.again}</button>` : nothing}</span>` : nothing}</div>`);
+    ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub">${echoBody(e.text)}</div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${canSend ? ECHO_WORDS.retry : opts.request ? ECHO_WORDS.asRequest : ECHO_WORDS.backToBox}</button></span></div>`
+    : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS[e.phase]}</span><div class="bub">${echoBody(e.text)}</div>${isLate(e) ? html`<span class="sub" data-pending-late>${e.phase === "unconfirmed" && api.oneDelivery === false ? ECHO_WORDS.lateTwice : ECHO_WORDS.late}${e.phase === "unconfirmed" ? html` <button class="or-link" type="button" data-resend=${e.id}>${api.oneDelivery === false ? ECHO_WORDS.againAnyway : ECHO_WORDS.again}</button>` : nothing}</span>` : nothing}</div>`);
   // The conversation couldn't be read yet: the line says so, and a message sent meanwhile still shows under it, Sending…,
   // then Not sent with Retry, so its words are never lost with the box cleared.
   let unread = false;
@@ -1857,6 +1895,19 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // What the thread shows: the pages read above the newest window, then the window. Send matching keeps to the window (messages).
     const loaded = older.pages.length ? older.pages.flatMap((p) => p.messages) : [];
     const view = loaded.length ? [...loaded, ...messages] : messages;
+    if (!local) {
+      const scope = typeof r.generation === "string" && r.generation ? JSON.stringify([a.conversation ?? null, r.generation]) : "";
+      pictureScope = scope;
+    }
+    // An older reader's uncertain page cannot borrow the newest window's record identity, even if it reuses a message object.
+    const uncertainPictures = new Set(older.pages.filter((p) => p.unconfirmed).flatMap((p) => p.messages));
+    for (const m of uncertainPictures) pictureScopes.delete(m);
+    const confirmedPictures = view.filter((m) => !uncertainPictures.has(m));
+    if (pictureScope) {
+      for (const m of confirmedPictures) pictureScopes.set(m, pictureScope);
+      const bound = bindPictureRecords(confirmedPictures, pictureSends, pictureScope, pictureBindings);
+      if (JSON.stringify(bound) !== JSON.stringify(pictureBindings)) { pictureBindings = bound; pictureVersion++; drafts.set(picsKey, JSON.stringify(bound)); }
+    }
     // Only a read that's at least as long as the last one can have slid (a full window keeps its length); a short or
     // empty answer isn't a slide, or its old copy coming back would read as the bubble's arrival.
     const mayHaveSlid = messages.length > 0 && messages.length >= shown.length;
@@ -1873,7 +1924,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const isLate = (e) => Date.now() - e.at >= lateMs;
     const ready = view.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
     const today = new Date().toDateString();   // day lines and times say "Today": a new day draws again
-    const next = JSON.stringify([canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a }), older.v, today]);
+    const next = JSON.stringify([pictureScope, pictureVersion, canSend, messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a }), older.v, today]);
     if (next === previous) return;
     // The thread paints now: a message whose Markdown isn't rendered yet shows as plain text, and is redrawn when it is (fillMarkdown).
     // Rendering waits on each link's check, and the whole thread used to wait for every message's.
@@ -1924,7 +1975,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       parts[ends.length].push(...held); }
     // What a block draws from: each item's key, whether it continues the one before, its messages, how many have their Markdown, the
     // newest banner (its hint) and the asks' version. A block whose signature is unchanged isn't rendered again.
-    const sigOf = (/** @type {any[]} */ items) => items.map((e) => {
+    const sigOf = (/** @type {any[]} */ items) => pictureScope + ":" + pictureVersion + ":" + items.map((e) => {
       if (e.day) return e.key;
       if (e.ask) return `${e.key}@${asks?.version ?? 0}`;
       const ms = ofEntry(e); let done = 0, banner = "";
@@ -1965,15 +2016,26 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   // One send, from the box or from the bubble's 'Send again' (an unconfirmed send clears the box like a confirmed one; the
   // dimmed bubble carries the words, and offers Send again once it's late, so nothing has to stay in the box to be sent again).
-  const send = async (text, fromBox, again = null) => {
+  const send = async (text, fromBox, again = null, /** @type {string | null} */ boxWas = null) => {
     if (!canSend || state.pending || !text) return;
-    const sentDraft = fromBox ? form.text.value : null;
+    // boxWas: the box as it was when Send was pressed (a picture send uploads first, and words typed meanwhile are new, never cleared).
+    const sentDraft = fromBox ? boxWas ?? form.text.value : null;
+    let consumedDraft = false;
+    const pictures = picturesOf(text);
+    const pictureSend = pictures.names.length && pictureScope ? { text, names: pictures.names, scope: pictureScope, phase: "sending" } : null;
+    if (pictureSend) pictureSends = [...pictureSends, pictureSend].slice(-30);
     // A Retry of a refused message sends it again as itself (the same bubble), from the start.
     if (again?.phase === "failed") { again.why = ""; }
     const clearBox = () => {
-      if (!fromBox) return;
+      if (!fromBox || consumedDraft) return;
+      consumedDraft = true;
       if (drafts.get(draftKey, "") === sentDraft) { drafts.set(draftKey, ""); opts.onDraft?.(""); }
       if (!signal.aborted && form.text.value === sentDraft) form.text.value = "";
+      // Words added after the sent ones while its pictures saved stay; the sent words themselves go (never left to be sent twice).
+      else if (!signal.aborted && sentDraft && boxWas !== null && form.text.value.startsWith(sentDraft)) {
+        const rest = form.text.value.slice(sentDraft.length).replace(/^\s+/, "");
+        form.text.value = rest; drafts.set(draftKey, rest); opts.onDraft?.(rest);
+      }
     };
     // Sending is an explicit request to see this new message, even after reading older replies.
     // Keep that intent until the first changed read; an unchanged delivery read must not consume it.
@@ -1983,6 +2045,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const echo = again ?? { id: ++echoIds, text, before: echoCount(shown, text) + state.echoes.filter((e) => !e.noNativeCopy && e.text === text).length, about: about ?? null };
     // A Retry sends what the message was about when it was first sent (kept with its bubble), never what the page is about now.
     const sendAbout = again && "about" in again ? again.about : about;
+    // A retry owns a new attempt: a matching record already present cannot retire its bubble before this attempt answers.
+    if (again) echo.before = echoCount(shown, text) + state.echoes.filter((e) => e !== again && !e.noNativeCopy && e.text === text).length;
     const wasFailed = again?.phase === "failed";
     Object.assign(echo, { at: Date.now(), phase: "sending" }); if (!again) state.echoes.push(echo);
     // A kept refused message stops being kept while its Retry is on its way: a reload then can't offer Retry for words that may have landed.
@@ -1993,6 +2057,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!signal.aborted) await draw({ local: true });   // the bubble shows now, before the send answers
     const s = await api.send({ text, about: sendAbout ?? undefined });
     state.pending = false;
+    if (pictureSend) pictureSend.phase = s.unknown || s.ok === false && (s.status === 0 || s.status >= 500) || s.ok !== false && typeof s.delivered !== "boolean" ? "unconfirmed" : s.ok === false ? "failed" : "sent";
     echo.phase = "sent";
     const drop = () => { state.echoes = state.echoes.filter((e) => e !== echo); };
     if (s.unknown || s.ok === false && (s.status === 0 || s.status >= 500) || s.ok !== false && typeof s.delivered !== "boolean") {
@@ -2064,7 +2129,63 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     controls();
     return r;
   };
-  form.onsubmit = (e) => { e.preventDefault(); const t = form.text.value.trim(); if (asRequest?.checked) { void sendRequest(t); return; } send(t, true); };
+  // Pictures waiting above the box (pictures.mjs): pasted into the box, dropped on it, or picked with Picture; each saved on the agent's
+  // machine as Send is pressed, their paths sent in the message. A picture that can't be saved keeps everything in the box, with why.
+  /** @type {{ id: string, file: Blob, url: string, name: string }[]} */ let pics = [];
+  let savingPics = false;   // pictures saving for a Send: Send stays off until they're saved and sent (or one is refused)
+  // Leaving the page lets go of the pictures' previews.
+  signal.addEventListener("abort", () => { for (const p of pics) URL.revokeObjectURL(p.url); }, { once: true });
+  const picsSlot = /** @type {HTMLElement | null} */ (form.querySelector("[data-pics-slot]"));
+  const drawPics = () => { if (picsSlot) render(pendingTpl(pics, (id) => { const p = pics.find((x) => x.id === id); if (p) URL.revokeObjectURL(p.url); pics = pics.filter((x) => x.id !== id); drawPics(); }), picsSlot); };
+  const addPics = (/** @type {Iterable<File>} */ files) => {
+    let why = "";
+    for (const f of files) {
+      if (!f?.type?.startsWith("image/")) { why = PIC_WORDS.notPicture; continue; }
+      if (pics.length >= PICTURES_MAX) { why = PIC_WORDS.tooMany; break; }
+      pics.push({ id: Math.random().toString(36).slice(2, 10), file: f, url: URL.createObjectURL(f), name: f.name || PIC_WORDS.shown });
+    }
+    // Said through the status the composer keeps (every redraw writes it back), and a good pick clears an earlier picture refusal.
+    if (why || state.status === PIC_WORDS.notPicture || state.status === PIC_WORDS.tooMany) { state.status = why; state.statusLink = false; out.textContent = why; }
+    drawPics(); form.text.focus();
+  };
+  if (api.picture) {
+    form.querySelector("[data-pic-pick]")?.addEventListener("click", () => /** @type {HTMLInputElement | null} */ (form.querySelector("[data-pic-input]"))?.click(), { signal });
+    form.querySelector("[data-pic-input]")?.addEventListener("change", (e) => { const t = /** @type {HTMLInputElement} */ (e.target); addPics(t.files ?? []); t.value = ""; }, { signal });
+    form.text.addEventListener("paste", (e) => { const files = [...(e.clipboardData?.items ?? [])].filter((i) => i.kind === "file" && i.type.startsWith("image/")).map((i) => i.getAsFile()).filter(Boolean); if (files.length) { e.preventDefault(); addPics(/** @type {File[]} */ (files)); insertPastedText(form.text, e.clipboardData?.getData("text/plain") ?? ""); } }, { signal });
+    form.addEventListener("dragover", (e) => { if ([...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) { e.preventDefault(); form.classList.add("dropping"); } }, { signal });
+    form.addEventListener("dragleave", () => form.classList.remove("dropping"), { signal });
+    form.addEventListener("drop", (e) => { const files = [...(e.dataTransfer?.files ?? [])]; form.classList.remove("dropping"); if (files.length) { e.preventDefault(); addPics(files); } }, { signal });
+  }
+  const sendWithPictures = async (/** @type {string} */ t, /** @type {string} */ boxWas) => {
+    const sayPic = (/** @type {string} */ w) => { state.status = w; state.statusLink = false; out.textContent = w; };   // kept through a redraw
+    if (savingPics || state.pending || !canSend) return;
+    // The paths go in the message, so they count against its limit: a message that would be too long is said before anything is saved.
+    const max = api.maxText ?? 4000;
+    if (t.length + pics.length * PATH_ROOM > max) { sayPic(PIC_WORDS.tooLong(max)); return; }
+    const taking = pics.slice();   // these go; a picture added while they save stays for the next message
+    savingPics = true; controls(); sayPic(PIC_WORDS.saving(taking.length));
+    const paths = [];
+    try {
+      for (const p of taking) {
+        const ready = await sendablePicture(p.file);
+        const r = ready ? await api.picture?.(await base64Of(ready)) : null;
+        if (signal.aborted) return;
+        if (!r?.ok || typeof r.path !== "string") { sayPic((typeof r?.why === "string" && r.why) || PIC_WORDS.notPicture); return; }
+        paths.push(r.path);
+      }
+    } catch { sayPic(PIC_WORDS.notPicture); return; }
+    finally { savingPics = false; controls(); }
+    if (!canSend || state.pending) { sayPic(PIC_WORDS.notNow); controls(); return; }
+    const sent = withPictures(t, paths);
+    if (sent.length > max) { sayPic(PIC_WORDS.tooLong(max)); controls(); return; }
+    sayPic(""); void send(sent, true, null, boxWas);
+    for (const p of taking) URL.revokeObjectURL(p.url);
+    pics = pics.filter((p) => !taking.includes(p)); drawPics();
+  };
+  form.onsubmit = (e) => { e.preventDefault(); if (savingPics) return; const t = form.text.value.trim();
+    // A queue request carries words only: with pictures waiting it says so, and nothing is lost.
+    if (asRequest?.checked && pics.length) { state.status = PIC_WORDS.notWithRequest; state.statusLink = false; out.textContent = state.status; return; }
+    if (asRequest?.checked) { void sendRequest(t); return; } if (pics.length) { void sendWithPictures(t, form.text.value); return; } send(t, true); };
   // Enter sends, Shift+Enter starts a new line (a chat box's keys); never while an input method is composing.
   if (v2) form.text.addEventListener("keydown", (/** @type {KeyboardEvent} */ e) => {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.altKey) return;
@@ -2260,8 +2381,9 @@ export const startedWords = (/** @type {string | null | undefined} */ iso, now =
 export const liveTpl = (a, /** @type {Map<string, any> | null} */ asks = null, { live = true } = {}) => {
   const s = headState(a, asks), app = APP[a?.about?.runtime || a?.app] ?? "", dir = String(a?.about?.workdir ?? ""), started = startedWords(a?.about?.startedAt);
   // Live: the connection, never the agent's state again (the strip said "Idle for 1 min" under the header's "Needs
-  // you · 3 h"); its name and app are the header's too. Down: the state, which the overlay's words explain (Offline for a stopped seat).
-  const dot = html`<span class=${`or-dot ${live ? "working" : s.cls}`} aria-hidden="true"></span>`, head = live ? TWORDS.live : "";
+  // you · 3 h"); its name and app are the header's too. Down: the state, which the overlay's words explain.
+  // An unexpected stop's icon always has its words beside it.
+  const dot = live ? html`<span class="or-dot working" aria-hidden="true"></span>` : stateMark(s), head = live ? TWORDS.live : s.kind === "lost" ? s.words : "";
   if (!dir && !started) return html`${dot}${live ? head : s.words}`;
   const rest = [dir ? html`<span class="v2a-livedir" title=${dir}>${dir}</span>` : null, started ? html`<span class="v2a-livestart">${TWORDS.started(started)}</span>` : null].filter((x) => x !== null);
   return html`${dot}${head}${rest.map((x, n) => html`${n || head ? " · " : ""}${x}`)}`;
@@ -2289,7 +2411,7 @@ export function pairedTypedNow(key, onTerm) {
   else if (!key || !onTerm || typingVisit !== key) typingVisit = "";
   return !!key && typingVisit === key;
 }
-/** Core's states for a session that isn't running (everything.mjs reads them as Offline). */
+/** The states a Restart starts again from. Not released: `rig unclaim` let that session go, and it may still run. */
 const OFFLINE_STATES = new Set(["exited", "stopped", "detached"]);
 const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this long (server/places/lib/protected-seats.mjs)
 const LOCAL_TYPING_RECHECK_MS = 2000;   // a local agent where this machine offers no shell: the host reads its pane, kept 1 s
@@ -2587,7 +2709,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         const relay = paired ? relayClose(Number(info?.code), { machine: paired.machine, agent: a.name, reason: String(info?.reason ?? "") }) : null;
         if (relay?.quiet && !quietTried) { quietTried = true; conn.reconnect(); return; }
         if (relay) {
-          // Core's close said its session is gone (machine-term.mjs relayClose stopped): the agent is Offline from here on, so the header's
+          // Core's close said its session is gone (machine-term.mjs relayClose stopped): the agent reads Stopped until its next state read says why, so the header's
           // chip and the line above never keep its old running state (the page and this tab hear 'agent-state').
           if (relay.stopped && !OFFLINE_STATES.has(a.state)) { a.state = "exited"; live(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true })); }
           render(html`<span>${relay.words}</span>${relay.retry ? html`<button class="or-btn small" type="button" data-relay-retry @click=${retryPaired}>${TERM_DOWN.reconnect}</button>` : nothing}`, tdown);
@@ -2945,7 +3067,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // Re-read before clearing: an older tab may have replaced the legacy words since this page recovered them.
   const saveDraft = (value) => { draftEdited = true; const saved = ndrafts.set(draftKey, value); if (legacyDraftKey && recoveredDraft && !earlierDraft && (value === "" || saved) && ndrafts.get(legacyDraftKey, "") === recoveredDraft) ndrafts.set(legacyDraftKey, ""); };
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
-    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${earlierDraft ? html`<details data-earlier-network-draft><summary>Earlier draft saved in this browser</summary><p class="sub">You can copy words from this earlier draft.</p><div class="bub" style="white-space:pre-wrap">${earlierDraft}</div></details>` : nothing}${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
+    html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><div data-npic-slot></div><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button type="button" class="btn ghost sm" title=${PIC_WORDS.pickTitle} data-npic-pick>${PIC_WORDS.picture}</button><input type="file" accept="image/*" hidden data-npic-input><button class="btn pri" type="submit">Send</button></form>${earlierDraft ? html`<details data-earlier-network-draft><summary>Earlier draft saved in this browser</summary><p class="sub">You can copy words from this earlier draft.</p><div class="bub" style="white-space:pre-wrap">${earlierDraft}</div></details>` : nothing}${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead, list.sentAsAddress)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
   // echo: the message just sent, shown in the thread at once ("Sending…") until the request's own row has it; a refused one stays with Retry.
   // unsent: the messages that didn't go (refused) or may have (unconfirmed), each its own bubble, oldest first; echo is only the one on its way.
@@ -2953,7 +3075,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const sendKey = JSON.stringify([(ctx.workspaceKey ?? ctx.workspace) || "-", id]);
   const send = networkSends.get(sendKey) ?? { pending: false, status: "", id: /** @type {string | null} */ (null), echo: /** @type {{ text: string, phase: string } | null} */ (null),
     legacySeen: /** @type {Map<string, number>} */ (new Map()),
-    unsent: /** @type {{ key: number, text: string, phase: "failed" | "unconfirmed" | "sending", why: string, at: number, legacy?: boolean }[] | null} */ (null) }; networkSends.set(sendKey, send);
+    unsent: /** @type {{ key: number, text: string, phase: "failed" | "unconfirmed" | "sending", why: string, at: number, legacy?: boolean, hadPic?: boolean }[] | null} */ (null) }; networkSends.set(sendKey, send);
   // Messages that didn't go (refused) or may have (unconfirmed) are kept in this browser until each is resolved, as a local seat's are
   // (keepUnconfirmed): the box cleared when each was sent, so its bubble is the only copy of its words. Each stays its own bubble, the newest
   // UNCONFIRMED_KEPT within UNCONFIRMED_MAX_MS, across a reload and across later sends of other messages; never into the box over newer
@@ -2981,7 +3103,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   if (!send.unsent) {
     const readSaved = (key, legacy) => {
       return occurrences(savedRows(key)).map(({ row: k, identity }) => {
-        const value = { key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at, legacy };
+        const value = { key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at, legacy, ...(k.hadPic === true ? { hadPic: true } : {}) };
         if (legacy) legacySeen.set(identity, value.key);
         return value;
       });
@@ -3001,19 +3123,24 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       if (known !== undefined) { if (old.some((u) => u.key === known)) previous = known; continue; }
       const next = incoming.slice(i + 1).map((x) => legacySeen.get(x.identity)).find((key) => old.some((u) => u.key === key));
       const at = previous !== undefined ? old.findIndex((u) => u.key === previous) + 1 : next !== undefined ? old.findIndex((u) => u.key === next) : old.length;
-      const value = { key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at, legacy: true };
+      const value = { key: ++unsentKeys, text: k.text, phase: k.phase, why: k.phase === "failed" && typeof k.why === "string" ? k.why : "", at: k.at, legacy: true, ...(k.hadPic === true ? { hadPic: true } : {}) };
       old.splice(at, 0, value); legacySeen.set(identity, value.key); previous = value.key;
     }
     const keptOld = old.slice(-UNCONFIRMED_KEPT);
     send.unsent = [...keptOld, ...current];
+    for (const key of netPics.keys()) if (!send.unsent.some((u) => u.key === key)) netPics.delete(key);
     for (const [key, items] of [[legacyUnsentKey, keptOld], [unsentKey, current]]) if (key) {
       const pending = items.filter((x) => x.phase !== "sending");
-      const saved = pending.map(({ text, phase, why, at }) => ({ text, phase, why, at }));
+      const saved = pending.map(({ text, phase, why, at, hadPic }) => ({ text, phase, why, at, ...(hadPic ? { hadPic: true } : {}) }));
       if (key === legacyUnsentKey) occurrences(saved).forEach(({ identity }, i) => legacySeen.set(identity, pending[i].key));
       ndrafts.set(key, saved.length ? saved : "");
     }
   };
-  const addUnsent = (/** @type {string} */ text, /** @type {"failed" | "unconfirmed"} */ phase, why, /** @type {number} */ at) => { unsentList().push({ key: ++unsentKeys, text, phase, why: why ?? "", at }); keepUnsent(); };
+  // A message that didn't go: kept (words) in this browser; its picture, when it had one, in memory with it for its Retry (hadPic is kept, so
+  // after a reload its Retry says to add the picture again rather than sending the words alone).
+  const netPics = /** @type {Map<number, any>} */ (new Map());
+  const addUnsent = (/** @type {string} */ text, /** @type {"failed" | "unconfirmed"} */ phase, why, /** @type {number} */ at, /** @type {any} */ pic = null, /** @type {string | null} */ sourceId = null) => {
+    const key = ++unsentKeys; unsentList().push({ key, text, phase, why: why ?? "", at, ...(pic ? { hadPic: true } : {}) }); if (pic) netPics.set(key, { picture: pic, sourceId }); keepUnsent(); };
   // An unconfirmed message that did land: once the thread has it (a request you sent, the same words, made at or after it was sent, a
   // minute's clock skew allowed), its "Not confirmed yet" bubble and its kept copy go, as the local path drops an echo the conversation has.
   const landed = (/** @type {any[]} */ rows) => {
@@ -3022,13 +3149,14 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     send.unsent = unsentList().filter((u) => u.phase !== "unconfirmed"
       || !sent.some((q) => q.text.trim() === u.text.trim() && (!q.at || (Date.parse(q.at) || 0) >= u.at - 60_000)));
     if (send.unsent.length === before) return false;
+    for (const key of netPics.keys()) if (!send.unsent.some((u) => u.key === key)) netPics.delete(key);
     keepUnsent(); return true; };
   f.text.value = readDraft();
   f.text.oninput = () => { saveDraft(f.text.value); opts.onDraft?.(); };
   const controls = () => {
     const draft = readDraft(); if (f.text.value !== draft) f.text.value = draft;
     // The box stays usable while a message sends; Send waits for the one in flight.
-    f.text.disabled = false; f.querySelector("button").disabled = send.pending; out.textContent = send.status;
+    f.text.disabled = false; /** @type {HTMLButtonElement} */ (f.querySelector("button[type=submit]")).disabled = send.pending; out.textContent = send.status;
   };
   controls();
   let previous = null, renderVersion = 0, readVersion = 0, readNotice = "";
@@ -3135,34 +3263,82 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // clears with it; a refusal keeps it there with Retry, so nothing written is lost.
   const sendNow = async (text, sentDraft, /** @type {NonNullable<typeof send.unsent>[number] | null} */ again = null) => {
     if (send.pending || !text) return;
-    // On its way: never kept (a reload can't offer Retry for words that may land). A Retry sends from its own bubble, which stops being kept.
-    send.pending = true; send.status = "";
-    if (again) { again.phase = "sending"; again.why = ""; keepUnsent(); } else send.echo = { text, phase: "sending" };
-    if (sentDraft !== null) { if (readDraft() === sentDraft) saveDraft(""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
-    controls(); paint(); toThreadEnd(history);
-    const sentAt = Date.now();   // Core makes the request's row when the send starts, so an unconfirmed echo is dated from here, not the answer
-    const r = await ctx.api(reqUrl, { method: "POST", body: { text } });
-    send.pending = false;
-    // A refusal keeps the message, marked Not sent with why; anything that may have gone leaves the thread to the request's own row.
-    // A Retry's own bubble takes the answer: refused, it stays where it was; accepted, it's gone. An unconfirmed one is dated from this send.
-    const settle = (/** @type {"failed" | "unconfirmed" | null} */ phase, why = "") => {
-      if (!again) { if (phase) addUnsent(text, phase, why, sentAt); return; }
-      if (phase) Object.assign(again, { phase, why, at: sentAt }); else send.unsent = unsentList().filter((x) => x !== again);
-      keepUnsent(); };
-    const failed = (why) => { send.echo = null; send.status = ""; settle("failed", why); };
-    // Saved by Core under one id, not yet confirmed by the hub (Core's connector delivers it later without a resend):
-    // it's this request now, so the draft clears and it waits like a sent one; sending it again would be the duplicate.
-    if (r.unknown === true && r.saved === true && typeof r.id === "string" && r.id) { send.echo = null; send.status = NET_SAVED; send.id = r.id; settle(null); }
-    else if (r.unknown || r.ok === false && (!r.status || r.status >= 500) || r.ok !== false && !(r.ok === true && r.id)) {
-      send.echo = null; send.status = NET_UNCONFIRMED; settle("unconfirmed"); }
-    else if (r.ok === false) failed(r.unreachable === true ? NWORDS.notSentUnreachable(networkName) : String(r.why ?? ""));
-    else { send.echo = null; send.status = "Waiting"; send.id = r.id; settle(null); }
-    if (!signal.aborted) { controls(); paint(); await refresh(); }
-  };
-  f.onsubmit = async (e) => {
-    e.preventDefault(); const text = f.text.value.trim(); if (send.pending || !text) return;
+    // A reload/return keeps the requirement, not the bytes. Picking again explicitly reattaches to this failed bubble on Retry.
+    const taken = again ? (again.hadPic && !netPics.has(again.key) ? npic : null) : npic;
+    if (again?.hadPic && !netPics.has(again.key) && !taken) { send.status = PIC_WORDS.gone; controls(); return; }
     if (text.length > 4000) { send.status = "This message is too long. The limit is 4,000 characters. Shorten it and try again."; controls(); return; }
-    await sendNow(text, f.text.value);
+    // Hold from the first await, including conversion. New typing/pictures belong to the next send, not this one.
+    send.pending = true; send.status = ""; controls();
+    const sourceId = taken?.id ?? (again ? netPics.get(again.key)?.sourceId ?? null : null);
+    let pic = again ? (netPics.get(again.key)?.picture ?? null) : null;
+    try {
+      if (taken) {
+        const fit = await fitForNetwork(taken.file);
+        if (!fit) { send.status = NET_PICTURE_TOO_BIG; return; }
+        pic = { name: taken.name.replace(/\.[a-z0-9]+$/i, "") + (fit.type === "image/jpeg" && fit !== taken.file ? ".jpg" : (taken.name.match(/\.[a-z0-9]+$/i)?.[0] ?? ".png")), mimeType: fit.type, data: await base64Of(fit) };
+      }
+      if (signal.aborted) return;
+      // On its way: never kept (a reload cannot offer Retry for a message that may land).
+      if (again) { again.phase = "sending"; again.why = ""; if (pic) netPics.set(again.key, { picture: pic, sourceId }); keepUnsent(); }
+      else send.echo = { text, phase: "sending" };
+      if (sentDraft !== null) {
+        const current = readDraft();
+        if (current === sentDraft) saveDraft("");
+        else if (sentDraft && current.startsWith(sentDraft)) saveDraft(current.slice(sentDraft.length).replace(/^\s+/, ""));
+        if (f.text.value === sentDraft) f.text.value = "";
+        else if (sentDraft && f.text.value.startsWith(sentDraft)) f.text.value = f.text.value.slice(sentDraft.length).replace(/^\s+/, "");
+        opts.onDraft?.();
+      }
+      controls(); paint(); toThreadEnd(history);
+      const sentAt = Date.now();
+      // An absent/lost request response stays unconfirmed; no automatic resend.
+      const r = await Promise.resolve().then(() => ctx.api(reqUrl, { method: "POST", body: { text, ...(pic ? { picture: pic } : {}) } })).catch(() => ({ unknown: true }));
+      if (pic && (r?.ok === true && r.id || r?.saved === true) && sourceId && npic?.id === sourceId) {
+        URL.revokeObjectURL(npic.url); npic = null; drawNpic();
+      }
+      // A refusal keeps the message, marked Not sent with why; anything that may have gone leaves the thread to the request's own row.
+      // A Retry's own bubble takes the answer: refused, it stays where it was; accepted, it's gone. An unconfirmed one is dated from this send.
+      const settle = (/** @type {"failed" | "unconfirmed" | null} */ phase, why = "") => {
+        if (!again) { if (phase) addUnsent(text, phase, why, sentAt, pic, sourceId); return; }
+        if (phase) Object.assign(again, { phase, why, at: sentAt }); else { send.unsent = unsentList().filter((x) => x !== again); netPics.delete(again.key); }
+        keepUnsent(); };
+      const failed = (why) => { send.echo = null; send.status = ""; settle("failed", why); };
+      // Saved by Core under one id, not yet confirmed by the hub (Core's connector delivers it later without a resend):
+      // it's this request now, so the draft clears and it waits like a sent one; sending it again would be the duplicate.
+      if (r.unknown === true && r.saved === true && typeof r.id === "string" && r.id) { send.echo = null; send.status = NET_SAVED; send.id = r.id; settle(null); }
+      else if (r.unknown || r.ok === false && (!r.status || r.status >= 500) || r.ok !== false && !(r.ok === true && r.id)) {
+        send.echo = null; send.status = NET_UNCONFIRMED; settle("unconfirmed"); }
+      else if (r.ok === false) failed(r.unreachable === true ? NWORDS.notSentUnreachable(networkName) : String(r.why ?? ""));
+      else { send.echo = null; send.status = r.pictureNotSent === true ? NET_PICTURE_NOT_SENT : "Waiting"; send.id = r.id; settle(null); }
+      if (!signal.aborted) await refresh().catch(() => null);
+    } catch {
+      // Preparation failed before the request: its own words and selected picture are still available.
+      send.status = NET_PICTURE_TOO_BIG;
+    } finally {
+      send.pending = false;
+      if (!signal.aborted) { controls(); paint(); }
+    }
+  };
+  // One picture with a network message (one hub attachment, fitted to its 2 MB): pasted, dropped or picked; shown above the box until it went.
+  let npic = /** @type {{ id: string, url: string, name: string, file: Blob } | null} */ (null);
+  signal.addEventListener("abort", () => { if (npic) URL.revokeObjectURL(npic.url); netPics.clear(); }, { once: true });
+  const npicSlot = /** @type {HTMLElement} */ (f.querySelector("[data-npic-slot]"));
+  const drawNpic = () => render(pendingTpl(npic ? [npic] : [], () => { if (npic) URL.revokeObjectURL(npic.url); npic = null; drawNpic(); }), npicSlot);
+  const takeNpic = (/** @type {File[]} */ files) => {
+    const pics = files.filter((x) => /^image\//.test(x.type)); if (!pics.length) { if (files.length) { send.status = PIC_WORDS.notPicture; controls(); } return false; }
+    if (npic) URL.revokeObjectURL(npic.url);
+    npic = { id: Math.random().toString(36).slice(2, 12), url: URL.createObjectURL(pics[0]), name: pics[0].name || "picture", file: pics[0] }; drawNpic();
+    if (pics.length > 1) { send.status = NET_ONE_PICTURE; controls(); }
+    return true;
+  };
+  f.text.addEventListener("paste", (e) => { const files = [...(e.clipboardData?.files ?? [])]; if (files.length && takeNpic(files)) { e.preventDefault(); insertPastedText(f.text, e.clipboardData?.getData("text/plain") ?? ""); } });
+  f.addEventListener("dragover", (e) => { if ([...(e.dataTransfer?.types ?? [])].includes("Files")) e.preventDefault(); });
+  f.addEventListener("drop", (e) => { const files = [...(e.dataTransfer?.files ?? [])]; if (files.length) { e.preventDefault(); takeNpic(files); } });
+  f.querySelector("[data-npic-pick]")?.addEventListener("click", () => /** @type {HTMLInputElement | null} */ (f.querySelector("[data-npic-input]"))?.click());
+  /** @type {HTMLInputElement} */ (f.querySelector("[data-npic-input]")).onchange = (e) => { const i = /** @type {HTMLInputElement} */ (e.target); takeNpic([...(i.files ?? [])]); i.value = ""; };
+  f.onsubmit = async (e) => {
+    e.preventDefault(); const sentDraft = f.text.value, typed = sentDraft.trim();
+    await sendNow(typed || (npic ? PICTURE_ALONE : ""), sentDraft);
   };
   // A messages or requests read that lands redraws beside the latest requests read, settling nothing.
   lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d, work: workNow }, { settles: false });

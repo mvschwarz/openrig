@@ -13,6 +13,7 @@ import { ActivityGrantStore } from "./domain/activity-grants.js";
 import { judgeContextGrantDelivery, runnerGrantIssuer } from "./domain/runner-grant-launch.js";
 import { piAccountStateRoot } from "./domain/pi-account-state.js";
 import { SeatColdStarter } from "./domain/seat-cold-start.js";
+import { readSeatOnDemand } from "./domain/seat-standby.js";
 import { StandbySends } from "./domain/standby-send.js";
 import { EnvironmentStartup } from "./domain/environment-startup.js";
 import { EnvironmentPlatform } from "./domain/environment-platform.js";
@@ -27,7 +28,7 @@ import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
 import { WakeGate, recordWatchdogWakes, wakeSeatResolver } from "./domain/wake-gate.js";
-import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "./domain/wake-records.js";
+import { ProviderHoldsStore, WakeAttemptsStore, providerHoldReader, wakeDecisionReader } from "./domain/wake-records.js";
 import { ProviderHoldReconciler, providerHoldSeedSeats } from "./domain/provider-hold-reconciler.js";
 import { makeWatchdogDeliver, remoteSeatOfTarget, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
@@ -3532,6 +3533,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     deps.seatReaper = new SeatReaperService({
       db, eventBus, activity: seatActivityService, guard: tmuxAdapter.deliveryGuard,
       postCompactStagePending: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
+      // On demand: the seat's saved launch recipe says so (member, else pod), as it says cold_start.
+      // Work that arrived while a stop was under way is woken again once it's done, which resumes the seat.
+      rewakeAfterStop: (sessionName) => queueRepoInstance.rewakeAfterStandbyStop(sessionName),
+      onDemand: (nodeId) => readSeatOnDemand(db, nodeId,
+        (db.prepare("SELECT logical_id FROM nodes WHERE id = ?").get(nodeId) as { logical_id: string } | undefined)?.logical_id),
       lifecycle: new SeatLifecycleService({ db, eventBus, rigRepo, sessionRegistry, tmuxAdapter }),
       capture: seat => deriveResumeToken({ runtime: seat.runtime, sessionName: seat.canonicalSessionName ?? "", nodeId: seat.nodeId }, {
         contextUsageStore, claudeProcessStartedAt, resumeTokenCapturer: resumeMetadataRefresher,
@@ -4084,10 +4090,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
-    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId });
+    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId,
+      // Each listed seat's provider hold goes with its runtime: the hold in force for the seat's current occupant, as the wake
+      // decision reads it. A seat whose occupant the ledger can't name reads unknown, and is left out of the map (never a clear).
+      providerHold: providerHoldReader(providerHoldsStore, (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null) });
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
-      // Each enrollment's seat runtimes, in the same rounds, shared or not: sent again only when they changed.
+      // Each enrollment's seat runtimes and provider holds, in the same rounds, shared or not: runtimes when they changed, holds
+      // when they changed and once a minute after the account last acknowledged them.
       identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation) },
       // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),

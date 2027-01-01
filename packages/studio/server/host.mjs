@@ -46,7 +46,7 @@ import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
 import { mergeBoard } from "../web/places/apps/annotations-host.mjs";
-import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf, nodeState, seatState, standbyOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -60,6 +60,14 @@ import { kernelMember, kernelNameOf } from "../web/places/agents/kernel-team.mjs
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+/** Saving or typing a picture has one bounded wait at the host. */
+const TERMINAL_IMAGE_TIMEOUT_MS = 30_000;
+/** A picture sent with a message: what a refusal says. */
+export const PICTURE_WORDS = Object.freeze({
+  tooBig: "That picture is too big. The limit is 10 MB.", kinds: "Only PNG, JPEG, GIF and WebP pictures can be sent.", notOne: "That isn't a picture this can send.",
+  didntReach: (/** @type {string} */ n) => `The picture didn't reach ${n}. Try again.`,
+  older: (/** @type {string} */ n) => `${n}'s machine can't take a picture with a message yet. Updating OpenRig there lets it.`,
+});
 // What this host is, for agents on the box (a read-only, decisive signal: GET /api/studio/info from the box's own shell).
 /** An inline Content-Disposition naming the file (RFC 6266): an ASCII fallback plus filename* in UTF-8, so any name is carried exactly. */
 // The agent's tmux pane size. Core's terminal socket never says it (no geometry frame), so the host, which runs
@@ -941,7 +949,9 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
   // Older Cores sent [model, source, at] or { model, source, at }, an unknown one with its reason as the source; both still read.
   const o = node.modelObservation;
   const obs = Array.isArray(o) ? { model: o[0], source: o[1], at: o[2] } : o && typeof o === "object" ? o : null;
-  const startup = startupOf(node);
+  // Core keeps the sign-in a seat waited on after it ends. Nothing waits on one that was stopped or let go on purpose; a crashed one still
+  // needs it before a Restart can help (recoveryOf).
+  const st = nodeState(node), startup = st === "released" || (st === "stopped" && !standbyOf(node).standby) ? null : startupOf(node);
   return { ...base, logicalId: str(node.logicalId) ?? base.logicalId, rigName: str(node.rigName), runtime: str(node.runtime, 40), model: str(node.model, 120),
     modelObservation: obs ? { model: str(obs.model, 120), source: str(obs.source, 80), at: iso(obs.observedAt ?? obs.at),
       ...(str(obs.status, 20) ? { status: str(obs.status, 20) } : {}), ...(str(obs.reason, 80) ? { reason: str(obs.reason, 80) } : {}) } : null,
@@ -1091,6 +1101,8 @@ export const EXPOSED_WORDS = Object.freeze({
 const EXPOSED_INFO = "/api/studio/info";
 // A request body as text: its bytes are gathered and decoded once, so a character split across two chunks arrives whole (each chunk
 // decoded alone wrote U+FFFD in its place). max is in bytes.
+/** A network message with one picture: the hub's 2 MiB file limit as base64 (4 characters per 3 bytes), and the body that carries it. */
+const NET_PICTURE_B64_MAX = Math.ceil((2 * 1024 * 1024) / 3) * 4, NET_BODY_MAX = NET_PICTURE_B64_MAX + 64 * 1024;
 const readBody = (req, max = 64 * 1024) => new Promise((ok, no) => {
   /** @type {Buffer[]} */ const parts = []; let n = 0;
   req.on("data", (/** @type {Buffer | string} */ c) => { const b = Buffer.isBuffer(c) ? c : Buffer.from(c); n += b.length; if (n > max) { no(new Error("too large")); req.destroy(); return; } parts.push(b); });
@@ -1614,8 +1626,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // A notice to a person: the hub's reserved person:owner, or person:<their shown name> (needs-notify.mjs's named notices, as core.mjs
   // notifyOwner cleans it: up to 120 characters, no control character, no space at either end).
   const personNotice = (peer) => typeof peer === "string" && /^person:[^\u0000-\u001f\u007f]{1,120}$/.test(peer) && peer.slice(7).trim() === peer.slice(7);
+  const networkPicture = (a) => Array.isArray(a) && a.length === 1 && a.every((f) => f && typeof f === "object"
+    && JSON.stringify(Object.keys(f).sort()) === JSON.stringify(["data", "mimeType", "name"])
+    && typeof f.name === "string" && /^[\w.-]{1,120}$/.test(f.name) && /^image\/(png|jpeg|gif|webp)$/.test(f.mimeType)
+    && typeof f.data === "string" && f.data.length > 0 && f.data.length <= Math.ceil(2 * 1024 * 1024 / 3) * 4
+    && /^[A-Za-z0-9+/]+={0,2}$/.test(f.data) && Buffer.from(f.data, "base64").length <= 2 * 1024 * 1024);
   const networkRequest = (p, b) => /^\/api\/network\/bindings\/[A-Za-z0-9._-]{1,80}\/requests$/.test(p) && !!b && typeof b === "object"
-    && JSON.stringify(Object.keys(b).filter((k) => k !== "peerConnection").sort()) === JSON.stringify(NET_REQUEST_FIELDS)
+    && JSON.stringify(Object.keys(b).filter((k) => k !== "peerConnection" && k !== "attachments").sort()) === JSON.stringify(NET_REQUEST_FIELDS)
     // An agent's address, <pod-seat>@<rig>@<location> (or with the network's id as a fourth part, or <pod-seat>@<rig> for an agent the
     // network places on no computer yet), the one roster rule (NETWORK_ADDRESS: a
     // computer's seat and a chat agent alike; a narrower gate here refused every send to a chat agent as "not a write this machine makes");
@@ -1626,6 +1643,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // The agent's join-issued connection, which Core pins the request to (opaque, as modules/network/server.mjs memberConnection bounds
     // it): only beside an agent's address, never a person notice.
     && (!("peerConnection" in b) || (typeof b.peerConnection === "string" && /^[!-~]{1,256}$/.test(b.peerConnection) && NETWORK_ADDRESS.test(b.peer)))
+    && (!("attachments" in b) || (NETWORK_ADDRESS.test(b.peer) && networkPicture(b.attachments)))
     && typeof b.requestId === "string" && /^qitem-[0-9]{14}-[0-9a-f]{16}$/.test(b.requestId)
     && typeof b.body === "string" && b.body.trim().length >= 1 && b.body.length <= 4400 && typeof b.summary === "string"
     // A person notice's summary is its fields (needs-notify ownerNoticeSummary, cleaned by notifyOwner): one question is "asker=" (66) plus
@@ -2141,6 +2159,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     }
     return { val, at: d.at, complete };
   };
+  // Which session each seat of box-chat's roster is about (Core's sessionStartedAt): its discovery holds the nodes the roster was built from,
+  // however old. Empty for an older Apps or a single rig, which don't say.
+  const rosterSessions = () => {
+    let d = null; try { d = chat?.discovery?.(); } catch { /* not said */ }
+    return new Map((d?.rigs ?? []).flatMap((/** @type {any} */ r) => (Array.isArray(r?.nodes) ? r.nodes : [])).map((/** @type {any} */ n) => [n?.canonicalSessionName, n?.sessionStartedAt]));
+  };
   // mark: whether this read records its rig set's completeness (nodesReadOk, which the agents answer reads). A read outside the agents
   // answer (the lead's runtime) never does, so it can't overwrite the roster's own reading of the same set (CodeRabbit 5031633557).
   // fresh: a read that skips the recent copy and the shared discovery (the shell's own seat check), so it answers from Core now.
@@ -2625,7 +2649,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       pod: Object.prototype.hasOwnProperty.call(a, "pod") ? (typeof a.pod === "string" ? a.pod : "") : a.logicalId?.split(".")[0] ?? "",
       ...(stale.has(a.seat.split("@")[1]) ? { readAt: stale.get(a.seat.split("@")[1]) } : {}),
       // Core's "attached" is a running session someone has attached to (node-inventory sessionStatus): running, not unknown.
-      state: a.state === "attached" ? "running" : ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown",
+      state: a.state === "attached" ? "running" : ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : a.state === "failed" ? "exited" : "unknown",
       // Agents wall: Core's terminal needs only the seat's session, not a Chat record, so a running agent without one
       // (Pi) still has its own Terminal. #5102: a Conversation is offered only for a runtime whose conversation box-chat can
       // read (CHAT_RUNTIMES): a Pi seat carries a resume token, but a token alone doesn't make its conversation readable here,
@@ -2686,7 +2710,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const agentsBody = async (viewer, signin = undefined) => {
         // The bindings read starts with the roster; the nodes read as soon as the roster names the rigs. Both waits overlap (<= 1.5 s together).
         const boundP = cfg.lead ? bindingsLast(cfg.lead, async () => { const x = await daemon("/api/network/bindings"); return x.status === 200 ? x : null; }) : null;
-        const r = await roster(viewer);
+        const r = await roster(viewer), sessions = rosterSessions();
         const rigs = [...new Set(r.agents.map((a) => a.rig))].sort();
         // A team started outside Studio (rig up) gets its Press duties now, not at the next 10-minute check. Only a complete read says what's
         // there (a failed read listed none, so the next good one made every rig 'new' and re-ran the check); a rig box-chat
@@ -2744,11 +2768,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // conversation Studio reads (CHAT_RUNTIMES): sleeping never opens a tab it wouldn't offer awake (a Pi seat; CodeRabbit on #5747).
           const sleepy = about.sleep && about.sleep.state !== "wake_failed" && a.conversationWhy === "not-running" && CHAT_RUNTIMES.has(a.app);
           const open = sleepy ? (({ conversationWhy, ...rest }) => ({ ...rest, capabilities: { ...a.capabilities, conversation: true } }))(a) : a;
+          // A node kept from before a failed read can be about an earlier session. Where the sessions aren't known, only a recent node counts.
+          const session = sessions.get(a.id), same = session && node?.sessionStartedAt ? session === node.sessionStartedAt : !!node && now() - (nodeReadAt.get(node) ?? 0) < ENRICH_ALL_MS;
+          const state = seatState(a.state, node, same);
           // Its team's readable name, where its rig's spec gives one: Core's rigLabel on the node (beside its rigName), which both roster
           // paths carry (box-chat's shared discovery hands over Core's raw nodes), so it costs no read of its own. Agents' tree and the
           // agent's page read the team by it; a Core without it leaves every team its rig name.
           const rigLabel = typeof node?.rigLabel === "string" ? str(node.rigLabel.trim(), 80) : null;
-          return { ...open, ...(name ? { name, seatName: a.name } : {}), ...(rigLabel ? { rigLabel } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          return { ...open, state, ...(state === "stopped" ? standbyOf(node) : {}), ...(name ? { name, seatName: a.name } : {}), ...(rigLabel ? { rigLabel } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.
@@ -3967,6 +3994,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
             obj = { ...obj, ...networkRelationships(addresses) };
           }
+          // The person THIS request resolved to, in /api/studio/info's own person.id space (null for nobody chosen) - never
+          // the view-only UNATTRIBUTED_VIEW sentinel. A browser's own cookie is shared by every tab of that browser, but each
+          // tab's in-memory copy of who it's viewing updates only on its own click; naming the resolved person on every items
+          // read lets a tab key and save under who the read was actually for, not its own possibly-stale copy.
+          if (pm[1] === "needs" && pm[2] === "/items" && obj && typeof obj === "object" && !("resolvedPersonId" in obj)) obj = { ...obj, resolvedPersonId: entityId ?? null };
           return json(res, code, obj);
         }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
         if (!done && !res.headersSent) return json(res, 404, { ok: false, why: "Not a route of that place." });
@@ -4059,12 +4091,18 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           if (nm[1] && coreNet) { const t = await net.network(); if (t?.notSetUp === true) return json(res, 404, { ok: false, notSetUp: true, why: "Network agents aren't available in Studio yet." }); }
           if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), ...(typeof x.hubKey === "string" && /^[0-9a-f]{16}$/.test(x.hubKey) ? { hubKey: x.hubKey } : {}), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }
           if (nm[1] && req.method === "POST") {
-            let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
+            // Past the bound, said before reading (the body reader drops the connection past its cap, so the person would get no words).
+            if (Number(req.headers["content-length"] ?? 0) > NET_BODY_MAX) return json(res, 413, { ok: false, why: "Only one picture up to 2 MB can go with a network message." });
+            let b; try { b = JSON.parse(await readBody(req, NET_BODY_MAX) || "{}"); } catch { return json(res, 413, { ok: false, why: "Only one picture up to 2 MB can go with a network message." }); }
             const text = String(b.text ?? "").trim(); if (!text || text.length > 4000) return json(res, 400, { ok: false, why: "Write the message first (up to 4,000 characters)." });
-            const r = await net.send(nm[1], { text });
+            // One picture with the message (the composer fits it to the hub's 2 MiB): only a picture kind, as base64.
+            const pic = b.picture && typeof b.picture === "object" && typeof b.picture.data === "string" && /^image\/(png|jpeg|gif|webp)$/.test(String(b.picture.mimeType ?? "")) && b.picture.data.length <= NET_PICTURE_B64_MAX
+              ? { name: String(b.picture.name ?? "picture").replace(/[^\w.-]/g, "_").slice(0, 80), mimeType: String(b.picture.mimeType), data: b.picture.data } : null;
+            if (b.picture && !pic) return json(res, 400, { ok: false, why: "Only one picture up to 2 MB can go with a network message." });
+            const r = await net.send(nm[1], { text, ...(pic ? { picture: pic } : {}) });
             // Core records the request as the team's lead's (no person field reaches the network); this host's log keeps who typed it.
             if (r?.ok === true && coreNet) console.error(`studio-ui network: request ${String(r.id).slice(0, 60)} sent as the team's lead, typed by this computer`);
-            if (r?.ok === true && typeof r.id === "string" && r.id) return json(res, 200, { ok: true, id: r.id });
+            if (r?.ok === true && typeof r.id === "string" && r.id) return json(res, 200, { ok: true, id: r.id, ...(r.pictureNotSent === true ? { pictureNotSent: true } : {}) });
             // The network couldn't be reached (core.mjs): said as such, so the composer words it.
             if (r?.ok === false && !r.unknown) return json(res, 409, { ok: false, why: String(r.why ?? "Not sent."), ...(r.unreachable === true ? { unreachable: true } : {}) });
             if (r?.unknown === true && r.saved === true && typeof r.id === "string" && r.id) return json(res, 200, { unknown: true, saved: true, id: r.id });
@@ -4577,7 +4615,39 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, { watch: true, type: typingNow === "on", ...(typingNow === "on" ? {} : { typing: typingNow }),
           ws: `/api/studio/machines/${encodeURIComponent(t.machine.id)}/agents/${encodeURIComponent(t.seat)}/terminal/ws`, session: t.seat, text: "" });
       }
-      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|held|terminal|terminal-size|typing|work|knows|told|check|propose|sessions|earlier|wake-request)$/);
+      // A picture for another machine's agent's Conversation: saved on that machine by its own image route, reached through this machine's
+      // Core (?host=), and read back the same way. As the local one: saved, never typed; the bearer stays here.
+      const pp = p.match(/^\/api\/studio\/machines\/([^/]+)\/agents\/([^/]+)\/picture(?:\/(pasted-\d{8}T\d{6}-[a-z0-9]{1,12}\.(?:png|jpg|gif|webp)))?$/);
+      if (pp && (req.method === "POST" ? !pp[3] : req.method === "GET" && !!pp[3])) {
+        let id, seat; try { id = decodeURIComponent(pp[1]); seat = decodeURIComponent(pp[2]); } catch { return json(res, 400, { ok: false, why: "Not a valid address." }); }
+        const t = await pairedSeat(id, seat);
+        if (!t?.ok) return json(res, t?.status ?? 404, { ok: false, why: t?.why ?? "That machine isn't connected to your Studio." });
+        const auth = (cfg.terminalBearer || cfg.bearer) ? { authorization: `Bearer ${cfg.terminalBearer || cfg.bearer}` } : {};
+        const at = `${cfg.daemon}/api/terminal/${encodeURIComponent(t.seat)}/image`, host = `host=${encodeURIComponent(t.machine.id)}`;
+        if (req.method === "GET") {
+          const r = await fetchImpl(`${at}/${encodeURIComponent(pp[3])}?${host}`, { redirect: "manual", headers: auth, signal: AbortSignal.timeout(35000) }).catch(() => null);
+          const type = r?.headers?.get?.("content-type") ?? "";
+          if (!r || r.status !== 200 || !/^image\/(png|jpeg|gif|webp)$/.test(type)) return json(res, 404, { ok: false, why: "That picture isn't there any more." });
+          const bytes = Buffer.from(await r.arrayBuffer());
+          res.writeHead(200, { "content-type": type, "content-length": bytes.length, "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff", ...SEC });
+          return res.end(bytes);
+        }
+        let raw; try { raw = await readBody(req, 15 * 1024 * 1024); } catch { return json(res, 413, { ok: false, why: PICTURE_WORDS.tooBig }); }
+        let b; try { b = JSON.parse(raw || "{}"); } catch { return json(res, 400, { ok: false, why: PICTURE_WORDS.notOne }); }
+        const r = await fetchImpl(`${at}?${host}`, { method: "POST", redirect: "manual", headers: { "content-type": "application/json", ...auth },
+          body: JSON.stringify({ data: String(b.data ?? ""), type: false }), signal: AbortSignal.timeout(35000) }).catch(() => null);
+        const out = r ? await r.json().catch(() => null) : null;
+        const name = t.machine.name ?? t.machine.id;
+        // Saved on THAT machine: its daemon says which it reached (host). A home Core that doesn't forward ignores ?host= and would have saved it
+        // here, where that machine's agent can't open it: refused as an older machine, never sent as a path.
+        if (r?.status === 200 && out?.saved === true && typeof out.path === "string" && out.host === t.machine.id) return json(res, 200, { ok: true, path: out.path, name: out.path.split(/[\\/]/).pop() });
+        if (r?.status === 200 && out?.saved === true) return json(res, 409, { ok: false, why: PICTURE_WORDS.older(name) });
+        const why = { image_too_large: PICTURE_WORDS.tooBig, image_not_supported: PICTURE_WORDS.kinds, image_required: PICTURE_WORDS.notOne }[out?.error]
+          ?? (r && r.status === 404 ? PICTURE_WORDS.older(name) : PICTURE_WORDS.didntReach(seat));
+        return json(res, r?.status && r.status < 500 ? r.status : 502, { ok: false, why });
+      }
+      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|held|terminal|terminal-size|terminal-image|picture|typing|work|knows|told|check|propose|sessions|earlier|wake-request)$/)
+        ?? p.match(/^\/api\/studio\/agents\/([^/]+)\/(picture)\/(pasted-\d{8}T\d{6}-[a-z0-9]{1,12}\.(?:png|jpg|gif|webp))$/);
       if (m) {
         const id = decodeURIComponent(m[1]), what = m[2];
         if (what === "work") {
@@ -4671,6 +4741,34 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             ...(cfg.noShell === true ? { typingAt: `/api/studio/agents/${encodeURIComponent(a.seat)}/typing` } : {}), ws: cfg.terminalWs === true ? `/api/studio/agents/${encodeURIComponent(a.seat)}/terminal/ws` : null, session: a.seat, text: t.text.slice(-64 * 1024),
             geometry: await geometryOfSeat(a.seat) });
         }
+        // Image paste: the picture goes to Core's image route for this seat (with the terminal bearer, which the page
+        // never sees), which writes it on the agent's machine and types its path at the prompt. Delivered only when Core says it was typed.
+        // Only where this Studio types into its own Core's terminals (a paired machine's agent isn't offered it yet).
+        if (what === "terminal-image" && req.method === "POST") {
+          if (cfg.terminalWs !== true) return json(res, 409, { ok: false, why: "This Studio can't type into this agent's terminal." });
+          if (!a.available) return json(res, 409, { ok: false, why: "This agent isn't running." });
+          if (await typingOf(a.seat, { fresh: true }) !== "on") return json(res, 409, { ok: false, why: "This terminal can't take typing right now." });
+          let raw; try { raw = await readBody(req, 15 * 1024 * 1024); } catch { return json(res, 413, { ok: false, why: "That picture is too big. The limit is 10 MB." }); }
+          let b; try { b = JSON.parse(raw || "{}"); } catch { return json(res, 400, { ok: false, why: "That isn't a picture this can send." }); }
+          // The host's own fetch, bounded: a typing guard that never answers must not hold this request open.
+          const r = await fetchImpl(`${cfg.daemon}/api/terminal/${encodeURIComponent(a.seat)}/image`, { method: "POST", redirect: "manual",
+            headers: { "content-type": "application/json", ...((cfg.terminalBearer || cfg.bearer) ? { authorization: `Bearer ${cfg.terminalBearer || cfg.bearer}` } : {}) },
+            body: JSON.stringify({ data: String(b.data ?? "") }), signal: AbortSignal.timeout(TERMINAL_IMAGE_TIMEOUT_MS) }).catch(() => null);
+          const out = r ? await r.json().catch(() => null) : null;
+          if (r?.status === 200 && out?.delivered === true) return json(res, 200, { delivered: true, path: String(out.path ?? "") });
+          if (out?.error === "image_delivery_unconfirmed") return json(res, 409, { ok: false, unconfirmed: true, path: String(out.path ?? ""),
+            why: `The picture was saved, but typing its path wasn't confirmed. Check the terminal before trying again: ${String(out.path ?? "")}` });
+          // Once the request has left, a lost/unreadable answer cannot prove that Core didn't type. A retry could type twice.
+          if (!r || !out || out.inputIssued !== false && !["image_too_large", "image_not_supported", "image_required", "session_not_found"].includes(out.error))
+            return json(res, 409, { ok: false, unconfirmed: true, ...(typeof out?.path === "string" && out.path ? { path: out.path } : {}),
+              why: `Picture delivery wasn't confirmed. Check the terminal before trying again.${typeof out?.path === "string" && out.path ? ` Saved path: ${out.path}` : ""}` });
+          const why = { image_too_large: "That picture is too big. The limit is 10 MB.", image_not_supported: "Only PNG, JPEG, GIF and WebP pictures can be sent.",
+            image_required: "That isn't a picture this can send.", session_not_found: "This agent isn't running.",
+            // Written, but the typing guard refused the path at the prompt: say where it was saved, never that it didn't arrive.
+            image_not_delivered: typeof out?.path === "string" && out.path ? `The picture was saved on ${(a.name || String(a.seat ?? "").split("@")[0] || "the agent")}'s machine but couldn't be typed at its prompt: ${out.path}` : undefined,
+          }[out?.error] ?? `The picture didn't reach ${(a.name || String(a.seat ?? "").split("@")[0] || "the agent")}. Try again.`;
+          return json(res, r?.status && r.status < 500 ? r.status : 502, { ok: false, why });
+        }
         // Whether the open Terminal tab may still type (no shell on this machine: not once the agent's pane has dropped to its shell). Read
         // whatever the roster says of the agent, since Core may already list it as not running.
         // ?fresh=1 (a Restart's confirm-time look) reads the pane now, never the polls' kept reading.
@@ -4682,6 +4780,30 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const fresh = url.searchParams.get("fresh") === "1";
           const [front, shell] = await Promise.all([paneFront(a.seat, { fresh }).catch(() => "unknown"), seatShell(a.seat, { fresh }).catch(() => null)]);
           return json(res, 200, { typing: typingFrom(shell), front });
+        }
+        // A picture for the Conversation: saved on the agent's machine by Core's image route without typing anything (type: false); its
+        // path goes in the person's own message, so the agent's runtime opens it. GET .../picture/<name> reads a saved one back, for the
+        // thread to show it. The bearer stays here; the page never sees it.
+        if (what === "picture" && req.method === "POST" && !m[3]) {
+          let raw; try { raw = await readBody(req, 15 * 1024 * 1024); } catch { return json(res, 413, { ok: false, why: PICTURE_WORDS.tooBig }); }
+          let b; try { b = JSON.parse(raw || "{}"); } catch { return json(res, 400, { ok: false, why: PICTURE_WORDS.notOne }); }
+          const r = await fetchImpl(`${cfg.daemon}/api/terminal/${encodeURIComponent(a.seat)}/image`, { method: "POST", redirect: "manual",
+            headers: { "content-type": "application/json", ...((cfg.terminalBearer || cfg.bearer) ? { authorization: `Bearer ${cfg.terminalBearer || cfg.bearer}` } : {}) },
+            body: JSON.stringify({ data: String(b.data ?? ""), type: false }), signal: AbortSignal.timeout(TERMINAL_IMAGE_TIMEOUT_MS) }).catch(() => null);
+          const out = r ? await r.json().catch(() => null) : null;
+          if (r?.status === 200 && out?.saved === true && typeof out.path === "string") return json(res, 200, { ok: true, path: out.path, name: out.path.split(/[\\/]/).pop() });
+          const why = { image_too_large: PICTURE_WORDS.tooBig, image_not_supported: PICTURE_WORDS.kinds, image_required: PICTURE_WORDS.notOne, session_not_found: "This agent isn't running." }[out?.error]
+            ?? (r && r.status === 404 ? PICTURE_WORDS.older((a.name || String(a.seat ?? "").split("@")[0] || "the agent")) : PICTURE_WORDS.didntReach((a.name || String(a.seat ?? "").split("@")[0] || "the agent")));
+          return json(res, r?.status && r.status < 500 ? r.status : 502, { ok: false, why });
+        }
+        if (what === "picture" && req.method === "GET" && m[3]) {
+          const r = await fetchImpl(`${cfg.daemon}/api/terminal/${encodeURIComponent(a.seat)}/image/${encodeURIComponent(m[3])}`, { redirect: "manual",
+            headers: (cfg.terminalBearer || cfg.bearer) ? { authorization: `Bearer ${cfg.terminalBearer || cfg.bearer}` } : {}, signal: AbortSignal.timeout(15000) }).catch(() => null);
+          const type = r?.headers?.get?.("content-type") ?? "";
+          if (!r || r.status !== 200 || !/^image\/(png|jpeg|gif|webp)$/.test(type)) return json(res, 404, { ok: false, why: "That picture isn't there any more." });
+          const bytes = Buffer.from(await r.arrayBuffer());
+          res.writeHead(200, { "content-type": type, "content-length": bytes.length, "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff", ...SEC });
+          return res.end(bytes);
         }
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {

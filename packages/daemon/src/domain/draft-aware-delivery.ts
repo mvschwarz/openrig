@@ -24,11 +24,12 @@ const PRE_INPUT_REFUSALS = new Set(["draft_input_busy", "draft_input_unknown", "
   "transport_unavailable", "session_missing", "tmux_unavailable"]);
 
 /** Only an already-held retry can regain custody after these confirmed pre-input refusals. Ordinary sends keep their
- *  existing refusal mapping; an attempted or uncertain write must never become eligible for automatic delivery. */
+ *  existing refusal mapping; an attempted or uncertain write must never become eligible for automatic delivery.
+ *  `seat_asleep`: the seat was put to sleep while the retry waited for it to be idle, with nothing written. */
 export function confirmedUnwrittenRetry(result: SendResult, inputWritten = false): boolean {
   return !result.ok && result.sent === false && result.inputPhase === "not_reached" && !inputWritten
     && (PRE_INPUT_REFUSALS.has(result.reason ?? "") || ["guard_target_changed", "caller_cancelled", "delivery_in_progress",
-      "mid_work", "send_failed", "pane_in_mode", "typing_guard_enabled", "native_input_pending", "expected_identity_mismatch", "expected_identity_unavailable", "expected_activity_superseded"].includes(result.reason ?? ""));
+      "mid_work", "send_failed", "pane_in_mode", "typing_guard_enabled", "native_input_pending", "expected_identity_mismatch", "expected_identity_unavailable", "expected_activity_superseded", "seat_asleep"].includes(result.reason ?? ""));
 }
 
 export interface GuardedDeliverySummary {

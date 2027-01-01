@@ -45,8 +45,8 @@ test("the Agents tab: asleep is its own state with its own dot, in the Asleep ch
   assert.equal(h.detail, "Asleep · wakes for new work · Last woke 2 h ago", "beside the state, never in its place (CodeRabbit on #5747)");
 });
 
-test("a person's stop stays Offline; a wake under way reads Waking…; waiting for room is asleep; a failed wake is Stuck and needs a look", () => {
-  assert.equal(rowOf(local(stopped), where).kind, "offline");
+test("a person's stop reads Stopped; a wake under way reads Waking…; waiting for room is asleep; a failed wake is Stuck and needs a look", () => {
+  assert.equal(rowOf(local(stopped), where).kind, "stopped", "a person's stop is Stopped (#5463's words), never asleep");
   const waking = rowOf(local({ ...reaped, lifecycleState: "waking" }), where);
   assert.equal(stateLine(waking), "Waking…");
   assert.deepEqual(((s) => [s.kind, s.cls])(stateOf({ kind: waking.kind, sleep: waking.sleep })), ["asleep", "waking"]);

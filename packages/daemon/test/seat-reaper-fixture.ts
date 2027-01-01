@@ -32,7 +32,7 @@ export function fixture() {
     VALUES ('s','a','worker@test','running','launched','ready',?,'pi_session_file')`).run(sessionFile);
   let at = 0;
   const settings: SeatReaperSettings = { enabled: true, observe: false, idleThresholdMinutes: 60,
-    maxReapsPer24h: 12, protectedRigs: [], optInRigs: ["test"] };
+    maxReapsPer24h: 12, onDemandQuietSeconds: 120, protectedRigs: [], optInRigs: ["test"] };
   const state: ReaperActivity = { activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, backgroundWork: null, seq: 1 };
   let workspace: "clean" | "dirty-workspace" | "defer-probe-failed" = "clean";
   const inputBox: { empty: boolean | null } = { empty: true };
@@ -51,10 +51,11 @@ export function fixture() {
       // starting while the stop's liveness probe runs): a refusal there has no effect. The recheck isn't part of what a
       // test compares.
       stopSeat: async (input: unknown) => {
-        const { recheck, ...rest } = input as { recheck?: () => StopSeatResult | null };
+        const { recheck, recheckBeforeEffect, ...rest } = input as { recheck?: () => StopSeatResult | null;
+          recheckBeforeEffect?: () => Promise<StopSeatResult | null> };
         stops.push(rest);
         hooks.duringStop?.();
-        const refusal = recheck?.();
+        const refusal = (await recheckBeforeEffect?.()) ?? recheck?.();
         return refusal ? { ...refusal, partialEffect: false, stopPhase: "none" } as StopSeatResult : result;
       } } };
   const service = new SeatReaperService(deps);

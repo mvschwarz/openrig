@@ -40,7 +40,7 @@ test("the page: Conversation is the same conversation() as a local agent's, Work
   const seat = fs.readFileSync(new URL("../web/places/agents/machine-seat.mjs", import.meta.url), "utf8");
   assert.match(seat, /ctx\.href\(\{ needs: \{ open: keyOf\(i\) \} \}\)/, "each item opens in Needs you, where its actions are");
   assert.match(seat, /drawSeatItems\(el\.querySelector\("\[data-seat-items-slot\]"\), who, ctx, signal\);/, "Needs you under Work; asking is the Conversation's queue request");
-  assert.deepEqual([...seat.matchAll(/method: "POST"/g)].length, 2, "an action, a Talk send (the Ask is the chat box's request, machines.mjs)");
+  assert.deepEqual([...seat.matchAll(/method: "POST"/g)].length, 3, "an action, a Talk send, a picture saved with a message (the Ask is the chat box's request, machines.mjs)");
   assert.match(fn, /ctx\.api\(`\/api\/places\/machineask\/\$\{encodeURIComponent\(machine\)\}`, \{ method: "POST", body: \{ seat, text \} \}\)/);
   assert.doesNotMatch(seat, /function drawAsk\(/, "no dead Ask form");
   assert.match(seat, /const base = \(machine, seat\) => `\/api\/places\/machinequeue\//);

@@ -277,6 +277,9 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
     // machinetalk adds its own lines to what's sent, so the box takes no more than that send can carry.
     // No delivery id crosses machines yet, so a repeat can't be told apart: the page says so before a second send.
     // Its messages' paths, files and app links are that machine's: never looked up or linked here.
+    // A picture with a message: saved on that machine through this machine's Core, its path in the message (as for a local agent).
+    picture: (/** @type {string} */ data) => ctx.api(`${base}/picture`, { method: "POST", body: { data } }),
+    pictureUrl: (/** @type {string} */ name) => `${base}/picture/${enc(name)}`,
     latest: null, pathLinks: false, localFiles: false, appLinks: false, maxText: TALK_MAX, oneDelivery: false,
     // Each read crosses to that machine (its agents, then two reads there), so it's read on a slower clock than a local agent.
     plainMs: PAIRED_READ_MS,
