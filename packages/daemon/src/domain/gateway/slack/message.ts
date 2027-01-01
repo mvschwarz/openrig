@@ -270,9 +270,15 @@ function decodeSlackEscapes(text: string): string {
  *  `&lt;url|label&gt;`. Decoded they'd look the same, so a typed `<https://` outside code gets Markdown's backslash,
  *  which keeps it text when the row is posted to Slack again (see inlineMarkdownToMrkdwn). */
 export function unescapeSlackText(text: string): string {
-  return text.split(/(```[\s\S]*?```|`[^`\n]+`)/)
-    .map((part, i) => decodeSlackEscapes(i % 2 ? part : part.replace(/&lt;(?=https:\/\/)/g, "\\&lt;")))
-    .join("");
+  let fence = "";
+  return text.split("\n").map((line) => {
+    const before = fence;
+    fence = fenceAfterLine(line, fence);
+    if (before || fence) return decodeSlackEscapes(line);
+    return line.split(/(`[^`]+`)/)
+      .map((part, i) => decodeSlackEscapes(i % 2 ? part : part.replace(/&lt;(?=https:\/\/)/g, "\\&lt;")))
+      .join("");
+  }).join("\n");
 }
 
 /** The untrusted-field pipeline: secrets redacted, then Slack control syntax neutralized. */
@@ -327,19 +333,21 @@ function inlineMarkdownToMrkdwn(line: string): string {
 
 const FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})/;
 
+/** The fence open after `line` ("" if none). The line is code if one is open before or after it. */
+function fenceAfterLine(line: string, fence: string): string {
+  const marker = FENCE_PATTERN.exec(line)?.[1];
+  if (!fence) return marker ?? "";
+  const closes = marker !== undefined && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker;
+  return closes ? "" : fence;
+}
+
 /** One pass over the lines: the converted text, and the fence still open at its end ("" if none). */
 function convertMarkdown(text: string, openFence: string): { text: string; openFence: string } {
   let fence = openFence;
   const lines = redactSecrets(text).split("\n").map((line) => {
-    const marker = FENCE_PATTERN.exec(line)?.[1];
-    if (fence) {
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = "";
-      return escapeSlackText(line);
-    }
-    if (marker) {
-      fence = marker;
-      return escapeSlackText(line);
-    }
+    const before = fence;
+    fence = fenceAfterLine(line, fence);
+    if (before || fence) return escapeSlackText(line);
     const heading = /^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
     if (heading) {
       if (!heading[1]) return "";

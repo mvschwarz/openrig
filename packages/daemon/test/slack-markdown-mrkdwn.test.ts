@@ -160,6 +160,18 @@ describe("Markdown in a row body renders as Slack mrkdwn", () => {
       t("<"), { type: "link", url: "https://example.com/path" }, t("|release-ready>"),
     ]] }]));
   });
+
+  it.each([
+    ["in a closed fence", "```\nLINK\n```"],
+    ["in a fence left open", "```\nLINK"],
+    ["in a tilde fence", "~~~\nLINK\n~~~"],
+    ["in a code span", "run `LINK` now"],
+    ["in three backticks within a line", "run ```LINK``` now"],
+  ])("stores code %s without a backslash", (_, text) => {
+    const body = unescapeSlackText(text.replaceAll("LINK", "&lt;https://example.com|x&gt;"));
+    expect(body).toBe(text.replaceAll("LINK", "<https://example.com|x>"));
+    expect(md(body)).not.toContain("<");
+  });
 });
 
 describe("list items in a row body render as native Slack lists", () => {
