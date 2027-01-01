@@ -1459,6 +1459,21 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    */
   removeCodexActivityHooks(home?: string): void {
     this.removeCodexActivityHooksFromSource(home, "both");
+    // A hook left running OpenRig's relay keeps the hooks on: say so, rather than let "off" look done.
+    const configPath = this.resolveCodexConfigPath(home);
+    const current = this.activityRelayPath ? `node "${this.activityRelayPath}"` : undefined;
+    const readers: Array<[string, (text: string) => { hooks?: unknown }]> = [
+      [configPath, (text) => parseToml(text) as { hooks?: unknown }],
+      [nodePath.join(nodePath.dirname(configPath), "hooks.json"), parseCodexHooksJson],
+    ];
+    for (const [file, read] of readers) {
+      let events: string[];
+      try { events = this.fs.exists(file) ? eventsRunningOpenRigRelay(read(this.fs.readFile(file)).hooks, current) : []; }
+      catch { continue; } // A file that can't be read was already reported by the removal.
+      if (events.length > 0) {
+        console.error(`[openrig] codex activity hooks are off, but ${file} still has hooks that run OpenRig's activity relay (${events.join(", ")}): OpenRig removes only the hooks it can tell are its own, so it left these; delete them from that file to turn them off`);
+      }
+    }
   }
 
   private removeCodexActivityHooksFromSource(home: string | undefined, source: "inline" | "json" | "both", onWrite?: (file: string, content: string | undefined) => void): void {
@@ -3954,6 +3969,7 @@ function upsertCodexActivityHooks(content: string, relayPath: string): string {
   let next = upsertCodexFeaturesHooksEnabled(content);
   // Keep unmarked groups at their existing positions; a partial set still needs its other events.
   next = retargetOpenRigRelayGroups(next, command, current) ?? next;
+  next = repairActivityHookMarkers(next, current);
   const pattern = new RegExp(
     `${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_BEGIN)}([\\s\\S]*?)${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_END)}\\n?`,
     "m"
@@ -3991,6 +4007,65 @@ function keptInActivityBlock(inner: string, current?: string): string {
   const lines = inner.split("\n");
   return tomlSections(inner, current).filter((section) => !section.openRig)
     .map(({ start, end }) => lines.slice(start, end).join("\n")).join("\n").trim();
+}
+
+/** OpenRig's activity-hook marker pair in `content` (the first document-level BEGIN and the first END after it), by
+ *  the same rule as the config-fragment markers. */
+function activityHookMarkers(content: string) {
+  return managedMarkerPair(content, OPENRIG_ACTIVITY_HOOKS_BEGIN, OPENRIG_ACTIVITY_HOOKS_END);
+}
+
+/**
+ * When Codex rewrites all of `[hooks.state]` (a person turning a hook off or on in /hooks does), the tables lose their
+ * file position and are printed after the last table before them, which can be above OpenRig's block. The END comment
+ * is the comment just above OpenRig's first trust table, so it goes up with them: END then sits above BEGIN, or is
+ * gone. Put END back after OpenRig's groups that follow BEGIN, and drop any other marker line, so the block reads as one
+ * again and stays where it is. Left as it is when the pair is in order, or no OpenRig group follows BEGIN.
+ */
+function repairActivityHookMarkers(content: string, current?: string): string {
+  const { lines, isMarker, begin, close } = activityHookMarkers(content);
+  if (begin < 0 || close >= 0) return content;
+  const sections = tomlSections(content, current);
+  const first = sections.findIndex((section) => section.header > begin);
+  if (first < 0 || !sections[first]!.openRig || sections[first]!.start > begin) return content;
+  let last = first;
+  while (last + 1 < sections.length && sections[last + 1]!.openRig) last++;
+  let end = sections[last]!.end;
+  while (end > sections[last]!.header + 1 && !/\S/.test(lines[end - 1]!)) end--;
+  const out = lines.map((line, at) => at === begin || !isMarker(at) ? [line] : []);
+  out.splice(end, 0, [OPENRIG_ACTIVITY_HOOKS_END]);
+  return out.flat().join("\n");
+}
+
+/**
+ * Removal for a block whose END Codex moved away (see repairActivityHookMarkers): OpenRig's groups are found by the
+ * relay they run, wherever they are, and removed with the blank lines and markers just above them; every other marker
+ * line goes too. A person's group, one that also runs something else, and every other line, comments included, stay
+ * exactly as they are. Without any marker the text is returned as it is.
+ */
+function stripUnpairedActivityHooks(content: string, current?: string): string {
+  const { lines, isMarker } = activityHookMarkers(content);
+  if (!lines.some((_, at) => isMarker(at))) return content;
+  const drop = new Set<number>();
+  for (const { start, header, end, openRig } of tomlSections(content, current)) {
+    if (!openRig) continue;
+    for (let at = start; at < end; at++) if (at >= header || isMarker(at) || !/\S/.test(lines[at]!)) drop.add(at);
+  }
+  lines.forEach((_, at) => { if (isMarker(at)) drop.add(at); });
+  if (lines.at(-1) === "") drop.delete(lines.length - 1); // the file's last newline
+  return lines.filter((_, at) => !drop.has(at)).join("\n");
+}
+
+/** OpenRig's events that a parsed config.toml's or hooks.json's `hooks` still runs OpenRig's activity relay for. */
+function eventsRunningOpenRigRelay(hooks: unknown, current?: string): string[] {
+  const runs = (command: unknown) => isOpenRigRelayCommand(command) || (current !== undefined && command === current);
+  return OPENRIG_ACTIVITY_HOOK_EVENTS.filter((event) => {
+    const groups = (hooks as Record<string, unknown> | null | undefined)?.[event];
+    return Array.isArray(groups) && groups.some((group) => {
+      const { command, hooks: handlers } = (group ?? {}) as { command?: unknown; hooks?: unknown };
+      return runs(command) || (Array.isArray(handlers) && handlers.some((handler) => runs((handler as { command?: unknown } | null)?.command)));
+    });
+  });
 }
 
 /** Point every inline group that runs OpenRig's relay (from any install) at `command` (TOML text), in place; null when
@@ -4372,15 +4447,16 @@ function rekeyCodexHookStateText(content: string, prefix: string, newIndexOf: (i
 /**
  * OPR.0.4.1.10 B3 — remove the OpenRig-managed activity-hooks sentinel block (durable disable).
  * Strips ONLY the BEGIN..END block (plus the leading blank-line separator it was appended with);
- * leaves all other content — user-owned hooks, [features], project trust — untouched. Returns the
- * input unchanged when the block is absent.
+ * leaves all other content — user-owned hooks, [features], project trust — untouched. When Codex has
+ * moved END away, OpenRig's groups are found by their relay instead (stripUnpairedActivityHooks).
+ * Returns the input unchanged when there's no marker.
  */
 function stripCodexActivityHooks(content: string, current?: string): string {
   const pattern = new RegExp(
     `\\n*${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_BEGIN)}([\\s\\S]*?)${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_END)}[ \\t]*\\n?`,
     "m"
   );
-  if (!pattern.test(content)) return content;
+  if (!pattern.test(content)) return stripUnpairedActivityHooks(content, current);
   // Tables Codex printed inside the block (its rewritten `[hooks.state]`) aren't ours to remove.
   return content.replace(pattern, (_span, inner: string) => {
     const kept = keptInActivityBlock(inner, current);
@@ -4600,10 +4676,14 @@ function dropCollidingFragmentTables(
   };
 }
 
-/** `content`'s lines and this fragment's marker pair: the first document-level BEGIN and the first END after it. */
+/** `content`'s lines and this fragment's marker pair. */
 function fragmentMarkerPair(content: string, id: string) {
-  const start = `# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`;
-  const end = `# END OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`;
+  return managedMarkerPair(content, `# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`, `# END OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`);
+}
+
+/** `content`'s lines and one managed block's marker pair: the first document-level `start` and the first `end` after
+ *  it. Any other marker line is a stray, such as one Codex moved with the table it sat above. */
+function managedMarkerPair(content: string, start: string, end: string) {
   const lines = content.split("\n");
   const topLevel = lineStartsAtDocumentLevel(content);
   const isMarker = (at: number) => topLevel[at] === true && (lines[at]!.trim() === start || lines[at]!.trim() === end);
