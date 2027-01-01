@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { Command } from "commander";
 import { whoamiCommand, resolveIdentitySource } from "../src/commands/whoami.js";
 import { DaemonClient } from "../src/client.js";
@@ -181,8 +181,35 @@ describe("Whoami CLI", () => {
     expect(displayCalls).toHaveLength(1);
     expect(displayCalls[0]![0]).toBe(platform === "win32"
       ? 'tmux display-message -p "#{session_name}"'
-      : 'tmux display-message -p -t "%42" "#{session_name}"');
+      : "tmux display-message -p -t '%42' \"#{session_name}\"");
     expect(result).toEqual({ sessionName: "dev-impl@my-rig" });
+  });
+
+  // A pane id reaches tmux through a shell, as one word that shell doesn't expand: single-quoted for a POSIX shell, and
+  // double-quoted on Windows, whose cmd.exe doesn't quote with single quotes (and doesn't run $(...)).
+  it.each(["linux", "win32"] as const)("quotes the pane id as one shell word in every tmux read on %s", (platform) => {
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+    vi.stubEnv("TMUX", "");
+    vi.stubEnv("OPENRIG_NODE_ID", "");
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    process.env["TMUX_PANE"] = "%1$(echo hi)";
+    const commands: string[] = [];
+    const mockTmuxExec = vi.fn((cmd: string) => {
+      commands.push(cmd);
+      if (cmd.includes("#{pane_pid}")) return String(process.ppid);
+      throw new Error("unknown option");
+    });
+    try {
+      resolveIdentitySource({}, mockTmuxExec, () => new Set([process.pid, process.ppid]));
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+    const tmuxReads = commands.filter((cmd) => cmd.includes(" -t "));
+    expect(tmuxReads).toHaveLength(4);
+    for (const cmd of tmuxReads) {
+      expect(cmd).toContain(platform === "win32" ? ' -t "%1$(echo hi)" ' : " -t '%1$(echo hi)' ");
+    }
   });
 
   it("--json prints raw daemon JSON response", async () => {
@@ -224,6 +251,7 @@ describe("Whoami CLI", () => {
   // Adopted-session parity: tmux metadata resolution
   it("TMUX_PANE with @rigged_node_id metadata resolves nodeId (takes precedence over display-message)", () => {
     process.env["TMUX_PANE"] = "%42";
+    vi.stubEnv("TMUX", "/caller-socket,1,0"); // a normal pane: TMUX names the caller's own server
     // Mock: @rigged_node_id returns a value, display-message would return a DIFFERENT session name
     const mockTmuxExec = vi.fn((cmd: string) => {
       if (cmd.includes("show-option") && cmd.includes("@rigged_node_id")) return "node-claimed-123";
@@ -241,6 +269,7 @@ describe("Whoami CLI", () => {
 
   it("TMUX_PANE with @rigged_session_name (no node_id) resolves sessionName (takes precedence over display-message)", () => {
     process.env["TMUX_PANE"] = "%42";
+    vi.stubEnv("TMUX", "/caller-socket,1,0"); // a normal pane: TMUX names the caller's own server
     const mockTmuxExec = vi.fn((cmd: string) => {
       if (cmd.includes("show-option") && cmd.includes("@rigged_node_id")) throw new Error("unknown option");
       if (cmd.includes("show-option") && cmd.includes("@rigged_session_name")) return "claimed-session@rig";
@@ -257,6 +286,7 @@ describe("Whoami CLI", () => {
 
   it("TMUX_PANE with no metadata falls back to display-message", () => {
     process.env["TMUX_PANE"] = "%42";
+    vi.stubEnv("TMUX", "/caller-socket,1,0"); // a normal pane: TMUX names the caller's own server
     const mockTmuxExec = vi.fn((cmd: string) => {
       if (cmd.includes("show-option")) throw new Error("unknown option");
       if (cmd.includes("display-message")) return "raw-session-name";
@@ -270,6 +300,7 @@ describe("Whoami CLI", () => {
 
   it("TMUX_PANE with metadata error falls through gracefully to display-message", () => {
     process.env["TMUX_PANE"] = "%42";
+    vi.stubEnv("TMUX", "/caller-socket,1,0"); // a normal pane: TMUX names the caller's own server
     let callCount = 0;
     const mockTmuxExec = vi.fn((cmd: string) => {
       callCount++;
@@ -281,6 +312,104 @@ describe("Whoami CLI", () => {
     const result = resolveIdentitySource({}, mockTmuxExec);
 
     expect(result).toEqual({ sessionName: "fallback-session" });
+  });
+
+  describe("TMUX_PANE without TMUX: the pane id may be another tmux server's", () => {
+    afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+    // The default server, which a tmux client asks without TMUX, has its own pane %0: another team's managed seat.
+    const anotherServersPane = (cmd: string) => {
+      if (cmd.includes("@rigged_node_id")) return "node-of-another-seat";
+      if (cmd.includes("@rigged_session_name")) return "advisor-lead@kernel";
+      if (cmd.includes("#{pane_pid}")) return "5000";
+      if (cmd.includes("#{session_name}")) return "advisor-lead@kernel";
+      throw new Error(`unexpected tmux call: ${cmd}`);
+    };
+    const identityReads = (exec: ReturnType<typeof vi.fn>) => exec.mock.calls.map((c) => String(c[0]))
+      .filter((cmd) => cmd.includes("@rigged") || cmd.includes("#{session_name}"));
+
+    it.each([
+      ["A: inside another server's pane, started with TMUX removed", "%0"],
+      ["B: no tmux client at all, only a TMUX_PANE value", "%0"],
+    ])("%s: that pane isn't this command's, so no one is named", (_label, pane) => {
+      vi.stubEnv("TMUX", "");
+      process.env["TMUX_PANE"] = pane;
+      const exec = vi.fn(anotherServersPane);
+      // This command's own process chain doesn't include pane %0's process (5000).
+      expect(resolveIdentitySource({}, exec, () => new Set([process.pid, 4000, 1]))).toBeNull();
+      expect(identityReads(exec)).toEqual([]);
+    });
+
+    it("a pane whose process is this command's own ancestor is the caller's, even with TMUX removed", () => {
+      vi.stubEnv("TMUX", "");
+      process.env["TMUX_PANE"] = "%0";
+      expect(resolveIdentitySource({}, vi.fn(anotherServersPane), () => new Set([process.pid, 5000, 1]))).toEqual({ nodeId: "node-of-another-seat" });
+    });
+
+    it("a process chain that can't be read names no one", () => {
+      vi.stubEnv("TMUX", "");
+      process.env["TMUX_PANE"] = "%0";
+      const exec = vi.fn(anotherServersPane);
+      expect(resolveIdentitySource({}, exec, () => null)).toBeNull();
+      expect(identityReads(exec)).toEqual([]);
+    });
+
+    it("C: with TMUX set, tmux asks the caller's own server, as before, with no process check", () => {
+      vi.stubEnv("TMUX", "/tmp/tmux-1000/q1,77,0");
+      process.env["TMUX_PANE"] = "%0";
+      const ancestors = vi.fn(() => new Set<number>());
+      const exec = vi.fn((cmd: string) => { if (cmd.includes("show-option")) throw new Error("unknown option"); return "q1"; });
+      expect(resolveIdentitySource({}, exec, ancestors)).toEqual({ sessionName: "q1" });
+      expect(ancestors).not.toHaveBeenCalled();
+    });
+
+    it("on Windows without TMUX the same rule holds: an unproven pane names no one", () => {
+      vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+      vi.stubEnv("TMUX", "");
+      process.env["TMUX_PANE"] = "%0";
+      expect(resolveIdentitySource({}, vi.fn(anotherServersPane), () => null)).toBeNull();
+    });
+
+    it("a TMUX value with no socket (it starts with a comma) counts as unset, as tmux reads it", () => {
+      vi.stubEnv("TMUX", ",77,0");
+      process.env["TMUX_PANE"] = "%0";
+      expect(resolveIdentitySource({}, vi.fn(anotherServersPane), () => new Set([process.pid, 4000, 1]))).toBeNull();
+    });
+
+    it("explicit and environment identities are untouched", () => {
+      vi.stubEnv("TMUX", "");
+      process.env["TMUX_PANE"] = "%0";
+      const exec = vi.fn(anotherServersPane);
+      expect(resolveIdentitySource({ session: "me@rig" }, exec, () => null)).toEqual({ sessionName: "me@rig" });
+      expect(resolveIdentitySource({ nodeId: "node-me" }, exec, () => null)).toEqual({ nodeId: "node-me" });
+      process.env["OPENRIG_SESSION_NAME"] = "env-me@rig";
+      expect(resolveIdentitySource({}, exec, () => null)).toEqual({ sessionName: "env-me@rig" });
+      expect(exec).not.toHaveBeenCalled();
+    });
+
+    it.each([{ args: [] }, { args: ["--json"] }])("whoami says why it can't name the caller, and how to say who it is ($args)", async ({ args }) => {
+      const tmuxDir = mkdtempSync(join(tmpdir(), "whoami-tmux-"));
+      vi.stubEnv("TMUX", "");
+      vi.stubEnv("TMUX_TMPDIR", tmuxDir); // an empty socket folder: no default server answers
+      process.env["TMUX_PANE"] = "%999999";
+      const errors: string[] = [];
+      const out: string[] = [];
+      vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { errors.push(a.join(" ")); });
+      vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { out.push(a.join(" ")); });
+      let code: typeof process.exitCode;
+      try {
+        await makeCmd().parseAsync(["node", "rig", "whoami", ...args]);
+        code = process.exitCode;
+      } finally { process.exitCode = undefined; rmSync(tmuxDir, { recursive: true, force: true }); }
+      const why = "Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and couldn't confirm it's this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME.";
+      expect(code).toBe(1);
+      if (args.includes("--json")) {
+        // Under --json the same words come as the command's one JSON error on stdout, with nothing on stderr.
+        expect(errors).toEqual([]);
+        expect(JSON.parse(out.join("\n"))).toEqual({ ok: false, error: { code: "identity_unknown", message: why } });
+      } else {
+        expect(errors.join("\n")).toContain(why);
+      }
+    });
   });
 
   it("prints nothing on the terminal when tmux has no identity for the pane", () => {
@@ -296,6 +425,23 @@ describe("Whoami CLI", () => {
       expect(child.stdout.trim()).toBe("null");
       expect(child.stderr).toBe("");
     } finally { rmSync(tmuxDir, { recursive: true, force: true }); }
+  });
+
+  it.skipIf(process.platform === "win32")("an unresponsive default tmux lookup returns unknown instead of hanging", () => {
+    const bin = mkdtempSync(join(tmpdir(), "whoami-unresponsive-"));
+    writeFileSync(join(bin, "tmux"), "#!/bin/sh\nexec /bin/sleep 6\n", { mode: 0o700 });
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: bin + delimiter + process.env.PATH, TMUX: "", TMUX_PANE: "%999999", NODE_NO_WARNINGS: "1" };
+    for (const key of ["OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "RIGGED_NODE_ID", "RIGGED_SESSION_NAME"]) delete env[key];
+    const source = new URL("../src/commands/whoami.ts", import.meta.url).href;
+    try {
+      const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
+        `const { resolveIdentitySource } = await import(${JSON.stringify(source)}); console.log(JSON.stringify(resolveIdentitySource({})));`],
+        { env, encoding: "utf-8", timeout: 4_000 });
+      expect(child.error).toBeUndefined();
+      expect(child.status).toBe(0);
+      expect(child.stdout.trim()).toBe("null");
+      expect(child.stderr).toBe("");
+    } finally { rmSync(bin, { recursive: true, force: true }); }
   });
 
   it("human output includes rig, pod, session, peers, edges, transcript", async () => {

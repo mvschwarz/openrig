@@ -4,6 +4,9 @@ import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import { resumeTypeForRuntime } from "./resume-token-validation.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
+import { classifyColdStartStop } from "./seat-cold-start.js";
+import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
+import { readRestorePoolState } from "./seat-pool-slots.js";
 import type { RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
 
 export interface CurrentStateRehydrateEligibility {
@@ -27,14 +30,15 @@ export interface CurrentStateRehydrateEligibility {
 export function assessSnapshotCurrentOccupants(
   db: Database.Database,
   rig: RigWithRelations,
-  snapshot: { data: Pick<SnapshotData, "activeOccupantsByNode" | "activeSessionIdByNode"> & {
+  snapshot: { data: Pick<SnapshotData, "activeOccupantsByNode" | "activeSessionIdByNode"> & Partial<Pick<SnapshotData, "nodes" | "topologyRoster">> & {
     sessions: Array<Pick<Session, "id" | "nodeId" | "resumeType" | "resumeToken"> & { status: string | null }>;
   } },
   preserveStoppedInitial = false,
-): { matches: boolean; stoppedNodeIds: Set<string> } {
+): { matches: boolean; stoppedNodeIds: Set<string>; keptDownNodeIds: Set<string> } {
   const stoppedNodeIds = new Set<string>();
-  const mismatch = () => ({ matches: false, stoppedNodeIds: new Set<string>() });
-  if (rig.nodes.length === 0) return { matches: true, stoppedNodeIds };
+  const keptDownNodeIds = new Set<string>();
+  const mismatch = () => ({ matches: false, stoppedNodeIds: new Set<string>(), keptDownNodeIds: new Set<string>() });
+  if (rig.nodes.length === 0) return { matches: true, stoppedNodeIds, keptDownNodeIds };
   const rows = db.prepare(
     `SELECT s.*, s.node_id AS nodeId,
             s.resume_type AS resumeType, s.resume_token AS resumeToken
@@ -59,6 +63,12 @@ export function assessSnapshotCurrentOccupants(
     if (current.kind === "none" && !preserveStoppedInitial) continue;
     if (current.kind === "ambiguous") return mismatch();
     const captured = resolveActiveSnapshotSession(snapshot.data, node.id);
+    // A rig-wide stop uses the same session flag as a seat stop. Read the
+    // latest exact-session attribution, as cold start already does: missing
+    // attribution (including interrupted stops) cannot prove a seat stop.
+    const stop = preserveStoppedInitial ? classifyColdStartStop(db, node.id) : undefined;
+    const seatStop = stop?.kind === "intentional" && stop.reason !== null
+      && !(stop.operator === "rig-teardown" && stop.reason === "rig_down");
     const stoppedHistoryMatches = (session: typeof rows[number]) => {
       const history = snapshot.data.sessions.filter(s => s.nodeId === node.id && s.id === session.id);
       return captured.kind === "none" && snapshot.data.activeOccupantsByNode?.[node.id]?.kind === "absent"
@@ -72,11 +82,14 @@ export function assessSnapshotCurrentOccupants(
       // occupant. The newest session and newest initial tenure own the stop,
       // including after restore. An older row's flag cannot hold its successor.
       const newest = rows.find(row => row.nodeId === node.id);
-      const tenure = preserveStoppedInitial && node.runtime && node.runtime !== "terminal" && newest
+      const tenure = preserveStoppedInitial && newest
         ? db.prepare("SELECT kind FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1").get(node.id) as { kind: string } | undefined
         : undefined;
       if (tenure?.kind === "initial" && newest && stoppedHistoryMatches(newest)) {
-        stoppedNodeIds.add(node.id);
+        // Keep the existing decision for an unresumed agent when this is not
+        // a proved individual stop (or the whole rig is explicitly restarted).
+        if (node.runtime && node.runtime !== "terminal") stoppedNodeIds.add(node.id);
+        if (seatStop) keptDownNodeIds.add(node.id);
       }
       continue;
     }
@@ -86,6 +99,7 @@ export function assessSnapshotCurrentOccupants(
     if (stoppedHistoryMatches(current.session) && recorded[node.id] === current.session.id
       && (db.prepare("SELECT kind FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1").get(node.id) as { kind: string } | undefined)?.kind === "fresh") {
       stoppedNodeIds.add(node.id);
+      if (seatStop) keptDownNodeIds.add(node.id);
       continue;
     }
     if (
@@ -97,7 +111,22 @@ export function assessSnapshotCurrentOccupants(
       return mismatch();
     }
   }
-  return { matches: true, stoppedNodeIds };
+  // Explicit whole-rig recovery must be able to start a wholly stopped rig.
+  // This hold only preserves individual stops while other seats are restored;
+  // it cannot hold every current seat this restore would try to start. Seats kept
+  // down by the existing before-first-start or pool policy aren't candidates.
+  if (preserveStoppedInitial && keptDownNodeIds.size > 0) {
+    const intended = resolveSnapshotRestoreTopology({
+      nodes: snapshot.data.nodes ?? rig.nodes,
+      topologyRoster: snapshot.data.topologyRoster,
+    }).intendedNodes;
+    const { drainedByLogicalId } = readRestorePoolState(db, rig.nodes);
+    const roster = new Set(intended.map(node => node.logicalId));
+    const startable = rig.nodes.filter(node => roster.has(node.logicalId)
+      && !stopBeforeStart(db, node.id) && !drainedByLogicalId.has(node.logicalId));
+    if (startable.length > 0 && startable.every(node => keptDownNodeIds.has(node.id))) keptDownNodeIds.clear();
+  }
+  return { matches: true, stoppedNodeIds, keptDownNodeIds };
 }
 
 /** What an explicit relaunch of one seat (`rig launch <rig> <seat>`, automatic snapshot selection) resumes when the
@@ -107,6 +136,32 @@ export type CurrentSeatSessionFollow =
   | { kind: "snapshot" }
   | { kind: "resume"; session: Session }
   | { kind: "decide"; error: (logicalId: string, freshCommand: string) => string };
+
+/** How the snapshot's own session has moved on since the snapshot saved its resume token. One rule for every automatic
+ *  selection (whole-rig restore, a single-seat launch, keep-alive):
+ *  - `rotated`: Claude's resume rotated to a new id after the snapshot saved the old one, and the hook recorded the rotation
+ *    from exactly the saved id (resume_rotated_from);
+ *  - `repaired`: an operator set this session's resume token (`rig seat set-resume-token`, provenance operator) after the
+ *    snapshot was taken (its `session.resume_token_set` audit event is newer than the snapshot; whole seconds);
+ *  - `unread`: the repair evidence couldn't be read. The caller keeps the snapshot's token and says so;
+ *  - `none`: nothing newer; the snapshot's token stands.
+ *  `snapshotId` null checks the rotation only. */
+export function sameSessionMovedOn(db: Database.Database, current: Session, savedToken: string | null | undefined, snapshotId: string | null):
+  { kind: "rotated" | "repaired"; session: Session } | { kind: "none" } | { kind: "unread" } {
+  const saved = savedToken?.trim();
+  const live = current.resumeToken?.trim();
+  if (!saved || !live || live === saved) return { kind: "none" };
+  let rotatedFrom: string | null = null;
+  try { rotatedFrom = (db.prepare("SELECT resume_rotated_from FROM sessions WHERE id = ?").get(current.id) as { resume_rotated_from: string | null } | undefined)?.resume_rotated_from?.trim() || null; }
+  catch { /* a database without the rotation record: no rotation */ }
+  if (rotatedFrom === saved) return { kind: "rotated", session: current };
+  if (snapshotId === null || current.resumeProvenance !== "operator") return { kind: "none" };
+  try {
+    const newer = db.prepare(`SELECT 1 FROM events WHERE type = 'session.resume_token_set' AND json_extract(payload, '$.sessionId') = ?
+      AND created_at > (SELECT created_at FROM snapshots WHERE id = ?) LIMIT 1`).get(current.id, snapshotId);
+    return newer ? { kind: "repaired", session: current } : { kind: "none" };
+  } catch { return { kind: "unread" }; }
+}
 
 /**
  * The seat's current session, as its recorded replacements leave it: a fresh launch, handover, runtime switch and restore
@@ -152,15 +207,7 @@ export function followCurrentSeatSession(
   }
   if (!current) return { kind: "snapshot" };
   if (current.id === snapshotSourceId) {
-    // The same session, whose Claude resume rotated to a new id after the snapshot saved the old one: the rotation the hook
-    // recorded from exactly the saved id (resume_rotated_from) names the session's current conversation.
-    const saved = snapshotSourceToken?.trim();
-    const live = current.resumeToken?.trim();
-    if (!saved || !live || live === saved) return { kind: "snapshot" };
-    let rotatedFrom: string | null = null;
-    try { rotatedFrom = (db.prepare("SELECT resume_rotated_from FROM sessions WHERE id = ?").get(current.id) as { resume_rotated_from: string | null } | undefined)?.resume_rotated_from?.trim() || null; }
-    catch { return { kind: "snapshot" }; } // a database without the rotation record
-    return rotatedFrom === saved ? { kind: "resume", session: current } : { kind: "snapshot" };
+    return sameSessionMovedOn(db, current, snapshotSourceToken, null).kind === "rotated" ? { kind: "resume", session: current } : { kind: "snapshot" };
   }
   if (snapshotSourceId !== null && current.id < snapshotSourceId) return { kind: "snapshot" };
   const kind = resumeTypeForRuntime(runtime ?? null);
@@ -188,8 +235,11 @@ export function snapshotMatchesCurrentOccupants(db: Database.Database, rig: RigW
   return assessSnapshotCurrentOccupants(db, rig, snapshot).matches;
 }
 
-export function stoppedSnapshotReason(logicalId: string, rigName: string): string {
-  return `Seat '${logicalId}' was deliberately stopped in the current generation and this snapshot. It remains stopped. To explicitly start this seat in a new conversation, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
+/** A kept-down result supplies its exact action; its fresh alternative requires a new inspection instead of resolving a stale name. */
+export function stoppedSnapshotReason(logicalId: string, rigName: string, restoreCommand?: string): string {
+  const fresh = restoreCommand ? "For a new conversation, inspect the current seat before choosing a fresh launch."
+    : `For a new conversation, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
+  return `Seat '${logicalId}' was deliberately stopped in the current generation and this snapshot. It remains stopped. To explicitly start this seat, run: ${restoreCommand ?? `rig launch ${rigName} ${logicalId}`}. ${fresh}`;
 }
 
 /**
@@ -207,6 +257,9 @@ export function stoppedSnapshotReason(logicalId: string, rigName: string): strin
 export function assessCurrentStateRehydrateEligibility(
   db: Database.Database,
   rig: RigWithRelations,
+  /** #5224: whether a tokenless occupant's own launch named a session file Pi has written, which restore resumes
+   *  (pi-written-conversation.ts). It changes only the forecast of who waits, never the eligibility decision. */
+  writtenConversation?: (occupant: { id: string; resumeToken: string | null }, runtime: string | null) => boolean,
 ): CurrentStateRehydrateEligibility {
   const blockers: string[] = [];
 
@@ -274,9 +327,15 @@ export function assessCurrentStateRehydrateEligibility(
   const waitingWithContext = awaitsDecision && waiting.length > 0
     ? seats.filter((seat) => !seat.blocker && !seat.keptDown && seat.isAgentRuntime && awaitsDecision(seat.node))
     : [];
+  // #5224: the forecast only. A seat whose tokenless Pi occupant restore resumes from the session file Pi wrote for it
+  // starts, so it isn't named as waiting; it still counts above as restore's pre-launch rule reads its row.
+  const resumesWrittenFile = (node: RigWithRelations["nodes"][number]) => {
+    const occupant = awaitsDecision?.(node);
+    return !!occupant && !!writtenConversation?.(occupant, node.runtime ?? null);
+  };
   const awaitingDecision = [
-    ...waiting.map((seat) => `node ${seat.node.logicalId} has no persisted startup context or resume token: restore keeps its current session and leaves it unstarted, waiting for a decision; without startup context it can't be started fresh`),
-    ...waitingWithContext.map((seat) => `node ${seat.node.logicalId} has saved startup context but no resume token: restore leaves it unstarted, waiting for a decision`),
+    ...waiting.filter((seat) => !resumesWrittenFile(seat.node)).map((seat) => `node ${seat.node.logicalId} has no persisted startup context or resume token: restore keeps its current session and leaves it unstarted, waiting for a decision; without startup context it can't be started fresh`),
+    ...waitingWithContext.filter((seat) => !resumesWrittenFile(seat.node)).map((seat) => `node ${seat.node.logicalId} has saved startup context but no resume token: restore leaves it unstarted, waiting for a decision`),
   ];
   const ok = blockers.length === 0;
 
@@ -289,11 +348,11 @@ export function assessCurrentStateRehydrateEligibility(
   };
 }
 
-/** Whether a seat's current occupant, resolved exactly as the auto-rehydrate capture resolves it, is unambiguous, has
+/** A seat's current occupant, resolved exactly as the auto-rehydrate capture resolves it, when it is unambiguous, has
  *  no resume token, and restores under resume_if_possible: restore then stops the seat as awaiting-decision before any
- *  launch (the orchestrator's pre-launch stop, which restore-plan-preview forecasts). Read once per rig, and only for a
- *  rig with a seat that would otherwise block. */
-function tokenlessResumeOccupants(db: Database.Database, rig: RigWithRelations): (node: RigWithRelations["nodes"][number]) => boolean {
+ *  launch (the orchestrator's pre-launch stop, which restore-plan-preview forecasts). Null otherwise. Read once per rig,
+ *  and only for a rig with a seat that would otherwise block. */
+function tokenlessResumeOccupants(db: Database.Database, rig: RigWithRelations): (node: RigWithRelations["nodes"][number]) => { id: string; resumeToken: string | null } | null {
   const nodeIds = rig.nodes.map((node) => node.id);
   // Every row of the rig's seats, as capture records them: the occupant ladder skips superseded and exited rows
   // itself, and the restore policy reads the seat's whole recorded history.
@@ -305,9 +364,9 @@ function tokenlessResumeOccupants(db: Database.Database, rig: RigWithRelations):
   return (node) => {
     const state = occupants[node.id];
     const occupant = state?.kind === "resolved" ? rows.find((row) => row.id === state.sessionId) : undefined;
-    if (!occupant || occupant.resumeToken) return false;
+    if (!occupant || occupant.resumeToken) return null;
     const recordedSessions = rows.filter((row) => row.nodeId === node.id);
     return effectiveRestorePolicy({ declaredRestorePolicy: node.restorePolicy, savedRuntime: node.runtime, currentRuntime: node.runtime, recordedSessions }, occupant.restorePolicy)
-      === "resume_if_possible";
+      === "resume_if_possible" ? occupant : null;
   };
 }

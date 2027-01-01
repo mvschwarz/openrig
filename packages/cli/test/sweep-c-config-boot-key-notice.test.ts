@@ -27,9 +27,11 @@ describe("SWEEP-c — boot-only config keys warn while the daemon runs", () => {
     vi.unstubAllEnvs();
     const out = errSpy.mock.calls.map((c) => c.join(" ")).join("\n");
     expect(out).toMatch(/next daemon restart|restart the daemon/i);
-    expect(out).toContain(process.platform === "win32"
-      ? 'in PowerShell: `rig daemon stop; if ($?) { rig daemon start }`'
-      : '`rig daemon stop && rig daemon start`');
+    // One restart verb on every platform: it goes through the OS manager when one runs the daemon.
+    expect(out).toContain("(`rig daemon restart`)");
+    // The keys rig daemon startup on records in the unit or agent need it again; the others don't.
+    if (key === "daemon.port") expect(out).toContain("If OpenRig starts at login (rig daemon startup on), run rig daemon startup on instead: its unit or agent records 'daemon.port'");
+    else expect(out).not.toContain("rig daemon startup on");
   });
 
   it("tmux selection reports both restart and pending live-session migration", async () => {

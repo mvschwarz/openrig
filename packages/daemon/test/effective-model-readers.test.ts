@@ -5,6 +5,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   readClaudeEffectiveModel,
   readCodexEffectiveModel,
@@ -204,5 +205,32 @@ describe("readPiEffectiveModel", () => {
   it("a line wider than a window terminates the scan and the record before it still resolves", () => {
     const p = tmp("s.jsonl", `${piHeader}\n${piLine("claude-fable-5")}\n${"z".repeat(600 * 1024)}\n`);
     expect(readPiEffectiveModel(p, piScope)).toEqual({ ok: true, model: "anthropic/claude-fable-5" });
+  });
+});
+
+// OMP — the same reader. OMP writes a `title` record before the session header. The fixtures are trimmed copies of
+// OMP 18.12.6 and 19.8.9 session files: the title, header, model and thinking lines as OMP wrote them (cwd replaced),
+// then one user record and one assistant record keeping the fields the reader uses.
+const ompFixture = (version: string) => fileURLToPath(new URL(`./fixtures/omp-session/${version}.jsonl`, import.meta.url));
+
+describe("readPiEffectiveModel on OMP's title-first session files", () => {
+  it.each([
+    ["18.12.6", "2026-10-25T11:18:51.361Z", "openai-codex/gpt-6-luna", "2026-10-25T11:19:15.828Z"],
+    ["19.8.9", "2026-12-22T18:01:44.370Z", "stub/stub-1", "2026-12-22T18:01:47.504Z"],
+  ])("OMP %s: the header on line 2 decides, and the newest own assistant record is read", (version, bootAt, model, answeredAt) => {
+    const p = ompFixture(version);
+    expect(readPiEffectiveModel(p, { notBeforeMs: Date.parse(bootAt) })).toEqual({ ok: true, model });
+    // The freshness rule still applies: a record no later than the runner's start is not this occupant's.
+    expect(readPiEffectiveModel(p, { notBeforeMs: Date.parse(answeredAt) })).toMatchObject({ ok: false, reason: expect.stringMatching(/predates the current runner/) });
+  });
+
+  it("only one leading title record is passed over; anything else before the header is still no header", () => {
+    const title = JSON.stringify({ type: "title", v: 1, title: "", updatedAt: new Date(PI_T0).toISOString() });
+    const ok = tmp("t.jsonl", [title, piHeader, piLine("claude-fable-5"), ""].join("\n"));
+    expect(readPiEffectiveModel(ok, piScope)).toEqual({ ok: true, model: "anthropic/claude-fable-5" });
+    for (const head of [[title, title, piHeader], [piLine("m"), piHeader], [title], ['{"type":"title"', piHeader]]) {
+      const p = tmp("n.jsonl", [...head, piLine("claude-fable-5"), ""].join("\n"));
+      expect(readPiEffectiveModel(p, piScope)).toMatchObject({ ok: false, reason: expect.stringMatching(/no readable session header/) });
+    }
   });
 });

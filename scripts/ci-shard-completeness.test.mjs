@@ -548,10 +548,14 @@ test("CLI rejects a real Vitest 2-shard run when one shard has a failing test ev
 test("tests.yml shards daemon-ubuntu into 6 confined shards, keeps triggers unchanged, and enforces fail-closed aggregation", () => {
   const doc = YAML.parse(readFileSync(path.join(repoRoot, ".github", "workflows", "tests.yml"), "utf8"));
   assert.deepEqual(Object.keys(doc.on).sort(), ["pull_request", "push", "workflow_dispatch"]);
+  // A push runs these jobs only on a release branch (release-<version>), on exactly the commit it's cut at; an ordinary main
+  // push still doesn't.
+  assert.deepEqual(doc.on.push.branches, ["main", "release-*"]);
+  const releasePush = "github.event_name != 'push' || startsWith(github.ref, 'refs/heads/release-')";
 
   const shardJob = doc.jobs?.["daemon-ubuntu-shard"];
   assert.ok(shardJob, "daemon-ubuntu-shard exists");
-  assert.equal(shardJob.if, "${{ github.event_name != 'push' }}");
+  assert.equal(shardJob.if, `\${{ ${releasePush} }}`);
   assert.equal(shardJob["runs-on"], "ubuntu-latest");
   assert.equal(shardJob["timeout-minutes"], 90);
   assert.equal(shardJob.strategy?.["fail-fast"], false);
@@ -563,7 +567,8 @@ test("tests.yml shards daemon-ubuntu into 6 confined shards, keeps triggers unch
 
   const aggJob = doc.jobs?.["daemon-ubuntu"];
   assert.ok(aggJob, "daemon-ubuntu aggregator preserves exact job id/check name");
-  assert.equal(aggJob.if, "${{ !cancelled() && github.event_name != 'push' }}");
+  assert.equal(aggJob.if, `\${{ !cancelled() && (${releasePush}) }}`);
+  assert.equal(doc.jobs?.["package-tests"]?.if, `\${{ ${releasePush} }}`);
   assert.equal(aggJob["timeout-minutes"], 15);
   assert.equal(aggJob.needs, "daemon-ubuntu-shard");
   const aggRun = aggJob.steps.map((s) => String(s?.run ?? "")).join("\n");

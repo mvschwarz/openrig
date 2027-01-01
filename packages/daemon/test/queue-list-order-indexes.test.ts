@@ -104,7 +104,7 @@ describe("bounded queue lists use their ordering indexes", () => {
     expect(plan.some((row) => row.detail.includes("idx_queue_items_recovery_tags"))).toBe(true);
   });
 
-  async function pointPlan(prefix: string, run: () => unknown | Promise<unknown>) {
+  async function pointPlan(prefix: string, run: () => unknown | Promise<unknown>, index = "idx_queue_items_recovery_tags") {
     const prepare = db.prepare.bind(db);
     let selected: { sql: string; args: unknown[] } | undefined;
     const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
@@ -118,16 +118,17 @@ describe("bounded queue lists use their ordering indexes", () => {
     try { await run(); } finally { spy.mockRestore(); }
     expect(selected).toBeDefined();
     const plan = prepare(`EXPLAIN QUERY PLAN ${selected!.sql}`).all(...selected!.args) as Array<{ detail: string }>;
-    expect(plan.some((row) => row.detail.includes("idx_queue_items_recovery_tags"))).toBe(true);
+    expect(plan.some((row) => row.detail.includes(index))).toBe(true);
   }
 
-  it("keeps standalone recovery hits and misses on the recovery partial index", async () => {
+  // #4489: a standalone lookup reads queue_item_tags (migration 231) by key, so the listing indexes can't draw it into a scan.
+  it("keeps standalone recovery hits and misses on queue_item_tags' key", async () => {
     db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = 'q-0'").run(JSON.stringify(["recovery-for:subject"]));
     for (const subject of ["subject", "no-match"]) {
       for (const exclude of [undefined, "excluded"]) {
         await pointPlan("SELECT qitem_id, state, ts_updated FROM queue_items", () => {
           expect(findQueueRecovery(db, subject, exclude)?.qitemId ?? null).toBe(subject === "subject" ? "q-0" : null);
-        });
+        }, "queue_item_tags USING PRIMARY KEY (tag=?)");
       }
     }
   });

@@ -172,14 +172,16 @@ it("counts a request admitted on a keep-alive socket after the close began", asy
     // Any later request holds.
   });
   const socket = await rawClient(port);
+  const firstReceived = once(server, "request");
   socket.write("GET /first HTTP/1.1\r\nHost: x\r\n\r\n");
-  await sleep(30);
-  // closeIdleConnections only closes sockets idle at that moment: write the next request in the same tick the first
-  // answer goes out, so the socket is never idle in between.
+  await firstReceived;
+  // This fixture enters its first close phase synchronously. Keep the first response open until the server admits
+  // the later request: a client write alone doesn't prevent an idle gap before those bytes arrive.
   const f = fixture([["connections", () => closeHttpServer(server, 10_000)]], 300);
   f.shutdown("SIGTERM");
-  await sleep(10);
+  const laterReceived = once(server, "request");
   socket.write("GET /later HTTP/1.1\r\nHost: x\r\n\r\n");
+  await laterReceived;
   answerFirst();
   expect(await f.exitCode).toBe(1);
   const http = f.receipt().pendingCloses![0] as Extract<NonNullable<DaemonShutdownReceipt["pendingCloses"]>[number], { kind: "http" }>;

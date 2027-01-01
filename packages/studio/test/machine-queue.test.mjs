@@ -191,6 +191,9 @@ test("an Ask's details show the person's own words, not the line Studio added fo
   const { shownBody } = await import("../server/places/machinequeue.mjs");
   const { askBody, ANSWER_ON_ROW } = await import("../server/places/machineask.mjs");
   assert.equal(shownBody(askBody("Which agent runs backups?")), "Which agent runs backups?");
+  // The exact line Asks sent before the file form carry: rows already stored keep these bytes.
+  const earlier = "(Answer by closing this request with your answer: rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution \"<your answer>\". I read the answer from my Studio. No reply row is needed.)";
+  assert.equal(shownBody(`Which agent runs backups?\n\n${earlier}`), "Which agent runs backups?", "an Ask sent with the earlier line shows the same");
   assert.equal(shownBody("Which agent runs backups?"), "Which agent runs backups?", "a row without the line is unchanged");
   assert.equal(shownBody(`Quote: ${ANSWER_ON_ROW} in the middle`), `Quote: ${ANSWER_ON_ROW} in the middle`, "only Studio's own trailing line is taken off");
 });

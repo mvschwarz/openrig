@@ -19,6 +19,7 @@ import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { WhoamiService } from "../src/domain/whoami-service.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import {
+  rigDeclaresRole,
   rigMemberExists,
   roleResolutionContext,
   tryResolveRoleByCapability,
@@ -124,6 +125,16 @@ describe("archived rig sharing a name with the active rig", () => {
     expect(tryResolveRoleByCapability(roleResolutionContext(db, RIG), "builder")).toBe(`dev-builder1@${RIG}`);
   });
 
+  it("rigDeclaresRole checks the active rig rather than an archived same-name rig with or without boundPod", () => {
+    seat(archivedId, "qa1", "exited", "qa");
+
+    expect(rigDeclaresRole(db, RIG, "qa")).toBe(false);
+    expect(rigDeclaresRole(db, RIG, "qa", "dev")).toBe(false);
+    expect(rigDeclaresRole(db, RIG, "builder")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "builder", "dev")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "builder", "other")).toBe(false);
+  });
+
   function whoami(): WhoamiService {
     return new WhoamiService({
       db,
@@ -169,10 +180,14 @@ describe("archived rig sharing a name with the active rig", () => {
   });
 
   it("an archived rig still answers when no active rig has the name", () => {
+    seat(archivedId, "qa1", "exited", "qa");
     db.prepare("DELETE FROM sessions WHERE node_id IN (SELECT id FROM nodes WHERE rig_id = ?)").run(activeId);
     rigRepo.deleteRig(activeId);
 
     expect(rigMemberExists(db, RIG, `dev-builder1@${RIG}`)).toBe(true);
     expect(rigMemberExists(db, RIG, `dev-builder2@${RIG}`)).toBe(false);
+    expect(rigDeclaresRole(db, RIG, "qa")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "qa", "dev")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "qa", "other")).toBe(false);
   });
 });

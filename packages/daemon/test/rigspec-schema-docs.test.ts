@@ -97,7 +97,8 @@ describe("RigSpec and startup guide launch_wrapper documentation (#2328)", () =>
     expect(doc).toContain("launch-wrapper.ts");
     expect(doc).toMatch(/launch_wrapper:\s*\[\]/);
     expect(doc).toMatch(/omitting.*retains|absent.*retains|leaves an existing seat's stored/i);
-    expect(doc).toMatch(/no live.*edit|no.*rig seat.*verb/i);
+    expect(doc).toMatch(/rig seat set-launch-wrapper/);
+    expect(doc).not.toMatch(/no live edit verb/i);
     expect(doc).toMatch(/literal/i);
     expect(doc).toMatch(/non-POSIX/i);
     expect(doc).toMatch(/daemon.*PATH/i);

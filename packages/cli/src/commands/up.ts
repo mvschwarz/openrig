@@ -18,6 +18,10 @@ import type { StatusDeps } from "./status.js";
 import type { RemoteOpResult } from "../remote-host-ops.js";
 import { formatThreePart, type ThreePartRejection } from "./workflow-errors.js";
 
+/** The snapshot kinds OpenRig takes itself (snapshot-repository.ts: the pre-down and periodic captures, and EVENT_SNAPSHOT_KINDS). */
+const AUTOMATIC_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["auto-pre-down", "auto-periodic", "fresh-launch", "handover", "runtime-switch",
+  "provider-switch", "auto-rehydrate", "pre_restore"]);
+
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
 // Larger delays overflow Node's timer and become a one-millisecond timeout.
 const MAX_UP_TIMEOUT_MS = 2_147_483_647;
@@ -73,7 +77,7 @@ export function sourceLooksLikeTopology(source: string): boolean {
   if (/\.rigtopology$/i.test(source)) return true;
   // Name-form sources (no slash, no known extension) keep rig-name
   // semantics — never sniffed (same precedence as the daemon router).
-  if (!source.includes("/") && !source.match(/\.(ya?ml)$/i)) return false;
+  if (!/[\\/]/.test(source) && !source.match(/\.(ya?ml)$/i)) return false;
   try {
     const p = nodePath.resolve(source);
     if (!existsSync(p)) return false;
@@ -159,10 +163,11 @@ wait expires, check rig ps before deciding what to do next.
     .option("--preset <name>", "For a GitHub bundle link, choose a declared configuration")
     .option("--seat <member=runtime>", "For a GitHub bundle link, choose a declared seat runtime; repeatable", (v: string, all: string[]) => [...all, v], [] as string[])
     .option("--existing", "Treat <source> as an existing rig name; bypass library-spec name resolution")
+    .option("--skip-version-check", "For a .rigbundle: override its install-time compatibility check, as rig bundle install --skip-version-check does (not for routine use)")
     .option("--fresh <seats...>", "Deliberately fresh-prime the named seats (logical ids) instead of resuming their original sessions (operation B; reported as fresh-primed)")
     .option("--json", "JSON output for agents")
     .option("--host <id>", "Run on a remote host declared in ~/.openrig/hosts.yaml")
-    .action(async (source: string, opts: { nonInterruptive?: boolean; plan?: boolean; yes?: boolean; timeout?: string; cwd?: string; env?: string[]; name?: string; target?: string; existing?: boolean; fresh?: string[]; json?: boolean; host?: string; preset?: string; seat?: string[] }) => {
+    .action(async (source: string, opts: { nonInterruptive?: boolean; plan?: boolean; yes?: boolean; timeout?: string; cwd?: string; env?: string[]; name?: string; target?: string; existing?: boolean; fresh?: string[]; json?: boolean; host?: string; preset?: string; seat?: string[]; skipVersionCheck?: boolean }) => {
       const timeoutSeconds = Number(opts.timeout ?? LONG_RUNNING_UP_TIMEOUT_MS / 1000);
       const timeoutMs = timeoutSeconds * 1000;
       if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds <= 0 || timeoutMs > MAX_UP_TIMEOUT_MS) {
@@ -234,6 +239,7 @@ wait expires, check rig ps before deciding what to do next.
               cwdOverride: opts.cwd ? nodePath.resolve(opts.cwd) : undefined,
               envOverride: envOverrideBody,
               cliVersion: getCliVersion(),
+              ...(opts.skipVersionCheck ? { skipVersionCheck: true } : {}),
             }, { timeoutMs });
           } catch {
             throw new Error(`Bundle install outcome is unknown. Archive retained at ${imported.bundlePath}; check rig ps and rig bundle history before retrying.`);
@@ -270,13 +276,13 @@ wait expires, check rig ps before deciding what to do next.
           return;
         }
         // The remote daemon restores a bare rig name from its own spec, so there is no launch for --env.
-        if (envOverrideBody && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (envOverrideBody && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:. "
             + `On host ${JSON.stringify(opts.host)}, run rig seat set-env <seat> KEY=VALUE --reason <text> against that host's daemon.`);
           process.exitCode = 1;
           return;
         }
-        if (rigName !== undefined && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
+        if (rigName !== undefined && !/[\\/]/.test(source) && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
           console.error(HOST_RENAME_REFUSAL);
           process.exitCode = 1;
           return;
@@ -292,6 +298,9 @@ wait expires, check rig ps before deciding what to do next.
           targetRoot: opts.target,
           existing: opts.existing,
           freshLogicalIds: opts.fresh,
+          // A .rigbundle is checked against its minimum CLI version on the daemon, as rig bundle install is.
+          cliVersion: getCliVersion(),
+          ...(opts.skipVersionCheck ? { skipVersionCheck: true } : {}),
         };
         const behaviour = /\.rigbundle$/i.test(source) && !opts.existing
           ? await showBundleBehaviourBeforeAction(async () => {
@@ -377,7 +386,7 @@ wait expires, check rig ps before deciding what to do next.
       // bare `factory.rigtopology` reaches the daemon's topology routing
       // instead of library/existing-rig name resolution. Extensionless
       // no-slash sources keep rig_name precedence byte-for-byte.
-      const isRigName = !source.includes("/") && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
+      const isRigName = !/[\\/]/.test(source) && !source.match(/\.(ya?ml|rigbundle|rigtopology)$/i);
       let sourceRef = isRigName ? source : nodePath.resolve(source);
 
       // If it looks like a name, check for library spec match
@@ -395,54 +404,16 @@ wait expires, check rig ps before deciding what to do next.
         }
         return rigSummariesCache;
       };
-      // OPR.0.3.3.19 (AC-7): archived rigs are excluded from default `rig up`
-      // name resolution. If <source> matches ONLY an archived rig (no active
-      // rig of that name), refuse with an honest error pointing at
-      // `rig unarchive` - never silently restore an archived rig, never
-      // silently fall through. Applies to both default and --existing paths.
-      const refuseArchivedName = async (name: string): Promise<boolean> => {
-        const activeSummaries = await fetchRigSummaries();
-        const activeMatch = activeSummaries.some((r) => r.name === name);
-        if (!activeMatch) {
-          try {
-            const archRes = await client.get<Array<{ id: string; name: string }>>(
-              "/api/rigs/summary?archived=only",
-            );
-            const archivedMatches = (archRes.data ?? []).filter((r) => r.name === name);
-            if (archivedMatches.length > 0) {
-              // `rig unarchive` resolves by rig ID, not name (it posts to
-              // /api/rigs/<rigId>/unarchive), so the remediation MUST name the
-              // id - telling the operator `rig unarchive <name>` would 404. If
-              // the name is ambiguous across multiple archived rigs, surface the
-              // id list rather than guessing a single target.
-              const ids = archivedMatches.map((r) => r.id);
-              if (opts.json) {
-                console.log(JSON.stringify({
-                  error: "rig_archived",
-                  rig: name,
-                  archivedRigIds: ids,
-                  action: ids.length === 1
-                    ? `rig unarchive ${ids[0]}`
-                    : `rig unarchive <rigId> (archived rigs named '${name}': ${ids.join(", ")})`,
-                }));
-              } else if (ids.length === 1) {
-                console.error(`Rig "${name}" is archived, so it is hidden from 'rig up' name resolution.`);
-                console.error(`  Bring it back first: rig unarchive ${ids[0]}`);
-                console.error(`  Then power it on:    rig up ${name}`);
-              } else {
-                console.error(`${ids.length} archived rigs are named "${name}"; they are hidden from 'rig up' name resolution.`);
-                console.error(`  Unarchive the one you want by id (then 'rig up'):`);
-                for (const id of ids) console.error(`    rig unarchive ${id}`);
-              }
-              process.exitCode = 1;
-              return true;
-            }
-          } catch {
-            // Archived-summary probe failed (e.g. older daemon) - fall through
-            // to normal resolution; there are no archive semantics to enforce.
-          }
+      // The archived rigs named <name> when no active rig has that name. A name that isn't a library spec restores such a rig, as
+      // /api/up does (#513: the daemon unarchives it and says so); a library name launches fresh and names them.
+      const archivedOnly = async (name: string): Promise<string[]> => {
+        if ((await fetchRigSummaries()).some((r) => r.name === name)) return [];
+        try {
+          const archRes = await client.get<Array<{ id: string; name: string }>>("/api/rigs/summary?archived=only");
+          return (archRes.data ?? []).filter((r) => r.name === name).map((r) => r.id);
+        } catch {
+          return []; // an older daemon: no archive semantics to apply
         }
-        return false;
       };
       // A restore brings the rig back from its own spec, so there is no launch to apply --env to.
       const refuseEnvOnRestore = (): boolean => {
@@ -462,7 +433,6 @@ wait expires, check rig ps before deciding what to do next.
       // With --name a bare name can only mean a library spec to launch under the new name, so a rig of the
       // same name, running or archived, does not make it ambiguous; with no library match the restore refuses --name.
       const launchingUnderNewName = rigName !== undefined;
-      if (isRigName && !launchingUnderNewName && await refuseArchivedName(source)) return;
       if (isRigName && !opts.existing) {
         try {
           const { resolveLibrarySpec } = await import("./specs.js");
@@ -473,7 +443,6 @@ wait expires, check rig ps before deciding what to do next.
           // An alias must not bypass the canonical name's existing/archive checks.
           const resolvedName = source === "first-project" && entry.name === "starter" && entry.sourceType === "builtin"
             ? entry.name : source;
-          if (!launchingUnderNewName && resolvedName !== source && await refuseArchivedName(resolvedName)) return;
           const rigMatches = launchingUnderNewName ? [] : rigSummaries.filter((r) => r.name === source || r.name === resolvedName);
           if (rigMatches.length > 0) {
             console.error(`'${source}' is ambiguous — it matches both an existing rig restore target and a library spec.`);
@@ -486,6 +455,14 @@ wait expires, check rig ps before deciding what to do next.
           sourceRef = entry.sourcePath;
           if (!opts.cwd && entry.kind === "rig" && entry.sourceType === "builtin") {
             defaultLibraryCwdOverride = process.cwd();
+          }
+          // A library name launches that library fresh, even when an archived rig has the name: someone
+          // typing a library name expects the library. The archived one is named, with the way to bring it back instead.
+          const names = launchingUnderNewName ? [] : [...new Set([source, resolvedName])];
+          for (const name of names) {
+            for (const id of await archivedOnly(name)) {
+              console.error(`Note: an archived rig named "${name}" exists (${id}); this launches the library's ${entry.name} fresh. To bring the archived one back instead: rig unarchive ${id}, then rig up ${name}.`);
+            }
           }
         } catch (resolveErr) {
           // Ambiguity within library — surface it
@@ -605,6 +582,8 @@ wait expires, check rig ps before deciding what to do next.
           targetRoot,
           // OPR.0.3.4.2 — operation B opt-in seats (deliberate fresh-prime).
           freshLogicalIds: opts.fresh,
+          cliVersion: getCliVersion(),
+          ...(opts.skipVersionCheck ? { skipVersionCheck: true } : {}),
         }, { timeoutMs }); // #1654: a plan runs an apply's preflight, Codex profile probes included
       } catch (err) {
         if (err instanceof DaemonConnectionError && !opts.plan) {
@@ -623,9 +602,9 @@ wait expires, check rig ps before deciding what to do next.
 
       if (opts.json) {
         console.log(JSON.stringify(res.data));
-        if (res.status >= 400) process.exitCode = res.status === 409 ? 1 : 2;
         const rigResult = res.data["rigResult"] as string | undefined;
         if (rigResult === "partially_restored" || rigResult === "failed" || rigResult === "not_attempted") process.exitCode = 1;
+        if (res.status >= 400) process.exitCode = res.status === 409 ? 1 : 2;
         return;
       }
 
@@ -666,12 +645,16 @@ wait expires, check rig ps before deciding what to do next.
         } else if (code === "preflight_failed") {
           const errors = (res.data["errors"] as string[]) ?? [];
           console.error(`Preflight check failed:\n${errors.map((e) => `  ${e}`).join("\n")}\nFix: resolve the issues above and retry.`);
-        } else if (code === "pre_restore_validation_failed") {
-          printRestoreNotAttempted(res.data as RestoreNotAttemptedData);
+        } else if (code === "pre_restore_validation_failed"
+          || (code === "service_boot_failed" && typeof res.data["rigResult"] === "string")) {
+          printRestoreFailure(res.data as RestoreFailureData, code === "pre_restore_validation_failed" ? "Restore blocked" : "Restore failed");
         } else if (code === "invalid_topology_manifest") {
           const errors = (res.data["errors"] as string[]) ?? [];
           console.error(`Topology manifest invalid:\n${errors.map((e) => `  ${e}`).join("\n")}\nFix: the manifest key set is CLOSED — rigs[]{source, host?} plus optional concurrency.`);
-        } else if (code === "rig_name_running" || code === "generation_unconfirmed" || code === "compose_project_conflict") {
+        } else if (code === "rig_name_running" || code === "generation_unconfirmed" || code === "compose_project_conflict"
+          || (isRigBundle && Array.isArray(res.data["resolutions"]))) {
+          // A .rigbundle refused by the install checks (compatibility, a running rig of that name, an unsafe manifest)
+          // names what failed and the fix, as rig bundle install prints it.
           // S5b final-fix F1 (OPR.0.5.4.11): the guard's teaching refusal is
           // self-describing (running rig identity, what was checked,
           // nothing-created, alternatives) — render it verbatim, never the
@@ -744,7 +727,13 @@ wait expires, check rig ps before deciding what to do next.
         // printed BEFORE the "Rig restored" line so it's visible in the typical
         // top-of-output scan.
         if (snapshotKind && snapshotKind !== "auto-pre-down") {
-          console.log(`Restoring from manual snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
+          // A snapshot OpenRig took itself (a fresh launch, a handover, ...) is named automatic: only a `rig snapshot` is manual.
+          // Another kind (the snapshot API takes any name) is given by that name, with no claim about who took it.
+          console.log(snapshotKind === "manual"
+            ? `Restoring from manual snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`
+            : AUTOMATIC_SNAPSHOT_KINDS.has(snapshotKind)
+              ? `Restoring from the automatic ${snapshotKind.replace(/^auto-/, "")} snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`
+              : `Restoring from the snapshot of kind ${snapshotKind} (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
         }
         console.log(`Rig "${rigName ?? rigId}" restored (ID: ${rigId})`);
         if (rigResult) console.log(`Result: ${rigResult}`);
@@ -853,6 +842,7 @@ wait expires, check rig ps before deciding what to do next.
           if (n.status === "failed" && n.error) console.error(`  ${n.logicalId}: failed: ${n.error}`);
         }
         for (const line of startupAttentionSummary(res.data)) console.log(line);
+        for (const line of bundleRoutingSummary(res.data)) console.log(line);
 
         // Surface warnings (e.g. transcript attach failures)
         const warnings = (res.data["warnings"] as string[]) ?? [];
@@ -940,6 +930,16 @@ export function formatRemoteUpFailure(
     lines.push(`  ${entry["logicalId"]}${session}: ${entry["reason"]}`);
     detailAdded = true;
   }
+  for (const node of Array.isArray(payload?.["keptDown"]) ? payload["keptDown"] : []) {
+    if (node === null || typeof node !== "object" || Array.isArray(node)) continue;
+    if (!("logicalId" in node) || typeof node.logicalId !== "string") continue;
+    const reason = "reason" in node && typeof node.reason === "string" ? node.reason : "kept down";
+    lines.push(`  ${node.logicalId}: ${reason}`);
+    if (payload?.["code"] !== "service_boot_failed" && "restoreCommand" in node && typeof node.restoreCommand === "string" && node.restoreCommand.trim()) {
+      lines.push(`    On host ${hostId}, run: ${node.restoreCommand}`);
+    }
+    detailAdded = true;
+  }
   if (Array.isArray(payload?.["warnings"])) {
     for (const warning of payload["warnings"]) {
       if (typeof warning === "string" && warning.trim()) lines.push(`  warning: ${warning.trim()}`);
@@ -964,14 +964,16 @@ interface RestoreBlocker {
   remediation: string;
 }
 
-interface RestoreNotAttemptedData {
+interface RestoreFailureData {
+  code?: string;
   error?: string;
   rigResult?: string;
   blockers?: RestoreBlocker[];
+  keptDown?: Array<{ logicalId?: string; reason?: string; restoreCommand?: string }>;
 }
 
-function printRestoreNotAttempted(data: RestoreNotAttemptedData): void {
-  console.error(`Restore blocked: ${data.error ?? "pre-restore validation failed"}`);
+function printRestoreFailure(data: RestoreFailureData, heading: string): void {
+  console.error(`${heading}: ${data.error ?? "restore failed"}`);
   if (data.rigResult) {
     console.error(`Result: ${data.rigResult}`);
   }
@@ -980,5 +982,11 @@ function printRestoreNotAttempted(data: RestoreNotAttemptedData): void {
     console.error(`  ${scope}: ${blocker.message}`);
     if (blocker.path) console.error(`    path: ${blocker.path}`);
     console.error(`    remediation: ${blocker.remediation}`);
+  }
+  for (const seat of data.keptDown ?? []) {
+    if (!seat?.logicalId) continue;
+    const reason = seat.reason ? `: ${seat.reason}` : ": kept down";
+    const cmd = data.code !== "service_boot_failed" && seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
+    console.error(`  ${seat.logicalId}${reason}${cmd}`);
   }
 }

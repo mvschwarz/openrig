@@ -31,10 +31,10 @@ export function squaresOf(requests) {
  * lanes: the caller keeps each mission's slice order across draws (a new slice takes the next lane; a slice never moves up or down).
  */
 export function boardTpl(s, o) {
-  const { now, isLate, href } = o;
+  const { now, isLate, href } = o, nm = o.who ? o.who.person : nameOf;   // o.who: live.mjs liveWho's, so only the viewer is "you"
   const sq = (/** @type {any} */ x) => html`<a class=${["q", x.r.need ? "n" : isLate(x.r) ? "l" : x.c === 1 ? "c" : x.c === 2 ? "d" : ""].join(" ")}
     style="--zz:${x.c};left:calc(${x.c} * 33.333% + ${x.k % PER_ROW} * var(--lb-g));top:calc(${Math.floor(x.k / PER_ROW)} * var(--lb-g))"
-    href=${href(x.r.id)} title=${`${x.r.title ?? "A request"} · ${x.r.need ? "waiting for you" : x.c === 0 ? `waiting for ${nameOf(x.r.to)}` : x.c === 1 ? `claimed by ${nameOf(x.r.to)}` : "done"}`}></a>`;
+    href=${href(x.r.id)} title=${`${x.r.title ?? "A request"} · ${x.r.need ? `waiting on ${nm(x.r.to)}` : x.c === 0 ? `waiting for ${nm(x.r.to)}` : x.c === 1 ? `claimed by ${nm(x.r.to)}` : "done"}`}></a>`;
   const row = (/** @type {any} */ r) => html`<a class=${["lb-row", r.st === "done" ? "done" : "", r.need ? "need" : isLate(r) ? "late" : ""].filter(Boolean).join(" ")} href=${href(r.id)}>
     <strong>${r.title ?? "(no summary)"}</strong><span class="tm">${r.st === "done" ? "Done" : dur(now - r.since)}</span><i class="trk" style="--c:${squareCol(r)}"><i></i></i></a>`;
   const missions = s.missions.filter((/** @type {any} */ m) => m.slices.length || m.notInSlice.length);
@@ -46,7 +46,7 @@ export function boardTpl(s, o) {
         for (const c of m.slices) if (!order.includes(c.key)) order.push(c.key);
         o.lanes.set(m.id, order);
         const proven = m.slices.filter((/** @type {any} */ c) => c.step === "proven").length;
-        return html`<section class="lb-ms"><header><h3>${m.title}</h3><span class="q">${proven} of ${m.slices.length} slices proven</span></header>
+        return html`<section class="lb-ms"><header><h3>${m.title}</h3><span class="q">${proven} of ${m.slices.length} ${m.slices.length === 1 ? "slice" : "slices"} proven</span></header>
           <div class="lb-lanes" style="--n:${Math.max(1, order.length)}">${repeat(m.slices, (/** @type {any} */ c) => c.key, (/** @type {any} */ c) => {
             const st = cardState(c, now, isLate), open = c.requests.filter((/** @type {any} */ r) => r.st !== "done").length;
             const said = `${c.title}: ${STEPS[stepCol(c.step)][1]}${c.since ? ` since ${new Date(c.since).toLocaleString()}` : ""}. ${open} open of ${c.requests.length}.`;

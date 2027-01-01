@@ -1,5 +1,5 @@
 // Studio target v2, Decisions: the kit's list and detail, who asked and who decided, what was weighed (the ask's own options, from
-// its row), why, and Change / Retire / Ask the asker; no "Cited in"; dates day first.
+// its row), why, Change / Retire / Ask the asker, and Cited in; dates day first.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
@@ -24,14 +24,15 @@ test("dates read day first: Today, Yesterday, '26 Nov, 4:20 PM'; the year only w
 });
 
 // ---- the detail -----------------------------------------------------------------------------------------------------------------------------
-test("the detail: the state chip, the title, the decision and who decided; never the raw decision id; no 'Cited in'", () => {
-  const h = view(dec({ citedIn: [{ agent: "harbor@shop", sentence: "Per Refund window." }], cited: 1 }));
+test("the detail: the state chip, the title, the decision and who decided; never the raw decision id", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW }); // Keep the rendering clock in the fixture year.
+  const h = view(dec());
   assert.match(h, /<span class="or-chip mono ok" data-status="active">DECIDED<\/span>/);
   assert.doesNotMatch(h, /decision-20261126-1620-refund-window/, "the id is never shown");
   assert.match(h, /<h2 class="dec-title">Refund window: 14 days, then credit<\/h2>/);
   assert.match(h, /<p class="dec-body">14 days, then credit<\/p>/);
   assert.match(h, /<p class="dec-origin">Decided by Rosa · \d{1,2} [A-Z][a-z]+, \d{1,2}:\d{2} [AP]M<\/p>/, "day first");
-  assert.doesNotMatch(h, /CITED IN|Cited in|cited|harbor@shop/i, "no Cited in (it isn't built)");
+  assert.doesNotMatch(h, /Cited in/, "no citations: no Cited in");
   assert.doesNotMatch(h, /What was weighed|Why|Ask .* about it/, "nothing the decision doesn't carry");
 });
 
@@ -58,7 +59,8 @@ test("what was weighed: the ask's own options, the chosen one marked; a question
   assert.match(two, /<p class="dec-q">How long\?<\/p>.*<p class="dec-q">Refund how\?<\/p>/s);
 });
 
-test("why: the decider's own reason, quoted; Change and Retire on an active decision only; the drawer's peek has no actions", () => {
+test("why: the decider's own reason, quoted; Change and Retire on an active decision only; the drawer's peek has no actions", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW }); // Keep the rendering clock in the fixture year.
   const h = view(dec({ reason: "Two weeks is fair." }));
   assert.match(h, /<h3 class="dec-kicker">Why<\/h3><p>Rosa: “Two weeks is fair\.”<\/p>/);
   assert.match(h, /<button class="or-act main" type="button">Change this decision<\/button><button class="or-act danger" type="button">Retire it<\/button>/, "Retire is the red one");
@@ -86,7 +88,8 @@ async function page(id, api) {
 const LIST = [dec(), dec({ id: "decision-20261203-0905-waves", title: "Three waves", at: at(1, 9, 5) }), dec({ id: "decision-20261201-1140-gift", title: "Gift cards", status: "retired", kind: "one-time" })];
 const api = async (p) => p === "/api/places/decisions/" ? { ok: true, decisions: LIST, more: true } : { ok: true, decision: LIST.find((d) => p.endsWith(d.id)) ?? LIST[0] };
 
-test("the page: the kit's list and detail; rows say who decided and the day; the open one is current; Show more stays", async () => {
+test("the page: the kit's list and detail; rows say who decided and the day; the open one is current; Show more stays", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW }); // Keep the rendering clock in the fixture year.
   const h = await page(null, api);
   assert.match(h, /<h1 class="v2-title">Decisions<\/h1><p class="v2-sub">What's been settled, so nobody asks twice\.<\/p>/);
   assert.match(h, /<div class="or-tabs segmented dec-filter" role="group" aria-label="Show"><button type="button" aria-pressed="false">Standing<\/button><button type="button" aria-pressed="false">One-time<\/button><button type="button" aria-pressed="true">All<\/button><\/div>/);
@@ -121,4 +124,21 @@ test("askOf says nothing it can't read: no source, a missing row, an ask with ma
   assert.deepEqual(await askOf(none, dec({ source: null })), {});
   assert.deepEqual(await askOf(async () => ({ status: 404, body: null }), dec()), {});
   assert.deepEqual(await askOf(async () => ({ status: 200, body: { humanQuestions: [{ id: "q1", question: "x", options: [{ id: "a", label: "only one" }] }], tags: ["workstream:bad tag!"] } }), dec()), {});
+});
+
+// Cited in: where agents acted on the decision, newest first, each with its own sentence, who and when, and the work it was cited on.
+test("Cited in: each citing agent's sentence, its short name and day, and a link to the work; newest first; the rest counted; an unread list said so", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 6, 10) }); // Calendar dates, beyond Yesterday, in the fixture year.
+  const c = ctx({ href: (t) => (t.work?.item ? `/work/item/${t.work.item}` : "/") });
+  const h = view(dec({ cited: 3, citedMore: 1, citedIn: [
+    { agent: "harbor@shop", at: at(2, 9, 0), qitemId: "qitem-20261202090000-aaaaaaaa", sentence: "Switched refunds to 14 days, per Refund window: 14 days, then credit." },
+    { agent: "quill@shop", at: at(1, 9, 0), qitemId: "qitem-20261203090000-bbbbbbbb", sentence: null }] }), c);
+  assert.match(h, /<h3 class="dec-kicker">Cited in<\/h3>/);
+  const said = [...h.matchAll(/<p class="dec-cite-said">([^<]*)<\/p>/g)].map((m) => m[1]);
+  assert.deepEqual(said, ["Cited on this work.", "Switched refunds to 14 days, per Refund window: 14 days, then credit."], "newest first; a citation no sentence names reads plainly");
+  assert.match(h, /quill · \d{1,2} [A-Z][a-z]+, 9:00 AM · <a class="or-link" href="\/work\/item\/qitem-20261203090000-bbbbbbbb">Open the work<\/a>/, "who, the day (day first) and the work");
+  assert.doesNotMatch(h, /harbor@shop/, "agents by their short name");
+  assert.match(h, /and 1 earlier citation/);
+  const unread = view(dec({ citedIn: [], citedUnknown: true }), c);
+  assert.match(unread, /Cited in[\s\S]*Where agents cited it couldn(&#x27;|')t be read just now\./);
 });

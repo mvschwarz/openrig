@@ -1,10 +1,11 @@
 // Migration 099: the recovery and dedup lookups read idx_queue_items_recovery_tags instead of scanning
-// and parsing every queue row, and still choose exactly the row the unindexed queries chose.
+// and parsing every queue row, and still choose exactly the row the unindexed queries chose. #4489: with queue_item_tags
+// (migration 231), a row's recovery lookup reads that table by key instead, and still chooses the same row.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { findQueueRecovery, recoveryTag } from "../src/domain/queue-recovery.js";
+import { BACKLOG_FOLDED_TAG, findQueueRecovery, recoveryTag } from "../src/domain/queue-recovery.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -30,7 +31,17 @@ describe("recovery and dedup lookups use the partial tag index (migration 099)",
   }
   const plan = (sql: string, ...args: unknown[]) =>
     (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
-  const isRecoveryLookup = (sql: string) => sql.includes("json_each(tags) WHERE value = ?") && sql.includes("qitem_id DESC LIMIT 1");
+  const isRecoveryLookup = (sql: string) => (sql.includes("json_each(tags) WHERE value = ?") || sql.includes("FROM queue_item_tags WHERE tag = ?"))
+    && sql.includes("qitem_id DESC LIMIT 1");
+  /** #4489: the lookup reads queue_item_tags by key and never walks the recovery-tagged rows. Only a caller's excludeTag
+   *  decodes tags, and then only those of the rows the key lookup found. */
+  function expectKeyedLookup(sql: string, ...args: unknown[]) {
+    const detail = plan(sql, ...args);
+    expect(detail).toMatch(/SEARCH queue_item_tags USING PRIMARY KEY \(tag=\?\)/);
+    expect(detail).toMatch(/SEARCH queue_items USING INDEX sqlite_autoindex_queue_items_1 \(qitem_id=\?\)/);
+    expect(detail).not.toMatch(/SCAN (queue_items|queue_item_tags)/);
+    if (args.length === 1) expect(sql).not.toContain("json_each");
+  }
 
   beforeEach(() => {
     db = cloneAllMigrationsTestDb();
@@ -38,19 +49,43 @@ describe("recovery and dedup lookups use the partial tag index (migration 099)",
   });
   afterEach(() => { vi.restoreAllMocks(); db.close(); });
 
-  it("findQueueRecovery's statement reads the index rather than scanning queue_items", () => {
+  it("findQueueRecovery's statement looks the tag up in queue_item_tags rather than scanning recovery-tagged rows", () => {
     row("source", "pending");
     const [sql] = preparedDuring(isRecoveryLookup, () => findQueueRecovery(db, "source"));
     expect(sql).toBeDefined();
-    expect(plan(sql!, recoveryTag("source"))).toContain(INDEX);
-    expect(plan(sql!, recoveryTag("source"))).not.toMatch(/SCAN queue_items(?! USING)/);
+    expectKeyedLookup(sql!, recoveryTag("source"));
+    const [excluding] = preparedDuring(isRecoveryLookup, () => findQueueRecovery(db, "source", "some-alert"));
+    expect(excluding).toBeDefined();
+    expectKeyedLookup(excluding!, recoveryTag("source"), "some-alert");
   });
 
-  it("the projection path (getById of a pending row, and so list and whoami) reads the index", () => {
+  it("the projection path (getById of a pending row, and so list and whoami) looks the tag up by key", () => {
     row("source", "pending");
     const seen = preparedDuring(isRecoveryLookup, () => repo.getById("source"));
     expect(seen.length).toBeGreaterThan(0);
-    for (const sql of seen) expect(plan(sql, recoveryTag("source"))).toContain(INDEX);
+    for (const sql of seen) expectKeyedLookup(sql, recoveryTag("source"));
+  });
+
+  it("a database migrated short of queue_item_tags reads the partial index (migration 099) as before", () => {
+    db.exec(`DROP TRIGGER trg_queue_item_tags_insert; DROP TRIGGER trg_queue_item_tags_update; DROP TRIGGER trg_queue_item_tags_delete;
+      DROP TABLE queue_item_tags;`);
+    row("source", "pending"); row("holder", "blocked", JSON.stringify([recoveryTag("source")]));
+    const [sql] = preparedDuring(isRecoveryLookup, () => expect(findQueueRecovery(db, "source")).toEqual({ qitemId: "holder", state: "blocked" }));
+    expect(sql).toContain("json_each(tags)");
+    expect(plan(sql!, recoveryTag("source"))).toContain(INDEX);
+  });
+
+  it("skips a folded finding and an excluded tag, as the json_each query did", () => {
+    row("source", "pending");
+    const tag = recoveryTag("source");
+    row("folded", "pending", JSON.stringify([tag, BACKLOG_FOLDED_TAG]), "2026-10-09T12:00:00.000Z");
+    row("alert", "pending", JSON.stringify({ a: tag, b: "prompt-alert" }), "2026-10-09T11:00:00.000Z");
+    row("plain", "blocked", JSON.stringify([tag]), "2026-10-09T10:00:00.000Z");
+    expect(findQueueRecovery(db, "source")).toEqual({ qitemId: "alert", state: "pending" });
+    expect(findQueueRecovery(db, "source", "prompt-alert")).toEqual({ qitemId: "plain", state: "blocked" });
+    // A tag the row loses leaves the table with it (the update trigger), so the lookup stops finding that row.
+    db.prepare("UPDATE queue_items SET tags = '[]' WHERE qitem_id = 'alert'").run();
+    expect(findQueueRecovery(db, "source")).toEqual({ qitemId: "plain", state: "blocked" });
   });
 
   it("the stuck sweep's dedup lookup reads the index", async () => {

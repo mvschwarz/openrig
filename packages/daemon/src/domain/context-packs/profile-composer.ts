@@ -36,7 +36,7 @@ export class ProfileComposeError extends Error {
 }
 
 export type ComposeSituation = "fresh" | "handover" | "post-compaction";
-export type ComposeRuntime = "claude" | "codex";
+export type ComposeRuntime = ContextPackProfile["runtimes"][number];
 export type SourceKind = "library" | "project" | "seat" | "mission";
 
 export interface ComposeInput {

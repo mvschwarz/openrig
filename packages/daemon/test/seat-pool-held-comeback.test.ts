@@ -40,6 +40,12 @@ import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
+// Under a loaded machine the pool's work between two reads can take more than vi.waitFor's 1 s default, and the longest
+// cases (many pool cycles) more than the suite's 20 s. These are waits on the code under test, not fixed sleeps: they
+// return as soon as the condition holds, so an unloaded run is as fast as before.
+const WAIT = { timeout: 10_000, interval: 50 };
+const LONG_CASE_MS = 60_000;
+
 // #3395 (Piece 1): a comeback that ends without proof that the agent runs holds its slot, and is never repeated. Each
 // test composes the executor and an engine that has the seat-pool policy (the job is unarmed in the daemon) over a real
 // instantiator, the real member add, a drain whose capture is the real `auto-rehydrate` snapshot, and the real restore
@@ -497,7 +503,7 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     w.hooks.afterLaunch = () => never();
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1));
+    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1), WAIT);
     expect(w.slotOf(m, 1)).toMatchObject({ phase: "adding", attemptKind: "comeback", attemptState: "issued", attemptOutcome: null });
 
     w.hooks.afterLaunch = undefined;
@@ -519,7 +525,7 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     w.hooks.afterLaunch = () => never();
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1));
+    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1), WAIT);
     expect(w.slotOf(m, 1)).toMatchObject({ phase: "adding", attemptKind: "comeback", attemptState: "issued", attemptOutcome: null });
 
     // the event recorded `awaiting-decision` for `s1`
@@ -552,7 +558,7 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     w.hooks.afterLaunch = () => never();
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1));
+    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1), WAIT);
 
     w.hooks.afterLaunch = undefined;
     w.restart(m);
@@ -574,7 +580,7 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     w.hooks.afterLaunch = () => never();
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1));
+    await vi.waitFor(() => expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toHaveLength(1), WAIT);
     const [event] = w.db.prepare("SELECT payload FROM events WHERE type = 'restore.subset_completed' AND payload LIKE ?").all(`%${s1.nodeId}%`) as Array<{ payload: string }>;
     expect((JSON.parse(event!.payload) as { result: { nodes: unknown[] } }).result.nodes).toContainEqual(
       expect.objectContaining({ nodeId: s1.nodeId, status: "attention_required" }));
@@ -607,7 +613,7 @@ describe("seat-pool held comeback: a daemon restart in the middle of a comeback 
     w.hooks.afterLaunch = () => { returned = true; return never(); };
     await w.row(m.session);
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(returned).toBe(true));
+    await vi.waitFor(() => expect(returned).toBe(true), WAIT);
     expect(w.eventsNaming(s1.nodeId, "restore.subset_completed")).toEqual([]);
     expect(w.slotOf(m, 1)).toMatchObject({ phase: "adding", attemptKind: "comeback", attemptState: "issued", attemptOutcome: null });
 
@@ -988,7 +994,7 @@ describe("seat-pool held comeback: a later session decides (#3395 Piece 1)", () 
     expect((notes.laterChanges as Array<Record<string, unknown>>)[0]).toMatchObject({ slotNumber: 1, read: "absent", phase: "drained" });
     expect(v.slotOf(held.m, 1)).toMatchObject({ phase: "drained", reuseHold: null });
     expect(v.launchesOf("dev.impl-s1")).toBe(1);
-  });
+  }, LONG_CASE_MS);
 });
 
 describe("seat-pool held comeback: a comeback that needs attention (#3395 Piece 1)", () => {
@@ -1274,7 +1280,7 @@ describe("seat-pool held comeback: a reserved comeback cancelled before its issu
       expect((again.add as { comebacks?: Array<{ slotNumber: number; attempt?: unknown }> } | undefined)?.comebacks?.filter((c) => c.attempt).map((c) => c.slotNumber), cause.code).toEqual([1]);
       expect(w.launch, cause.code).toHaveBeenCalledTimes(1);
     }
-  });
+  }, LONG_CASE_MS);
 });
 
 describe("seat-pool held comeback: what a later change is measured from (#3395 Piece 1)", () => {
@@ -1470,9 +1476,9 @@ describe("seat-pool held comeback: what a later change is measured from (#3395 P
     w.hooks.afterAdd = () => never();
     w.hooks.harness = () => ({ ok: false, error: "resume picker is open", recovery: "attention_required" });
     await w.notesOf(m.jobId);
-    await vi.waitFor(() => expect(w.nodeOf(m.rigId, "dev.impl-s1")).toBeDefined());
+    await vi.waitFor(() => expect(w.nodeOf(m.rigId, "dev.impl-s1")).toBeDefined(), WAIT);
     const node = w.nodeOf(m.rigId, "dev.impl-s1")!.id;
-    await vi.waitFor(() => expect(w.latestOf(node)).toMatchObject({ status: "running", startup: "attention_required" }));
+    await vi.waitFor(() => expect(w.latestOf(node)).toMatchObject({ status: "running", startup: "attention_required" }), WAIT);
     w.hooks.harness = undefined;
     w.hooks.afterAdd = undefined;
     expect(w.slotOf(m, 1)).toMatchObject({ phase: "adding", attemptState: "issued", attemptOutcome: null });

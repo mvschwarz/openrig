@@ -68,6 +68,8 @@ function clearEnv(): () => void {
     "OPENRIG_FEED_SUBSCRIPTIONS_AUDIT_LOG",
     "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED",
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
+    "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
+    "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_THRESHOLD_PERCENT",
@@ -162,6 +164,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "progress.scan_roots",
       "ui.preview.refresh_interval_seconds", "ui.preview.max_pins", "ui.preview.default_lines", "ui.timezone",
       "ui.enabled",
+      "press.enabled",
       // Require sign-in: the managed Studio's environment file.
       "studio.environment_file",
       "ui.topology_remote_seats",
@@ -184,6 +187,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "feed.subscriptions.audit_log",
       // plugin-primitive Phase 3a slice 3.5 — Codex feature flag.
       "runtime.codex.hooks_enabled",
+      "runtime.codex.prereview_window_seconds",
       "runtime.readiness_timeout_seconds",
       // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10.
       "policies.claude_compaction.preparation_root",
@@ -216,6 +220,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "terminal.history_limit",
       "terminal.fixed_geometry",
       "terminal.inherit_tmux_environment",
+      "terminal.macos_app",
       // Slice 15 (OPR.0.7.0.15) — compact command-output defaults switch.
       "output.compact",
       // Slice 15 P5 — the whoami peer bound under output.compact.
@@ -249,9 +254,11 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "retention.watchdog_keep_per_job",
       "retention.stream_days", // slice 22 outcome 9: stream retention
       "retention.stream_max_items",
+      "retention.exec_run_events_days", // #4903: exec run events, by age after the run's outcome
       "retention.events_days", // the history-only event types of events
       "retention.closed_content_days", // closed-work erasure: content
       "retention.closed_metadata_days", // closed-work erasure: the row, keeping its id
+      "retention.send_log_text_days", // the send log: a completed message's text
       "retention.erasure_ledger", // queue erasure's replay ledger file
       "stream.intake",
       "retention.batch_size",
@@ -422,6 +429,23 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     expect(store.resolveWithSource("runtime.readiness_timeout_seconds")).toMatchObject({ value: 60, source: "env" });
     for (const value of ["0", "601", "2.5", "45junk"]) {
       expect(() => store.set("runtime.readiness_timeout_seconds", value)).toThrow(/integer in \[1, 600\]/);
+    }
+  });
+
+  it("configures the Codex pre-review window off by default, clamps out-of-range integers, env precedence, and rejects fractional/junk input", () => {
+    const store = new ConfigStore(configPath);
+    expect(store.resolveWithSource("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 0, source: "default" });
+    store.set("runtime.codex.prereview_window_seconds", "45");
+    expect(store.resolve().runtime.codex.prereviewWindowSeconds).toBe(45);
+    process.env["OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS"] = "30";
+    expect(store.resolveWithSource("runtime.codex.prereview_window_seconds")).toMatchObject({ value: 30, source: "env" });
+    delete process.env["OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS"];
+    store.set("runtime.codex.prereview_window_seconds", "121");
+    expect(store.resolve().runtime.codex.prereviewWindowSeconds).toBe(120);
+    store.set("runtime.codex.prereview_window_seconds", "-1");
+    expect(store.resolve().runtime.codex.prereviewWindowSeconds).toBe(0);
+    for (const value of ["2.5", "45junk"]) {
+      expect(() => store.set("runtime.codex.prereview_window_seconds", value)).toThrow(/whole number/);
     }
   });
 
@@ -623,6 +647,19 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     for (const raw of ["-1", "1.5"]) {
       expect(() => store.set("retention.events_days", raw)).toThrow();
     }
+  });
+
+  it("retention.exec_run_events_days: a setting saved as 1e21 days reads back from the file as saved, never as the 30-day default", () => {
+    new ConfigStore(configPath).set("retention.exec_run_events_days", "1000000000000000000000");
+    expect(new ConfigStore(configPath).resolveWithSource("retention.exec_run_events_days")).toMatchObject({ value: 1e21, source: "file" });
+  });
+
+  it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {
+    new ConfigStore(configPath).set("retention.send_log_text_days", "1000000000000000000000");
+    expect(JSON.parse(readFileSync(configPath, "utf-8")).retention.sendLogTextDays).toBe(1e21);
+    const store = new ConfigStore(configPath);
+    expect(store.resolveWithSource("retention.send_log_text_days")).toMatchObject({ value: 1e21, source: "file" });
+    expect(store.resolve().retention.sendLogTextDays).toBe(1e21);
   });
 
   // OPR.0.3.4.9 — CLI config resolve shape + malformed write rejection.

@@ -21,10 +21,36 @@ describe("exitPaneRuntime (#3901)", () => {
     const tmux = pane.tmux();
     const outcome = await exitPaneRuntime(tmux, { pane: "%1", inputTarget: "%1", runtime: "claude-code" }, timing, pane.list);
     expect(outcome).toMatchObject({ state: "exited", path: "graceful" });
+    expect(tmux.signalPaneRuntime).toHaveBeenCalledWith("%1", 200, "TERM", expect.any(Function), undefined, undefined);
     // The agent is gone; its shell, and so its pane, are not.
     expect(pane.dead).toBe(false);
     expect(pane.rows.map((row) => row.pid)).toEqual([1, 100]);
     expect(tmux.isPaneDead).not.toHaveBeenCalled();
+  });
+
+  it("keeps forced Codex TERM off the console even during teardown", async () => {
+    const pane = codexPane();
+    pane.composer = codexTwoRowComposer("a real draft");
+    const tmux = pane.tmux();
+    await exitPaneRuntime(tmux, { pane: "%1", inputTarget: "%1", runtime: "codex", paneCloses: true }, timing, pane.list);
+    expect(tmux.signalPaneRuntime).toHaveBeenCalledWith("%1", 300, "TERM", expect.any(Function), undefined, undefined);
+  });
+
+  it.each([true, false])("reports unconfirmed Ctrl+Break delivery when the process is gone = %s", async gone => {
+    const pane = claudePane();
+    const tmux = pane.tmux();
+    vi.mocked(tmux.signalPaneRuntime).mockImplementationOnce(async (_target, pid, _signal, still) => {
+      expect(await still("%1")).toBe(true);
+      if (gone) pane.runtimeGone(pid);
+      return { ok: false, code: "signal_unknown", message: "Ctrl+Break delivery was not confirmed." };
+    });
+    const sleep = vi.fn(timing.sleep);
+    const result = await exitPaneRuntime(tmux, { pane: "%1", inputTarget: "%1", runtime: "claude-code", paneCloses: true }, { ...timing, sleep }, pane.list);
+    expect(sleep).toHaveBeenCalledTimes(gone ? 0 : timing.timeoutMs / timing.pollMs);
+    expect(tmux.signalPaneRuntime).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ state: "unverified", detail: gone
+      ? "Ctrl+Break delivery was not confirmed. The Claude Code process is gone."
+      : "Ctrl+Break delivery was not confirmed. The Claude Code process was still running after the exit window." });
   });
 
   it("re-checks the agent's identity before the signal: a reused pid (another start time) is never signalled", async () => {

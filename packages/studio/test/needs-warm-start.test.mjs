@@ -21,7 +21,7 @@ test("warmNeeds is best effort: a failed read never throws", async () => {
 
 test("the host warms Needs after it starts listening, never before and never blocking", () => {
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
-  assert.match(src, /server\.listen\(cfg\.port, "127\.0\.0\.1", \(\) => \{ console\.log\([\s\S]*?\); warmNeeds\(cfg\)\.catch\(\(\) => \{\}\); warmAgents\(cfg\)\.catch\(\(\) => \{\}\);( handler\.reach\.start\(\);)?( handler\.pressDuties\.start\(\);)?( handler\.needsNotify\.start\(\);)?( publishStreams\(cfg, storeFor\(cfg\)\);)? \}\);/, "the own-computer reporter, the Press duties' check, Needs you's mail pass and the workstreams' copy in the Press may start after them");
+  assert.match(src, /server\.listen\(cfg\.port, "127\.0\.0\.1", \(\) => \{ console\.log\([\s\S]*?\); warmNeeds\(cfg\)\.catch\(\(\) => \{\}\); warmAgents\(cfg\)\.catch\(\(\) => \{\}\);( handler\.reach\.start\(\);)?( handler\.pressDuties\.start\(\);)?( handler\.needsNotify\.start\(\);)?( handler\.notesReminder\.start\(\);)?( publishStreams\(cfg, storeFor\(cfg\)\);)? \}\);/, "the own-computer reporter, the Press duties' check, Needs you's mail pass, the daily notes reminder and the workstreams' copy in the Press may start after them");
 });
 
 test("warmAgents reads the Agents roster once through the host's own route, marked as a warm read, and never throws", async () => {

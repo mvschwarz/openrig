@@ -142,7 +142,7 @@ describe("Node Inventory Projection", () => {
     expect(store.recordGeneration(generation, { ...observeClaudePermission(""), statusLineDecision: added })).toBe(true);
     expect(read()).toEqual(added);
     const unknown = { decision: "unknown", reason: "private_staging_failed", collectorAdded: false } as const;
-    expect(store.updateCurrentStatusLineDecision("node-1", generation, unknown)).toBe(true);
+    expect(store.updateCurrentClaudeSettings("node-1", generation, { statusLineDecision: unknown })).toBe(true);
     expect(read()).toEqual(unknown);
     expect(store.recordGeneration(generation, observeClaudePermission(""))).toBe(true);
     expect(read()).toBeUndefined();
@@ -335,11 +335,11 @@ describe("Node Inventory Projection", () => {
     expect(entry?.recoveryGuidance).toBeNull(); // relocated to detail
     const detail = getNodeDetail(db, "rig-2", "dev.qa");
     expect(detail?.recoveryGuidance?.summary).toContain(
-      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last"
+      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume --last"
     );
     expect(detail?.recoveryGuidance?.commands).toEqual([
       "cd /workspace/app",
-      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last",
+      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume --last",
     ]);
     expect(detail?.recoveryGuidance?.notes).toContain("flags from current settings");
     expect(detail?.recoveryGuidance?.notes).toContain("Use workspace and recent prompt text to identify the right conversation.");

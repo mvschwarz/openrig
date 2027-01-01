@@ -1,8 +1,8 @@
 // The `plan` job of the macOS package-tests workflow decides which required check names a run
-// reports (`package-tests (daemon)`, `package-tests (cli)`). That decision has to come from the base
+// reports (`package-tests (cli)`). That decision has to come from the base
 // branch, not from the head being graded: the workflow runs on the pull request's merge commit, so a
 // checkout with no `ref` hands the plan a copy of scripts/ci-macos-ready-plan.mjs that the pull
-// request itself wrote. Such a copy can name both required checks with `package: "none"` and every
+// request itself wrote. Such a copy can name the required check with `package: "none"` and every
 // substantive step is guarded by `matrix.package != 'none'` — the required contexts then report
 // success with no suite run.
 //

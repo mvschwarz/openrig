@@ -29,6 +29,21 @@ function app(reply: (method: string) => { status?: number; headers?: Record<stri
 }
 
 describe("GET /api/gateway/slack/channels and /users", () => {
+  it("goes on without a config file that isn't valid JSON, and names it with or without a token", async () => {
+    const file = join(home, "slack-connector.json");
+    writeFileSync(file, "{ broken");
+    const configProblem = { path: file, message: expect.stringContaining(`Slack config file at ${file} is malformed: `) };
+    const fetchImpl = async () => new Response(JSON.stringify({ ok: true, channels: [], members: [] }));
+    for (const kind of ["channels", "users"]) {
+      const listed = await gatewayRoutes({ home, slack: { fetchImpl, env: { SLACK_BOT_TOKEN: TOKEN } } }).request(`/slack/${kind}`);
+      expect(listed.status).toBe(200);
+      expect(await listed.json()).toEqual({ ok: true, [kind]: [], nextCursor: null, configProblem });
+      const refused = await gatewayRoutes({ home, slack: { fetchImpl, env: {} } }).request(`/slack/${kind}`);
+      expect(refused.status).toBe(503);
+      expect(await refused.json()).toEqual({ error: "slack_not_configured", message: configProblem.message, configProblem });
+    }
+  });
+
   it("lists one page of public, unarchived channels with explicit fields and the next cursor", async () => {
     const res = await app(() => ({ body: { ok: true, channels: [{ id: "C1", name: "ops", is_member: true, purpose: { value: "x" }, is_private: false }],
       response_metadata: { next_cursor: "dGVhbQ==" } } })).request("/slack/channels?cursor=abc&limit=50");
