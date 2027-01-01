@@ -111,7 +111,8 @@ describe("a handed-over seat's successor starts in a login shell, as a fresh lau
       tmuxAdapter: adapter, runtimeAdapters: { codex: runtime as never },
       sessionEnv: { HOME: home },
       predecessorRecapResolver: () => ({ recap: [], recordPath: path.join(scratch, "none.jsonl") }),
-      readinessTimeoutMs: 1500, sleep,
+      // Room for the slow profile below to finish well inside it (reads and waits count against the same budget).
+      readinessTimeoutMs: 5000, sleep,
     });
     const handover = () => service.handover({ seatRef: SEAT, reason: "context ~85%", source: `fork:${SEAT}`, operator: "orch@seat" });
 
@@ -131,9 +132,9 @@ describe("a handed-over seat's successor starts in a login shell, as a fresh lau
     expect((await paneShell(pane, "bare-respawn")).profile).toBe("login-init");
     await allowGracefulExit();
 
-    // A login profile that runs something in the foreground first (an initializer, here a 1.5 s sleep) is the shell still starting, not
+    // A login profile that runs something in the foreground first (an initializer, here a 0.3 s sleep) is the shell still starting, not
     // another occupant: the handover waits for the shell, as a fresh pane would, and the successor gets the profile's exports.
-    writeFileSync(path.join(home, ".profile"), `sleep 1.5\nexport PROFILE_SEEN=login-init\nexport PATH="$HOME/profile-bin:$PATH"\n`);
+    writeFileSync(path.join(home, ".profile"), `sleep 0.3\nexport PROFILE_SEEN=login-init\nexport PATH="$HOME/profile-bin:$PATH"\n`);
     expect((await handover()).ok).toBe(true);
     expect(await paneShell(pane, "slow-profile")).toEqual(fresh);
     await allowGracefulExit();

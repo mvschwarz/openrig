@@ -16,6 +16,7 @@
 //   `get_state`, and prints the READY marker to the pane; the daemon reads
 //   ONLY runner-authored surfaces — never Pi TUI heuristics (BR-1).
 
+import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import nodePath from "node:path";
 import { shellQuote, shellWord } from "./shell-quote.js";
 import { renderWindowsLaunchArgv } from "./windows-launch.js";
@@ -351,9 +352,11 @@ export function piThinkingValue(thinking: string | null | undefined): string | u
 }
 
 /** The interpreter the runner starts with: the one the daemon runs on, by its absolute path, so the runner doesn't depend
- *  on `node` being on the pane's PATH (#5222). Native Windows names `process.execPath` the same way. */
+ *  on `node` being on the pane's PATH (#5222). A Homebrew keg is named by its formula's opt link (durableNodeExecutable), as
+ *  the daemon's other long-lived commands are: an upgrade replaces the keg while the daemon runs. Native Windows names
+ *  `process.execPath` the same way. */
 export function piRunnerInterpreter(): string {
-  return process.execPath;
+  return durableNodeExecutable();
 }
 
 /** The command typed into the seat's tmux pane. The runner owns everything

@@ -11,6 +11,7 @@ import os from "node:os";
 import nodePath from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildPiRunnerCommand, piSeatPaths, PI_RUNNER_LAUNCH_PATH_ENV } from "../src/adapters/pi-runner-protocol.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
 import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 import { PiResumeAdapter } from "../src/adapters/pi-resume.js";
@@ -71,14 +72,41 @@ describe("runner runtime lookup uses the daemon's PATH first", () => {
 
 describe("launch sites carry the daemon's PATH to the runner", () => {
   const daemonPath = "/daemon/bin:/Applications/Some App.app/bin";
-  const prefix = `env '${PI_RUNNER_LAUNCH_PATH_ENV}=${daemonPath}' ${process.execPath} `;
+  const prefix = `env '${PI_RUNNER_LAUNCH_PATH_ENV}=${daemonPath}' ${durableNodeExecutable()} `;
   const base = { runnerEntryPath: "/r.js", sessionName: "s@rig", stateRoot: "/sr", cwd: "/work", trust: "no-approve" as const, launchId: "L1" };
 
   it("prefixes the command only when a launch PATH is given", () => {
     expect(buildPiRunnerCommand({ ...base, launchPath: daemonPath })).toBe(`env '${PI_RUNNER_LAUNCH_PATH_ENV}=${daemonPath}' ${buildPiRunnerCommand(base)}`);
     // #5222: the runner starts with the interpreter the daemon runs on, named by its absolute path, not `node` looked up on
-    // the pane's PATH (which a shell that skipped its profile may not have).
-    expect(buildPiRunnerCommand(base).startsWith(`${process.execPath} `)).toBe(true);
+    // the pane's PATH (which a shell that skipped its profile may not have), by its durable spelling.
+    expect(buildPiRunnerCommand(base).startsWith(`${durableNodeExecutable()} `)).toBe(true);
+  });
+
+  // A daemon running from a Homebrew Node keg names that formula's opt link, as the daemon's other long-lived commands do:
+  // an upgrade replaces the versioned keg (and may delete it) while the daemon keeps running, and the opt link follows it.
+  it("a daemon on a versioned Homebrew Node keg starts the runner through the formula's opt link", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "brew-node-")));
+    const keg = nodePath.join(root, "Cellar", "node", "22.11.0");
+    fs.mkdirSync(nodePath.join(keg, "bin"), { recursive: true });
+    fs.writeFileSync(nodePath.join(keg, "bin", "node"), "#!/bin/sh\n", { mode: 0o755 });
+    fs.mkdirSync(nodePath.join(root, "opt"));
+    fs.symlinkSync(keg, nodePath.join(root, "opt", "node"));
+    const original = Object.getOwnPropertyDescriptor(process, "execPath")!;
+    Object.defineProperty(process, "execPath", { ...original, value: nodePath.join(keg, "bin", "node") });
+    try {
+      expect(buildPiRunnerCommand(base).startsWith(`${nodePath.join(root, "opt", "node", "bin", "node")} `)).toBe(true);
+      // The keg upgraded: the opt link now names a newer keg, and the runner still starts through it.
+      const newer = nodePath.join(root, "Cellar", "node", "23.1.0");
+      fs.mkdirSync(nodePath.join(newer, "bin"), { recursive: true });
+      fs.writeFileSync(nodePath.join(newer, "bin", "node"), "#!/bin/sh\n", { mode: 0o755 });
+      fs.rmSync(nodePath.join(root, "opt", "node"));
+      fs.symlinkSync(newer, nodePath.join(root, "opt", "node"));
+      fs.rmSync(keg, { recursive: true });
+      expect(buildPiRunnerCommand(base).startsWith(`${nodePath.join(root, "opt", "node", "bin", "node")} `)).toBe(true);
+    } finally {
+      Object.defineProperty(process, "execPath", original);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   function fakeSeat(stateRoot: string, seat: string) {

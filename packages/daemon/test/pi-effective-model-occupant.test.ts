@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ModelDivergenceMonitor, type ModelDivergenceMonitorDeps, type PinnedSeat } from "../src/domain/model-divergence/model-divergence-monitor.js";
 import { readCurrentPiOccupantModel, resolveIdentityVerifiedPiRecord, type ProcessRow } from "../src/domain/model-divergence/current-generation-record.js";
-import { buildPiRunnerCommand } from "../src/adapters/pi-runner-protocol.js";
+import { buildPiRunnerCommand, piRunnerInterpreter } from "../src/adapters/pi-runner-protocol.js";
 import { piPinReadings, readPiModelObservation } from "../src/domain/model-divergence/effective-model-readers.js";
 
 const SESSION = "dev-impl@r";
@@ -108,7 +108,7 @@ function runnerCommand(f: Pick<Fixture, "entryPath" | "stateRoot">, launchId: st
     cwd: "/p", trust: "approve", model: PIN, launchId, thinking: opts.thinking,
   });
   const ps = built.replace(/'([^']*)'/g, "$1");
-  return opts.node ? `${opts.node} ${ps.slice(process.execPath.length + 1)}` : ps;
+  return opts.node ? `${opts.node} ${ps.slice(piRunnerInterpreter().length + 1)}` : ps;
 }
 
 function processes(f: Fixture): ProcessRow[] {
@@ -353,15 +353,46 @@ describe("Pi runner must match the supported managed-launch shape", () => {
   // #5222: the launch names the daemon's own interpreter by its absolute path. A runner started before that, as `node`, is
   // still the managed runner; any other spelling isn't (above).
   it("a runner started as plain node, from before the absolute interpreter, still matches", async () => {
-    expect(runnerCommand({ entryPath: ENTRY, stateRoot: STATE_ROOT }, "L2").startsWith(`${process.execPath} `)).toBe(true);
+    expect(runnerCommand({ entryPath: ENTRY, stateRoot: STATE_ROOT }, "L2").startsWith(`${piRunnerInterpreter()} `)).toBe(true);
     // Any node by its absolute path: a runner the daemon started before its node moved (a Homebrew upgrade, nvm) is still the managed runner.
-    for (const node of [process.execPath, "node", "/opt/homebrew/Cellar/node/22.11.0/bin/node"]) {
+    for (const node of [piRunnerInterpreter(), "node", "/opt/homebrew/Cellar/node/22.11.0/bin/node"]) {
       const f = fixture(matching);
       const r = await pass(monitorFor({ ...f, paneChildren: [child(PANE_PID + 1, PANE_PID, runnerCommand(f, f.paneLaunchId ?? "L1", { node })),
         child(PANE_PID + 2, PANE_PID + 1, "pi --mode rpc --model anthropic/claude-fable-5")] }));
       expect(r.fired).toEqual([]);
       expect(r.pending).toEqual([]);
     }
+  });
+
+  // A runner the daemon started from an earlier Node whose absolute path holds a space (a home folder with one, say). ps joins
+  // argv with spaces, so its command line alone can't say where the interpreter ends: the process's own argv can. With argv
+  // the interpreter is argv[0], checked as node by its absolute path, and every managed argument is checked word for word.
+  describe("a runner started from an earlier Node whose path holds a space", () => {
+    const spacedNode = "/home/a b/.nvm/versions/node/v20.11.0/bin/node";
+    const argvOf = (f: Fixture, node: string) => [node, ...runnerCommand(f, f.paneLaunchId ?? "L1", { node: "X" }).slice(2).split(" ")];
+    const runnerRow = (f: Fixture, node: string, argv?: string[]): ProcessRow & { argv?: string[] } => ({
+      pid: PANE_PID + 1, ppid: PANE_PID, command: runnerCommand(f, f.paneLaunchId ?? "L1", { node }), startedAt: at, ...(argv ? { argv } : {}) });
+
+    it("matches when the process's argv names that interpreter", async () => {
+      const f = fixture(matching);
+      const r = await pass(monitorFor({ ...f, paneChildren: [runnerRow(f, spacedNode, argvOf(f, spacedNode)),
+        child(PANE_PID + 2, PANE_PID + 1, "pi --mode rpc --model anthropic/claude-fable-5")] }));
+      expect(r.fired).toEqual([]);
+      expect(r.pending).toEqual([]);
+    });
+
+    it("stays unmatched from its command line alone, and argv that isn't node by an absolute path, or moves an argument, doesn't match", async () => {
+      const f = fixture(mismatching);
+      for (const row of [
+        runnerRow(f, spacedNode),
+        runnerRow(f, spacedNode, ["/bin/sh", "-c", ...argvOf(f, spacedNode).slice(1)]),
+        runnerRow(f, spacedNode, ["node-wrapper", ...argvOf(f, spacedNode).slice(1)]),
+        runnerRow(f, spacedNode, [spacedNode, "--inspect", ...argvOf(f, spacedNode).slice(1)]),
+      ]) {
+        const g = { ...f, paneChildren: [row] };
+        expect(await pendingReason(g)).toMatch(/managed runner arguments/);
+      }
+    });
   });
 
   it("several candidates at once stay pending, even when one is the managed runner", async () => {
