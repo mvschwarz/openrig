@@ -40,6 +40,16 @@ export interface StudioHerdrState { available: boolean; running: boolean }
 export type StudioHerdrStart = { ok: true; started: boolean } | { ok: false; code: "herdr_unavailable" | "herdr_changed" | "herdr_not_started"; why: string };
 /** After Herdr's server is started, how often and how long the listener's start is looked at (its own timer is every 15 s). */
 const HERDR_START_CHECK_MS = 1000, HERDR_START_CHECKS = 20;
+/** What Herdr's own server runs with when Studio starts it: the person's ordinary environment, as if they had run `herdr` themselves, so
+ *  every pane it opens (an agent's terminal, the person's own shell) has its PATH and HOME; never the rest of Studio's environment
+ *  (provider or session credentials). The same allowlist as the SDK's team client. */
+const HERDR_SERVER_ENV = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+  "HERDR_CONFIG_PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"];
+function herdrServerEnv(shared: NodeJS.ProcessEnv, herdrSocket: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = Object.fromEntries(HERDR_SERVER_ENV.filter(key => typeof shared[key] === "string").map(key => [key, shared[key]]));
+  env.HERDR_SOCKET_PATH = herdrSocket;
+  return env;
+}
 
 /** Startup failed before a runtime could be returned; retain its owned cleanup for the lifecycle owner. */
 export class StudioCleanupPending extends Error {
@@ -384,7 +394,7 @@ export async function startStudioRuntime(options: StudioRuntimeOptions): Promise
         if (!bin || !digest || (await sha256(bin).catch(() => "")) !== digest) return { ok: false, code: "herdr_changed", why: "Herdr changed on this computer since Studio started, so Studio didn't start it. Start it with herdr." };
         try {
           // Herdr's own server, on its own: it outlives Studio and Core, as if the person had started it.
-          const child = spawn(bin, ["server"], { env: team.environment, detached: true, stdio: "ignore" });
+          const child = spawn(bin, ["server"], { env: herdrServerEnv(options.environment, team.herdrSocket), cwd: options.environment.HOME || undefined, detached: true, stdio: "ignore" });
           child.on("error", () => { /* said by the checks below: no socket comes */ });
           child.unref();
         } catch (error) {

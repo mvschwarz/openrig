@@ -42,20 +42,21 @@ async function studio({ digest }: { digest?: string } = {}) {
   // Herdr's CLI stand-in: 'server' records itself and listens on Herdr's socket, as Herdr's server does.
   await writeFile(herdr, `#!${process.execPath}
     const fs = require('node:fs'); const net = require('node:net');
-    fs.appendFileSync(process.env.HERDR_LOG, JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }) + '\\n');
+    const seen = Object.fromEntries(['PATH', 'HOME', 'HERDR_SOCKET_PATH', 'OPENRIG_TEST_SECRET'].map(k => [k, process.env[k] ?? null]));
+    fs.appendFileSync(${JSON.stringify(herdrLog)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(2), env: seen }) + '\\n');
     if (process.argv[2] === 'server') { setTimeout(() => net.createServer(s => s.end()).listen(process.env.HERDR_SOCKET_PATH), 300); setInterval(() => {}, 1000); }`);
   chmodSync(herdr, 0o755);
   const sha = createHash("sha256").update(await readFile(herdr)).digest("hex");
   const runtime = await startStudioRuntime({ uiEntry: helper, uiConfig: config, uiPort, sdkEntry: helper, sdkPort, studioDir: dir,
-    environment: { PATH: process.env.PATH, TEAM_LOG: log }, onError: () => {}, teamCheckMs: 60_000,
+    environment: { PATH: process.env.PATH, HOME: dir, TEAM_LOG: log, OPENRIG_TEST_SECRET: "not-for-herdr" }, onError: () => {}, teamCheckMs: 60_000,
     team: { entry: team, socket: teamSocket, herdrSocket,
-      environment: { STUDIO_TEAM_SOCKET: teamSocket, STUDIO_HERDR_BIN: herdr, STUDIO_HERDR_SHA256: digest ?? sha, HERDR_SOCKET_PATH: herdrSocket, HERDR_LOG: herdrLog } } });
+      environment: { STUDIO_TEAM_SOCKET: teamSocket, STUDIO_HERDR_BIN: herdr, STUDIO_HERDR_SHA256: digest ?? sha, HERDR_SOCKET_PATH: herdrSocket } } });
   cleanups.push(() => runtime.close());
   const herdrRuns = async () => existsSync(herdrLog) ? (await readFile(herdrLog, "utf8")).trim().split("\n").filter(Boolean).map(l => JSON.parse(l)) : [];
   // The stand-in server is detached, as Herdr's is: end it after the test.
   cleanups.push(async () => { for (const r of await herdrRuns()) { try { process.kill(r.pid); } catch { /* gone */ } } });
   const starts = async () => existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n").filter(Boolean) : [];
-  return { runtime, herdrSocket, herdrRuns, starts };
+  return { runtime, herdrSocket, herdrRuns, starts, dir };
 }
 
 it("asked while Herdr isn't running: Herdr's own server starts, and the team listener follows as soon as its socket is there", async () => {
@@ -73,6 +74,17 @@ it("asked while Herdr isn't running: Herdr's own server starts, and the team lis
   expect(await s.runtime.herdr.start()).toEqual({ ok: true, started: false });
   expect(await s.herdrRuns()).toHaveLength(1);
 }, 30_000);
+
+// Walked with Herdr 0.9.5: Herdr started with only the team plan's six variables had no PATH or HOME, so the panes
+// it opened were bare shells: an agent's terminal never attached (the open said "Core didn't answer"), and the person's own panes in that
+// server, which outlives Studio, had no PATH either.
+it("the Herdr it starts has the person's PATH and HOME and Herdr's socket, never the rest of Studio's environment", async () => {
+  const s = await studio();
+  expect(await s.runtime.herdr.start()).toEqual({ ok: true, started: true });
+  expect(await until(async () => (await s.herdrRuns()).length === 1)).toBe(true);
+  const [run] = await s.herdrRuns();
+  expect(run.env).toEqual({ PATH: process.env.PATH, HOME: s.dir, HERDR_SOCKET_PATH: s.herdrSocket, OPENRIG_TEST_SECRET: null });
+});
 
 it("a Herdr binary that changed since Studio started isn't run", async () => {
   const s = await studio({ digest: "0".repeat(64) });
