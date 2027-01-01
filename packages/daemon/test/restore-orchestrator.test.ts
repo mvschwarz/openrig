@@ -2333,6 +2333,8 @@ describe("RestoreOrchestrator", () => {
       checkInput: () => {},
       lifecycle: async <T,>(ids: string[], fn: () => Promise<T>, custodyIds: readonly string[] = []): Promise<T> => {
         calls.push({ writing: [...ids].sort(), custody: [...custodyIds].sort() });
+        // A lease choice that never ends fails here, not by the test's timeout.
+        if (calls.length > 30) throw new Error(`lease choice did not end: ${calls.length} lease calls`);
         opts.onLease?.(calls.length);
         const refused = [...ids].sort().find((id) => draftAware.has(id));
         if (refused) {
@@ -2415,6 +2417,41 @@ describe("RestoreOrchestrator", () => {
     expect(guard.calls).toContainEqual({ writing: [recreated!.id], custody: [] });
     expect(result.result.nodes.map((n) => n.logicalId).sort()).toEqual(["peer", "worker"]);
     expect(result.result.nodes.every((n) => n.status !== "failed"), JSON.stringify(result.result.nodes)).toBe(true);
+  });
+
+  // A seat recreated while the leases are taken, with a live session at every look but an unreachable one at every re-check under
+  // its custody lease: it gets the same lease-choice state as any seat. The next choice gives it a writing lease (its liveness
+  // unknown), or, when the guard won't let restore write to it, it's named as not started for that reason. The choice always ends,
+  // and its peer restores.
+  it.each([false, true])("a recreated seat that's unknown at each custody re-check ends the lease choice (guard refuses: %s)", async (refuses) => {
+    const snap = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }, { logicalId: "peer", role: "worker", runtime: "claude-code" }], edges: [] });
+    const peerId = snap.data.nodes.find((node) => node.logicalId === "peer")!.id;
+    const draftAware = new Set<string>();
+    let recreated: { id: string } | null = null;
+    const guard = leaseGuard(draftAware, { strict: true, onLease: (call) => {
+      if (call !== 1) return;
+      db.prepare("DELETE FROM nodes WHERE id = ?").run(peerId);
+      recreated = rigRepo.addNode(snap.rigId, "peer", { role: "worker", runtime: "claude-code" });
+      sessionRegistry.updateStatus(sessionRegistry.registerSession(recreated.id, "peer-late@r99").id, "running");
+      if (refuses) draftAware.add(recreated.id);
+    } });
+    // Present to a look (no lease, or a writing one); unreachable while the seat holds only a custody lease.
+    const state = (name: string) => name !== "peer-late@r99" ? "absent"
+      : recreated && guard.ownsCustody(recreated.id) && !guard.ownsLifecycle(recreated.id) ? "unavailable" : "present";
+    const tmux = { ...mockTmux(), probeSession: vi.fn(async (name: string) => ({ state: state(name) })),
+      hasSession: vi.fn(async (name: string) => state(name) === "present"), deliveryGuard: guard } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    expect(guard.calls.length).toBeLessThan(10);
+    expect(result.result.nodes.map((n) => n.logicalId)).toContain("worker");
+    if (refuses) expect(result.result.notStarted).toEqual([{ nodeId: recreated!.id, logicalId: "peer", reason: "guard_refused" }]);
+    else {
+      expect(result.result.notStarted).toBeUndefined();
+      expect(guard.calls).toContainEqual(expect.objectContaining({ writing: expect.arrayContaining([recreated!.id]) }));
+    }
   });
 
   // Live when the leases were chosen, gone by the re-check under them: the seat holds only a custody lease, so restore drops its

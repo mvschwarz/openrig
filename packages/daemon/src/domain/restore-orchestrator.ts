@@ -620,9 +620,15 @@ export class RestoreOrchestrator {
       // ordinary restore with the probe warning. Only the guard refusing to write to that seat (draft-aware, its input present
       // or unreadable) keeps it out: that seat alone goes back to custody (`guardRefused`) and is named. Each seat moves each
       // way at most once, so the choice always ends.
+      // Each choice reads the rig's seats again, so a seat added while an earlier choice's leases were taken joins this one with
+      // the same state (writeUnknown, guardRefused) as any other seat.
       const writeUnknown = new Set<string>(), guardRefused = new Set<string>();
       let tries = LEASE_CHOICE_TRIES;
-      for (;;) {
+      for (let first = true; ; first = false) {
+        if (!first && !replacements.length) {
+          const current = this.rigRepo.getRig(rigId);
+          if (current) guardedIds.splice(0, guardedIds.length, ...current.nodes.map(node => node.id));
+        }
         const look = replacements.length ? { live: new Set<string>(), unknown: new Set<string>() } : await this.liveNodeIds(rigId);
         const liveNow = new Set([...look.live].filter(id => !writeUnknown.has(id)).concat([...guardRefused]));
         try {
@@ -632,8 +638,9 @@ export class RestoreOrchestrator {
             guardedIds.filter(id => liveNow.has(id)));
         } catch (error) {
           if (replacements.length) throw error;
-          if (error instanceof LeaseChoiceChanged && error.unknownNodeIds.length) {
-            for (const id of error.unknownNodeIds) writeUnknown.add(id);
+          // A seat moves to a writing lease once; a retry that names only seats already moved counts as an ordinary try.
+          if (error instanceof LeaseChoiceChanged && error.unknownNodeIds.some(id => !writeUnknown.has(id) && !guardRefused.has(id))) {
+            for (const id of error.unknownNodeIds) if (!guardRefused.has(id)) writeUnknown.add(id);
             continue;
           }
           if (error instanceof LeaseChoiceChanged && tries > 1) { tries--; continue; }
