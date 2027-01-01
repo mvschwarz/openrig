@@ -1805,10 +1805,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
         (heads[Math.min(at, heads.length - 1)] ?? el.querySelector?.("[data-needs-summary]"))?.focus?.({ preventScroll: true });
       }
       keepFocus();
-      // After an answer, Later or Decline on the open card: the next card's first choice takes focus, never the page.
+      // After an answer, Later or Decline on the open card: the next card's first choice takes focus, never the page. A one-press card's is
+      // its recommended press: its words box comes first in the page but sits in the closed "More ways to answer", where it can't take focus.
       if (focusChoiceFor && r.open === focusChoiceFor) {
         const head = el.querySelector?.(`.hd[data-open="${globalThis.CSS?.escape ? CSS.escape(focusChoiceFor) : focusChoiceFor}"]`);
-        const first = /** @type {HTMLElement | null} */ (head?.closest?.(".ask-card")?.querySelector?.(".opts button, [data-done], textarea") ?? null);
+        const card = head?.closest?.(".ask-card");
+        const first = /** @type {HTMLElement | null} */ (card?.querySelector?.("[data-press]") ?? card?.querySelector?.(".opts button, [data-done], textarea") ?? null);
         if (first) { focusChoiceFor = ""; first.focus?.({ preventScroll: true }); }
       }
       // An open Standing Decide card reads its names once, then draws its 'Applies to' line.
@@ -2321,7 +2323,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // What it saves as, fixed at the press, as the hold line says it: Standing only with the reach shown then.
       const carries = foldCarries(it, notes, shown), at = decisionOf(it, notes, body.choices);
       const decided = at && at.kind === "standing" && !carries.standing ? { ...at, kind: "one-time", reach: null } : at;
-      const send = async () => { const fromKey = before() === true; pressWith.delete(k); deciding.add(k); sendingNow.add(k); liveDraw?.();
+      // As the hold ends its Undo is drawn away: focus on it moves to the card's own head first (no scroll), so it never falls to the page and
+      // the card the person is reading keeps its place as the answer goes (placeOf follows the focused card, as it does after Decide).
+      const send = async () => { const fromKey = before() === true;
+        const undo = globalThis.document?.activeElement;
+        if (undo?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`.hd[data-open="${CSS.escape(k)}"]`))?.focus?.({ preventScroll: true });
+        pressWith.delete(k); deciding.add(k); sendingNow.add(k); liveDraw?.();
         try { await act(() => answer(it, body, { quick: !shown, decided, fromKey })); } finally { deciding.delete(k); sendingNow.delete(k); pressing.delete(k); } };
       pressing.set(k, o); pressWith.set(k, carries);
       if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
