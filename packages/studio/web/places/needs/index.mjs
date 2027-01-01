@@ -215,18 +215,24 @@ export { withPaths };
 // Keyboard triage keeps your place in the pile: after L or A the next card is focused, even when
 // the decision re-enters the view. viewKey -> the index of the card header to focus on the next draw.
 const triageFocus = new Map();
-// History's count (a counter that visibly goes up): History's own read,
-// plus the answers made here since that read, so it goes up the moment a card is answered. A read that held its most is a floor ("200+").
-const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0 };
-const historyCountWords = () => (historyCount.n === null ? null : `${historyCount.n + historyCount.since}${historyCount.bounded ? "+" : ""}`);
-/** Takes History's count from a read of that view; true when it changed. @param {any} x */
-const noteHistory = (x) => {
+// Quick counts cover closed local items or mirrored local decision cards; only an opened History read counts all its cards.
+// Keep the scope beside the number so a partial local count is never labelled as the assembled History count.
+const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0, scope: "history", key: "" };
+const historyKey = (viewKey, days = 14) => `${viewKey ?? ""}\n${days}`;
+export const formatHistoryCount = (n, bounded, scope) => (n === null ? null : `${n}${bounded ? "+" : ""}${scope === "closed-items" ? " closed items" : scope === "local-cards" ? " local cards" : ""}`);
+const historyCountWords = () => formatHistoryCount(historyCount.n === null ? null : historyCount.n + historyCount.since, historyCount.bounded, historyCount.scope);
+/** Takes History's count from a read of that view; a late quick read cannot replace a full read. @param {any} x @param {string | null} [quickKey] */
+const noteHistory = (x, quickKey = null) => {
   if (!x?.known) return false;
+  const key = x.viewKey == null ? historyCount.key : historyKey(x.viewKey, x.window?.days ?? 14);
+  if (quickKey !== null && (historyCount.key !== quickKey || key !== quickKey || (historyCount.scope === "history" && historyCount.n !== null))) return false;
   const n = typeof x.count === "number" ? x.count : Array.isArray(x.items) ? x.items.length : null;
   if (n === null) return false;
   const was = historyCountWords();
   historyCount.n = n; historyCount.bounded = x.bounded === true; historyCount.since = 0;
-  if (Array.isArray(x.items) && x.items.length) historyRead = x;   // a count-only read has no cards to search
+  historyCount.scope = x.countScope === "closed-items" || x.countScope === "local-cards" ? x.countScope : "history";
+  historyCount.key = key;
+  if (quickKey === null && Array.isArray(x.items)) historyRead = x;   // a quick count never replaces the full list, even when that list is empty
   return historyCountWords() !== was;
 };
 let primingHistory = /** @type {Promise<boolean> | null} */ (null);
@@ -243,8 +249,11 @@ const primeReplies = (ctx) => (primingReplies ??= Promise.resolve(ctx.api("/api/
 // After an answer, Later or Decline on the open card, the next card opens and its first choice takes focus, never
 // the page: the key of that card until its choice is drawn.
 let focusChoiceFor = "";
-/** History's count without opening it: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
-const primeHistory = (ctx) => (primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x)));
+/** Closed local items without opening History: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
+const primeHistory = (ctx) => {
+  const key = historyCount.key;
+  return primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x, key));
+};
 const views = new Map();     // Transient selections/outcomes belong to one queue perspective, including in-flight callbacks.
 /** The mounted page's redraw for each perspective: a press answered after its page was left (and the page entered again) draws the page
  *  that's open now, never the one that was left. */
@@ -1243,13 +1252,21 @@ export default /** @satisfies {import("../../types").Place} */ ({
   async sidebar(el, r, ctx, signal) {
     styles("/places/home/home.css"); styles("/places/needs/needs.css");
     const d = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
+    if (d?.known && !d.everyone) {
+      const key = historyKey(d.viewKey ?? historyCount.key.split("\n")[0], r.layer === "decided" ? r.window ?? 14 : 14);
+      if (historyCount.key !== key) {
+        historyCount.n = null; historyCount.bounded = false; historyCount.since = 0;
+        historyCount.scope = "history"; historyCount.key = key;
+        primingHistory = null; historyRead = null;
+      }
+    }
     const root = rootIn(el);
     const filters = filterOf(/** @type {any} */ (r));
     const row = (/** @type {string} */ key, /** @type {unknown} */ label, /** @type {unknown} */ count, /** @type {boolean} */ cur, /** @type {any} */ target, sub = "") =>
       html`<div class="or-tree-row" data-level="0" data-key=${key}><a class="or-tree-item" href=${ctx.href({ needs: target })} aria-current=${cur ? "page" : nothing}><span class="or-tree-label">${label}${
         sub ? html` <span class="or-tree-sub">${sub}</span>` : nothing}</span>${count === "?" ? html`<span class="or-tree-count" title=${NWORDS.countUnknownWhy}><span aria-hidden="true">–</span><span class="vh">${NWORDS.countUnknownWhy}</span></span>`
           : count !== null && count !== undefined && count !== "" ? html`<span class="or-tree-count">${count}</span>` : nothing}</a></div>`;
-    // History's count comes from its own read: asked once when there's none yet, and drawn when it lands.
+    // Before History opens, the one quick read labels its closed-local-item count; the opened list replaces it.
     if (r.layer === "decided") noteHistory(d);
     else if (historyCount.n === null && !d.everyone && d.known) primeHistory(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });
     if (repliesCount === null && !d.everyone && d.known) primeReplies(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });
@@ -2039,7 +2056,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
-        historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
+        // Both quick scopes count local cards for the viewed person, not every card this team view can answer.
+        const person = d.viewAddress ?? `${d.viewKey}@external`;
+        const countedHere = !i.machine && i.assignee?.address === person && (!i.for || i.for.address === person);
+        const alreadyInHistory = historyCount.scope === "history" && historyRead?.viewKey === d.viewKey
+          && historyKey(historyRead.viewKey, historyRead.window?.days ?? 14) === historyCount.key
+          && historyRead.items?.some((card) => keyOf(card) === keyOf(i));
+        if (historyCount.key === historyKey(d.viewKey, 14) && !alreadyInHistory && (historyCount.scope === "history" || countedHere)) historyCount.since++;
+        ctx.refreshSidebar?.()?.catch?.(() => {});
         if (r.open === keyOf(i)) { nextOpen = after0 ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
       }   // only a confirmed answer retires the draft
@@ -2209,7 +2233,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
           // Words in its box can't go with a pick: said, and nothing sent (they stay, for Decide).
           if (wordsOn(it)) { notes.set(keyOf(it), { outcome: "refused", why: PICK_WORDS.prompt }); draw(); return; }
           pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
-        const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
+        // Pressing the picked option again clears it; with no pick left, there's nothing to ask which question the words are for.
+        const m = { ...(chosen.get(ds.opt) ?? {}) }; if (m[ds.q] === ds.o) delete m[ds.q]; else m[ds.q] = ds.o;
+        if (!Object.keys(m).length) notes.delete(`askFor:${ds.opt}`);
+        chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
       }
       // One press on an open card (onePressOf), or A there: pressAnswer.
       if (ds.press) { const it = find(ds.press); if (it) pressAnswer(it, ds.q ?? "", ds.o ?? ""); return; }

@@ -500,9 +500,10 @@ Examples:
   async function rigSeats(rig: string): Promise<RigSeat[] | { unavailable: string }> {
     try {
       const client = await getClient();
-      const rigs = await client.get<Array<{ rigId: string; name: string }>>("/api/ps");
+      // The daemon's rig list is enough to resolve a name; /api/ps also builds every seat's projection.
+      const rigs = await client.get<Array<{ id: string; name: string }>>("/api/rigs");
       if (rigs.status !== 200 || !Array.isArray(rigs.data)) return { unavailable: `the daemon's rig list returned HTTP ${rigs.status}` };
-      const ids = rigs.data.filter((entry) => entry.name === rig).map((entry) => entry.rigId);
+      const ids = rigs.data.filter((entry) => entry.name === rig).map((entry) => entry.id);
       if (ids.length !== 1) return { unavailable: ids.length ? `${ids.length} rigs are named ${rig}` : `the daemon has no rig named ${rig}` };
       const nodes = await client.get<Array<{ logicalId: string; podNamespace?: string | null; canonicalSessionName: string | null }>>(
         `/api/rigs/${encodeURIComponent(ids[0]!)}/nodes`);
