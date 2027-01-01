@@ -13,7 +13,9 @@ const data = clone(fx.seatListed);
 data.canAnswer = true;
 for (const it of data.items) {
   it.revision = it.revision ?? "rev-1";
-  it.ask = { ...(it.ask ?? {}), intent: "decision", questions: [{ id: "q1", question: "Which colour?", options: [{ id: "g", label: "Green" }, { id: "b", label: "Blue" }] }] };
+  // Two questions, so the card answers with Decide (one question with options answers on its press).
+  it.ask = { ...(it.ask ?? {}), intent: "decision", questions: [{ id: "q1", question: "Which colour?", options: [{ id: "g", label: "Green" }, { id: "b", label: "Blue" }] },
+    { id: "q2", question: "Which size?", options: [{ id: "s", label: "Small" }, { id: "l", label: "Large" }] }] };
 }
 const ID = data.items[0].id;
 let refusing = true, sends = 0;
