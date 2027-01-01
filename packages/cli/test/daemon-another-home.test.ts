@@ -314,11 +314,12 @@ describe("case 2: rig roster's check-ins are read from the daemon that answers, 
 });
 
 describe("case 2: the other home is named only when its own database holds the id that daemon reported", () => {
-  /** Homes beside this one, listed in this order. Each may have a daemon.json and a config.json, written as given. */
-  function beside(homes: Array<[name: string, files?: { record?: object; config?: object }]>): Partial<LifecycleDeps> {
+  /** Homes beside this one, listed in this order. Each may have a daemon.json and a config.json, written as given (a
+   *  record given as text is written as that text). */
+  function beside(homes: Array<[name: string, files?: { record?: object | string; config?: object }]>): Partial<LifecycleDeps> {
     for (const [name, files] of homes) {
       mkdirSync(join(HOMES, name), { recursive: true });
-      if (files?.record) writeFileSync(join(HOMES, name, "daemon.json"), JSON.stringify(files.record));
+      if (files?.record) writeFileSync(join(HOMES, name, "daemon.json"), typeof files.record === "string" ? files.record : JSON.stringify(files.record));
       if (files?.config) writeFileSync(join(HOMES, name, "config.json"), JSON.stringify(files.config));
     }
     // The homes' files are real, and read as the status read's other file reads are.
@@ -403,6 +404,63 @@ describe("case 2: the other home is named only when its own database holds the i
     expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID, pid: OTHER_PID });
     expect(status.otherHome?.home).toBeUndefined();
     expect(statusGuardMessage(status).action).toContain("set OPENRIG_HOME to its folder");
+  });
+
+  // What couldn't be read stays unknown: a home whose database can't be told from here might be the daemon's, so no home
+  // is named, and the words say to find that home's folder. A file that isn't there is known to hold no id.
+  it.each([
+    ["cut short", (db: string) => `{"pid": 5151, "port": 7433, "db": ${JSON.stringify(db)}`],
+    ["whose db isn't a file name", () => JSON.stringify({ pid: 5151, port: 7433, db: 42 })],
+  ])("a home whose daemon.json is there but %s can't be told, so a leftover default database holding the id names no home", async (_why, record) => {
+    // Home c's last launch used data/c.sqlite, which its daemon.json no longer shows; its old default file holds the id of
+    // the daemon that answers, which belongs to a home that isn't beside this one.
+    seed(join(scratch, "data", "c.sqlite"), "host-c3c3c3c3");
+    seed(join(HOMES, ".openrig-c", "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-c", { record: record(join(scratch, "data", "c.sqlite")) }]]) });
+    expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
+    expect(status.otherHome?.home).toBeUndefined();
+    expect(statusGuardMessage(status).action).toContain("set OPENRIG_HOME to its folder");
+  });
+
+  it("a home whose chosen database is there but can't be read can't be told, so a copy of it that holds the id isn't named", async () => {
+    // Home a's database is damaged (it isn't an SQLite file any more), so its id can't be read; a copy of home a, made
+    // earlier, still holds that id.
+    mkdirSync(OTHER_HOME, { recursive: true });
+    writeFileSync(join(OTHER_HOME, "openrig.sqlite"), "not an SQLite database\n".repeat(400));
+    seed(join(HOMES, ".openrig-copy", "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-a"], [".openrig-copy"]]) });
+    expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
+    expect(status.otherHome?.home).toBeUndefined();
+    expect(statusGuardMessage(status).action).toContain("set OPENRIG_HOME to its folder");
+  });
+
+  it("a folder beside this one with no database at all holds no id, so the home whose database holds it is still named", async () => {
+    mkdirSync(join(HOMES, ".openrig-backup"), { recursive: true });
+    seed(join(OTHER_HOME, "openrig.sqlite"), OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-backup"], [".openrig-a"]]) });
+    expect(status.otherHome?.home).toBe(OTHER_HOME);
+  });
+
+  it("a home whose config.json db.path and daemon.json --db differ can't be told, since either may be the file its daemon opened", async () => {
+    // Home c's db.path names data/c.sqlite, which holds the answering daemon's id (copied from that daemon's home, which
+    // isn't beside this one). Its daemon was started by hand with --db data/by-hand.sqlite, which holds c's own id.
+    seed(join(scratch, "data", "c.sqlite"), OTHER_ID);
+    seed(join(scratch, "data", "by-hand.sqlite"), "host-c3c3c3c3");
+    const status = await getDaemonStatus({ ...deps(OTHER_ID), ...beside([[".openrig-c", {
+      config: { db: { path: join(scratch, "data", "c.sqlite") } },
+      record: { pid: 5151, port: 7433, db: join(scratch, "data", "by-hand.sqlite") },
+    }]]) });
+    expect(status.otherHome).toMatchObject({ hostId: OTHER_ID, ownHostId: THIS_ID });
+    expect(status.otherHome?.home).toBeUndefined();
+    expect(statusGuardMessage(status).action).toContain("set OPENRIG_HOME to its folder");
+  });
+
+  it("a home whose config.json db.path and daemon.json --db agree is read there and named", async () => {
+    const chosen = join(scratch, "data", "a.sqlite");
+    seed(chosen, OTHER_ID);
+    const status = await getDaemonStatus({ ...deps(OTHER_ID),
+      ...beside([[".openrig-a", { config: { db: { path: chosen } }, record: { pid: OTHER_PID, port: 7433, db: chosen } }]]) });
+    expect(status.otherHome?.home).toBe(OTHER_HOME);
   });
 });
 
