@@ -147,6 +147,31 @@ describe("the rigs skill installed globally", () => {
     }
   });
 
+  // A newcomer's first run: the agent installed the CLI and asked only about setup's choices afterwards. The CLI install is
+  // the first change named in the one setup message, explained before it runs. Authorization the person already gave, a
+  // clear request to install OpenRig included, covers what it names: they're asked only about the rest, never the install again.
+  it("first run: the CLI install is explained in the one message before anything is installed", () => {
+    for (const dir of [SOURCE, PACKAGED]) {
+      const skill = readFileSync(join(dir, "SKILL.md"), "utf8");
+      const start = skill.indexOf("- **Install:** `npm install -g @openrig/cli`");
+      expect(start, "the Install bullet").toBeGreaterThan(-1);
+      const rest = skill.slice(start + 1);
+      const install = rest.slice(0, rest.search(/\n- \*\*/)).replace(/\s+/g, " ");
+      expect(install).toContain("Before installing, explain what the CLI install and setup will change.");
+      expect(install).toContain("including a clear request to install OpenRig");
+      expect(install).toContain("don't ask them to approve the CLI install again");
+      expect(install, "a clear install request isn't turned into a second confirmation").not.toContain("isn't that yes yet");
+      const message = install.slice(install.indexOf("\"Here's what I'll set up:"));
+      expect(message.indexOf("`npm install -g @openrig/cli`"), "the install is in the message").toBeGreaterThan(-1);
+      expect(message.indexOf("`npm install -g @openrig/cli`"), "the install comes first").toBeLessThan(message.indexOf("tmux"));
+      expect(install).toContain("otherwise ask, and wait only for the choice still missing");
+      expect(install.indexOf("Then install the CLI, and run setup with `--dry-run`"), "the dry run follows the message")
+        .toBeGreaterThan(install.indexOf("OK, or tell me what to leave out?\""));
+      expect(readFileSync(join(dir, "references", "install-and-plugin.md"), "utf8").replace(/\s+/g, " "))
+        .toContain("in one message with the CLI install itself, before you run either");
+    }
+  });
+
   it("is not an openrig-core plugin skill", () => {
     expect(existsSync(resolve(import.meta.dirname, "../assets/plugins/openrig-core/skills/rigs"))).toBe(false);
   });

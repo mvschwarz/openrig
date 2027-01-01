@@ -41,7 +41,7 @@ describe("wake records: inline review controls", () => {
     new WakeGate({ attempts, reader: wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false }), seatOf,
       readSendResult: (result) => sendReceipt(result as SendResult), ...(now ? { now } : {}) });
 
-  it("a queue wake whose route throws is completed as uncertain, and the error still reaches the caller", async () => {
+  it("a queue wake whose route throws before any input route is completed as not delivered (M1), and the error still reaches the caller", async () => {
     db = createFullTestDb();
     const rigRepo = new RigRepository(db);
     const registry = new SessionRegistry(db);
@@ -60,15 +60,35 @@ describe("wake records: inline review controls", () => {
     finally { log.mockRestore(); }
     expect(transport.send).not.toHaveBeenCalled();
     expect(db.prepare("SELECT fact, reporter, completed_at IS NOT NULL AS done FROM wake_attempts").get())
+      .toEqual({ fact: "not-delivered", reporter: "openrig-observed", done: 1 });
+  });
+
+  it("a queue wake whose terminal send throws after the input route was called is completed as uncertain, not as not delivered (M1)", async () => {
+    db = createFullTestDb();
+    const rigRepo = new RigRepository(db);
+    const registry = new SessionRegistry(db);
+    const node = rigRepo.addNode(rigRepo.createRig("my-rig").id, "dev.impl", { role: "worker", runtime: "synth" });
+    const session = registry.registerSession(node.id, "dev-impl@my-rig");
+    registry.updateStatus(session.id, "running");
+    registry.updateBinding(node.id, { tmuxSession: "dev-impl@my-rig" });
+    // The send fails partway (not a timeout): the queue route folds it into `failed:`, but input may have been written.
+    const transport = { send: vi.fn(async () => { throw new Error("pane write broke"); }) };
+    const queue = new QueueRepository(db, new EventBus(db), { transport: transport as never, validateRig: () => true });
+    queue.attachWakeGate(gateFor(() => ({ nodeId: node.id, generation: null, sessionName: "dev-impl@my-rig" })));
+    const item = await queue.create({ sourceSession: "sender@my-rig", destinationSession: "dev-impl@my-rig", body: "task", nudge: false });
+    await queue.maybeNudge(item.qitemId, item.destinationSession, true, item.sourceSession);
+    expect(transport.send).toHaveBeenCalledTimes(1);
+    expect(queue.getById(item.qitemId)!.lastNudgeResult).toBe("failed:pane write broke");
+    expect(db.prepare("SELECT fact, reporter, completed_at IS NOT NULL AS done FROM wake_attempts").get())
       .toEqual({ fact: "failed-effect-unknown", reporter: "openrig-observed", done: 1 });
   });
 
   it("the bridge's settlement finds the deposit through an outbox index, not a scan", () => {
     db = cloneAllMigrationsTestDb();
     const plan = db.prepare(
-      `EXPLAIN QUERY PLAN UPDATE wake_attempts SET fact = ? WHERE outbox_id = ? AND fact = 'queued-not-started'
-         AND route = 'hook-bridge' AND decided_at <= ?`,
-    ).all("not-delivered", "o-1", at(0).toISOString()) as Array<{ detail: string }>;
+      `EXPLAIN QUERY PLAN SELECT attempt_id, decided_at FROM wake_attempts WHERE outbox_id = ? AND fact = 'queued-not-started'
+         AND route = 'hook-bridge'`,
+    ).all("o-1") as Array<{ detail: string }>;
     expect(plan.map((row) => row.detail).join(" ")).toContain("idx_wake_attempts_outbox");
   });
 
@@ -87,6 +107,191 @@ describe("wake records: inline review controls", () => {
     await eventTurn();
     expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(deposit)).toEqual({ fact: "not-delivered" });
     expect(decideWake(request, reader).verdict).toMatchObject({ verdict: "deliver", reason: "retry-after-not-delivered" });
+  });
+
+  it("a bridge end already written before the deposit's receipt exists still settles it (M4)", async () => {
+    db = cloneAllMigrationsTestDb();
+    let clock = 0;
+    const attempts = new WakeAttemptsStore(db, { deferWrites: true });
+    const gate = gateFor(() => seat("g1"), attempts, () => at(clock));
+    const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+    const request: WakeRequest = { seat: seat("g1"), decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1", now: at(9) };
+    const deposit = gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" }).attemptId;
+    clock = 1;
+    gate.bridgeEnded({ outboxId: "o-1", kind: "not-delivered" });
+    await eventTurn(); // the end is written before the send's receipt arrives
+    clock = 2;
+    gate.complete(deposit, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    expect(decideWake(request, reader).verdict).toMatchObject({ verdict: "deliver", reason: "retry-after-not-delivered" });
+    await eventTurn();
+    expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(deposit)).toEqual({ fact: "not-delivered" });
+  });
+
+  it("an entry reopened after its end and deposited again reads its own later end, not the earlier one (F1)", async () => {
+    // The second decision lands after the first end at a later millisecond, and in the same millisecond (R1-C-F1).
+    for (const [deferWrites, secondAt] of [[false, 6], [true, 6], [false, 5], [true, 5]] as const) {
+      db = cloneAllMigrationsTestDb();
+      let clock = 0;
+      const attempts = new WakeAttemptsStore(db, { deferWrites });
+      const gate = gateFor(() => seat("g1"), attempts, () => at(clock));
+      const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+      const first = gate.consider(ask).attemptId;
+      gate.complete(first, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      // The typed fallback ends the entry retained, and the held entry is then reopened and deposited again.
+      clock = 5;
+      gate.bridgeEnded({ outboxId: "o-1", kind: "typed" });
+      await eventTurn();
+      clock = secondAt;
+      const second = gate.consider({ ...ask, explicit: true }).attemptId;
+      gate.complete(second, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+      expect(attempts.latest(decideWake({ seat: seat("g1"), ...ask, now: at(7) }, reader).attemptKey)?.fact).toBe("queued-not-started");
+      clock = 8;
+      gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+      await eventTurn();
+      expect(db.prepare("SELECT fact FROM wake_attempts ORDER BY rowid").all(), `deferWrites=${deferWrites} secondAt=${secondAt}`)
+        .toEqual([{ fact: "unknown" }, { fact: "accepted" }]);
+      db.close();
+    }
+  });
+
+  it("a reopened deposit keeps its place after 10,000 later decisions, so its own end still settles it (R2-C-F1)", async () => {
+    db = cloneAllMigrationsTestDb();
+    let clock = 0;
+    const attempts = new WakeAttemptsStore(db, { deferWrites: true });
+    const gate = gateFor(() => seat("g1"), attempts, () => at(clock));
+    const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+    const first = gate.consider(ask).attemptId;
+    gate.complete(first, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    clock = 5;
+    gate.bridgeEnded({ outboxId: "o-1", kind: "typed" });
+    const second = gate.consider({ ...ask, explicit: true }).attemptId;
+    gate.complete(second, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    await eventTurn();
+    // Unrelated decisions, written as they go: more than the store keeps decision places for.
+    for (let i = 0; i < 10_001; i++) {
+      gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: `filler-${i}`, evidenceKey: "e" });
+      if (i % 1000 === 999) await eventTurn();
+    }
+    await eventTurn();
+    const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+    expect(attempts.latest(decideWake({ seat: seat("g1"), ...ask, now: at(7) }, reader).attemptKey)?.fact).toBe("queued-not-started");
+    clock = 8;
+    gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+    await eventTurn();
+    expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id IN (?, ?) ORDER BY rowid").all(first, second))
+      .toEqual([{ fact: "unknown" }, { fact: "accepted" }]);
+  }, 60_000);
+
+  it("a completed send lets its decision's place go, even when its receipt lands after the decision was written", async () => {
+    db = cloneAllMigrationsTestDb();
+    const attempts = new WakeAttemptsStore(db, { deferWrites: true });
+    const gate = gateFor(() => seat("g1"), attempts, () => at(1));
+    const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+    const waiting = gate.consider(ask).attemptId;
+    await eventTurn();
+    // 10,001 other sends, each decision written before its own (terminal) receipt lands, a thousand at a time.
+    for (let batch = 0; batch < 11; batch++) {
+      const ids = Array.from({ length: batch === 10 ? 1 : 1000 }, (_, i) =>
+        gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: `other-${batch}-${i}`, evidenceKey: "e" }).attemptId);
+      await eventTurn();
+      for (const id of ids) gate.complete(id, { fact: "accepted", reporter: "openrig-observed", route: "terminal" });
+      await eventTurn();
+    }
+    gate.complete(waiting, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+    await eventTurn();
+    expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(waiting)).toEqual({ fact: "accepted" });
+  }, 120_000);
+
+  it("a deposit whose decision's place expired before its receipt reads unknown, never an end by guess (R3-C-F1)", async () => {
+    for (const deferWrites of [false, true]) {
+      db = cloneAllMigrationsTestDb();
+      const attempts = new WakeAttemptsStore(db, { deferWrites });
+      const gate = gateFor(() => seat("g1"), attempts, () => at(1));
+      const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+      const attempt = gate.consider(ask).attemptId;
+      await eventTurn();
+      for (let i = 0; i < 10_001; i++) {
+        gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: `filler-${i}`, evidenceKey: "e" });
+        if (i % 1000 === 999) await eventTurn();
+      }
+      await eventTurn();
+      // The bridge's end arrives before the send's own deposit receipt.
+      gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+      await eventTurn();
+      gate.complete(attempt, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+      expect(attempts.latest(decideWake({ seat: seat("g1"), ...ask, now: at(2) }, reader).attemptKey)?.fact, `deferWrites=${deferWrites}`).toBe("unknown");
+      await eventTurn();
+      expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(attempt), `deferWrites=${deferWrites}`).toEqual({ fact: "unknown" });
+      db.close();
+    }
+  }, 120_000);
+
+  it("an unplaced deposit stays unknown when its entry is begun again and a later deposit's end arrives (R4-C-F1)", async () => {
+    for (const deferWrites of [false, true]) {
+      db = cloneAllMigrationsTestDb();
+      const attempts = new WakeAttemptsStore(db, { deferWrites });
+      const gate = gateFor(() => seat("g1"), attempts, () => at(1));
+      const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+      const deposit = (id: string | null) => gate.complete(id, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      const unplaced = gate.consider(ask).attemptId;
+      await eventTurn();
+      for (let i = 0; i < 10_001; i++) {
+        gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: `filler-${i}`, evidenceKey: "e" });
+        if (i % 1000 === 999) await eventTurn();
+      }
+      await eventTurn();
+      deposit(unplaced);
+      // Eight more deposits of the same entry before the next flush: the ninth waiting deposit begins the entry again.
+      for (let i = 0; i < 8; i++) deposit(gate.consider({ ...ask, subject: `q-${i + 2}` }).attemptId);
+      gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+      await eventTurn();
+      expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(unplaced), `deferWrites=${deferWrites}`).toEqual({ fact: "unknown" });
+      db.close();
+    }
+  }, 120_000);
+
+  it("an entry forgotten whole after 10,000 other entries leaves its reopened deposit for its own end, never the earlier one (R2-C-F1)", async () => {
+    db = cloneAllMigrationsTestDb();
+    let clock = 0;
+    const attempts = new WakeAttemptsStore(db, { deferWrites: true });
+    const gate = gateFor(() => seat("g1"), attempts, () => at(clock));
+    const ask = { sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" } as const;
+    const first = gate.consider(ask).attemptId;
+    gate.complete(first, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    clock = 5;
+    gate.bridgeEnded({ outboxId: "o-1", kind: "typed" });
+    const second = gate.consider({ ...ask, explicit: true }).attemptId;
+    gate.complete(second, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+    await eventTurn();
+    for (let i = 0; i < 10_001; i++) gate.bridgeEnded({ outboxId: `other-${i}`, kind: "not-delivered" });
+    await eventTurn();
+    const reader = wakeDecisionReader({ attempts, holds: new ProviderHoldsStore(db), drainHolds: () => false });
+    expect(attempts.latest(decideWake({ seat: seat("g1"), ...ask, now: at(7) }, reader).attemptKey)?.fact).toBe("queued-not-started");
+    clock = 8;
+    gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+    await eventTurn();
+    expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id IN (?, ?) ORDER BY rowid").all(first, second))
+      .toEqual([{ fact: "unknown" }, { fact: "accepted" }]);
+  }, 60_000);
+
+  it("a deposit and its own bridge end in the same millisecond settle, whichever receipt lands first (R1-C-F1)", async () => {
+    for (const [deferWrites, receiptFirst] of [[false, true], [true, true], [false, false], [true, false]] as const) {
+      db = cloneAllMigrationsTestDb();
+      const attempts = new WakeAttemptsStore(db, { deferWrites });
+      const gate = gateFor(() => seat("g1"), attempts, () => at(3));
+      const deposit = gate.consider({ sessionName: "seat-a@stub", decider: "queue", kind: "work-wake", subject: "q-1", evidenceKey: "intent:o-1" }).attemptId;
+      const receipt = () => gate.complete(deposit, { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge", outboxId: "o-1" });
+      if (receiptFirst) receipt();
+      gate.bridgeEnded({ outboxId: "o-1", kind: "handed-to-hook" });
+      if (!receiptFirst) receipt();
+      await eventTurn();
+      expect(db.prepare("SELECT fact FROM wake_attempts WHERE attempt_id = ?").get(deposit), `deferWrites=${deferWrites} receiptFirst=${receiptFirst}`)
+        .toEqual({ fact: "accepted" });
+      db.close();
+    }
   });
 
   it("a hold's first attribution starts that occupant's backoff from zero, not from the unattributed checks", () => {
@@ -187,7 +392,7 @@ describe("wake records: the later review's controls", () => {
     activity: { runtime: "claude-code", generation: "g1", ...activity } as AgentActivity } as RigEvent);
   const limitAt = (s: number) => report({ state: "idle", reason: "usage_limit", rawEvent: "StopFailure", rawSubtype: "rate_limit",
     resetsAt: at(3600).toISOString(), eventAt: at(s).toISOString(), sampledAt: at(s).toISOString() });
-  const turnAt = (s: number) => report({ state: "running", rawEvent: "UserPromptSubmit", eventAt: at(s).toISOString(), sampledAt: at(s).toISOString() });
+  const turnAt = (s: number) => report({ state: "running", rawEvent: "PreToolUse", eventAt: at(s).toISOString(), sampledAt: at(s).toISOString() });
 
   it("a provider report never waits for a database writer held elsewhere, and is read into its hold once the writer is free", async () => {
     const other = fileDb(400);
@@ -286,7 +491,7 @@ describe("wake records: the later review's controls", () => {
     const ended = await upgraded();
     await ended.post("StopFailure", "rate_limit", { resetsAt: ended.reset });
     ended.clock.now += 1000;
-    await ended.post("UserPromptSubmit", null);
+    await ended.post("PreToolUse", null); // a turn that went on (a prompt alone ends nothing, S5)
     ended.startup();
     expect(ended.holds.open(ended.current())).toEqual([]);
 

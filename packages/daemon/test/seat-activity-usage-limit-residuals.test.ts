@@ -280,7 +280,7 @@ describe("a seat at its usage limit, across a daemon restart and on Codex", () =
       const f = fixture(); const c = codex(f);
       c.observe(f.banner);
       f.clock.now += 1_000;
-      c.hook("UserPromptSubmit"); // a newer turn: the recorded episode is over
+      c.hook("Stop"); // a newer finished turn: the recorded episode is over (a prompt alone ends nothing, S5)
       f.clock.now += 1_000;
       const again = f.clock.now;
       c.observe(f.banner); // the same reset text, with no banner-free capture between

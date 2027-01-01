@@ -524,11 +524,12 @@ function parsePsControls(opts: PsCliOptions): ParsedPsControls | { error: string
     parsedFilter = result;
   }
 
-  // PL-012: context usage is sampled per node, not on the rig summary.
+  // Context usage and agent activity are per-node signals. Remote --active is forwarded.
   // Preserve the rig-tier output contract, but make the unsupported scope
   // visible instead of silently implying that the filter was applied.
   const nodeOnlyFilterNotice = parsedFilter &&
-    (parsedFilter.key === "contextUsage.percent" || parsedFilter.key === "contextUsage.state") &&
+    (parsedFilter.key === "contextUsage.percent" || parsedFilter.key === "contextUsage.state" ||
+      (parsedFilter.key === "agentActivity.state" && !opts.active)) &&
     !opts.nodes
     ? `Notice: --filter ${parsedFilter.key} is node-level and was not applied at the rig tier; use --nodes to apply it.`
     : undefined;
