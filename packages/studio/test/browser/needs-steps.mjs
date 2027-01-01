@@ -158,6 +158,22 @@ window.harness.run = async () => {
   layerRefuseOnce = null;
 
   scene();
+  // 3c. Two Undos out for one save (a fresh draw shows Undo enabled again, as keepHere's new root does: here the button's own disabled is
+  // cleared): one comes back refused, the other succeeds. The card is back and its saved line is gone, never a stale "Saved for later".
+  data.items = [card("qitem-uz-a", 1), card("qitem-uz-b", 2)];
+  await open({ layer: "current", stream: "all", open: "" }); await wait(600);
+  host().querySelector('[data-layer="later"][data-id="qitem-uz-a"]')?.click(); await wait(1200);
+  layerDelays.push(1500); layerRefuseOnce = { status: 503, why: "Core is busy; try again in a moment.", forId: "qitem-uz-a" };
+  const undoUz = /** @type {HTMLButtonElement | null} */ (host().querySelector('[data-unlater="qitem-uz-a"]'));
+  undoUz?.click(); await wait(200);
+  const undoUz2 = /** @type {HTMLButtonElement | null} */ (host().querySelector('[data-unlater="qitem-uz-a"]'));
+  if (undoUz2) undoUz2.disabled = false;
+  undoUz2?.click(); await wait(2600);
+  const lineUz = host().querySelector("[data-saved-line]");
+  check("two Undos for one save, one refused and one done: the saved line goes", !lineUz || !/qitem-uz-a|Card qitem-uz-a/.test(lineUz.textContent ?? ""), lineUz?.textContent ?? "no line");
+  layerRefuseOnce = null;
+
+  scene();
   // 4. Grouped by workstream: drawn A1, A2 | B1 (newest first is A1, B1, A2).
   data.workstreams = [{ id: "wa", name: "Alpha" }, { id: "wb", name: "Beta" }];
   data.items = [card("qitem-g-a1", 1, { workstream: "wa" }), card("qitem-g-b1", 2, { workstream: "wb" }), card("qitem-g-a2", 3, { workstream: "wa" })];
@@ -178,6 +194,27 @@ window.harness.run = async () => {
   let nextA2 = lineA2?.nextElementSibling; while (nextA2 && !nextA2.matches?.("h3") && !nextA2.querySelector?.(".hd[data-open]")) nextA2 = nextA2.nextElementSibling;
   check("grouped: the last card of its group answered, its line stays in that group, before the next group's heading",
     !!lineA2 && !!nextA2?.matches?.("h3") && /Beta/.test(nextA2?.textContent ?? ""), `${!!lineA2}; next ${nextA2?.tagName} ${nextA2?.textContent?.trim().slice(0, 20)}; drawn ${[...host().querySelectorAll(".hd[data-open], [data-line-for], h3")].map((e) => e.getAttribute("data-open") ?? e.getAttribute("data-line-for") ?? `[${e.textContent?.trim().slice(0, 12)}]`).join(",")}`);
+  // 4c. The answer empties its group (Alpha [A1], Beta [B1], Gamma [G1]; A1 answered): the line is drawn above Beta's heading, never under it.
+  scene();
+  data.workstreams = [{ id: "wa", name: "Alpha" }, { id: "wb", name: "Beta" }, { id: "wc", name: "Gamma" }];
+  data.items = [card("qitem-g3-a1", 1, { workstream: "wa" }), card("qitem-g3-b1", 2, { workstream: "wb" }), card("qitem-g3-c1", 3, { workstream: "wc" })];
+  await open({ layer: "current", stream: "all", open: "qitem-g3-a1" }); await wait(800);
+  await byClick("qitem-g3-a1", "b", 150); await wait(1500);
+  const lineG3 = host().querySelector('[data-line-for="qitem-g3-a1"]');
+  let nextG3 = lineG3?.nextElementSibling; while (nextG3 && !nextG3.matches?.("h3") && !nextG3.querySelector?.(".hd[data-open]")) nextG3 = nextG3.nextElementSibling;
+  check("grouped: an answer that empties its group draws its line above the next group's heading, never under it",
+    !!lineG3 && !!nextG3?.matches?.("h3") && /Beta/.test(nextG3?.textContent ?? ""), `${!!lineG3}; next ${nextG3?.tagName} ${nextG3?.textContent?.trim().slice(0, 20)}; drawn ${[...host().querySelectorAll(".hd[data-open], [data-line-for], h3")].map((e) => e.getAttribute("data-open") ?? e.getAttribute("data-line-for") ?? `[${e.textContent?.trim().slice(0, 12)}]`).join(",")}`);
+  // 4d. Two workstreams with one name (Same [A1, A2], Same [B1], Other [C1]; A2 answered): one line, in A2's own group, above the other
+  // "Same" heading (groups are told apart by id, never by their words).
+  scene();
+  data.workstreams = [{ id: "wa", name: "Same" }, { id: "wb", name: "Same" }, { id: "wc", name: "Other" }];
+  data.items = [card("qitem-g4-a1", 1, { workstream: "wa" }), card("qitem-g4-b1", 2, { workstream: "wb" }), card("qitem-g4-c1", 3, { workstream: "wc" }), card("qitem-g4-a2", 4, { workstream: "wa" })];
+  await open({ layer: "current", stream: "all", open: "qitem-g4-a2" }); await wait(800);
+  await byClick("qitem-g4-a2", "b", 150); await wait(1500);
+  const linesG4 = host().querySelectorAll('[data-line-for="qitem-g4-a2"]');
+  let nextG4 = linesG4[0]?.nextElementSibling; while (nextG4 && !nextG4.matches?.("h3") && !nextG4.querySelector?.(".hd[data-open]")) nextG4 = nextG4.nextElementSibling;
+  check("grouped: two workstreams with one name: an answered card's line is drawn once, in its own group", linesG4.length === 1 && !!nextG4?.matches?.("h3"),
+    `${linesG4.length} lines; drawn ${[...host().querySelectorAll(".hd[data-open], [data-line-for], h3")].map((e) => e.getAttribute("data-open") ?? e.getAttribute("data-line-for") ?? `[${e.textContent?.trim().slice(0, 12)}]`).join(",")}`);
   data.workstreams = [];
 
   scene();
