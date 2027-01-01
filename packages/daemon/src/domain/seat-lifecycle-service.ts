@@ -76,6 +76,7 @@ import {
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
 import { seatLaunchAdditionsReport } from "./seat-launch-additions.js";
+import { claudeSideloadEnabled } from "./claude-core-plugin-env.js";
 import { seatSkillPaths } from "./seat-skill-storage.js";
 import { neverStarted, recordStopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
@@ -553,7 +554,7 @@ export class SeatLifecycleService {
     }
   }
 
-  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown;
+  setTerminalPolicy(input: { seatRef: string; preset: unknown; helpers?: unknown; exceptions?: unknown; ownTeamOnly?: unknown;
     reason: string; actor: string; rigDefault?: boolean }) {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -576,7 +577,7 @@ export class SeatLifecycleService {
       if (persisted) this.eventBus.notifySubscribers(persisted);
       return { ok: true as const, seat, config,
         effect: input.rigDefault ? "Saved for newly added seats in this rig only; existing seats are unchanged."
-          : "Saved for managed compaction and future saved model/effort changes. No input, relaunch, native permission or interruption-level change.",
+          : "Saved for managed compaction, future saved model/effort changes and this caller's team start/stop scope. No input, relaunch, native permission or interruption-level change.",
         account: store.account(seat.nodeId, resolved.entry.runtime ?? null) };
     } catch (error) {
       return { ok: false as const, code: "terminal_policy_unavailable" as const, message: (error as Error).message };
@@ -2081,6 +2082,9 @@ export class SeatLifecycleService {
     const claudePin = node.runtime === "claude-code" ? readNodeStartupSnapshot(this.db, node.id)?.guidanceFile : undefined;
     const result = await this.startupOrchestrator.startNode({
       rigId: seat.rigId, nodeId: node.id, sessionId: session.id,
+      // #3245: the continuation delivers to the launch's running Claude, so it keeps the setting that launch read (an event
+      // from before it was recorded has none; it's read here then).
+      claudeSideload: pending.claudeSideload ?? claudeSideloadEnabled(),
       binding: { ...currentBinding, model: node.model ?? undefined, effort: resolveSeatEffort(node).effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codexConfigProfile ?? undefined,
         ...(claudePin ? { guidanceFile: claudePin, claudeManagedBlockFile: nodePath.basename(claudePin) as ClaudeManagedBlockFile } : {}),
         // #875: the launch already carried this seat's guidance as developer instructions; keep that, and write no AGENTS.md.
@@ -2742,6 +2746,7 @@ export class SeatLifecycleService {
       rigId: seat.rigId,
       nodeId: node.id,
       sessionId: launch.session.id,
+      claudeSideload: launch.claudeSideload,
       binding: {
         ...launch.binding,
         cwd: node.cwd ?? ".",

@@ -287,10 +287,19 @@ function refreshNeedsAlertsSwitch() {
     if (!note) label?.after(p);
   } else note?.remove();
 }
+let stripShell = null, stripMarkup = null;
 function drawStrip() {
   const cur = parse().place.id, sh = shell();
+  const html = toolsHtml(shownPlaces(), cur, S.badges, icon);
+  // The same strip isn't drawn again, but the title and the icon still take its value (the page's own title may have changed).
+  if (stripShell === sh && stripMarkup === html) { title.apply(S.badges.needs); return; }
+  // A count can change while a keyboard reader is on an icon: keep focus on the same place, as drawHeader does.
+  const active = document.activeElement;
+  const focused = active?.parentNode === sh && active.getAttribute("slot") === "tools" ? active.dataset.place : null;
   for (const el of [...sh.querySelectorAll(':scope > [slot="tools"]')]) el.remove();
-  sh.querySelector(":scope > [slot=sidebar]")?.insertAdjacentHTML("beforebegin", toolsHtml(shownPlaces(), cur, S.badges, icon));
+  sh.querySelector(":scope > [slot=sidebar]")?.insertAdjacentHTML("beforebegin", html);
+  stripShell = sh; stripMarkup = html;
+  if (focused) sh.querySelector(`:scope > [slot=tools][data-place="${focused}"]`)?.focus({ preventScroll: true });
   title.apply(S.badges.needs);   // the title and the icon take the same value the strip just drew, whatever wrote it
 }
 // The title's Needs-you prefix (title.mjs): one more reader of the same badge read the strip uses, woken by the live stream's queue
