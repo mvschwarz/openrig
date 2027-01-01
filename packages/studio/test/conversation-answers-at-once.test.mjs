@@ -46,7 +46,7 @@ test("a conversation that can't be read still shows a message sent meanwhile, th
 
 test("a refused message is kept across a reload, Not sent with its reason; never while its Retry is on its way", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /echoes\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed"\)/, "kept: unconfirmed and refused");
+  assert.match(src, /\)\)\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed"\)/, "kept: unconfirmed and refused");
   // A refused one keeps its phase and reason; a held one its id, code and line; a queue request its kind, id and line in every phase.
   const keep = src.slice(src.indexOf("const keepEchoes = "), src.indexOf('drafts.set("unconfirmed:" + key'));
   assert.ok(keep.includes("phase === \"failed\" ? { text, at, before, phase, why: why ?? \"\", about: ab ?? null, ...(heldId ? { heldId, line: line ?? \"\" } : {}), ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(noWake ? { noWake: true, wid, line: line ?? \"\" } : {}), ...q }"), "a refused one: its reason, a held id, and a sleeping agent's queue request");

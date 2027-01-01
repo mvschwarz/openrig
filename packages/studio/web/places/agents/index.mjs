@@ -19,7 +19,7 @@ import { DRAFT_CODES } from "./machine-seat.mjs";   // the input-busy and input-
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
-import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrOpenBody, quitAgents } from "./agent-page.mjs";
+import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrOpenBody, quitAgents, nowLine } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
@@ -700,7 +700,9 @@ const restoredEchoes = (saved) => {
   for (const echo of echoes) if (echo.phase === "queueUnknown" || (echo.phase === "failed" && echo.heldId)) retireEcho(echoes, echo);
   return echoes;
 };
-const keepEchoes = (drafts, key, echoes) => { const u = retainedEchoes(echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed"))
+// A queue request on its way (filing) is kept as one that may be filed (unconfirmed, with its id), so a reload before its answer never offers
+// to file it again; its hand-off retires it, as any filed request's does (CodeRabbit on #5747).
+const keepEchoes = (drafts, key, echoes) => { const u = retainedEchoes(echoes.map((e) => (e.filing === true && e.queue === true ? { ...e, phase: "unconfirmed", durable: true, noWake: false } : e)).filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed"))
     .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, noNativeCopy, about: ab, noWake, wid, queue, queuedAt }) => { const q = queue === true && typeof wid === "string"
       ? { queue: true, wid, line: line ?? "", ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(Number.isFinite(queuedAt) ? { queuedAt } : {}) } : {};
       return phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}), ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(noWake ? { noWake: true, wid, line: line ?? "" } : {}), ...q }
@@ -1799,6 +1801,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (a.about?.sleep || a.state === "starting") {
       const once = () => { if (signal.aborted || a.about?.sleep || a.state === "starting") return; document.removeEventListener("agent-state", once); readSessions(); };
       document.addEventListener("agent-state", once, { signal });
+      // With no agent page around it (the app drawer), nothing else follows the agent: Core's live read is followed here, painting nothing,
+      // so its wake is heard (CodeRabbit on #5747). It stops once the sessions are read.
+      if (opts.followState) { const until = new AbortController(); signal.addEventListener("abort", () => until.abort(), { once: true });
+        nowLine(document.createElement("span"), a, ctx, until.signal, () => { if (a.about?.sleep || a.state === "starting") return; until.abort(); document.dispatchEvent(new CustomEvent("agent-state")); }, { paint: () => {} }); }
       return;
     }
     const s = await Promise.resolve(api.sessions({ signal, fresh: true })).catch(() => null);
@@ -2228,10 +2234,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const fileQueue = (/** @type {any} */ w) => {
     if (!api.wakeRequest || w.busy || typeof w.wid !== "string") return;
     // Filed as a queue request, it's never also a chat copy: a later identical message counts only its own (CodeRabbit on #5747).
-    w.busy = true; w.queue = true; retireEcho(state.echoes, w);
+    w.busy = true; w.queue = true; w.filing = true; retireEcho(state.echoes, w); keepUnconfirmed();
     (async () => {
       const r = await Promise.resolve(api.wakeRequest((w.line ?? "") + w.text, w.wid)).catch(() => null);
-      w.busy = false;
+      w.busy = false; delete w.filing;
       // Filed: the words stay, in its queue, until the agent picks it up. No answer (or a 5xx): maybe filed, kept, still a queue request.
       if (r?.ok === true) { w.phase = "queued"; delete w.noWake; w.durable = true; w.queuedAt = Date.now(); state.status = HELD_WORDS.queued(a.name); }
       else if (r?.unknown || r?.ok === false && (r.status === 0 || r.status >= 500)) { w.phase = "unconfirmed"; delete w.noWake; w.durable = true; w.queuedAt = Date.now(); state.status = ""; }
