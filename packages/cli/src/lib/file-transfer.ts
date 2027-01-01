@@ -329,7 +329,7 @@ export function buildRsyncArgv(plan: CopyPlan): string[] {
   if (plan.dryRun) argv.push("--dry-run");
   const remote = plan.src.kind === "remote" ? plan.src : plan.dst.kind === "remote" ? plan.dst : null;
   if (remote) {
-    const sshParts = ["ssh", "-o", "ConnectTimeout=10"];
+    const sshParts = ["ssh", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"];
     if (remote.host!.user) sshParts.push("-l", remote.host!.user);
     argv.push("-e", sshParts.join(" "));
   }

@@ -119,7 +119,7 @@ function ownershipWarning(file: string, before: SftpAttrs, after: SftpAttrs): st
 export function buildSftpArgv(plan: CopyPlan): string[] {
   const remote = plan.src.kind === "remote" ? plan.src : plan.dst;
   if (!remote.host) throw new Error("SFTP requires one remote endpoint");
-  return ["-o", "ConnectTimeout=10", ...(remote.host.user ? ["-l", remote.host.user] : []), "-s", "--", remote.host.target, "sftp"];
+  return ["-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes", ...(remote.host.user ? ["-l", remote.host.user] : []), "-s", "--", remote.host.target, "sftp"];
 }
 
 /** Native OpenSSH subsystem transport. Never invokes a local or remote shell. */

@@ -1,5 +1,21 @@
 import { expect, it } from "vitest";
 import { buildRsyncArgv, checkRemoteSftpPath, planFileCopy } from "../src/lib/file-transfer.js";
+import { buildSftpArgv } from "../src/lib/native-sftp-copy.js";
+
+it("requires SSH host key verification in both SFTP and rsync argv builders", () => {
+  const sftpArgv = buildSftpArgv({
+    src: { kind: "local", path: "/tmp/a" },
+    dst: { kind: "remote", path: "/srv/b", host: { id: "owned", target: "owned-host", user: "openrig", transport: "ssh" } },
+    dryRun: false,
+  } as never);
+  expect(sftpArgv).toContain("StrictHostKeyChecking=yes");
+  const rsyncArgv = buildRsyncArgv({
+    src: { kind: "local", path: "/tmp/a" },
+    dst: { kind: "remote", path: "/srv/b", host: { id: "owned", target: "owned-host", user: "openrig", transport: "ssh" } },
+    dryRun: false,
+  } as never);
+  expect(rsyncArgv.join(" ")).toContain("StrictHostKeyChecking=yes");
+});
 
 it.each(["/C:/Users/acceptance/space 中文/file.txt", "/srv/space 中文/report.txt", "/srv/literal;$()'[]*.txt"])("retains binary SFTP path bytes: %s", raw => {
   expect(checkRemoteSftpPath(raw, "owned")).toEqual({ ok: true, normalizedPath: raw });

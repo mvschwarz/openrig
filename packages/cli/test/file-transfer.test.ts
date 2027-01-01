@@ -391,7 +391,7 @@ describe("buildRsyncArgv — closed-builder properties (every permutation)", () 
   it("the -e ssh command is built ONLY from registry fields; local-local plans carry no -e at all", () => {
     const withRemote = buildRsyncArgv({ src: local("/tmp/a"), dst: remote("/srv/b"), dryRun: false });
     const e = withRemote[withRemote.indexOf("-e") + 1]!;
-    expect(e).toBe("ssh -o ConnectTimeout=10 -l openrig");
+    expect(e).toBe("ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -l openrig");
     const localOnly = buildRsyncArgv({ src: local("/tmp/a"), dst: local("/tmp/b"), dryRun: false });
     expect(localOnly.includes("-e")).toBe(false);
   });
