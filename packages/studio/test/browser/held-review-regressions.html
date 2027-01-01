@@ -40,6 +40,10 @@ function world() {
       row?.querySelector(request ? "[data-request-held],[data-resend]" : "[data-cancel-held]")?.click();
       await until(() => !host.querySelector("[data-held] button[disabled]")); await tick();
     },
+    async retry() {
+      host.querySelector("[data-failed] [data-resend]")?.click();
+      await until(() => !host.querySelector("[data-failed] button[disabled]")); await tick();
+    },
     close() { ctrl?.abort(); host.replaceChildren(); },
   };
   return w;
@@ -173,9 +177,9 @@ window.harness = { async run() {
       check(`${label}: the conversion keeps its recovery control`, unknown ? !!w.host.querySelector("[data-queue-unknown]") : !!w.host.querySelector("[data-failed] [data-resend]"), w.host.textContent);
       if (!unknown) {
         await w.send("retired duplicate");
-        w.H.answer = { ok: false, status: 502, retired: true }; await w.act(0, true);
+        w.H.answer = { ok: false, status: 502, retired: true }; await w.retry();
         check(`${label}: refused Retry does not subtract another expected copy`, w.saved().find((e) => e.phase === "held")?.before === 1);
-        w.H.answer = { ok: true }; await w.act(0, true);
+        w.H.answer = { ok: true }; await w.retry();
         check(`${label}: successful Retry leaves an older native copy unmatched`, w.held().length === 1 && w.saved().find((e) => e.phase === "held")?.before === 1);
         w.H.messages.push({ from: "me", by: "you", text: "retired duplicate", at: new Date().toISOString() }); await w.open();
         check(`${label}: the next new copy clears the remaining send`, w.held().length === 0);
