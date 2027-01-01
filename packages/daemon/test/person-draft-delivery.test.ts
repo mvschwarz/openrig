@@ -437,6 +437,52 @@ describe("a person's draft at a seat with typing protection off (transport.draft
     expect(f.submissions).toEqual(["earlier work note"]);
   });
 
+  // Review R1-F1: the check for a person's typing reads the box in the Enter's last step. A Claude seat whose native
+  // conversation changes while that read is pending (an in-place /clear, say: the same pane and occupant, a new resume
+  // token) takes no Enter, whatever the read then shows, and the result says the recipient changed. Red before: the move
+  // of that check into the Enter's last step dropped this recheck, and the Enter went to the new conversation.
+  const enterCheckRead = (f: ReturnType<typeof fixture>, onRead: (screen: string | null) => string | null) => {
+    const capture = vi.mocked(f.tmux.capturePaneContent);
+    const real = capture.getMockImplementation()!;
+    const pastes = f.pasted().length;
+    let read = false;
+    capture.mockImplementation(async (name: string, lines?: number, o?: { escapeSequences?: boolean }) => {
+      const screen = await real(name, lines, o);
+      // The Enter check's own read: the first plain 30-line read after this send's paste.
+      if (read || f.pasted().length === pastes || o?.escapeSequences || lines !== 30) return screen;
+      read = true;
+      return onRead(screen);
+    });
+    return () => read;
+  };
+  it.each(["own", "empty", "unreadable"] as const)("a Claude conversation change during the Enter's box read takes no Enter (the read shows %s)", async shows => {
+    const f = fixture();
+    await f.delivered();
+    // A person's terminal attached and active, so the check before the Enter reads the box.
+    f.clientActiveAt(f.now());
+    const readDone = enterCheckRead(f, screen => {
+      f.db.prepare("UPDATE sessions SET resume_token = ? WHERE id = 'sa'").run("conversation-after-clear");
+      return shows === "own" ? screen : shows === "empty" ? f.seat.history + frame("").screen : null;
+    });
+    const result = await f.send("review the queue item");
+    expect(readDone()).toBe(true);
+    expect(result).toMatchObject({ ok: false, sent: true, reason: "target_runtime_conflict" });
+    expect(result.error).toContain("Enter was not sent");
+    expect(f.seat.body).toBe("review the queue item");
+    expect(f.submissions).toEqual(["earlier work note"]);
+  });
+
+  it("with the Claude conversation unchanged during that read, the message goes as before", async () => {
+    const f = fixture();
+    await f.delivered();
+    f.clientActiveAt(f.now());
+    const readDone = enterCheckRead(f, screen => screen);
+    const result = await f.send("review the queue item");
+    expect(readDone()).toBe(true);
+    expect(result).toMatchObject({ ok: true });
+    expect(f.submissions).toEqual(["earlier work note", "review the queue item"]);
+  });
+
   // `rig send --wait-for-idle`: on a seat whose last hook reports idle, the wait ends at once whatever the box holds, so it
   // never protected a draft by itself. Red before: the message joined the draft. Now the draft is kept, as for a plain send.
   it("--wait-for-idle on the named draft case: the wait ends at once on an idle seat, and the draft is kept", async () => {

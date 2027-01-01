@@ -355,6 +355,8 @@ export class DraftAwareDelivery {
         ? "Held, not delivered: this message can't be typed as it is (the error says why). Send it again changed; this one won't be typed later."
         : draftHeld && personHold && result.reason === DRAFT_HELD_BEHIND_EARLIER
         ? "Held, not delivered yet: an earlier message of yours is held for a person's draft at this seat. This one is typed right after it once that draft has ended and the input is clear; nothing else is replayed."
+        : draftHeld && personHold && result.personDraftHold
+        ? "Held, not delivered yet: this seat's input box hasn't read empty since a person's draft there held this message, so nothing was typed into it. It's typed once the input is clear, after any earlier held message; nothing else is replayed."
         : draftHeld && personHold
         ? "Held, not delivered yet: a person is writing a draft in this seat's input, so nothing was typed into it. This message is typed once the input is clear, after any earlier held message; nothing else is replayed."
         : draftHeld && result.reason === DRAFT_HELD_BEHIND_EARLIER

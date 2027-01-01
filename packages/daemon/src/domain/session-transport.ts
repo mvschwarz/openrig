@@ -1527,7 +1527,7 @@ type DraftAuthor = { author: "person"; draft: PersonDraft } | { author: "unknown
 
 /** What a retry of a person-draft hold says when the seat's input box still doesn't read empty. */
 function personDraftStillThereNotice(sessionName: string, hold: PersonDraftHold): string {
-  return `'${sessionName}' still has text in its input box, where a person was writing a draft when this message was held (${hold.since}). It's typed only once the box reads empty, so nothing was typed into it.`;
+  return `The input box of '${sessionName}' hasn't read empty since a person's draft there held this message (${hold.since}). It's typed only once the box reads empty, so nothing was typed into it.`;
 }
 
 /** What a send kept out of a person's draft says. */
@@ -5668,6 +5668,9 @@ export class SessionTransport {
         const seen = await personGuard.personInputSince(sessionName, pastedAt, { terminalClients: terminalAttached }).catch(() => null);
         if (!seen?.seen) return;
         const pane = await this.tmuxAdapter.capturePaneContent(readTarget, 30).catch(() => null);
+        // As after every read between this paste and its Enter: a Claude seat whose binding changed while the box was read
+        // (its native conversation, in the same pane and occupant, say) takes no Enter, and the result says so.
+        if (rechecksBinding && bindingChanged()) throw new DeliveryGuardError("recipient_binding_changed", "the recipient's binding changed");
         if (readInputBox(pane, boxRuntime!, text) === "other") personHeldBack({ via: seen.via, inputAt: seen.at, since: new Date(pastedAt).toISOString() });
       } : undefined;
       const personAtKey = personGuard ? () => {
