@@ -62,8 +62,12 @@ describe("rig fork", () => {
   let server: http.Server;
   let port: number;
   let capturedBody: Record<string, unknown> | null = null;
+  let forkPosts = 0;
 
+  // The check line depends on the shell's selected host: these tests pin "local" (the env wins over the person's own config).
+  const hostBefore = process.env.OPENRIG_HOST_SELECTED;
   beforeAll(async () => {
+    process.env.OPENRIG_HOST_SELECTED = "local";
     server = http.createServer((req, res) => {
       if (req.method === "GET" && req.url?.startsWith("/api/rigs/summary")) {
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -77,6 +81,13 @@ describe("rig fork", () => {
           if (parsed.member === "notoken") {
             res.writeHead(409, { "Content-Type": "application/json" });
             res.end(JSON.stringify(NO_TOKEN));
+          } else if (parsed.member === "slow" || parsed.member === "slower") {
+            // A slow fork: the daemon answers after the client's old 5 s default, as a real fork often does.
+            forkPosts++;
+            setTimeout(() => {
+              res.writeHead(201, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ...OK, result: { ...OK.result, node: { ...OK.result.node, logicalId: `dev.${parsed.member}` } } }));
+            }, parsed.member === "slow" ? 5_600 : 1_500);
           } else if (parsed.member === "dupe") {
             res.writeHead(409, { "Content-Type": "application/json" });
             res.end(JSON.stringify(CONFLICT));
@@ -97,7 +108,10 @@ describe("rig fork", () => {
     port = (server.address() as { port: number }).port;
   });
 
-  afterAll(() => { server.close(); });
+  afterAll(() => {
+    server.close();
+    if (hostBefore === undefined) delete process.env.OPENRIG_HOST_SELECTED; else process.env.OPENRIG_HOST_SELECTED = hostBefore;
+  });
 
   function runningDeps(): StatusDeps {
     return {
@@ -113,12 +127,58 @@ describe("rig fork", () => {
     };
   }
 
-  function makeCmd(): Command {
+  function makeCmd(timing?: { forkTimeoutMs?: number }): Command {
     const prog = new Command();
     prog.exitOverride();
-    prog.addCommand(forkCommand(runningDeps()));
+    prog.addCommand(forkCommand(runningDeps(), timing));
     return prog;
   }
+
+  it("a fork slower than the client's 5 s default is reported as it ended, not as a timeout", async () => {
+    forkPosts = 0;
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "fork", "dev-impl@src", "--rig", "dst-rig", "--pod", "dev", "--member", "slow"]);
+    });
+    expect(logs.join("\n")).not.toMatch(/timed out/);
+    expect(exitCode).toBeUndefined();
+    expect(logs.join("\n")).toContain("[OK] dev.slow");
+    expect(forkPosts).toBe(1);
+  }, 15_000);
+
+  it("with another host selected, the check names the per-command override, so it reads the daemon fork talked to", async () => {
+    const before = process.env.OPENRIG_HOST_SELECTED;
+    process.env.OPENRIG_HOST_SELECTED = "vm-1";
+    try {
+      for (const json of [false, true]) {
+        const { logs } = await captureLogs(async () => {
+          await makeCmd({ forkTimeoutMs: 300 }).parseAsync(["node", "rig", "fork", "dev-impl@src", "--rig", "dst-rig", "--pod", "dev", "--member", "slower", ...(json ? ["--json"] : [])]);
+        });
+        const where = "look for the new seat dev.slower in rig dst-rig with OPENRIG_HOST_SELECTED=local rig ps --nodes -A before you run rig fork again.";
+        if (json) expect(JSON.parse(logs.join("\n")).error.check).toContain(where);
+        else expect(logs.join("\n")).toContain(where);
+      }
+    } finally {
+      if (before === undefined) delete process.env.OPENRIG_HOST_SELECTED; else process.env.OPENRIG_HOST_SELECTED = before;
+    }
+    await new Promise((r) => setTimeout(r, 1_600));
+  }, 15_000);
+
+  it("past fork's own wait, it says the outcome is unknown and where the new seat would show, and never sends it again", async () => {
+    for (const json of [false, true]) {
+      forkPosts = 0;
+      const { logs, exitCode } = await captureLogs(async () => {
+        await makeCmd({ forkTimeoutMs: 300 }).parseAsync(["node", "rig", "fork", "dev-impl@src", "--rig", "dst-rig", "--pod", "dev", "--member", "slower", ...(json ? ["--json"] : [])]);
+      });
+      expect(exitCode).toBe(1);
+      const out = logs.join("\n");
+      expect(out).toContain("timed out after 300ms");
+      const where = "the fork may still finish after this command stops waiting; look for the new seat dev.slower in rig dst-rig with rig ps --nodes -A before you run rig fork again.";
+      if (json) expect(JSON.parse(out)).toMatchObject({ ok: false, error: { code: "daemon_timeout", outcome: "unknown", check: where } });
+      else { expect(out).toContain("outcome is UNKNOWN"); expect(out).toContain(`To check: ${where}`); }
+      await new Promise((r) => setTimeout(r, 1_600));
+      expect(forkPosts).toBe(1);
+    }
+  }, 15_000);
 
   it("the help's own first example works as written: its rig name resolves to the rig's id", async () => {
     const fork = forkCommand(runningDeps());

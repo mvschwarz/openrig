@@ -10,16 +10,17 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { ulid } from "ulid";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { AgentImageLibraryService } from "../src/domain/agent-images/agent-image-library-service.js";
+import { AgentImageError } from "../src/domain/agent-images/agent-image-types.js";
 import { evaluateProtection } from "../src/domain/agent-images/evidence-guard.js";
 import { agentImagesRoutes } from "../src/routes/agent-images.js";
-import type { SnapshotCapturer } from "../src/domain/agent-images/snapshot-capturer.js";
+import { SnapshotCapturer } from "../src/domain/agent-images/snapshot-capturer.js";
 import type { PodRigInstantiator, AddMemberOutcome } from "../src/domain/rigspec-instantiator.js";
 import { prepareSeatLaunchAdditions, seatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
 import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
@@ -338,6 +339,164 @@ describe("agent-images fork composer route (OPR.0.4.3.05)", () => {
     expect((member as Record<string, unknown>).session_source).toEqual({
       mode: "agent_image", ref: { kind: "image_name", value: "kept", version: "1" },
     });
+  });
+
+  it.each<[AgentImageError["code"], number]>([
+    ["manifest_invalid", 400],
+    ["manifest_parse_error", 400],
+    ["runtime_mismatch", 400],
+    ["image_not_found", 404],
+    ["manifest_missing", 404],
+    ["image_referenced", 409],
+    ["image_pinned", 409],
+    ["stats_write_failed", 500],
+  ])("--keep-image maps AgentImageError(%s) to HTTP %d without launching", async (code, expectedStatus) => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const lib = new AgentImageLibraryService({ roots: [{ path: libRoot, sourceType: "user_file" }] });
+    const capturer = {
+      capture: vi.fn(() => {
+        throw new AgentImageError(code, `simulated ${code}`, { reason: code });
+      }),
+    } as unknown as SnapshotCapturer;
+    const addMember = vi.fn(async () => ({ ok: true } as unknown as AddMemberOutcome));
+    const app = buildApp({ addMember, lib, capturer });
+
+    const res = await post(app, {
+      sourceSession: "dev-impl@src-rig",
+      rigId: "dst-rig",
+      pod: "dev",
+      member: "forked",
+      keepImage: true,
+      imageName: "kept",
+    });
+    expect(res.status).toBe(expectedStatus);
+    const raw = await res.text();
+    expect(raw).not.toContain(NATIVE_SECRET);
+    expect(JSON.parse(raw)).toEqual({
+      error: code,
+      message: `simulated ${code}`,
+      details: { reason: code },
+    });
+    expect(addMember).not.toHaveBeenCalled();
+  });
+
+  it("--keep-image returns 400 manifest_invalid through real SnapshotCapturer for an invalid imageName without launching", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const lib = new AgentImageLibraryService({ roots: [{ path: libRoot, sourceType: "user_file" }] });
+    const capturer = new SnapshotCapturer({
+      db,
+      rigRepo,
+      sessionRegistry: new SessionRegistry(db),
+      agentImageLibrary: lib,
+      targetRoot: libRoot,
+    });
+    const addMember = vi.fn(async () => ({ ok: true } as unknown as AddMemberOutcome));
+    const app = buildApp({ addMember, lib, capturer });
+
+    const res = await post(app, {
+      sourceSession: "dev-impl@src-rig",
+      rigId: "dst-rig",
+      pod: "dev",
+      member: "forked",
+      keepImage: true,
+      imageName: "../escaped",
+    });
+    expect(res.status).toBe(400);
+    const raw = await res.text();
+    expect(raw).not.toContain(NATIVE_SECRET);
+    expect(JSON.parse(raw)).toMatchObject({
+      error: "manifest_invalid",
+      details: { name: "../escaped", root: libRoot },
+    });
+    expect(addMember).not.toHaveBeenCalled();
+    expect(existsSync(join(tmp, "escaped"))).toBe(false);
+  });
+
+  it("--keep-image returns 500 fork_snapshot_failed for unexpected non-AgentImageError errors", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const lib = new AgentImageLibraryService({ roots: [{ path: libRoot, sourceType: "user_file" }] });
+    const capturer = {
+      capture: vi.fn(() => {
+        throw new Error("disk full");
+      }),
+    } as unknown as SnapshotCapturer;
+    const addMember = vi.fn(async () => ({ ok: true } as unknown as AddMemberOutcome));
+    const app = buildApp({ addMember, lib, capturer });
+
+    const res = await post(app, {
+      sourceSession: "dev-impl@src-rig",
+      rigId: "dst-rig",
+      pod: "dev",
+      member: "forked",
+      keepImage: true,
+      imageName: "kept",
+    });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "fork_snapshot_failed", message: "disk full" });
+    expect(addMember).not.toHaveBeenCalled();
+  });
+
+  // 0.8.7: a seat whose rig uses a local agent ref (local:agents/impl) is resolved from the rig's own recorded spec folder,
+  // the root its recorded launch recipe holds (as a seat's own launch from that recipe resolves it), not the daemon's
+  // working folder. --rig-root stays an explicit override.
+  function recordRecipe(rigRoot: string): void {
+    const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.impl'").get() as { id: string }).id;
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify({ version: 1, rigRoot,
+      rigSpec: { version: "0.2", name: "src-rig", pods: [{ id: "dev", label: "dev",
+        members: [{ id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }] }] } }), nodeId);
+  }
+  const launched = () => vi.fn(async () => ({ ok: true as const,
+    result: { podId: "p1", podNamespace: "dev", node: { logicalId: "dev.forked", nodeId: "n2", status: "launched", sessionName: "forked@dst" } } } as unknown as AddMemberOutcome));
+
+  it("resolves the source seat's agent ref from its rig's recorded spec folder when no --rig-root is given", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    recordRecipe("/work/specs/src-rig");
+    const addMember = launched();
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    expect(res.status).toBe(201);
+    expect(addMember.mock.calls[0]![3]).toBe("/work/specs/src-rig");
+  });
+
+  it("an explicit --rig-root still wins over the recorded spec folder", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    recordRecipe("/work/specs/src-rig");
+    const addMember = launched();
+    await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked", rigRoot: "/elsewhere" });
+    expect(addMember.mock.calls[0]![3]).toBe("/elsewhere");
+  });
+
+  it("without a readable recorded spec folder, a refused agent ref says to pass --rig-root", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const addMember = vi.fn(async () => ({ ok: false, code: "preflight_failed",
+      errors: ["dev.forked: agent_ref resolution failed: No agent.yaml found at ./agents/impl/agent.yaml"], warnings: [] } as unknown as AddMemberOutcome));
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    expect(res.status).toBe(400);
+    expect(addMember.mock.calls[0]![3]).toBe(".");
+    const body = await res.json() as { errors: string[]; hint?: string };
+    expect(body.errors.join("; ")).toContain("pass --rig-root <the rig's spec folder>");
+    expect(body.hint).toContain("--rig-root");
+  });
+
+  // A refusal that quotes a path (a working folder) can contain the phrase; only the member's own agent-ref failure counts.
+  it("a working-folder refusal whose path contains the agent-ref phrase gets no --rig-root hint", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const refusal = "cwd '/tmp/agent_ref resolution failed: x' does not exist for node 'dev.forked'";
+    const addMember = vi.fn(async () => ({ ok: false, code: "preflight_failed", errors: [refusal], warnings: [] } as unknown as AddMemberOutcome));
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    const body = await res.json() as { errors: string[]; hint?: string };
+    expect(body.errors).toEqual([refusal]);
+    expect(body.hint).toBeUndefined();
+  });
+
+  it("a refusal that isn't the local agent ref's gets no --rig-root hint", async () => {
+    seedClaudeSource("dev-impl@src-rig", NATIVE_SECRET);
+    const addMember = vi.fn(async () => ({ ok: false, code: "preflight_failed",
+      errors: ["dev.forked: cwd /nowhere does not exist"], warnings: [] } as unknown as AddMemberOutcome));
+    const res = await post(buildApp({ addMember }), { sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" });
+    expect(res.status).toBe(400);
+    const body = await res.json() as { errors: string[]; hint?: string };
+    expect(body.errors).toEqual(["dev.forked: cwd /nowhere does not exist"]);
+    expect(body.hint).toBeUndefined();
   });
 
   it("missing required fields → 400", async () => {

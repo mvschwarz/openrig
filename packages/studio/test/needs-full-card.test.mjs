@@ -33,10 +33,10 @@ test("a bare id opens its card on another machine; a read that missed a machine 
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   // One search across views (searchViews), shared by Go to a ref, ?ref= and a bare id; filters cleared.
   assert.match(src, /const s = await searchViews\(ctx, r, d, byOpenId\(r\.open\), signal\); if \(!s\) return;\n\s+if \(s\.item\) \{ ctx\.go\(ctx\.href\(\{ needs: \{ layer: s\.layer, open: keyOf\(s\.item\) \} \}\), \{ replace: true \}\); return; \}/);
-  assert.match(src, /if \(s\.failed\) viewsUnread = true; else bareRef = r\.open;/, "a failed view: the unread note; in no view: find's fallback");
+  assert.match(src, /bareRef = r\.open; bareViewsFailed = s\.failed;/, "in no view: find's fallback, even when a view failed (its 'not here' then isn't definite)");
   assert.match(src, /\? \(viewsUnread \|\| incompleteRead\(d\)/, "a failed view is a read that may be missing it");
   assert.equal((src.match(/for \(const layer of \[r\.layer, \.\.\./g) ?? []).length, 1, "one copy of the view search");
-  assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);
+  assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\) \|\| offMayHold\(d, r\.open\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);
   assert.match(src, /export const incompleteRead = \(x\) => \(x\?\.machinesDown\?\.length \?\? 0\) > 0 \|\| !!x\?\.partial \|\| \(x\?\.unreadable \?\? 0\) > 0 \|\| !!x\?\.listBounded \|\| !!\(x\?\.servedFrom && x\?\.refresh === "failed"\);/);
 });
 
@@ -152,8 +152,12 @@ test("a partly read view counts as unread; a bare id's find miss keeps 'isn't wa
   assert.deepEqual(await searchViews(ctx, { layer: "current" }, { known: true, items: [], machinesDown: ["m2"] }, byOpenId("qitem-x"), sig), { failed: true });
   assert.deepEqual(await searchViews(ctx, { layer: "current" }, { known: true, items: [] }, byOpenId("qitem-x"), sig), { failed: false });
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(incompleteRead\(x\)\) failed = true;/);
-  assert.match(src, /if \(bareRef\) \{ if \(definite\) \{ refMiss = definite; r = \{ \.\.\.r, open: "" \}; \} else if \(!f \|\| f\.ok === false\) viewsUnread = true; \}/, "a bare id: definite answers only; else the page's own line");
+  assert.match(src, /if \(incompleteRead\(x\) \|\| offMayHold\(x, r\.open\)\) failed = true;/);
+  // A machine that isn't connected wasn't read: a miss that may be there is "couldn't be checked", a miss elsewhere is a miss.
+  const off = { known: true, items: [], machinesOff: [{ id: "lab", name: "Lab", since: null }] };
+  assert.deepEqual(await searchViews(ctx, { layer: "current", open: "lab/qitem-x" }, off, byOpenId("lab/qitem-x"), sig), { failed: true });
+  assert.deepEqual(await searchViews(ctx, { layer: "current", open: "dock/qitem-x" }, off, byOpenId("dock/qitem-x"), sig), { failed: false });
+  assert.match(src, /const sure = definite && !\(bareViewsFailed && f\?\.found === false\);\n\s+if \(bareRef\) \{ if \(sure\) \{ refMiss = definite; r = \{ \.\.\.r, open: "" \}; \} else if \(!f \|\| f\.ok === false \|\| bareViewsFailed\) viewsUnread = true; \}/, "a bare id: definite answers only; else the page's own line, or the unread note when a view wasn't read whole");
   assert.match(src, /refMiss = NWORDS\.refNotYet\(shown\);   \/\/ r\.open stays/, "not yet: the card still opens on a later reread");
   // One search: the sidebar's Go to a ref box folded into the list's search; a ?ref= link still finds its card (find above).
   assert.doesNotMatch(src, /nd-goref/, "no second search box in the sidebar");
@@ -187,9 +191,23 @@ test("a card's asker and Apps' New app line name an agent, never its address", a
   assert.equal(seatWords("dev-build@starter"), "dev-build");
   assert.equal(seatWords("operator-agent@kernel"), "your Operator");
   assert.equal(seatWords("advisor-lead@kernel"), "your Advisor");
+  // The one kernel mapping (kernelNameOf): the Queue worker by its name, never "your Queue"; OpenRig's own sender is no member.
+  assert.equal(seatWords("queue-worker@kernel"), "your Queue worker");
+  assert.equal(seatWords("daemon@kernel"), "daemon");
+  // Another computer's kernel member (a three-part address) is never "your": it reads with its location, the one place the card names,
+  // even alone on the page (no namesake to read it apart).
+  const { fromWords } = await import("../web/places/needs/index.mjs");
+  assert.equal(seatWords("operator-agent@kernel@macmini"), "Operator · macmini");
+  assert.equal(seatWords("advisor-lead@kernel@cloud1"), "Advisor · cloud1");
+  assert.equal(seatWords("dev-build@starter@macmini"), "dev-build");
+  assert.equal(fromWords({ kind: "agent", address: "operator-agent@kernel@macmini" }, () => "Operator"), "Operator · macmini", "a lone remote Operator");
+  assert.equal(fromWords({ kind: "agent", address: "operator-agent@kernel" }), "your Operator", "this computer's own");
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   assert.ok(src.includes('? seatWords(a) : whoWords(from); };'), "the card's from line uses it");
   assert.ok(src.includes('const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";'), "and reads a namesake on the page apart first");
   const apps = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
-  assert.ok(apps.includes('const lead = ctx.lead ? (/@kernel$/.test(ctx.lead) ? `your ${(([p]) => p[0].toUpperCase() + p.slice(1))(short(ctx.lead).split("-"))}` : short(ctx.lead)) : "";'));
+  assert.ok(apps.includes('const lead = ctx.lead ? leadName(ctx.lead) : "";'), "New app names the lead as the empty state does (leadName)");
+  const { leadName } = await import("../web/places/apps/index.mjs");
+  assert.equal(leadName("operator-agent@kernel"), "your Operator"); assert.equal(leadName("dev-build@starter"), "dev-build");
+  assert.equal(leadName("queue-worker@kernel"), "your Queue worker", "Apps reads the same mapping");
 });

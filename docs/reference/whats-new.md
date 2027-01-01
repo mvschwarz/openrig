@@ -1,3 +1,187 @@
+# What changed in OpenRig 0.8.6
+
+OpenRig 0.8.6 is a patch with no database updates, and a Studio workspace on 0.8.0 to 0.8.5 upgrades in place, keeping its settings and data (#5698). A message to an agent whose terminal has frozen now arrives on its own or says it wasn't delivered or confirmed, instead of silently joining the next one. Agents asked to build a Studio app find the skill for it, and Studio, Windows, Codex and Claude Code get fixes. Read Before you upgrade for seven changes you may notice. 0.8.6 has work from 19 contributors.
+
+## Before you upgrade
+
+From 0.8.4 or earlier, read [0.8.5's Before you upgrade](https://github.com/mvschwarz/openrig/releases/tag/v0.8.5) first: sent-message text is removed after 90 days unless you choose otherwise within 14 days of the first start. From 0.8.0 or 0.8.1, also read [0.8.2's](https://github.com/mvschwarz/openrig/releases/tag/v0.8.2); from 0.7.x, [0.8.0's](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0).
+
+- **With only Claude Code signed in, the Operator is now guided to keep both starter agents:** it runs the builder and the reviewer on Claude Code instead of starting the builder alone. Ask it for a smaller team if you want one (#5541).
+- **A new skill in your skill folders.** OpenRig adds `building-studio-apps`, the Studio SDK's guide to making a Studio app, to `~/.claude/skills` and `~/.agents/skills` beside `openrig-skills`, and to the `openrig-core` plugin, which goes to 0.1.67 so existing installs get it (#5682). To keep it off a machine, run `rig config set skills.core_leave_out building-studio-apps` before the first 0.8.6 start, keeping any names already on that comma-separated list.
+- **`opus` and `sonnet` now mean Opus 5.6 and Sonnet 5.6** when OpenRig checks an agent's model, as Claude Code 2.1.355 runs them; `best` follows `opus`. On an older Claude Code that still runs 5.5 for those names, an agent pinned to `opus` or `sonnet` is reported as running a model it wasn't pinned to. Update Claude Code, or pin the full id, such as `claude-opus-5-5` (#5341).
+- **A rig or spec name with a backslash** is now read as a path, as one with `/` is, on every platform. Pick such a saved rig or library spec by its id or file. A name with no `/` or `\` is still a name (#5392).
+- **`rig daemon start`, `stop` and `status` first check whether OpenRig starts at login,** even if you never set that up, by asking systemd (Linux) or launchd (macOS); each check gives up after 5 seconds. `rig daemon status` gains a `Starts at login:` line (#5557).
+- **`rig ps --all-hosts` exits 3 when a computer linked to your home machine without Tailscale can't be reached,** since such computers are now included (#5668).
+- **A mission's or project's proof readiness revision can change once** after the upgrade, with no new judgment, so anything that compares those revisions sees one change (#5514).
+
+## What gets better
+
+- **Building Studio apps.** `rig ui install-app --help` names the new skill. For an app that ships with Studio, such as Observatory, `rig ui install-app` now says to add its id to `apps` and `profileKeep` in `studio.json` and restart the daemon, instead of naming a `--keep-local` option it doesn't have (#5689).
+- **Studio from the keyboard.** Tab and Shift+Tab leave an agent's terminal in Watch, and F6 leaves it in Type. In a short or zoomed-in window, an agent's Conversation scrolls with the whole page. The focused menu item shows a focus ring, and screen readers say who each message is from or to (#5465, #5466, #5467, #5471, #5472).
+- **Studio.** Most pages opened in Studio behind a sign-in now draw with their own styles and images (#5536). Work's Live feed stays where you scrolled it (#5589), and the What it knows tab opens the item you pick (#5364).
+- **A computer linked to your home machine without Tailscale** brings its questions for you to the home's Needs you once questions from that computer are enabled; your answer there reaches it (#5487). Pairing alone does not turn questions on. `rig host select` and `--all-hosts` include such computers (#5668).
+- **Native Windows (experimental).** `rig seat set-runtime` switches a detached agent on psmux (#5604), and a Claude agent in a new folder starts without Claude's "Quick safety check" (#5569). Three more Windows fixes cover context packs, restores and the agy example (#5362, #5369, #5639).
+- **Codex, Claude Code and OMP.** OpenRig reads Codex 0.177.3's input box (#5627), and an idle Codex agent with an empty input box no longer reads as waiting on a choice quoted earlier (#5608). A Claude agent forked from a long conversation in bypass mode no longer times out while it waits at its prompt (#5302). OMP v19 no longer mistakes OpenRig's input check for a pasted secret (#5539).
+- **Commands.** `rig config set terminal.macos_app iterm2` (or `ghostty` or `terminal`) picks the macOS app for `rig terminal open --window` (#5653). On Linux, `--stop-scopes` on `rig down` and `rig seat stop` also stops the agents' systemd scopes; stopping is otherwise unchanged (#5259). `rig provider signals` and `rig provider status` take `--rig <rig>` for one rig's view, which isn't an access limit (#5646).
+- **Speed.** `rig ps --nodes --json --fields` skips the model check when the fields don't show it (#5056), whole-fleet agent lists check models once, not per rig (#5660), and on macOS, once a Codex process's open files name its database, they aren't scanned again on every poll (#5640).
+- **Also:** transcripts mask more credential shapes (#5204). All changes: [the comparison with 0.8.5](https://github.com/mvschwarz/openrig/compare/v0.8.5...v0.8.6).
+
+## Behaviour that changed
+
+- **A frozen terminal.** When an agent's tmux server stops answering, a send that hasn't typed anything comes back within about 10 seconds saying nothing was typed: send it again once the terminal answers. Queued work waits and goes out then. A send caught while typing says its text or Enter is unconfirmed. `rig ps` shows that rig as `not answering` (`not_answering` in `--json`), not running (#5423).
+- **Joining a draft.** When OpenRig adds an agent's message to a person's half-typed draft (the default), the sending agent is told that's normal. To keep agents out of drafts: `rig config set transport.draft_delivery refuse` (#5605).
+- **A system clock stepping forward** no longer ends `rig send --wait-for-idle` early, times out a starting agent, or shows as an event-loop stall in the daemon's health check (#5303).
+- **Project files.** A read-only `.mcp.json` or `.claude/settings.local.json` is left as it is, with a warning, and the agent starts (#5558). A leftover `openrig-core` folder in a Codex home no longer installs the plugin for agents that don't select it (#5643).
+- **For scripts:** `rig queue pull` exits 0 after a complete pull whose only note is about its saved place, now in `cursorNote` (#5593). `rig provider status` reads a Claude row `unknown`, with the reason, when its readings are stale or unreadable, rather than `ok` (#5663). Coordination-overhead readings (`rig telemetry overhead`) use method v2.1 and aren't comparable with 0.8.5's (#5616).
+- **HTTP answers:** a context check for a rig name only archived rigs use answers 404, not 200; use the archived rig's id (#5673). A runner's permission request carrying a policy digest gets 409 `denied_by_seat` with `policyReadFailed: true`, not 500, when the saved policy can't be read (#5674). A page opened in Studio answers 503 if Studio can't read it while adding its styles and images (#5536).
+- **A managed-compaction restore that waits behind a person's draft** now counts as not delivered, so it can open or wake a restore notice for the agent's lead or for you, where 0.8.5 stayed silent (#5327).
+- **When an agent asks you for work in steps,** each step you mark done now wakes it, and the question stays open for the rest. A step marked done from Slack's buttons doesn't wake it yet (#5563).
+- **`rig destroy`** also removes this home's start-at-login registration, if there is one, and lists any step it couldn't finish (#5557).
+- **Asking an agent on another machine from Studio** now allows 3,608 characters per question, down from 3,780. Shorten a longer question before sending it.
+- **`rig daemon startup on` saves environment variables for the daemon, including credentials present in that shell,** in `daemon-startup.env` under `OPENRIG_HOME` (mode 0600). It leaves out terminal, login and agent-session variables. To change the saved environment, run it again from the shell the daemon should use (#5557).
+- **With the default daemon binding,** OpenRig starts listening on its Tailscale address when that address appears after the daemon starts; that connection no longer needs a daemon restart (#5557).
+
+## Known issues
+
+- **Messages can enter an open Claude Code settings panel instead of reaching the agent,** including queued work and watchdog reminders. In the release comparison this also happened on 0.8.5, and an incoming message turned Auto-compact off. Close the settings panel before leaving the agent waiting for work.
+- **On tmux older than 3.1, on Windows, or with `OPENRIG_TMUX_CONTROL=1`,** a send that meets a frozen terminal can still be typed once it answers. Check with `rig capture <agent>` before sending again (#5423).
+- **Behind a sign-in, a page opened in Studio still loads without** CSS `@import`s, module, deferred and async scripts, and data it fetches. A page with its own Content Security Policy, a page over 1 MB, or a file over 256 KB loads as before (#5536).
+- **With start at login turned on (`rig daemon startup on`),** `rig daemon start` starts nothing if systemd or launchd can't say whether it already runs the daemon, and `rig daemon startup off` changes nothing if it can't read the registration. Fix what the message names, for example by using a login shell of that user on Linux, or logging that user in to the desktop on macOS, and run it again. If the message says the daemon was asked to start but its process couldn't be read, check `rig daemon status` before starting it again (#5557).
+- **During the extended wait for a slow Claude resume,** a replacement process for the same conversation can leave a folder-trust or MCP prompt unanswered and end in a timeout. How often this occurs with a real Claude process is not established. Check with `rig capture <agent>` before resuming again (#5577).
+- **OpenRig's stock agents, including the starter team and teams from Rig Architect, connect to Exa and Context7 at launch without asking you.** A Claude Code session you start in a project folder configured by OpenRig also gets both servers. `rig setup` and the `rigs` skill now disclose this; the behaviour is unchanged (#5661). An agent spec of your own can leave them out.
+- **If you set up Claude Desktop's scheduled task from OpenRig's `openrig-user` skill,** have it write each answer to a file and close the item with `rig queue update <id> --state done --closure-reason no-follow-on --resolution-file <file>`, because inside double quotes, backticks and `$( )` in an answer run as commands.
+- [0.8.5's known issues](https://github.com/mvschwarz/openrig/releases/tag/v0.8.5) still apply, except `rig ui install-app`'s.
+
+## For the agent doing the upgrade
+
+Upgrade when your team is idle, or tell your agents first: a running agent may try to start OpenRig while it's being replaced.
+
+Run the upgrade where the daemon runs, with the same `OPENRIG_HOME`. The first line reads this shell's database path (`OPENRIG_DB`, legacy `RIGGED_DB`, or the configured one), never a value left from an earlier run. If the daemon was started with `--db`, or with `OPENRIG_DB` or `RIGGED_DB` set differently from this shell, replace that line with `DB="<that path>" &&`. If the database path is relative, resolve it from the daemon's working directory and replace the first line with `DB="<absolute path>" &&`. If systemd or launchd runs the daemon, use [0.8.0's manager steps](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0) with `@openrig/cli@0.8.6` instead.
+
+```sh
+DB="$(rig config get db.path)" &&
+STOP="$(rig daemon stop)" && printf '%s\n' "$STOP" &&
+{ printf '%s\n' "$STOP" | grep -qx 'Daemon stopped' || { echo "The stop wasn't confirmed clean; see 0.8.0's steps." >&2; false; }; } &&
+BACKUP="$DB.before-0.8.6-$(date -u +%Y%m%dT%H%M%SZ)" &&
+{ [ ! -e "$BACKUP" ] || { echo "$BACKUP already exists; keep it and run again." >&2; false; }; } &&
+cp "$DB" "$BACKUP" &&
+{ [ ! -e "$DB-wal" ] || cp "$DB-wal" "$BACKUP-wal"; } &&
+npm install -g @openrig/cli@0.8.6 &&
+rig daemon start --db "$DB"
+```
+
+If `rig daemon start` prints `Core is running, but Studio …` and exits 1, the daemon is upgraded and running: follow the reason and any command it printed.
+
+Afterwards, tell any agent that stopped during the upgrade that OpenRig is back.
+
+From 0.8.4 or earlier, settle 0.8.5's sent-message choice within 14 days of the first start. From 0.8.0 or 0.8.1 on a network, upgrade once the hub is updated. The bundled `openrig` plugin is 0.8.6, and `openrig-core` goes to 0.1.67.
+
+## Credits
+
+**Pull requests:** @Aummadour, @Kayhusk, @Temikus, @roman-vm, @NieZhuZhu, @Vaishnavi220506, @zichen0116, @tomioe, @cavalcanticampos, @lkraider, @shravansumanthanan, @genius8267, @synscott, @ziadeh, @gregzuro, @mena-bistro, @polvalente, @KoscheiiB and @kevinb361.
+
+**Thanks for reports and design work:** @Kayhusk, @Temikus, @roman-vm, @billbenetti, @reco, @TlME, @vadym-abstract-factory, @davelessa, @Aummadour, @ziadeh, @gregzuro, @polvalente and @kevinb361.
+
+---
+
+# What changed in OpenRig 0.8.5
+
+OpenRig 0.8.5 brings three Studio apps you can turn on, and shows what each agent was told when it started. A message OpenRig types into a busy Claude Code agent no longer answers a permission prompt that opened while it was typing. Three defaults change: read Before you upgrade first. 0.8.5 has work from 26 contributors.
+
+## Before you upgrade
+
+From 0.8.0 or 0.8.1, read [0.8.2's Before you upgrade](https://github.com/mvschwarz/openrig/releases/tag/v0.8.2) first; from 0.7.x, [0.8.0's](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0).
+
+- **Five database updates** run the first time 0.8.5 starts. A Studio workspace on 0.8.0 to 0.8.4 upgrades in place, keeping its settings and data (#5426).
+- **On Linux, OpenRig's SQLite library needs glibc 2.34 or later** (for example Ubuntu 22.04 or Debian 12). This isn't new. On an older system it can't load, and reinstalling won't help.
+- **Sent-message text is removed 90 days after sending** (#5389). Sender, recipient, time and delivery are kept. Nothing is removed in the first 14 days after 0.8.5 first starts, so choose by then:
+  - to keep all text: `rig config set retention.send_log_text_days 0`, with the 0.8.5 `rig`;
+  - to save the log first, on each machine, for each rig, then check the count:
+    ```
+    rig queue outbox-list --rig <rig> --limit -1 --json > <rig>-messages.json
+    jq length <rig>-messages.json
+    ```
+  Going back a version doesn't restore removed text.
+- **New projects get their own folder:** when you hand the kernel new work and name no folder, its Operator makes `~/openrig-projects/<mission>` and runs `git init` there (#5485).
+- **Claude agents get four preapproved decisions commands, including in Manual mode** (#5488). OpenRig adds these rules when launching or resuming Claude agents, with the exceptions below. They allow the decisions skill's bundled script: on its own, with `--json`, or with `show` or `cite` and their arguments. This includes agents in Manual mode and agents with their own permission rules. The script's path may be written in full, or from `~/` when it is inside your home folder. These rules add no wider `node` allowance; your own deny and ask rules still apply. Kernel agents, which may already run `node`, and agents launched to skip permissions get nothing added. The rules are left out when the skill isn't installed with OpenRig or its path has a space, `*` or a parenthesis. Existing agents get the rules at their next start or resume. In new kernel and starter teams, the guidance tells agents to read the decisions you've made through OpenRig before acting or asking you.
+- **If you set `daemon.host`,** a daemon started from an agent's terminal no longer also listens on Tailscale. To keep it, use `--host`, `OPENRIG_BIND_HOST` or another `daemon.host` (#5062).
+
+## What gets better
+
+- **Studio apps.** Rig Architect, Observatory and Herdr's Studio app come with 0.8.5, turned off. To turn one on, add its id (`rig-architect`, `observatory` or `herdr`) to both the `apps` and `profileKeep` lists in `~/.openrig/studio/studio.json` (your OpenRig home's `studio` folder). Then restart the daemon the way it runs:
+  - systemd: `systemctl --user restart openrig-daemon`;
+  - launchd: `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`;
+  - otherwise: `rig daemon stop`, then `rig daemon start`, with the same `--db <path>` if you started it with one.
+
+  To turn one off, remove its id from both lists and restart.
+- **What each agent was told.** `rig context seat` lists what reached an agent at start, and `rig context check` finds broken paths, references and skill names in it, with one-line repairs (#5439). Studio shows both on each agent's page, and a repair can go to Needs you (#5440).
+- **Messages to busy agents.** OpenRig holds Enter back if a prompt opened while it typed (#5318). It submits a held message later only while the box shows it alone; `rig ps` and `rig seat held-messages` name it meanwhile (#5456).
+- **The kernel's Advisor** puts your work in Studio's Work and its questions in Needs you (#5485). Teams start and restore in more cases (#5275, #5304, #5400).
+- **Studio** doesn't redraw a Conversation you've scrolled back in, or an open Terminal (#5402).
+- **The daily front page** covers a finished day, even after a restart, and this computer's other rigs (#5168).
+- **Setup.** `rig setup` says Herdr's installer is third-party (`--no-herdr` skips it), and on bash offers to add `rig` to your login profile (#5508). The install check names the SQLite problem it found and says to reinstall, not `npm rebuild` (#5597).
+- **Commands:** fixes include `rig shrink` and `rig launch <rig> <seat>` with a broken rig-list entry (#4761). All changes: [the comparison with 0.8.4](https://github.com/mvschwarz/openrig/compare/v0.8.4...v0.8.5).
+- **Networks (experimental):** a network answer can attach one image (up to 2 MiB, from a shared folder, with `--evidence-ref`). That file leaves your machine (#5349).
+
+The factory team's lead guide changed (#5332). An existing factory rig keeps its old `orch-lead/CRAFT.md`; copy the new one by hand.
+
+## Behaviour that changed
+
+- **`rig host dial-home` makes its own link token** (#5444). On a machine whose OpenRig runs without `OPENRIG_AUTH_BEARER_TOKEN`, it used to stop and ask you to make a token and restart. Now the first link writes a random token to `secrets/link-token` in the OpenRig home, readable only by its owner, and links in the same run, with no restart. The machine's own routes check exactly what they did before. With `OPENRIG_AUTH_BEARER_TOKEN` set, that's used and no file is made. Bundles refuse to carry the file.
+- **`rig down`** keeps an OpenRig block you edited in an agent's instruction file, and lists it (#5439).
+- **Sends:** a later send no longer presses Enter on OpenRig's earlier message when the box shows it only as a paste label. At `queue-only`, `openrig-urgent` and `urgent-only`, a message held for a draft is typed once the input is clear (#5456). A send can report `target_needs_input` with its text typed and Enter held back (#5318).
+- **For scripts:** `rig send --verify` exits 0 with `agent-reported` (#5076). `rig tui` stopped by a signal exits with 128 plus the signal number (#5173). `rig seat stop` refuses with `session_not_live` when another agent now has the stopped agent's terminal name (#5510).
+- **Studio's agent page** waits up to a minute for an agent not yet listed, even a mistyped one (#5483).
+- **Press reminders** stay at 05:00, 06:00 and 07:00 once a time zone is saved (#5168).
+
+## Known issues
+
+- **An agent can take a running agent's name when its terminal has `TMUX_PANE` but not `TMUX`,** for example under a launcher that unsets `TMUX`. `rig` then looks for that pane on the default tmux server, so `rig whoami` and the agent's claims, handoffs and closes can use a running agent's name, and the real agent's own can then be refused. Run agents from an ordinary tmux pane, or set `OPENRIG_SESSION_NAME` for the agent. Published 0.8.4 does the same in the same test.
+- **A machine hands the same link token to every home it links to** (#5444), so a home it linked to earlier can present itself as that machine to one it links to later. To replace a file-backed link token, remove `secrets/link-token` and link the homes you keep again. If the daemon starts with `OPENRIG_AUTH_BEARER_TOKEN`, it uses that instead: removing the file won't change it. Starting with a different token means each home needs linking again. A folder you name can show the file: an agent working in the OpenRig home, or a `files.allowlist` that covers it. Linking to a home across a network or behind a sign-in door, and Windows, haven't been run.
+- **`rig ui install-app` refuses the three bundled apps,** and its message names a `--keep-local` option it doesn't have. Turn them on with the `studio.json` steps above (#5450).
+- **A message whose Enter OpenRig held back stays in the input box** if the box shows anything besides it, or on Claude Code shows it only as a paste label. Later messages wait behind it, and `rig ps` and `rig seat held-messages` name it. If `rig capture <agent>` shows only OpenRig's message, press Enter there (#5318, #5456).
+- **On Codex 0.179,** `rig ps` can show an idle agent as unknown, and a send can read unconfirmed. Check with `rig capture` before sending again (#5283, #5409).
+- **On a small, busy machine,** `rig down` may not list what depends on a team (`rig doctor` says "Not checked"). Check `rig queue list` (#5129).
+- **Two waiting tasks can share a wake timer** that can keep firing after both close: `rig watchdog stop <jobId>` (#5291).
+- **Studio's live terminal can miss output that arrives while it returns from scroll-back;** `rig capture <agent>` shows the screen (#5207).
+- **With thousands of open items addressed to one person,** the daemon can still pause briefly while it builds their digest (#5339).
+- [0.8.4's known issues](https://github.com/mvschwarz/openrig/releases/tag/v0.8.4) still apply.
+
+## Corrections to the docs and help
+
+Some pages and help text shipped with 0.8.5 say things it doesn't do:
+
+- **Retention:** `rig config set`'s help doesn't say the daemon reads `retention.enabled` only when it starts (see Before you upgrade).
+- **`rig down`:** `rig-spec.md` says it strips every OpenRig block, other rigs' included. It skips a folder any other rig uses, running or stopped, and keeps blocks you edited; its help's "no live seat" counts stopped rigs too. `getting-started.md`'s promise that it lists what depends on a team has the known issue above.
+- **Held messages:** `seat-delivery.md` says only `draft-aware` offers a message held for a draft again; `queue-only`, `openrig-urgent` and `urgent-only` do too. `keeping-a-watch.md` says a shared wake timer ends (see the known issue above).
+- **Context repairs:** `daemon-http-clients.md` says nothing is refused for the caller's header, but with `OPENRIG_AUTH_BEARER_TOKEN` set, proposing, applying or undoing a repair needs a seat on this machine or that token (otherwise 401). The repair help tells every caller to apply: an agent should propose (`rig context repair propose`), and a person applies. The decisions script prints `node decisions.mjs show <id>`, which the new rules don't match: run it by its absolute path.
+- **Studio and setup:** `studio-local-install.md` and the README say Studio comes with three apps; those are the three a new Studio turns on, and three more come turned off (above). Restart the daemon through its service manager, as above; whether agents keep running through a restart wasn't checked. `rig ui install-app`'s refusal names a building-studio-apps skill OpenRig doesn't install. When SQLite won't load, the install check says to reinstall, which won't help with glibc older than 2.34. Two pages say a Codex agent's approval requests come to you; whether Codex 0.180 follows that setting wasn't checked.
+- **Networks and machines:**
+  - `rig queue pull`'s help and doc say SSH senders only; it also pulls from http entries.
+  - An added `@<network id>` can only name your own network, though the network doc and three refusals say "only to leave a network".
+  - OpenRig does wake a seat when its request is answered, though the network doc's Limits says nothing does; if no wake comes, read the waiting task.
+  - A binding made with `--hub` is never carried to another seat: connect the new seat.
+  - A close that names a path that isn't absolute tells only the seat why.
+  - When `rig host dial-home` can't make its token file, fixing the file also works, not only an operator token.
+  - A whole `pod-seat@rig` is at most 128 characters.
+- **A correction to 0.8.2's notes:** `rig whoami` shows a seat's address, network and hub. Why a seat is held, and whether it has read its standing instructions, are in `rig network status` only.
+
+## For the agent doing the upgrade
+
+Follow [0.8.0's steps](https://github.com/mvschwarz/openrig/releases/tag/v0.8.0) with `@openrig/cli@0.8.5`, backing up the database and its `-wal` file as `before-0.8.5`, and restarting a service-managed daemon through its service manager.
+
+Settle the sent-message choice within 14 days. To pause removal, run `rig config set retention.enabled false` and restart the daemon; to resume removal, set it `true` and restart again. Save messages sent from outside any agent with `rig queue outbox-list unknown --limit -1 --json > unknown-messages.json`.
+
+The first start applies `232_queue_answer_conversations`, `239_outbox_text_scrubbed`, `239_queue_item_close_evidence`, `239_queue_transitions_slack_owner_notice_index` and `240_outbox_open_wake_intent_indexes`; shared numbers are expected.
+
+## Credits
+
+**Pull requests:** @Nikhi00718, @Kayhusk, PohpeDJH, @Vaishnavi220506, @oodadoudou, @cavalcanticampos, @gregzuro, @shravansumanthanan, @zichen0116, @dannykeane, @NieZhuZhu, @Coder8124, dajiaohuang, @kevinb361, @synscott, @DeryFerd, @EZotoff, @Aummadour, @lx3133584, @kianaditya, @ksuvar, @tumbledseea, @KoscheiiB, @billbenetti, @ziadeh and @sk91.
+
+**Thanks for reports and design work:** @KM199, @billbenetti, @sh4i-yurei, @XBS9, @forteleaf, @Kayhusk, @ziadeh, @datton, @sk91, @JackLi-hin, @TlME, @Aummadour, @gogabrielordonez, @vadym-abstract-factory, @happyjourney, @EZotoff, @reco, @Temikus and @fsafey.
+
+---
+
 # What changed in OpenRig 0.8.4
 
 OpenRig 0.8.4 is a small update to Studio's Live and Work views. Your own team's agents now read as Advisor, Operator and Queue worker in Live and Work. An agent reached over an OpenRig network reads apart from a same-named agent on this machine. Live no longer counts OpenRig's own team notice as work. Live now reads the open requests it starts from in at most two reads instead of widening the read step by step, and Live and Work share one check for stuck work that has longer to finish. When Studio can't read the open requests, Work now says so instead of saying nothing is being worked on. Otherwise 0.8.4 is the same as 0.8.3. If you're upgrading from 0.8.0 or 0.8.1, read Before you upgrade first.
@@ -1607,7 +1791,7 @@ The `openrig-user` skill says that Claude Desktop picks up the team's work with 
 
 When the tmux server a seat depends on goes away, the daemon records it once and holds automatic delivery to that server's seats. It probes read-only every 5 s, backing off to 60 s, without starting the server, and offers owed work again when the server answers. An explicit `rig send` is still attempted. `rig status`, `rig ps` and `rig doctor` report the outage. ([#3448](https://github.com/mvschwarz/openrig/pull/3448))
 
-When a parked row's wake is refused at a Claude seat that has reached its usage limit, the wake's record says so and retries at the stated reset; Codex states no reset, so a Codex seat's wake keeps its ordinary retry. A Codex seat's generation record is read from its declared home. `rig seat status` reads a seat left at a bare shell as needing attention, as `rig ps` does. `rig daemon stop` acts on a start reservation's child only after confirming the reservation still names it. Queue-only manual compaction prepares under the lifecycle lease. The draft guard recognizes its own collapsed paste. ([#3508](https://github.com/mvschwarz/openrig/pull/3508), [#3507](https://github.com/mvschwarz/openrig/pull/3507), [#3515](https://github.com/mvschwarz/openrig/pull/3515), [#3447](https://github.com/mvschwarz/openrig/pull/3447), [#3465](https://github.com/mvschwarz/openrig/pull/3465))
+When a parked row's wake is refused at a Claude seat that has reached its usage limit, the wake's record says so and retries at the stated reset; Codex's banner can name a retry time, but OpenRig keeps it only as text and never as a reset, so a Codex seat's wake keeps its ordinary retry. A Codex seat's generation record is read from its declared home. `rig seat status` reads a seat left at a bare shell as needing attention, as `rig ps` does. `rig daemon stop` acts on a start reservation's child only after confirming the reservation still names it. Queue-only manual compaction prepares under the lifecycle lease. The draft guard recognizes its own collapsed paste. ([#3508](https://github.com/mvschwarz/openrig/pull/3508), [#3507](https://github.com/mvschwarz/openrig/pull/3507), [#3515](https://github.com/mvschwarz/openrig/pull/3515), [#3447](https://github.com/mvschwarz/openrig/pull/3447), [#3465](https://github.com/mvschwarz/openrig/pull/3465))
 
 These change how recovery and delivery decide. This release doesn't claim a measured recovery improvement on a running team.
 

@@ -3,11 +3,13 @@ name: macOS package tests
 run-name: >-
   ${{ (github.event_name == 'pull_request_review' || github.event_name == 'pull_request') && format('macOS package tests PR #{0}', github.event.pull_request.number) || format('macOS manual run {0}', github.run_id) }}
 
-# Runs the macOS package suites (daemon, cli) for a head a maintainer approved, not for every push. Both are
-# required checks, so a pull request's head merges only after an approval of that exact head starts this workflow
-# and both suites pass on it. A push after the approval leaves the new head without these checks until it is
-# approved again. A manual dispatch runs the same suites under names that aren't required checks. scripts/ci-macos-ready-plan.mjs makes the decision, and scripts/ci-macos-ready-plan.test.mjs
-# tests it. The Linux suites stay in tests.yml and run on every push.
+# Runs the macOS CLI suite for a head a maintainer approved, not for every push. It is a required check, so a pull
+# request's head merges only after an approval of that exact head starts this workflow and the suite passes on it. A
+# push after the approval leaves the new head without this check until it is approved again. The macOS daemon suite
+# runs on main after merges, in batches (macos-daemon-main.yml); a pull request gets the full daemon suite on Ubuntu in
+# tests.yml. A manual dispatch here runs both macOS suites under names that aren't required checks.
+# scripts/ci-macos-ready-plan.mjs makes the decision, and scripts/ci-macos-ready-plan.test.mjs tests it. The Linux
+# suites stay in tests.yml and run on every push.
 # A first-time contributor's review run is held by GitHub and can't be approved through its API, so this workflow also
 # runs on the pull request's own events. That run (held for a first-time contributor until a maintainer approves it)
 # tests the head only when a maintainer's approval was given on that head, as the approval's own review run records
@@ -15,9 +17,9 @@ run-name: >-
 # approval it reports only the placeholder.
 # An eligible current-head approval cancels this PR's older-head review runs; other PRs and manuals are isolated.
 # GitHub's required checks read only the latest run of this workflow on a commit. So every later review run on an
-# approved head (a comment, a repeat approval) tests both suites again instead of reporting the placeholder, which would
-# erase the pass; before any approval of the head there is no required result to erase. An explicit retry runs both
-# suites again. API reconciliation errors fall back to the plain suite plan for an approval, and to the placeholder otherwise.
+# approved head (a comment, a repeat approval) tests the CLI suite again instead of reporting the placeholder, which
+# would erase the pass; before any approval of the head there is no required result to erase. An explicit retry runs
+# the suite again. API reconciliation errors fall back to the plain suite plan for an approval, and to the placeholder otherwise.
 # No provider credentials or operator configuration are supplied; the suites deny external networking.
 
 on:
@@ -31,7 +33,7 @@ on:
 permissions:
   contents: read
 
-# Cancellation does not change the two required suite names.
+# Cancellation does not change the required suite name.
 # Every review run and pull_request run of a head waits in that head's group without replacing pending coverage, so a
 # comment after an approval tests after the approval's run, not beside it. Manuals are isolated.
 # A per-PR cancel-in-progress group would let delayed or irrelevant events cancel the useful newer head.
@@ -60,7 +62,7 @@ jobs:
       # request, and a push doesn't always refresh it.) A dispatch (which needs write access to start) uses
       # the branch it was dispatched from.
       # Without this, a pull request that edits scripts/ci-macos-ready-plan.mjs would be graded by its
-      # own copy, which can name the two required checks with `package: "none"` and skip every step.
+      # own copy, which can name the required check with `package: "none"` and skip every step.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -77,7 +79,7 @@ jobs:
 
   package-tests:
     needs: plan
-    # Each entry's check name comes from the plan: `package-tests (daemon)` and `package-tests (cli)` only for an
+    # Each entry's check name comes from the plan: `package-tests (cli)` only for an
     # approval of the current head; a manual run and every other event use names that aren't required checks. No entry
     # is skipped by a job-level condition, because a skipped job reports success.
     name: ${{ matrix.check }}
@@ -122,14 +124,16 @@ jobs:
       - if: matrix.package != 'none'
         name: Run the suite without ambient credentials or external network
         run: |
+          # The crash reports step below prints only reports written after this point.
+          touch "$RUNNER_TEMP/suite-started"
           suite_root=$(mktemp -d "$RUNNER_TEMP/opr-test.XXXXXX")
           suite_root=$(cd "$suite_root" && pwd -P)
           mkdir -p "$suite_root/home" "$suite_root/bin"
           # Same system bytes, nonprivileged mode; no system file is changed.
           /usr/bin/install -m 0755 /bin/ps "$suite_root/bin/ps"
           # Only this job's temporary sockets (including tmux) are reachable.
-          # The daemon suite runs with three Vitest workers (Vitest reads VITEST_MAX_WORKERS over its config); the cli
-          # suite keeps Vitest's default.
+          # A manual run's daemon suite runs with three Vitest workers (Vitest reads VITEST_MAX_WORKERS over its
+          # config); the cli suite keeps Vitest's default.
           env -i HOME="$suite_root/home" PATH="$PATH" TMPDIR="$suite_root" TMUX_TMPDIR="$suite_root" \
             CI=true TERM=xterm-256color ${{ matrix.package == 'daemon' && 'VITEST_MAX_WORKERS=3' || '' }} \
             sandbox-exec -D IPC_ROOT="$suite_root" -p '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))(allow network-outbound (subpath (param "IPC_ROOT")))' \
@@ -142,3 +146,13 @@ jobs:
           test "$(command -v ps)" = "$TMPDIR/bin/ps"
           exec npm run test -w "packages/$1"
           SUITE
+      - if: ${{ failure() && matrix.package != 'none' }}
+        name: Print the crash reports of a failed run
+        # A process that dies of a native abort (SIGABRT) leaves its native stack in a macOS crash report, not in this
+        # log. Only reports written while the suite ran are printed.
+        run: |
+          for dir in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
+            if [ -d "$dir" ]; then
+              find "$dir" -maxdepth 1 -type f \( -name '*.ips' -o -name '*.crash' \) -newer "$RUNNER_TEMP/suite-started" -print -exec cat {} \; || true
+            fi
+          done

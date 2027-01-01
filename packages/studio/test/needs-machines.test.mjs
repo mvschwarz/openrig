@@ -86,6 +86,9 @@ test("a machine that can't be read is said, and home's list still shows; a Core 
   assert.equal(MACHINES_WORDS.down([], 1), "One of your machines couldn't be checked just now, so its questions for you may be missing. Check again in a moment.");
   assert.match(MACHINES_WORDS.down(["Research team"], 1), /^Research team and 1 other machine couldn't be checked just now, so their/);
   assert.match(MACHINES_WORDS.down(["A", "B"], 2), /^A, B and 2 other machines couldn't/);
+  // Named machines alone read as a list, never "A, B couldn't" (as the not-connected line names them).
+  assert.match(MACHINES_WORDS.down(["Barn Mac", "Office"]), /^Barn Mac and Office couldn't be checked just now, so their/);
+  assert.match(MACHINES_WORDS.down(["A", "B", "C"]), /^A, B and C couldn't/);
   const old = fake({ aggregate: false });
   const o = await call(old.d, cfgOf(), { p: "items" });
   assert.deepEqual(o.body.items.map((i) => i.id), [HOME]); assert.equal(o.body.partial, null);
@@ -400,7 +403,7 @@ test("another machine reads by its noted name on cards, the 'may be missing' lin
   const r = await call(d, cfg, { p: "items" });
   const it = r.body.items.find((i) => i.id === REMOTE);
   assert.equal(it.machine, "laptop"); assert.equal(it.machineName, "Maya's laptop");
-  assert.match(r.body.partial ?? "", /^One of your machines couldn't be checked/, "no name noted: counted, never the id");
+  assert.match(r.body.partial ?? "", /^Computer 1 couldn't be checked/, "no name noted: the list's default, never the id");
   const sent = await call(d, cfg, { method: "POST", p: "reply", body: { viewKey: "maya", id: REMOTE, machine: "laptop", text: "Which one?", operationId: OP(77), revision: it.revision } });
   assert.equal(sent.body.outcome, "sent", JSON.stringify(sent.body));
   const mine = (await call(d, cfg, { p: "sent" })).body.items.find((x) => x.id === REMOTE);
@@ -422,8 +425,9 @@ test("home's own ask: Withdraw answers with Core's revision, the asker is told, 
   await call(f.d, cfg, { p: "items" });
   const r = await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "withdrawn", reason: "Plan changed" } });
   assert.equal(r.code, 200, JSON.stringify(r.body));
-  const wd = f.posts.at(-1);
+  const wd = f.posts.filter((x) => x.verb !== "feedback").at(-1);
   assert.deepEqual([wd.verb, wd.hostId, wd.decision, wd.expectedRevision], ["answer", undefined, "Declined by maya: Plan changed", "r1"]);
+  assert.equal(f.posts.at(-1).signal, "declined", "Maya's own Decline of her own card teaches her notes");
   assert.deepEqual(r.body.tell, { told: true, name: "lead" });
   assert.equal(f.home.get(HOME).state, "done", "Core closed the ask");
   assert.equal((await call(f.d, cfg, { p: "items" })).body.counts.withdrawn, 1, "the sidebar still counts the person's closed decline");

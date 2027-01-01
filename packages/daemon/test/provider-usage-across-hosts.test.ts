@@ -780,6 +780,17 @@ describe("round 4: the identity keys the label reads, from either provider", () 
   });
 });
 
+describe("#5537: a Claude row's paid-use fact from another host", () => {
+  it("is accepted with the fact or without it (an older daemon), and not with a malformed one", () => {
+    const older = claudeRow("org-1", "dev@example.com");
+    const claudeCredits = { observedAt: NOW, freshness: "fresh", creditAvailability: "available", availabilityReason: "the provider reports overage allowed (overageStatus: allowed)" };
+    expect(isUsageRow(older)).toBe(true);
+    expect(isUsageRow({ ...older, claudeCredits })).toBe(true);
+    expect(isUsageRow({ ...older, claudeCredits: { ...claudeCredits, creditAvailability: "yes" } })).toBe(false);
+    expect(isUsageRow({ ...older, claudeCredits: { ...claudeCredits, observedAt: undefined } })).toBe(false);
+  });
+});
+
 describe("#5203: Codex credit facts through the served HTTP path", () => {
   it("each host's row carries its own facts, verbatim, beside its own read time; none are merged, summed or borrowed", async () => {
     const a = await host("a", { now: () => NOW, codex: { credits: { hasCredits: true, unlimited: false, balance: "12.50" }, spendControlReached: false } });

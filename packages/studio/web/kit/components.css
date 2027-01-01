@@ -501,6 +501,13 @@ button.or-link { appearance: none; margin: 0; padding: 0; border: 0; background:
 .or-dot.connecting { box-sizing: border-box; background: none; border: 1.5px solid var(--or-control-ring, var(--or-line)); border-top-color: var(--or-signal);
   animation: or-btn-spin 900ms linear infinite; }
 @media (prefers-reduced-motion: reduce) { .or-dot.connecting { animation: none; } }
+/* An agent asleep (agent-state.mjs, 1.37.0): a crescent, its own mark, never the offline ring: Core stopped it while idle and new work wakes it.
+   Waking: the crescent pulses until the agent is up (still under reduced motion). */
+.or-dot:is(.asleep, .waking) { background: none; box-shadow: inset -2.5px -1px 0 0 var(--or-ready, var(--or-idle, var(--or-off))); }
+.or-dot.waking { animation: or-dot-wake 1.6s ease-in-out infinite; }
+@keyframes or-dot-wake { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .or-dot.waking { animation: none; } }
+.or-agent-card-state > .or-dot:is(.asleep, .waking) { background: none; }
 
 /* ---- Sidebar tree (app, the Agents, Home and Needs you sidebars): 13px rows 26px tall, 12px more indent per level (data-level="1".."6")
    with a 1px guide for each level above; a disclosure, an icon, the name, a right-aligned tabular count or a short tag, a status dot.
@@ -860,6 +867,18 @@ button.or-chip:focus-visible { outline: var(--or-focus); outline-offset: 2px; }
 openrig-shell > [slot="tools"] > .or-badge { position: absolute; top: 2px; right: 9px; }
 openrig-shell[narrow] > [slot="tools"] > .or-badge { top: 4px; right: auto; left: 50%; margin-left: 6px; }
 openrig-shell[narrow] > [slot="tools"] > or-icon > svg, openrig-shell[narrow] > [slot="tools"] > svg { width: 22px; height: 22px; }
+/* The label's place, set on the link by <openrig-shell> on hover or focus (1.33.2: declared here, so every var() the kit uses is its own). */
+openrig-shell > [slot="tools"] { --tip-x: -100vw; --tip-y: 0px; }
+/* 1.33.0: the icon-only strip (wide, no [tool-labels]): a section's label (the link's child after its icon, never its badge) shows beside the
+   icon on hover or keyboard focus, fixed where <openrig-shell> places it (--tip-x, --tip-y), so the strip's scrolling never clips it. */
+openrig-shell:not([narrow]):not([tool-labels]) > [slot="tools"] > :not(:first-child):not(.or-badge):not(.badge) { position: fixed; left: var(--tip-x);
+  top: var(--tip-y); z-index: 60; transform: translateY(-50%); padding: 4px 8px; border-radius: var(--or-radius-badge); background: var(--or-raised);
+  box-shadow: inset 0 0 0 1px var(--or-line), 0 6px 16px rgba(0, 0, 0, .35); color: var(--or-text); font: 500 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);
+  white-space: nowrap; pointer-events: none; opacity: 0; transition: opacity .12s; }
+openrig-shell:not([narrow]):not([tool-labels]) > [slot="tools"]:hover > :not(:first-child):not(.or-badge):not(.badge),
+openrig-shell:not([narrow]):not([tool-labels]) > [slot="tools"]:focus-visible > :not(:first-child):not(.or-badge):not(.badge) { opacity: 1; }
+openrig-shell:not([narrow]):not([tool-labels]) > [slot="tools"] > .or-badge { top: 1px; right: 1px; }
+@media (prefers-reduced-motion: reduce) { openrig-shell > [slot="tools"] > * { transition: none; } }
 
 /* ---- A stacked table on a phone (1.10.0): inside the app the rows are 38px (33px .dense), and a td's height also held each of a .stack
    row's cells, which then overlapped. A stacked cell is as tall as its words. ---- */
@@ -884,6 +903,21 @@ openrig-shell[narrow] > [slot="tools"] > or-icon > svg, openrig-shell[narrow] > 
 .or-composer textarea { flex: 1; min-width: 0; min-height: 44px; margin: 0; background: var(--or-panel); }
 openrig-shell[narrow] .or-thread { padding: 12px 16px 20px; }
 openrig-shell[narrow] .or-composer { padding: 8px 12px; }
+/* 1.35.0 (one UI): the chat box, Studio's: one rounded box, the text above a bar that holds an option (a checkbox), how to
+   send and Send. Enter sends, Shift+Enter is a new line (the page's own keys). The hint's words keep to one line; the bar wraps them first.
+   <form class="or-composer"><div class="or-cbox"><textarea rows="1" aria-label="Message lead"></textarea>
+     <div class="or-cbar"><span class="or-chint">Enter to send</span><button class="or-btn primary small">Send</button></div></div></form> */
+.or-cbox { display: flex; flex: 1; flex-direction: column; min-width: 0; border-radius: 12px; background: var(--or-panel); box-shadow: inset 0 0 0 1px var(--or-line);
+  transition: box-shadow .15s ease; }
+.or-cbox:focus-within { box-shadow: inset 0 0 0 1px var(--or-muted), 0 0 0 3px color-mix(in srgb, var(--or-signal) 18%, transparent); }
+.or-cbox textarea { flex: none; width: 100%; box-sizing: border-box; min-height: 44px; max-height: 240px; field-sizing: content; margin: 0; padding: 12px 16px 4px;
+  border: 0; border-radius: 12px 12px 0 0; background: none; box-shadow: none; resize: none; color: var(--or-text); font: 400 var(--or-body-size)/var(--or-body-lh) var(--or-sans); }
+.or-cbox textarea:focus, .or-cbox textarea:focus-visible { outline: none; box-shadow: none; }
+.or-cbar { display: flex; align-items: center; gap: 12px; padding: 4px 8px 8px 16px; }
+.or-cbar > .or-btn { flex: none; }
+.or-chint { margin-left: auto; min-width: 0; text-align: right; color: var(--or-placeholder); font-size: var(--or-meta-size); line-height: var(--or-meta-lh); }
+openrig-shell[narrow] .or-chint { display: none; }
+@media (prefers-reduced-motion: reduce) { .or-cbox { transition: none; } }
 
 /* ---- Lined facts (1.10.0, an agent's About): .or-kv.lined, each label and value on a row with a rule under it, no gap; the labels
    120-156px (96-112px on a phone). ---- */
@@ -911,6 +945,10 @@ openrig-shell[narrow] .or-kv.lined { grid-template-columns: minmax(96px, 112px) 
    (two classes) had won, so the chip took 3px 6px and the shell's line height, not the design's 4px 8px and 16px. */
 .or-chip.mono.or-agent-chip, .or-agent-chip { gap: 6px; padding: 4px 8px; letter-spacing: 0.1em; line-height: 16px; }
 .or-agent-chip > .or-dot { width: 6px; height: 6px; }
+/* 1.33.1 (one UI): in an agent's page head the state reads as a dot and its words in sentence case, as Studio's head has since
+   12-16 ("● Idle · 57 min"), never mono capitals in a box. The boards' cards keep the mono chip. */
+.or-agent-head .or-chip.mono.or-agent-chip { font-family: var(--or-sans); font-size: var(--or-meta-size); line-height: var(--or-meta-lh); text-transform: none;
+  letter-spacing: 0; background: none; box-shadow: none; padding-left: 0; padding-right: 0; color: var(--or-text-2); }
 .or-agent-sub { margin: 0; color: var(--or-muted); font: 400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans); }
 .or-agent-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .or-agent-tabs { padding: 0 28px; flex: none; }
@@ -938,7 +976,7 @@ openrig-shell[narrow] .or-agent-tabs > :is(a, button) { font-size: 14px; }
 .or-searchbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--or-space-2) var(--or-space-3); }
 .or-searchbar > .or-search { flex: 1 1 160px; width: auto; max-width: 360px; margin: 0; }
 .or-searchbar > .or-select { margin-left: auto; }
-@media (max-width: 767px) { .or-select, .or-select.lg, .or-composer textarea { font-size: 16px; } }   /* under 16px, iOS zooms on focus (.lg too: its font-size outweighs the plain rule) */
+@media (max-width: 767px) { .or-select, .or-select.lg, .or-composer textarea, .or-cbox textarea { font-size: 16px; } }   /* under 16px, iOS zooms on focus (.lg too: its font-size outweighs the plain rule; the chat box's since 1.35.0) */
 
 /* ---- A chip that is a link (1.11.0, People's locations and agents): <a class="or-chip" href="…"><svg class="or-icon">…</svg>example-lead</a>.
    The chip's look, never an underline (the ring marks it as something to press); its leading icon or app mark at 14px. ---- */
@@ -1059,6 +1097,8 @@ openrig-shell[narrow] .or-card-thumb { height: 56px; }
   /* Working is distinct from unavailable, including when a disabled working button suppresses its normal outline. */
   .or-btn[aria-busy="true"]:is(:disabled, [aria-disabled="true"]):not(:focus-visible), :where(.or-form) .btn[aria-busy="true"]:is(:disabled, [aria-disabled="true"]):not(:focus-visible) { outline: 1px solid CanvasText; color: CanvasText; }
   .or-menu-panel :is([role="menuitem"], a, button):focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+  /* 1.35.3: the chat box's focus is a shadow, which forced colors drop, so its edge and its focus are outlines here. */
+  .or-cbox { outline: 1px solid CanvasText; outline-offset: -1px; } .or-cbox:focus-within { outline: 2px solid Highlight; outline-offset: -2px; }
   .or-table th, .or-table td, .or-tabs { border-bottom: 1px solid CanvasText; }
   .or-tabs > :is([aria-current="page"], [aria-selected="true"], [aria-pressed="true"]) { outline: 2px solid Highlight; outline-offset: -2px; }
   .or-notice { border-left: 2px solid CanvasText; }
@@ -1096,7 +1136,7 @@ openrig-shell[narrow] .or-card-thumb { height: 56px; }
 .or-person-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: baseline; gap: var(--or-space-2) var(--or-space-3); }
 .or-person-lab { color: var(--or-muted); font: 400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono); letter-spacing: .12em; text-transform: uppercase; }
 .or-person-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.or-person-ic { display: inline-flex; width: 13px; height: 13px; color: var(--or-muted); }
+.or-person-ic { display: inline-flex; flex: none; width: 13px; height: 13px; color: var(--or-muted); }   /* never shrinks beside a long name */
 .or-person-ic > svg { width: 100%; height: 100%; }
 .or-person-more { color: var(--or-muted); font-size: var(--or-meta-size); }
 openrig-shell[narrow] .or-person-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
@@ -1128,3 +1168,8 @@ openrig-shell[narrow] .or-person-row { grid-template-columns: minmax(0, 1fr); ga
   .or-wait-mark i { animation: none; opacity: .5; }
   .or-wait-what, .or-wait-long { animation-duration: 0s; }
 }
+/* waiting(what, { lines }): grey placeholder lines where the content will be, so a page keeps its shape while it reads. */
+.or-wait.or-wait-ph { flex-wrap: wrap; }
+.or-wait-lines { flex-basis: 100%; display: grid; gap: 10px; margin-top: 12px; }
+.or-wait-lines i { display: block; height: 12px; border-radius: 4px; background: color-mix(in srgb, var(--or-text) 8%, transparent); }
+.or-wait-lines b { display: block; height: 10px; }

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildSeatContext, describeStartupSource, importsIn, managedBlocksIn, pointersIn, runtimeGuidanceFiles } from "../src/domain/seat-context.js";
+import { isPathInsideRoot } from "../src/domain/cwd-resolution.js";
 import { IDENTITY_ONLY_STARTUP_ASK } from "../src/domain/startup-first-input.js";
 import type { ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
 
@@ -95,11 +96,26 @@ describe("runtimeGuidanceFiles", () => {
   });
 });
 
+describe("isPathInsideRoot", () => {
+  it("accepts filenames and folders starting with '..' inside root while rejecting real traversal", () => {
+    expect(isPathInsideRoot("/a/b", "/a/b")).toBe(true);
+    expect(isPathInsideRoot("/a/b/..notes.md", "/a/b")).toBe(true);
+    expect(isPathInsideRoot("/a/b/..dir/guide.md", "/a/b")).toBe(true);
+    expect(isPathInsideRoot("/a/b/...", "/a/b")).toBe(true);
+    expect(isPathInsideRoot("/a", "/a/b")).toBe(false);
+    expect(isPathInsideRoot("/a/outside.md", "/a/b")).toBe(false);
+    expect(isPathInsideRoot("/a/b-sibling/file.md", "/a/b")).toBe(false);
+  });
+});
+
 describe("describeStartupSource", () => {
   it("names a file of a rig OpenRig ships as built into OpenRig", () => {
     const src = describeStartupSource({ path: "CULTURE.md", absolutePath: "/pkg/specs/rigs/launch/starter/CULTURE.md", ownerRoot: "/pkg/specs/rigs/launch/starter" }, "/pkg/assets", "/pkg/specs");
     expect(src).toEqual({ layer: "openrig", path: "/pkg/specs/rigs/launch/starter/CULTURE.md", describe: `Built into OpenRig, one of the rigs it ships (${path.join("rigs", "launch", "starter", "CULTURE.md")})` });
     expect(describeStartupSource({ path: "CULTURE.md", absolutePath: "/me/rigs/acme/CULTURE.md", ownerRoot: "/me/rigs/acme" }, "/pkg/assets", "/pkg/specs").layer).toBe("rig");
+    expect(describeStartupSource({ path: "..notes.md", absolutePath: "/pkg/assets/..notes.md", ownerRoot: "/pkg/assets" }, "/pkg/assets", "/pkg/specs").layer).toBe("openrig");
+    expect(describeStartupSource({ path: "..dir/CULTURE.md", absolutePath: "/pkg/specs/..dir/CULTURE.md", ownerRoot: "/pkg/specs" }, "/pkg/assets", "/pkg/specs").layer).toBe("openrig");
+    expect(describeStartupSource({ path: "file.md", absolutePath: "/pkg/assets-other/file.md", ownerRoot: "/pkg/assets-other" }, "/pkg/assets", "/pkg/specs").layer).toBe("rig");
   });
 });
 
@@ -126,6 +142,37 @@ describe("buildSeatContext", () => {
     const outside = ctx.pieces.find((p) => p.file === path.join(f.home, "shared", "team.md"))!;
     expect(outside.notes[0]).toMatch(/^It's outside the seat's folder, so Claude Code loads it only once external imports are approved/);
     expect(ctx.pieces.find((p) => p.file === path.join(f.cwd, "docs", "inside.md"))!.notes).toEqual([]);
+  });
+
+  it("treats '..'-prefixed imports and rule links inside the seat's folder as local, not external", () => {
+    const f = fixture();
+    const realRoot = fs.realpathSync(f.root);
+    const realCwd = path.join(realRoot, "work", "seat");
+    const realGuidance = path.join(realCwd, "CLAUDE.md");
+    const dotdotFile = write(path.join(realCwd, "..notes.md"), "# Local notes");
+    const dotdotDirFile = write(path.join(realCwd, "..dir", "guide.md"), "# Local guide");
+    const outsideFile = write(path.join(realRoot, "work", "outside.md"), "# Outside");
+    fs.writeFileSync(realGuidance, fs.readFileSync(realGuidance, "utf8").replace(
+      "Hand-written by the team.",
+      "Hand-written by the team. @..notes.md @..dir/guide.md @../outside.md",
+    ));
+    const ctx = buildSeatContext({
+      rigId: "r1", rigName: "acme", logicalId: "dev1.impl", session: null, runtime: "claude-code", cwd: realCwd,
+      launchedAt: null, guidanceFile: realGuidance, startupFiles: f.files, startupActions: [], projectionEntries: [], seatSkills: [], assetsRoot: f.assets, home: f.home,
+    });
+    expect(ctx.pieces.find((p) => p.file === dotdotFile)!.notes).toEqual([]);
+    expect(ctx.pieces.find((p) => p.file === dotdotDirFile)!.notes).toEqual([]);
+    expect(ctx.pieces.find((p) => p.file === outsideFile)!.notes[0]).toMatch(/^It's outside the seat's folder/);
+
+    if (process.platform !== "win32") {
+      const rulesDir = path.join(realCwd, ".claude", "rules");
+      fs.mkdirSync(rulesDir, { recursive: true });
+      fs.symlinkSync(dotdotFile, path.join(rulesDir, "local-link.md"));
+      fs.symlinkSync(outsideFile, path.join(rulesDir, "outside-link.md"));
+      const after = runtimeGuidanceFiles("claude-code", realCwd, realGuidance, f.home).after ?? [];
+      expect(after.find((r) => r.path.endsWith("local-link.md"))!.note).toBeUndefined();
+      expect(after.find((r) => r.path.endsWith("outside-link.md"))!.note).toMatch(/^It links to a file outside the seat's folder/);
+    }
   });
 
   it("gives the pieces in the order the seat meets them, each with where it came from", () => {
@@ -388,9 +435,11 @@ describe("readSeatContext for a seat with its own runtime home (#5439)", () => {
       const own = path.join(root, "accounts", "dev");
       fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
       fs.writeFileSync(path.join(home, ".claude", "CLAUDE.md"), "the daemon user's own\n");
+      write(path.join(home, ".claude", "skills", "daemon-only", "SKILL.md"), "---\nname: daemon-only\ndescription: From the daemon user's ~/.claude.\n---\nbody\n");
       fs.mkdirSync(path.join(own, "rules"), { recursive: true });
       fs.writeFileSync(path.join(own, "CLAUDE.md"), "the seat's own\n");
       fs.writeFileSync(path.join(own, "rules", "style.md"), "a rule\n");
+      write(path.join(own, "skills", "account-skill", "SKILL.md"), "---\nname: account-skill\ndescription: From the seat's CLAUDE_CONFIG_DIR.\n---\nbody\n");
       const db = cloneAllMigrationsTestDb();
       const rigs = new RigRepository(db);
       const rigId = rigs.createRig("acme").id;
@@ -401,9 +450,55 @@ describe("readSeatContext for a seat with its own runtime home (#5439)", () => {
       expect(files).toContain(path.join(own, "CLAUDE.md"));
       expect(files).toContain(path.join(own, "rules", "style.md"));
       expect(files).not.toContain(path.join(home, ".claude", "CLAUDE.md"));
+      const skillPieces = ctx.pieces.filter((p) => p.channel === "skills");
+      expect(skillPieces).toContainEqual(expect.objectContaining({
+        title: "account-skill",
+        file: path.join(own, "skills", "account-skill", "SKILL.md"),
+        source: expect.objectContaining({ layer: "user" }),
+      }));
+      expect(skillPieces.map((p) => p.title)).not.toContain("daemon-only");
       db.close();
     } finally {
       if (saved === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("tags user skills as layer 'user' even when the runtime home or home shares a path prefix with or lives inside cwd", () => {
+    const root = tmp();
+    try {
+      const cwd = path.join(root, "work");
+      const home = path.join(root, "work-home");
+      const runtimeHome = path.join(cwd, ".claude-account");
+      write(path.join(cwd, ".claude", "skills", "seat-skill", "SKILL.md"), "---\nname: seat-skill\ndescription: Seat-folder skill.\n---\nbody\n");
+      write(path.join(runtimeHome, "skills", "personal", "SKILL.md"), "---\nname: personal\ndescription: Personal skill inside cwd.\n---\nbody\n");
+      const claudeCtx = buildSeatContext({
+        rigId: "r1", rigName: "acme", logicalId: "dev.build", session: null, runtime: "claude-code", cwd,
+        launchedAt: null, guidanceFile: null, startupFiles: [], startupActions: [], projectionEntries: [], seatSkills: [],
+        assetsRoot: path.join(root, "assets"), home, runtimeHome,
+      });
+      const claudeSkills = claudeCtx.pieces.filter((p) => p.channel === "skills");
+      expect(claudeSkills.find((p) => p.title === "seat-skill")).toMatchObject({
+        file: path.join(cwd, ".claude", "skills", "seat-skill", "SKILL.md"),
+        source: { layer: "runtime" },
+      });
+      expect(claudeSkills.find((p) => p.title === "personal")).toMatchObject({
+        file: path.join(runtimeHome, "skills", "personal", "SKILL.md"),
+        source: { layer: "user" },
+      });
+
+      write(path.join(home, ".agents", "skills", "codex-user", "SKILL.md"), "---\nname: codex-user\ndescription: Codex user skill.\n---\nbody\n");
+      const codexCtx = buildSeatContext({
+        rigId: "r1", rigName: "acme", logicalId: "dev.build", session: null, runtime: "codex", cwd,
+        launchedAt: null, guidanceFile: null, startupFiles: [], startupActions: [], projectionEntries: [], seatSkills: [],
+        assetsRoot: path.join(root, "assets"), home,
+      });
+      const codexSkills = codexCtx.pieces.filter((p) => p.channel === "skills");
+      expect(codexSkills.find((p) => p.title === "codex-user")).toMatchObject({
+        file: path.join(home, ".agents", "skills", "codex-user", "SKILL.md"),
+        source: { layer: "user" },
+      });
+    } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });

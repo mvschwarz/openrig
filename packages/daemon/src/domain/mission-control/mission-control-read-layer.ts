@@ -121,7 +121,7 @@ export class MissionControlReadLayer {
   private readonly viewProjector: ViewProjector;
   private readonly streamStore: StreamStore | undefined;
   private readonly fleetCliCapability: MissionControlFleetCliCapability;
-  private readonly defaultOperatorSession: string;
+  private defaultOperatorSession: string;
 
   constructor(deps: ReadLayerDeps) {
     this.queueRepo = deps.queueRepo;
@@ -129,6 +129,11 @@ export class MissionControlReadLayer {
     this.streamStore = deps.streamStore;
     this.fleetCliCapability = deps.fleetCliCapability;
     this.defaultOperatorSession = deps.defaultOperatorSession ?? "";
+  }
+
+  /** Rename updates the running binding; ordinary hand-edited settings retain their startup-only behavior. */
+  applySeatRenameMove(from: string, to: string): void {
+    if (this.defaultOperatorSession === from) this.defaultOperatorSession = to;
   }
 
   /** V0.3.1 slice 05 — public getter for the resolved operator seat
@@ -169,12 +174,13 @@ export class MissionControlReadLayer {
       viewName: "my-queue", rows: [],
       meta: { rowCount: 0, degradedFields: ["operator identity unavailable or ambiguous: inspect rig gateway human list --json and select an address"] },
     };
-    const items = this.queueRepo.list({
+    // The tier is filtered in the query, so newer non-gate items can't push an older gate out of the bound.
+    const humanGateOnly = this.queueRepo.list({
       destinationSession: operatorSession,
       state: ["pending", "in-progress", "blocked"],
+      tier: "human-gate",
       limit: ACTIVE_WORK_LIMIT,
     });
-    const humanGateOnly = items.filter((q) => q.tier === "human-gate");
     return {
       viewName: "my-queue",
       rows: humanGateOnly.map((q) => qitemToRow(q, { defaultReadCost: "skim/approve" })),
@@ -183,11 +189,11 @@ export class MissionControlReadLayer {
   }
 
   private readHumanGate(): MissionControlReadResult {
-    const items = this.queueRepo.list({
+    const humanGateOnly = this.queueRepo.list({
       state: ["pending", "in-progress", "blocked"],
+      tier: "human-gate",
       limit: ACTIVE_WORK_LIMIT,
     });
-    const humanGateOnly = items.filter((q) => q.tier === "human-gate");
     return {
       viewName: "human-gate",
       rows: humanGateOnly.map((q) => qitemToRow(q, { defaultReadCost: "skim/approve" })),
@@ -230,12 +236,12 @@ export class MissionControlReadLayer {
   }
 
   private readRecentShips(): MissionControlReadResult {
-    const done = this.queueRepo.list({
+    // Picked by latest update in the query: an item created long ago but closed just now is a recent ship.
+    const top = this.queueRepo.list({
       state: ["done", "handed-off"],
-      limit: RECENT_SHIPS_LIMIT * 4,
+      sortByUpdated: true,
+      limit: RECENT_SHIPS_LIMIT,
     });
-    done.sort((a, b) => b.tsUpdated.localeCompare(a.tsUpdated));
-    const top = done.slice(0, RECENT_SHIPS_LIMIT);
     return {
       viewName: "recent-ships",
       rows: top.map((q) => qitemToRow(q, { defaultReadCost: "summary-only" })),

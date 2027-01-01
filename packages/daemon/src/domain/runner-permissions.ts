@@ -361,14 +361,18 @@ export type RunnerPermissionRequest = {
 };
 
 export type SubmitRefusalCode = "denied_by_seat" | "duplicate_request" | "invalid_permission_request" | "options_unsupported" | "turn_withdrawn";
-export type SubmitResult =
+export type SubmitResult = (
   | { ok: true; askId: string; created: boolean; askedOf?: string; answerBy?: string }
   | { ok: true; state: "permitted"; optionId: string; reason: string; policyDigest?: string }
   /** A native ask nobody can be asked: nothing is decided, and the harness's own prompt carries on. */
   | { ok: true; state: "not_asked"; reason: string }
   /** Keep the legacy refusal code so older runners refuse; policy-aware runners can use their offered once rejection. */
   | { ok: false; code: "denied_by_seat"; refusalSource: "policy"; message: string }
-  | { ok: false; code: SubmitRefusalCode; message: string };
+  | { ok: false; code: SubmitRefusalCode; message: string }
+) & {
+  /** The saved policy could not be read; this does not mean no policy was selected. */
+  policyReadFailed?: true;
+};
 /** What a native ask's read adds: how it was answered and by whom, the words for the harness's agent, why it ended, and
  *  whether the hook took the answer and the tool call later completed. */
 export type NativeReadFacts = {
@@ -628,7 +632,16 @@ export class RunnerPermissions {
       return { ok: false, code: "denied_by_seat",
         message: "This seat's operator chose to refuse its runner's permission requests (rig seat set-permissions-to --deny). Refuse the request and hold attention." };
     }
-    const policy = decideRunnerPolicy(this.deps.policyOf?.(seat.nodeId), request.policyDigest, request.toolCall);
+    let policyText: string | undefined;
+    const diagnostic: Pick<SubmitResult, "policyReadFailed"> = {};
+    try { policyText = this.deps.policyOf?.(seat.nodeId); }
+    catch {
+      // Read errors can contain the saved environment. Log only the failed operation and seat identity.
+      console.error(`[runner-permissions] permission policy read failed for ${seat.sessionName}`);
+      diagnostic.policyReadFailed = true;
+    }
+    // A carried digest still refuses when the read fails; without one, retain the ordinary answered path.
+    const policy = decideRunnerPolicy(policyText, request.policyDigest, request.toolCall);
     // Policy decisions never open a human ask; retire their predecessor here
     // without changing default permits or putting a cleanup ahead of --deny.
     if (policy.state !== "off") {
@@ -637,7 +650,8 @@ export class RunnerPermissions {
     }
     // Existing runners treat unknown errors as an outage and permit by default. Use their established refusal code
     // even when they have not relaunched with the policy (or do not implement policy-aware mode).
-    if (policy.state === "refused") return { ok: false, code: "denied_by_seat", refusalSource: "policy", message: policy.reason };
+    if (policy.state === "refused") return { ...diagnostic, ok: false, code: "denied_by_seat", refusalSource: "policy",
+      message: diagnostic.policyReadFailed ? "This seat's saved permission policy couldn't be read, so the request is refused." : policy.reason };
     if (policy.state === "permitted") {
       const once = request.options.filter((option) => option.kind === "allow_once");
       if (once.length !== 1 || new Set(request.options.map((option) => option.optionId)).size !== request.options.length)
@@ -658,8 +672,8 @@ export class RunnerPermissions {
     const reject = request.options.find((option) => option.kind === "reject_once") ?? request.options.find((option) => option.kind === "reject_always");
     // OpenRig's default is permit: when no one can be asked, the agent gets its own allow option at once.
     const permit = (why: string): SubmitResult => {
-      if (this.turnFenced(seat.nodeId, request)) return { ok: false, code: "turn_withdrawn", message: "Native turn permissions are withdrawn." };
-      if (!allow) return { ok: false, code: "options_unsupported", message: `No one can be asked (${why}), and the agent offered no allow option to permit.` };
+      if (this.turnFenced(seat.nodeId, request)) return { ...diagnostic, ok: false, code: "turn_withdrawn", message: "Native turn permissions are withdrawn." };
+      if (!allow) return { ...diagnostic, ok: false, code: "options_unsupported", message: `No one can be asked (${why}), and the agent offered no allow option to permit.` };
       // One record per request and turn: a resubmitted request finds its record already there.
       const key = JSON.stringify([seat.nodeId, seat.generation, request.nativeRef, request.requestId, request.turnId]);
       this.recordPermit(`runner-permit-request-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`, seat.sessionName, seat.nodeId, () => [
@@ -669,7 +683,7 @@ export class RunnerPermissions {
         `- **Option given:** ${optionText(allow.name, allow.kind, allow.optionId)}.`,
         `- **Conversation:** ${request.nativeRef}, turn ${request.turnId}, request ${request.requestId}.`,
       ]);
-      return { ok: true, state: "permitted", optionId: allow.optionId, reason: why };
+      return { ...diagnostic, ok: true, state: "permitted", optionId: allow.optionId, reason: why };
     };
     const owner = selected ? resolvePermissionOwner(selected, this.deps.humanRegistry) : defaultPermissionOwner(this.deps.humanRegistry);
     if (!owner.ok) return permit(selected ? `the person chosen for this seat can't be asked: ${owner.message}` : `no one can be asked: ${owner.message}`);
@@ -679,12 +693,13 @@ export class RunnerPermissions {
       return permit("these options can't be shown to a person: an ask takes 2-4 options with distinct ids of letters, digits, \"-\" or \"_\"");
     }
 
-    this.withdrawEarlierGenerations(seat);
+    try { this.withdrawEarlierGenerations(seat); }
+    catch (error) { console.error(`[runner-permissions] the predecessor asks of ${seat.sessionName} weren't retired`, error); }
     const askId = RunnerPermissions.askIdFor(seat, request);
     const existing = this.deps.queueRepo.getById(askId);
     if (existing) {
-      if (tagValue(existing, TURN_TAG) === request.turnId) return { ok: true, askId, created: false };
-      return { ok: false, code: "duplicate_request", message: `Request ${request.requestId} of this conversation was already submitted in turn ${tagValue(existing, TURN_TAG)}.` };
+      if (tagValue(existing, TURN_TAG) === request.turnId) return { ...diagnostic, ok: true, askId, created: false };
+      return { ...diagnostic, ok: false, code: "duplicate_request", message: `Request ${request.requestId} of this conversation was already submitted in turn ${tagValue(existing, TURN_TAG)}.` };
     }
 
     // The agent's own text, shown to the person: bounded like the summary.
@@ -724,9 +739,9 @@ export class RunnerPermissions {
       });
       if (this.turnFenced(seat.nodeId, request)) {
         this.withdrawOne(seat, askId, "turn_cancelled");
-        return { ok: false, code: "turn_withdrawn", message: "Native turn ended while the ask was being submitted." };
+        return { ...diagnostic, ok: false, code: "turn_withdrawn", message: "Native turn ended while the ask was being submitted." };
       }
-      return { ok: true, askId, created: true };
+      return { ...diagnostic, ok: true, askId, created: true };
     } finally {
       const remaining = counts.get(key)! - 1;
       if (remaining) counts.set(key, remaining); else counts.delete(key);
@@ -823,7 +838,7 @@ export class RunnerPermissions {
           "- **Their words go to OpenRig as data, never through the shell.** The openrig plugin's `rig_seat_decide_permission` tool takes them as they are. With the command, keep their words and your reason in single quotes, as below, and write each `'` inside them as `'\\''`. Inside double quotes, a backtick or `$(` in their words would run as a command before OpenRig records them.",
           `- **A plain yes or no is their own answer.** Pass it on exactly, with no second confirmation: \`rig seat decide-permission ${askId} --option ${allowId} --relay --person-said='<their exact words>'\` (or \`--option ${rejectId}\`). It's recorded as relayed by you, with their words as you report them: unconfirmed, since OpenRig doesn't get it from them.`,
           `- **Words or a condition** ("yes, but not on main"): judge whether this exact action meets them. If it does, \`--option ${allowId}\`; if it doesn't, \`--option ${rejectId}\`, each with \`--reason='<why>' --person-said='<their exact words>'\`. A deny takes their words back to ${seat.sessionName}'s agent so it can adapt; it's recorded as your judgment, not their no, with their words as you report them. If you can't tell what they meant, ask them again.`,
-          `- **A standing instruction of theirs covers it** ("don't ask me about running the tests"): check what this exact action touches against what they asked to be asked about. If their earlier words clearly cover it, decide it under them without asking again (\`--option ${allowId}\`, or \`--option ${rejectId}\` if their words say no), with \`--reason='<why their words cover this>' --person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask. The first time you decide under their words, ask them: "Do you want me to keep that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for ${seat.sessionName} with \`rig seat set-permissions ${seat.sessionName} --rules <file>\`, scoped exactly as they said it (it applies from the seat's next launch or resume).`,
+          `- **A standing instruction of theirs covers it** ("don't ask me about running the tests"): check what this exact action touches against what they asked to be asked about. If their earlier words clearly cover it, decide it under them without asking again (\`--option ${allowId}\`, or \`--option ${rejectId}\` if their words say no), with \`--reason='<why their words cover this>' --person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask. The first time you decide under their words, ask them: "Do you want me to keep that for <agent> from now on, so it doesn't ask again in a new conversation?" On their yes, keep it for ${seat.sessionName} with \`rig seat set-permissions ${seat.sessionName} --rules <file> --reason='<why>'\`, scoped exactly as they said it (it applies from the seat's next launch or resume). \`--rules\` replaces the seat's saved rules, so put its current allow, ask and deny entries in \`<file>\` with the new one: \`rig export <its rig> -o <a new file>\` writes them as that seat's \`claude_permissions\` (a seat listed without it has none saved), and its authored spec can be out of date. A seat pool's agent isn't in the export: it took its model's \`claude_permissions\` there when the pool added it, and \`rig seat status ${seat.sessionName} --json\` shows its saved denies exactly, as \`permissions.account.openRigAdds.claudeDeny\` (the allow and ask lists beside it can also hold OpenRig's own entries).`,
           "- **Never decide without their answer or a standing instruction of theirs that covers this action.** If there's neither, leave it: the prompt waits in the seat's terminal.",
           `- **If they say to stop asking,** act on what they mean, and ask back once only if it stays unclear: routine work they've already allowed (decide prompts like this one under their words, as above); a lasting setting for the seat (offer \`rig seat set-permissions\` for the seats and actions they name, which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it); or pausing or stopping the work (do that, rather than muting the prompts).`,
           `- **Answer here, not in ${seat.sessionName}'s terminal,** even when you see its prompt there: keys typed into the seat answer the prompt in the terminal and end this ask. The openrig plugin's \`rig_seat_decide_permission\` tool takes the same answer as the command.`,

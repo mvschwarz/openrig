@@ -31,6 +31,25 @@ to have exited (identity reason `pane_exited`) reads `exited`, with `startupStat
 record is running but the LIFECYCLE is `attention_required` (for example, the seat's startup or restore needs
 attention, or OpenRig can't confirm the pane's process as the seat's runtime, such as a bare shell), its human
 output reads `Session: needs attention`, as `rig ps` reads `att`.
+A recorded-running seat whose tmux server doesn't answer (a tmux call got no answer, and a 5 s check got none
+either) has the LIFECYCLE `not_answering`, unless it also needs attention, which keeps `attention_required`.
+`rig ps` doesn't count it as RUNNING and shows its rig's STATUS as `not answering`, and its LIFECYCLE too unless a
+seat needs attention. The node views show `no answer` in their narrow cells, `not answering` as the REASON,
+and a `Terminal` line, and `rig seat status` reads `Session: not answering` (`Session: needs attention` when its
+LIFECYCLE is `attention_required`; a needs-input signal alone doesn't change it). It isn't evidence that the seat stopped.
+While it lasts, a send that hasn't typed anything yet ends and says so, and a send that meets it while typing says its
+paste or Enter is unconfirmed. For an ordinary message typed to a Claude Code or Codex seat whose input box read clear
+just before the paste, the next ordinary send to that seat reads that box before it types; a send with its own input
+rule (managed compaction, a deliberate interaction) doesn't. If that read fails while the server answers, the next
+message is typed anyway and says it may have joined the earlier one: check the box with `rig capture`. That record lives
+in the daemon's memory only, so after a daemon restart the next send doesn't know the earlier text is OpenRig's: check
+the box after a restart too. Otherwise (any other send, a send with its own input rule,
+or a box that wasn't clear, where the text may be a person's draft and, with `transport.draft_delivery` set to deliver,
+a later send can join it), check the input box (`rig capture`) before sending again. Queued work
+waits until the server answers, with one exception: a plain message the hook bridge queued and then handed to a typed
+attempt, which meets the freeze while its paste is being prepared, ends failed with nothing typed and isn't sent again.
+Send it again once the server answers. A slow server whose calls keep getting answers within about 10 s doesn't read as not
+answering.
 Beside the LIFECYCLE, a recorded-running agent seat whose current identity check saw a shell as the pane's foreground
 command, without verifying the seat's agent there, serves `agentLiveness` (`agent_liveness` in `rig seat status`):
 `{ state: "not_verified", reason: "shell_foreground", command, observedAt }`, once its startup is no longer pending. It
@@ -150,9 +169,30 @@ attention stays unknown while its existing prompt, startup and error hints remai
   with a non-blank name) and no recorded wake is an event-only HELD. Its owner chose to wait on something outside, so it is healthy:
   it stays on the held view and in `rig parked` with its blocker and last update, and no
   reminder fires for it. `rig queue resolve <id> --decision "<what happened>"` ends it.
-  Other typed gates, custom blockers and plain holds read as before.
+  Other typed gates, custom blockers and plain holds read as before. When a positively idle seat's only work is healthy
+  HELD row(s) waiting on another open agent task, the seat still reads healthy and not parked; the existing parked-owner
+  reminder may send one neutral reminder per unchanged wait showing the dependency, continuation, dependency state, and
+  assigned agent's activity (leaving both tasks, the dependency, and any review requirement unchanged, and skipping waits
+  on people, external events or other gates, and seats at an input prompt).
 - **DONE-UNSEEN** — finished work whose completion nobody consumed (herdr derives it as
   idle ∧ unseen). Declared as a concept only; no surface computes it yet.
+
+## Park history in the held view
+
+`rig view show held [--rig <name>] [--limit <n>]` includes `park_history` for
+currently blocked rows. `startedAt` is the first recorded transition in the
+current uninterrupted blocked period. Changing the blocker while remaining
+blocked keeps that start; leaving blocked begins a new period on the next park.
+`recordedRearms` counts subsequent transitions with an armed-wake receipt after
+the initial arm. Notes and fired-wake receipts do not add to it. This describes
+recorded history, including archived transitions, rather than current wake health.
+
+`status: "unknown"`, a null value and a `reason` identify missing facts. Without
+the preceding nonblocked boundary, both values are unknown. If the boundary is
+known but wake history or the initial arm is absent, the start remains known and
+the count is unknown. Row creation and last-update times are never substitutes.
+The view preserves its existing filters and ordering. Reading it creates no work
+and wakes nobody because a park is old or has been re-armed often.
 
 ## Reconciliation with prior art
 

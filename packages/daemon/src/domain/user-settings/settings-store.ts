@@ -143,8 +143,11 @@ export const SETTINGS_VALID_KEYS = [
   "ui.timezone",
   // The web UI pages and assets are off unless this is true (read at daemon start).
   "ui.enabled",
-  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
-  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  // Studio's daily Press reminders; false stops the ones Studio registered. Read at every Studio start.
+  "press.enabled",
+  // The managed Studio's environment file: a door (a server hooks module) in front of it and the settings that go with it
+  // (studio-environment.ts), read and checked at every Studio start; one that fails a check keeps Studio off with the reason.
+  // Default unset: the local owner's Studio.
   "studio.environment_file",
   // TUI topology: whether a remote rig's seats may be read through this daemon (off by default).
   "ui.topology_remote_seats",
@@ -179,6 +182,12 @@ export const SETTINGS_VALID_KEYS = [
   // Codex runtime. When false, operator is managing Codex config
   // independently — daemon does NOT mutate.
   "runtime.codex.hooks_enabled",
+  // Opt-in pre-review window for a Codex seat's PermissionRequest hook.
+  // 0/unset (default) = off, byte-identical to the pre-feature path. A
+  // whole number of seconds, clamped to 0..120; the permission-answer
+  // hook clamps again defensively since this value is also readable as
+  // a seat env var outside the store's own validation.
+  "runtime.codex.prereview_window_seconds",
   "runtime.readiness_timeout_seconds",
   // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10:
   // 9 keys (lockstep with cli/src/config-store.ts VALID_KEYS).
@@ -229,6 +238,8 @@ export const SETTINGS_VALID_KEYS = [
   "terminal.history_limit",
   "terminal.fixed_geometry",
   "terminal.inherit_tmux_environment",
+  // macOS window launcher app choice; CLI-read, twin of the CLI key (#5642).
+  "terminal.macos_app",
   // Slice 15 (OPR.0.7.0.15) — compact command-output defaults; CLI-read, twin of the CLI key.
   "output.compact",
   "output.whoami_peers",
@@ -284,6 +295,8 @@ export const SETTINGS_VALID_KEYS = [
   // Slice 22 outcome 9 — stream retention: unreferenced items older than N days or beyond the newest N.
   "retention.stream_days",
   "retention.stream_max_items",
+  // #4903: exec run events, removed this many days after the run's outcome; 0 keeps them.
+  "retention.exec_run_events_days",
   "stream.intake",
   "retention.batch_size",
   // S04 (OPR.0.5.5.4) — pickup-receipt stall threshold; net-new key, OPENRIG_* only,
@@ -351,6 +364,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "press.enabled": { primary: "OPENRIG_PRESS_ENABLED" },
   "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.preview.default_lines": { primary: "OPENRIG_UI_PREVIEW_DEFAULT_LINES" },
@@ -373,6 +387,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   // OPENRIG_X primary only per the post-rename 5-key boundary doctrine
   // (no RIGGED_X legacy on net-new keys).
   "runtime.codex.hooks_enabled": { primary: "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED" },
+  "runtime.codex.prereview_window_seconds": { primary: "OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS" },
   "runtime.readiness_timeout_seconds": { primary: "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS" },
   // Slice 27 — Claude auto-compaction policy. Net-new keys; OPENRIG_X
   // primary only.
@@ -404,6 +419,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "terminal.history_limit": { primary: "OPENRIG_TERMINAL_HISTORY_LIMIT" },
   "terminal.fixed_geometry": { primary: "OPENRIG_TERMINAL_FIXED_GEOMETRY" },
   "terminal.inherit_tmux_environment": { primary: "OPENRIG_TERMINAL_INHERIT_TMUX_ENVIRONMENT" },
+  "terminal.macos_app": { primary: "OPENRIG_TERMINAL_MACOS_APP" },
   "output.compact": { primary: "OPENRIG_OUTPUT_COMPACT" },
   "output.whoami_peers": { primary: "OPENRIG_OUTPUT_WHOAMI_PEERS" },
   "output.rebuild_recaps": { primary: "OPENRIG_OUTPUT_REBUILD_RECAPS" },
@@ -437,6 +453,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "retention.watchdog_keep_per_job": { primary: "OPENRIG_RETENTION_WATCHDOG_KEEP_PER_JOB" },
   "retention.stream_days": { primary: "OPENRIG_RETENTION_STREAM_DAYS" },
   "retention.stream_max_items": { primary: "OPENRIG_RETENTION_STREAM_MAX_ITEMS" },
+  "retention.exec_run_events_days": { primary: "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS" },
   "stream.intake": { primary: "OPENRIG_STREAM_INTAKE" },
   "retention.batch_size": { primary: "OPENRIG_RETENTION_BATCH_SIZE" },
   // S04 — net-new key; OPENRIG_* primary only.
@@ -491,6 +508,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "press.enabled": ["press", "enabled"],
   "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.preview.default_lines": ["ui", "preview", "defaultLines"],
@@ -509,6 +527,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "feed.subscriptions.progress": ["feed", "subscriptions", "progress"],
   "feed.subscriptions.audit_log": ["feed", "subscriptions", "auditLog"],
   "runtime.codex.hooks_enabled": ["runtime", "codex", "hooksEnabled"],
+  "runtime.codex.prereview_window_seconds": ["runtime", "codex", "prereviewWindowSeconds"],
   "runtime.readiness_timeout_seconds": ["runtime", "readinessTimeoutSeconds"],
   "policies.claude_compaction.preparation_root": ["policies", "claudeCompaction", "preparationRoot"],
   "policies.claude_compaction.enabled": ["policies", "claudeCompaction", "enabled"],
@@ -537,6 +556,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "terminal.history_limit": ["terminal", "historyLimit"],
   "terminal.fixed_geometry": ["terminal", "fixedGeometry"],
   "terminal.inherit_tmux_environment": ["terminal", "inheritTmuxEnvironment"],
+  "terminal.macos_app": ["terminal", "macosApp"],
   "output.compact": ["output", "compact"],
   "output.whoami_peers": ["output", "whoamiPeers"],
   "output.rebuild_recaps": ["output", "rebuildRecaps"],
@@ -569,6 +589,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "retention.watchdog_keep_per_job": ["retention", "watchdogKeepPerJob"],
   "retention.stream_days": ["retention", "streamDays"],
   "retention.stream_max_items": ["retention", "streamMaxItems"],
+  "retention.exec_run_events_days": ["retention", "execRunEventsDays"],
   "stream.intake": ["stream", "intake"],
   "retention.batch_size": ["retention", "batchSize"],
   "queue.pickup_stall_threshold_minutes": ["queue", "pickupStallThresholdMinutes"],
@@ -889,6 +910,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "ui.preview.default_lines": return 50;
     case "ui.timezone": return "America/Los_Angeles";
     case "ui.enabled": return true;
+    case "press.enabled": return true;
     case "studio.environment_file": return "";
     case "ui.topology_remote_seats": return false;
     case "recovery.auto_drive_provider_prompts": return false;
@@ -911,6 +933,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     // Daemon ensures `codex_hooks = true` in ~/.codex/config.toml on
     // launch unless operator explicitly sets to false.
     case "runtime.codex.hooks_enabled": return true;
+    case "runtime.codex.prereview_window_seconds": return 0;
     case "runtime.readiness_timeout_seconds": return 30;
     // Slice 27 — Claude auto-compaction policy defaults. Opt-in
     // default-off; threshold 80% per spec. Pre/post defaults point at
@@ -948,6 +971,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "terminal.history_limit": return 10000;
     case "terminal.fixed_geometry": return false;
     case "terminal.inherit_tmux_environment": return false;
+    case "terminal.macos_app": return "";
     case "output.compact": return false;
     case "output.whoami_peers": return 8;
     case "output.rebuild_recaps": return 3;
@@ -987,6 +1011,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "retention.watchdog_keep_per_job": return 50;
     case "retention.stream_days": return 30;
     case "retention.stream_max_items": return 20000;
+    case "retention.exec_run_events_days": return 30; // 0 = keep
     case "stream.intake": return "queue.worker";
     case "retention.batch_size": return 500;
     case "queue.pickup_stall_threshold_minutes": return 3;
@@ -1005,6 +1030,15 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
 function coerceValue(key: SettingsValidKey, raw: string, workspaceRoot: string): string | number | boolean {
   const def = getDefaultValue(key, workspaceRoot);
   if (typeof def === "number") {
+    // This key caps rather than rejects an out-of-range whole number, so a person (or a seat
+    // launched with a hand-set env var) who overshoots the window gets the longest/shortest
+    // window instead of a failed write.
+    if (key === "runtime.codex.prereview_window_seconds") {
+      if (!/^-?\d+$/.test((raw ?? "").trim())) {
+        throw new Error(`Invalid value for ${key}: must be a whole number of seconds, got "${raw}"`);
+      }
+      return Math.min(120, Math.max(0, parseInt(raw, 10)));
+    }
     const n = parseInt(raw, 10);
     if (isNaN(n)) throw new Error(`Invalid value for ${key}: expected a number, got "${raw}"`);
     return n;
@@ -1034,6 +1068,7 @@ function choiceConstraint(choices: readonly string[], message: (raw: string) => 
   });
 }
 const PROVIDER_SELECTED_CHOICES: readonly string[] = ["", "claude", "codex", "claude,codex", "codex,claude"];
+const MACOS_APP_CHOICES: readonly string[] = ["", "ghostty", "terminal", "iterm2"];
 
 function positiveIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
@@ -1072,7 +1107,7 @@ function seatScaleRigListConstraint(raw: string): void {
 
 const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "studio.environment_file": (raw) => {
-    // A sign-in door's settings file: an absolute path, or "" for none (the ordinary local Studio). Set, Studio stays off.
+    // The managed Studio's environment file: an absolute path, or "" for none (the ordinary local Studio).
     if (raw.trim() && !path.isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
   },
   "skills.core_leave_out": (raw) => {
@@ -1095,10 +1130,23 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
     positiveIntegerConstraint("policies.seat_scale.max_reaps_per_24h")(raw, value);
     if (typeof value !== "number" || value > 10000) throw new RangeError("Seat reap cap must be 1..10000 reaps per 24h");
   },
+  // Range is clamped in coerceValue, not rejected here - this only guards the file-read path
+  // (a hand-edited config.json) against a value of the wrong shape entirely.
+  "runtime.codex.prereview_window_seconds": (_raw, value) => {
+    if (typeof value !== "number" || !Number.isInteger(value)) {
+      throw new Error("Codex pre-review window must be a whole number of seconds");
+    }
+  },
   "policies.seat_scale.protected_rigs": seatScaleRigListConstraint,
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
   "terminal.tmux_server": choiceConstraint(["inherit", "isolated"],
     (raw) => `Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`),
+  // Check the typed value: a hand-edited ["iterm2"] stringifies to a valid raw.
+  "terminal.macos_app": described({ choices: MACOS_APP_CHOICES }, (raw, value) => {
+    if (typeof value !== "string" || !MACOS_APP_CHOICES.includes(value)) {
+      throw new Error(`Invalid value for terminal.macos_app: must be "", "ghostty", "terminal", or "iterm2", got "${raw}"`);
+    }
+  }),
   // #4166 review: the daemon must reject what the CLI's retryInteger rejects, so both
   // writers stay in lockstep (same bounds, same style as the seat_scale entries above).
   "transport.retry_enabled": (_raw, value) => {
@@ -1307,6 +1355,13 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
       throw new Error(`Invalid value for retention.closed_content_days: must be an integer >= 0 (0 keeps the content), got "${raw}"`);
     }
   },
+  "retention.exec_run_events_days": (raw, coerced) => {
+    // As retention.send_log_text_days below: a saved 1e21 reads back as the same whole number, never as the 30-day default.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.exec_run_events_days: must be an integer >= 0 (0 keeps them), got "${raw}"`);
+    }
+  },
   "retention.closed_metadata_days": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
@@ -1396,6 +1451,33 @@ function coerceAndValidate(key: SettingsValidKey, raw: string, workspaceRoot: st
   const coerced = coerceValue(key, raw, workspaceRoot);
   validateKeyConstraints(key, raw, coerced);
   return coerced;
+}
+
+
+/** policies.claude_compaction.enabled as read from config.json (#4364): the exact spellings true, "true", 1 and "1" are on, and
+ *  false, "false", 0 and "0" are off. Any other value keeps its effect from before this rule, on (a JavaScript truthy
+ *  value), with a warning that the setting should be a JSON boolean. Missing, null and "" never reach here (they fall back
+ *  to off). Lockstep with the other reader. */
+export function claudeCompactionEnabledFromFile(value: unknown): { value: unknown; warning?: string } {
+  if (value === true || value === "true" || value === 1 || value === "1") return { value: true };
+  if (value === false || value === "false" || value === 0 || value === "0") return { value: false };
+  // Any other value keeps exactly the effect it had: the value itself, which OpenRig's own check reads by truthiness and the
+  // launcher's strict check (=== true) doesn't read as an opt-in, so Claude's own idle compaction stays. Its description
+  // never throws (a value too deep to serialize is named by its type).
+  let shown: string;
+  try { shown = JSON.stringify(value) ?? String(value); } catch { shown = Array.isArray(value) ? "an array" : `a ${typeof value}`; }
+  if (shown.length > 80) shown = Array.isArray(value) ? "an array" : `a ${typeof value}`;
+  return { value, warning: `file value for policies.claude_compaction.enabled is ${shown}, not a JSON boolean; `
+    + `it keeps its effect from before (OpenRig's own compaction reads it as ${value ? "on" : "off"}; Claude's own idle compaction stays). `
+    + "Write true or false (rig config set policies.claude_compaction.enabled true|false)" };
+}
+
+/** The warning above, printed once per distinct text in this process, not on every policy read. */
+const warnedCompactionValues = new Set<string>();
+function warnCompactionValueOnce(prefix: string, warning: string): void {
+  if (warnedCompactionValues.has(warning)) return;
+  warnedCompactionValues.add(warning);
+  process.stderr.write(`${prefix} ${warning}\n`);
 }
 
 function validateTypedFileValue(key: SettingsValidKey, value: string | number | boolean): void {
@@ -1511,6 +1593,17 @@ export class SettingsStore {
     this.configPath = configPath ?? DEFAULT_CONFIG_PATH;
   }
 
+  /** Read-only references for rename preflight, including a saved value hidden by an environment override. */
+  explicitValues(key: SettingsValidKey): Array<{ source: "env" | "file"; value: unknown; location: string }> {
+    const values: Array<{ source: "env" | "file"; value: unknown; location: string }> = [];
+    const env = readEnv(ENV_MAP[key].primary, ENV_MAP[key].legacy);
+    if (env !== undefined && env !== "") values.push({ source: "env", value: env, location: ENV_MAP[key].primary });
+    const file = getNestedValue(this.readConfigFile(), KEY_TO_PATH[key]);
+    if (file !== undefined && file !== null && file !== "") values.push({ source: "file", value: file,
+      location: `${this.configPath}: ${KEY_TO_PATH[key].join(".")}` });
+    return values;
+  }
+
   resolveOne(key: SettingsValidKey, fileConfig?: Record<string, unknown>, workspaceRoot?: string): ResolvedSetting {
     const fc = fileConfig ?? this.readConfigFile();
     assertNoRemovedContextSetting(fc);
@@ -1567,6 +1660,11 @@ export class SettingsStore {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, wr);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
         return { value: defaultValue, source: "default", defaultValue };
+      }
+      if (key === "policies.claude_compaction.enabled") {
+        const read = claudeCompactionEnabledFromFile(fileVal);
+        if (read.warning) warnCompactionValueOnce("[openrig-settings]", read.warning);
+        return { value: read.value as string | number | boolean, source: "file", defaultValue };
       }
       // Validate the file-source value too. Hand-edited config.json
       // with a bad threshold (0, "80abc", 80.5, etc.) falls back to

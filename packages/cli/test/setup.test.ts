@@ -172,7 +172,7 @@ function expectRuntimeConfigDisclosure(result: SetupResult): void {
       scope: "project",
       runtime: "claude-code",
       path: ".mcp.json",
-      purpose: "Merge MCP fragments a team selects.",
+      purpose: expect.stringMatching(/^Merge MCP fragments a team selects\. /),
     },
     {
       scope: "global",
@@ -187,6 +187,20 @@ function expectRuntimeConfigDisclosure(result: SetupResult): void {
     "exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp)", "configured, not a record of any call"]) {
     expect(codex).toContain(named);
   }
+  // Both runtimes say what the stock MCP servers are for and where a tool request goes, before any seat starts. Only Claude
+  // Code's says it may connect at startup (its settings approve them in advance); Codex's startup contact wasn't measured.
+  const claudeMcp = result.runtimeConfig.find((d) => d.runtime === "claude-code" && d.path === ".mcp.json")!.purpose;
+  const claudeSettings = result.runtimeConfig.find((d) => d.runtime === "claude-code" && d.path === ".claude/settings.local.json")!.purpose;
+  const uses = "The exa server is for web search, page reading and research, and context7 for library documentation.";
+  const request = "When an agent uses one of their tools, the request it writes goes to that service, and that request can include project information.";
+  for (const named of ["OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp).",
+    uses, "Claude Code approves them in advance (.claude/settings.local.json, above) and may connect at startup.", request,
+    "A custom agent spec need not select them.", "These settings also apply to your own Claude Code sessions in the same folder"]) {
+    expect(claudeMcp).toContain(named);
+  }
+  expect(claudeSettings).toContain("approves their MCP servers, exa and context7, in advance (enabledMcpjsonServers");
+  for (const named of [uses, request, "These reach your own Codex sessions that use the same Codex home."]) expect(codex).toContain(named);
+  expect(codex).not.toContain("connect at startup");
 }
 
 describe("rig setup", () => {
@@ -1443,7 +1457,7 @@ describe("--providers: a provider the person didn't choose reads not selected, n
       exec: (cmd: string) => {
         execs.push(cmd);
         if (cmd.startsWith("codex") || cmd.includes("@openai/codex")) throw new Error("codex unavailable");
-        if (cmd === "claude auth status" && !claudeAuth) throw new Error("not logged in");
+        if (cmd.includes("claude auth status") && !claudeAuth) throw new Error("not logged in");   // nor in a new terminal (its login shell)
         return base(cmd);
       },
     });

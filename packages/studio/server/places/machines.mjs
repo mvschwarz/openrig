@@ -41,7 +41,10 @@ const NAME = /(?:^|; )name ([^;\x00-\x1f\x7f]{1,60})(?=$|;)/;
 export const UNNAMED_MACHINE = "Unnamed machine";
 export const nameOf = (notes) => { const m = NAME.exec(String(notes ?? "")); const n = m ? m[1].trim() : ""; return n || null; };
 // The directory's Hosted records and every network Core holds a directory for, kept on the list's value under symbols (JSON never sends them).
-const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks");
+// ENTRIES: every host id Core lists, each with the entries it reaches (a Map of id to entry ids, in the registry's order).
+const HOSTED = Symbol("hosted directory records"), NETS = Symbol("directory networks"), ENTRIES = Symbol("every host id Core lists");
+// On a listed machine: the host id its entry declares, when that isn't an entry's own id (Core resolves an id to an entry by its own id first).
+const DECLARED = Symbol("declared host id");
 /** The network's Hosted machines by name. When Core holds directories for several networks and the one this Studio shows is among them,
  *  only that network's (a Mac in network A, with a Hosted machine, and B, without, named A's on B too); otherwise all of them.
  *  @param {{ net: string | null, name: string }[]} recs @param {Set<string>} nets @param {string | null} desk */
@@ -53,6 +56,10 @@ export const LIST_MS = 15_000;          // home's list is reused this long (Core
 export const AGENTS_MS = 15_000;        // a machine's agents are reused this long (5 s missed on every tab switch; the list is 15 s too)
 export const NAME_RETRY_MS = 60_000;   // names(): a background read of an unnamed machine's agents is tried again after this
 export const KEEP_MS = 10 * 60_000;     // a machine that can't be read shows its last good agents this long, marked with when
+// A paired machine not heard from this long is off (a computer shut for the weekend, a Studio turned off by choice), not failing: Needs
+// you names it once as not connected, and its silence no longer makes every count uncertain. Shorter than that, it's a failure to check.
+export const OFF_MS = 24 * 60 * 60_000;
+const ANSWERED_SAVE_MS = 10 * 60_000;   // a machine's last answer is written down at most this often (it's read on every Needs you read)
 const MAX_MACHINES = 20, MAX_RIGS = 50, MAX_AGENTS = 300, AT_ONCE = 4;
 export const WORDS = {
   list: "Your other machines couldn't be listed just now. Check again in a moment.",
@@ -208,8 +215,23 @@ export function agentOf(n, machineId) {
     lastActivity: [n.lastActivityAt, n.lastActivity].find((v) => typeof v === "string" && !Number.isNaN(Date.parse(v))) ?? null };
 }
 
+/** The mark on a machine list whose read went wrong (a symbol, so it never reaches a page's JSON). */
+const LIST_FAILED = Symbol("list read failed");
+
 export function createMachines({ now = Date.now, keepFile = null } = {}) {
   let list = null, listFlight = null;
+  // Each drop() starts a new generation: a list read already in flight then neither keeps its answer (it may still name the machine
+  // just forgotten) nor clears the read that replaced it.
+  let listGen = 0;
+  /** The registry as last read, less a machine just forgotten: stands in until the list is read again (handle.registered). */
+  let afterForget = /** @type {{ entries: Map<string, string[]>, from: number } | null} */ (null);
+  // Absence from a registry read proves a machine gone only when it was forgotten here, or when that read began after the machine was
+  // first named (by the aggregate) while unlisted: a machine linked a moment ago is absent from the read before, and is only uncertain.
+  // Which came first is kept as an order, not a time: a read and a naming in the same millisecond are still told apart.
+  const forgotten = /** @type {Set<string>} */ (new Set()), unlistedSince = /** @type {Map<string, number>} */ (new Map());
+  let order = 0;
+  // When each id was last linked or forgotten here, in the same order: an answer read before that may be the old machine's (noteAnswered).
+  const changedAt = /** @type {Map<string, number>} */ (new Map());
   const byMachine = new Map(), flights = new Map(), nameTried = new Map();   // nameTried: when names() last started a background read
 
   // One machine, one name. A name the person gave always wins, in every state: a machine linked without Tailscale
@@ -221,6 +243,20 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   // two machines running one 'kernel' rig don't share a name once Core names them.
   const fallback = new Set();
   let keepPath = keepFile, kept = /** @type {Map<string, string> | null} */ (null);
+  // When each paired machine last answered this Studio's reads (Needs you's cross-machine read, or a read of its agents), kept beside the
+  // names so a restart remembers: a machine heard from before isn't "not connected yet" because Core's channel record started again.
+  let heard = /** @type {Map<string, number>} */ (new Map());
+  // When each machine's answer was last written down: the ten-minute cadence counts from that, not from the last answer, so a machine
+  // answering every minute is still written down every ten (counted from its last answer, it never was, and read as off after a restart).
+  const answeredSaved = /** @type {Map<string, number>} */ (new Map());
+  // The answers read back from the file after a restart: each was written down up to ANSWERED_SAVE_MS before the machine's real last
+  // answer, so it gets that much grace before it reads as not connected (until it answers again, and its time is exact).
+  const restored = /** @type {Set<string>} */ (new Set());
+  // The entry each declared host id resolved to (Core's resolver: the first entry declaring it, where it isn't an entry's own id), as last
+  // read, and kept beside the answers: an answer written down under a declared id is that entry's. When the id comes to resolve to another
+  // entry, or to none, what was written down under it was the earlier entry's, never the new one's (notConnected reads it for the entry
+  // it's declared by), so it goes.
+  let resolved = /** @type {Map<string, string>} */ (new Map());
   const keptNames = () => {
     if (kept) return kept;
     kept = new Map();
@@ -228,6 +264,8 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const j = keepPath ? JSON.parse(readFileSync(keepPath, "utf8")) : null;
       for (const [k, v] of Object.entries(j?.names ?? {})) if (HOST_ID.test(k) && typeof v === "string" && v.trim()) kept.set(k, v.trim().slice(0, 60));
       for (const k of Array.isArray(j?.fallback) ? j.fallback : []) if (kept.has(k)) fallback.add(k);
+      for (const [k, v] of Object.entries(j?.answered ?? {})) { const t = typeof v === "string" ? Date.parse(v) : NaN; if (HOST_ID.test(k) && Number.isFinite(t) && t > (heard.get(k) ?? -Infinity)) { heard.set(k, t); restored.add(k); } }
+      for (const [k, v] of Object.entries(j?.answeredBy ?? {})) if (HOST_ID.test(k) && typeof v === "string" && HOST_ID.test(v) && !resolved.has(k)) resolved.set(k, v);
     } catch { /* none kept yet */ }
     return kept;
   };
@@ -236,15 +274,39 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     try {
       mkdirSync(path.dirname(keepPath), { recursive: true });
       const tmp = `${keepPath}.tmp`;
-      writeFileSync(tmp, `${JSON.stringify({ names: Object.fromEntries(kept), ...(fallback.size ? { fallback: [...fallback] } : {}) }, null, 1)}\n`, { mode: 0o600 });
+      const by = [...heard.keys()].filter((k) => resolved.has(k)).map((k) => [k, resolved.get(k)]);
+      writeFileSync(tmp, `${JSON.stringify({ names: Object.fromEntries(kept), ...(fallback.size ? { fallback: [...fallback] } : {}),
+        ...(heard.size ? { answered: Object.fromEntries([...heard].map(([k, t]) => [k, new Date(t).toISOString()])) } : {}),
+        ...(by.length ? { answeredBy: Object.fromEntries(by) } : {}) }, null, 1)}\n`, { mode: 0o600 });
       renameSync(tmp, keepPath);
+      for (const [k, t] of heard) answeredSaved.set(k, t);   // written down now (a failed write isn't: the next answer tries again)
     } catch { /* kept for this run only */ }
   };
   const useKeepFile = (/** @type {string | null} */ f) => {
     if (!f || f === keepPath) return;
-    const mem = kept; keepPath = f; kept = null;
-    if (mem?.size) { const k = keptNames(); let added = false; for (const [id, n] of mem) if (!k.has(id)) { k.set(id, n); added = true; } if (added) saveKept(); }
+    const mem = kept, memAnswered = heard; keepPath = f; kept = null; heard = new Map();
+    const k = keptNames(); let added = false;
+    for (const [id, n] of mem ?? []) if (!k.has(id)) { k.set(id, n); added = true; }
+    for (const [id, t] of memAnswered) if (t > (heard.get(id) ?? -Infinity)) { heard.set(id, t); restored.delete(id); added = true; }
+    if (added) saveKept();
   };
+  // An id's answers go: it may be another machine's next (linked, forgotten, or a declared id now another entry's). -> whether any was kept
+  const forgetAnswers = (/** @type {string} */ id) => {
+    changedAt.set(id, ++order);
+    const had = heard.delete(id); answeredSaved.delete(id); restored.delete(id);
+    return had;
+  };
+  /** The declared ids as a registry read resolves them now: each one whose entry changed (or that's gone) keeps none of its answers.
+   *  @param {Map<string, string[]>} entries */
+  const resolveDeclared = (entries) => {
+    keptNames();   // what was written down before a restart, with the entries that answered
+    const now_ = new Map([...entries].filter(([id, by]) => !by.includes(id)).map(([id, by]) => [id, by[0]]));
+    let had = false;
+    for (const [id, by] of resolved) if (now_.get(id) !== by) had = forgetAnswers(id) || had;
+    resolved = now_;
+    if (had) saveKept();
+  };
+
   /** The machine's one name. keep: this read may fix it (a name Core or the entry note gave, or a fresh read of its agents). */
   const nameFor = (/** @type {{ id: string, name?: string, unnamed?: boolean }} */ m, /** @type {any[] | undefined} */ agentList, keep = false) => {
     if (given.has(m.id)) return m.id;
@@ -258,15 +320,35 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     return live;
   };
 
+  /** The name every surface shows: nameFor's, except that a machine nothing names reads by the list's default ("Computer 1"), never its
+   *  bare id. The default is never kept as a name: a rig or Core name learned later still wins. */
+  const shownName = (/** @type {{ id: string, name?: string, unnamed?: boolean }} */ m, /** @type {any[] | undefined} */ agentList, keep = false) => {
+    const n = nameFor(m, agentList, keep);
+    return n === m.id && !given.has(m.id) && m.unnamed && m.name ? m.name : n;
+  };
+
   async function machines(daemon) {
     if (list && now() - list.at < LIST_MS) return list.value;
-    return (listFlight ??= (async () => {
+    const gen = listGen, from = ++order;
+    const flight = (listFlight ??= (async () => {
       const r = await daemon("/api/hosts").catch(() => ({ status: 0, body: null }));
-      // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below).
-      if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list };
+      // Forgotten meanwhile: this answer may still hold that machine, and reading it would keep its name again. Read afresh.
+      if (gen !== listGen) return machines(daemon);
+      // A failed read isn't kept: the next one asks again. The machines last listed still answer their own agents' reads (below). LIST_FAILED
+      // (never sent to a page): the read went wrong (anything but a Core with no list, 404), so a count built on it isn't a sure one.
+      if (r.status !== 200 || !Array.isArray(r.body?.hosts)) return { machines: [], why: WORDS.list, ...(r.status === 404 ? {} : { [LIST_FAILED]: true }) };
       // Only http entries and machines that dial in: Core's read-through refuses an SSH-declared host. 'local' is Core's own name for this machine,
       // and an entry Core marks self: true is this machine too (a registry entry that names its own daemon): it's listed once, as this machine.
-      const seen = new Set(), seenAt = new Set(), out = [];
+      const seen = new Set(), seenAt = new Set(), out = [], own = new Set(r.body.hosts.map((h) => h?.id));
+      // Every id Core's registry holds, whatever its transport, and the host id an entry declares (Core resolves an entry by either), each
+      // with the entries it reaches in the registry's order: a feed subscription to an id not among them is to a machine that was forgotten.
+      // Core resolves a declared host id to the FIRST registry entry declaring it, after every entry id (hosts-registry-reader.ts
+      // resolveHost), so only that entry answers to it here: an older duplicate never marks the id off or heard for another.
+      const entries = /** @type {Map<string, string[]>} */ (new Map());
+      for (const h of r.body.hosts) {
+        if (typeof h?.id !== "string" || !h.id) continue;
+        for (const id of new Set([h.id, h.hostId])) if (typeof id === "string" && id) entries.set(id, [...(entries.get(id) ?? []), h.id]);
+      }
       for (const h of r.body.hosts) {
         // A machine that dials this home in (transport: reverse) reads through the same routes, over its channel.
         if (!h || (h.transport !== "http" && h.transport !== "reverse") || typeof h.id !== "string" || !HOST_ID.test(h.id) || h.id === "local" || h.self === true || seen.has(h.id)) continue;
@@ -285,6 +367,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         if (at && seenAt.has(at)) continue;
         if (at) seenAt.add(at);
         const link = h.transport === "reverse" && ["connected", "down", "refused", "never-connected"].includes(h.link?.state) ? { link: h.link.state } : {};
+        // When its channel was last up, as Core says (a machine that dials in): the end of its last channel, else when that one began.
+        const linkUntil = h.transport === "reverse" ? [h.link?.endedAt, h.link?.lastConnectedAt].find((t) => typeof t === "string" && Number.isFinite(Date.parse(t))) : undefined;
+        if (linkUntil) /** @type {any} */ (link).linkUntil = linkUntil;
         if (h.transport === "reverse") given.add(h.id); else given.delete(h.id);
         const shown = nameFor({ id: h.id, name: name ?? undefined, unnamed: !name }, byMachine.get(h.id)?.value.agents, !!name);
         const named = given.has(h.id) || !!name || shown !== h.id;
@@ -292,23 +377,36 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         seen.add(h.id); out.push({ id: h.id, name: named ? shown : UNNAMED_MACHINE, ...(named ? {} : { unnamed: true }), reach: h.status === "reachable" || h.status === "unreachable" ? h.status : "unknown", ...(page ? { page } : {}), ...(ssh ? { ssh } : {}), ...terminalOf(h), ...link,
           // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
           // link), so the network's entry for the same computer joins this one and it's listed once (web locations.mjs).
-          ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}) });
+          ...(typeof h.machineId === "string" && HOST_ID.test(h.machineId) ? { machineId: h.machineId } : {}),
+          ...(typeof h.hostId === "string" && HOST_ID.test(h.hostId) && !own.has(h.hostId) && entries.get(h.hostId)?.[0] === h.id ? { [DECLARED]: h.hostId } : {}) });
         if (out.length >= MAX_MACHINES) break;
       }
       // Two machines that would read alike (two Cores on one box, both named by its hostname) are told apart by their entry ids.
       const count = new Map();
       for (const m of out) if (!m.unnamed) count.set(m.name.toLowerCase(), (count.get(m.name.toLowerCase()) ?? 0) + 1);
       for (const m of out) if (!m.unnamed && (count.get(m.name.toLowerCase()) ?? 0) > 1 && m.name !== m.id) m.name = `${m.name} (${m.id})`;
+      // A machine nothing names (no Core name, name note, kept name or one rig) gets a default no machine here uses, in the order Core
+      // lists them, as openrig.ai names a computer: "Computer 1", "Computer 2", ... (never "Unnamed machine" or
+      // "One of your machines"). One name on every surface that reads this list; unnamed stays on it, so a rig learned later still wins.
+      const taken = new Set(out.filter((m) => !m.unnamed).map((m) => m.name.toLowerCase()));
+      let free = 1;
+      for (const m of out) {
+        if (!m.unnamed) continue;
+        while (taken.has(`computer ${free}`)) free += 1;
+        m.name = `Computer ${free}`; taken.add(m.name.toLowerCase());
+      }
       // The network's Hosted machines, as Core's machine directory lists them on /api/hosts (directory records of kind "hosted"; Core keeps
       // no route addresses, so names only): a self-hosted Studio's add page points to the Hosted route with them.
       const dirs = r.body.hosts.flatMap((h) => (Array.isArray(h?.directory) ? h.directory.filter((d) => d && typeof d === "object").map((d) => ({ h, d })) : []));
       const nets = new Set(dirs.map(({ d }) => d.networkId).filter((n) => typeof n === "string" && n));
       const recs = dirs.filter(({ d }) => d.kind === "hosted").map(({ h, d }) => ({ net: typeof d.networkId === "string" ? d.networkId : null, name: String(d.displayName || h.name || "").trim() })).filter((x) => x.name);
       const hostedInNetwork = hostedNames(recs, nets, null);
-      const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets };
-      list = { at: now(), value };
+      const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets, [ENTRIES]: entries };
+      for (const id of forgotten) if (entries.has(id)) forgotten.delete(id);   // added again since
+      if (gen === listGen) { list = { at: now(), from, value }; resolveDeclared(entries); }
       return value;
-    })().finally(() => { listFlight = null; }));
+    })().finally(() => { if (listFlight === flight) listFlight = null; }));
+    return flight;
   }
 
   async function readAgents(daemon, m) {
@@ -343,12 +441,16 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // A machine Core names nowhere gets the Agents tree's own fallback (names.mjs pairedNameOf: its one rig, else its id), so its page,
     // its outage line and its terminal's words name it as the tree does, never "Unnamed machine" or "That machine".
     // Its shell connection too (ssh, from the entry's notes): the agent page's exact step reads this machine object, never the list's.
-    const machineOf = (/** @type {any[] | undefined} */ list, keep = false) => ({ id: m.id, name: nameFor(m, list, keep), ...(m.page ? { page: m.page } : {}), ...(m.ssh ? { ssh: m.ssh } : {}), ...terminalOf(m), ...(m.link ? { link: m.link } : {}) });
+    const machineOf = (/** @type {any[] | undefined} */ list, keep = false) => ({ id: m.id, name: shownName(m, list, keep), ...(m.page ? { page: m.page } : {}), ...(m.ssh ? { ssh: m.ssh } : {}), ...terminalOf(m), ...(m.link ? { link: m.link } : {}) });
     if (kept && now() - kept.at < AGENTS_MS) return { status: 200, body: { machine: machineOf(kept.value.agents), ...kept.value } };
+    const gen = listGen, from = order;
     let flight = flights.get(id);
-    if (!flight) { flight = readAgents(daemon, m).finally(() => flights.delete(id)); flights.set(id, flight); }
+    if (!flight) { const f = readAgents(daemon, m).finally(() => { if (flights.get(id) === f) flights.delete(id); }); flight = f; flights.set(id, f); }
     const got = await flight;
-    if (got) { byMachine.set(id, { at: now(), value: got }); return { status: 200, body: { machine: machineOf(got.agents, true), ...got } }; }
+    // Read before a link or Forget: its agents may be the old machine's. They answer this caller, but nothing is stored or kept (its name).
+    const stale = gen !== listGen;
+    // The machine answered this read (it listed its rigs, even if one of them couldn't be read): it's heard from now, so it isn't read as off.
+    if (got) { if (!stale) byMachine.set(id, { at: now(), value: got }); handle.noteAnswered([id], from); return { status: 200, body: { machine: machineOf(got.agents, !stale), ...got } }; }
     if (kept && now() - kept.at < KEEP_MS) { const machine = machineOf(kept.value.agents); return { status: 200, body: { machine, ...kept.value, readAt: new Date(kept.at).toISOString(), why: WORDS.lastSeen(machine.name) } }; }
     const machine = machineOf([]);
     return { status: 200, body: { machine, agents: [], why: WORDS.unreachable(machine.name) } };
@@ -390,12 +492,68 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     // Every machine by the name its pages use (names.mjs pairedNameOf: Core's or the note's, else its one rig as last read, else its id),
     // so Needs you's "on <machine>" matches the tree. The card's rule applies here too (#5104): a machine the card names - a
     // Core-reported name equal to the entry's id among them - is named, never "Unnamed machine" beside its named card.
-    // The bare id isn't a name to show here (a notice says "One of your machines…" instead), so a machine with neither a name nor one known
-    // rig is left out, as before.
-    return new Map((list?.value.machines ?? []).map((m) => [m, nameFor(m, byMachine.get(m.id)?.value.agents)])
-      .filter(([m, n]) => n !== m.id || given.has(m.id) || !m.unnamed).map(([m, n]) => [m.id, n]));
+    // A machine with neither a name nor one known rig reads by the list's default ("Computer 1"), as the list names it; the bare id never.
+    return new Map((list?.value.machines ?? []).map((m) => [m.id, shownName(m, byMachine.get(m.id)?.value.agents)]));
   };
   handle.agents = agents;
+  /** The ids Core's registry holds, from the last good list WITHOUT waiting (names() refreshes it); null with no good list yet and nothing
+   *  forgotten here (unknown).
+   *  has(id) is false only for a machine proven gone (forgotten here, or unlisted by a read that began after it was first named).
+   *  @returns {{ has: (id: string) => boolean } | null} */
+  handle.registered = (daemon, /** @type {string[]} */ named = []) => {
+    // The machines the aggregate names now: each one unlisted is noted first, so a registry read started from here on can prove it gone.
+    const listed = list?.value?.[ENTRIES];
+    for (const id of named) if (!listed?.has(id) && !unlistedSince.has(id) && unlistedSince.size < 200) unlistedSince.set(id, ++order);
+    if (!list || now() - list.at >= LIST_MS) machines(daemon).catch(() => {});
+    // Just after a Forget the list is cleared until Core is read again: the registry as last read, less what was forgotten, so the
+    // forgotten machine's failed read never counts as "couldn't be checked" in between (the badge read 2+ for a few seconds).
+    const entries = list?.value?.[ENTRIES] ?? afterForget?.entries, from = list ? list.from : afterForget?.from;
+    // Not read yet: only a machine forgotten here is proven gone; any other is unknown, never taken for gone.
+    if (!entries || from === undefined) return forgotten.size ? { has: (/** @type {string} */ id) => !forgotten.has(id) } : null;
+    return { has: (/** @type {string} */ id) => {
+      if (entries.has(id)) { unlistedSince.delete(id); return true; }
+      if (forgotten.has(id)) return false;
+      const first = unlistedSince.get(id);
+      if (first === undefined) { if (unlistedSince.size < 200) unlistedSince.set(id, ++order); return true; }
+      return from < first;   // read begun before it was first named unlisted: not proof yet
+    } };
+  };
+  /** A mark taken before a read of the machines (Needs you's aggregate): noteAnswered(ids, mark) then leaves out an id linked or forgotten since. */
+  handle.mark = () => order;
+  /** These paired machines answered just now (Needs you's cross-machine read, or a read of their agents): written down, at most every
+   *  ANSWERED_SAVE_MS each. from: the mark taken before that read; a machine linked or forgotten since may not be the one that answered.
+   *  @param {string[]} ids @param {number} [from] */
+  handle.noteAnswered = (ids, from = Infinity) => {
+    keptNames();
+    const t = now(); let save = false;
+    for (const id of ids) {
+      if (!HOST_ID.test(String(id)) || (changedAt.get(id) ?? -Infinity) > from) continue;
+      if (t - (answeredSaved.get(id) ?? -Infinity) >= ANSWERED_SAVE_MS) save = true;
+      heard.set(id, t); restored.delete(id);
+    }
+    if (save) saveKept();
+  };
+  /** The paired machines that aren't connected, WITHOUT waiting (the last good list, as names()): one that has never connected (Core says
+   *  its channel never came up and it has never answered here), or one not heard from for OFF_MS (since: when it last was). A machine
+   *  connected now, one heard from within OFF_MS, or one this Studio knows nothing about is none of these: its failure to answer is a failure.
+   *  @returns {Map<string, { since: string | null }>} */
+  handle.notConnected = (daemon) => {
+    if (!list || now() - list.at >= LIST_MS) machines(daemon).catch(() => {});
+    keptNames();
+    const out = new Map(), t = now();
+    for (const m of list?.value.machines ?? []) {
+      if (m.link === "connected") continue;
+      // Core reads a subscription by the entry's id or the host id it declares, so an answer may be written down under either: the later
+      // one counts, and the machine is off under both.
+      const ids = m[DECLARED] ? [m.id, m[DECLARED]] : [m.id];
+      const by = ids.reduce((a, b) => ((heard.get(b) ?? -Infinity) > (heard.get(a) ?? -Infinity) ? b : a));
+      const answered = heard.get(by) ?? -Infinity, link = m.linkUntil ? Date.parse(m.linkUntil) : -Infinity, last = Math.max(answered, link);
+      if (last === -Infinity) { if (m.link === "never-connected") for (const id of ids) out.set(id, { since: null }); continue; }
+      const grace = answered >= link && restored.has(by) ? ANSWERED_SAVE_MS : 0;
+      if (t - last >= OFF_MS + grace) for (const id of ids) out.set(id, { since: new Date(last).toISOString() });
+    }
+    return out;
+  };
   // A paired machine's Terminal (host.mjs: its info route and terminalUpgrade): the machine as home's registry lists it now, with Core's
   // terminal: true, and the seat as that machine lists it now (never a last-seen list), as machineask.mjs checks an Ask. Never a raw id.
   handle.terminalSeat = async (daemon, id, seat) => {
@@ -404,7 +562,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
     const m = ms.find((x) => x.id === id);
     if (!m) return { ok: false, status: why ? 503 : 404, why: why ?? WORDS.unknown };
     // Its name as the page shows it (agents() above): Core's, else the tree's fallback from the agents last read there.
-    let name = nameFor(m, byMachine.get(m.id)?.value.agents);
+    let name = shownName(m, byMachine.get(m.id)?.value.agents);
     if (m.terminal !== true) return { ok: false, status: 409, why: WORDS.noTerminal(name) };
     const r = SEAT.test(String(seat ?? "")) ? await agents(daemon, m.id).catch(() => null) : null;
     if (r?.body?.machine?.name) name = String(r.body.machine.name);
@@ -416,13 +574,45 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
   };
   // A machine left (Forget) or joined (a link approved): the next list read asks Core, and a forgotten machine's last agents aren't kept
   // (the 15 s list kept a forgotten machine in Locations after Forget, even across a reload).
+  // A machine joined (a link approved, an entry added): the next list read asks Core, and nothing about it is proven gone. A Forget of the
+  // same id before is undone, and earlier absences prove nothing (a machine linked since an older read is uncertain, never forgotten).
+  // The id's kept name and last answer go too: a different machine may be linked under an old id, and it's never the old one.
+  // A Forget's view of the registry (afterForget) stays until the list is read: the new machine isn't in it, so nothing is assumed.
+  handle.linked = (/** @type {string | undefined} */ id) => {
+    list = null; listFlight = null; listGen += 1;
+    unlistedSince.clear();
+    if (id) {
+      changedAt.set(id, ++order);
+      forgotten.delete(id); byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id);
+      const had = heard.delete(id); answeredSaved.delete(id); restored.delete(id); if (keptNames().delete(id) || had) saveKept();
+    }
+  };
+  /** A machine left (Forget): it's gone at once, before the next list read. With no id, the list is only read again. */
   handle.drop = (/** @type {string | undefined} */ id) => {
-    list = null; listFlight = null;
-    if (id) { byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id); if (keptNames().delete(id)) saveKept(); }
+    const known = list?.value?.[ENTRIES] ?? afterForget?.entries, knownFrom = list ? list.from : afterForget?.from;
+    // The registry as last read, less the entry forgotten: an id only it reached (its own, or a host id only it declared) goes with it
+    // (nothing resolves it now), and one another entry still declares stays, now that entry's: its own id too, which Core resolves to
+    // the declaring entry once no entry has it as its own id.
+    const after = id && known && knownFrom !== undefined ? /** @type {Map<string, string[]>} */ (new Map()) : null, alone = [];
+    for (const [x, by] of after ? known : []) {
+      const left = by.filter((/** @type {string} */ e) => e !== id);
+      if (left.length) after?.set(x, left); else alone.push(x);
+    }
+    afterForget = after ? { entries: after, from: knownFrom } : null;
+    if (id) { forgotten.add(id); for (const x of alone) forgotten.add(x); } else unlistedSince.clear();   // a machine linked: earlier absences prove nothing
+    list = null; listFlight = null; listGen += 1;
+    if (id) {
+      byMachine.delete(id); flights.delete(id); nameTried.delete(id); given.delete(id); fallback.delete(id);
+      // A host id it declared is cleared by the next list read, which sees it resolve to another entry or to none (resolveDeclared).
+      const had = forgetAnswers(id);
+      if (keptNames().delete(id) || had) saveKept();
+    }
   };
   handle.useKeepFile = useKeepFile;
   // Needs you's conditions (team recovery, host.mjs recoveryFor) read the same kept list and agents, never a second read path.
   handle.machinesOf = machines; handle.agentsOf = agents;
+  /** Whether a list machinesOf answered came from a read that went wrong (team recovery's unread), not a Core with no list. @param {any} v */
+  handle.listFailed = (v) => v?.[LIST_FAILED] === true;
   return handle;
 }
 

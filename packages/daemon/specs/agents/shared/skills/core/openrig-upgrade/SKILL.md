@@ -234,7 +234,10 @@ host in front of you.
    target lacks that preservation, copy those trees first. Start it with
    `rig daemon start` or the host's known wrapper. Verify daemon status, process
    path, listener, version, and database integrity. Recovery copies retain bytes;
-   they do not promise custom behaviour remains active after refresh.
+   they do not promise custom behaviour remains active after refresh. The target's
+   start also points the seats' rig links that OpenRig made in this home at its own
+   CLI, so seats kept running use it at their next `rig` call; `daemon.log` names
+   any link it left as it is.
 8. Run the plugin refresh helper in plan mode. Its plan governs only the helper's
    later writes, not startup writes that already happened. Apply safe writes only
    after the three roots and classifications make sense; resolve preserved paths
@@ -254,33 +257,37 @@ host in front of you.
 ### A daemon that systemd or launchd runs
 
 When a service manager runs the daemon entry itself (a systemd user unit or a
-launchd agent, as in
+launchd agent: `rig daemon startup on` registers one, as in
 `rig context get reference/getting-started.md#run-the-daemon-under-a-supervisor`),
-stop and start it through that manager in steps 6 and 7. The commands below use
-that section's sample names; use the host's own.
+steps 6 and 7 go through that manager. `rig daemon status` names the unit or agent
+(`Starts at login: …`), says whether it matches this install, and names a daemon
+started by hand beside it.
 
-- **First, check the unit keeps seats running:** systemd `KillMode=process`, or
-  launchd `AbandonProcessGroup` true, as the samples set. Without it, stopping the
-  unit ends every seat. Stop and hand back to the person rather than changing the
-  unit yourself.
-- **Stop:** `systemctl --user stop openrig-daemon`, or
-  `launchctl bootout gui/$(id -u)/local.openrig.daemon`. Then verify the listener
-  and process are gone, as in step 6. `rig daemon stop` finds a daemon that
-  records itself and stops it, but a unit with `Restart=always`, or a job whose
-  `KeepAlive` is `true`, starts it again as soon as it exits. A daemon that doesn't
-  record itself (one from 0.7.26 or earlier) has no record for `rig daemon stop` to
-  read. It stops one it can identify by its `daemon.log`, refuses one it can't
-  (`Daemon state is missing`), and reports `No daemon target recorded` when nothing
-  answers on the port it checks, which can be another port than the unit's.
+- **First, check the unit keeps seats running.** On Linux, the seats' tmux server
+  must run outside the unit: `systemctl --user status <unit>` lists the unit's
+  processes, and `tmux` must not be among them (the daemon starts it in a user
+  scope of its own), unless the unit sets `KillMode=process`. On macOS, the agent
+  sets `AbandonProcessGroup` true. A unit or agent from `rig daemon startup on` or
+  `--print` has both. Without it, stopping the unit ends every seat. Stop and hand
+  back to the person rather than changing the unit yourself.
+- **Stop:** `rig daemon stop`. When the manager runs the daemon, it stops it through
+  the manager (`systemctl --user stop <unit>`, or `launchctl bootout`), so the
+  manager doesn't start it again, and checks the shutdown receipt. A unit under
+  another name that status reads as unknown is stopped directly; a unit with
+  `Restart=always`, or a job whose `KeepAlive` is `true`, then starts it again, so
+  stop that one through its manager yourself. Then verify the listener and process
+  are gone, as in step 6.
 - **Back up the database the unit's environment names** (`OPENRIG_DB`, default
   `$OPENRIG_HOME/openrig.sqlite`), which `rig config get db.path` doesn't read.
-- **Start:** `systemctl --user start openrig-daemon`, or
-  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`.
-  Not `rig daemon start`: a daemon it starts holds the port, and the unit's next
-  start exits 69. The samples run the entry inside the global npm install, so the
-  install updates what the unit runs: install after the stop and before this
-  start, so the old daemon never runs over replaced files. Check the unit's entry
-  path if it names another one.
+- **Start:** `rig daemon start`. When the registration matches this install, it
+  starts the daemon through the manager, with the environment
+  `rig daemon startup on` recorded. The unit runs the entry inside the install that
+  wrote it, so a global npm install updates what it runs: install after the stop
+  and before this start, so the old daemon never runs over replaced files. When the
+  install moved (a new `node` path, for one), status says the registration doesn't
+  match, and the start runs the daemon by hand and says so. Hand the person
+  `rig daemon startup on` to run from their own shell: it records that shell's
+  environment, and a seat's is narrower than the daemon's.
 
 ## Stop and hand back when
 
@@ -306,3 +313,12 @@ Restore the database backup only when a migration or corruption finding requires
 it; a degraded projection alone is not proof that the database should be
 replaced. After rollback, repeat the same process, listener, database, plugin,
 and seat observations used during the forward path.
+
+When the previous runtime is 0.8.5 or earlier, it doesn't point the seats' rig
+links at its own CLI when it starts. With the daemon stopped and before starting
+it, run `rig daemon rig-links --point-to <its CLI package folder>` with the
+current `rig`, so before you remove the current release. Without that step, its
+seat launches find their link pointing elsewhere and fall back to the previous
+launch command, and a seat with a launch wrapper or its own account starts no
+agent. The command changes only links OpenRig made, names any it leaves, and
+removes nothing.

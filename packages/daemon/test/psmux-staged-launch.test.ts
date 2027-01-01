@@ -5,11 +5,22 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { refuseEnterDuringLaunch } from "./helpers/launch-cleanup-guard.js";
 import { PsmuxAdapter, defaultPsmuxFileOps } from "../src/adapters/psmux.js";
-import { renderWindowsLaunchArgv } from "../src/adapters/windows-launch.js";
+import { hasOnlyWindowsTerminalResponseDraft, renderWindowsLaunchArgv } from "../src/adapters/windows-launch.js";
 
 describe("PsmuxAdapter staged launch", () => {
   let dir: string | undefined;
   afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
+
+  it("recognizes only a colour reply alone in the ruled Codex box", () => {
+    const rule = "─".repeat(80);
+    const reply = "› ]11;rgb:0000/0000/0000\\";
+    const pane = (rows: string[]) => [...rows, rule, "  GPT-6.3-Astra default · C:\\work"].join("\r\n");
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([rule, reply]))).toBe(true);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([reply]))).toBe(false);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane(["• Done", reply]))).toBe(false);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([rule, "› my draft", "  " + reply]))).toBe(false);
+    expect(hasOnlyWindowsTerminalResponseDraft(pane([rule, reply, "  my draft"]))).toBe(false);
+  });
 
   it.runIf(process.platform === "win32").each([0, 23])("returns child exit %i to a cmd pane", async (status) => {
     dir = mkdtempSync(join(tmpdir(), "psmux-staged-"));
@@ -48,6 +59,28 @@ describe("PsmuxAdapter staged launch", () => {
     expect(adapter.stagedLaunchTypedLine("owned-session")).toBe(`& ([scriptblock]::Create([IO.File]::ReadAllText('${script}')))`);
     rmSync(script);
     expect(adapter.stagedLaunchUnread("owned-session")).toBe(false);
+  });
+
+  it("reports the line it types to its caller before typing it, as the base adapter does", async () => {
+    dir = mkdtempSync(join(tmpdir(), "psmux-staged-"));
+    const names: string[] = [];
+    const events: string[] = [];
+    const adapter = new PsmuxAdapter(async () => { throw new Error("no shell"); }, {
+      ...defaultPsmuxFileOps(),
+      tmpName: () => { names.push(join(dir!, `staged-${names.length}`)); return names.at(-1)!; },
+      // The second temporary file is the paste buffer that carries the typed line to the pane.
+      writeFile: async (path, content) => { if (path === names[1]) events.push(`pasted ${String(content)}`); writeFileSync(path, content, { flag: "wx" }); },
+    }, async argv => argv.includes("#{pane_current_command}") ? "pwsh\n" : "");
+    // The caller's own record, as a fresh in-place Claude launch keeps the line to tell its echo from the pane's old frame.
+    let reported: string | undefined;
+    const onInvocation = (invocation: string) => { reported = invocation; events.push("reported"); };
+    expect(await adapter.sendShellCommand("owned-session", "claude", undefined, { onInvocation })).toEqual({ ok: true });
+    const typed = adapter.stagedLaunchTypedLine("owned-session");
+    expect(typed).toBe(`& ([scriptblock]::Create([IO.File]::ReadAllText('${names[0]}')))`);
+    expect(reported).toBe(typed);
+    // Reported before the paste that carries it.
+    expect(events[0]).toBe("reported");
+    expect(events[1]).toContain(typed);
   });
 
   describe("when the caller's check refuses the Enter after the invocation was pasted", () => {

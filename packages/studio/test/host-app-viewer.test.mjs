@@ -16,14 +16,20 @@ const people = (list) => async (u) => {
 
 async function host(t, humans, extra = {}) {
   const seen = [];
-  const sdk = http.createServer((req, res) => { seen.push({ url: req.url, person: req.headers[PERSON_HEADER] ?? null }); res.writeHead(200, { "content-type": "application/json" }); res.end("{}"); });
+  const sdk = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, person: req.headers[PERSON_HEADER] ?? null });
+    // A board read answers with its marks (none), as the runtime's GET /api/annotations does; anything else with an empty answer.
+    res.writeHead(200, { "content-type": "application/json" }); res.end(req.method === "GET" && req.url.startsWith("/api/annotations") ? '{"records":[]}' : "{}");
+  });
   await new Promise((r) => sdk.listen(0, "127.0.0.1", r)); t.after(() => sdk.close());
   const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Harbor", lead: null, owner: { name: "Owner" }, writes: false, appsRoot: null,
     roots: {}, origins: [], dataDir: null, sdkRuntime: `http://127.0.0.1:${sdk.address().port}`, ...extra };
   const h = await createHost(cfg, { fetchImpl: people(humans) }); const s = http.createServer(h);
   await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
-  const get = async (p, headers = {}) => { await fetch(`http://127.0.0.1:${cfg.port}${p}`, { headers }); return seen.at(-1); };
-  return { get, seen };
+  const get = async (p, headers = {}) => { await fetch(`http://127.0.0.1:${cfg.port}${p}`, { headers }); const x = seen.at(-1); return x && { url: x.url, person: x.person }; };
+  const post = async (p, body) => (await fetch(`http://127.0.0.1:${cfg.port}${p}`, { method: "POST",
+    headers: { "content-type": "application/json", origin: `http://127.0.0.1:${cfg.port}` }, body: JSON.stringify(body) })).status;
+  return { get, post, seen };
 }
 
 test("the header's name is the one Core starts the SDK with", () => {
@@ -73,4 +79,19 @@ test("once the people read has answered, later requests use what it said without
   const before = peopleReads;
   for (let i = 0; i < 5; i++) await h.get("/api/context");
   assert.ok(peopleReads - before <= 1, `${peopleReads - before} people reads for five app requests`);
+});
+
+
+// A page's marks save (POST /api/annotations with what the page last read) is merged here, in its board's turn, with its own requests to the
+// runtime: the board read and the write. Both name who the page is shown to, as every app API request does, so the runtime records the
+// marks as that person's; a save without a base goes straight through, naming them too.
+test("a page's marks save names who it's shown to on the board read and the write, and on a save passed straight through", async (t) => {
+  const h = await host(t, [{ entityId: "owner", displayName: "jdoe" }], { writes: true });
+  const from = h.seen.length;
+  assert.equal(await h.post("/api/annotations", { scope: "notes", base: [], records: [{ id: "m1", note: "mine" }] }), 200);
+  const merged = h.seen.slice(from).filter((x) => x.url.startsWith("/api/annotations"));
+  assert.deepEqual(merged.map((x) => [x.method, x.person]), [["GET", "owner"], ["POST", "owner"]]);
+  const at = h.seen.length;
+  assert.equal(await h.post("/api/annotations", { scope: "notes", records: [] }), 200);
+  assert.deepEqual(h.seen.slice(at).map((x) => [x.method, x.person]), [["POST", "owner"]], "no base: passed straight through, still named");
 });

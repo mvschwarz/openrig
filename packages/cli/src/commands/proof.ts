@@ -5,6 +5,7 @@ import { Command } from "commander";
 import YAML from "yaml";
 import { inferCatalogProject, ProjectReadError } from "@openrig/daemon/project-catalog";
 import { DaemonClient } from "../client.js";
+import { renderCaughtTransportError } from "../cli-error.js";
 import { ConfigStore } from "../config-store.js";
 import { findSlice, readProjectMissionsRoot, resolveMissionsRoot } from "../lib/scope/scope-fs.js";
 import { ScopeCliError, type SliceInfo } from "../lib/scope/types.js";
@@ -38,6 +39,7 @@ function findSliceInCatalog(
 }
 import { selectProofContractBody, isScaffoldPlaceholderText } from "../lib/scope/scaffold-placeholder.js";
 import { parseLogicalCheckboxes } from "../lib/scope/logical-checkbox.js";
+import { parseRequirementItems } from "../lib/scope/requirement-items.js";
 
 /**
  * `rig proof add` — the evidence-capture write path (OPR.0.4.4.19 FR-8 + FR-11;
@@ -131,6 +133,21 @@ export function parseProofContract(prdContent: string): string[] | null {
   return parseLogicalCheckboxes(lines.slice(start + 1, end).join("\n")).map((it) => it.rawText);
 }
 
+// The R promises of SPEC.md's requirements list, read as Studio's Work reads them (one reader, twinned with the review composer's).
+export { parseRequirementItems } from "../lib/scope/requirement-items.js";
+
+/** The one item a judge's selector names: the daemon's selectProofItem rule (packages/daemon/src/domain/proof/judgments.ts), which
+ *  refuses the same selectors. An R (it carries `observable`) is named by its number (r2 is R2), else a position in range, else the first R with
+ *  that promise. A checkbox item is named by its id, position or text, and a selector naming two different items is "ambiguous". */
+function selectProofItem<T extends { id: string; text: string; index: number }>(items: readonly T[], selector: string): T | "ambiguous" | null {
+  if (items.length && items.every(i => "observable" in i)) {
+    const position = /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : 0;
+    return items.find(i => i.id === selector.toUpperCase()) ?? items.find(i => position > 0 && i.index === position) ?? items.find(i => i.text === selector) ?? null;
+  }
+  const named = new Set([items.find(i => i.id === selector), items.find(i => String(i.index) === selector), items.find(i => i.text === selector)].filter((i): i is T => !!i));
+  return named.size > 1 ? "ambiguous" : [...named][0] ?? null;
+}
+
 function isVideoFile(filePath: string): boolean {
   return VIDEO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
@@ -191,7 +208,11 @@ checkboxes do not accept an item under the selected proof policy.
         const query = new URLSearchParams({ ...(opts.project ? { project: opts.project } : {}), ...(scope ? { scope } : {}) }).toString();
         const data = await response(await client().get(`/api/proof${query ? `?${query}` : ""}`), projectSelected(opts.project, scope));
         console.log(opts.json ? JSON.stringify(data) : JSON.stringify(data, null, 2));
-      } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; }
+      } catch (e) {
+        // A daemon transport failure gets the shared rendering, so --json prints the JSON error a script reads.
+        if (!renderCaughtTransportError(e, Boolean(opts.json))) console.error(e instanceof Error ? e.message : String(e));
+        process.exitCode = 1;
+      }
     });
   cmd.command("judge <scope-item>").description("Record one attributed item judgment and derive readiness. Use mission/slices/slice#item (index, text or ID), optionally prefixed <project>: for a catalog project. Policy inherits proofPolicy.judges from owning slice, mission or project.")
     .option("--project <id>", projectHelp)
@@ -212,7 +233,8 @@ checkboxes do not accept an item under the selected proof policy.
         for (const ref of refs) query.append("evidence", ref);
         const c = client(), view = await response(await c.get(`/api/proof?${query}`), projectSelected(opts.project, scope));
         const items = view.items as Array<{ id: string; text: string; index: number; revision: string; judgment: { id: string } | null }> | undefined;
-        const item = selector ? items?.find(i => i.id === selector || i.text === selector || String(i.index) === selector) : items?.length === 1 ? items[0] : undefined;
+        const item = selector ? selectProofItem(items ?? [], selector) : items?.length === 1 ? items[0] : undefined;
+        if (item === "ambiguous") throw new Error(`'${selector}' names more than one item (one's id, another's position or text); select it another way from rig proof show`);
         if (!item) throw new Error("Select one current item with scope#item; rig proof show lists IDs, text and indices");
         const subjectAt = opts.subject?.indexOf(":") ?? -1;
         if (opts.subject && subjectAt < 1) throw new Error("--subject must be kind:ref");
@@ -244,7 +266,7 @@ checkboxes do not accept an item under the selected proof policy.
     .option("--body <text>", "Artifact body inline (mutually exclusive with --file)")
     .option("--name <filename>", "Markdown artifact filename in proof/ (defaults to the --file stem plus .md, else <artifact-type>-<verdict>-<UTC>.md)")
     .option("--replace", "Explicitly replace an existing Markdown artifact")
-    .option("--evidences <refs>", "D2 attestation: comma-separated proof-contract item refs this artifact covers (item text or 1-based index)")
+    .option("--evidences <refs>", "Comma-separated promises this artifact covers: R numbers from SPEC.md's ## Requirements (R1,R2), a 1-based index, or an R's exact text (the whole bullet, or the promise as Work shows it); or older proof-contract items (item text or 1-based index)")
     .option("--self-check <text>", "D2 attestation: the agent's assertion that it LOOKED at the evidence and confirmed it shows the claim")
     .option("--media <refs>", "Corrective §3.4: comma-separated media refs (relative to the slice proof/ dir) this drop stands behind — appended to the artifact body as markdown refs so the composer curates them into delivered.items[].proof")
     .option("--json", "JSON output for agents")
@@ -421,7 +443,25 @@ checkboxes do not accept an item under the selected proof policy.
           ? null
           : parseProofContract(contractSource === "prd" ? prdDoc! : contractSource === "spec" ? specDoc! : readmeDoc!);
         if (contractItems) contractItems = contractItems.filter((it) => !isScaffoldPlaceholderText(it));
-        if (contractSource !== null && contractSource !== "spec") {
+        // A slice written in Studio's shape has no checkbox contract: its promises are SPEC.md's R list, and an evidences ref names one
+        // by its number ("R1"), its 1-based index or its exact text. PROOF.md's `## R<n>` sections stay the record Studio reads.
+        const requirementItems = contractSource === null && specDoc !== null ? parseRequirementItems(specDoc) : null;
+        if (requirementItems && requirementItems.length > 0) {
+          const covered: string[] = [];
+          for (const ref of evidences ?? []) {
+            const match = requirementItems.find((r) => r.id === ref.toUpperCase())
+              ?? (/^\d+$/.test(ref) ? requirementItems[Number.parseInt(ref, 10) - 1] : undefined)
+              ?? requirementItems.find((r) => r.text === ref || r.promise === ref);
+            if (match) covered.push(match.id);
+            else warns.push(`evidences ref '${ref}' matches no R in SPEC.md's ## Requirements (known: ${requirementItems.map((r) => r.id).join(", ")})`);
+          }
+          if (covered.length === 0) {
+            advisories.push(
+              `ADVISORY (advise-never-block): this drop names no R from SPEC.md's ## Requirements (--evidences R1,…). ` +
+              "Record each R's verdict in PROOF.md's ## R<n> section, which Studio's Work counts.",
+            );
+          }
+        } else if (contractSource !== null && contractSource !== "spec") {
           advisories.push(
             `contract source: SPEC.md has no authored ## Proof contract — ` +
               `the ${contractItems?.length ?? 0}-item contract derives from legacy ${contractSource === "prd" ? "IMPLEMENTATION-PRD.md" : "README.md"}. ` +
@@ -429,7 +469,7 @@ checkboxes do not accept an item under the selected proof policy.
           );
         } else if (contractSource === null) {
           advisories.push(
-            "contract source: no authored SPEC.md proof contract or readable legacy fallback — treated as no declared contract.",
+            "contract source: no authored SPEC.md ## Requirements R list or proof contract, or readable legacy fallback — treated as no declared contract.",
           );
         }
         let coveredItems: string[] = [];
@@ -481,13 +521,13 @@ checkboxes do not accept an item under the selected proof policy.
         const defaultName = `${opts.artifactType}-${opts.verdict}-${new Date().toISOString().replace(/[:.]/g, "-")}.md`;
         const fileName = opts.name ?? (opts.file ? `${path.parse(opts.file).name}.md` : defaultName);
         // rev1-r2 BLOCKING fix (a7dedd93 review): --name is a FILENAME, never
-        // a path. Reject separators / dot-dot / absolute shapes BEFORE any
+        // a path. Reject separators / '.' / '..' / absolute shapes BEFORE any
         // filesystem effect, so the drop can only land inside proof/ (the
         // FR-8 contract) — a traversal name like ../README.md must not reach
         // slice control files.
-        if (fileName.includes("/") || fileName.includes("\\") || fileName.startsWith("..") || path.isAbsolute(fileName)) {
+        if (fileName.includes("/") || fileName.includes("\\") || fileName === "." || fileName === ".." || path.isAbsolute(fileName)) {
           throw new ScopeCliError({
-            fact: `--name '${fileName}' is not a plain filename (path separators, '..', and absolute paths are rejected).`,
+            fact: `--name '${fileName}' is not a plain filename (path separators, '.', '..', and absolute paths are rejected).`,
             consequence: "The artifact was NOT dropped — proof drops land inside the slice proof/ dir only (FR-8).",
             action: "Pass a bare filename like qa-clear.md; the drop path owns the directory.",
           });

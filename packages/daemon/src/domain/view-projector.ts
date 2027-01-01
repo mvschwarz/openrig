@@ -4,7 +4,7 @@ import { lastInboxCheckInAt, lastMeaningfulTransition } from "./queue-waiting.js
 import { derivePickup, readPickupCompaction } from "./queue-pickup.js";
 import { ACTIVE_QUEUE_STATES } from "./queue-repository.js";
 import { ulid } from "ulid";
-import { keptHandoffRecordSqlFor, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
+import { QueueTransitionLog, keptHandoffRecordSqlFor, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 import type { EventBus } from "./event-bus.js";
 import { buildExecutionView, type ExecutionViewDeps } from "./execution-view.js";
 
@@ -126,6 +126,7 @@ export class ViewProjector {
   // S27 — execution-view wiring (startup calls this once the slices root
   // resolves; tests inject fixture roots and a pinned clock).
   private executionDeps: ExecutionViewDeps | null = null;
+  private parkHistory: QueueTransitionLog | null = null;
   setExecutionDeps(deps: ExecutionViewDeps): void {
     this.executionDeps = deps;
   }
@@ -360,6 +361,13 @@ export class ViewProjector {
     }
 
     const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
+    if (name === "held") {
+      for (const row of rows) {
+        if (row.state !== "blocked") continue;
+        this.parkHistory ??= new QueueTransitionLog(this.db);
+        row.park_history = this.parkHistory.currentParkHistory(String(row.qitem_id));
+      }
+    }
     return {
       viewName: name,
       generatedAt: this.now().toISOString(),

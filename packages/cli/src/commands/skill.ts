@@ -11,6 +11,7 @@ import {
   type SkillRuntime,
 } from "@openrig/daemon/skill-loadout";
 import { seatLaunchAdditionLines, type SeatLaunchAdditionsView } from "../seat-launch-additions-lines.js";
+import { seatSkillStatesLines, seatSkillStatesSummary, type SeatSkillStatesView } from "../seat-skill-states-lines.js";
 
 interface AuditFinding {
   class: string;
@@ -42,6 +43,8 @@ interface AuditResponse {
   mirrorDriftSkipped?: string;
   /** Skill files OpenRig's scan couldn't index, with the parser's reason. */
   rejected?: Array<{ path: string; reason: string }>;
+  /** Discussion #5420: each seat's skills compared with its spec today; absent from an older daemon. */
+  seats?: Array<{ session: string; runtime: string; comparison: SeatSkillStatesView }>;
   error?: string;
 }
 
@@ -60,6 +63,8 @@ interface SeatInspection {
   bootstrapLine?: { state: "unasked" | "unknown" } | { state: "yes" | "no"; by: "saved" | "environment" } | null;
   /** OPR.0.7.0.9: what the seat's launch passes of its own additions; absent from an older daemon. */
   launchAdditions?: SeatLaunchAdditionsView | null;
+  /** Discussion #5420: each skill's declared, resolved, projected and loaded states; absent from an older daemon. */
+  comparison?: SeatSkillStatesView;
   /** #2895 (b): set for a seat on a runtime without seat skills; absent from an older daemon. */
   unsupported?: true;
   note?: string;
@@ -67,7 +72,13 @@ interface SeatInspection {
 
 interface SeatApplyResponse {
   inspection: SeatInspection;
-  disk: { ok: boolean; selection?: "reconciled" | "none" | "unreadable"; receipts: Array<{ status: string; id: string; target: string }>; removed: string[]; errors: string[] };
+  disk: { ok: boolean; selection?: "reconciled" | "none" | "unreadable"; receipts: Array<{ status: string; id: string; target: string }>; removed: string[]; errors: string[];
+    /** The agent-spec skills the seat's spec declares today: copied in, brought up to their source, or kept (each named). */
+    declared?: { added: string[]; refreshed: string[]; kept: string[];
+      /** Skills its spec no longer declares: OpenRig's unchanged copies removed (also in `removed`), and copies kept. */
+      noLongerDeclared?: { removed: string[]; kept: Array<{ id: string; why: string }> } } };
+  /** Why the apply took the stored selection: the seat's spec couldn't be read today. */
+  todayUnavailable?: string;
   delivery:
     | { state: "sent"; record: { outcome: string; deliveryId: string }; transportOutcome?: string; detail?: string }
     | { state: "already-delivered"; record: { outcome: string; deliveryId: string } }
@@ -84,7 +95,7 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
     .command("loadout")
     .description("Inspect or reconcile the composed managed skill loadout for one Claude/Codex working directory, or (with --seat) one seat's own skills")
     .option("--runtime <runtime>", "Target runtime: claude-code, codex or omp-tui (folder mode; required there)")
-    .option("--seat <session>", "Seat mode: a seat's own skills, kept outside the project. `self` is this seat (its OPENRIG_SESSION_NAME)")
+    .option("--seat <session>", "Seat mode: a seat's own skills, kept outside the project. `self` is this seat (its OPENRIG_SESSION_NAME). Shows each skill as declared by its spec today, resolved, projected into its storage and loaded (unknown while it runs), and names a skill its stored selection still selects that its spec no longer declares; a copy OpenRig's records of writing it can't vouch for, because a record is missing or can't be read, reads projected unknown. With --apply, the skills its agent spec declares today: new ones copied in, OpenRig's unedited copies brought up to their source, an edited copy kept; OpenRig's unchanged copy of a skill no longer declared is removed, an edited one kept and named")
     .option("--wait-for-idle <ms>", "Seat mode with --apply: wait up to this long for the seat to be idle before telling it")
     .option("--resend", "Seat mode with --apply: send this list again after an earlier attempt that failed or wasn't confirmed, once you've checked the seat")
     .option("--cwd <path>", "Target working directory (default: current directory)")
@@ -197,14 +208,19 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
       return;
     }
     const inspection = opts.apply ? data.inspection : data;
-    if (!opts.json) printSeat(inspection);
+    if (!opts.json) printSeat(inspection, { apply: opts.apply === true });
     if (!opts.apply) {
       if (!opts.json) console.log("read-only   re-run with --apply to reconcile this seat's selection and tell it");
       return;
     }
     if (!opts.json) {
+      if (data.todayUnavailable) console.log(`spec        couldn't be read today (${data.todayUnavailable}); the stored selection was applied`);
       for (const receipt of data.disk.receipts) console.log(`${receipt.status.padEnd(11)} ${receipt.id} -> ${receipt.target}`);
       for (const id of data.disk.removed) console.log(`removed     ${id} (deselected, owned, unchanged)`);
+      for (const id of data.disk.declared?.added ?? []) console.log(`added       ${id} (declared in the seat's spec today)`);
+      for (const id of data.disk.declared?.refreshed ?? []) console.log(`refreshed   ${id} (brought up to its source; it was as OpenRig wrote it)`);
+      for (const note of data.disk.declared?.kept ?? []) console.log(note);
+      for (const kept of data.disk.declared?.noLongerDeclared?.kept ?? []) console.log(`kept        ${kept.id} (no longer declared): ${kept.why}`);
       for (const error of data.disk.errors) console.error(error);
       console.log(`on disk     ${data.disk.ok ? (data.disk.selection === "none" ? "no stored selection" : "reconciled") : data.disk.selection === "unreadable" ? "not reconciled: the stored selection couldn't be read" : "not reconciled"}`);
       console.log(describeDelivery(data.delivery, session));
@@ -212,7 +228,7 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
     if (!data.disk.ok || (data.delivery.state === "sent" && data.delivery.record.outcome === "failed")) process.exitCode = 1;
   }
 
-  function printSeat(seat: SeatInspection): void {
+  function printSeat(seat: SeatInspection, opts: { apply?: boolean } = {}): void {
     console.log(`seat        ${seat.seat.sessionName} (${seat.seat.runtime})`);
     console.log(`storage     ${seat.storage ?? "none: OpenRig keeps no skills for this seat"}`);
     for (const skill of seat.skills) {
@@ -244,6 +260,8 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
       console.log(`bootstrap   ${said} (skills.router_line.enabled)`);
     }
     for (const line of seatLaunchAdditionLines(seat.launchAdditions)) console.log(line);
+    // Discussion #5420: the four states, apart; an older daemon sends none.
+    if (seat.comparison) for (const line of seatSkillStatesLines(seat.comparison, seat.seat.sessionName, opts)) console.log(line);
     if (seat.delivery) console.log(`last sent   ${seat.delivery.outcome} at ${seat.delivery.at} (${seat.delivery.deliveryId}), to this occupant`);
     if (seat.confirmed && seat.confirmed.deliveryId !== seat.delivery?.deliveryId) console.log(`last confirmed delivered at ${seat.confirmed.at} (${seat.confirmed.deliveryId})`);
   }
@@ -275,6 +293,15 @@ What it reports: each copy's declared provenance (owner, source_ref or version),
 whether it is a byte-identical copy of a bundled plugin skill. "stale" is a date finding. Two copies of one skill with
 different hashes have different bytes; that alone doesn't say which is newer or that either was edited on purpose.
 
+Seats (discussion #5420): for each seat whose skills OpenRig keeps in its own storage, the skills its spec declares today
+compared with that storage and with the seat's stored selection: declared but not projected, declared but not resolved,
+behind their source, no longer declared, and still in the stored selection but no longer declared. Whether a copy is
+OpenRig's comes from its records of writing it (skill-loadout.json and skill-projections.json in the seat's storage).
+When skill-projections.json is missing, or either record can't be read, a copy no readable record covers reads projected
+unknown, and a stored selection that is missing or can't be read is named, never compared as if it were empty. What a
+running agent loaded is never read from a file, so it stays unknown. This section is reported apart and doesn't change
+the audit's result or exit code. rig skill loadout --seat <session> shows one seat skill by skill.
+
 What it doesn't say: whether a copy is safe to refresh or overwrite. For a managed copy in a working folder, run the
 read-only loadout check first (no --apply):
   rig skill loadout --runtime <claude-code|codex|omp-tui> --cwd <target> --project-root <project> --json
@@ -282,7 +309,8 @@ It reports each copy as current; stale, still OpenRig's last projection, so --ap
 shadowed; or missing. Read the detail of conflicting and shadowed: conflicting can mean the bytes differ or that the
 target couldn't be inspected, which leaves any difference unknown, and a confirmed difference doesn't prove a
 deliberate local edit. A seat's own skills, kept outside the project (0.7.1 and later), are listed with where they're
-stored by rig skill loadout --seat <session|self> --json; that read doesn't classify them.
+stored by rig skill loadout --seat <session|self> --json, which also compares each with what the seat's spec declares
+today (the Seats section above).
 
 A global or untracked copy has no install record, so its origin stays unknown: ask the skill's owner before replacing
 it. Don't move global skills into a project just to get a record.
@@ -353,6 +381,14 @@ it. Don't move global skills into a project just to get a record.
           console.log(`  ${r.path}`);
           console.log(`    reason: ${r.reason.split("\n")[0]!.trimEnd()}`);
         }
+        console.log("");
+      }
+
+      // Discussion #5420: reported, never counted as a finding.
+      const seats = res.data.seats ?? [];
+      if (seats.length > 0) {
+        console.log("SEATS (each skill declared, resolved, projected and loaded; reported, not counted as findings):");
+        for (const seat of seats) for (const line of seatSkillStatesSummary(seat.session, seat.runtime, seat.comparison)) console.log(line);
         console.log("");
       }
 
