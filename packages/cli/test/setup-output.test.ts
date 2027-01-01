@@ -534,3 +534,71 @@ describe("setup's end: the person's outcome last, and the installing agent's rem
     }
   });
 });
+
+// A first-run journey: someone with Claude Code signed in, and Codex installed but signed out, runs bare `rig setup`, then
+// `rig up starter`. Bare setup checks both providers, so Codex's sign-in fails, and it did so before the person met the
+// Claude-only route. This is ordering and wording: no check, readiness or exit status changes.
+describe("a single-provider newcomer: the provider choice before the failure", () => {
+  const signedOut = (...providers: Array<"claude" | "codex">) => (cmd: string) => {
+    if (cmd === "cmux capabilities --json") return '{"capabilities":[]}';
+    if (providers.includes("codex") && cmd === "codex login status") throw new Error("Not logged in");
+    if (providers.includes("claude") && cmd === "claude auth status") throw new Error("Not logged in");
+    return "available";
+  };
+  const run = async (exec: (cmd: string) => string, flags: readonly string[], env: NodeJS.ProcessEnv = {}) => {
+    process.exitCode = undefined;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.map(String).join(" ")); });
+    const deps: SetupDeps = {
+      platform: "darwin", env, isTTY: true, exec: vi.fn(exec), readFile: () => null, exists: () => false, writeFile: vi.fn(), mkdirp: vi.fn(),
+      routerLineStore: { resolveWithSource: () => ({ value: false, source: "default", defaultValue: false }), set: vi.fn() },
+      recordProviders: vi.fn(), daemonBind: () => ({ explicit: false, tailscaleIp: null }),
+    };
+    await new Command().addCommand(setupCommand(deps)).parseAsync(["node", "rig", "setup", ...flags]);
+    const text = logs.join("\n");
+    return { exitCode: process.exitCode, text, said: text.split("\n").filter((line) => line.trim()) };
+  };
+  const CLAUDE_ROUTE = "Setup isn't complete. Claude Code is ready and Codex isn't: if you use only Claude Code, run rig setup --providers claude, and Codex then reads not selected instead of failed.";
+
+  it("bare rig setup with Codex signed out: the Claude-only route comes before Codex's failure, and the failure stays", async () => {
+    const r = await run(signedOut("codex"), []);
+    const route = r.text.indexOf("Claude Code is ready and Codex isn't");
+    expect(route, "the provider choice names the person's route").toBeGreaterThan(-1);
+    expect(route).toBeLessThan(r.text.indexOf("[FAIL] codex_auth"));
+    expect(r.text.indexOf("rig setup --providers claude")).toBeLessThan(r.text.indexOf("[FAIL] codex_auth"));
+    // Bare setup chose both, so Codex's failure is still reported, and setup still isn't ready.
+    expect(r.exitCode).toBe(1);
+    expect(r.said.slice(-3)).toEqual([
+      CLAUDE_ROUTE,
+      "Still to fix (details above):",
+      "  codex_auth: Run `codex login` and complete authentication, then rerun `rig setup`.",
+    ]);
+  });
+
+  it("the same for Codex alone: the Codex-only route, with the person's other choices kept", async () => {
+    const r = await run(signedOut("claude"), ["--no-herdr"]);
+    expect(r.text.indexOf("Codex is ready and Claude Code isn't")).toBeGreaterThan(-1);
+    expect(r.text.indexOf("Codex is ready and Claude Code isn't")).toBeLessThan(r.text.indexOf("[FAIL] claude_auth"));
+    expect(r.said.at(-3)).toBe("Setup isn't complete. Codex is ready and Claude Code isn't: if you use only Codex, run rig setup --no-herdr --providers codex, and Claude Code then reads not selected instead of failed.");
+  });
+
+  it("an installing agent meets the person's route before the failure too, and its ending is unchanged", async () => {
+    const r = await run(signedOut("codex"), [], { CLAUDECODE: "1" });
+    const route = r.text.indexOf("Claude Code is ready and Codex isn't. If the person uses only Claude Code,");
+    expect(route).toBeGreaterThan(-1);
+    expect(route).toBeLessThan(r.text.indexOf("[FAIL] codex_auth"));
+    expect(r.text).not.toContain("Setup isn't complete.");
+    expect(r.said.slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
+  });
+
+  it("both ready, or neither: the general provider choice, still before the steps, and no route of its own", async () => {
+    const both = await run(signedOut(), []);
+    expect(both.text.indexOf("If you use only one, pass it,")).toBeGreaterThan(-1);
+    expect(both.text.indexOf("If you use only one, pass it,")).toBeLessThan(both.text.indexOf("[OK] claude_install"));
+    expect(both.said.slice(-2)).toEqual(["Setup complete.", SETUP_PERSON_NEXT]);
+    const neither = await run(signedOut("claude", "codex"), []);
+    expect(neither.text).not.toMatch(/is ready and .* isn't/);
+    expect(neither.said.at(-3)).toBe("Setup isn't complete. Still to fix (details above):");
+  });
+});

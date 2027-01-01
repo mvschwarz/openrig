@@ -1178,13 +1178,52 @@ export function installingAgentReminderLines(): string[] {
   ];
 }
 
+/** A provider is ready when this run found it installed and signed in. */
+function providerReady(steps: readonly SetupStep[], provider: SetupProvider): boolean {
+  const has = (id: string, statuses: readonly SetupStep["status"][]) => steps.some((step) => step.id === id && statuses.includes(step.status));
+  return has(`${provider}_install`, ["pass", "applied"]) && has(`${provider}_auth`, ["pass"]);
+}
+
+/** With no --providers, the one provider a run found ready when the other isn't: that's the person's single-provider route. */
+function onlyReadyProvider(steps: readonly SetupStep[]): SetupProvider | undefined {
+  const ready = (["claude", "codex"] as const).filter((provider) => providerReady(steps, provider));
+  return ready.length === 1 ? ready[0] : undefined;
+}
+
+const otherProvider = (provider: SetupProvider): SetupProvider => (provider === "claude" ? "codex" : "claude");
+
+/** The provider choice, said before the steps when none was given, so the route comes before a failure of the provider the
+ *  person may not use: when only one was found ready, that one, with the command that keeps their other choices. */
+function providerChoiceLines(reader: "agent" | "person" | "unknown", choices: SetupChoices, onlyReady: SetupProvider | undefined): string[] {
+  const person = reader === "person";
+  if (onlyReady) {
+    const [ready, other] = [PROVIDER_LABELS[onlyReady], PROVIDER_LABELS[otherProvider(onlyReady)]];
+    return [
+      `Providers: setup checked both Claude Code and Codex. ${ready} is ready and ${other} isn't. If ${person ? "you use" : "the person uses"} only ${ready},`,
+      `  run ${setupAgain({ ...choices, providers: [onlyReady] }, "").trimEnd()}: ${other} then reads not selected instead of failed.`,
+    ];
+  }
+  return [
+    person ? "Providers: setup installs and checks both Claude Code and Codex. If you use only one, pass it,"
+      : "Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,",
+    `  for example ${setupAgain({ ...choices, providers: ["claude"] }, "").trimEnd()}; the other then reads not selected instead of failed.`,
+  ];
+}
+
 /** The person's ending: the outcome, each item still open with its Fix (listed in full above, under "Some steps need
  *  attention"), and on a ready setup their next step, last. Each item is its first line only, so a long diagnostic can't
- *  push the installing agent's reminder out of the tail when both are printed. */
-function setupClosingLines(ready: boolean, dryRun: boolean, open: Array<{ name: string; message: string; fix?: string }>): string[] {
+ *  push the installing agent's reminder out of the tail when both are printed. A run with no --providers that found only
+ *  one provider ready leads with that provider's route. */
+function setupClosingLines(ready: boolean, dryRun: boolean, open: Array<{ name: string; message: string; fix?: string }>,
+  route: { onlyReady?: SetupProvider; again?: string } = {}): string[] {
   if (dryRun) return ["Plan only: no setup changes were made. Next: run the same command without --dry-run to apply it."];
   const firstLine = (text: string) => text.split("\n", 1)[0]!;
   const items = open.map((item) => `  ${item.name}: ${firstLine(item.fix ?? item.message)}`);
+  if (!ready && route.onlyReady && route.again) {
+    const [readyOne, other] = [PROVIDER_LABELS[route.onlyReady], PROVIDER_LABELS[otherProvider(route.onlyReady)]];
+    return [`Setup isn't complete. ${readyOne} is ready and ${other} isn't: if you use only ${readyOne}, run ${route.again}, `
+      + `and ${other} then reads not selected instead of failed.`, "Still to fix (details above):", ...items];
+  }
   if (!ready) return ["Setup isn't complete. Still to fix (details above):", ...items];
   return ["Setup complete.", ...(items.length ? ["Also worth fixing (details above):", ...items] : []), SETUP_PERSON_NEXT];
 }
@@ -1338,25 +1377,27 @@ tmux scrollback:
         return;
       }
 
+      // Who reads this (setupReader): a person by hand gets none of the installing agent's lines, and ends on its one next step.
+      const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
+      const choices: SetupChoices = { full: opts.full, herdr: opts.herdr, ghostty: opts.ghostty, providers, policy: opts.policy, spec: opts.spec,
+        ...(opts.dryRun && routerLine ? { routerLine: routerLine as "yes" | "no" } : {}) };
+      // With no --providers, setup checked both: which one only was ready decides the person's route.
+      const onlyReady = !providers && !opts.dryRun ? onlyReadyProvider(result.steps) : undefined;
+
       console.log(`\nProfile: ${result.profile}`);
       console.log(`Platform: ${result.platform}\n`);
+      // The provider choice first, before the steps: a person who uses one provider meets their route before the other's failure.
+      if (!providers) {
+        for (const line of providerChoiceLines(reader, choices, onlyReady)) console.log(line);
+        console.log("");
+      }
       console.log("OpenRig may modify runtime config in these locations:");
       for (const item of result.runtimeConfig) {
         console.log(`  - [${item.scope}] ${item.runtime} ${item.path} — ${item.purpose}`);
       }
       console.log("  - Note: already-running adopted sessions may need restart to pick up runtime config changes.\n");
 
-      // Who reads this (setupReader): a person by hand gets none of the installing agent's lines, and ends on its one next step.
-      const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
-      const choices: SetupChoices = { full: opts.full, herdr: opts.herdr, ghostty: opts.ghostty, providers, policy: opts.policy, spec: opts.spec,
-        ...(opts.dryRun && routerLine ? { routerLine: routerLine as "yes" | "no" } : {}) };
       for (const line of result.steps.map((step) => (reader === "person" ? forPerson(step, choices) : step)).flatMap(setupStepLines)) console.log(line);
-      if (!providers) {
-        console.log(reader === "person"
-          ? "\n  Providers: setup installs and checks both Claude Code and Codex. If you use only one, pass it,"
-          : "\n  Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,");
-        console.log(`  for example ${setupAgain({ ...choices, providers: ["claude"] }, "").trimEnd()}; the other then reads not selected instead of failed.`);
-      }
 
       // OPR.0.3.3.04.2 (AC-1): the canonical ordered golden path. `rig setup` is
       // the primary surface for the new-operator sequence (status/doctor only
@@ -1422,7 +1463,8 @@ tmux scrollback:
         const open = [...result.steps.filter(step => step.status === "fail").map(step => ({ name: step.id, message: step.message, fix: step.fixHint })),
           ...doctorAttention];
         console.log("");
-        for (const line of setupClosingLines(result.ready, opts.dryRun === true, open)) console.log(line);
+        const route = { onlyReady, ...(onlyReady ? { again: setupAgain({ ...choices, providers: [onlyReady] }, "").trimEnd() } : {}) };
+        for (const line of setupClosingLines(result.ready, opts.dryRun === true, open, route)) console.log(line);
       }
       // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
       if (!opts.guided && reader !== "person") {
