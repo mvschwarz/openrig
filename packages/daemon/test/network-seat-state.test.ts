@@ -52,6 +52,10 @@ describe("the network's bounded projection of canonical execution state", () => 
   it("omits an unsupported positive prompt reason instead of reporting it as clear", () => {
     expect(facts(state({ needsInput: { count: 1, reason: "unknown" } }))).toBeNull();
   });
+  it("omits a complete report whose old clear cannot contain a newer limit within the wire timestamp bound", () => {
+    expect(facts(state({ needsInputEvidence: { rung: "self-report", observedAt: "2027-01-01T00:54:00Z" },
+      usageLimit: { rung: "lifecycle-hooks", observedAt: now.toISOString(), resetsAt: null } }))).toBeNull();
+  });
   it("does not turn an unread typed limit into an explicit clear", () => {
     expect(facts(state({ usageLimit: { rung: "lifecycle-hooks", observedAt: "unread", resetsAt: null } }))).toBeNull();
   });

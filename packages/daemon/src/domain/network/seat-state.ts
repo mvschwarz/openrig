@@ -43,7 +43,11 @@ export function connectedSeatFacts(observation: ConnectedSeatObservation, now: D
   }
   // A null prompt authorizes a clear: preserve its source ordering, even if activity was read later.
   // This may leave an old complete observation stale; a getter must never manufacture fresh recovery.
-  if (!facts.prompt) facts.observedAt = observedAt;
+  if (!facts.prompt) {
+    facts.observedAt = observedAt;
+    // The complete wire report cannot contain a limit beyond its five-minute source skew bound.
+    if (facts.usageLimit && Date.parse(facts.usageLimit.observedAt) > Date.parse(observedAt) + 300_000) return null;
+  }
   if (facts.usageLimit && !facts.prompt) facts.activity = "unknown";
   if (!facts.usageLimit && facts.activity === "unknown") return null;
   return facts;
