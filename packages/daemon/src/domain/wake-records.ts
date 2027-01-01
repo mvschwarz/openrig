@@ -66,9 +66,11 @@ export class WakeAttemptsStore {
   /** Bridge ends for deposits already written, by outbox entry: written by the next flush like any receipt. */
   /** Entries with a bridge end not yet written; the flush settles them from `endedDeposits`. */
   private readonly unwrittenSettlements = new Set<string>();
-  /** Every recent bridge end, by outbox entry, kept after it is written: an entry is deposited at most once (the bridge
-   *  never queues an entry it has ended again), so its end is its deposit's settlement whenever the deposit's receipt
-   *  arrives, before the end or after it was written. Bounded: the oldest are forgotten past MAX_UNWRITTEN. */
+  /** Recent bridge ends, by outbox entry and in order, kept after they are written. An entry can end more than once: a
+   *  held message's typed fallback ends it, and reopening the held entry lets the bridge deposit it again. A deposit is
+   *  settled by the entry's earliest end at or after its decision (`endFor`), whether its receipt arrives before that end
+   *  or after it was written. Bounded: past MAX_UNWRITTEN entries the oldest are forgotten, and each keeps its last
+   *  MAX_ENDS_PER_ENTRY ends. */
   private readonly endedDeposits = new Map<string, Array<{ receipt: WakeReceipt; at: string }>>();
   private flushScheduled = false;
   private busyRetries = 0;
