@@ -33,9 +33,12 @@ try {
   for (const name of fs.readdirSync(daemonAssets)) {
     if (/\.(cjs|d\.cts)$/.test(name)) fs.copyFileSync(path.join(daemonAssets, name), path.join(stage, "daemon/assets", name));
   }
-  const windowsRuntime = "plugins/openrig/hooks/scripts/windows-runtime.cjs";
-  fs.mkdirSync(path.join(stage, "daemon/assets", path.dirname(windowsRuntime)), { recursive: true });
-  fs.copyFileSync(path.join(daemonAssets, windowsRuntime), path.join(stage, "daemon/assets", windowsRuntime));
+  // Plugin scripts that compiled daemon modules import: the Windows runtime, and the shared home rule (openrig-compat.ts,
+  // openrig-home-surface.ts). The release ships all of daemon/assets; this stage carries only what an import needs.
+  for (const imported of ["plugins/openrig/hooks/scripts/windows-runtime.cjs", "plugins/openrig-core/hooks/scripts/openrig-home.cjs"]) {
+    fs.mkdirSync(path.join(stage, "daemon/assets", path.dirname(imported)), { recursive: true });
+    fs.copyFileSync(path.join(daemonAssets, imported), path.join(stage, "daemon/assets", imported));
+  }
   fs.mkdirSync(path.join(stage, "tui"));
   fs.cpSync(path.join(root, "packages/tui/dist"), path.join(stage, "tui/dist"), { recursive: true });
   // The release ships the work rules beside the daemon (build-package.sh), and the daemon imports them.
