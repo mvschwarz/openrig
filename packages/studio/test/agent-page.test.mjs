@@ -28,7 +28,14 @@ test("the header's state is THE one set of words (stateOf, the cards' own): Runn
   assert.equal(headState(agent({}, { activity: "needs-input", lastActivity: ago(12) })).words, "Waiting at a prompt · 12 min");
   assert.equal(headState(agent({}, { activity: "working", lastActivity: ago(3) })).words, "Working · 3 min");
   assert.equal(headState(agent({}, { activity: "idle", lastActivity: ago(40) })).words, "Idle for 40 min");
-  assert.equal(headState(agent({ state: "stopped" })).words, "Offline");
+  for (const [state, words, tone] of [["stopped", "Stopped", ""], ["detached", "Stopped unexpectedly", " warn"], ["unreadable", "Status unknown", ""], ["released", "Status unknown", ""]]) {
+    const a = agent({ state }, { activity: "idle" }), o = { APP, appIcon: () => "", machine: "m", rigCount: null };
+    assert.equal(headState(a).words, words);
+    const chip = toHtml(stateChip(a)), about = toHtml(aboutRows(a, ctx(), o).state.find(([k]) => k === "State")[1]);
+    assert.ok(chip.includes(`v2a-chip${tone}"`), `${state}: ${chip}`);
+    for (const h of [chip, about]) { assert.ok(h.includes(words), state); assert.equal(h.includes("v2-lost"), state === "detached", `${state}: only an unexpected stop has the icon`); }
+    assert.equal(about.includes("Studio can't reach this computer's terminals to check."), state === "unreadable");
+  }
   assert.equal(headState(agent({}, { activity: null })).words, "Running", "a running session with no activity reported is Running");
   assert.equal(headState(agent({}, { activity: null })).detail, "Running · activity isn't reported", "with room, it says why it says no more");
   // An open ask to you in Needs you, while Core reports nothing else: Needs you, with the ask's age.
@@ -63,6 +70,20 @@ test("the breadcrumb: location · rig · pod, each a link into Agents; a phone s
   // A Hosted box's generic rig is never a crumb: the location already names the machine; the pod keeps its link.
   const box = toHtml(crumbsOf(agent({ id: "workshop-lead@hosted", rig: "hosted", pod: "workshop" }, { rigName: "hosted", logicalId: "workshop.lead" }), ctx()));
   assert.doesNotMatch(box, />hosted</); assert.match(box, /<a href="\/agents\?in=pod%3Ahere%7Chosted%7Cworkshop">workshop<\/a>/);
+});
+
+test("the kernel team reads by its one name on an agent's page: 'Kernel (Manager)', never 'kernel', and no pod crumb repeating the agent", () => {
+  const adv = agent({ id: "advisor-lead@kernel", rig: "kernel", pod: "advisor", name: "Advisor" }, { rigName: "kernel", logicalId: "advisor.lead" });
+  assert.equal(subline(adv, { APP, machine: "Office server" }), "Claude Code · Kernel (Manager) · Office server");
+  const h = toHtml(crumbsOf(adv, ctx()));
+  assert.match(h, /<a href="\/agents\?in=rig%3Ahere%7Ckernel">Kernel \(Manager\)<\/a>/, "the team's crumb keeps its link into Agents");
+  assert.doesNotMatch(h, />kernel<|>advisor</, "neither the rig's id nor the pod's");
+});
+
+test("an agent's page names its team by the spec's own name where Core reports one (rigLabel)", () => {
+  const b = agent({ id: "starter-build@starter", rig: "starter", pod: "dev", name: "Builder", rigLabel: "Build and check" }, { rigName: "starter", logicalId: "dev.build" });
+  assert.equal(subline(b, { APP, machine: "My Mac" }), "Claude Code · Build and check · My Mac");
+  assert.match(toHtml(crumbsOf(b, ctx())), /<a href="\/agents\?in=rig%3Ahere%7Cstarter">Build and check<\/a>/);
 });
 
 test("the header: the name, its chip's slot, Pop out's slot and Pin; this Studio's lead stays pinned", () => {

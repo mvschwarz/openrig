@@ -168,6 +168,10 @@ learned; the handover packet carries the current transition.
 
 ## 4. LEARNED.md — the living file (all altitudes; seat shown)
 
+Before saving a lesson that changes how you work, compare it with your role, the
+relevant skill and standing decisions. Keep only what's new and leave one-off
+events with the task.
+
 Sections, in order — see `templates/LEARNED.md`:
 
 1. **Header** — coords · which SOP it refines · updated date (from the

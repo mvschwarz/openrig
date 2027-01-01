@@ -28,7 +28,13 @@ function fake(){const rows=new Map([[A,row(A,'Approve the plan')]]);let gate=nul
   return{d,rows,set:(o)=>{if('gate' in o)gate=o.gate;if('fail' in o)fail=o.fail;if('queueDown' in o)queueDown=o.queueDown;if('sources' in o)queueSources=o.sources;},attention:()=>attention};}
 const cfgOf=()=>{const x=fs.mkdtempSync(path.join(os.tmpdir(),'needs-served-'));dirs.push(x);return{daemon:`http://f-${path.basename(x)}`,dataDir:path.join(x,'data'),daemonId:'d-served',roots:{work:x}};};
 let lastHeaders={};
-async function call(handler,d,cfg,p,{method='GET',body,headers={}}={}){const r={},res={headers:{},setHeader(k,v){this.headers[k]=v;}};await handler({method,headers,url:`http://x/api/places/${handler===home?'home':'needs'}/${p}`,body},res,{path:p,viewer:{owner:true,entityId:'maya'},daemon:d,cfg,json:(_r,c,b)=>{r.code=c;r.body=b;return true;},readBody:async(q)=>JSON.stringify(q.body??{})});lastHeaders=res.headers;return r.body;}
+async function call(handler,d,cfg,p,{method='GET',body,headers={},viewer={owner:true,entityId:'maya'}}={}){const r={},res={headers:{},setHeader(k,v){this.headers[k]=v;}};await handler({method,headers,url:`http://x/api/places/${handler===home?'home':'needs'}/${p}`,body},res,{path:p,viewer,daemon:d,cfg,json:(_r,c,b)=>{r.code=c;r.body=b;return true;},readBody:async(q)=>JSON.stringify(q.body??{})});lastHeaders=res.headers;return r.body;}
+
+test('items return the server-resolved address for registered and unregistered people',async()=>{
+  const f=fake(),cfg=cfgOf();
+  assert.equal((await call(needs,f.d,cfg,'items')).viewAddress,'maya@external');
+  assert.equal((await call(needs,f.d,cfg,'items',{viewer:{owner:true,entityId:'human',unattributed:true}})).viewAddress,'human@host');
+});
 const ids=(b)=>b.items.map((i)=>i.id).sort();
 let release;const held=()=>new Promise((r)=>{release=r;});
 needsClock.schedule=null;   // the warm timer is tested on its own below

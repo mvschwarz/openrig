@@ -32,6 +32,7 @@ import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { nativeAskHoldsPrompt, openStagedAsk, withdrawStagedSuccessorAsks } from "../src/domain/runner-permissions.js";
+import { TEXT_PROVENANCE } from "../src/domain/gateway/text-route-store.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const require = createRequire(import.meta.url);
@@ -164,7 +165,7 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
     const read = await (await app.request(`/api/attention?kind=action${opened ? `&item=${encodeURIComponent(`queue:${askId}`)}` : ""}`)).json() as AttentionRead;
     return opened ? read.detail?.item : read.items.find((item) => item.id === `queue:${askId}`);
   };
-  return { db, app, node, queueRepo, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
+  return { db, app, node, queueRepo, contract, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
     createAs, notes, asks, rowsTo, permits, card, relaunch: () => occupy("handover") };
 }
 
@@ -791,6 +792,18 @@ describe("the person answers their conversation's prompt from its Needs you card
     expect((await f.read(denied)).body).toMatchObject({ state: "answered", optionId: "deny", native: { answeredAs: "person", said: "No." } });
     expect(await f.card(denied, true)).toMatchObject({ answered: { place: "studio", answeredAs: "person", said: "No." } });
     expect(answersTo(f, denied)).toHaveLength(0);
+  });
+
+  it("a plain yes that came by text goes to the conversation's agent to judge, as other words do; it allows nothing", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const askId = askIdOf(await f.submit());
+    // The relay's act for a text reply: text provenance and the person's bare words.
+    await f.contract.act({ verb: "answer", qitemId: askId, actorSession: "human@host", identityProvenance: TEXT_PROVENANCE, decision: "yes" });
+    // Failure: the seat's hook reading "answered, allow" from a texted yes (a text is easily mistyped or autocorrected).
+    expect((await f.read(askId)).body).toMatchObject({ state: "pending" });
+    expect(answersTo(f, askId)).toHaveLength(1);
+    expect(answersTo(f, askId)[0]).toMatchObject({ destinationSession: ROUTE });
   });
 
   it("records other words as the person's answer and delivers them to their conversation's agent to judge; they allow or deny nothing", async () => {
