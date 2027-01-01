@@ -285,3 +285,23 @@ test("leaving an app redraws the top bar's Talk to for the page now, never from 
   assert.match(r, /drawn\.then\(\(\) => \{ if \(!signal\.aborted\) drawHeader\(\); \}\);/);
   assert.ok(r.indexOf("drawn.then(() => { if (!signal.aborted) drawHeader(); });") > r.indexOf("drawn = guard("), "after the page's draw");
 });
+
+// The drawer's view keeps itself current with its own context: its live() never sets the PAGE's live flag, which would stop the page
+// behind it from refreshing until the next navigation (the drawer closes without a navigation). The same context factory, so its getters
+// stay live. (Source-checked.)
+test("the drawer's view gets the page's context with a live() of its own: the page behind it keeps refreshing", () => {
+  const app = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  const f = app.slice(app.indexOf("function ctxFor("), app.indexOf("askAbout:", app.indexOf("function ctxFor(")));
+  assert.match(f, /function ctxFor\(place, read = S\.read \?\? cache\.reader\(\), \{ beside = false \} = \{\}\)/);
+  assert.match(f, /live: \(\) => \{ if \(!beside\) S\.live = true; \}/, "a view beside the page never sets the page's flag");
+  assert.match(app, /owner\.peek\?\.\(vb, peek, ctxFor\(owner, undefined, \{ beside: true \}\), signal\)/, "the drawer's view gets the beside context");
+});
+
+// The drawer's header comes back at once: its first view is started, not awaited, since a Terminal with no socket watches until its tab
+// closes. A failure is caught and said in the box; a late send's note is dropped once its tab has gone. (Source-checked.)
+test("the app drawer's header never waits on its first view, whose failure is still said; a late note lands only on its own tab", () => {
+  const apps = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(apps, /await show\(term && \(talkTab === "term" \|\| !conv\) \? "term" : "conv"\);/, "the header doesn't wait for the view");
+  assert.match(apps, /void show\(term && \(talkTab === "term" \|\| !conv\) \? "term" : "conv"\)\.catch\(\(e\) => \{ if \(!signal\.aborted\) render\(/);
+  assert.match(apps, /if \(!tabSignal\.aborted\) note\.textContent = sendNote\(r, !!page\.path\);/, "a late note never lands under another tab");
+});

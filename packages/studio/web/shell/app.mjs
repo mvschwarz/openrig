@@ -89,12 +89,14 @@ export function go(to, { replace = false } = {}) {
 }
 
 // ---------- the ctx every place gets ----------
-function ctxFor(place, read = S.read ?? cache.reader()) {
+// beside: a view in the drawer beside the page. It keeps itself current too, but it isn't the page: its live() leaves the page's own
+// flag alone, or the page behind it would stop refreshing until the next navigation (closing the drawer isn't one).
+function ctxFor(place, read = S.read ?? cache.reader(), { beside = false } = {}) {
   const ns = `studio:${place.id}:`;
   return {
     api: read, go, href,
     /** This view keeps itself current; background changes never redraw it (it's redrawn by navigation only). */
-    live: () => { S.live = true; },
+    live: () => { if (!beside) S.live = true; },
     askAbout: ({ item, agent, ref, title }) => go(href({ agent: agent || S.info.lead || "everything", tab: "conv", about: item }) + (ref ? `&ref=${encodeURIComponent(ref)}` : "") + (title ? `&title=${encodeURIComponent(title)}` : "")),
     peek: (target) => go(withPeek(target)),
     get me() { return S.info.me; },
@@ -325,7 +327,7 @@ function drawDrawer(sh, peek) {
     const dr = sh.querySelector(":scope > or-drawer"), vb = app.querySelector("#viewer-body"), owner = R.peekPlace(peek.file ? "file" : peek.kind);
     dr.dataset.peek = key; dr.dataset.page = besidePage;
     // A kind's place returns its head; the shell draws it (one drawer, one header) once the body knows what it is.
-    if (owner && !(same && dr.dataset.loaded === key)) { dr.dataset.loaded = ""; guard(Promise.resolve(owner.peek?.(vb, peek, ctxFor(owner), signal)).then((h) => {
+    if (owner && !(same && dr.dataset.loaded === key)) { dr.dataset.loaded = ""; guard(Promise.resolve(owner.peek?.(vb, peek, ctxFor(owner, undefined, { beside: true }), signal)).then((h) => {
       if (signal.aborted) return;
       dr.dataset.loaded = key;
       const vh = app.querySelector(".vh3"); if (!peek.file && h && typeof h === "object" && vh) vh.innerHTML = viewerHead(h);

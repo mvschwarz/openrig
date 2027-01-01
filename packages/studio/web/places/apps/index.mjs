@@ -499,12 +499,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
             // A page whose address is too long to send goes without the page line, and the note says so.
             const page = pageNow(doc, globalThis.location);
             const r = await ctx.api(`${base}/send`, { method: "POST", body: { ...body, ...(page.path ? { page } : {}) } });
-            note.textContent = sendNote(r, !!page.path);   // a send that went: the person's whole text went; only the page line didn't
+            // A late answer after the person moved to another tab: its note isn't said there (the send itself stands).
+            if (!tabSignal.aborted) note.textContent = sendNote(r, !!page.path);   // a send that went: the person's whole text went; only the page line didn't
             return r;
           } } });
       };
       keyboardIn(/** @type {HTMLElement | null} */ (el.closest?.("or-drawer")?.querySelector("button, [href], textarea") ?? null));
-      await show(term && (talkTab === "term" || !conv) ? "term" : "conv");   // its first read; a failure is the drawer's to say
+      // The header comes back now, never after the first view: a Terminal with no socket on this Studio watches until its tab closes, so
+      // awaiting it kept the drawer's header from ever drawing. Its failure is still said, in the box, while the drawer is open.
+      void show(term && (talkTab === "term" || !conv) ? "term" : "conv").catch((e) => { if (!signal.aborted) render(html`<p class="empty">This couldn't load. ${String(e?.message ?? "")}</p>`, box); });
       return signal.aborted ? null : head;
     }
     const v = await aboutOf(String(target?.ref ?? ""), ctx, signal); if (!v || signal.aborted) return null;

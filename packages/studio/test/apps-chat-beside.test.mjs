@@ -211,5 +211,5 @@ test("chatOf: an agent with a Terminal but no Conversation opens in the drawer o
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
   assert.match(src, /const term = !!agent\.capabilities\?\.terminal, conv = !!agent\.capabilities\?\.conversation;/);
   assert.match(src, /if \(!conv\) \{ render\(html`<p class="v2-sub" role="status" data-app-chat-none>\$\{AWORDS\.chatNoConv\(name\)\} <a class="or-link" href=\$\{ctx\.href\(\{ agent: agent\.id \}\)\}>\$\{AWORDS\.chatOpenPage\}<\/a><\/p>`, box\); return; \}/, "the Conversation tab says why");
-  assert.match(src, /await show\(term && \(talkTab === "term" \|\| !conv\) \? "term" : "conv"\);/, "it opens on its Terminal");
+  assert.match(src, /void show\(term && \(talkTab === "term" \|\| !conv\) \? "term" : "conv"\)/, "it opens on its Terminal");
 });
