@@ -7,14 +7,15 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (fn, ms = 3000) => { const t0 = Date.now(); while (!fn() && Date.now() - t0 < ms) await wait(20); return fn(); };
 export async function run() {
   const out = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail).slice(0, 300) });
-  const store = new Map(), posts = [];
+  const store = new Map(), posts = [], pics = [];
   let answer = "refused", landed = "";
   const wire = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const realFetch = window.fetch;
   window.fetch = async (u, init) => {
     const p = String(u);
     if (p.endsWith("/requests") && init?.method === "POST") {
-      posts.push(JSON.parse(init.body).text);
+      const sent = JSON.parse(init.body); posts.push(sent.text); if (sent.picture) pics.push(sent.picture);
+      if (answer === "oldcore") return wire(200, { ok: true, id: "qitem-20260101000000-0123456789abcdef", pictureNotSent: true });
       if (answer === "refused") return wire(409, { ok: false, why: "This machine's OpenRig didn't send it." });
       if (answer === "unknown") return wire(200, { unknown: true, why: "Delivery isn't confirmed. Check this conversation before sending again." });
       return wire(200, { ok: true, id: "qitem-20260101000000-0123456789abcdef" });
@@ -35,6 +36,30 @@ export async function run() {
   reset();
   const type = (root, text) => { const box = root.querySelector("textarea"); box.value = text; box.dispatchEvent(new Event("input")); };
   try {
+    // 0. A picture with a network message: pasted, shown above the box, sent as one picture beside the words; alone, it goes as "A picture.".
+    {
+      const p0 = await open(0);
+      const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], "screen.png", { type: "image/png" });
+      const dt = new DataTransfer(); dt.items.add(png); p0.root.querySelector("textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      await wait(30);
+      check("network picture: the pasted picture waits above the box", p0.root.querySelectorAll("#nreq [data-pics] .v2a-pic").length === 1);
+      answer = "sent"; p0.root.querySelector("#nreq button[type=submit]").click();
+      await until(() => posts.length === 1);
+      await wait(50);
+      check("network picture: alone, it goes with 'A picture.' as one png picture, and leaves the box", posts[0] === "A picture." && pics.length === 1 && pics[0].mimeType === "image/png" && /^screen\.png$/.test(pics[0].name) && typeof pics[0].data === "string" && pics[0].data.length > 0 && !p0.root.querySelector("#nreq [data-pics]"), JSON.stringify({ posts, n: pics.length, name: pics[0]?.name }));
+      const dt2 = new DataTransfer(); dt2.items.add(png); p0.root.querySelector("textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt2, bubbles: true, cancelable: true }));
+      await wait(30); answer = "oldcore"; type(p0.root, "Look at this"); p0.root.querySelector("#nreq button[type=submit]").click();
+      await until(() => posts.length === 2); await wait(80);
+      check("network picture: an older Core sends the words only, and the line says the picture didn't go", /without the picture/.test(p0.root.textContent), p0.root.querySelector("#nsent")?.textContent);
+      // A refused message with a picture: its Retry sends the picture again (kept in memory with its bubble), never the words alone.
+      const dt3 = new DataTransfer(); dt3.items.add(png); p0.root.querySelector("textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt3, bubbles: true, cancelable: true }));
+      await wait(30); answer = "refused"; type(p0.root, "With a picture"); p0.root.querySelector("#nreq button[type=submit]").click();
+      await until(() => p0.root.querySelector("[data-net-retry]"));
+      const picN = pics.length; answer = "sent"; p0.root.querySelector("[data-net-retry]").click();
+      await until(() => pics.length > picN);
+      check("network picture: a refused message's Retry sends its picture again", pics.length === picN + 1 && posts.at(-1) === "With a picture", `${pics.length - picN} ${posts.at(-1)}`);
+      p0.close(); reset(); pics.length = 0; answer = "refused";
+    }
     // 1. A refused send, then a reload.
     let pg = await open(1);
     type(pg.root, "Please summarise the plan for Friday."); pg.root.querySelector("#nreq button[type=submit]").click();

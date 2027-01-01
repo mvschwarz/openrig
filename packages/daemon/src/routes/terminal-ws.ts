@@ -237,7 +237,8 @@ export function registerTerminalWs(
       if ("error" in img) return c.json({ error: img.error }, img.error === "image_too_large" ? 413 : 400);
       // A paired machine's seat (?host=<id>): the picture goes to that machine's own image route, with this daemon's credential for it
       // (as its terminal does), and its answer comes back as it is. Saved there, never typed from here: a paired seat takes type: false only.
-      const hostId = c.req.query("host");
+      const hostParam = c.req.query("host")?.trim();
+      const hostId = hostParam && !resolvesToLocalHost(hostParam) ? hostParam : "";
       if (hostId) {
         if (body?.type !== false) return c.json({ error: "image_not_delivered", reason: "paired_type_not_supported" }, 409);
         const host = pairedHost(hostId);
@@ -266,16 +267,23 @@ export function registerTerminalWs(
       // type: false saves it and answers its path, typing nothing: a Conversation send carries the path in the person's own message.
       if (body?.type === false) return c.json({ ok: true, saved: true, path: file, where, type: img.type, bytes: img.bytes.length });
       // The path at the prompt, with a space after it so the person's next words don't run into it; no Enter.
+      let inputIssued: boolean | undefined = false;
       const type = async () => {
         // Spaces escaped as a terminal's own drag-and-drop does, so a state folder with a space still reads as one path.
+        inputIssued = undefined;
         const r = await tmux.sendText(sessionName, `${file.replace(/([\\ ])/g, "\\$1")} `);
+        inputIssued = r.ok ? true : r.inputIssued;
         if (!r.ok) throw Object.assign(new Error(r.message ?? "not typed"), { code: r.code });
       };
       try {
         if (typeof (tmux as any).humanInput === "function") await (tmux as any).humanInput(sessionName, type); else await type();
       } catch (error) {
-        const code = (error as { code?: unknown })?.code;
-        return c.json({ error: "image_not_delivered", reason: typeof code === "string" ? code : "terminal_input_failed", path: file }, 409);
+        const failure = error as { code?: unknown; inputIssued?: boolean };
+        const issued = failure?.inputIssued ?? inputIssued;
+        const unconfirmed = issued !== false;
+        return c.json({ error: unconfirmed ? "image_delivery_unconfirmed" : "image_not_delivered",
+          reason: typeof failure?.code === "string" ? failure.code : "terminal_input_failed", path: file,
+          ...(unconfirmed ? { unconfirmed: true } : {}), ...(typeof issued === "boolean" ? { inputIssued: issued } : {}) }, 409);
       }
       return c.json({ ok: true, delivered: true, path: file, type: img.type, bytes: img.bytes.length });
     },
@@ -290,7 +298,8 @@ export function registerTerminalWs(
     async (c: any) => {
       const name = String(c.req.param("name") ?? "");
       if (!PASTED_NAME.test(name)) return c.json({ error: "image_not_found" }, 404);
-      const hostId = c.req.query("host");
+      const hostParam = c.req.query("host")?.trim();
+      const hostId = hostParam && !resolvesToLocalHost(hostParam) ? hostParam : "";
       if (hostId) {   // a paired machine's seat: read there, the bytes passed through as they came
         const host = pairedHost(hostId);
         if ("error" in host) return c.json({ error: "image_not_found" }, 404);

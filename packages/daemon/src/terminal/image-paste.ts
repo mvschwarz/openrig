@@ -83,11 +83,17 @@ export const IMAGE_KEEP = 50;
 /** Write the image as a new file (owner-only), named by time and a random part, keeping only the newest IMAGE_KEEP. -> its path. */
 export function writeImage(dir: string, bytes: Buffer, ext: string, now = new Date(), rand = Math.random().toString(36).slice(2, 8)): string {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  // The names sort by time (pasted-<UTC stamp>-…), so the oldest are first. Only this route's own files are touched.
-  const ours = fs.readdirSync(dir).filter((f) => /^pasted-\d{8}T\d{6}-[a-z0-9]{1,12}\.(png|jpg|gif|webp)$/.test(f)).sort();
-  for (const old of ours.slice(0, Math.max(0, ours.length - (IMAGE_KEEP - 1)))) fs.rmSync(path.join(dir, old), { force: true });
   const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\..*$/, "");
   const file = path.join(dir, `pasted-${stamp}-${rand}.${ext}`);
-  fs.writeFileSync(file, bytes, { mode: 0o600, flag: "wx" });
+  const fd = fs.openSync(file, "wx", 0o600);
+  try { fs.writeFileSync(fd, bytes); fs.closeSync(fd); }
+  catch (error) {
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+    try { fs.rmSync(file, { force: true }); } catch { /* keep the write error */ }
+    throw error;
+  }
+  // Prune only after a successful new write: a failed paste must leave accepted pictures intact.
+  const ours = fs.readdirSync(dir).filter((f) => PASTED_NAME.test(f)).sort();
+  for (const old of ours.slice(0, Math.max(0, ours.length - IMAGE_KEEP))) fs.rmSync(path.join(dir, old), { force: true });
   return file;
 }

@@ -17,6 +17,7 @@ const typed: string[] = [];
 const guarded: string[] = [];
 let refuse = false;
 let alive = true;
+let unconfirmed = false;
 const WS = fs.mkdtempSync(path.join(os.tmpdir(), "openrig image ws "));
 const CWDS: Record<string, string> = { "ws@rig": WS, "ro@rig": path.join(WS, "readonly"), "odd@rig": path.join(WS, "odd"), "link@rig": path.join(WS, "link") };
 
@@ -31,7 +32,8 @@ beforeAll(async () => {
       sendKeys: async (_s: string, keys: string[]) => { typed.push(`keys:${keys.join(",")}`); return { ok: true }; },
       sendText: async (_s: string, text: string) => {
         typed.push(`text:${text}`);
-        return refuse ? { ok: false, code: "input_guard_refused", message: "a draft is at the prompt" } : { ok: true };
+        if (unconfirmed) return { ok: false, code: "tmux_deadline", inputIssued: true, message: "completion unknown" };
+        return refuse ? { ok: false, code: "input_guard_refused", inputIssued: false, message: "a draft is at the prompt" } : { ok: true };
       },
       humanInput: async (s: string, write: () => Promise<void>) => { guarded.push(s); await write(); },
     });
@@ -215,5 +217,26 @@ describe("a picture for a paired machine whose Core is older, and the cross-mach
     const other = await guarded.request("/api/terminal/x%40r/other?host=box-far", { method: "POST", body: "{}" });
     expect(other.status).toBe(405);
     expect(((await other.json()) as { error: string }).error).toBe("cross_host_write_refused");
+  });
+});
+
+describe("picture delivery remains truthful", () => {
+  it("retains an unconfirmed post-dispatch paste and its saved path", async () => {
+    alive = true; refuse = false; unconfirmed = true;
+    try {
+      const r = await post("dev@rig", PNG), out = await r.json() as { error: string; path: string; inputIssued: boolean };
+      expect(r.status).toBe(409);
+      expect(out.error).toBe("image_delivery_unconfirmed");
+      expect(out.inputIssued).toBe(true);
+      expect(fs.existsSync(out.path)).toBe(true);
+    } finally { unconfirmed = false; }
+  });
+  it("treats an explicit local host as local for save and readback", async () => {
+    alive = true; refuse = false;
+    const r = await app.request("/api/terminal/dev%40rig/image?host=%20local%20", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` }, body: JSON.stringify({ data: PNG, type: false }) });
+    expect(r.status).toBe(200);
+    const out = await r.json() as { path: string; saved: boolean }; expect(out.saved).toBe(true);
+    const get = await app.request(`/api/terminal/dev%40rig/image/${path.basename(out.path)}?host=local`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    expect(get.status).toBe(200);
   });
 });

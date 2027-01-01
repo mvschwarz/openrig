@@ -48,3 +48,15 @@ describe("image paste", () => {
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 });
+
+// A new file that cannot be created must not evict an already accepted picture.
+it("keeps all accepted pictures when an exclusive new write fails at the retention limit", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-paste-full-"));
+  try {
+    const at = new Date("2026-12-24T22:00:00Z");
+    for (let i = 0; i < 50; i++) writeImage(dir, Buffer.from(`accepted-${i}`), "png", at, `r${i}`);
+    const before = fs.readdirSync(dir).sort().map((name) => [name, fs.readFileSync(path.join(dir, name)).toString("hex")]);
+    expect(() => writeImage(dir, PNG, "png", at, "r49")).toThrow();
+    expect(fs.readdirSync(dir).sort().map((name) => [name, fs.readFileSync(path.join(dir, name)).toString("hex")])).toEqual(before);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
