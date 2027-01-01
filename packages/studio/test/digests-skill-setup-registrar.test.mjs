@@ -173,3 +173,12 @@ test("setup --register after the upgrade keeps an own-rig post reminder from bef
   f.setup("--pod", "workshop");
   assert.equal(f.jobs().length, 1, "and a rerun keeps it so");
 });
+
+test("setup --register after the upgrade: an earlier post reminder for another pod isn't this team's, so this team's is registered", t => {
+  const other = { jobId: "post-other", policy: "periodic-reminder", state: "active", targetSession: lead, registeredBySession: lead, intervalSeconds: 86400,
+    specYaml: "message: \"Write today's post for workshop-x: node /s/digests.mjs draft post --pod workshop-x, write each line's sentence.\"" };
+  const f = fixture(t, [other]);
+  f.setup("--pod", "workshop");
+  assert.equal(f.jobs().length, 2, "this team's reminder registered beside the other pod's");
+  assert.match(f.jobs()[1].specYaml, /draft post --pod workshop\b(?!-)/);
+});
