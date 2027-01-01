@@ -1355,6 +1355,14 @@ export class NetworkInstallationStore {
         // Refused: never answered by sending a list. bad_names is the answer of an account that takes runtimes only with a
         // participant list, so this call isn't supported there; any other refusal can be of these runtimes, or passing.
         const code = errorCode(answer.body);
+        if (seatStates) {
+          // Optional status may be what this receiver refused. Retry runtimes alone on the next ordinary round;
+          // expiring both holds together would simply resend the rejected status every hour.
+          failed(false);
+          runtimesSent.set(current.id, { ...runtimesSent.get(current.id)!, retryAt: Date.now(),
+            seatStatesUnsupportedUntil: Date.now() + RUNTIMES_REFUSED_RETRY_MS });
+          throw new NetworkBindingError(code ?? "seat_states_refused", `The account refused the optional seat status (${answer.status}); runtimes retry without it on the next refresh.`, 502);
+        }
         const again = before?.refused === true && before.account === current.installationId;
         failed(true, code === "bad_names");
         if (again) return "refused";

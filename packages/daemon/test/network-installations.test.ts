@@ -1111,14 +1111,17 @@ describe("connected seats' execution metadata", () => {
     await enroll(); await connect("dev-a@lab");
     const bindings = new NetworkBindingStore(db, home); let now = Date.now() + 1000;
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-    let activity: ArbitratedSeatState | null = { seatNodeId: nodeId, activity: "unknown", needsInput: { count: 0, reason: null }, needsInputEvidence: null,
+    let activity: ArbitratedSeatState | null = { seatNodeId: nodeId, activity: "unknown", needsInput: { count: 0, reason: null }, needsInputEvidence: { rung: "self-report", observedAt: new Date(now).toISOString() },
       usageLimit: { rung: "lifecycle-hooks", observedAt: new Date(now - 1000).toISOString(), resetsAt: new Date(now + 3_600_000).toISOString() },
       decidedBy: "lifecycle-hooks", seq: 1, changedAt: new Date(now).toISOString(), rungs: [], lastSwap: null };
     let stopped = false, unread = false;
     const store = new NetworkInstallationStore(db, home, { fetch: account.fetch, selfHostId: () => hostId, timeoutMs: 1000, now: () => new Date(now),
       seatState: () => { if (unread) throw new Error("unread cached state"); return { stopped, activity }; } });
     const inst = store.setInventorySharing(store.list()[0]!.id, "off"); account.seatStatesSupported = true;
-    return { store, bindings, inst, nodeId, clock, advance: (ms: number) => { now += ms; }, set: (next: Partial<ArbitratedSeatState>) => { activity = { ...activity!, ...next }; },
+    return { store, bindings, inst, nodeId, clock, advance: (ms: number) => { now += ms;
+      // Model the next canonical source observation, not merely a later getter of an older clear.
+      if (activity?.needsInputEvidence) activity = { ...activity, needsInputEvidence: { ...activity.needsInputEvidence, observedAt: new Date(now).toISOString() } };
+    }, set: (next: Partial<ArbitratedSeatState>) => { activity = { ...activity!, ...next }; },
       unread: () => { unread = true; }, stop: () => { stopped = true; }, refresh: () => store.refreshRuntimes(bindings, store.list().find(i => i.id === inst.id)!) };
   }
   it("publishes only existing connected seats with inventory off, without changing membership or credentials", async () => {
@@ -1171,6 +1174,28 @@ describe("connected seats' execution metadata", () => {
       expect(account.runtimeOnly.length).toBe(count);
     } finally { w.clock.mockRestore(); }
   });
+  it.each([400, 422])("a %i refusal of optional status retries runtimes alone next round, without holding them for an hour", async status => {
+    const w = await prepared();
+    try {
+      const before = w.bindings.list(), puts = account.puts.length;
+      account.runtimesAnswer = { status, body: { error: "seat_states_unsupported" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "seat_states_unsupported" });
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+      account.runtimesAnswer = null;
+      w.advance(15_000);
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.nodeId);
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly.at(-1)).toMatchObject({ runtimes: { "dev-a@lab": "codex" } });
+      expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates");
+      w.advance(3_600_000);
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly.at(-1)).toHaveProperty("seatStates");
+      expect(account.puts.length).toBe(puts);
+      expect(w.bindings.list()).toEqual(before);
+    } finally { w.clock.mockRestore(); }
+  });
   it("an older Cloud acknowledgement suppresses unsupported metadata, still sends changed runtimes, and never sends a participant-list fallback", async () => {
     const w = await prepared();
     try {
@@ -1218,6 +1243,9 @@ describe("connected seats' execution metadata", () => {
       w.advance(240_000); account.runtimesAnswer = null; expect(await w.refresh()).toBe("sent");
       w.set({ usageLimit: null, activity: "working" }); account.runtimesAnswer = { status: 400, body: { error: "bad_names" } };
       await expect(w.refresh()).rejects.toMatchObject({ code: "bad_names" });
+      w.advance(15_000);
+      await expect(w.refresh()).rejects.toMatchObject({ code: "bad_names" });
+      expect(account.runtimeOnly.at(-1)).not.toHaveProperty("seatStates", "the retry isolates a refusal of runtimes themselves");
       w.advance(60_000); expect(await w.refresh()).toBe("unchanged");
       expect(w.bindings.list()).toEqual(before); expect(account.puts.length).toBe(puts);
     } finally { w.clock.mockRestore(); }

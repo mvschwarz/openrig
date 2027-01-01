@@ -4,7 +4,7 @@ import { connectedSeatFacts } from "../src/domain/network/seat-state.js";
 
 const now = new Date("2027-01-01T01:00:00Z");
 const state = (patch: Partial<ArbitratedSeatState> = {}): ArbitratedSeatState => ({ seatNodeId: "node-a", activity: "working",
-  needsInput: { count: 0, reason: null }, needsInputEvidence: null, usageLimit: null, decidedBy: "self-report", seq: 1,
+  needsInput: { count: 0, reason: null }, needsInputEvidence: { rung: "self-report", observedAt: now.toISOString() }, usageLimit: null, decidedBy: "self-report", seq: 1,
   changedAt: now.toISOString(), rungs: [], lastSwap: null, ...patch });
 const facts = (activity: ArbitratedSeatState | null, stopped = false) => connectedSeatFacts({ activity, stopped }, now);
 
@@ -34,6 +34,23 @@ describe("the network's bounded projection of canonical execution state", () => 
     expect(result.prompt?.reason).toBe("permission_prompt");
     expect(Object.keys(result).sort()).toEqual(["activity", "observedAt", "prompt", "state", "usageLimit", "version"]);
     expect(JSON.stringify(result)).not.toContain("private");
+  });
+  it.each(["working", "idle-at-prompt"] as const)("omits %s when the prompt observation is missing, including a draft after a prompt", activity => {
+    expect(facts(state({ needsInput: { count: 1, reason: "selection_prompt" } }))?.prompt).not.toBeNull();
+    expect(facts(state({ activity, needsInputEvidence: null }))).toBeNull();
+  });
+  it("does not turn older clear evidence beneath newer activity into a newer report", () => {
+    expect(facts(state({ changedAt: now.toISOString(), needsInputEvidence: {
+      rung: "needs-input-chrome", observedAt: "2027-01-01T00:59:59Z" } }))).toMatchObject({ observedAt: "2027-01-01T00:59:59.000Z" });
+  });
+  it("anchors a genuine complete clear to its source observation rather than a later getter time", () => {
+    const clearAt = "2027-01-01T01:00:01.000Z";
+    const report = connectedSeatFacts({ stopped: false, activity: state({ activity: "idle-at-prompt", changedAt: clearAt,
+      needsInputEvidence: { rung: "needs-input-chrome", observedAt: clearAt } }) }, new Date("2027-01-01T01:00:30Z"));
+    expect(report).toMatchObject({ activity: "idle", prompt: null, usageLimit: null, observedAt: clearAt });
+  });
+  it("omits an unsupported positive prompt reason instead of reporting it as clear", () => {
+    expect(facts(state({ needsInput: { count: 1, reason: "unknown" } }))).toBeNull();
   });
   it("does not turn an unread typed limit into an explicit clear", () => {
     expect(facts(state({ usageLimit: { rung: "lifecycle-hooks", observedAt: "unread", resetsAt: null } }))).toBeNull();

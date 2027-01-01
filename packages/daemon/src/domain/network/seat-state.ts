@@ -33,11 +33,17 @@ export function connectedSeatFacts(observation: ConnectedSeatObservation, now: D
     facts.usageLimit = { observedAt, resetsAt };
   }
   const reason = state.needsInput.reason, observedAt = timestamp(state.needsInputEvidence?.observedAt);
-  if (state.needsInput.count > 0 && observedAt
+  // The oracle's default zero means unknown. A draft or unreadable frame is not an observed clear.
+  if (!observedAt || (state.needsInput.count > 0
+    && reason !== "selection_prompt" && reason !== "permission_prompt" && reason !== "hook_trust_gate")) return null;
+  if (state.needsInput.count > 0
     && (reason === "selection_prompt" || reason === "permission_prompt" || reason === "hook_trust_gate")) {
     // The limit's own selection menu isn't a second question. Real permission/trust prompts still lead.
     if (!facts.usageLimit || reason !== "selection_prompt") facts.prompt = { reason, observedAt };
   }
+  // A null prompt authorizes a clear: preserve its source ordering, even if activity was read later.
+  // This may leave an old complete observation stale; a getter must never manufacture fresh recovery.
+  if (!facts.prompt) facts.observedAt = observedAt;
   if (facts.usageLimit && !facts.prompt) facts.activity = "unknown";
   if (!facts.usageLimit && facts.activity === "unknown") return null;
   return facts;
