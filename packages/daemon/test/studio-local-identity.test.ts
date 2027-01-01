@@ -48,11 +48,28 @@ describe("Studio follows the Core's own topology and registered people", () => {
     human(home, "owner");
     expect(localStudioIdentity(repo, home)).toEqual({ lead: "team-builder@project", customer: "owner@external", ownerName: "owner" });
   });
-  it("uses the kernel operator when present and ignores infrastructure terminals", () => {
+  it("uses the kernel operator when the kernel has no advisor, and ignores infrastructure terminals", () => {
     const { repo, home } = fixture();
     const project = repo.createRig("project");
     repo.addNode(project.id, "dev.shell", { runtime: "terminal" });
     repo.addNode(project.id, "dev.builder", { runtime: "codex" });
+    const kernel = repo.createRig("kernel");
+    repo.addNode(kernel.id, "operator.agent", { runtime: "codex" });
+    expect(localStudioIdentity(repo, home).lead).toBe("operator-agent@kernel");
+  });
+  it("leads with the kernel's advisor, the agent the person talks to, over the operator working in the background", () => {
+    const { repo, home } = fixture();
+    const project = repo.createRig("project");
+    repo.addNode(project.id, "dev.builder", { runtime: "codex" });
+    const kernel = repo.createRig("kernel");
+    repo.addNode(kernel.id, "operator.agent", { runtime: "codex" });
+    repo.addNode(kernel.id, "advisor.lead", { runtime: "claude-code" });
+    expect(localStudioIdentity(repo, home).lead).toBe("advisor-lead@kernel");
+  });
+  it("never takes another rig's advisor.lead as this Studio's lead", () => {
+    const { repo, home } = fixture();
+    const project = repo.createRig("project");
+    repo.addNode(project.id, "advisor.lead", { runtime: "codex" });
     const kernel = repo.createRig("kernel");
     repo.addNode(kernel.id, "operator.agent", { runtime: "codex" });
     expect(localStudioIdentity(repo, home).lead).toBe("operator-agent@kernel");

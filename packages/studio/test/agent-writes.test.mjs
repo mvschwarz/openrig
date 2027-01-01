@@ -13,7 +13,7 @@ const AGENTS = [{ key: "agent-aaa", seat: "lead@team", runtime: "claude-code", l
 const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { messages: [] }] };
 const node = (seat, logicalId) => ({ rigName: "team", logicalId, canonicalSessionName: seat, nodeKind: "agent", runtime: "claude-code", sessionStatus: "running" });
 
-function core({ stop = [200, { ok: true }], removeWork = 0, launch = [200, { status: "running" }], intended = "resume-original", recapCore = false, tokens = null, seatLaunchable = true, seatBlockers = [], seatWarnings = [], seatLaunch = [200, { ok: true }] } = {}) {
+function core({ receiver = undefined, stop = [200, { ok: true }], removeWork = 0, launch = [200, { status: "running" }], intended = "resume-original", recapCore = false, tokens = null, seatLaunchable = true, seatBlockers = [], seatWarnings = [], seatLaunch = [200, { ok: true }] } = {}) {
   const writes = [];
   let stopped = false;   // tokens: [before the stop, after the relaunch] for build.qa's resume token (Core's native conversation)
   const fetchImpl = async (u, init = {}) => {
@@ -21,6 +21,7 @@ function core({ stop = [200, { ok: true }], removeWork = 0, launch = [200, { sta
     if (method !== "GET") writes.push({ method, p, auth: init.headers?.authorization ?? null, body: init.body ? JSON.parse(init.body) : null });
     const path = p.split("?")[0];
     if (path === "/api/ps") return new Response(JSON.stringify([{ rigId: "rig-1", name: "team" }]), { status: 200 });
+    if (path === "/api/config" && receiver !== undefined) return new Response(JSON.stringify({ entries: receiver === null ? [] : [{ key: "agents.default_receiver", value: receiver.value, visibility: receiver.visibility ?? "shown", source: receiver.source ?? "default" }] }), { status: 200 });
     if (path === "/api/rigs/rig-1/nodes" && method === "GET") return new Response(JSON.stringify([node("lead@team", "lead.orch"), { ...node("dev-qa@team", "build.qa"), ...(tokens ? { resumeToken: tokens[stopped ? 1 : 0] } : {}) }]), { status: 200 });
     if (path.startsWith("/api/seat/stop/")) { stopped = true; return new Response(JSON.stringify(stop[1]), { status: stop[0] }); }
     if (path === "/api/rigs/rig-1/launch-plan") return new Response(JSON.stringify({ nodes: [{ logicalId: "build.qa", intendedAction: intended }, { logicalId: "lead.orch", intendedAction: "leave-attached" }] }), { status: 200 });
@@ -226,4 +227,44 @@ test("Restart proceeds after Core positively reports an already absent session, 
   assert.equal(d.writes.filter(w=>w.p.endsWith('/launch')).length,code==='tmux_unknown'?0:1);
   assert.equal(r.body.ok,code!=='tmux_unknown');
  }
+});
+
+test("Remove's plan: whether this agent is Core's receiving agent, from Core's own receiver row; asking changes nothing", async (t) => {
+  for (const [receiver, want] of [[{ value: "dev-qa@team" }, true], [{ value: "lead@team" }, false], [{ value: "" }, false],
+    [{ value: "dev-qa@team", visibility: "withheld" }, null], [null, null]]) {
+    const d = core({ receiver }), post = await serve(t, d);
+    const r = await post.get("dev-qa@team", "remove-plan");
+    assert.deepEqual([r.ok, r.receives], [true, want], JSON.stringify(receiver));
+    assert.deepEqual(d.writes, [], "a read only: nothing removed, nothing set");
+  }
+  const off = core({ receiver: { value: "dev-qa@team" } }), post = await serve(t, off, { ...CFG, writes: false });
+  assert.equal((await post.get("dev-qa@team", "remove-plan")).ok, false, "only where this Studio makes changes");
+});
+
+test("the Remove confirm's receiver line: removal chooses no other receiver, and names Core's remedy (the setting, or the Operator back)", async () => {
+  const { RWORDS } = await import("../web/places/agents/agent-page.mjs");
+  const line = RWORDS.removeReceiver("Operator");
+  assert.match(line, /^Operator receives the answers and work nothing else is set to receive\./);
+  assert.match(line, /chooses no other agent for that/);
+  assert.match(line, /rig config set agents\.operator_session <agent>/);
+  assert.match(line, /start the kernel's Operator again\.$/);
+  assert.doesNotMatch(line, /Advisor/, "never a silent switch to the Advisor");
+});
+
+test("Remove's plan says whether the receiver is the one agents.operator_session sets; the confirm gives that remedy, the Operator's only when none is set", async (t) => {
+  const set = core({ receiver: { value: "dev-qa@team", source: "file" } }), post = await serve(t, set);
+  assert.deepEqual(await post.get("dev-qa@team", "remove-plan"), { ok: true, receives: true, configured: true });
+  const dflt = core({ receiver: { value: "dev-qa@team", source: "default" } }), post2 = await serve(t, dflt);
+  assert.deepEqual(await post2.get("dev-qa@team", "remove-plan"), { ok: true, receives: true, configured: false });
+  const { RWORDS } = await import("../web/places/agents/agent-page.mjs");
+  const chosen = RWORDS.removeReceiver("dev-qa", true);
+  assert.match(chosen, /change or clear agents\.operator_session/);
+  assert.doesNotMatch(chosen, /Operator again/, "a configured receiver's remedy never says start the Operator");
+  assert.match(RWORDS.removeReceiver("Operator", false), /start the kernel's Operator again\.$/);
+});
+
+test("the Remove confirm reads Core's receiver fresh, never a cached answer from an earlier visit", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../web/places/agents/agent-page.mjs", import.meta.url), "utf8");
+  assert.match(src, /remove-plan`, \{ signal, fresh: true \}\)/);
 });

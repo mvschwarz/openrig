@@ -1350,3 +1350,36 @@ test("a kernel member whose network label is its seat with whose it is reads its
   // Whose it is still comes from the label, never from the name.
   assert.equal(r.agents.find((a) => a.address === A)?.label, "advisor-lead (the network owner's agent)");
 });
+
+test("which binding, when the lead has none: this Studio's one bound kernel seat's (a Studio led by its unbound Advisor shows the Operator's network); two kernel seats on two networks is still no guess", async () => {
+  const advisor = "advisor-lead@kernel";
+  const operator = binding({ id: "netb-op", localSession: "operator-agent@kernel", hubSeat: "operator-agent@kernel@host-1a2b3c4d", networkId: "netop" });
+  const other = binding({ id: "netb-x", localSession: "x-1@r", hubSeat: "x-1@r@host-1a2b3c4d", networkId: "netx" });
+  const c = fakeCore({ bindings: [other, operator] });
+  const n = await createCoreNetwork({}, { ...c.deps, lead: advisor }).network();
+  assert.equal(n.network?.id, "netop", "the bound kernel seat's network, not 'more than one network'");
+  assert.ok(c.calls.some(([m, p]) => m === "GET" && p === "/api/network/bindings/netb-op/peers"));
+  const twoKernel = [operator, binding({ id: "netb-k2", localSession: "other-seat@kernel", hubSeat: "other-seat@kernel@host-1a2b3c4d", networkId: "netk2" })];
+  assert.equal((await createCoreNetwork({}, { ...fakeCore({ bindings: twoKernel }).deps, lead: advisor }).agents()).why, WHY.several);
+});
+
+test("an unbound lead with its kernel seat's binding history (an old revoked one and a newer disconnected one) shows that newer ended binding, as when that seat led", async () => {
+  const old = binding({ id: "netb-op1", localSession: "operator-agent@kernel", hubSeat: "operator-agent@kernel@host-1a2b3c4d", networkId: "netold", state: "revoked", updatedAt: "2030-03-01T10:00:00.000Z" });
+  const newer = binding({ id: "netb-op2", localSession: "operator-agent@kernel", hubSeat: "operator-agent@kernel@host-1a2b3c4d", networkId: "netnew", state: "disconnected", updatedAt: "2030-03-20T10:00:00.000Z" });
+  const asLead = await createCoreNetwork({}, { ...fakeCore({ bindings: [old, newer] }).deps, lead: "operator-agent@kernel" }).network();
+  const unbound = await createCoreNetwork({}, { ...fakeCore({ bindings: [old, newer] }).deps, lead: "advisor-lead@kernel" }).network();
+  assert.equal(unbound.notSetUp, undefined, JSON.stringify(unbound));
+  assert.deepEqual(unbound.ended, asLead.ended, "the same ended binding as when the Operator led");
+  assert.equal(unbound.ended?.network?.id, "netnew");
+});
+
+test("the lead is read when the network is read, so a lead that changes on reload (an Advisor added after start) is followed without a restart", async () => {
+  let now = "operator-agent@kernel";
+  const op = binding({ id: "netb-op", localSession: "operator-agent@kernel", hubSeat: "operator-agent@kernel@host-1a2b3c4d", networkId: "netop" });
+  const adv = binding({ id: "netb-adv", localSession: "advisor-lead@kernel", hubSeat: "advisor-lead@kernel@host-1a2b3c4d", networkId: "netadv" });
+  let t = Date.parse("2030-04-01T10:00:00Z");
+  const c = fakeCore({ bindings: [op, adv] }), n = createCoreNetwork({}, { ...c.deps, lead: () => now, now: () => t });
+  assert.equal((await n.network()).network?.id, "netop");
+  now = "advisor-lead@kernel"; t += 16_000;   // past the roster's 15 s cache, as a reload's next read is
+  assert.equal((await n.network()).network?.id, "netadv", "the same network module, the lead read now");
+});

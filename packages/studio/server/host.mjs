@@ -1474,7 +1474,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // Core's /peers (the hub roster) gets its own bound, 8 s: Core holds it to its own 30 s deadline with no cache, a healthy hub answers in
     // 4-5 s, and a hanging one should cost a Studio with no roster yet one short wait.
     const coreGet = (p) => (p === "/api/network/bindings" && lastBindings && now() - lastBindings.at < 5000 ? Promise.resolve(lastBindings.r) : daemon(p, /\/peers$/.test(p) ? PEERS_MS : undefined));
-    net = createCoreNetwork(cfg, { get: coreGet, post: (p, b) => daemonPost(p, b), lead: cfg.lead ?? null, ownSeats: () => ownSeatsCache, ownConnections: () => ownConnectionsCache,
+    net = createCoreNetwork(cfg, { get: coreGet, post: (p, b) => daemonPost(p, b), lead: () => cfg.lead ?? null, ownSeats: () => ownSeatsCache, ownConnections: () => ownConnectionsCache,
       secret: cfg.bearer ? createHash("sha256").update(`openrig studio network ids v1\n${cfg.bearer}`).digest() : networkIdSeed(cfg.dataDir) });
     coreNet = true;
   }
@@ -4370,6 +4370,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const node = Array.isArray(plan.body?.nodes) ? plan.body.nodes.find((n) => n?.logicalId === logical) : null;
         const intended = ["resume-original", "fresh-primed", "awaiting-decision", "leave-attached", "kept-down"].includes(node?.intendedAction) ? node.intendedAction : null;
         return json(res, 200, plan.status >= 200 && plan.status < 300 ? { ok: true, intended } : { ok: false, why: "This agent's plan couldn't be read." });
+      }
+      // Before a Remove: whether this agent is Core's receiving agent (the answers and work nothing else is set to receive), read from
+      // Core's own receiver resolution (the settings browser's agents.default_receiver). The page's confirm says so; removal still goes on
+      // as asked and chooses no other receiver. receives: null when Core couldn't say.
+      const rmp = p.match(/^\/api\/studio\/agents\/([^/]+)\/remove-plan$/);
+      if (rmp && req.method === "GET") {
+        if (cfg.writes !== true) return json(res, 200, { ok: false, why: "This Studio doesn't make changes." });
+        let id = ""; try { id = decodeURIComponent(rmp[1]); } catch { id = ""; }
+        const c = await daemon("/api/config?view=browser", 1500).catch(() => null);
+        const row = Array.isArray(c?.body?.entries) ? c.body.entries.find((/** @type {any} */ e) => e?.key === "agents.default_receiver") : null;
+        const receives = row?.visibility === "shown" && typeof row.value === "string" ? row.value !== "" && row.value === id : null;
+        // configured: agents.operator_session names the receiver (its source isn't the default), so its remedy is that setting, not the Operator.
+        return json(res, 200, { ok: true, receives, ...(receives ? { configured: row.source !== "default" } : {}) });
       }
       const aw = p.match(/^\/api\/studio\/agents\/([^/]+)\/(restart|remove|notes)$/);
       if (aw && req.method === "POST") {

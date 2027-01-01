@@ -75,9 +75,12 @@ export function localStudioIdentity(repo: RigRepository, home: string): { lead?:
       const address = node.binding?.externalSessionName || node.binding?.tmuxSession || (dot > 0
         ? deriveCanonicalSessionName(node.logicalId.slice(0, dot), node.logicalId.slice(dot + 1), rig.name)
         : deriveSessionName(rig.name, node.logicalId));
-      return { address, operator: rig.name === "kernel" && node.logicalId === "operator.agent" };
+      const kernel = rig.name === "kernel";
+      return { address, advisor: kernel && node.logicalId === "advisor.lead", operator: kernel && node.logicalId === "operator.agent" };
     }));
-  const lead = seats.find(seat => seat.operator)?.address ?? seats[0]?.address;
+  // The Studio leads with the agent the person talks to: the kernel's Advisor (catch-up, Needs you, the Press, what to resume), not the
+  // Operator, which works in the background. A kernel without an Advisor keeps the Operator; no kernel, the first agent seat.
+  const lead = seats.find(seat => seat.advisor)?.address ?? seats.find(seat => seat.operator)?.address ?? seats[0]?.address;
   try {
     const registry = projectHumans(home);
     if (!registry.ok) return { ...(lead ? { lead } : {}), peopleError: registry.error };

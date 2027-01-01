@@ -126,7 +126,8 @@ export function ownerOfWhose(w) {
  */
 export default function createCoreNetwork(cfg, deps = {}) {
   const get = deps.get, post = deps.post, now = deps.now ?? Date.now, log = deps.log ?? ((l) => console.error(l));
-  const lead = deps.lead ?? cfg?.lead ?? null;
+  // The lead as it is now (deps.lead may be a getter: the host's reload changes it), so a lead that changes is followed without a restart.
+  const leadNow = () => (typeof deps.lead === "function" ? deps.lead() : deps.lead) ?? cfg?.lead ?? null;
   const secret = deps.secret ?? crypto.randomBytes(32);
   const opaque = (kind, value) => crypto.createHmac("sha256", secret).update(`openrig studio network ${kind} v1:${value}`).digest("base64url").slice(0, 22);
   // A member's opaque id: from its join-issued connection when the hub gives one, so a rename keeps its id (and its conversation) and a
@@ -200,16 +201,24 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // the same through any of them, so it's read through one, chosen the same way every time (the first by local session). Studio says
     // which seat a send goes from. Bindings on different networks are never guessed between, and neither is one whose network the hub
     // hasn't said yet.
+    // The lead's own binding first. When the lead has none (a Studio led by the kernel's Advisor, with its Operator bound), the one bound
+    // seat of this Studio's kernel: the network it showed before its lead moved to the Advisor. Two kernel seats bound is still no guess.
+    // Whose bindings these are: the lead's, else the one kernel seat that has any (a seat's several bindings, a revoked one and a newer
+    // one, are still one seat). null: no guess.
+    const lead = leadNow();
+    const ownSession = (/** @type {any[]} */ list) => (lead && list.some((b) => b.localSession === lead) ? lead
+      : ((k) => (k.size === 1 ? [...k][0] : null))(new Set(list.map((b) => String(b.localSession ?? "")).filter((x) => /@kernel$/.test(x)))));
+    const ownOf = (/** @type {any[]} */ list) => ((s) => (s ? list.find((b) => b.localSession === s) : undefined))(ownSession(list));
     const nets = active.map(networkOf);
     const sameNetwork = active.length > 1 && nets.every(Boolean) && new Set(nets).size === 1;
-    const pick = (active.find((b) => lead && b.localSession === lead)) ?? (active.length === 1 ? active[0] : null)
+    const pick = ownOf(active) ?? (active.length === 1 ? active[0] : null)
       ?? (sameNetwork ? [...active].sort((x, y) => String(x.localSession ?? "").localeCompare(String(y.localSession ?? "")))[0] : null);
     // The hub's host goes with the id: openrig.ai's site for this network is the enrolled site on the hub's own domain (as Add a location's
     // links use it; a fleet primary's enrollments carry a site but no network id).
     const hubHost = (() => { try { const u = new URL(String(pick?.hubUrl ?? "")); return u.protocol === "https:" ? u.hostname : ""; } catch { return ""; } })();
     if (pick) return { binding: pick, network: { id: networkOf(pick), ...(hubHost ? { hub: hubHost } : {}) } };
     if (active.length > 1) return { why: WHY.several };
-    const held = (kept.find((b) => lead && b.localSession === lead)) ?? (kept.length === 1 ? kept[0] : null);
+    const held = ownOf(kept) ?? (kept.length === 1 ? kept[0] : null);
     // waiting: joined, but not yet given the network's ids for its agent (whatever words its last pass left), as a new machine is for its
     // first minutes (notYet).
     if (held) return { why: heldWords(held), held: true, ...(keptOf(held)?.held === false ? { waiting: true } : {}) };
@@ -217,7 +226,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // An ended binding (revoked or disconnected): the supported unavailable state, naming its network so the page stays on it.
     // The newest one that knows its network, never the oldest by list order (a revoked pre-0.8.2 binding beside a newer one).
     const newest = (list) => [...list].sort((x, y) => (networkOf(y) ? 1 : 0) - (networkOf(x) ? 1 : 0) || String(y.updatedAt ?? "").localeCompare(String(x.updatedAt ?? "")))[0] ?? null;
-    const leads = usable.filter((b) => lead && b.localSession === lead);
+    const leads = ((s) => (s ? usable.filter((b) => b.localSession === s) : []))(ownSession(usable));
     const ended = leads.length ? newest(leads) : (usable.length === 1 ? usable[0] : null);
     return ended ? { why: WHY.notActive, ended: { state: text(ended.state, 20), network: { id: networkOf(ended) }, at: iso(ended.updatedAt) } } : { why: WHY.none, none: true };
   }
