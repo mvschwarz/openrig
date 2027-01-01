@@ -48,6 +48,9 @@ import { envelopeChannel, forwardChannelProblems, makeEnvelopeForwarder } from "
 import type { HostRegistryLoadResult } from "../../hosts/hosts-registry-reader.js";
 import { startSocketInbound, type SocketInboundHandle, type WsLike } from "./socket-inbound.js";
 import { HUMAN_ALERT_TAG, loadHumanRegistry, resolveSlackHandle } from "../human-registry.js";
+import { readTextRoutesFile, textRouteBindingProblem } from "../text-routes.js";
+import { TextRouteStore } from "../text-route-store.js";
+import { checkCurrentTextEligibility, decideHumanPayload, recordTextSkip } from "../text-route-delivery.js";
 import { sharedChannelAddresses, sharedChannelFor } from "../participants.js";
 import { hasLiveHumanGate, isBlockerLive, type QueueRepository } from "../../queue-repository.js";
 import { humanAnswerText } from "@openrig/work-rules/human-questions";
@@ -63,8 +66,6 @@ import {
 // survives ONLY as the stated degrade when the destination is not a
 // registered human (no prefs -> no engine input).
 import {
-  decideDelivery,
-  resolveAvailability,
   isEscalationClass,
   formatDeliveryTermination,
   DELIVERY_TERMINATION_PREFIX,
@@ -466,46 +467,9 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   // `pastUnreadableQuiet`, a routine ask that would post is decided from the person's other settings, with no mention
   // (quiet hours would have muted one), and `quietUnreadable` says why, for the post to say so. Quiet hours never change
   // an escalation, or an ask that posts nothing. Without it (a relay, which can't show that line) the read throws.
-  const decideForPayload = (p: OutboundPostPayload, { pastUnreadableQuiet }: { pastUnreadableQuiet: boolean }):
-    (DeliveryDecision & { quietUnreadable?: string }) | null => {
-    const local = (p.destinationSession ?? "").split("@")[0] ?? "";
-    if (!local) return null;
-    const reg = registrySurface.loadHumanRegistry(opts.home);
-    if (!reg.ok) return null;
-    const human = reg.entities.find((e) => e.entityId === local);
-    if (!human) return null;
-    const escalation = p.humanIntent !== "update" && isEscalationClass(p.tags);
-    // #5234: the person's own delay applies only to OpenRig's alert that a seat waits at a permission prompt.
-    const permissionAlertDelayMinutes = human.prefs.permissionAlertDelayMinutes;
-    const delayed = escalation && permissionAlertDelayMinutes !== undefined && permissionPromptOccupants(p.tags).length > 0;
-    let quiet: ReturnType<typeof quietHoldFor>;
-    let quietUnreadable: string | undefined;
-    try {
-      quiet = quietHoldFor(opts.queueRepo.db, human.entityId, new Date());
-    } catch (error) {
-      if (!pastUnreadableQuiet) throw error;
-      quiet = null;
-      quietUnreadable = (error as Error).message;
-    }
-    const decision = decideDelivery({
-      level: p.ownerNotificationLevel ?? null,
-      escalation,
-      alerted: p.humanIntent !== "update" && (p.tags ?? []).includes(HUMAN_ALERT_TAG),
-      human: {
-        entityId: human.entityId,
-        deliveryClass: human.prefs.deliveryClass,
-        availability: resolveAvailability(human.prefs),
-      },
-      dials: {
-        minimumLevelThatPosts: cfg.minimumLevelThatPosts,
-        minimumLevelThatInterrupts: cfg.minimumLevelThatInterrupts,
-      },
-      quiet,
-      ...(delayed ? { permissionAlertDelayMinutes } : {}),
-    });
-    if (quietUnreadable === undefined || escalation || (decision.outcome !== "interrupt" && decision.outcome !== "notify")) return decision;
-    return { ...decision, outcome: "notify", mention: false, quietUnreadable };
-  };
+  const decideForPayload = (p: OutboundPostPayload, { pastUnreadableQuiet }: { pastUnreadableQuiet: boolean }) =>
+    decideHumanPayload(p, { home: opts.home, queueRepo: opts.queueRepo, dials: cfg,
+      loadRegistry: registrySurface.loadHumanRegistry, pastUnreadableQuiet });
   const outboundSeen = new SeenStore(path.join(stateDir(opts.home), "slack-outbound-seen.jsonl"));
   const delivered = new SeenStore(path.join(stateDir(opts.home), "slack-delivered-decisions.jsonl"));
   const attempted = new SeenStore(path.join(stateDir(opts.home), "slack-attempted-decisions.jsonl"));
@@ -981,27 +945,69 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
     release: (q) => releaseRef(q),
   });
 
+  const textStore = new TextRouteStore(opts.queueRepo.db);
+  const resolveOutcome = (p: OutboundPostPayload): "interrupt" | "digest" | "notify" => {
+    let ruled: DeliveryDecision | null = null;
+    try { ruled = p.qitemId ? decideForPayload(p, { pastUnreadableQuiet: false }) : null; } catch { ruled = null; }
+    if (ruled) {
+      // A permission-alert delay's post (#5234) is the decided interrupt itself, not a later notify.
+      const delayedPost = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true
+        && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay === true;
+      if (ruled.outcome === "interrupt" && (ruled.deferMinutes === undefined || delayedPost)) return "interrupt";
+      if (ruled.outcome === "digest") return "digest";
+      return "notify";
+    }
+    const interrupt = Boolean(
+      p.ownerNotificationLevel && ownerNotificationLevelAtLeast(p.ownerNotificationLevel, cfg.minimumLevelThatInterrupts),
+    );
+    return interrupt ? "interrupt" : "notify";
+  };
   const prepareDecision = (decision: Parameters<SubsystemDeliverFn>[0]) =>
     prepareRelayDecision(decision, {
       loadHumanRegistry: () => registrySurface.loadHumanRegistry(opts.home),
       queueRepo: opts.queueRepo,
-      resolveOutcome: (p) => {
-        let ruled: DeliveryDecision | null = null;
-        try { ruled = p.qitemId ? decideForPayload(p, { pastUnreadableQuiet: false }) : null; } catch { ruled = null; }
-        if (ruled) {
-          // A permission-alert delay's post (#5234) is the decided interrupt itself, not a later notify.
-          const delayedPost = (p as { deliveryDeferralFire?: boolean }).deliveryDeferralFire === true
-            && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay === true;
-          if (ruled.outcome === "interrupt" && (ruled.deferMinutes === undefined || delayedPost)) return "interrupt";
-          if (ruled.outcome === "digest") return "digest";
-          return "notify";
-        }
-        const interrupt = Boolean(
-          p.ownerNotificationLevel && ownerNotificationLevelAtLeast(p.ownerNotificationLevel, cfg.minimumLevelThatInterrupts),
-        );
-        return interrupt ? "interrupt" : "notify";
-      },
+      allocateReplyCode: (input) => textStore.allocateReplyCode({ ...input, purpose: "ask" }).code,
+      resolveOutcome,
     });
+
+  /** The person's urgent text route, after the one delivery decision for this item said interrupt (or its deferred
+   *  interrupt fired): a second, durable decision for that route, with its own id and route-scoped key, minted before
+   *  the primary channel's delivery. It goes only to a verified, unpaused route whose filter takes the item, and never
+   *  for an update, a quiet release or a digest. Its id is deterministic, so a replay of the primary decision finds the
+   *  same text decision instead of minting another. A text that can't be minted never holds up the primary post. */
+  const mintTextDecision = (decision: Parameters<SubsystemDeliverFn>[0], p: OutboundPostPayload & RelayPayloadCarry, fired: boolean): void => {
+    if (p.textRoute || !p.qitemId || p.humanIntent === "update" || p.quietRelease || p.deliveryDigestPost
+      || p.ownerNotificationKind === "human-decision-resolved") return;
+    try {
+      const reg = registrySurface.loadHumanRegistry(opts.home);
+      if (!reg.ok) return;
+      const target = String(p.destinationSession ?? decision.entityBindingRef ?? "").trim();
+      const person = reg.entities.find((e) => e.address === target || e.entityId === target);
+      if (!person) return;
+      const routes = readTextRoutesFile(opts.home);
+      const route = routes.ok ? routes.file.routes[person.entityId] : undefined;
+      if (!route || route.paused) return;
+      const problem = textRouteBindingProblem(route, person);
+      if (problem) { log(`${decision.decisionId}: ${person.entityId}'s text route isn't usable: ${problem}`); return; }
+      if (!textStore.verification(person.entityId, route.connectorRef).verifiedAt) {
+        log(`${decision.decisionId}: ${person.entityId}'s text route isn't verified yet; no text`);
+        return;
+      }
+      const alerted = (p.tags ?? []).includes(HUMAN_ALERT_TAG);
+      if (route.filter === "urgent-only" && !alerted && !fired && !isEscalationClass(p.tags)) return;
+      const baseKey = p.notificationKey ?? p.qitemId;
+      const { relayConnectorRef: _rc, relayEnvelope: _re, relayRevision: _rr, relayReplyRefs: _rf, deliveryDeferralFire: _df, ...rest } = p;
+      const textDecisionId = `text:${baseKey}#${route.connectorRef}`;
+      const res = selfDispatch(textDecisionId, {
+        ...rest,
+        notificationKey: `${baseKey}#text:${route.connectorRef}`,
+        textRoute: { entityId: person.entityId, connectorRef: route.connectorRef, baseNotificationKey: baseKey, content: route.content },
+      } satisfies RelayPayloadCarry);
+      if (!res.ok) log(`${textDecisionId}: text decision not buffered: ${res.error ?? "unknown"}`);
+    } catch (error) {
+      log(`${decision.decisionId}: text decision not minted: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
 
   const isRelayDecision = (decision: Parameters<SubsystemDeliverFn>[0], p: OutboundPostPayload): boolean => {
     const carry = p as RelayPayloadCarry;
@@ -1173,6 +1179,32 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       decision = { ...decision, payload: p };
     }
     const targetDeliver = targetDeliverFor(decision, p);
+    const text = (p as RelayPayloadCarry).textRoute;
+    if (text) {
+      let kept: boolean;
+      try { kept = replayedAtStart.has(decision.decisionId) || relayTransport.wasAttempted(decision); }
+      catch (error) {
+        log(`${decision.decisionId}: text-route-unknown: ${(error as Error).message}; sending the text as decided`);
+        return targetDeliver(decision);
+      }
+      const carry = p as RelayPayloadCarry;
+      const eligibility = checkCurrentTextEligibility(decision, carry, { home: opts.home, queueRepo: opts.queueRepo, kept,
+        loadRegistry: registrySurface.loadHumanRegistry, isLocallyAccepted: () => relayDelivered.statuses().has(decision.decisionId),
+        reportUnknown: detail => log(`${decision.decisionId}: text-route-unknown: ${detail}; sending the text as decided`) });
+      if (eligibility.kind === "skip") {
+        log(`${decision.decisionId}: not texted: ${eligibility.reason}`);
+        try {
+          // Pull may already have fetched this envelope. Preserve its pending identity for a legitimate late first ack.
+          // If profile mode cannot be read, preserve correlation too; no new offer is made for a permanent skip.
+          const retainForAck = loadRelayProfiles(opts.home).get(text.connectorRef)?.mode !== "push";
+          recordTextSkip(opts.queueRepo, decision, carry, eligibility.reason, retainForAck);
+          releaseRef(p.notificationKey ?? p.qitemId);
+          return retainForAck ? { ok: false as const, class: "relay-pull-awaiting-ack" } : { ok: true as const };
+        } catch (error) {
+          return { ok: false as const, class: "text-skip-record-failed", detail: (error as Error).message };
+        }
+      }
+    }
     if (relay) {
       let alreadyAttempted = false;
       try {
@@ -1196,6 +1228,8 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         return { ok: true as const };
       }
     }
+    // A text route decision was decided by the primary decision that minted it: it goes straight to its relay.
+    if ((p as RelayPayloadCarry).textRoute) return targetDeliver(decision);
     // The T+30 deferral FIRE executes an already-made decision — never re-consult
     // (a re-consult would re-defer: the immediate-plus-deferred shape AM-F3 forbids).
     // R2 B-3 belt: an episode that already carries its posted receipt (a replayed
@@ -1327,6 +1361,11 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         releaseRef(p.qitemId);
         return { ok: true as const };
       }
+      // An away deferral promises an interrupt. A permission-alert delay uses the person's current outcome,
+      // just like its primary post: notify-only alerts never mint a separate interrupting text.
+      if ((p as RelayPayloadCarry).permissionAlertDelay !== true || resolveOutcome(p) === "interrupt") {
+        mintTextDecision(decision, p as OutboundPostPayload & RelayPayloadCarry, true);
+      }
       // A deferred re-shown ask keeps its marks when the fire posts it: the fire checks nothing again.
       const marks = relay ? {} : rowMarks(p.qitemId, fireKey);
       return targetDeliver(Object.keys(marks).length > 0 ? { ...decision, payload: { ...p, ...marks } } : decision);
@@ -1439,6 +1478,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         noteQuietUnreadable(opts.queueRepo, p.qitemId, episodeKey, ruled.quietUnreadable);
         return targetDeliver({ ...decision, payload: { ...p, quietUnreadable: true } });
       }
+    }
+    // The one decision for this item said interrupt now: the person's text route gets it too.
+    if (ruled && ruled.outcome === "interrupt" && ruled.deferMinutes === undefined) {
+      mintTextDecision(decision, p as OutboundPostPayload & RelayPayloadCarry, false);
     }
     return targetDeliver(decision);
   };

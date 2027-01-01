@@ -126,6 +126,7 @@ import { parseSessionName, isHumanSeatSessionRef } from "./session-name.js";
 import { isEpisodeRelay, isIssuedConversationAddress, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RELAY_TAG, splitRoute } from "./return-route.js";
 import { isSelfRoutedAddress } from "./issued-conversation-address.js";
 import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, nativeWordsForConversation, plainYesOrNo, runnerAnswerPassedNoticeId, runnerPermissionOrigin, stagedSuccessorGeneration, WORDS_PASSED_NOTE } from "./runner-permissions.js";
+import { TEXT_PROVENANCE } from "./gateway/text-route-store.js";
 import { isHostPairingAsk } from "./hosts/pairing-ask.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { renderRelayedAnswers, askStillAsks, type DirectAnswer, type RelayJournal, type RelayAnswerWrite, type RelayedAnswerReceipt, type ReturnedRelayAnswer } from "./relayed-answers.js";
@@ -4198,10 +4199,14 @@ export class QueueRepository {
       const resolvedNote = destClass.via === "registry-alias" && destClass.resolvedHuman
         ? ` — the human registry resolves it to registered human '${destClass.resolvedHuman}'`
         : "";
+      // A person whose primary binding is a relay is reached through that relay's bridge, so the result names both.
+      const connector = destClass.primary?.kind === "relay"
+        ? `relay connector '${destClass.primary.connectorRef}', which hands it to that relay's bridge`
+        : "Slack connector";
       return {
         classified: "indeterminate",
         nudgeResult:
-          `gateway-owned: '${destinationSession}' is a virtual ${destClass.via === "registry-alias" ? "paneless human" : "@external"} destination${resolvedNote} — delivery rides the gateway subsystem (Slack connector), whose own ledger is the delivery record; tmux was not consulted (it can never hold this address class)`,
+          `gateway-owned: '${destinationSession}' is a virtual ${destClass.via === "registry-alias" ? "paneless human" : "@external"} destination${resolvedNote} — delivery rides the gateway subsystem (${connector}), whose own ledger is the delivery record; tmux was not consulted (it can never hold this address class)`,
       };
     }
     if (destClass.class === "unroutable") {
@@ -8406,7 +8411,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
    *  (a choice, or their words) stays on the ask, and the ask is handed to that agent to decide, never closed with it. The
    *  runner reads pending until the agent decides (`rig seat decide-permission`), or the person uses a direct control.
    *  Null when this doesn't apply (no decider, or another person's answer settles it), and the ask closes as before. */
-  private passRunnerAnswerToDecider(input: { qitemId: string; actorSession: string; decision: string; primaryUser?: boolean }): boolean | null {
+  private passRunnerAnswerToDecider(input: { qitemId: string; actorSession: string; decision: string; primaryUser?: boolean; identityProvenance?: string | null }): boolean | null {
     const item = this.getById(input.qitemId);
     if (!this.permissionDecider || item?.state !== "pending" || !runnerPermissionOrigin(item) || item.humanIntent === "update"
       || (!this.answersAsk(item, input.actorSession) && !input.primaryUser) || !this.isPersonAddress(item.destinationSession)
@@ -8414,7 +8419,9 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
     // A seat's own native prompt (slice 15): a pick of an offered option, or a plain yes or no, is the person's own answer to
     // it, relayed as they gave it, with no agent in between; it closes the ask as theirs (the direct reply below). Only their
     // words go on to the receiving agent, to judge against the exact action.
-    if (nativePermissionHook(item)) {
+    // Words that came by text are the exception: a text is easily mistyped or autocorrected, so even a plain yes goes to
+    // the receiving agent to judge (or is kept on the ask); the prompt stays open until someone decides explicitly.
+    if (nativePermissionHook(item) && input.identityProvenance !== TEXT_PROVENANCE) {
       const picked = item.humanAnswers?.[(this.permissionQuestionsFor(item) ?? [])[0]?.id ?? "permission"];
       const offered = (this.permissionQuestionsFor(item) ?? [])[0]?.options.map((option) => option.id) ?? [];
       if ((typeof picked === "string" && offered.includes(picked)) || plainYesOrNo(input.decision) !== null) return null;

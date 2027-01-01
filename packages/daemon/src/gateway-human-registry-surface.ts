@@ -6,3 +6,4 @@
 export * from "./domain/gateway/human-registry.js";
 export { runChannelOperation, channelStateDigest } from "./domain/gateway/channel-operations.js";
 export * from "./domain/gateway/participants.js";
+export { readTextRoutesFile, setTextRoute, textRoutesPath, TEXT_ROUTE_FILTERS, TEXT_ROUTE_CONTENTS, type TextRoute } from "./domain/gateway/text-routes.js";

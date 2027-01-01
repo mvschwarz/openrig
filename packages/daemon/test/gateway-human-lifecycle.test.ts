@@ -273,6 +273,23 @@ describe("gateway human lifecycle (S12, amended A1: single-human surface): list 
     if (!res.ok) expect(res.error).toContain("binding.0");
   });
 
+  it("set binding.<count>, the next free slot, adds a secondary binding beside the others and keeps the person's settings", () => {
+    // Failure: the only way to add a text route's relay is add --replace, which rewrites the person and can drop their
+    // settings; or a second primary is accepted; or a slot past the next one is.
+    seedAna(home);
+    const added = setHumanField("ana", "binding.2", "relay:phone-text:file:/abs/relay.env:secondary:handle=ana-phone", home);
+    expect(added.ok).toBe(true);
+    const loaded = loadHumanRegistry(home);
+    const ana = loaded.ok ? loaded.entities.find((e) => e.entityId === "ana") : undefined;
+    expect(ana?.connectorBindings.map((b) => [b.connectorRef, b.role])).toEqual([["main", "primary"], ["alt", "secondary"], ["phone-text", "secondary"]]);
+    expect(ana?.prefs).toMatchObject({ deliveryClass: "A", away: true });
+    const secondPrimary = setHumanField("ana", "binding.3", "relay:other:file:/abs/other.env:primary:handle=ana-2", home);
+    expect(secondPrimary.ok).toBe(false);
+    const pastNext = setHumanField("ana", "binding.5", "relay:other:file:/abs/other.env:secondary:handle=ana-2", home);
+    expect(pastNext.ok).toBe(false);
+    if (!pastNext.ok) expect(pastNext.error).toContain("binding.3 adds one beside them");
+  });
+
   it("set runs the FULL add-time validator: an edit that breaks exactly-one-primary is refused whole", () => {
     // ana: binding.1 is secondary; promoting it to a second primary must be refused by the
     // same cross-field invariant add enforces. (Two-binding mechanics are retained under A1.)

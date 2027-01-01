@@ -27,6 +27,7 @@ import { participantsJsonView, sharedChannelAddresses } from "../domain/gateway/
 import { resolvePrimaryRelayBinding, type RelayPayloadCarry } from "../domain/gateway/relay-outbound.js";
 import { resolveSecret } from "../domain/gateway/slack/secrets.js";
 import { resolveHumanDeliveryReadiness, type HumanDeliveryReadiness } from "../domain/gateway/human-readiness.js";
+import { textRouteReadiness } from "../domain/gateway/text-route-readiness.js";
 import {
   RELAY_INBOUND_MAX_BODY_BYTES,
   isDirectLoopbackPeer,
@@ -134,6 +135,24 @@ export function gatewayRoutes(opts: {
       const result = await handler.handle({
         authorizationHeader: c.req.header("Authorization") ?? c.req.header("authorization"),
         rawBody,
+      });
+      return c.json(result.body, result.status as never);
+    },
+  );
+
+  // A text bridge saw a person's join phrase from their phone (text-routes.ts): record the join, get the test text.
+  app.post(
+    "/relay/text-route/joined",
+    requireLoopbackPeer,
+    bodyLimit({ maxSize: 4096, onError: (c) => c.json({ error: "payload_too_large", message: "text route join payload exceeds 4096 bytes" }, 413) }),
+    async (c) => {
+      const handler = resolveRelayHandler(c);
+      if (!handler?.textRouteJoined) {
+        return c.json({ error: "relay_inbound_unavailable", message: "Relay inbound handler is not configured on this daemon." }, 503);
+      }
+      const result = await handler.textRouteJoined({
+        authorizationHeader: c.req.header("Authorization") ?? c.req.header("authorization"),
+        rawBody: await c.req.text(),
       });
       return c.json(result.body, result.status as never);
     },
@@ -249,22 +268,30 @@ export function gatewayRoutes(opts: {
     const entityId = c.req.param("entityId");
     const subsystem = c.get("gatewaySubsystem" as never) as SubsystemHandle | undefined;
     const gatewayState = String(subsystem?.status().state ?? "unavailable");
+    const home = opts.home ?? getOpenRigHome();
+    // The person's urgent text route, reported beside the primary channel's readiness and never gating it.
+    const textRouteFor = (registry: ReturnType<typeof loadHumanRegistry>) => {
+      if (!registry.ok) return undefined;
+      const person = registry.entities.find((candidate) => candidate.entityId === entityId);
+      return person ? textRouteReadiness(home, c.get("db" as never) as Database.Database | undefined, person, registry.entities) : undefined;
+    };
     if (opts.readiness) {
       const readiness = await opts.readiness(entityId, gatewayState);
-      return readiness ? c.json({ ok: true, readiness }) : c.json({ error: "human_not_found", entityId }, 404);
+      const textRoute = readiness ? textRouteFor(readRegistry(home)) : undefined;
+      return readiness ? c.json({ ok: true, readiness, ...(textRoute ? { textRoute } : {}) }) : c.json({ error: "human_not_found", entityId }, 404);
     }
-    const home = opts.home ?? getOpenRigHome();
     const registry = readRegistry(home);
     if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: registry.error }, 503);
     const human = registry.entities.find((candidate) => candidate.entityId === entityId);
     if (!human) return c.json({ error: "human_not_found", entityId }, 404);
+    const textRoute = textRouteFor(registry);
     const { cfg, problem } = readConfig(home);
     const botToken = resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined });
     const readiness = await resolveHumanDeliveryReadiness(
       { human, config: cfg, configProblem: problem, gatewayState, botToken, home },
       { entities: registry.entities },
     );
-    return c.json({ ok: true, readiness });
+    return c.json({ ok: true, readiness, ...(textRoute ? { textRoute } : {}) });
   });
 
   // Quiet hours for a person: one read, plus set, end ("I'm back") and clear. These store and show the window; no
