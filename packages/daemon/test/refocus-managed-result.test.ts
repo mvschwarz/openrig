@@ -206,6 +206,8 @@ describe("managed refocus and trace results", () => {
     const f = fixture();
     vi.stubEnv("OPENRIG_HOME", f.root);
     vi.stubEnv("OPENRIG_NO_KERNEL", "1");
+    // The account home by the shared rule reads HOME, so the test's home is set there too, not only in os.homedir().
+    vi.stubEnv("HOME", f.root);
     vi.spyOn(os, "homedir").mockReturnValue(f.root);
     if (failRouterSeed) {
       const original = PluginVendorService.prototype.ensureSkillGlobally;
