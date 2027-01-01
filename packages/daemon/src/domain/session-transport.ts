@@ -1,3 +1,4 @@
+import { readStandbyStop } from "./seat-standby.js";
 import { isIssuedConversationAddress } from "./return-route.js";
 import { inputReadDiagnostic, type InputReadDiagnostic } from "./input-read-diagnostic.js";
 import { RunnerChannel, RunnerChannelError } from "./runner-channel.js";
@@ -16,7 +17,7 @@ import { currentClaudeResumePicker, looksLikeCodexHookReviewPrompt } from "./nat
 import stringWidth from "string-width";
 import { CODEX_LIVE_WORKING_FRAME_PATTERN, CODEX_TURN_STATUS_PATTERN } from "./codex-pane-patterns.js";
 import { createHash, randomUUID } from "node:crypto";
-import { CLAUDE_CLEAR_HINT, CLAUDE_NOT_STATUS_LINE_ROW, CLAUDE_REMOTE_CONTROL_ROWS, CLAUDE_STATUS_DECORATIONS, CLAUDE_STATUS_WARNINGS, COLLAPSED_PASTE, composerRegion, isComposerFooter, isClaudePasteHint, inspectStartupStagedText, QUEUED_PLACEHOLDER, startupLonePasteLabel, startupNoInputLine, startupOwnCollapsedPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, type StartupSubmissionEvidence } from "./startup-submission-evidence.js";
+import { CLAUDE_CLEAR_HINT, CLAUDE_NOT_STATUS_LINE_ROW, CLAUDE_REMOTE_CONTROL_ROWS, CLAUDE_STATUS_DECORATIONS, CLAUDE_STATUS_WARNINGS, CLAUDE_TRY_SUGGESTION, COLLAPSED_PASTE, composerRegion, isComposerFooter, isClaudePasteHint, inspectStartupStagedText, QUEUED_PLACEHOLDER, startupLonePasteLabel, startupNoInputLine, startupOwnCollapsedPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, type StartupSubmissionEvidence } from "./startup-submission-evidence.js";
 import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch.js";
 import {
   composerContainsOwnedText,
@@ -2153,10 +2154,6 @@ function claudeTurnRunning(pane: string): boolean {
   return findClaudeComposer(pane, { timerlessStatusIsLive: true })?.liveStatus != null;
 }
 
-// Claude's faint `Try "…"` suggestion in an empty box. The capture is unstyled, so it is read as other text and
-// never as the sent text, even when the text is the suggestion itself.
-const CLAUDE_TRY_SUGGESTION = /^Try"[^"]*"$/;
-
 // Codex 0.160 lists messages waiting for a running turn above its input box under one of these headers, with
 // `↳ <text>` rows (tui/src/bottom_pane/pending_input_preview.rs). Like Claude's queued label, such a row is generic:
 // it says a message waits, not which one.
@@ -3629,7 +3626,12 @@ export class SessionTransport {
 
   private async sendClassified(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {
     // Ordinary sends without an input ID have no stored constraint to hydrate.
-    if (!opts?.expectedIdentity && !opts?.deliveryId && !opts?.committedOutboxIds?.length) return this.sendClassifiedInput(sessionName, text, opts);
+    // A send that waited for idle and found the seat put to sleep meanwhile answers as asleep (asleepAfterWait), whichever
+    // path typed it.
+    if (!opts?.expectedIdentity && !opts?.deliveryId && !opts?.committedOutboxIds?.length) {
+      const result = await this.sendClassifiedInput(sessionName, text, opts);
+      return opts?.waitForIdleMs !== undefined ? this.asleepAfterWait(sessionName, opts, result) : result;
+    }
     // The constraint belongs to the durable input, including later committed dispatch and ID reuse.
     const outbox = new OutboxHandler(this.db);
     let ids = opts?.committedOutboxIds ?? (opts?.deliveryId ? [opts.deliveryId] : []);
@@ -3715,7 +3717,10 @@ export class SessionTransport {
           throw new DeliveryGuardError("delivery_identity_conflict", "This input ID was admitted without an activity condition.");
         }
       }
-      if (!expected) return this.sendClassifiedInput(sessionName, text, opts);
+      if (!expected) {
+        const result = await this.sendClassifiedInput(sessionName, text, opts);
+        return opts?.waitForIdleMs !== undefined ? this.asleepAfterWait(sessionName, opts, result) : result;
+      }
       if (sessionName !== expected.sessionName) throw new DeliveryGuardError("expected_identity_mismatch", "The destination must be the expected canonical session.");
       if (!ids.length) ids = [`expected-send-${randomUUID()}`];
       this.db.transaction(() => {
@@ -4081,11 +4086,17 @@ export class SessionTransport {
       // main (guard held, target unresolvable, or a quick refusal).
       let sendOpts = opts;
       if (opts?.waitForIdleMs !== undefined && !opts.submitOnly && !opts.preWaitedIdle && inputRoute(guard.target(sessionName).nodeId) !== "native") {
+        // A seat already asleep (a confirmed standby stop) answers as asleep at once, rather than after a wait for idle
+        // that it can't end; one that falls asleep during the wait is still caught under the lease, below.
+        const asleep = (): SendResult => ({ ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "seat_asleep",
+          error: `${sessionName} is asleep (its work was done), so nothing was typed. Queued work wakes it: rig queue create --destination ${sessionName} ...` });
+        if (callerSignal(opts)?.aborted) return callerCancelled(sessionName);
+        if (this.standbyStopped(sessionName)) return asleep();
         const pre = await this.preWaitForIdle(sessionName, opts, guard);
         if (pre === null) {
           // Fall through with today's path (in-lease wait / retain / throw).
         } else if (!pre.ok) {
-          return pre.failure;
+          return this.asleepAfterWait(sessionName, opts, pre.failure);
         } else {
           // Occupant check (review round 3): the lease starts only after the
           // pre-wait, so refuse here when the seat changed hands meanwhile —
@@ -4131,6 +4142,15 @@ export class SessionTransport {
         if (taken) return taken;
         const members = recheck(false);
         if (members === false || opts?.notificationCurrent?.() === false) return superseded();
+        // A send that waited for this seat's lease while the daemon put the seat to sleep (a standby stop, after its work
+        // or idle): its agent is gone, so nothing is typed into its pane. Whatever wakes the seat (queued work, a reminder)
+        // finds it asleep. If the stop can't be read, the send goes as today.
+        // A caller who cancelled while this send waited for the lease is answered as cancelled, never as asleep (which the
+        // route would keep and wake).
+        if (callerSignal(opts)?.aborted) return callerCancelled(sessionName);
+        const asleep = this.standbyStopped(sessionName);
+        if (asleep) return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "seat_asleep",
+          error: `${sessionName} was put to sleep (its work was done) while this send waited, so nothing was typed. Queued work wakes it: rig queue create --destination ${sessionName} ...` };
         const memberText = members?.text ?? text;
         const memberOpts = members ? { ...sendOpts, committedOutboxIds: members.outboxIds } : sendOpts;
         const currentIds = memberOpts?.committedOutboxIds ?? ids;
@@ -4268,7 +4288,7 @@ export class SessionTransport {
       if (result.ok && result.sent !== false) {
         await this.reconcileStartupReadiness(sessionName).catch(() => {});
       }
-      return result;
+      return opts?.waitForIdleMs !== undefined ? this.asleepAfterWait(sessionName, opts, result) : result;
     } catch (error) {
       // A refusal thrown after the text was written (for example a guard check before Enter) is not "nothing sent".
       if ((error as { inputWritten?: boolean }).inputWritten === true) {
@@ -4442,6 +4462,30 @@ export class SessionTransport {
       } };
     }
     return { ok: true, evidence: { activity: preWait.activity, waitedMs: preWait.waitedMs, attempts: preWait.attempts, deadlineAt }, bound };
+  }
+
+  /** Whether the seat this name reaches is in a daemon standby stop now (its latest session's confirmed standby stop).
+   *  Unknown (no seat, or a read that fails) is false: the send goes as today. */
+  /** A send that waited for the seat to be idle and ended without it (still busy, or its activity unknown), nothing
+   *  written: a seat confirmed asleep meanwhile (put to sleep during the wait, before or under the lease) answers as
+   *  asleep, so the route keeps the send and wakes the seat. The caller's cancellation comes first. A standby that can't be
+   *  read keeps the wait's own answer, and so does every other result. */
+  private asleepAfterWait(sessionName: string, opts: SendOpts | undefined, result: SendResult): SendResult {
+    if (result.sent !== false || result.inputPhase !== "not_reached"
+      || (result.reason !== "target_activity_unknown" && result.reason !== "wait_for_idle_timeout")) return result;
+    if (callerSignal(opts)?.aborted) return callerCancelled(sessionName);
+    if (!this.standbyStopped(sessionName)) return result;
+    return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "seat_asleep",
+      error: `${sessionName} was put to sleep (its work was done) while this send waited for it to be idle, so nothing was typed. Queued work wakes it: rig queue create --destination ${sessionName} ...` };
+  }
+
+  private standbyStopped(sessionName: string): boolean {
+    try {
+      const nodeId = this.getSessionMeta(sessionName).nodeId;
+      return !!nodeId && readStandbyStop(this.db, nodeId) !== null;
+    } catch {
+      return false;
+    }
   }
 
   private async sendUnguarded(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {

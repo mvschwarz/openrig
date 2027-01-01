@@ -2,7 +2,7 @@ import { windowsPowerShell } from "@openrig/daemon/windows-launch";
 import { Command } from "commander";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DaemonClient, type DaemonResponse } from "../client.js";
 import { daemonMayAnswer, daemonStatusGuard, getDaemonStatus, getDaemonUrl, statusGuardMessage } from "../daemon-lifecycle.js";
@@ -22,6 +22,38 @@ import type { StatusDeps } from "./status.js";
 
 export const runsDir = () => join(getOpenRigHome(), "acp", "runs");
 export const newId = (prefix: string, bytes: number) => `${prefix}-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(bytes).toString("hex")}`;
+
+/** What a run file's replace uses. Tests pass a failing rename, a platform and a pause that records instead of sleeping. */
+export interface ReplaceIo { rename: (from: string, to: string) => void; platform: NodeJS.Platform; pause: (ms: number) => void }
+const pauseCell = new Int32Array(new SharedArrayBuffer(4));
+const realReplaceIo: ReplaceIo = {
+  rename: (from, to) => renameSync(from, to),
+  platform: process.platform,
+  pause: (ms) => { Atomics.wait(pauseCell, 0, 0, ms); }, // a real sleep in a sync write
+};
+const REPLACE_RETRIES = 5;
+const REPLACE_REFUSED = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+/** Puts the staged `temporary` at `target`, replacing the run file there. Windows refuses to replace a file while any
+ *  other process has it open, as a poll reading the run file does for a moment, so on Windows a refused replace is tried
+ *  again up to five times, 10 ms more apart each time (150 ms in all). Elsewhere it's tried once. When it still fails,
+ *  the staged file is removed and the rename's own error is thrown. */
+export function replaceRunFile(temporary: string, target: string, io: Partial<ReplaceIo> = {}): void {
+  const { rename, platform, pause } = { ...realReplaceIo, ...io };
+  for (let retry = 0; ; retry++) {
+    try {
+      rename(temporary, target);
+      return;
+    } catch (error) {
+      if (platform === "win32" && retry < REPLACE_RETRIES && REPLACE_REFUSED.has((error as NodeJS.ErrnoException).code ?? "")) {
+        pause(10 * (retry + 1));
+        continue;
+      }
+      try { rmSync(temporary, { force: true }); } catch { /* the rename's error says why the write failed */ }
+      throw error;
+    }
+  }
+}
 
 interface RunFile { runId: string; qitemId: string; pid: number; processStart?: string; agent: string[]; startedAt: string; endedAt?: string }
 
@@ -263,7 +295,7 @@ Guide: rig context get reference/acp-agents.md`)
         const target = join(runsDir(), `${runId}.json`);
         const temporary = join(runsDir(), `.${runId}.${randomUUID()}.tmp`);
         writeFileSync(temporary, `${JSON.stringify(run)}\n`, { flag: "wx", mode: 0o600 });
-        renameSync(temporary, target);
+        replaceRunFile(temporary, target);
       };
       writeRun(runFile);
       let cancel!: () => void;

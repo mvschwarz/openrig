@@ -45,6 +45,20 @@ describe("wake records", () => {
     expect(decideWake(request(), reader()).verdict.verdict).toBe("deliver");
   });
 
+  it("shows the network the hold in force, the one the decision reads: its kind, date, since when, and whether the provider stated the date", () => {
+    expect(holds.shown(seat, t("2026-05-16T10:00:00Z"))).toBeNull();
+    holds.hold({ seat, kind: "signed_out", source: "codex-banner", observedAt: t("2026-05-16T09:58:00Z"),
+      holdUntil: t("2026-05-16T10:30:00Z"), resetStated: false }, t("2026-05-16T09:58:01Z"));
+    holds.hold({ seat, kind: "usage_limit", source: "claude-hook", observedAt: t("2026-05-16T09:59:00Z"),
+      holdUntil: t("2026-05-16T15:00:30Z"), resetStated: true }, t("2026-05-16T09:59:01Z"));
+    // Two kinds open: the one that lasts longest, as active() picks.
+    expect(holds.shown(seat, t("2026-05-16T10:00:00Z"))).toEqual({ kind: "usage_limit", until: "2026-05-16T15:00:30.000Z",
+      since: "2026-05-16T09:59:01.000Z", resetStated: true });
+    // Another occupant, or past its date: no hold shown.
+    expect(holds.shown({ ...seat, generation: "gen-2" }, t("2026-05-16T10:00:00Z"))).toBeNull();
+    expect(holds.shown(seat, t("2026-05-16T15:00:31Z"))).toBeNull();
+  });
+
   it("re-dates a hold only on newer evidence; an older observation never extends it", () => {
     const evidence = { seat, kind: "provider_error" as const, source: "claude-hook", resetStated: false };
     const id = holds.hold({ ...evidence, observedAt: t("2026-05-16T10:00:00Z"), holdUntil: t("2026-05-16T10:05:00Z") }, t("2026-05-16T10:00:00Z"));

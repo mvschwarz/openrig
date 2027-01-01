@@ -761,6 +761,8 @@ export function createApp(deps: AppDeps): Hono {
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("inboxHandler" as never, deps.inboxHandler);
     c.set("outboxHandler" as never, deps.outboxHandler);
+    // The seat reaper (when one runs here): rig seat status reads why an awake on_demand seat isn't sleeping now.
+    c.set("seatReaper" as never, deps.seatReaper);
     c.set("standbySends" as never, deps.standbySends);
     c.set("shadowCapture" as never, deps.shadowCapture);
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
