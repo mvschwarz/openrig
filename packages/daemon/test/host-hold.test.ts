@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type Database from "better-sqlite3";
-import { HostHoldFile, hostHoldFromEnv, MAX_CONTENT_BYTES } from "../src/domain/host-hold.js";
+import { HostHoldFile, hostHoldFromEnv, MAX_CONTENT_BYTES, type HostHold } from "../src/domain/host-hold.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -84,6 +84,46 @@ describe("the machine's own hold file", () => {
       await vi.waitFor(() => expect(hold.current()).not.toBeNull());
       hold.stop();
     } finally { vi.useRealTimers(); }
+  });
+
+  it("a read that never answers is 'can't tell (timeout)' within its bound, starts no second read while it's out, and its late answer is dropped", async () => {
+    let calls = 0;
+    let settle: (hold: HostHold | null) => void = () => {};
+    const hung = () => { calls++; return new Promise<HostHold | null>((resolve) => { settle = resolve; }); };
+    const hold = new HostHoldFile(file, () => Date.now(), 60_000, 20, hung);
+    const first = await hold.refresh();   // as daemon start awaits it: answered within the bound
+    expect(first).toMatchObject({ reason: "unknown" });
+    expect(first?.message).toContain(`(OPENRIG_HOST_HOLD_FILE at ${file}: timeout)`);
+    expect(await hold.refresh()).toMatchObject({ reason: "unknown" });
+    expect(calls).toBe(1);
+    settle(null);   // the stalled call answers late: 'clear', but older than the answer the daemon holds now
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(hold.current()).toMatchObject({ reason: "unknown" });
+    // Once the stalled call settled, the next read is a new call (here it hangs too, and is bounded the same way).
+    expect(await hold.refresh()).toMatchObject({ reason: "unknown" });
+    expect(calls).toBe(2);
+  });
+
+  it("in the background, a read that starts hanging replaces a clear answer with 'can't tell' instead of leaving it stale", async () => {
+    let hang = false;
+    const hold = new HostHoldFile(file, () => Date.now(), 15, 10, () => hang ? new Promise<HostHold | null>(() => {}) : Promise.resolve(null));
+    expect(await hold.refresh()).toBeNull();
+    hang = true;
+    hold.start();
+    try {
+      await vi.waitFor(() => expect(hold.current()).toMatchObject({ reason: "unknown" }), { timeout: 2_000 });
+    } finally { hold.stop(); }
+  });
+
+  it("reads at most its limit from the open file, so a file that grew after its stat keeps the default words", async () => {
+    fs.writeFileSync(file, JSON.stringify({ reason: "disk", message: "x".repeat(MAX_CONTENT_BYTES * 2) }));
+    const small = { ...fs.statSync(file), size: 10, isFile: () => true, mtime: new Date() } as unknown as fs.Stats;
+    const spy = vi.spyOn(fs.promises, "stat").mockResolvedValueOnce(small);
+    try {
+      const hold = await new HostHoldFile(file).refresh();
+      expect(hold).toMatchObject({ reason: "host" });
+      expect(hold?.message).toMatch(/new agents and new work wait/);
+    } finally { spy.mockRestore(); }
   });
 
   it("never holds the kernel's seats or a person's address", async () => {

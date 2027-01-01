@@ -17,6 +17,12 @@ import { sessionRigOf } from "./session-name.js";
  * other file that exists (too large, a folder, a pipe) still holds, with the default words. When the daemon can't tell
  * whether the file exists (the folder can't be searched, or a part of the path isn't a folder), it holds and says
  * exactly that, and how to lift it.
+ *
+ * Every read has a time bound (READ_TIMEOUT_MS): a stat or read that doesn't answer in time (a stalled network mount,
+ * say) counts as "can't tell" with the reason "timeout", so daemon start and the cached answer never wait on it. While
+ * such a read is still out, no second one is started (it would take another I/O thread); its late answer is dropped.
+ * The words are read from the open file, at most MAX_CONTENT_BYTES of it, so a file that grows or is replaced after
+ * its stat is never read whole.
  */
 export interface HostHold {
   reason: string;
@@ -28,6 +34,7 @@ export const HOST_HOLD_FILE_ENV = "OPENRIG_HOST_HOLD_FILE";
 const DEFAULT_MESSAGE = "This machine is nearly out of room, so new agents and new work wait until there is room again. "
   + "The Advisor and Needs you still work.";
 const READ_EVERY_MS = 10_000;
+export const READ_TIMEOUT_MS = 2_000;
 export const MAX_CONTENT_BYTES = 4096;
 
 /** Where the hold comes from and how to lift it, said after every hold's words. */
@@ -37,8 +44,11 @@ export class HostHoldFile {
   private cached: { at: number; hold: HostHold | null } | null = null;
   private pending: Promise<HostHold | null> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** The file system call still out after its time bound, if any: no new one starts until it settles. */
+  private stalled: Promise<unknown> | null = null;
   constructor(readonly path: string | null, private readonly now: () => number = () => Date.now(),
-    private readonly readEveryMs = READ_EVERY_MS) {}
+    private readonly readEveryMs = READ_EVERY_MS, private readonly readTimeoutMs = READ_TIMEOUT_MS,
+    private readonly readFile: (path: string) => Promise<HostHold | null> = readHold) {}
 
   /** Keeps the answer fresh in the background: a read every interval, on a timer that never keeps the process alive, so
    *  `current()` is at most one interval old. The daemon starts it after its first read. */
@@ -72,11 +82,29 @@ export class HostHoldFile {
     if (!this.path) return Promise.resolve(null);
     if (this.pending) return this.pending;
     const path = this.path;
-    this.pending = readHold(path)
-      .catch((): HostHold => cannotTell(path, "unknown"))
+    this.pending = this.boundedRead(path)
       .then((hold) => { this.cached = { at: this.now(), hold }; return hold; })
       .finally(() => { this.pending = null; });
     return this.pending;
+  }
+
+  /** One read, answered within readTimeoutMs: "can't tell (timeout)" when the file system doesn't answer in time, and
+   *  again while that call is still out. Its late answer never reaches the cache. Never rejects. */
+  private boundedRead(path: string): Promise<HostHold | null> {
+    if (this.stalled) return Promise.resolve(cannotTell(path, "timeout"));
+    const io = this.readFile(path).catch((): HostHold => cannotTell(path, "unknown"));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), this.readTimeoutMs);
+      timer.unref?.();
+    });
+    return Promise.race([io, timeout]).then((answer) => {
+      clearTimeout(timer);
+      if (answer !== "timeout") return answer;
+      const stalled = io.finally(() => { if (this.stalled === stalled) this.stalled = null; });
+      this.stalled = stalled;
+      return cannotTell(path, "timeout");
+    });
   }
 
   /** Whether automatic delivery to this session waits. The kernel's seats, and addresses that aren't a rig's seat
@@ -107,12 +135,34 @@ async function readHold(path: string): Promise<HostHold | null> {
   let message = DEFAULT_MESSAGE;
   if (stat.isFile() && stat.size <= MAX_CONTENT_BYTES) {
     try {
-      const parsed = JSON.parse(await fs.promises.readFile(path, "utf8")) as { reason?: unknown; message?: unknown };
-      if (typeof parsed?.reason === "string" && parsed.reason.trim()) reason = parsed.reason.trim().slice(0, 40);
-      if (typeof parsed?.message === "string" && parsed.message.trim()) message = parsed.message.trim().slice(0, 500);
+      const text = await readAtMost(path, MAX_CONTENT_BYTES);
+      if (text !== null) {
+        const parsed = JSON.parse(text) as { reason?: unknown; message?: unknown };
+        if (typeof parsed?.reason === "string" && parsed.reason.trim()) reason = parsed.reason.trim().slice(0, 40);
+        if (typeof parsed?.message === "string" && parsed.message.trim()) message = parsed.message.trim().slice(0, 500);
+      }
     } catch { /* an empty, partial or vanished file keeps the default words; it existed, so the machine asked */ }
   }
   return { reason, message: `${message} ${liftWords(path)}`, since };
+}
+
+/** The open file's text when it is still a regular file of at most `max` bytes, else null. Opened without blocking (a
+ *  file replaced by a pipe since its stat never waits for a writer), and never more than max + 1 bytes read. */
+async function readAtMost(path: string, max: number): Promise<string | null> {
+  const handle = await fs.promises.open(path, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    if (!(await handle.stat()).isFile()) return null;
+    const buffer = Buffer.alloc(max + 1);
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, filled);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    return filled > max ? null : buffer.subarray(0, filled).toString("utf8");
+  } finally {
+    await handle.close();
+  }
 }
 
 export function hostHoldFromEnv(env: NodeJS.ProcessEnv = process.env): HostHoldFile {
