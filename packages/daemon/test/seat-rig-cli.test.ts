@@ -96,6 +96,45 @@ describe.skipIf(process.platform === "win32")("a seat's rig command against the 
       .toEqual({ state: "current", cli: NEW, version: "0.8.4" });
   });
 
+  it("reads the link as it is now: one made for an earlier install that the daemon's start pointed at its CLI is current", () => {
+    const { home, OLD, NEW, link } = fixture();
+    const at = link(OLD);
+    fs.rmSync(at); fs.symlinkSync(NEW, at);
+    expect(seatRigCliState({ seat, launchRig: { rigCli: OLD, rigVia: "seat-link" }, daemonCli: NEW, openrigHome: home }))
+      .toEqual({ state: "current", cli: NEW, version: "0.8.4" });
+    // A link made for the later install, pointed at the earlier one (a rollback), reads stale against the later daemon,
+    // naming where it leads now.
+    const later = link(NEW);
+    fs.rmSync(later); fs.symlinkSync(OLD, later);
+    expect(seatRigCliState({ seat, launchRig: { rigCli: NEW, rigVia: "seat-link" }, daemonCli: NEW, openrigHome: home }))
+      .toMatchObject({ state: "stale", seatCli: OLD, seatVersion: "0.7.27" });
+  });
+
+  it("reads a seat's live link where it is: one made for an earlier install, pointed at the daemon's CLI, is current, not a missing link", () => {
+    const { home, OLD, NEW, link } = fixture();
+    const at = link(OLD);
+    fs.rmSync(at); fs.symlinkSync(NEW, at);
+    // No seat was launched with the later install, so it has no folder of its own.
+    expect(fs.existsSync(seatRigLinkPath(home, NEW))).toBe(false);
+    const read = seatRigCliFromEnv(PATHS(path.dirname(at)), home);
+    expect(launchRigOf(read)).toEqual({ rigCli: NEW, rigVia: "seat-link", rigPath: at });
+    expect(seatRigCliState({ seat, launchRig: launchRigOf(read), daemonCli: NEW, openrigHome: home }))
+      .toEqual({ state: "current", cli: NEW, version: "0.8.4" });
+  });
+
+  it("never reads a seat link replaced by something else as the CLI its launch recorded", () => {
+    const { home, OLD, link } = fixture();
+    const at = link(OLD);
+    // An executable file in its place runs instead: OpenRig can't follow it to a version.
+    fs.rmSync(at); fs.writeFileSync(at, "#!/bin/sh\necho custom-rig\n", { mode: 0o755 });
+    expect(seatRigCliState({ seat, launchRig: { rigCli: OLD, rigVia: "seat-link" }, daemonCli: OLD, openrigHome: home }))
+      .toMatchObject({ state: "unknown", cause: "launcher" });
+    // A folder in its place can't run at all.
+    fs.rmSync(at); fs.mkdirSync(at);
+    const state = seatRigCliState({ seat, launchRig: { rigCli: OLD, rigVia: "seat-link" }, daemonCli: OLD, openrigHome: home });
+    expect(state).toMatchObject({ state: "broken", seatCli: at });
+  });
+
   it("is unknown, never current, when nothing names the seat's CLI or the daemon's own can't be found", () => {
     const { home, NEW, link } = fixture();
     link(NEW);
@@ -180,6 +219,28 @@ describe.skipIf(process.platform === "win32")("a seat's rig command against the 
     expect(state).toMatchObject({ state: "broken", seatCli: OLD, daemonCli: NEW, nextStep: NEXT_STEP });
     expect(state.state === "broken" && state.why).toBe(`its rig link points to ${OLD}, which is no longer an executable file`);
   });
+
+  it("follows a seat link through another link to the file it ends at: through an alias to the daemon's CLI it is current", () => {
+    const { root, home, NEW } = fixture();
+    const alias = path.join(root, "alias-rig");
+    fs.symlinkSync(NEW, alias);
+    const at = seatRigLinkPath(home, NEW);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.symlinkSync(alias, at);
+    expect(seatRigCliState({ seat, launchRig: { rigCli: NEW, rigVia: "seat-link" }, daemonCli: NEW, openrigHome: home }))
+      .toEqual({ state: "current", cli: NEW, version: "0.8.4" });
+  });
+
+  it("reads a seat link to another file in an OpenRig CLI's package than its rig entry as a launcher, not as that CLI", () => {
+    const { home, OLD, NEW } = fixture();
+    const wrapper = path.join(path.dirname(OLD), "custom.sh");
+    fs.writeFileSync(wrapper, "#!/bin/sh\necho custom\n", { mode: 0o755 });
+    const at = seatRigLinkPath(home, NEW);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.symlinkSync(wrapper, at);
+    expect(seatRigCliState({ seat, launchRig: { rigCli: NEW, rigVia: "seat-link" }, daemonCli: NEW, openrigHome: home }))
+      .toMatchObject({ state: "unknown", cause: "launcher" });
+  });
 });
 
 describe.skipIf(process.platform === "win32")("the rig on a process's own PATH", () => {
@@ -188,6 +249,24 @@ describe.skipIf(process.platform === "win32")("the rig on a process's own PATH",
     const first = link(OLD);
     const second = link(NEW);
     expect(seatRigCliFromEnv(PATHS(path.dirname(first), path.dirname(second)), home)).toEqual({ via: "seat-link", rig: first, cli: OLD });
+  });
+
+  it("reads a seat link through an alias as the CLI it ends at, keeping the link's own path, and one to a removed file as written", () => {
+    const { root, home, NEW } = fixture();
+    const alias = path.join(root, "alias-rig");
+    fs.symlinkSync(NEW, alias);
+    const at = seatRigLinkPath(home, NEW);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.symlinkSync(alias, at);
+    const read = seatRigCliFromEnv(PATHS(path.dirname(at)), home);
+    expect(read).toEqual({ via: "seat-link", rig: at, cli: NEW });
+    // What a launch records, so a later notice compares the CLI itself with the daemon's, not the alias's path.
+    expect(launchRigOf(read)).toEqual({ rigCli: NEW, rigVia: "seat-link", rigPath: at });
+    // A link to a file that's gone keeps the path it names: the seat's rig reads broken, as before.
+    const gone = path.join(root, "removed", "dist", "index.js");
+    fs.unlinkSync(at);
+    fs.symlinkSync(gone, at);
+    expect(seatRigCliFromEnv(PATHS(path.dirname(at)), home)).toEqual({ via: "seat-link", rig: at, cli: gone });
   });
 
   it("is the first PATH entry with a rig: a seat link before an ordinary bin wins, and an ordinary bin before a seat link wins too", () => {
@@ -210,6 +289,13 @@ describe.skipIf(process.platform === "win32")("the rig on a process's own PATH",
     expect(seatRigCliFromEnv(null, home)).toMatchObject({ via: "none", cause: "no_rig_on_path" });
     // Another home's seat folder is an ordinary folder here: its rig is followed to its file.
     expect(seatRigCliFromEnv(PATHS(path.dirname(at)), path.join(root, "another-home"))).toEqual({ via: "path", rig: at, cli: OLD });
+  });
+
+  it("reads an executable file put in place of a seat link as that file, as the shell runs it, not a later rig", () => {
+    const { home, OLD, NEW, link, bin } = fixture();
+    const at = link(OLD);
+    fs.rmSync(at); fs.writeFileSync(at, "#!/bin/sh\necho custom-rig\n", { mode: 0o755 });
+    expect(seatRigCliFromEnv(PATHS(path.dirname(at), bin("new-bin", NEW)), home)).toEqual({ via: "path", rig: at, cli: at });
   });
 
   it("is none (unreadable), not a later rig, when a relative or empty PATH entry comes before any rig", () => {

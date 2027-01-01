@@ -1,0 +1,33 @@
+/* OpenRig UI kit: line-chart.css, 1.38.0. The styles for line-chart.mjs, in their own file so a consumer pins the chart (this file and
+   line-chart.mjs) without taking the rest of a newer kit. Every token has a fallback, so it also draws on a page with an older kit.
+   A card (.or-chart-card) holds its title, the legend (chartLegend), the chart (lineChart), a line saying how it's counted
+   (.or-chart-how) and the values table (chartValues). Cards sit in .or-charts, two columns where there's room. A series' colour is
+   --or-series-N (s0 … s3); a page sets them to its own meanings. A hollow point is a period still filling; a "·" on the baseline is a
+   period not measured.
+   <div class="or-charts"><section class="or-chart-card"><h3>…</h3>…chartLegend(series)…lineChart(chart)…<p class="or-chart-how">…</p>
+   …chartValues(chart)…</section></div> */
+.or-charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 470px), 1fr)); gap: 14px; }
+.or-chart-card { --or-series-0: var(--or-signal, #f39a4a); --or-series-1: var(--or-chart-2, #8fb8de); --or-series-2: var(--or-text, #eeeae2); --or-series-3: var(--or-muted, #9d9a91);
+  box-sizing: border-box; min-width: 0; padding: 12px 14px 10px; border-radius: var(--or-radius-card, 8px); background: var(--or-panel, #181816); box-shadow: var(--or-card-edge, inset 0 0 0 1px var(--or-line, #2a2a26)); }
+.or-chart-card h3 { margin: 0 0 6px; font-size: 15px; }
+.or-chart { display: block; width: 100%; height: auto; }
+.or-chart-grid { stroke: var(--or-line, #2a2a26); stroke-width: 1; }
+.or-chart-grid.base, .or-chart-xtick { stroke: var(--or-muted, #9d9a91); }
+.or-chart-tick, .or-chart-gap { fill: var(--or-muted, #9d9a91); font-size: 12px; }
+.or-chart-axis { fill: var(--or-text, #eeeae2); font-size: 12.5px; }
+.or-chart-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.or-chart-pt { stroke-width: 2; }
+.or-chart-line.s0 { stroke: var(--or-series-0); } .or-chart-pt.s0 { stroke: var(--or-series-0); fill: var(--or-series-0); }
+.or-chart-line.s1 { stroke: var(--or-series-1); } .or-chart-pt.s1 { stroke: var(--or-series-1); fill: var(--or-series-1); }
+.or-chart-line.s2 { stroke: var(--or-series-2); } .or-chart-pt.s2 { stroke: var(--or-series-2); fill: var(--or-series-2); }
+.or-chart-line.s3 { stroke: var(--or-series-3); } .or-chart-pt.s3 { stroke: var(--or-series-3); fill: var(--or-series-3); }
+.or-chart-pt.partial { fill: var(--or-panel, #181816); }
+.or-chart-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 4px; color: var(--or-muted, #9d9a91); font-size: 12px; }
+.or-chart-legend i { display: inline-block; width: 14px; height: 3px; margin-right: 6px; border-radius: 2px; vertical-align: middle; background: var(--or-muted, #9d9a91); }
+.or-chart-legend .s0 i { background: var(--or-series-0); } .or-chart-legend .s1 i { background: var(--or-series-1); }
+.or-chart-legend .s2 i { background: var(--or-series-2); } .or-chart-legend .s3 i { background: var(--or-series-3); }
+.or-chart-how { margin: 6px 0 2px; color: var(--or-muted, #9d9a91); font-size: 12px; }
+.or-chart-values summary { cursor: pointer; color: var(--or-muted, #9d9a91); font-size: 12px; }
+.or-chart-scroll { overflow-x: auto; }
+.or-chart-values table { margin-top: 6px; border-collapse: collapse; font-size: 12px; }
+.or-chart-values th, .or-chart-values td { padding: 2px 10px 2px 0; text-align: left; white-space: nowrap; }

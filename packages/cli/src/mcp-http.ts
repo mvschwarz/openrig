@@ -28,111 +28,37 @@ import { resolveRigHandle } from "./rig-handle.js";
 import { localCallerProfile, normalizeCallerResolution, type CallerResolver } from "./mcp-caller-resolver.js";
 import { resolveStartupProofEndpoint } from "./commands/startup-proof.js";
 
-/** One caller's grant. Only the token's sha256 is stored. */
-export type McpGrant = {
-  name: string;
-  tokenSha256: string;
-  seat: string;
-  rigs: string[];
-  roots: string[];
-  workspace: boolean;
-  owner: boolean;
-  /** #3512: the registered person this connection may answer the team's questions for (`--person <entity_id>`), their
-   *  address being <id>@external. Absent: no person tools, as before. */
-  person?: string;
-  /** Optional scoped work capabilities; omitted keeps this grant's existing rig/workspace/owner behavior. */
-  objects?: Record<string, string[]>;
-  peerSeats?: string[];
-  readOnly?: boolean;
-  newWorkRetryAfterSeconds?: number;
-  /** Further seats beside `seat` this caller may choose to act as, one conversation at a time (rig_join). Absent: one seat,
-   *  exactly as before. */
-  seats?: string[];
-  createdAt: string;
-};
+import { MCP_PERSON_ENTITY_ID as PERSON_ENTITY_ID, readStoredGrants, readGrants, withGrantsLock, writeGrants, type McpGrant } from "@openrig/daemon/mcp-grants";
+export { mcpTokenFilePath, readGrants, withGrantsLock, pinGrantSeatIdentities, previewGrantSeatIdentities, type McpGrant } from "@openrig/daemon/mcp-grants";
 
-type StoredMcpGrant = Omit<McpGrant, "person"> & { person?: unknown };
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
-export function mcpTokenFilePath(home: string = getOpenRigHome()): string {
-  return nodePath.join(home, "mcp-http-tokens.json");
-}
-
-/** An entry as token add writes it. A blank seat would act as the env's seat, and a string would become a set of its
- *  characters, so any other shape makes the file unreadable. */
-function isGrant(entry: unknown): entry is StoredMcpGrant {
-  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
-  const grant: Partial<Record<keyof StoredMcpGrant, unknown>> = entry;
-  const text = (value: unknown) => typeof value === "string" && value.trim() !== "";
-  const list = (value: unknown) => Array.isArray(value) && value.every((item) => typeof item === "string");
-  const flag = (value: unknown) => typeof value === "boolean";
-  return text(grant.name) && typeof grant.tokenSha256 === "string" && text(grant.seat)
-    && list(grant.rigs) && list(grant.roots) && flag(grant.workspace) && flag(grant.owner);
-}
-
-/** The configured grants, or null when there is no token file (auth not configured). A file that can't be read or parsed,
- *  or holds a grant with malformed required fields, throws so it cannot be mistaken for "no auth". */
-function readStoredGrants(file: string): StoredMcpGrant[] | null {
-  let text: string;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw err;
-  }
-  const parsed: unknown = JSON.parse(text);
-  if (!parsed || typeof parsed !== "object" || !("principals" in parsed) || !Array.isArray(parsed.principals)) {
-    throw new Error(`${file} must hold { "principals": [...] }`);
-  }
-  return parsed.principals.map((entry: unknown, index: number) => {
-    if (!isGrant(entry)) {
-      throw new Error(`${file}: grant ${index + 1} is malformed; each needs a name, a tokenSha256, a non-blank seat, and lists of rigs and roots`);
+/** Resolve acting seats without falling back to former names. An unavailable peer is omitted with a note;
+ * the remaining capabilities stay unchanged. Repeated on every HTTP request, including initialized conversations. */
+export async function resolveGrantSeatIdentities(grant: McpGrant, resolve: (nodeId: string) => Promise<string | null>, note: (message: string) => void = () => {}): Promise<McpGrant> {
+  if (!grant.seatNodes) return grant;
+  const peerSeats = Array.isArray(grant.peerSeats) ? grant.peerSeats : [];
+  const references = [...new Set([grant.seat, ...(grant.seats ?? []), ...peerSeats])];
+  const resolved = new Map<string, string>();
+  const nodes = new Map<string, string>();
+  const acting = new Set([grant.seat, ...(grant.seats ?? [])]);
+  for (const name of references) {
+    const nodeId = Object.hasOwn(grant.seatNodes, name) ? grant.seatNodes[name] : undefined;
+    if (nodeId === undefined) { resolved.set(name, name); continue; }
+    let address: string | null;
+    try { address = nodes.get(nodeId) ?? await resolve(nodeId); }
+    catch (error) { if (acting.has(name)) throw error; address = null; }
+    if (!address) {
+      if (acting.has(name)) throw new Error(`Grant ${JSON.stringify(grant.name)} names an unavailable seat identity`);
+      note(`Peer ${JSON.stringify(name)} is unavailable and is omitted from this request's grant.`);
+      continue;
     }
-    return entry;
-  });
-}
-
-/** Only a valid optional person binding reaches consumers. Grant edits retain the stored fields. */
-export function readGrants(file: string, onUnusablePerson?: (grantName: string) => void): McpGrant[] | null {
-  return readStoredGrants(file)?.map(({ person, seats, ...stored }) => {
-    // Only the usable further seats: non-blank strings. A grant with none acts as its one seat, as before.
-    const usable = Array.isArray(seats) ? [...new Set((seats as unknown[]).flatMap((s) => typeof s === "string" && s.trim() ? [s.trim()] : []))] : [];
-    const grant = usable.length > 0 ? { ...stored, seats: usable } : stored;
-    if (typeof person === "string" && PERSON_ENTITY_ID.test(person)) return { ...grant, person };
-    if (person !== undefined) onUnusablePerson?.(grant.name);
-    return grant;
-  }) ?? null;
-}
-
-/** Holds the token file's lock for one read, modify and publish, so a concurrent add and revoke can't each publish a copy
- *  that drops the other's change. A lock left by a crashed command names itself after the wait. */
-export async function withGrantsLock<T>(file: string, update: () => T, waitMs = 5_000): Promise<T> {
-  const lock = `${file}.lock`;
-  fs.mkdirSync(nodePath.dirname(file), { recursive: true });
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    try {
-      fs.closeSync(fs.openSync(lock, "wx", 0o600));
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      if (Date.now() >= deadline) throw new Error(`Another rig mcp token command holds ${lock}. If none is running, remove that file and try again.`);
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    nodes.set(nodeId, address);
+    resolved.set(name, address);
   }
-  try {
-    return update();
-  } finally {
-    fs.rmSync(lock, { force: true });
-  }
-}
-
-function writeGrants(file: string, grants: StoredMcpGrant[]): void {
-  fs.mkdirSync(nodePath.dirname(file), { recursive: true });
-  const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify({ principals: grants }, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(temp, file);
-  fs.chmodSync(file, 0o600);
+  return { ...grant, seat: resolved.get(grant.seat)!,
+    ...(grant.seats ? { seats: grant.seats.map(s => resolved.get(s)!) } : {}),
+    ...(grant.peerSeats !== undefined ? { peerSeats: peerSeats.flatMap(s => { const address = resolved.get(s); return address ? [address] : []; }) } : {}) };
 }
 
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -226,9 +152,6 @@ export const GRANT_SCHEMA = "openrig.grant/v1";
 const GRANT_KEY = /^[a-f0-9]{24}\.[a-z]{2,8}_[A-Za-z0-9]{8,64}\.[a-f0-9]{48}$/;
 /** An instance id as the grant service takes it. */
 const INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-/** A person's gateway entity id, as the daemon's registry takes it (ENTITY_ID_PATTERN): their address is <id>@external. */
-const PERSON_ENTITY_ID = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
-
 export type GrantServiceOptions = {
   /** The grant endpoint. It must be https, except on loopback. */
   url: string;
@@ -820,6 +743,10 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       reply(res, 404, { error: "not_found", message: "The MCP endpoint is /mcp." });
       return;
     }
+    const controller = new AbortController();
+    const disconnect = () => { if (!res.writableFinished) controller.abort(); };
+    res.once("close", disconnect);
+    res.once("finish", () => res.off("close", disconnect));
     let access: McpAccess | undefined;
     let seat: string | undefined;
     let seats: readonly string[] | undefined;
@@ -895,11 +822,37 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       if (grants !== null) authSeen = true;
       if (grants !== null) {
         const token = bearer(req);
-        const grant = token ? grantFor(grants, token) : null;
-        if (!grant) {
+        const heldGrant = token ? grantFor(grants, token) : null;
+        if (!heldGrant) {
           refuse(res, unauthenticated(token ? NOT_VALID_HERE : NO_BEARER));
           return;
         }
+        let grant: McpGrant;
+        const lookup = new AbortController(), lookupSignal = AbortSignal.any([controller.signal, lookup.signal]);
+        const lookupTimer = setTimeout(() => lookup.abort(), resolverTimeout);
+        lookupTimer.unref?.();
+        try {
+          grant = await resolveGrantSeatIdentities(heldGrant, async (nodeId) => {
+            const response = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/api/whoami?${new URLSearchParams({ nodeId, compact: "1" })}`,
+              { signal: lookupSignal });
+            if (!response.ok) return null;
+            const value: unknown = await response.json();
+            if (!value || typeof value !== "object" || !("identity" in value) || !value.identity || typeof value.identity !== "object") return null;
+            const identity = value.identity;
+            if (!("nodeId" in identity) || identity.nodeId !== nodeId || !("sessionName" in identity)
+              || typeof identity.sessionName !== "string" || !identity.sessionName) return null;
+            // A removed/archived node may still have a saved name. It must not borrow that name's later holder.
+            const named = await fetch(`${opts.daemonUrl.replace(/\/+$/, "")}/api/whoami?${new URLSearchParams({ sessionName: identity.sessionName, compact: "1" })}`,
+              { signal: lookupSignal });
+            if (!named.ok) return null;
+            const current: unknown = await named.json();
+            return current && typeof current === "object" && "identity" in current && current.identity && typeof current.identity === "object"
+              && "nodeId" in current.identity && current.identity.nodeId === nodeId ? identity.sessionName : null;
+          }, message => console.error(`rig mcp serve --http: ${message}`));
+        } catch {
+          refuse(res, { status: 503, error: "seat_unavailable", message: "This grant's seat identity is unavailable.", log: "A pinned token-file seat could not be resolved" });
+          return;
+        } finally { clearTimeout(lookupTimer); }
         access = { principal: grant.name, owner: grant.owner === true, rigs: grant.rigs ?? [], roots: grant.roots ?? [], workspace: grant.workspace === true,
           ...(grant.person !== undefined ? { person: grant.person } : {}) };
         const profile = localCallerProfile(grant, (field, repair) => {
@@ -934,10 +887,6 @@ export async function startMcpHttpServer(opts: McpHttpOptions): Promise<{ url: s
       reply(res, 403, { jsonrpc: "2.0", error: { code: -32000, message: `Invalid Host header: ${req.headers.host}` }, id: null });
       return;
     }
-    const controller = new AbortController();
-    const disconnect = () => { if (!res.writableFinished) controller.abort(); };
-    res.once("close", disconnect);
-    res.once("finish", () => res.off("close", disconnect));
     const credential = createHash("sha256").update(bearer(req) ?? "local-owner").digest("hex");
     const keyFor = (id: string | number) => JSON.stringify([credential, id]);
     const cancel = cancelCall.safeParse(body);

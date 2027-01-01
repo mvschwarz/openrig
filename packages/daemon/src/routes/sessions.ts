@@ -515,7 +515,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
 
   if (!result.ok) {
     const status = result.code === "node_not_found" ? 404
-      : result.code === "already_bound" ? 409
+      : result.code === "already_bound" || result.code === "address_conflict" || result.code === "rename_committed_moves_pending" ? 409
       : result.code === "invalid_session_name" ? 400
       // #3253: a seat whose process limit can't be applied; only an unverified check may pass on retry.
       : result.code === "process_limits_unverified" ? 409
@@ -727,6 +727,7 @@ nodesRoutes.delete("/:logicalId", async (c) => {
       : result.code === "fallback_not_running" ? 409
       : result.code === "fallback_in_target" ? 409
       : result.code === "kill_failed" ? 409
+      : result.code === "seat_path_move_pending" ? 409
       : 500;
     return c.json(result, status);
   }
@@ -817,6 +818,7 @@ sessionAdminRoutes.post("/:sessionName/reconcile", terminalAuthGuard(), async (c
       case "node_not_found":
       case "rig_not_found":
         return c.json(outcome, 404);
+      case "rename_committed_moves_pending":
       case "node_mismatch":
         return c.json(outcome, 409);
       default:

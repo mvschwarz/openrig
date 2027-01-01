@@ -1,3 +1,4 @@
+import { seatStorageKey } from "./seat-storage-key.js";
 import { createHash, randomUUID } from "node:crypto";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "./resource-directory-name.js";
 import { isGitMetadataPath } from "./resource-file-path.js";
@@ -10,6 +11,7 @@ import { parseSkillFrontmatter, type SkillRejection } from "./skill-discovery.js
 import { MANAGED_BLOCK_APPEND_SEPARATOR, hasEditedManagedBlock, managedBlockText } from "./managed-blocks.js";
 import { createWindowsPrivateDirectory } from "./private-text-file.js";
 import { replaceWindowsFilePreservingMetadata } from "./windows-owned-text.js";
+import { appOfOwner } from "./studio-app-skills.js";
 
 // OPR.0.7.0.13 — where a team seat's skills live: storage OpenRig owns, outside the person's project and their own
 // skill folders, so a person's own agent opened in the project sees none of the team's skills.
@@ -33,6 +35,7 @@ import { replaceWindowsFilePreservingMetadata } from "./windows-owned-text.js";
 export const SEAT_SKILL_PLUGIN_NAME = "openrig";
 
 export interface SeatSkillKey {
+  storageKey?: string;
   rigId: string;
   logicalId: string;
   runtime: string;
@@ -52,7 +55,7 @@ export interface SeatSkillPaths {
 const segment = (value: string): string => value.replace(/[^A-Za-z0-9@._-]/g, "_");
 
 export function seatSkillPaths(key: SeatSkillKey, openrigHome: string = getOpenRigHome()): SeatSkillPaths {
-  const root = nodePath.join(nodePath.resolve(openrigHome), "state", "seats", segment(key.rigId), segment(key.logicalId), segment(key.runtime));
+  const root = nodePath.join(nodePath.resolve(openrigHome), "state", "seats", segment(key.rigId), segment(key.storageKey ?? key.logicalId), segment(key.runtime));
   const pluginDir = nodePath.join(root, "plugin");
   return {
     root,
@@ -243,11 +246,11 @@ export function seatPluginSkillsLossNote(pluginId: string, skippedFiles: number,
  * skills for it. Derived from the node record alone, so every launch and continuation path finds the same storage.
  */
 export function seatSkillPluginDir(
-  node: { rig_id: string; logical_id: string; runtime: string | null },
+  node: { rig_id: string; logical_id: string; runtime: string | null; seat_storage_key?: string | null },
   openrigHome?: string,
 ): string | undefined {
   if (node.runtime !== "claude-code") return undefined;
-  const paths = seatSkillPaths({ rigId: node.rig_id, logicalId: node.logical_id, runtime: node.runtime }, openrigHome);
+  const paths = seatSkillPaths({ rigId: node.rig_id, logicalId: node.logical_id, runtime: node.runtime, storageKey: node.seat_storage_key ?? undefined }, openrigHome);
   return fs.existsSync(paths.pluginManifestPath) ? paths.pluginDir : undefined;
 }
 
@@ -260,7 +263,7 @@ export function seatSkillPluginDirForNode(
   try {
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
-    return row ? seatSkillPluginDir(row) : undefined;
+    return row ? seatSkillPluginDir({ ...row, seat_storage_key: seatStorageKey(db, nodeId) }) : undefined;
   } catch {
     return undefined;
   }
@@ -288,6 +291,16 @@ function matchesRecordedFile(file: string, entry: { sha256: string; mode?: numbe
 /** Whether a recorded copy's source still has the bytes OpenRig wrote from it, so a restore can rebuild that copy. */
 const sourceHasRecordedBytes = (entry: { sha256: string; source: string }): boolean => {
   try { return sha256(fs.readFileSync(entry.source)) === entry.sha256; } catch { return false; }
+};
+
+/** Whether a recorded copy's source can now be run by someone the mode OpenRig recorded writing didn't let run it, or the
+ *  other way round (its execute bits changed): a script made executable since it was copied. Only for a file in a folder
+ *  OpenRig copied whole, whose copies keep their source's permissions; a file installed on its own is written without them,
+ *  so its recorded mode says nothing about its source's. Only the execute bits, which a copy keeps whatever the umask. An
+ *  older record without a mode can't tell, and Windows has no such bits. */
+const sourceRunBitsChanged = (entry: { source: string; mode?: number }): boolean => {
+  if (entry.mode === undefined || process.platform === "win32") return false;
+  try { return (fs.statSync(entry.source).mode & 0o111) !== (entry.mode & 0o111); } catch { return false; }
 };
 
 /**
@@ -332,7 +345,7 @@ export function seatSkillPathsForNode(
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
     if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
-    const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
+    const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime, storageKey: seatStorageKey(db, nodeId) });
     if (row.runtime === "omp-tui") return paths;
     // A Claude seat uses its storage once its plugin exists; a Codex seat once its catalog does.
     return fs.existsSync(row.runtime === "codex" ? paths.catalogPath : paths.pluginManifestPath) ? paths : undefined;
@@ -356,7 +369,7 @@ export function refusedSeatSkillsRootForNode(
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
     if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
-    const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
+    const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime, storageKey: seatStorageKey(db, nodeId) });
     if (row.runtime === "omp-tui") {
       const reason = seatSkillLocation(paths, "omp-tui").refuseMutation?.();
       return reason ? { skillsRoot: paths.skillsRoot, reason } : undefined;
@@ -416,8 +429,9 @@ export function listSeatSkillRoots(openrigHome: string = getOpenRigHome(), runti
 
 /**
  * For a fresh relaunch of a Claude seat with storage: which replayed skill entries to leave alone. A skill already in
- * the seat's storage is kept as it is (if it differs from its source, that is someone's edit, and it is named); only a
- * missing one is projected again from its saved source.
+ * the seat's storage is kept as it is; only a missing one is projected again from its saved source. A kept copy that
+ * differs from its source is named: as someone's edit when OpenRig's record of writing it says it changed, or as OpenRig's
+ * saved copy whose source has moved on when the record says it is still as written (judged by the record, not the source).
  */
 export function seatSkillsToKeep(
   entries: ReadonlyArray<{ category: string; effectiveId: string; absolutePath: string }>,
@@ -425,6 +439,7 @@ export function seatSkillsToKeep(
 ): { keep: Set<string>; warnings: string[] } {
   const keep = new Set<string>();
   const warnings: string[] = [];
+  let recorded: Record<string, { sha256: string; source: string; mode?: number }> | undefined;
   for (const entry of entries) {
     if (entry.category !== "skill") continue;
     const target = folderOf(paths.skillsRoot, entry.effectiveId);
@@ -437,11 +452,28 @@ export function seatSkillsToKeep(
     }
     if (!fs.existsSync(target)) continue;
     if (seatSkillDiffers(entry.absolutePath, target)) {
-      warnings.push(`Restore: kept ${target}: it differs from its source ${entry.absolutePath} (an edit is never overwritten)`);
+      recorded ??= Object.fromEntries(recordedSeatSkillFiles(paths));
+      warnings.push(keptSeatSkillCopyNote(paths, target, entry.absolutePath, recorded));
     }
     keep.add(entry.effectiveId);
   }
   return { keep, warnings };
+}
+
+/** The restore note for a seat skill copy kept although it differs from its source: someone's edit, or OpenRig's saved
+ *  copy of a source that has moved on, by OpenRig's record of writing it (`seatSkillCopyNotOurs`). `target` is the copy's
+ *  folder, or a single file. */
+function keptSeatSkillCopyNote(paths: SeatSkillPaths, target: string, source: string,
+  recorded: Readonly<Record<string, { sha256: string; mode?: number }>>): string {
+  let why: string | undefined;
+  try {
+    why = fs.statSync(target).isDirectory() ? seatSkillCopyNotOurs(paths, nodePath.resolve(target), recorded)
+      : !recorded[nodePath.resolve(target)] ? `${target} is not a file OpenRig wrote`
+        : !matchesRecordedFile(target, recorded[nodePath.resolve(target)]!) ? `${target} was edited` : undefined;
+  } catch { why = `${target} can't be read`; }
+  return why
+    ? `Restore: kept ${target}: ${why}, so it differs from its source ${source} (an edit is never overwritten)`
+    : `Restore: kept OpenRig's saved copy ${target}: it is as OpenRig wrote it, and its source ${source} has changed since (a saved skill stays saved: on_restore keep_saved)`;
 }
 
 /**
@@ -505,7 +537,7 @@ export function seatSkillReplay(input: {
       skipFiles.add(file.absolutePath);
       let differs = true;
       try { differs = !fs.readFileSync(target).equals(fs.readFileSync(file.absolutePath)); } catch {}
-      if (differs) warnings.push(`Restore: kept ${target}: it differs from its source ${file.absolutePath} (an edit is never overwritten)`);
+      if (differs) warnings.push(keptSeatSkillCopyNote(paths, target, file.absolutePath, Object.fromEntries(recordedSeatSkillFiles(paths))));
     } else if (blocked(target)) {
       skipFiles.add(file.absolutePath);
       warnings.push(`Restore: ${target} not installed again: its recorded source is gone or has changed`);
@@ -521,20 +553,47 @@ interface ProjectionRecord {
   /** Skills whose resource says `on_restore: follow_source`, by id (their folder under the skills root): the source
    *  folder each was copied from. A restore brings these up to their source, and removes one no longer selected. */
   following?: Record<string, { source: string }>;
+  /** Skill folders OpenRig copied whole from a source folder (every file but git's own), by folder: that source folder. A
+   *  file the source gains later makes such a copy behind; a single file OpenRig installed isn't listed here. */
+  whole?: Record<string, string>;
+  /** Skill folders a file was recorded in one at a time since their last complete copy (a single SKILL.md installed there,
+   *  or a folder copy that didn't finish), by folder. Such a folder isn't counted as copied whole, even when a launch
+   *  manifest lists it; its next complete copy drops it from here. */
+  partial?: Record<string, true>;
 }
 
-const readProjections = (path: string): ProjectionRecord => {
+/** The seat's projection record, and why it can't be used when it can't (missing, unreadable, or not a projection record).
+ *  Every writer and reader but the comparison (`seatSkillsHeld`) takes such a record as empty, as before. */
+const readProjectionRecord = (path: string): { record: ProjectionRecord; problem?: string } => {
+  let text: string;
+  try { text = fs.readFileSync(path, "utf8"); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return { record: { files: {} }, problem: code === "ENOENT" ? `${path} is missing` : `${path} can't be read (${code ?? (error as Error).message})` };
+  }
   try {
-    const value = JSON.parse(fs.readFileSync(path, "utf8")) as ProjectionRecord;
-    return value && typeof value.files === "object" && value.files ? value : { files: {} };
-  } catch { return { files: {} }; }
+    const value = JSON.parse(text) as ProjectionRecord;
+    return value && typeof value.files === "object" && value.files ? { record: value } : { record: { files: {} }, problem: `${path} isn't a projection record` };
+  } catch (error) { return { record: { files: {} }, problem: `${path} can't be parsed (${(error as Error).message})` }; }
 };
+const readProjections = (path: string): ProjectionRecord => readProjectionRecord(path).record;
 
 /** Persist ownership and following-policy metadata within the seat storage boundary. */
 function writeProjections(root: string, record: ProjectionRecord): void {
   writeInsideSeatStorage(root, nodePath.join(root, "skill-projections.json"),
     `${JSON.stringify({ schema: "openrig.seat-skill-projections/v1", files: record.files, ...(record.generated ? { generated: record.generated } : {}),
-      ...(record.following && Object.keys(record.following).length > 0 ? { following: record.following } : {}) }, null, 2)}\n`);
+      ...(record.following && Object.keys(record.following).length > 0 ? { following: record.following } : {}),
+      ...(record.whole && Object.keys(record.whole).length > 0 ? { whole: record.whole } : {}),
+      ...(record.partial && Object.keys(record.partial).length > 0 ? { partial: record.partial } : {}) }, null, 2)}\n`);
+}
+
+/** Record that OpenRig copied the skill folder `folder` whole from `source` (an adapter's folder copy), so a file the source
+ *  gains later reads as the copy being behind it. */
+export function recordSeatSkillFolderCopied(skillsRoot: string, folder: string, source: string): void {
+  const root = seatRootOfSkills(skillsRoot);
+  const record = readProjections(nodePath.join(root, "skill-projections.json"));
+  const partial = { ...(record.partial ?? {}) };
+  delete partial[nodePath.resolve(folder)];
+  writeProjections(root, { ...record, whole: { ...(record.whole ?? {}), [nodePath.resolve(folder)]: nodePath.resolve(source) }, partial });
 }
 
 /** Record a skill file the Claude adapter wrote (or found already identical) in a seat's storage, so cleanup can tell
@@ -547,6 +606,15 @@ export function recordSeatSkillWrite(skillsRoot: string, dest: string, source: s
   let mode: number | undefined;
   try { mode = fs.statSync(dest).mode & 0o777; } catch {}
   record.files[nodePath.resolve(dest)] = { sha256: sha256(Buffer.from(bytes)), source: nodePath.resolve(source), ...(mode === undefined ? {} : { mode }) };
+  // A file recorded one at a time ends a whole-copy mark on its skill folder: a single SKILL.md installed there now, or a
+  // folder copy that didn't finish. A complete folder copy marks the folder again afterwards (recordSeatSkillFolderCopied).
+  // The mark is kept as `partial` too, so a launch manifest that lists the folder doesn't count it whole again.
+  const relative = nodePath.relative(nodePath.resolve(skillsRoot), nodePath.resolve(dest));
+  if (!relative.startsWith("..") && !nodePath.isAbsolute(relative) && relative.includes(nodePath.sep)) {
+    const folder = nodePath.resolve(skillsRoot, relative.split(nodePath.sep)[0]!);
+    if (record.whole) delete record.whole[folder];
+    record.partial = { ...(record.partial ?? {}), [folder]: true };
+  }
   writeProjections(root, record);
 }
 
@@ -689,6 +757,16 @@ export interface SeatSkillSelection {
   packaged?: ReadonlyArray<PackagedSeatSkill>;
   /** What resolving today's selection said about its skills (a packaged skill it had to leave out, for one). */
   warnings?: ReadonlyArray<string>;
+  /** Every agent-spec skill the seat's profile selects today with its source, whatever its restore policy, for
+   *  `rig skill loadout --seat <seat> --apply` (discussion #5420). A restore doesn't read it. */
+  declared?: ReadonlyArray<{ id: string; source: string }>;
+  /** Today's managed skill loadout for the seat (catalog and plugin skills), as a launch resolves it, for the same apply. */
+  loadout?: SkillLoadout;
+  /** The skill files the seat's startup installs today (a startup file read as a skill), each by the folder it goes to and
+   *  its source file, for `seatSkillStates`. A startup file whose content decides whether it's a skill, and that couldn't be
+   *  read, is listed with `unread`: `skill` when its name alone makes it one (a SKILL.md), `maybe` when only its content
+   *  could. A restore doesn't read it. */
+  startupSkills?: ReadonlyArray<{ id: string; source: string; unread?: "skill" | "maybe" }>;
 }
 
 /** One of OpenRig's own packaged skills in a seat's loadout today. */
@@ -873,6 +951,73 @@ function filesBelow(dir: string): string[] {
   return out.sort();
 }
 
+/**
+ * Why the seat's copy of a skill in `dir` isn't OpenRig's as it wrote it, judged by OpenRig's record of writing it
+ * (`files`: each file's recorded bytes and, when recorded, mode), or undefined when every file present there is recorded
+ * and still as recorded. A copy whose source has changed since is still OpenRig's while this holds: the source isn't the
+ * judge. The one rule a restore that follows a source, a fresh relaunch's replay and `rig down` use for a skill copy.
+ */
+function seatSkillCopyNotOurs(paths: Pick<SeatSkillPaths, "root">, dir: string,
+  files: Readonly<Record<string, { sha256: string; mode?: number }>>): string | undefined {
+  if (!insideSeatStorageFolder(paths.root, dir)) return "it is not inside this seat's storage (a link on the way)";
+  for (const file of Object.keys(files).filter((file) => file.startsWith(dir + nodePath.sep))) {
+    if (!lexists(file)) continue;
+    if (!insideSeatStorage(paths.root, file)) return `${file} is not inside this seat's storage (a link on the way)`;
+    try { if (!matchesRecordedFile(file, files[file]!)) return `${file} was edited`; } catch { return `${file} can't be read`; }
+  }
+  try {
+    for (const rel of filesBelow(dir)) if (!files[nodePath.join(dir, rel)]) return `${nodePath.join(dir, rel)} is not a file OpenRig wrote`;
+  } catch { return `${dir} can't be read`; }
+  return undefined;
+}
+
+/** Remove the files OpenRig recorded writing below `dir` (already checked as still as written) and their records in
+ *  `record` (the caller's working copy, which it writes back), then the folders left empty, inside the seat's storage
+ *  only. The one removal a restore's follow step and an apply both use. */
+function clearRecordedSeatSkillFolder(paths: Pick<SeatSkillPaths, "root">, dir: string,
+  record: { files: ProjectionRecord["files"]; whole: NonNullable<ProjectionRecord["whole"]>; partial: NonNullable<ProjectionRecord["partial"]> }): void {
+  for (const file of Object.keys(record.files).filter((file) => file.startsWith(dir + nodePath.sep))) {
+    if (lexists(file)) removeInsideSeatStorage(paths.root, file);
+    delete record.files[file];
+  }
+  delete record.whole[nodePath.resolve(dir)];
+  delete record.partial[nodePath.resolve(dir)];
+  removeEmptyFolders(paths.root, dir);
+}
+
+/**
+ * Discussion #5420: remove OpenRig's own copies of skills a seat's spec no longer declares (`rig skill loadout --seat <seat>
+ * --apply`), each only while every file there is one OpenRig recorded writing and still as it wrote it, judged again here
+ * (`seatSkillCopyNotOurs`); any other copy is kept and named. `ids` are folder names under the seat's skills, from
+ * `seatSkillStates`, which leaves out the managed loadout's own copies. Only an explicit apply calls this; a fresh launch
+ * keeps these copies. Two existing removals are separate and unchanged: the managed loadout's reconcile removes OpenRig's
+ * unchanged copy of a loadout skill no longer selected, and a restore of a skill set to `on_restore: follow_source`
+ * (`followSeatSkills`) removes OpenRig's unchanged copy of one no longer selected.
+ */
+export function removeSeatSkillCopies(paths: SeatSkillPaths, ids: readonly string[]): { removed: string[]; kept: Array<{ id: string; why: string }> } {
+  const out: { removed: string[]; kept: Array<{ id: string; why: string }> } = { removed: [], kept: [] };
+  if (ids.length === 0) return out;
+  const record = readProjections(paths.projectionsPath);
+  const working = { files: { ...record.files }, whole: { ...(record.whole ?? {}) }, partial: { ...(record.partial ?? {}) } };
+  try {
+    for (const id of ids) {
+      const dir = nodePath.resolve(paths.skillsRoot, id);
+      const why = seatSkillCopyNotOurs(paths, dir, working.files);
+      if (why) { out.kept.push({ id, why }); continue; }
+      if (!Object.keys(working.files).some((file) => file.startsWith(dir + nodePath.sep))) {
+        out.kept.push({ id, why: `${dir} holds no file OpenRig recorded writing` });
+        continue;
+      }
+      clearRecordedSeatSkillFolder(paths, dir, working);
+      out.removed.push(id);
+    }
+  } finally {
+    // A partial removal stays recorded, so a later apply can finish it.
+    writeProjections(paths.root, { ...record, ...working });
+  }
+  return out;
+}
+
 /** Remove the empty folders below `dir`, and `dir` itself if it ends up empty, inside the seat's storage only. */
 function removeEmptyFolders(root: string, dir: string): void {
   let entries: fs.Dirent[];
@@ -885,6 +1030,11 @@ function removeEmptyFolders(root: string, dir: string): void {
 function folderOf(skillsRoot: string, id: string): string | null {
   try { return nodePath.resolve(resourceDirectoryPath(skillsRoot, id)); }
   catch { return null; }
+}
+
+/** Why a seat skill's folder name can't be resolved under `skillsRoot` (resourceDirectoryPath's own reason), or undefined. */
+function folderProblem(skillsRoot: string, id: string): string | undefined {
+  try { resourceDirectoryPath(skillsRoot, id); return undefined; } catch (error) { return (error as Error).message; }
 }
 
 /** Transfer overlapping loadout ownership before following can replace or remove those files.
@@ -918,8 +1068,14 @@ function adoptFollowingLoadoutFiles(paths: SeatSkillPaths, ids: string[], record
  * is still what OpenRig wrote (or was removed by `rig down` for being so): an edited, unrecorded or linked copy is kept
  * and named. A source that can't be read leaves the saved copy to the usual rehydration. A skill still selected but no
  * longer following just stops following; its copy stays. Skills that keep their saved copy are not touched here.
+ *
+ * `declaredOnly` (`rig skill loadout --seat <seat> --apply`, discussion #5420): `today.following` is every skill the spec
+ * declares today; each is brought up to its source by the same rule, but none is recorded as following its source (its
+ * restore policy stays as its resource says), and nothing no longer listed is removed.
  */
-export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelection): SeatSkillFollow {
+export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelection, opts: { declaredOnly?: boolean } = {}): SeatSkillFollow {
+  const step = opts.declaredOnly ? "Apply" : "Restore";
+  const follows = opts.declaredOnly ? "it is declared today" : "it follows its source (on_restore: follow_source)";
   const out: SeatSkillFollow = { refreshed: [], added: [], removed: [], warnings: [] };
   out.warnings.push(...(today.warnings ?? []).map((warning) => `Restore: ${warning}`));
   try { out.warnings.push(...followPackagedSeatSkills(paths, today.packaged ?? [])); }
@@ -929,30 +1085,15 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
   record = adoptFollowingLoadoutFiles(paths, [...Object.keys(record.following ?? {}), ...today.following.map(({ id }) => id)], record);
   const files = { ...record.files };
   const following = { ...(record.following ?? {}) };
+  const whole = { ...(record.whole ?? {}) };
+  const partial = { ...(record.partial ?? {}) };
   const recordedBelow = (dir: string) => Object.keys(files).filter((file) => file.startsWith(dir + nodePath.sep));
   /** Why the copy cannot be replaced, or undefined when every present file is unchanged and owned. */
-  const notOurs = (dir: string): string | undefined => {
-    if (!insideSeatStorageFolder(paths.root, dir)) return "it is not inside this seat's storage (a link on the way)";
-    for (const file of recordedBelow(dir)) {
-      if (!lexists(file)) continue;
-      if (!insideSeatStorage(paths.root, file)) return `${file} is not inside this seat's storage (a link on the way)`;
-      try { if (!matchesRecordedFile(file, files[file]!)) return `${file} was edited`; } catch { return `${file} can't be read`; }
-    }
-    try {
-      for (const rel of filesBelow(dir)) if (!files[nodePath.join(dir, rel)]) return `${nodePath.join(dir, rel)} is not a file OpenRig wrote`;
-    } catch { return `${dir} can't be read`; }
-    return undefined;
-  };
+  const notOurs = (dir: string): string | undefined => seatSkillCopyNotOurs(paths, dir, files);
   const kept = (dir: string, why: string) =>
-    out.warnings.push(`Restore: kept ${dir}: ${why}; it follows its source (on_restore: follow_source), but an edit is never overwritten`);
+    out.warnings.push(`${step}: kept ${dir}: ${why}; ${follows}, but an edit is never overwritten`);
   /** Remove the already-verified files below `dir` and their ownership records. */
-  const clear = (dir: string) => {
-    for (const file of recordedBelow(dir)) {
-      if (lexists(file)) removeInsideSeatStorage(paths.root, file);
-      delete files[file];
-    }
-    removeEmptyFolders(paths.root, dir);
-  };
+  const clear = (dir: string) => clearRecordedSeatSkillFolder(paths, dir, { files, whole, partial });
 
   try {
     for (const { id, source } of today.following) {
@@ -961,8 +1102,8 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
       if (!dir) {
         // The target can't be resolved (a regular file in its place, or two spellings of its name): keep the copy and
         // the following record, and leave the other skills to follow.
-        out.warnings.push(`Restore: kept ${id}: its skill folder can't be resolved in ${paths.skillsRoot}; it follows its source (on_restore: follow_source), but nothing was written`);
-        following[id] = { source: sourceDir };
+        out.warnings.push(`${step}: kept ${id}: its skill folder can't be resolved in ${paths.skillsRoot}; ${follows}, but nothing was written`);
+        if (!opts.declaredOnly) following[id] = { source: sourceDir };
         continue;
       }
       let tree: Array<{ rel: string; bytes: Buffer; mode: number }>;
@@ -974,34 +1115,42 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
           return { rel, bytes: fs.readFileSync(file), mode: fs.statSync(file).mode & 0o777 };
         });
       } catch {
-        out.warnings.push(`Restore: ${id} follows its source, but ${sourceDir} can't be read as a skill; its saved copy is kept`);
-        following[id] = { source: sourceDir };
+        let singleFile = false;
+        try { singleFile = fs.statSync(sourceDir).isFile(); } catch { /* not there, or unreadable */ }
+        out.warnings.push(`${step}: ${id} ${opts.declaredOnly ? "is declared today" : "follows its source"}, but ${singleFile
+          ? `its source ${sourceDir} is a single file, and this step brings up only skill folders` : `${sourceDir} can't be read as a skill`}; its saved copy is kept`);
+        if (!opts.declaredOnly) following[id] = { source: sourceDir };
         continue;
       }
       const why = notOurs(dir);
       if (why) { kept(dir, why); continue; }
       const before = recordedBelow(dir);
-      following[id] = { source: sourceDir };
+      if (!opts.declaredOnly) following[id] = { source: sourceDir };
       const same = before.length === tree.length
         && tree.every(({ rel, bytes, mode }) => {
           const file = nodePath.join(dir, rel);
           return files[file]?.sha256 === sha256(bytes)
             && files[file]?.source === nodePath.join(sourceDir, rel)
             && (files[file]?.mode === undefined || files[file]?.mode === mode)
-            && (!lexists(file) || (fs.statSync(file).mode & 0o777) === mode);
+            // A restore's rehydration puts back what rig down removed; an apply has none, so it writes a missing file.
+            && (lexists(file) ? (fs.statSync(file).mode & 0o777) === mode : !opts.declaredOnly);
         });
-      if (same) continue; // the saved copy is today's; the usual rehydration puts back whatever rig down removed
+      if (same) { whole[nodePath.resolve(dir)] = sourceDir; delete partial[nodePath.resolve(dir)]; continue; } // the saved copy is today's
       clear(dir);
       for (const { rel, bytes, mode } of tree) {
         const file = nodePath.join(dir, rel);
         writeInsideSeatStorage(paths.root, file, bytes, mode);
         files[file] = { sha256: sha256(bytes), source: nodePath.join(sourceDir, rel), mode };
       }
+      whole[nodePath.resolve(dir)] = sourceDir;
+      delete partial[nodePath.resolve(dir)];
       (before.length > 0 ? out.refreshed : out.added).push(id);
     }
 
     const followingToday = new Set(today.following.map((skill) => skill.id));
-    for (const id of Object.keys(following).sort()) {
+    // An apply of the declared skills removes nothing here: a skill no longer declared is noLongerDeclaredRemoval's
+    // (seat-skill-apply.ts), and a fresh launch keeps its copy.
+    for (const id of opts.declaredOnly ? [] : Object.keys(following).sort()) {
       if (followingToday.has(id)) continue;
       if (today.selected.has(id)) { delete following[id]; continue; } // selected, now keeping its saved copy
       const dir = folderOf(paths.skillsRoot, id);
@@ -1016,7 +1165,7 @@ export function followSeatSkills(paths: SeatSkillPaths, today: SeatSkillSelectio
 
   } finally {
     // A partial refresh must remain owned so a later restore can finish it.
-    try { writeProjections(paths.root, { ...record, files, following }); }
+    try { writeProjections(paths.root, { ...record, files, following, whole, partial }); }
     catch (error) { out.warnings.push(`Restore: could not record skill ownership in ${paths.root}: ${(error as Error).message}`); }
   }
   return out;
@@ -1049,6 +1198,338 @@ function recordedSeatSkillFiles(paths: Pick<SeatSkillPaths, "root" | "skillsRoot
   return out;
 }
 
+/** The seat's skill folders (by name under its skills root) holding a copy OpenRig wrote that is still as it wrote it
+ *  while its source has moved on (a file OpenRig copied now reads otherwise there, or, in a folder it copied whole, became
+ *  runnable or not, or the source has a file OpenRig didn't copy): saved copies a restore keeps (on_restore keep_saved), which
+ *  `rig skill loadout --seat <seat> --apply` can bring up to today's. An edited or unrecorded copy isn't listed. Reads only,
+ *  each folder once. */
+export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
+  const recorded = recordedSeatSkillFiles(paths);
+  const files = Object.fromEntries(recorded);
+  const folders = new Map<string, Array<{ file: string; rel: string; entry: { sha256: string; source: string; mode?: number } }>>();
+  for (const [file, entry] of recorded) {
+    const parts = seatSkillFileParts(paths.skillsRoot, file);
+    if (!parts) continue;
+    folders.set(parts.folder, [...(folders.get(parts.folder) ?? []), { file, rel: parts.rel, entry }]);
+  }
+  const copiedWhole = wholeSkillFolders(paths);
+  const behind: string[] = [];
+  for (const [folder, held] of folders) {
+    try {
+      const asWritten = held.filter(({ file, entry }) => lexists(file) && matchesRecordedFile(file, entry));
+      if (asWritten.length === 0) continue;
+      const whole = copiedWhole.get(nodePath.resolve(paths.skillsRoot, folder));
+      const moved = asWritten.some(({ entry }) => !sourceHasRecordedBytes(entry) || (whole !== undefined && sourceRunBitsChanged(entry)))
+        || sourceGainedFile(whole, held);
+      // The ownership check reads the whole copy, so it runs once per folder, and only for one whose source moved.
+      if (moved && !seatSkillCopyNotOurs(paths, nodePath.join(paths.skillsRoot, folder), files)) behind.push(folder);
+    } catch { /* unreadable: not listed */ }
+  }
+  return behind.sort();
+}
+
+/** A file below a seat's skills root as its skill folder and its path inside that folder, `/`-separated on every platform as
+ *  `filesBelow` reads a source, so the two compare; null when it isn't inside a folder there. `path` is this platform's own
+ *  unless a caller passes another (a test, Windows path rules). */
+export function seatSkillFileParts(skillsRoot: string, file: string,
+  path: Pick<typeof nodePath, "relative" | "isAbsolute" | "sep"> = nodePath): { folder: string; rel: string } | null {
+  const relative = path.relative(skillsRoot, file);
+  if (relative.startsWith("..") || path.isAbsolute(relative) || !relative.includes(path.sep)) return null;
+  const [folder, ...rest] = relative.split(path.sep);
+  return { folder: folder!, rel: rest.join("/") };
+}
+
+/** Skill folders OpenRig copied whole, with the source folder each came from: those its record marks (an adapter's folder
+ *  copy, a restore's follow step, an apply) and those its launch manifest lists. A single file installed as a skill isn't
+ *  among them, nor is a folder recorded before copies were marked. */
+function wholeSkillFolders(paths: Pick<SeatSkillPaths, "manifestPath" | "projectionsPath">): Map<string, string> {
+  const record = readProjections(paths.projectionsPath);
+  const out = new Map<string, string>(Object.entries(record.whole ?? {})
+    .filter((entry): entry is [string, string] => typeof entry[1] === "string").map(([folder, source]) => [nodePath.resolve(folder), nodePath.resolve(source)]));
+  // A folder a file was recorded in one at a time since its last complete copy isn't whole, whatever the manifest lists.
+  const partial = new Set(Object.keys(record.partial ?? {}).map((folder) => nodePath.resolve(folder)));
+  try {
+    const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, "utf8")) as { skills?: unknown };
+    for (const skill of Array.isArray(manifest.skills) ? manifest.skills as Array<Record<string, unknown>> : []) {
+      if (typeof skill["target"] !== "string" || typeof skill["sourceDir"] !== "string") continue;
+      const folder = nodePath.resolve(skill["target"]);
+      if (!partial.has(folder)) out.set(folder, nodePath.resolve(skill["sourceDir"]));
+    }
+  } catch { /* no manifest */ }
+  return out;
+}
+
+/** Whether a skill folder OpenRig copied whole from `source` misses a file the source has now (git's own aside). */
+function sourceGainedFile(source: string | undefined, held: ReadonlyArray<{ rel: string }>): boolean {
+  if (!source) return false;
+  const copied = new Set(held.map(({ rel }) => rel));
+  return filesBelow(source).some((rel) => !isGitMetadataPath(rel) && !copied.has(rel));
+}
+
+/** What the seat holds of `folders` (skill folders behind their source): a digest of OpenRig's recorded copies in them, bytes
+ *  and recorded modes, which changes when the seat takes today's copy of one. Keys the notice's skills line (seat-freshness). */
+export function seatSkillsHeldDigest(paths: SeatSkillPaths, folders: readonly string[]): string {
+  const wanted = new Set(folders);
+  const held = [...recordedSeatSkillFiles(paths)].flatMap(([file, entry]) => {
+    const relative = nodePath.relative(paths.skillsRoot, file);
+    return !relative.startsWith("..") && !nodePath.isAbsolute(relative) && wanted.has(relative.split(nodePath.sep)[0]!)
+      ? [`${relative}\0${entry.sha256}\0${entry.mode ?? ""}`] : [];
+  });
+  return sha256(Buffer.from(held.sort().join("\n")));
+}
+
+/** What the seat's storage holds for one skill folder, by OpenRig's record of writing it, never by a file being there. */
+export type SeatSkillHeld =
+  | { state: "absent" | "current" | "behind_source" }
+  | { state: "edited" | "not_openrigs" | "unreadable" | "unknown"; detail: string };
+
+/** Why OpenRig's records of writing a seat's skills can't all be used: its projection record (every file outside the managed
+ *  loadout) missing or unreadable, or its loadout record there but unreadable. A seat with no loadout record has none to lose. */
+function seatSkillRecordProblems(paths: Pick<SeatSkillPaths, "manifestPath" | "projectionsPath">): string[] {
+  const problems = [readProjectionRecord(paths.projectionsPath).problem];
+  const stored = readStoredSeatSelection(paths);
+  if (stored.state === "unreadable") problems.push(stored.error);
+  return problems.filter((problem): problem is string => problem !== undefined);
+}
+
+/**
+ * A reader of what the seat's storage holds for a skill folder: nothing (`absent`); OpenRig's copy, still as it wrote it, of a
+ * source that hasn't changed (`current`) or has changed since (`behind_source`, as `seatSkillsBehindSource` finds it); or a
+ * copy that isn't as OpenRig wrote it (`edited`; `not_openrigs`, never recorded as OpenRig's or reached through a link;
+ * `unreadable`), with why (`seatSkillCopyNotOurs`, the rule a restore, a relaunch and `rig down` use). When a record that
+ * could list the copy's files can't be used (`seatSkillRecordProblems`), a copy no usable record lists is `unknown`, never
+ * not OpenRig's: what the managed loadout's own record shows is kept. Reads only.
+ */
+export function seatSkillsHeld(paths: SeatSkillPaths): (folder: string) => SeatSkillHeld {
+  const files = Object.fromEntries(recordedSeatSkillFiles(paths));
+  const behind = new Set(seatSkillsBehindSource(paths).map((name) => nodePath.resolve(paths.skillsRoot, name)));
+  const problems = seatSkillRecordProblems(paths);
+  const unknown = (dir: string): SeatSkillHeld => ({ state: "unknown",
+    detail: `whether ${dir} is OpenRig's copy can't be told: a record of the files OpenRig wrote there can't be used (${problems.join("; ")})` });
+  return (folder) => {
+    const dir = nodePath.resolve(folder);
+    if (!lexists(dir)) return { state: "absent" };
+    const why = seatSkillCopyNotOurs(paths, dir, files);
+    if (why) {
+      if (problems.length > 0 && why.endsWith(" is not a file OpenRig wrote")) return unknown(dir);
+      return { state: why.endsWith(" was edited") ? "edited" : why.endsWith(" can't be read") ? "unreadable" : "not_openrigs", detail: why };
+    }
+    if (!Object.keys(files).some((file) => file.startsWith(dir + nodePath.sep))) {
+      return problems.length > 0 ? unknown(dir) : { state: "not_openrigs", detail: `${dir} holds no file OpenRig recorded writing` };
+    }
+    return { state: behind.has(dir) ? "behind_source" : "current" };
+  };
+}
+
+/** A seat's stored selection, as its loadout record (skill-loadout.json) holds it: the seat's own topology owners and the
+ *  skills they select, each app's owner apart (`app:<id>`, reconciled from the app, never folded into the seat's own), the
+ *  project selection, and the recorded skills. `none` when the seat has no record; `unreadable`, with why, when it exists but
+ *  can't be read, parsed or taken as a selection. An apply's reconcile and the comparison both read it here. */
+export type StoredSeatSelection =
+  | { state: "none" }
+  | { state: "unreadable"; error: string }
+  | { state: "read"; selections: Record<string, string[]>; owners: string[]; appOwners: string[]; selected: string[]; project: string[];
+    skills: Array<Record<string, unknown>> };
+
+export function readStoredSeatSelection(paths: Pick<SeatSkillPaths, "manifestPath">): StoredSeatSelection {
+  let raw: string;
+  try { raw = fs.readFileSync(paths.manifestPath, "utf8"); } catch (err) {
+    // No record at all: the seat has no stored selection, which is its own outcome. Any other read failure is not.
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { state: "none" } : { state: "unreadable", error: `${paths.manifestPath}: ${(err as Error).message}` };
+  }
+  let manifest: { topologySelections?: unknown; projectSelection?: unknown; skills?: unknown };
+  try {
+    manifest = JSON.parse(raw);
+    const ids = (value: unknown) => Array.isArray(value) && value.every((id) => typeof id === "string");
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)
+      || (manifest.topologySelections !== undefined && (!manifest.topologySelections || typeof manifest.topologySelections !== "object"
+        || Array.isArray(manifest.topologySelections) || !Object.values(manifest.topologySelections).every(ids)))
+      || (manifest.projectSelection !== undefined && !ids(manifest.projectSelection))
+      || (manifest.skills !== undefined && !Array.isArray(manifest.skills))) throw new Error("not a selection record");
+  } catch (err) {
+    return { state: "unreadable", error: `${paths.manifestPath}: ${(err as Error).message}` };
+  }
+  const selections = (manifest.topologySelections ?? {}) as Record<string, string[]>;
+  const owners = Object.keys(selections).filter((owner) => !appOfOwner(owner));
+  return { state: "read", selections, owners, appOwners: Object.keys(selections).filter((owner) => !!appOfOwner(owner)),
+    selected: [...new Set(owners.flatMap((owner) => selections[owner]!))], project: (manifest.projectSelection ?? []) as string[],
+    skills: (manifest.skills ?? []) as Array<Record<string, unknown>> };
+}
+
+/** One of a seat's skills, its states kept apart (discussion #5420): what today's spec declares, whether that resolves to a
+ *  source, and what the seat's storage holds (`projected`). What the running agent loaded isn't here: no file says so. */
+export interface SeatSkillStateRow {
+  id: string;
+  /** The skill's folder in the seat's storage, where it is or would go; null when its name can't be a folder there. */
+  folder: string | null;
+  declared: "declared" | "not_declared" | "unknown";
+  /** What declares it today: its agent spec's skills, its managed loadout (catalog and plugin skills), or a startup file. */
+  declaredBy?: "agent_spec" | "loadout" | "startup_file";
+  resolved: "resolved" | "unresolved" | "not_declared" | "unknown";
+  source?: string;
+  projected: SeatSkillHeld["state"];
+  /** Why, for a state that needs saying. */
+  notes: string[];
+}
+
+export interface SeatSkillStates {
+  /** Whether today's spec could be read. When it couldn't, every declared and resolved state is unknown. */
+  spec: { read: true } | { read: false; reason: string };
+  skills: SeatSkillStateRow[];
+  /** Discussion #5420, ask 1: declared today, and nothing of it is in the seat's storage. */
+  declaredNotProjected: string[];
+  /** Skill folders today's spec no longer declares, outside the seat's managed loadout (whose own reconcile removes an
+   *  unchanged copy an apply no longer selects, as it always has): OpenRig's own copies, still as it wrote them, which an
+   *  apply removes (`noLongerDeclaredRemoval`, seat-skill-apply.ts), and the copies it keeps, each with why. Empty when
+   *  the spec couldn't be read. */
+  noLongerDeclared: { openrigs: string[]; kept: Array<{ id: string; why: string }> };
+  /** Whether OpenRig's projection record (skill-projections.json: every file it wrote here outside the managed loadout, whose
+   *  own record is skill-loadout.json) could be read. When it couldn't, a copy no usable record lists reads projected unknown. */
+  projections: { read: true } | { read: false; reason: string };
+  /** The seat's stored selection (`readStoredSeatSelection`: the skills its own topology and project selections name, an
+   *  app's apart) compared with today's declarations: `notDeclared`, each skill it selects that today's spec doesn't declare,
+   *  with a folder in the storage or not (empty when the spec couldn't be read). `none` when the seat has no loadout record and
+   *  `unreadable` when it can't be read: neither is an empty selection. */
+  storedSelection: { state: "read"; selected: string[]; notDeclared: string[] } | { state: "none" | "unreadable"; reason: string };
+}
+
+/**
+ * Discussion #5420: each of a seat's skills in its own states: declared by today's spec (`today`, the seat resolution a launch
+ * and a restore use, `seatSkillSelection`), resolved to a source, and projected into the seat's storage as OpenRig's record
+ * judges it. A skill only in the storage is listed as not declared, unless today's spec may still declare it although its
+ * resolution couldn't say so (an automatic startup file that couldn't be read, or a spelling of a declared skill whose folder
+ * name can't be resolved): that one is declared unknown, and never no longer declared. With `unavailable` (the spec couldn't
+ * be read), only what the storage holds is listed, as declared unknown. The seat's stored selection is compared too: a skill
+ * it still selects that today's spec doesn't declare is listed, with no folder in the storage as well. Reads only.
+ */
+export function seatSkillStates(paths: SeatSkillPaths, today: SeatSkillSelection | { unavailable: string }): SeatSkillStates {
+  const held = seatSkillsHeld(paths);
+  const projectionProblem = readProjectionRecord(paths.projectionsPath).problem;
+  const stored = readStoredSeatSelection(paths);
+  // The seat's own stored selection, and the folders an app's owner alone selects (an app's skills follow the app, not the spec).
+  const storedOwn = stored.state === "read" ? [...new Set([...stored.selected, ...stored.project])].sort() : [];
+  const appFolders = new Map<string, string>();
+  if (stored.state === "read") {
+    for (const owner of stored.appOwners) {
+      for (const id of stored.selections[owner]!) {
+        const folder = storedOwn.includes(id) ? null : folderOf(paths.skillsRoot, id);
+        if (folder) appFolders.set(folder, owner);
+      }
+    }
+  }
+  const rows = new Map<string, SeatSkillStateRow>();
+  const keyOf = (row: Pick<SeatSkillStateRow, "id" | "folder">) => row.folder ?? `\0${row.id}`;
+  const heldBy = (folder: string | null): Pick<SeatSkillStateRow, "projected" | "notes"> => {
+    if (!folder) return { projected: "unreadable", notes: [`its name can't be a folder in ${paths.skillsRoot}`] };
+    const h = held(folder);
+    return { projected: h.state, notes: "detail" in h ? [h.detail] : [] };
+  };
+  const unavailable = "unavailable" in today ? today.unavailable : undefined;
+  // Folders today's spec may still declare although its resolution couldn't name them, each with why. Never read as no
+  // longer declared: a read that failed isn't a deselection.
+  const doubtful = new Map<string, string>();
+  // Declared skills whose folder name can't be resolved (two spellings of it, say), by id, with why.
+  const unresolvedNames = new Map<string, string>();
+  if (!("unavailable" in today)) {
+    const declare = (id: string, by: NonNullable<SeatSkillStateRow["declaredBy"]>, folder: string | null, source: string, unresolved?: string) => {
+      const key = keyOf({ id, folder });
+      if (rows.has(key)) return;
+      const h = heldBy(folder);
+      rows.set(key, { id, folder, declared: "declared", declaredBy: by, resolved: unresolved ? "unresolved" : "resolved", source,
+        projected: h.projected, notes: [...(unresolved ? [unresolved] : []), ...h.notes] });
+    };
+    const unreadableSkill = (source: string): string | undefined => {
+      try {
+        if (fs.statSync(source).isFile()) return undefined;
+        return lexists(nodePath.join(source, "SKILL.md")) ? undefined : `its source ${source} has no SKILL.md`;
+      } catch (error) { return `its source ${source} can't be read (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`; }
+    };
+    for (const { id, source } of today.declared ?? []) declare(id, "agent_spec", folderOf(paths.skillsRoot, id), source, unreadableSkill(source));
+    for (const entry of today.loadout?.entries ?? []) declare(entry.id, "loadout", folderOf(paths.skillsRoot, entry.id), entry.sourceDir);
+    for (const skip of today.loadout?.skipped ?? []) {
+      if (skip.selectedBy.length > 0) declare(skip.id, "loadout", folderOf(paths.skillsRoot, skip.id), skip.sourceDir, skip.message);
+    }
+    for (const { id, source, unread } of today.startupSkills ?? []) {
+      const folder = nodePath.resolve(paths.skillsRoot, id);
+      if (unread === "maybe") {
+        doubtful.set(folder, `its startup file ${source} can't be read, so OpenRig can't tell whether it installs this skill; an apply keeps this copy`);
+        continue;
+      }
+      declare(id, "startup_file", folder, source, unread || !lexists(source) ? `its source ${source} can't be read` : undefined);
+    }
+    for (const row of rows.values()) {
+      const why = row.folder === null ? folderProblem(paths.skillsRoot, row.id) : undefined;
+      if (why) { unresolvedNames.set(row.id, why); row.notes.push(why); }
+    }
+  }
+  // Every other folder in the seat's skills, except the router OpenRig generates there.
+  let names: string[] = [];
+  try { names = fs.readdirSync(paths.skillsRoot, { withFileTypes: true }).filter((e) => e.isDirectory() || e.isSymbolicLink()).map((e) => e.name).sort(); }
+  catch { /* no skills folder: nothing held */ }
+  const routerWritten = names.includes(SEAT_SKILL_ROUTER_ID) && resolveSeatSkillRouter(paths).written;
+  const loadoutOwned = loadoutOwnedFolders(paths);
+  const noLongerDeclared: SeatSkillStates["noLongerDeclared"] = { openrigs: [], kept: [] };
+  for (const name of names) {
+    const folder = nodePath.resolve(paths.skillsRoot, name);
+    if (rows.has(folder) || (name === SEAT_SKILL_ROUTER_ID && routerWritten)) continue;
+    const h = heldBy(folder);
+    const owned = loadoutOwned.has(folder);
+    const spelled = resourceIdFromDirectoryName(name);
+    const doubt = doubtful.get(folder) ?? (unresolvedNames.has(spelled)
+      ? `its name is a spelling of ${spelled}, which today's spec declares but whose folder can't be resolved (${unresolvedNames.get(spelled)}); an apply keeps this copy` : undefined);
+    const unknown = unavailable !== undefined || doubt !== undefined;
+    const app = appFolders.get(folder);
+    rows.set(folder, { id: name, folder, declared: unknown ? "unknown" : "not_declared", resolved: unknown ? "unknown" : "not_declared",
+      projected: h.projected, notes: [...h.notes, ...(doubt ? [doubt] : []),
+        ...(owned && !unavailable ? [app ? `an app's skill (${app} in the seat's stored selection); an apply keeps it`
+          : "the seat's managed loadout holds this copy; an apply's loadout step removes it while it's unchanged, as before"] : [])] });
+    if (unknown || owned) continue;
+    if (h.projected === "current" || h.projected === "behind_source") noLongerDeclared.openrigs.push(name);
+    else noLongerDeclared.kept.push({ id: name, why: h.notes[0] ?? h.projected });
+  }
+  // The seat's stored selection against today's declarations: a skill it still selects that today's spec doesn't declare is
+  // listed, and one with no folder left gets its own row, so it's never missed for having nothing on disk.
+  const notDeclared: string[] = [];
+  if (stored.state === "read" && unavailable === undefined) {
+    for (const id of storedOwn) {
+      const folder = folderOf(paths.skillsRoot, id);
+      const row = rows.get(keyOf({ id, folder }));
+      if (row && row.declared !== "not_declared") continue;
+      notDeclared.push(id);
+      const note = "the seat's stored selection (skill-loadout.json) still selects it; today's spec doesn't declare it";
+      if (row) row.notes.push(note);
+      else { const h = heldBy(folder); rows.set(keyOf({ id, folder }), { id, folder, declared: "not_declared", resolved: "not_declared", projected: h.projected, notes: [...h.notes, note] }); }
+    }
+  }
+  // A copy the managed loadout's own record vouches for keeps that evidence when the projection record can't be read; say so.
+  if (projectionProblem) {
+    for (const row of rows.values()) {
+      if (row.folder && loadoutOwned.has(row.folder) && (row.projected === "current" || row.projected === "behind_source" || row.projected === "edited")) {
+        row.notes.push(`this reads from the managed loadout's own record (skill-loadout.json); the projection record can't be used (${projectionProblem})`);
+      }
+    }
+  }
+  const skills = [...rows.values()];
+  return {
+    spec: unavailable ? { read: false, reason: unavailable } : { read: true },
+    skills,
+    declaredNotProjected: skills.filter((row) => row.declared === "declared" && row.projected === "absent").map((row) => row.id),
+    noLongerDeclared,
+    projections: projectionProblem ? { read: false, reason: projectionProblem } : { read: true },
+    storedSelection: stored.state === "read" ? { state: "read", selected: storedOwn, notDeclared }
+      : stored.state === "none" ? { state: "none", reason: `${paths.manifestPath} is missing` } : { state: "unreadable", reason: stored.error },
+  };
+}
+
+/** The skill folders the seat's managed loadout record owns (its `skill-loadout.json` targets). */
+function loadoutOwnedFolders(paths: Pick<SeatSkillPaths, "manifestPath">): Set<string> {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, "utf8")) as { skills?: unknown };
+    return new Set((Array.isArray(manifest.skills) ? manifest.skills as Array<Record<string, unknown>> : [])
+      .flatMap((skill) => typeof skill["target"] === "string" ? [nodePath.resolve(skill["target"])] : []));
+  } catch { return new Set(); }
+}
+
 /** Whether OpenRig has a record of writing this seat's skills (so a restore can rebuild its storage). */
 export function hasSeatSkillRecords(paths: SeatSkillPaths): boolean {
   return fs.existsSync(paths.manifestPath) || fs.existsSync(paths.projectionsPath);
@@ -1059,6 +1540,9 @@ export interface SeatSkillCleanup {
   removed: string[];
   /** Files edited since OpenRig wrote them, or never recorded as OpenRig's (generated ones included): kept. */
   kept: string[];
+  /** Files OpenRig wrote, still exactly as written, whose source has changed since (or can't be read): kept as the saved
+   *  copy a restore puts back, since the source can no longer rebuild it. OpenRig's, not someone's edit. */
+  keptSaved: string[];
   /** Recorded files no longer inside the seat's storage (a link on the way): left alone. */
   refused: string[];
 }
@@ -1067,12 +1551,13 @@ export interface SeatSkillCleanup {
  * Remove what OpenRig wrote into a seat's skills once the seat's consumers have stopped. A recorded file goes only
  * while its bytes and recorded mode still match and its source still has those bytes, so a later restore can rebuild it.
  * The generated plugin's manifest goes too, so nothing points at the storage. Edited and unrecorded files are kept
- * and reported. So is a recorded file whose source moved on or can't be read: it is the only copy of the saved bytes,
- * and a restore can't put it back from the source. The records themselves stay, unless `dropRecords` (the rig is
+ * and reported (`kept`). A recorded file still as written whose source moved on or can't be read is kept too, and
+ * reported apart as OpenRig's saved copy (`keptSaved`): it is the only copy of the saved bytes, and a restore can't put it
+ * back from the source. The records themselves stay, unless `dropRecords` (the rig is
  * deleted), so a later restore can rebuild the seat's skills from their sources.
  */
 export function cleanSeatSkills(paths: SeatSkillPaths, opts: { dropRecords?: boolean } = {}): SeatSkillCleanup {
-  const out: SeatSkillCleanup = { removed: [], kept: [], refused: [] };
+  const out: SeatSkillCleanup = { removed: [], kept: [], keptSaved: [], refused: [] };
   if (!lexists(paths.root)) return out;
   // Every file this cleanup removes; only the folders on their paths may be removed afterwards.
   const removedFiles: string[] = [];
@@ -1081,8 +1566,9 @@ export function cleanSeatSkills(paths: SeatSkillPaths, opts: { dropRecords?: boo
     if (!insideSeatStorage(paths.root, file)) { out.refused.push(file); continue; }
     try {
       if (!matchesRecordedFile(file, entry)) { out.kept.push(file); continue; }
-      // A copy its source no longer has is the saved selection itself: keep it while a restore can still need it.
-      if (!opts.dropRecords && !sourceHasRecordedBytes(entry)) { out.kept.push(file); continue; }
+      // A copy its source no longer has is the saved selection itself: keep it while a restore can still need it. It is
+      // still OpenRig's (the record, not the source, says whether it was edited), so it is reported apart from edits.
+      if (!opts.dropRecords && !sourceHasRecordedBytes(entry)) { out.keptSaved.push(file); continue; }
       if (removeInsideSeatStorage(paths.root, file)) { out.removed.push(file); removedFiles.push(file); }
       else out.kept.push(file);
     } catch { out.kept.push(file); }
@@ -1110,7 +1596,7 @@ export function cleanSeatSkills(paths: SeatSkillPaths, opts: { dropRecords?: boo
     // A linked location is refused above, file by file; nothing is walked through it.
     if (lexists(dir) && !anchored(seatsAnchor(paths.root), dir, "folder")) continue;
     for (const file of leftovers(dir)) {
-      if (!out.kept.some(kept => nodePath.relative(kept, file) === "") && !out.refused.some(refused => nodePath.relative(refused, file) === "")) out.kept.push(file);
+      if (![...out.kept, ...out.keptSaved, ...out.refused].some(listed => nodePath.relative(listed, file) === "")) out.kept.push(file);
     }
   }
   // Nothing points at the storage any more: no Claude plugin, no Codex catalog (both are rebuilt on a restore). Each is
@@ -1242,6 +1728,15 @@ export function scanSeatSkills(paths: SeatSkillPaths): { skills: Array<{ id: str
   return { skills, rejected };
 }
 
+/** How a seat's catalog names each skill's file: written by writeSeatSkillCatalog, read back by seatCatalogSkillFiles. */
+const CATALOG_FILE_LINE = "  Read before you use it: ";
+
+/** The SKILL.md files a seat catalog's text lists (writeSeatSkillCatalog's own lines): what a seat sent that text was told. */
+export function seatCatalogSkillFiles(text: string): string[] {
+  return text.split("\n").flatMap((line) => line.startsWith(`${CATALOG_FILE_LINE}\``) && line.endsWith("`") && line.length > CATALOG_FILE_LINE.length + 1
+    ? [line.slice(CATALOG_FILE_LINE.length + 1, -1)] : []);
+}
+
 /**
  * OPR.0.7.0.13 (Codex C2): write the seat's skill catalog from what is in its own storage: each skill's original
  * description (its trigger) and the exact SKILL.md to read, never the skill bodies. It is delivered to the seat through
@@ -1249,7 +1744,7 @@ export function scanSeatSkills(paths: SeatSkillPaths): { skills: Array<{ id: str
  */
 export function writeSeatSkillCatalog(paths: SeatSkillPaths): SeatSkillCatalog {
   const { skills, rejected } = scanSeatSkills(paths);
-  const lines = skills.flatMap((skill) => [`- **${skill.id}**: ${skill.description}`, `  Read before you use it: \`${skill.file}\``]);
+  const lines = skills.flatMap((skill) => [`- **${skill.id}**: ${skill.description}`, `${CATALOG_FILE_LINE}\`${skill.file}\``]);
   // A folder OpenRig couldn't list is unknown, not empty, so the agent isn't told the seat has no skills.
   const folderError = rejected.find((rejection) => rejection.path === paths.skillsRoot)?.reason.slice(SKILLS_FOLDER_READ_ERROR.length);
   const text = [

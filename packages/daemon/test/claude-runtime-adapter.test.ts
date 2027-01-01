@@ -1893,6 +1893,18 @@ describe("Claude Code runtime adapter", () => {
         error: "Claude is waiting for project MCP server approval before the session can become interactive." });
     });
 
+    // A known gate waits on the person; it's attention, not a resume OpenRig couldn't prove.
+    it.each([
+      ["workspace trust", "Accessing workspace:\nYes, I trust this folder"],
+      ["a project MCP server's approval", "new MCP servers found in .mcp.json\nSelect any you wish to enable\nEnter to confirm"],
+    ])("isn't marked an unproven resume when Claude waits at %s", async (_gate, screen) => {
+      for (const paneCommand of [undefined, "node", "claude"]) {
+        const { result } = await run({ ...(paneCommand ? { paneCommand } : {}), screen: (read) => (read < 2 ? "" : screen) });
+        expect(result, String(paneCommand)).toMatchObject({ ok: false, recovery: "attention_required" });
+        expect(result, String(paneCommand)).not.toHaveProperty("resumeUnproven");
+      }
+    });
+
     it("marks the seat resumed when Claude draws its screen after the first window", async () => {
       const { result, reads } = await run({ screen: (read) => (read < 24 ? "" : tui) });
       expect(result).toMatchObject({ ok: true, resumeToken: "abc-123" });
@@ -1912,6 +1924,7 @@ describe("Claude Code runtime adapter", () => {
         probe: probeEvidence,
         error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
         recovery: "attention_required",
+        resumeUnproven: true,
         evidence: "something Claude draws that no probe knows",
         appliedLaunch: keptAppliedLaunch,
       });
@@ -2003,7 +2016,7 @@ describe("Claude Code runtime adapter", () => {
         const { result } = await run({ launchScript: {}, paneCommand: "zsh", rows: shellOnly });
         expect(result, JSON.stringify({ error: (result as { error?: string }).error, recovery: (result as { recovery?: string }).recovery }))
           .toMatchObject({ ok: false, recovery: "attention_required",
-          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept" });
+          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept", resumeUnproven: true });
       });
 
       // An earlier launch's "No conversation found" can still be on screen in a reused pane. While the staged launch is
@@ -2013,7 +2026,7 @@ describe("Claude Code runtime adapter", () => {
         const { result } = await run({ launchScript: {}, paneCommand: "zsh", rows: shellOnly, screen: () => earlierNotFound });
         expect(result, JSON.stringify({ error: (result as { error?: string }).error, recovery: (result as { recovery?: string }).recovery }))
           .toMatchObject({ ok: false, recovery: "attention_required",
-          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept" });
+          error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept", resumeUnproven: true });
       });
 
       it("resumes when the shell then reads the launch past an earlier launch's \"No conversation found\"", async () => {
@@ -2082,7 +2095,7 @@ describe("Claude Code runtime adapter", () => {
           const { result } = await run({ launchScript: { readAt: 0 }, rows: () => [{ ...pane, tpgid: 11 }, launchScript],
             screen: () => `${earlierNotFound}${typed}\n` });
           expect(result, JSON.stringify(result)).toMatchObject({ ok: false, recovery: "attention_required",
-            error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept" });
+            error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept", resumeUnproven: true });
         });
 
         // The reviewer's cells (review50-r2, reviewer-count-edges.patch), with the typed line the pane shows once the
@@ -2160,6 +2173,7 @@ describe("Claude Code runtime adapter", () => {
             probe: probeEvidence,
             error: "Claude resume did not finish within 6s; Claude may still be starting, so the launch was kept",
             recovery: "attention_required",
+            resumeUnproven: true,
             evidence: "No conversation found with session ID: abc-123\n",
             appliedLaunch: keptAppliedLaunch,
           });

@@ -84,11 +84,11 @@ describe("MCP Server", () => {
     if (cleanup) await cleanup();
   });
 
-  // T1: MCP server lists all 40 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
+  // T1: MCP server lists all 41 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
   // the team, slice, mission and two context reads, the artifact read, the decision room and delegated decision, the
-  // worker's handoff and unclaim, the answer to a seat's permission ask, and the wait for new work
+  // worker's handoff and unclaim, the filing correction (tag), the answer to a seat's permission ask, and the wait for new work
   // Over HTTP (the handler passes each request's signal). On stdio, rig_environment_export isn't listed: see below.
-  it("lists all 40 tools", async () => {
+  it("lists all 41 tools", async () => {
     await setup(undefined, HTTP_SHAPED);
     const result = await mcpClient.listTools();
     const names = result.tools.map((t) => t.name).sort();
@@ -116,6 +116,7 @@ describe("MCP Server", () => {
       "rig_queue_handoff",
       "rig_queue_list",
       "rig_queue_show",
+      "rig_queue_tag",
       "rig_queue_unclaim",
       "rig_queue_update",
       "rig_queue_wait",
@@ -295,7 +296,7 @@ describe("MCP Server", () => {
     // Discover refreshes and retires discovered facts; claim ends a blocked row's wait. Both change existing state.
     // A delegated decision closes the person's ask; a handoff closes the item passed on; an unclaim ends a claim; a
     // permission answer decides a seat's ask.
-    const destructive = ["rig_bind", "rig_discover", "rig_down", "rig_queue_claim", "rig_queue_decide", "rig_queue_handoff", "rig_queue_unclaim",
+    const destructive = ["rig_bind", "rig_discover", "rig_down", "rig_queue_claim", "rig_queue_decide", "rig_queue_handoff", "rig_queue_tag", "rig_queue_unclaim",
       "rig_queue_update", "rig_restore", "rig_seat_decide_permission", "rig_send", "rig_up"];
     // A title is a display name, not a hint (the plain-wording test checks it).
     const hints = Object.fromEntries(tools.map((tool) => [tool.name, { ...tool.annotations, title: undefined }]));
@@ -1173,6 +1174,23 @@ describe("MCP Server", () => {
     await cleanup();
   });
 
+  it("lets a grant change an item's tags only when the item's owner is in its scope, as rig_queue_update does", async () => {
+    // A team seat's item handed to another team: readable by the grant (its sender is in scope), not its to change.
+    const row = { qitemId: "qitem-away", sourceSession: "dev@team", destinationSession: "qa@other", state: "pending", tags: ["mission:a"] };
+    const post = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-away", added: ["mission:b"], removed: ["mission:a"], changed: true } }));
+    const server = createMcpServer(mockClient({ get: async () => ({ status: 200, data: row }), post }), { seat: "dev@team",
+      access: { principal: "p-1", owner: false, rigs: ["team"], roots: [], workspace: false } });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const member = new Client({ name: "member-client", version: "1.0.0" });
+    await server.connect(serverTransport);
+    await member.connect(clientTransport);
+    const r = await member.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-away", remove: ["mission:a"], add: ["mission:b"] } });
+    expect(r.structuredContent).toMatchObject({ code: "out_of_scope" });
+    expect(post).not.toHaveBeenCalled();
+    await member.close();
+    await server.close();
+  });
+
   it("gives an external caller its request workflow without member tools or authority", async () => {
     const server = createMcpServer(mockClient(), { seat: "cus-1-caller@team",
       access: { principal: "cus-1", owner: false, rigs: ["team"], roots: [], workspace: false, external: { objects: { queue: ["create", "show", "list"] } } } });
@@ -1477,9 +1495,9 @@ describe("MCP Server", () => {
   it("transport connects and disconnects cleanly", async () => {
     await setup();
 
-    // Verify server is responsive: 39 on stdio, everything but the HTTP-only export
+    // Verify server is responsive: 40 on stdio, everything but the HTTP-only export
     const result = await mcpClient.listTools();
-    expect(result.tools.length).toBe(39);
+    expect(result.tools.length).toBe(40);
 
     // Clean disconnect
     await cleanup();
@@ -1493,7 +1511,7 @@ describe("MCP Server", () => {
     await client2.connect(ct2);
 
     const result2 = await client2.listTools();
-    expect(result2.tools.length).toBe(39);
+    expect(result2.tools.length).toBe(40);
 
     await client2.close();
     await server2.close();
@@ -2161,6 +2179,40 @@ describe("MCP Server", () => {
       expect(postFn.mock.calls[0]?.[1]).toMatchObject({ toSession: "qa@team", transitionNote: "needs a check" });
       expect(postFn.mock.calls[1]?.[0]).toBe("/api/queue/qitem-2/unclaim");
       expect(postFn.mock.calls[1]?.[1]).toEqual({ reason: "no capacity" });
+      await cleanup();
+    });
+    it("rig_queue_tag posts a filing correction to the item's tags route, remove beside add, as rig queue tag does", async () => {
+      const postFn = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-3", added: ["mission:film"], removed: ["mission:release"], changed: true } }));
+      await setup({ post: postFn });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-3", remove: ["mission:release"], add: ["mission:film"] } });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-4", add: ["ref:X-1"] } });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-5", remove: ["mission:a"], add: ["mission:c"], expectFilingTransitionId: 7 } });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-6", remove: ["mission:a"], add: ["mission:c"], expectFilingTransitionId: null } });
+      expect(postFn.mock.calls[0]?.[0]).toBe("/api/queue/qitem-3/tags");
+      expect(postFn.mock.calls[0]?.[1]).toEqual({ add: ["mission:film"], remove: ["mission:release"] });
+      expect(postFn.mock.calls[1]?.[1]).toEqual({ add: ["ref:X-1"] });
+      // The earlier view's filing transition id (null for a row never corrected), so a newer correction refuses this one.
+      expect(postFn.mock.calls[2]?.[1]).toEqual({ add: ["mission:c"], remove: ["mission:a"], expectFilingTransitionId: 7 });
+      expect(postFn.mock.calls[3]?.[1]).toEqual({ add: ["mission:c"], remove: ["mission:a"], expectFilingTransitionId: null });
+      await cleanup();
+    });
+    it("rig_queue_tag passes a caller's tags as create does: never a conversation-key tag, and nothing sent when that's all there was", async () => {
+      const postFn = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-7", added: ["ref:X-1"] } }));
+      await setup({ post: postFn });
+      await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-7", add: ["conversation-key:abc", "ref:X-1"] } });
+      const only = await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-8", add: ["conversation-key:abc"] } });
+      expect(postFn.mock.calls).toHaveLength(1);
+      expect(postFn.mock.calls[0]?.[1]).toEqual({ add: ["ref:X-1"] });
+      expect(only.isError).not.toBe(true);
+      expect(only.structuredContent).toMatchObject({ qitemId: "qitem-8", added: [], dropped: ["conversation-key:abc"], message: expect.stringContaining("Nothing was written") });
+      await cleanup();
+    });
+    it("rig_queue_tag says nothing was removed when an older daemon answers without removed", async () => {
+      // A daemon from before remove adds the tags and ignores remove: its answer has added but no removed.
+      const postFn = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-9", added: ["mission:film"] } }));
+      await setup({ post: postFn });
+      const r = await mcpClient.callTool({ name: "rig_queue_tag", arguments: { qitemId: "qitem-9", remove: ["mission:release"], add: ["mission:film"] } });
+      expect(r.structuredContent).toMatchObject({ added: ["mission:film"], notRemoved: ["mission:release"], message: expect.stringContaining("Nothing was removed") });
       await cleanup();
     });
     it("rig_seat_decide_permission posts to the route rig seat decide-permission uses, with the relay and the person's words", async () => {

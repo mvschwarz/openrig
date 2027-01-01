@@ -18,12 +18,12 @@ import type { SeatReapedEvent } from "./seat-reaper-events.js";
  * otherwise hold the lease for minutes and delay that seat's queued work. */
 const WORKSPACE_RECHECK_DEADLINE_MS = 20_000;
 
-function settleWithin<T>(promise: Promise<T>, deadlineMs: number, fallback: T): Promise<T> {
+function settleWithin<T>(promise: Promise<T>, deadlineMs: number, fallback: () => T): Promise<T> {
   return new Promise<T>(resolve => {
-    const timer = setTimeout(() => resolve(fallback), deadlineMs);
+    const timer = setTimeout(() => resolve(fallback()), deadlineMs);
     timer.unref?.();
     promise.then(value => { clearTimeout(timer); resolve(value); },
-      () => { clearTimeout(timer); resolve(fallback); });
+      () => { clearTimeout(timer); resolve(fallback()); });
   });
 }
 
@@ -55,6 +55,7 @@ export class SeatReaperService {
   private passId = "";
   private failed = false;
   private ended = false;
+  private capPaused = false;
   private readonly store: SeatReaperStore;
   private readonly now: () => number;
 
@@ -89,13 +90,20 @@ export class SeatReaperService {
       const settings = (this.deps.settings ?? readSeatReaperSettings)();
       if (!settings.enabled) {
         if (this.activated) this.store.resetClocks();
-        this.activated = false; this.lastTick = null; this.failures = 0; return;
+        this.activated = false; this.lastTick = null; this.failures = 0; this.capPaused = false; return;
       }
-      if (this.store.terminalReason()) { this.ended = true; this.stop(); return; }
+      const terminal = this.store.terminalReason();
+      if (terminal === "reap-cap") {
+        // Older versions stored the rolling cap as a terminal stop. Read it as a pause now,
+        // with no idle time carried across the old stop or the remaining cap window.
+        this.store.clearLegacyCapStop(); this.activated = false;
+      } else if (terminal) { this.ended = true; this.stop(); return; }
       const at = this.now();
       if (!this.activated || this.lastTick === null || at - this.lastTick > 120_000 || at < this.lastTick) this.store.resetClocks();
       this.activated = true; this.lastTick = at;
-      if (this.store.recentEffects(at) >= settings.maxReapsPer24h) { this.terminate("reap-cap"); return; }
+      if (this.store.recentEffects(at) >= settings.maxReapsPer24h) { this.pauseAtCap(); return; }
+      if (this.capPaused) { this.store.resetClocks(); this.capPaused = false; }
+      const cwdProbes = new Map<string, WorkspaceProbe>();
       const rigs = z.array(z.object({ id: z.string(), name: z.string(), workspace_json: z.string().nullable() }))
         .parse(this.deps.db.prepare("SELECT id,name,workspace_json FROM rigs WHERE archived_at IS NULL ORDER BY id").all());
       for (const rig of rigs) {
@@ -104,29 +112,54 @@ export class SeatReaperService {
           for (const seat of seats) this.store.reset(seat.nodeId);
           continue;
         }
-        let workspace: WorkspaceProbe;
+        const probe = this.deps.workspaceProbe ?? probeReapWorkspace;
+        let sharedPaths: readonly string[], shared: WorkspaceProbe;
         try {
-          const paths = reapWorkspacePaths(rig.workspace_json, seats.flatMap(s => s.cwd ? [s.cwd] : []));
-          workspace = await (this.deps.workspaceProbe ?? probeReapWorkspace)(paths);
+          sharedPaths = reapWorkspacePaths(rig.workspace_json, []);
+          shared = sharedPaths.length ? await probe(sharedPaths) : "clean";
         } catch (error) {
           if (!(error instanceof Error)) throw error;
-          workspace = "defer-probe-failed";
+          sharedPaths = []; shared = "defer-probe-failed";
         }
-        if (workspace !== "clean") {
-          for (const seat of seats) { this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, workspace, { rigId: rig.id }); }
-          this.failed ||= workspace === "defer-probe-failed"; continue;
+        if (shared !== "clean") {
+          for (const seat of seats) { this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, shared, { rigId: rig.id }); }
+          this.failed ||= shared === "defer-probe-failed"; continue;
         }
         for (const seat of seats) {
-          if (this.ended || this.shuttingDown) break;
+          if (this.ended || this.shuttingDown || this.capPaused) break;
+          // A seat's cwd protects that seat only. The rig's declared paths above protect every seat.
+          const ownPath = seat.cwd && !sharedPaths.includes(seat.cwd) ? seat.cwd : null;
+          const ownPaths = ownPath ? [ownPath] : [];
+          let own: WorkspaceProbe = "clean";
+          const cached = ownPath ? cwdProbes.get(ownPath) : undefined;
+          try { if (cached) own = cached; else if (ownPaths.length || !sharedPaths.length) own = await probe(ownPaths); }
+          catch (error) { if (!(error instanceof Error)) throw error; own = "defer-probe-failed"; }
+          if (ownPath) cwdProbes.set(ownPath, own);
+          if (own !== "clean") {
+            this.store.reset(seat.nodeId); this.emitDecisionOnce(seat.nodeId, own, { rigId: rig.id });
+            continue;
+          }
           await this.consider(seat, settings, async () => {
-            const currentRig = z.object({ workspace_json: z.string().nullable() }).parse(
-              this.deps.db.prepare("SELECT workspace_json FROM rigs WHERE id=? AND archived_at IS NULL").get(rig.id));
-            const probe = (this.deps.workspaceProbe ?? probeReapWorkspace)(reapWorkspacePaths(currentRig.workspace_json,
-              getNodeInventory(this.deps.db, rig.id).flatMap(s => s.cwd ? [s.cwd] : [])));
-            return settleWithin(probe, this.deps.workspaceRecheckDeadlineMs ?? WORKSPACE_RECHECK_DEADLINE_MS, "defer-probe-failed" as WorkspaceProbe);
+            let sharedPending = true;
+            const check = async (): Promise<{ verdict: WorkspaceProbe; shared: boolean }> => {
+              const currentRig = z.object({ workspace_json: z.string().nullable() }).parse(
+                this.deps.db.prepare("SELECT workspace_json FROM rigs WHERE id=? AND archived_at IS NULL").get(rig.id));
+              const currentSeat = getNodeInventory(this.deps.db, rig.id).find(s => s.nodeId === seat.nodeId);
+              if (!currentSeat) return { verdict: "defer-probe-failed", shared: false };
+              const currentShared = reapWorkspacePaths(currentRig.workspace_json, []);
+              if (currentShared.length) {
+                const verdict = await probe(currentShared);
+                if (verdict !== "clean") return { verdict, shared: true };
+              }
+              sharedPending = false;
+              const currentOwn = currentSeat.cwd && !currentShared.includes(currentSeat.cwd) ? [currentSeat.cwd] : [];
+              return { verdict: currentOwn.length || !currentShared.length ? await probe(currentOwn) : "clean", shared: false };
+            };
+            return settleWithin(check(), this.deps.workspaceRecheckDeadlineMs ?? WORKSPACE_RECHECK_DEADLINE_MS,
+              () => ({ verdict: "defer-probe-failed" as WorkspaceProbe, shared: sharedPending }));
           });
         }
-        if (this.ended || this.shuttingDown) break;
+        if (this.ended || this.shuttingDown || this.capPaused) break;
       }
       this.failures = this.failed ? this.failures + 1 : 0;
       if (this.failures >= 3) this.terminate("failed-passes");
@@ -151,7 +184,8 @@ export class SeatReaperService {
     this.emit({ phase: "decision", nodeId, decision, ...extra });
   }
 
-  private async consider(seat: NodeInventoryEntry, settings: SeatReaperSettings, workspaceCheck: () => Promise<WorkspaceProbe>): Promise<void> {
+  private async consider(seat: NodeInventoryEntry, settings: SeatReaperSettings,
+    workspaceCheck: () => Promise<{ verdict: WorkspaceProbe; shared: boolean }>): Promise<void> {
     const guard = this.deps.guard;
     if (!guard || !seat.canonicalSessionName) {
       this.store.reset(seat.nodeId);
@@ -190,7 +224,7 @@ export class SeatReaperService {
         if (!liveSettings.enabled || liveSettings.observe || !liveSettings.optInRigs.includes(seat.rigName) || liveSettings.protectedRigs.includes(seat.rigName)) {
           this.store.reset(seat.nodeId); return;
         }
-        if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) { this.terminate("reap-cap"); return; }
+        if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) { this.pauseAtCap(); return; }
         const precondition = this.deps.lifecycle.stopPrecondition(current.canonicalSessionName);
         if ("code" in precondition || precondition.expected.nodeId !== seat.nodeId || precondition.expected.sessionId !== proof.session.id) {
           this.store.reset(seat.nodeId); this.failed = true; return;
@@ -208,17 +242,18 @@ export class SeatReaperService {
           this.emitDecisionOnce(seat.nodeId, "defer-probe-failed", common); return;
         }
         const workspace = await workspaceCheck();
-        if (workspace !== "clean") {
-          for (const member of getNodeInventory(this.deps.db, seat.rigId)) this.store.reset(member.nodeId);
-          this.failed ||= workspace === "defer-probe-failed";
-          this.emitDecisionOnce(seat.nodeId, workspace, common); return;
+        if (workspace.verdict !== "clean") {
+          if (workspace.shared) for (const member of getNodeInventory(this.deps.db, seat.rigId)) this.store.reset(member.nodeId);
+          else this.store.reset(seat.nodeId);
+          this.failed ||= workspace.shared && workspace.verdict === "defer-probe-failed";
+          this.emitDecisionOnce(seat.nodeId, workspace.verdict, common); return;
         }
         const finalSettings = (this.deps.settings ?? readSeatReaperSettings)();
         if (!finalSettings.enabled || finalSettings.observe || !finalSettings.optInRigs.includes(seat.rigName)
           || finalSettings.protectedRigs.includes(seat.rigName) || Math.floor((this.now() - since) / 60_000) < finalSettings.idleThresholdMinutes) {
           this.store.reset(seat.nodeId); return;
         }
-        if (this.store.recentEffects(this.now()) >= finalSettings.maxReapsPer24h) { this.terminate("reap-cap"); return; }
+        if (this.store.recentEffects(this.now()) >= finalSettings.maxReapsPer24h) { this.pauseAtCap(); return; }
         const refreshed = getNodeInventory(this.deps.db, seat.rigId).find(s => s.nodeId === seat.nodeId);
         if (!refreshed) { this.store.reset(seat.nodeId); return; }
         const after = reapEligibility(this.deps.db, refreshed, this.deps.activity.getSeatStateBySession(current.canonicalSessionName));
@@ -273,7 +308,7 @@ export class SeatReaperService {
           stopPhase: result.ok ? "completed" : result.stopPhase ?? "none" });
         this.failed ||= !result.ok;
         if (attentionRequired) { this.terminate("stop_uncertain"); return; }
-        if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) this.terminate("reap-cap");
+        if (this.store.recentEffects(this.now()) >= liveSettings.maxReapsPer24h) this.pauseAtCap();
       });
     } catch (error) {
       this.store.reset(seat.nodeId); this.failed = true;
@@ -286,6 +321,12 @@ export class SeatReaperService {
   private terminate(reason: string): void {
     this.store.terminate(reason); this.ended = true; this.stop();
     this.emit({ phase: "terminal", decision: reason });
+  }
+  private pauseAtCap(): void {
+    if (this.capPaused) return;
+    this.capPaused = true;
+    this.store.resetClocks();
+    this.emit({ phase: "decision", decision: "reap-cap" });
   }
   private emit(event: Omit<SeatReapedEvent, "type" | "passId" | "timestampMs" | "operator" | "reason">): void {
     this.deps.eventBus.emit({ ...event, type: "seat.reaped", passId: this.passId, timestampMs: this.now(), operator: "daemon:seat-reaper", reason: "idle_reap" });

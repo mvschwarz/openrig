@@ -1,5 +1,7 @@
 import { withClaudeSeatFolder } from "./adapters/claude-settings-transport.js";
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
+import { applySeatRenameConfigMove } from "./domain/seat-rename-config.js";
+import { appSkillsOf } from "./domain/studio-app-skills.js";
 import { HookBridge } from "./domain/hook-bridge.js";
 import { roleMcpReader } from "./domain/role-mcp.js";
 import { durableNodeExecutable } from "./domain/durable-node-executable.js";
@@ -24,6 +26,9 @@ import type { ClaudeTokenIdentity } from "./domain/provider/provider-types.js";
 import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
+import { WakeGate, recordWatchdogWakes, wakeSeatResolver } from "./domain/wake-gate.js";
+import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "./domain/wake-records.js";
+import { ProviderHoldReconciler, providerHoldSeedSeats } from "./domain/provider-hold-reconciler.js";
 import { makeWatchdogDeliver, remoteSeatOfTarget, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
@@ -32,7 +37,7 @@ import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddre
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { makePermissionPromptReader, queueRecoveryOwnersAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
+import { makePermissionPromptReader, permissionAlertDelayState, queueRecoveryOwnersAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -134,7 +139,8 @@ import { PodBundleSourceResolver } from "./domain/bundle-source-resolver.js";
 import { PsProjectionService } from "./domain/ps-projection.js";
 import { SeatActivityService } from "./domain/seat-activity-service.js";
 import { restoredRunnerHookEvidence, restoredUsageLimitEvidence } from "./routes/activity.js";
-import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
+import { readProcessTableCensusNow } from "./domain/process-table.js";
+import { claudeDialogHeldByCurrentProcess, readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
 import { replaceFile } from "./adapters/replace-file.js";
 import { stageCodexActivityRelay } from "./adapters/codex-activity-relay.js";
 import { SeatStructuralActivityService } from "./domain/seat-structural-activity-service.js";
@@ -142,7 +148,7 @@ import { attachDraftHeldReoffer } from "./domain/draft-held-reoffer.js";
 import { deriveSelfHostIdSource, SeatIdentityReconciler, reconcileSelfHostIdentity } from "./domain/seat-identity-reconciler.js";
 import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity-store.js";
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homeInstanceId } from "./home-instance-id.js";
 import { getSelfHostId as getSelfHostIdNow, resolvesToLocalHost, setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { makeIdleLeadNoticePolicy } from "./domain/policies/idle-lead-notice.js";
@@ -155,7 +161,7 @@ import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
 import { observeCodexPaneProcess, observeClaudePaneStartedAt, listNativeProcessesOrThrow, listNativeProcesses } from "./domain/native-process-lineage.js";
 import { TranscriptStore } from "./domain/transcript-store.js";
 import { resumeRunningTranscriptCaptures, wireTranscriptCaptureStops } from "./domain/transcript-capture.js";
-import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting } from "./domain/session-transport.js";
+import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting, sendReceipt, type SendResult } from "./domain/session-transport.js";
 import { AgentActivityStore, seatSignedOut } from "./domain/agent-activity-store.js";
 import { nodeExecutorConfirmedStopped, readCurrentSeatActivity, readSeatActivityAsRigPs } from "./domain/node-inventory.js";
 import { HistoryQuery } from "./domain/history-query.js";
@@ -265,6 +271,8 @@ import { lstatLinkInfo } from "./domain/restore-guidance.js";
 import { managedBlockRecords } from "./domain/managed-block-records.js";
 import { noticeHarnessNotStarted } from "./domain/harness-not-started-notice.js";
 import { watchOperatorDown } from "./domain/operator-down-notice.js";
+import { seatFreshnessBeforeCompaction, seatFreshnessDelivered, tellRestoredSeat } from "./domain/seat-freshness.js";
+import { readFootprintAnswer } from "./domain/footprint-choice.js";
 import { noticeRosterReady } from "./domain/roster-ready-notice.js";
 import {
   getCompatibleOpenRigPath,
@@ -479,7 +487,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Slice 13: opted-in Claude seats' hook bridge (the launches read its preference; the transport routes through it).
   // A poll asks the seat's typing guard again whether it holds a queued message (the guard is attached below, before any
   // poll can arrive).
-  const hookBridge = new HookBridge(db, { emit: (event) => { try { eventBus.emit(event); } catch { /* an unrecorded bridge event never fails delivery */ } },
+  const hookBridge = new HookBridge(db, { sameOccupant: (nodeId, a, b) => sessionRegistry.isSameOccupantByAdoption(nodeId, a, b), emit: (event) => { try { eventBus.emit(event); } catch { /* an unrecorded bridge event never fails delivery */ } },
     holds: (nodeId, admission) => tmuxAdapter.deliveryGuard?.holdsInput(nodeId, admission) ?? false,
     // A poll claims under the seat's delivery lease, the owner typed sends take, so it can't overtake a typed send.
     lease: (nodeId, fn) => tmuxAdapter.deliveryGuard ? tmuxAdapter.deliveryGuard.exclusive(nodeId, fn) : Promise.resolve(fn()),
@@ -649,7 +657,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Transport is wired after SessionTransport instantiation below via
   // attachTransport().
   // A queue wake's end at the hook bridge goes on its own row's nudge record (#3270).
+  // The wake gate is built below; a bridge's end only arrives once the daemon runs.
+  let bridgeWakeGate: WakeGate | null = null;
   hookBridge.onEnd = (end) => {
+    // Every deposit's end settles the wake attempt that deposited it, whatever path sent it.
+    bridgeWakeGate?.bridgeEnded(end);
     if (end.auditPointer && /^(wake-intent-|guard-nudge-)/.test(end.outboxId)) queueRepoInstance.recordBridgedWakeEnd(end.auditPointer, end);
   };
   const queueRepoInstance = new QueueRepository(db, eventBus, {
@@ -823,8 +835,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // The seat's own Claude config dir when it declares one, where its Claude writes pid.json.
       const sessionsDir = nodePath.join(claudeConfigRootFor(db, seatNodeId), "sessions");
       // The verified native process's own pid.json is the seat's after a /rename; the name match stays the fallback.
-      const pid = verifiedSelfReportPid(selfReportIdentities.getForNode(seatNodeId), sessionName);
-      return readClaudeSelfReportEvidence({ sessionsDir, sessionName, seatNodeId, pid });
+      const verdict = selfReportIdentities.getForNode(seatNodeId);
+      const pid = verifiedSelfReportPid(verdict, sessionName);
+      // The same verdict's start time binds that PID's file to the process (a reused PID's leftover file isn't it).
+      const pidStartedAt = pid !== undefined ? verdict?.evidence.observedPidStartedAt ?? undefined : undefined;
+      return readClaudeSelfReportEvidence({ sessionsDir, sessionName, seatNodeId, pid, ...(pidStartedAt ? { pidStartedAt } : {}) });
     },
     // pi and omp: after a restart, a runner seat takes its last recorded hook (current session and generation only).
     restoreHookEvidence: (seat, runtime) => restoredRunnerHookEvidence(agentActivityStore, seat, runtime),
@@ -1021,6 +1036,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       : seatAccountHome(db, nodeId, runtime));
   const detectCodexVersion = createCodexVersionDetector({ seatLaunchEnvironment, launchPath: process.env.PATH, codexHome: configuredCodexHome });
   const nodeLauncher = new NodeLauncher({
+    onSeatRenameConfigMove: (move, from, to) => applySeatRenameConfigMove(move, from, to, entry => deps.gatewaySubsystem?.applySeatRenameMove(entry),
+      (from, resolved) => deps.missionControlReadLayer?.applySeatRenameMove(from, resolved)),
+    onSeatRenameBeforeMove: from => deps.compactionEnforcer?.invalidateOccupant(from),
+    onSeatRenameComplete: (from, to) => {
+      if (!deps.occupantInvalidator) throw new Error("Seat rename recovery needs the native occupant invalidator");
+      deps.occupantInvalidator.invalidateRetiringOccupant({ retiringSessionName: from, successorSessionName: to });
+    },
     db,
     rigRepo,
     sessionRegistry,
@@ -1033,6 +1055,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     createFolder: (dir: string) => { fs.mkdirSync(dir, { recursive: true }); },
   });
 
+  rigRepo.recoverSeatRename = nodeId => nodeLauncher.finishPendingSeatRename(nodeId);
   const snapshotRepo = new SnapshotRepository(db);
   const checkpointStore = new CheckpointStore(db);
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
@@ -1264,6 +1287,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     resolveClaudeFragments,
     armContinuity: async (rigId, nodeId) => persistedArmSeatContinuity ? persistedArmSeatContinuity(rigId, nodeId) : null,
     harnessNotStartedNotice: (input) => noticeHarnessNotStarted(db, queueRepoInstance, input),
+    // A seat resumed with its own conversation is told once what OpenRig changed for it since it began (seat-freshness).
+    seatFreshness: (input) => tellRestoredSeat({ create: (row) => queueRepoInstance.create(row),
+      claudeLaunch: (nodeId, launchedSessionId) => sessionRegistry.latestClaudeLaunch(nodeId, launchedSessionId ? { excludeSessionId: launchedSessionId } : {}),
+      records: managedBlockRecords(db) }, input),
   });
 
   // #2829 slice 1 — queue-driven seat cold start: the queue's positive no-receiver
@@ -1277,6 +1304,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const seatColdStarter = new SeatColdStarter({
     deliveryGuard,
     db,
+    currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
     launchSingleNode: (rigId, logicalId, standby) => coldStartLaunch
       ? coldStartLaunch(rigId, logicalId, standby)
       : Promise.resolve({ ok: false, code: "launcher_not_ready", message: "cold-start launcher is not ready" }),
@@ -1285,6 +1313,33 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   });
   queueRepoInstance.attachWakeWithoutReceiverNotifier((destination, pass) => seatColdStarter.notify(destination, pass));
   queueRepoInstance.attachStandbyWake((destination, owed) => seatColdStarter.wakeStandby(destination, owed));
+
+  // The one wake decision (wake-decision.ts) and its two records: each wake attempt, and each seat's dated provider hold,
+  // read into holds from the seat's own provider reports as they are recorded. Verdicts are recorded beside each wake
+  // path's own checks for now; nothing they say changes a delivery yet.
+  const wakeAttemptsStore = new WakeAttemptsStore(db, { deferWrites: true });
+  const providerHoldsStore = new ProviderHoldsStore(db);
+  // Reports are read into holds after the event's own turn and never wait for the database writer (deferWrites).
+  const providerHoldReconciler = new ProviderHoldReconciler({ holds: providerHoldsStore, deferWrites: true,
+    currentGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
+    continuedByAdoption: (nodeId, generation) => sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation) });
+  eventBus.subscribe(providerHoldReconciler.onEvent);
+  const wakeGate = new WakeGate({
+    reader: wakeDecisionReader({
+      drainHolds: (sessionName, jobId) => queueRepoInstance.deliveryDrains.holds(sessionName, jobId),
+      holds: providerHoldsStore,
+      attempts: wakeAttemptsStore,
+    }),
+    attempts: wakeAttemptsStore,
+    readSendResult: (result) => sendReceipt(result as SendResult),
+    // The seat the send itself reaches, and its current occupant as the hold reconciler reads it.
+    seatOf: wakeSeatResolver(db, (nodeId) => {
+      try { return sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null; } catch { return null; }
+    }),
+  });
+  queueRepoInstance.attachWakeGate(wakeGate);
+  seatColdStarter.attachWakeGate(wakeGate);
+  bridgeWakeGate = wakeGate;
 
   // Connect to cmux at startup — degrades gracefully if absent
   await cmuxAdapter.connect();
@@ -1454,6 +1509,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
   const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter,
     readFile: (p: string) => fs.readFileSync(p, "utf-8"), resolveClaudeFragments });
+  startupOrchestrator.attachWakeGate(wakeGate);
   const runtimeSettings = new ContextPackSettingsStore().resolveConfig();
   // #2456: the adapters' guidance writes check and keep OpenRig's record of each managed block.
   const guidanceBlockRecords = managedBlockRecords(db);
@@ -1623,6 +1679,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
   }
 
+  // The seat rig links OpenRig made in this home lead to this daemon's CLI from here on, so a seat kept running across an
+  // upgrade to an install in another folder runs it at its next rig call. A link someone changed is left as it is and named.
+  try {
+    const { pairedRigCliPath } = await import("./domain/seat-launch-environment.js");
+    const cli = pairedRigCliPath();
+    if (cli) {
+      const { pointSeatRigLinks, seatRigLinkLines } = await import("./domain/seat-rig-links.js");
+      for (const line of seatRigLinkLines(pointSeatRigLinks(nodePath.resolve(OPENRIG_HOME), cli))) console.log(`[openrig] seat rig links: ${line}`);
+    }
+  } catch (err) {
+    console.error(`[openrig] seat rig links warning: ${(err as Error).message}`);
+  }
+
   recordStartupPhase(slowOpRecorder, endManagedPlugins());
 
   // PL-014: one daemon-scoped ContextPackLibraryService backs the
@@ -1761,6 +1830,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       });
     },
     skillReconciler: reconcileSkillLoadout,
+    // An installed Studio app's skills now (the app skills contract), for the app's owner on a launching seat.
+    appSkills: (appId) => appSkillsOf(process.env.OPENRIG_STUDIO_DIR || getDefaultOpenRigPath("studio"), appId)?.entries ?? null,
   });
   persistedFreshPodLaunch = (rigId, nodeId, launchOpts) => podInstantiator.launchPersistedFresh(rigId, nodeId, launchOpts);
   persistedFreshPodLaunchAvailable = (rigId, nodeId) => podInstantiator.canLaunchPersistedFresh(rigId, nodeId);
@@ -1958,6 +2029,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     isOccupantContinuedByAdoption: (nodeId, generation) =>
       sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation),
   });
+  // A usage limit recorded before the hold store existed (an upgrade), or while the daemon was down, and still in force for
+  // a Claude Code or Codex seat's current occupant, is read into a hold once, by the store's own restart read (the one the
+  // activity oracle restores the limit with).
+  try {
+    providerHoldReconciler.seed(providerHoldSeedSeats(db), (seat) => agentActivityStore.latestHeldUsageLimit(seat));
+  } catch (err) {
+    console.error("Provider holds: the recorded usage limits could not be read at startup; holds start from new reports:", err);
+  }
   // The pickup rule's reading of a person's answered permission-prompt waits: one reader for the queue and every view.
   const personWaitReader = (sessionName: string, sinceMs: number, untilMs: number) =>
     agentActivityStore.endedPersonWaits({ sessionName, sinceMs, untilMs });
@@ -2058,7 +2137,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const resumeMetadataRefresher = new ResumeMetadataRefresher({ sessionRegistry, tmuxAdapter, contextUsageStore, claudeProcessStartedAt,
     claudeStartedAtForPass: (pass) => (sessionName) => observeClaudePaneStartedAt({ target: sessionName, tmux: tmuxAdapter,
       listProcesses: pass.lister(listNativeProcessesOrThrow, listNativeProcesses) }), codexHome: configuredCodexHome,
-    seatHome: (nodeId, runtime) => seatRuntimeHome(db, nodeId, runtime).home });
+    seatHome: (nodeId, runtime) => seatRuntimeHome(db, nodeId, runtime).home,
+    onResumeProven: (sessionId, process) => { restoreOrchestrator.settleUnprovenResume(sessionId, process); },
+    resumeProofWanted: (sessionId) => restoreOrchestrator.unprovenResumePending(sessionId) });
   const claimService = new ClaimService({
     db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter, transcriptStore,
     claudeContextProvisioner: claudeAdapter,
@@ -2244,6 +2325,22 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     codexRunningHomes: readRunningCodexHomes,
     sessionTransport: (() => {
       const t = new SessionTransport({
+        // A Claude dialog the seat itself reports (its own current process's `waiting`) holds a send, as a recognised one does.
+        // Bracketed by fresh process reads (a census that begins now) before and after: the verified PID still holds the
+        // verdict's own start time, so a reused PID's leftover file can't hold a send.
+        claudeDialogOwnsInput: (nodeId, sessionName) => {
+          // The PID and start the censuses check, read again after each: a verdict that moved to another process meanwhile
+          // means the report isn't the checked process's, so it holds nothing.
+          const identity = () => {
+            const verdict = selfReportIdentities.getForNode(nodeId);
+            const pid = verifiedSelfReportPid(verdict, sessionName);
+            return { pid, startedAt: pid !== undefined ? verdict?.evidence.observedPidStartedAt ?? undefined : undefined };
+          };
+          const { pid, startedAt } = identity();
+          return claudeDialogHeldByCurrentProcess({ pid, startedAt, identity,
+            census: async () => (await readProcessTableCensusNow()).rows,
+            owns: () => seatActivityService.claudeDialogOwnsInput(nodeId, sessionName) });
+        },
         runnerChannel,
         contextUsageStore,
         db,
@@ -2265,6 +2362,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         deliverOverDraft: () => draftDeliveryAllows(() =>
           readDraftDeliverySetting(() => new ContextPackSettingsStore().resolveOne("transport.draft_delivery").value)),
       });
+      // Its wake record is attached before anything can send through it: the queue below, and the hook bridge's sweep,
+      // whose first typed fallback can come before the rest of startup finishes.
+      t.attachWakeGate(wakeGate);
       // PL-004 Phase A revision (R1): wire QueueRepository's wake-path so
       // create / handoff / handoff-and-complete nudge by default.
       queueRepoInstance.attachTransport(t);
@@ -2315,7 +2415,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       wakeRefusal: (destination) => seatColdStarter.standbyWakeRefusal(destination),
       // The one held-message pass, which the draft-held messages use too.
       deliverKept: (session) => queueRepoInstance.deliverStandbyKeptMessages(session),
-      deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null }),
+      deliveryTarget: (session) => deps.sessionTransport?.deliveryTarget(session) ?? null,
+      wakeGate }),
     shadowCapture: shadow.capture,
     shadowCaptureError: shadow.error,
     classifierLeaseManager: classifierLeaseManagerInstance,
@@ -2628,7 +2729,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       viewProjector: deps.viewProjector,
       streamStore: deps.streamStore,
       fleetCliCapability: mcFleetCliCapability,
-      defaultOperatorSession: runtimeSettings.workspaceOperatorSeatName,
+      defaultOperatorSession: String(new ContextPackSettingsStore().resolveOne("workspace.operator_seat_name").value),
     });
     deps.missionControlActionLog = mcActionLog;
     deps.missionControlWriteContract = mcWriteContract;
@@ -3138,7 +3239,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       jobsRepo: watchdogJobsRepoInstance,
       historyLog: watchdogHistoryLogInstance,
       eventBus,
-      deliver: makeWatchdogDeliver({
+      deliver: recordWatchdogWakes(makeWatchdogDeliver({
         sessionTransport,
         outbox: outboxHandlerInstance,
         wakeStandby: (destination, owed) => seatColdStarter.wakeStandby(destination, owed),
@@ -3167,7 +3268,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         },
         notificationCurrent: jobId => !queueRepoInstance.watchdogReminderSuperseded(jobId),
         resolveSharedParkReminder: jobId => queueRepoInstance.resolveSharedParkReminder(jobId),
-      }),
+      }), wakeGate),
       // (i-c) fire-time target-generation gate: resolve the target's LIVE occupant-generation (P12
       // occupant_tenures) so a generation-bound wake is refused once the target has handed over.
       // UNKNOWN (null) fails open → deliver. A drop of this line disables the gate silently (gen-bound
@@ -3350,7 +3451,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         (await import("./domain/policies/delivery-deferral.js")).makeDeliveryDeferralPolicy({
           jobsRepo: watchdogJobsRepoInstance,
           queueRepo: queueRepoInstance,
-          deliverInterrupt: async (qitemId: string, notificationKey: string) => {
+          deliverInterrupt: async (qitemId: string, notificationKey: string, opts?: { permissionAlertDelay?: { person: string } }) => {
             const dispatch = lateGatewayDispatch.fn;
             const row = queueRepoInstance.getById(qitemId);
             if (!dispatch || !row) return { ok: false };
@@ -3358,11 +3459,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             // the EPISODE key riding through to the Slice 14 receipt.
             const { buildDeferralFirePayload } = await import("./domain/gateway/operator-delivery-engine.js");
             const { OUTBOUND_OP } = await import("./domain/gateway/slack/outbound-driver.js");
-            const payload = buildDeferralFirePayload(row, notificationKey);
+            const payload = buildDeferralFirePayload(row, notificationKey, opts);
             // v3: durable episode-stable identity — replay and re-dispatch converge.
             const res = dispatch(OUTBOUND_OP, String(payload["destinationSession"] ?? ""), payload, { decisionId: `deferral:${notificationKey}` });
             return { ok: res.ok };
           },
+          // #5234: a person's permission-alert delay posts nothing when the ladder's record shows the prompt answered. A
+          // seat that reads clear at the delay's end waits up to one wake-retry interval (the ladder's pass) for that record.
+          permissionAlertState: (check) => permissionAlertDelayState(queueRepoInstance, check, (resolveWakeRetryIntervalSeconds() + 60) * 1000),
         }),
         (await import("./domain/policies/delivery-digest-flush.js")).makeDeliveryDigestFlushPolicy({
           queueRepo: queueRepoInstance,
@@ -3660,7 +3764,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           try {
             const previous = deliveryId ? outboxHandlerInstance.getById(deliveryId) : null;
             const payload = previous?.guardBinding ? previous.body : message;
-            const result = await sessionTransport.send(target, payload, { deliveryId, actorSession: "model-monitor@system", openrigNotice: true, auditPointer: deliveryId });
+            const result = await sessionTransport.send(target, payload, { deliveryId, actorSession: "model-monitor@system", openrigNotice: true, auditPointer: deliveryId,
+              wake: { decider: "model-divergence-notice", kind: "notice", subject: target, evidenceKey: deliveryId ?? createHash("sha256").update(payload).digest("hex").slice(0, 32) } });
             return result.ok ? { ok: true, outcome: result.outcome } : { ok: false, error: result.error };
           } catch (err) {
             return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -3769,6 +3874,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           terminalPolicies: new TerminalPolicyStore(db),
           resolveOccupantGeneration: (sessionName) =>
             sessionRegistry.currentOccupantGenerationForSession(sessionName),
+          // An adopt of the same native occupant (reconcile, bind, self-attach) keeps its attempts and owed steps.
+          sameOccupantByAdoption: (sessionName, a, b) => sessionRegistry.isSameOccupantForSession(sessionName, a, b),
           // #3389: the post-compaction steps wait for the seat's own SessionStart(compact) report, as the daemon recorded it.
           compactSignalSince: (sessionName, sinceMs, generation) =>
             agentActivityStore.findCompactSessionStart({ sessionName, sinceMs, generation }),
@@ -3784,6 +3891,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
               watchdogHistoryLogInstance,
             );
           },
+          // Seat freshness: OpenRig's unedited blocks are refreshed just before /compact, and the restore request says once
+          // what changed, recorded as told when that request is delivered.
+          seatFreshnessBeforeCompact: (seat) => seatFreshnessBeforeCompaction({ db,
+            claudeManagedBlockFile: (rigId) => rigRepo.getRigClaudeManagedBlockFile(rigId),
+            seatSkillsLineYes: () => { try { return readFootprintAnswer(new ContextPackSettingsStore()).state === "yes"; } catch { return false; } },
+            claudeLaunch: (nodeId) => sessionRegistry.latestClaudeLaunch(nodeId) }, seat),
+          seatFreshnessDelivered: (seat, text) => seatFreshnessDelivered({ db }, seat, text),
         },
       )
     : undefined;

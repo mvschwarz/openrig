@@ -35,11 +35,23 @@ export function menuMove(key, current, n) {
 
 /** The items a keyboard can reach: every menu item that can take focus. A disabled one (aria-disabled) stays reachable so its note is heard
  *  (WAI-ARIA APG), and can't be chosen; only a natively disabled button is left out (it can't take focus). */
-export const menuItems = (panel) => [...(panel?.querySelectorAll('[role="menuitem"]') ?? [])].filter((el) => !el.disabled);
+// Every kind of menu item: a plain one, and the checkbox and radio kinds (the agent page's "Just you and <agent>" is a menuitemcheckbox).
+export const MENU_ITEM = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
+// A hidden item (the agent page's "Just you" on a tab that isn't the Conversation) isn't one: the keys never land on it.
+export const menuItems = (panel) => [...(panel?.querySelectorAll(MENU_ITEM) ?? [])].filter((el) => !el.disabled && !el.hidden && !el.closest?.("[hidden]"));
 const isOff = (el) => el?.getAttribute?.("aria-disabled") === "true";
-/** An item's name for typeahead: its own words, without the note in its <small>, lower-cased. */
-export const itemName = (el) => [...(el?.childNodes ?? [])].filter((n) => n.nodeType === 3 || (n.nodeType === 1 && n.localName !== "small"))
-  .map((n) => n.textContent).join("").trim().toLowerCase();
+/** An item's name for typeahead, lower-cased: its aria-label; else the words of what its aria-labelledby names (an input, such as a switch,
+ *  whose words sit beside it); else its own words, without the note in its <small>. */
+export const itemName = (el) => {
+  const attr = (/** @type {string} */ k) => String(el?.getAttribute?.(k) ?? "").trim();
+  const label = attr("aria-label");
+  if (label) return label.toLowerCase();
+  const doc = el?.ownerDocument, by = attr("aria-labelledby").split(/\s+/).filter(Boolean)
+    .map((id) => String(doc?.getElementById?.(id)?.textContent ?? "").trim()).filter(Boolean).join(" ");
+  if (by) return by.toLowerCase();
+  return [...(el?.childNodes ?? [])].filter((n) => n.nodeType === 3 || (n.nodeType === 1 && n.localName !== "small"))
+    .map((n) => n.textContent).join("").trim().toLowerCase();
+};
 /** Typeahead: the index of the item whose name starts with what was typed, searching after the current one and wrapping; null if none.
  *  One letter, or the same letter again and again, moves on to the next match; a longer word can stay on the current item. */
 export function menuFind(names, typed, current) {
@@ -91,8 +103,8 @@ export function defineOrMenu(registry = globalThis.customElements, doc = globalT
       });
       summary.addEventListener("keydown", (e) => { if (e.key === "Escape" && details.open) { e.preventDefault(); close(true); } });   // a drawer around it keeps open
       // A disabled item: its click (a mouse, or a key the browser turns into one) stops here, before the item's own handlers, and the menu stays open.
-      if (!nav) panel.addEventListener("click", (e) => { if (isOff(e.target.closest?.('[role="menuitem"]'))) { e.preventDefault(); e.stopPropagation(); } }, true);
-      panel.addEventListener("click", (e) => { if (e.target.closest?.(nav ? "a[href], button" : '[role="menuitem"]')) close(false); });
+      if (!nav) panel.addEventListener("click", (e) => { if (isOff(e.target.closest?.(MENU_ITEM))) { e.preventDefault(); e.stopPropagation(); } }, true);
+      panel.addEventListener("click", (e) => { if (e.target.closest?.(nav ? "a[href], button" : MENU_ITEM)) close(false); });
       if (nav) details.addEventListener("focusout", (e) => { if (e.relatedTarget && !this.contains(e.relatedTarget)) close(false); });
       this._outside = (e) => { if (details.open && !this.contains(e.target)) close(false); };
       doc.addEventListener("pointerdown", this._outside);
