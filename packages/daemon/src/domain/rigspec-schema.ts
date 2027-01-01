@@ -72,11 +72,11 @@ const RIG_KEYS = new Set([
   "startup", "services", "workspace", "pods", "edges", "non_interruptive", "seat_slice", "env", "default_onboarding_pack",
   "watchdogs",
 ]);
-const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start"]);
+const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start", "on_demand"]);
 const MEMBER_KEYS = new Set([
   "id", "label", "agent_ref", "profile", "runtime", "codex_config_profile",
   "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
-  "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env", "cold_start",
+  "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env", "cold_start", "on_demand",
   "agent_file", "append_system_prompt_file", "plugin_dirs", "plugin_channels",
 ]);
 const EDGE_KEYS = new Set(["kind", "from", "to"]);
@@ -510,6 +510,10 @@ function validatePod(pod: Record<string, unknown>, index: number, podIds: Set<st
   if (pod["cold_start"] !== undefined && typeof pod["cold_start"] !== "boolean") {
     errors.push(`${prefix}.cold_start: must be a boolean`);
   }
+  // On demand: the pod's seats sleep once their work is done, and new work wakes them
+  if (pod["on_demand"] !== undefined && typeof pod["on_demand"] !== "boolean") {
+    errors.push(`${prefix}.on_demand: must be a boolean`);
+  }
 
   // members
   if (!pod["members"] || !Array.isArray(pod["members"])) {
@@ -720,6 +724,9 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
   // #2829 slice 1 — opt-in queue-driven cold start for this seat
   if (member["cold_start"] !== undefined && typeof member["cold_start"] !== "boolean") {
     errors.push(`${prefix}.cold_start: must be a boolean`);
+  }
+  if (member["on_demand"] !== undefined && typeof member["on_demand"] !== "boolean") {
+    errors.push(`${prefix}.on_demand: must be a boolean`);
   }
 
   // #2940: keep_alive is a plain opt-in. Valid on every runtime, terminal included: the one-seat launch that recovers a
@@ -1449,6 +1456,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     ...(Array.isArray(m["plugin_dirs"]) ? { pluginDirs: m["plugin_dirs"] as string[] } : {}),
     ...(Array.isArray(m["plugin_channels"]) ? { pluginChannels: m["plugin_channels"] as string[] } : {}),
     ...(m["cold_start"] === undefined ? {} : { coldStart: m["cold_start"] as boolean }),
+    ...(m["on_demand"] === undefined ? {} : { onDemand: m["on_demand"] as boolean }),
   }));
 
   const edges = Array.isArray(raw["edges"])
@@ -1480,6 +1488,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     } : undefined,
     startup: raw["startup"] ? normalizeStartupBlock(raw["startup"]) : undefined,
     ...(raw["cold_start"] === undefined ? {} : { coldStart: raw["cold_start"] as boolean }),
+    ...(raw["on_demand"] === undefined ? {} : { onDemand: raw["on_demand"] as boolean }),
     members,
     edges,
   };
