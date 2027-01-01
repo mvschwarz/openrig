@@ -51,7 +51,9 @@ import type { PersonDiscovery } from "../../lib/pane-envelope.js";
 
 export type DestinationClass =
   | { class: "pane-bound" }
-  | { class: "gateway-routable"; resolvedHuman: string | null; via: "external-address" | "registry-alias" }
+  | { class: "gateway-routable"; resolvedHuman: string | null; via: "external-address" | "registry-alias";
+      /** The registered person's primary binding, which carries their delivery: Slack, or a relay to its bridge. */
+      primary?: { kind: string; connectorRef: string } }
   | { class: "hosted"; wake: RosterWake }
   | { class: "unroutable"; teaching: string; stopped?: true };
 
@@ -125,17 +127,22 @@ export function selfRoutedConversationTeaching(destination: string): string {
 }
 
 export function classifyDestination(destination: string, deps: ClassifyDeps): DestinationClass {
+  // The resolved person's primary binding, from the same registry read (it names what carries the delivery).
+  const primaryOf = (address: string | null) => {
+    const binding = address ? deps.entities?.find((e) => e.address === address)?.connectorBindings.find((b) => b.role === "primary") : undefined;
+    return binding ? { primary: { kind: binding.kind, connectorRef: binding.connectorRef } } : {};
+  };
   const parsed = parseSessionName(destination);
   if (parsed.kind === "external") {
     const resolved = deps.entities ? resolveRegisteredHumanAddress(destination, deps.entities) : null;
-    return { class: "gateway-routable", resolvedHuman: resolved, via: "external-address" };
+    return { class: "gateway-routable", resolvedHuman: resolved, via: "external-address", ...primaryOf(resolved) };
   }
   if (deps.hasTerminalTransport(destination)) {
     return { class: "pane-bound" };
   }
   const aliasResolved = deps.entities ? resolveRegisteredHumanAddress(destination, deps.entities) : null;
   if (aliasResolved) {
-    return { class: "gateway-routable", resolvedHuman: aliasResolved, via: "registry-alias" };
+    return { class: "gateway-routable", resolvedHuman: aliasResolved, via: "registry-alias", ...primaryOf(aliasResolved) };
   }
   const wake = deps.hostedWake?.(destination) ?? null;
   if (wake) return { class: "hosted", wake };

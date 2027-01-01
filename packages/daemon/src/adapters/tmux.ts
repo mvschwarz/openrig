@@ -757,6 +757,7 @@ type CreatedIdentity = { pane: string; session: string; server: { pid: string; s
 /** #3901: the terminal a pane is in: its session (name and immutable id) and the tmux server holding it (pid and start
  *  time). Names and ids repeat on a replaced server; the server's pid and start time don't. */
 export type PaneTerminal = { sessionName: string; sessionId: string; server: { pid: string; start: string } };
+export type ClosingPane = { panePid: number; paneStartedAt: string; targetStartedAt: string };
 /** The identity a capped new-session printed, or null when it printed something else (or nothing). */
 function createdIdentity(printed: string): CreatedIdentity | null {
   const m = /^(%\d+) (\$\d+) (\d+) (\d+)$/.exec(printed);
@@ -2391,8 +2392,9 @@ export class TmuxAdapter {
    * The same classified answer for one pane (`%N`) or window (`@N`). A pane or window outlives the session that made
    * it when it's also linked into another session, so a session's absence doesn't say whether its pane or window is
    * gone; only this does. `list-panes` is the read, because `display-message` prints an empty value, and exits 0, for
-   * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer; no server or socket is
-   * `transport_unavailable`, which proves nothing either way. Anything else rethrows.
+   * a pane or window that doesn't exist. `absent` needs tmux's own can't-find answer or the original server's
+   * explicit zero session count. A missing server or socket is `transport_unavailable`, which proves nothing
+   * either way. Anything else rethrows.
    * With the server the id was read on (pid and start time), tmux checks the server and reads the id in one command:
    * another server can't show that id gone, so it answers `transport_unavailable`, never `absent`.
    */
@@ -2400,16 +2402,21 @@ export class TmuxAdapter {
     if (!/^[%@]\d+$/.test(target)) throw new Error(`probeTarget takes a pane (%N) or window (@N) id, not '${target}'`);
     const startedIn = this.readServerEpoch();
     const changed = "openrig-probe-server-changed";
+    const empty = "openrig-probe-server-empty";
+    // With exit-empty off, the last session can leave list-panes with "no current target". Ask the
+    // same server about its count first. An unavailable format still takes the ordinary pane read.
+    const probe = `if-shell -F '#{==:#{server_sessions},0}' 'display-message -p ${empty}' 'list-panes -t ${target}'`;
     try {
       const out = await this.run(server
         ? ["tmux", "if-shell", "-F", `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
-          `list-panes -t '${target}'`, `display-message -p ${changed}`]
+          probe, `display-message -p ${changed}`]
         : ["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
         server ? undefined : `tmux list-panes -t ${shellQuote(target)} -F "#{pane_id}"`);
       this.noteServer({ reachable: true }, startedIn);
       if (server && out.includes(changed)) {
         return { state: "transport_unavailable", cause: `the tmux server that held ${target} was replaced, so this one can't show whether it's gone` };
       }
+      if (server && out.trim() === empty) return { state: "absent" };
       return { state: "present" };
     } catch (err) {
       const error = tmuxReportedError(err);
@@ -2793,7 +2800,7 @@ export class TmuxAdapter {
 
   /** A host that delivers text to the pane's process itself (Windows console input); null uses tmux buffers. */
   protected async deliverNativeText(_target: string, _path: string, _bracketed: boolean, _beforeWrite: () => void, _onDispatch: () => void,
-    _policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }): Promise<TmuxResult | null> {
+    _policy?: { beforePaste: () => Promise<void>; afterPaste: () => Promise<void> }, _length?: number): Promise<TmuxResult | null> {
     return null;
   }
 
@@ -2808,7 +2815,7 @@ export class TmuxAdapter {
     try {
       await this.fileOps.writeFile(path, text, { mode: 0o600, flag: "wx" });
       created = true;
-      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy);
+      const native = await this.deliverNativeText(target, path, bracketed, beforeWrite, () => { inputIssued = true; }, policy, text.length);
       if (native) return native;
       await this.run(["tmux", "load-buffer", "-b", buffer, path],
         `tmux load-buffer -b ${shellQuote(buffer)} ${shellQuote(path)}`, target);
@@ -3196,9 +3203,13 @@ export class TmuxAdapter {
 
   /** #3901: the terminal `pane` is in now (killSession's own identity read), or null when it can't be read. A caller holds
    *  later effects on that pane to it: a replaced tmux server reuses session names and pane ids for other terminals, but
-   *  not its pid and start time. */
+   *  not its pid and start time. Its session is named as the seat names it, not by psmux's encoded name. */
   async paneTerminal(pane: string): Promise<PaneTerminal | null> {
-    try { return await this.readPaneTerminal(exactTarget(pane)); } catch { return null; }
+    try {
+      const terminal = await this.readPaneTerminal(exactTarget(pane));
+      // A failed lookup keeps the encoded name, as a missing marker does: it matches no seat.
+      return terminal && { ...terminal, sessionName: await this.observedSessionName(terminal.sessionName).catch(() => terminal.sessionName) };
+    } catch { return null; }
   }
 
   /** The session a seat's stop would end is the seat's own: every session OpenRig creates for a seat carries its node's
@@ -3250,7 +3261,7 @@ export class TmuxAdapter {
   protected nativePaneId(pane: string): string { return pane; }
 
   /** The address of a session id read from one of its panes (ids are unique on one server). */
-  protected sessionIdAddress(_pane: string, sessionId: string): string { return sessionId; }
+  sessionIdAddress(_pane: string, sessionId: string): string { return sessionId; }
 
   /** Keep effect checks outside command catches so a selection refusal retains its code and phase. */
   protected async killSessionUnchecked(name: string, beforeEffect?: () => void | Promise<void>, phase?: (value: StopPhase) => void,
@@ -3524,7 +3535,7 @@ export class TmuxAdapter {
 
   /** Signal one process by pid. signalPaneProcess signals the pane's root, which in a shell-backed pane is
    *  the shell, not the runtime running under it; signalPaneRuntime reaches the runtime. Unix `kill`, like signalPaneProcess. */
-  async signalPid(pid: number, signal: "TERM" | "HUP" | "KILL"): Promise<TmuxResult> {
+  async signalPid(pid: number, signal: "TERM" | "HUP" | "KILL", _closing?: ClosingPane): Promise<TmuxResult> {
     if (!Number.isInteger(pid) || pid <= 1) return { ok: false, code: "invalid_pid", message: `Refusing to signal pid ${pid}.` };
     try {
       await this.exec(`kill -${signal} ${pid}`);
@@ -3566,9 +3577,9 @@ export class TmuxAdapter {
   /** #3901: signal one process in a seat's pane (its agent, which in a shell-backed pane runs under the shell), through
    *  the same guard as signalPaneProcess. The target resolves to the seat's own pane; `stillThatProcess` then re-reads,
    *  for that pane, that the pid is still the process the caller observed (a reused pid, or another occupant, is refused);
-   *  the guard's synchronous check runs last, right before the `kill`. */
+   *  the guard's synchronous check runs last, right before the `kill` or the Windows helper. */
   async signalPaneRuntime(paneTarget: string, pid: number, signal: "TERM" | "KILL",
-    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void): Promise<TmuxResult> {
+    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void, closing?: ClosingPane): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       if (!await stillThatProcess(pane)) {
         return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane ${pane}; nothing was signalled.` };
@@ -3576,7 +3587,7 @@ export class TmuxAdapter {
       beforeWrite();
       // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
       onAttempt?.();
-      return this.signalPid(pid, signal);
+      return this.signalPid(pid, signal, closing);
     });
   }
 

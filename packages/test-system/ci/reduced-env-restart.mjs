@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync, renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -36,6 +37,24 @@ function polled(proof) {
   });
 }
 
+// With the home's tmux server record in place, a restart from the reduced environment keeps the server this home's
+// seats run on, so the next ordinary poll re-verifies each recorded process instead of going blind.
+function keptPolled(proof) {
+  return proof.before.sessions.every(session => {
+    const prior = proof.kept.verdicts.find(row => row.node_id === session.node_id);
+    const current = proof.keptPoll.verdicts.find(row => row.node_id === session.node_id);
+    const recorded = proof.evidence.find(row => row.node_id === session.node_id)?.pid;
+    return prior && current && current.session_name === session.session_name && current.verdict === 'verified' &&
+      recorded > 0 && (current.observed_pane_pid ?? current.observed_pid) === recorded &&
+      Number.isFinite(Date.parse(current.observed_at)) && Date.parse(current.observed_at) > Date.parse(prior.observed_at);
+  });
+}
+
+function verifySetAside(record, label) {
+  assert.equal(record?.length, 1, `expected one record moved aside before the ${label} restart`);
+  assert.match(record[0].to, new RegExp(`tmux-server\\.json\\.reduced-env-${label}$`));
+}
+
 export function verifyReducedEnvRestart(proof) {
   assert.ok(proof, 'missing reduced-environment restart proof');
   assert.equal(proof.stage, 'complete', 'restart observation incomplete');
@@ -46,7 +65,9 @@ export function verifyReducedEnvRestart(proof) {
   for (const session of proof.before.sessions) assert.ok(proof.evidence.some(row =>
     row.node_id === session.node_id && row.session_name === session.session_name && row.pid > 0),
   'missing recorded process for original team session');
-  for (const phase of ['after', 'poll', 'second', 'recovered']) preserved(proof.before, proof[phase]);
+  for (const phase of ['kept', 'keptPoll', 'after', 'poll', 'second', 'recovered']) preserved(proof.before, proof[phase]);
+  assert.ok(keptPolled(proof), 'kept-server poll did not re-verify the recorded processes');
+  verifySetAside(proof.recordAside, 'blind');
   assert.ok(polled(proof), 'actual intervening null-PID poll not observed');
   assert.equal(proof.recovery, 'complete');
   assert.ok(proof.delivery.marker && !proof.delivery.before.includes(proof.delivery.marker));
@@ -60,6 +81,7 @@ export function verifyGoneProcess(proof) {
   assert.equal(proof.absenceProbe?.code, 1);
   assert.match(proof.absenceProbe.stderr, /No such process/i);
   assert.equal(proof.recovery, 'complete');
+  verifySetAside(proof.recordAside, 'gone');
   const { target, before, after } = proof;
   assert.ok(target.pids.includes(target.pid) && target.pids.length >= 2, 'missing shell/child PID census');
   assert.deepEqual(proof.absenceProbes.map(row => row.pid), target.pids);
@@ -92,7 +114,11 @@ export function verifyGoneProcess(proof) {
 
 // Only the existing disposable, network-none installed-scenario container.
 export async function reducedEnvRestart(daemon, scaffold, rigBin, proof = {},
-  { execute = exec, withDatabase, pause = sleep, controls = {} } = {}) {
+  { execute = exec, withDatabase, pause = sleep, controls = {}, moveRecord = (from, to) => {
+    assert.ok(existsSync(from), 'no tmux server record to move aside');
+    assert.ok(!existsSync(to), 'record set-aside path already used');
+    renameSync(from, to);
+  } } = {}) {
   const reduced = { ...daemon.readEnv };
   delete reduced.TMUX;
   delete reduced.TMUX_TMPDIR;
@@ -139,11 +165,22 @@ export async function reducedEnvRestart(daemon, scaffold, rigBin, proof = {},
     coalesce(v.observed_pane_pid, v.observed_pid) AS pid FROM sessions s
     JOIN seat_identity_verdicts v ON v.node_id = s.node_id AND v.session_name = s.session_name
     WHERE s.status = 'running' AND coalesce(v.observed_pane_pid, v.observed_pid) > 0 ORDER BY v.node_id`).all());
-  const blind = async label => {
+  // This home's tmux server record. Moving it aside models a home without one (written before the record existed, or
+  // lost): inherit then has no previous server to keep and follows the reduced environment, so the restart is blind.
+  const record = join(scaffold.openrigHome, 'tmux-server.json');
+  const aside = async (into, label) => {
+    into.stage = label + '-record-aside';
+    const to = `${record}.reduced-env-${label}`;
+    await moveRecord(record, to);
+    (into.recordAside ??= []).push({ from: record, to });
+  };
+  const start = () => cli(['daemon', 'start', '--port', String(daemon.port), '--db', join(scaffold.stateDir, 'scenario.db'), '--no-kernel']);
+  const restart = async (label, { recordAside } = {}) => {
     proof.stage = label + '-stop';
     await daemon.sigterm();
+    if (recordAside) await aside(proof, recordAside);
     proof.stage = label + '-restart';
-    await cli(['daemon', 'start', '--port', String(daemon.port), '--db', join(scaffold.stateDir, 'scenario.db'), '--no-kernel']);
+    await start();
     await snapshot(label);
     preserved(proof.before, proof[label]);
   };
@@ -156,8 +193,18 @@ export async function reducedEnvRestart(daemon, scaffold, rigBin, proof = {},
     assert.equal(proof.evidence.length, 2, 'both team process records required before restart');
     await snapshot('before');
     assert.ok(proof.before.sessions.every(row => row.status === 'running'), 'team must be running before restart');
-    await blind('after');
+    // With the record in place, the reduced restart keeps the server this home's seats run on (#5865).
+    await restart('kept');
     // Read the ordinary scheduler's persisted result; never call it or write its DB.
+    for (let i = 0; i < 60; i++) {
+      await pause(500); await snapshot('keptPoll');
+      if (keptPolled(proof)) break;
+    }
+    proof.stage = 'kept-poll-check';
+    assert.ok(keptPolled(proof), 'kept-server poll not observed within30s');
+    preserved(proof.before, proof.keptPoll);
+    // Without a record, the same restart is blind (#1904), and the team must still survive it.
+    await restart('after', { recordAside: 'blind' });
     for (let i = 0; i < 60; i++) {
       await pause(500); await snapshot('poll');
       if (polled(proof)) break;
@@ -165,7 +212,7 @@ export async function reducedEnvRestart(daemon, scaffold, rigBin, proof = {},
     proof.stage = 'poll-check';
     assert.ok(polled(proof), 'normal null-PID poll not observed within30s');
     preserved(proof.before, proof.poll);
-    await blind('second');
+    await restart('second');
     proof.stage = 'recovery-restart';
     proof.recovery = 'restarting-with-original-environment';
     await daemon.restart();
@@ -228,7 +275,10 @@ export async function reducedEnvRestart(daemon, scaffold, rigBin, proof = {},
         assert.equal(gone.processAbsent, true, 'owned process did not disappear');
         gone.stage = 'restart';
         await daemon.sigterm();
-        await cli(['daemon', 'start', '--port', String(daemon.port), '--db', join(scaffold.stateDir, 'scenario.db'), '--no-kernel']);
+        // The recovery start rewrote the record: set it aside again, so this restart stays blind as #1904 wrote it.
+        await aside(gone, 'gone');
+        gone.stage = 'restart';
+        await start();
         await snapshot('after', gone);
         gone.outcome = gone.after.sessions.some(row => row.node_id === target.node_id && row.status === 'running') ? 'restored' : 'detached';
         gone.stage = 'recovery-restart';

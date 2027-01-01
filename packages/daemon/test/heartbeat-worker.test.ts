@@ -186,11 +186,12 @@ describe("startLifecycleHeartbeat", () => {
 });
 
 describe("startLifecycleHeartbeat: shutdown before the worker is ready", () => {
-  it("stop() does not wait for a worker that is still starting, and that worker never takes the heartbeat", async () => {
+  it("stop() waits, within its bound, for a worker that is still starting, and that worker never takes the heartbeat", async () => {
     const { db, store } = fileDb();
     const onMain = vi.fn((nowIso: string) => store.recordHeartbeat(nowIso));
     let spawned: Worker | undefined;
-    // A stand-in that would say ready only after 2 s, as a worker opening the file on a stalled disk might.
+    // A stand-in that says ready only after 2 s, as a slow start might. The stop waits for it (ending a thread while it
+    // loads the native SQLite module can abort the process), well inside the 5 s default stop bound.
     const heartbeat = startLifecycleHeartbeat(db, onMain, 20, {
       spawn: (_source, options) => (spawned = new Worker(
         `const { parentPort } = require("node:worker_threads"); setTimeout(() => parentPort.postMessage({ type: "ready" }), 2000);`,
@@ -201,7 +202,8 @@ describe("startLifecycleHeartbeat: shutdown before the worker is ready", () => {
     await sleep(50);
     const t0 = Date.now();
     await heartbeat.stop();
-    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(1500);
+    expect(Date.now() - t0).toBeLessThan(4500);
     await expect(Promise.race([exited.then(() => "exited"), sleep(0).then(() => "running")])).resolves.toBe("exited");
     const calls = onMain.mock.calls.length;
     await sleep(100);

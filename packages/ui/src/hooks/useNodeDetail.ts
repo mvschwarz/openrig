@@ -88,6 +88,7 @@ export interface NodeDetailData {
     totalOutputTokens?: number | null;
     currentUsage?: string | null;
     source?: string | null;
+    reporter?: "harness" | null;
     sampledAt?: string | null;
     fresh?: boolean;
   };

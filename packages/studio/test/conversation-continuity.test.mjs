@@ -51,13 +51,13 @@ test("the boundary says only what Core reports: resumed none; summary only when 
 });
 
 test("the earlier session is its own list above the thread, read once per open; the send matching never sees it", () => {
-  assert.match(src, /\$\{v2 && !about \? html`<div class="v2a-earlier" id="earlier"><\/div>` : nothing\}<div class=\$\{`conv-b/, "a slot before the thread, not inside it");
+  assert.match(src, /\$\{v2 && !about \? html`<div class="v2a-earlier" id="earlier"><\/div><div class="v2a-search" id="csearch"><\/div>` : nothing\}<div class=\$\{`conv-b/, "a slot before the thread, not inside it (then the search box)");
   const fn = src.slice(src.indexOf("const earlierEl = "), src.indexOf("const draw = async ({ local = false } = {}) => {"));
   assert.doesNotMatch(fn, /s\.current\.continuity === "resumed"/, "earlier sessions show whenever Core lists them; a resume only adds no line");
   assert.match(fn, /if \(!s \|\| s\.ok === false\) \{ render\(html`<p class="sub" role="status" data-earlier-cant>\$\{SESSION_WORDS\.cant\(a\.name\)\}/, "a failed sessions read is said, with Try again");
   assert.match(fn, /api\.earlier\(prev\.id, \{ signal \}\)/, "by the id Core listed for this agent");
-  assert.match(src, /earlier: \([^)]*\) => ctx\.api\(`\$\{base\}\/earlier\?session=\$\{encA\(id\)\}`, o\)/, "a local agent's: Studio's own earlier route");
-  assert.match(fn, /got\.map\(row\)/);
+  assert.match(src, /earlier: \([^)]*\) => ctx\.api\(`\$\{base\}\/earlier\?session=\$\{encA\(id\)\}\$\{pageQuery\(page\) \? `&\$\{pageQuery\(page\)\}` : ""\}`, o\)/, "a local agent's: Studio's own earlier route (and a page back's query)");
+  assert.match(fn, /earlierTpl\(got\)/); assert.match(fn, /e\.m \? row\(e\.m\)/, "each message still its usual row, inside the same folds as the thread");
   assert.doesNotMatch(fn, /state\.echoes|echoCount|shown/, "never touches the send matching");
 });
 
@@ -87,10 +87,13 @@ test("Restart in About: Core's forecast first; 'Keep it running' then 'Start a n
 test("earlier replies render, an unreadable earlier session always offers Try again, the can't-resume confirm is titled as a Restart", () => {
   const fn = src.slice(src.indexOf("const earlierEl = "), src.indexOf("const draw = async ({ local = false } = {}) => {"));
   // The bubble body is the markdown cache; draw() fills it only for the current thread, so earlier agent replies could draw empty.
-  assert.match(fn, /for \(const m of r\.messages\) \{\s*if \(m\.from === "other" \|\| md\.has\(`\$\{m\.from\}\|\$\{m\.text\}`\)\) continue;\s*md\.set\(`\$\{m\.from\}\|\$\{m\.text\}`, await markdown\(m\.text,/, "earlier messages get their markdown before they paint");
-  assert.ok(fn.indexOf("md.set(") < fn.indexOf("got = r.messages;"), "filled before got is set (and so before the paint)");
+  assert.match(fn, /const renderAll = async \(\/\*\* @type \{any\[\]\} \*\/ list\) => \{\s*for \(const m of list\) \{\s*if \(m\.from === "other"\) continue;\s*mdKeep\.add\(`\$\{m\.from\}\|\$\{m\.text\}`\);[^\n]*\s*if \(md\.has\(`\$\{m\.from\}\|\$\{m\.text\}`\)\) continue;\s*md\.set\(`\$\{m\.from\}\|\$\{m\.text\}`, await markdown\(m\.text,/, "earlier messages get their markdown before they paint");
+  const curRender = fn.indexOf("await renderAll(r.messages)"), curGot = fn.indexOf("got = r.messages;");
+  assert.ok(curRender >= 0 && curGot >= 0 && curRender < curGot, "filled before got is set (and so before the paint): both present, render first");
+  const olderRender = fn.indexOf("if (p.ok) await renderAll(p.messages ?? []);"), olderGot = fn.indexOf("got = [...(p.messages ?? []),");
+  assert.ok(olderRender >= 0 && olderGot >= 0 && olderRender < olderGot, "an older page's too (both present, render first)");
   // A record moved aside then put back: Core said gone/readable:false, then readable; the page had no way to read again until a reload.
-  assert.match(fn, /else \{ err = SESSION_WORDS\.cant\(a\.name\); retry = r\?\.supported !== false; \}/, "gone or unreadable still offers Try again");
+  assert.match(fn, /else \[err, retry\] = earlierSaid\(r, a\.name\);/, "gone or unreadable still offers Try again (earlierSaid)");
   // Show always asks, rather than trusting the list read at open: readable only feeds a note (gone / can't tell), never a branch.
   assert.doesNotMatch(fn, /if \(prev\.readable|prev\.readable [!=]== (false|null) \)? ?\{|prev\.readable === false \|\|/, "nothing branches on readable");
   assert.match(fn, /const note = prev\.readable === false \? SESSION_WORDS\.gone\(a\.name\) : "";/, "readable only words the note: gone, never can't tell");

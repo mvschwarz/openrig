@@ -1,6 +1,6 @@
 // A local seat whose terminal shows a shell instead of its agent read "Idle": Core's activity said idle at the prompt, but the prompt was a
 // shell's, so nothing would pick up a message. Core says so on the node (agentLiveness: not_verified, shell_foreground, node-inventory
-// deriveAgentLiveness). Studio reads it: the seat is offline, "Not running", never Idle. And Core's "attached" session is running, not
+// deriveAgentLiveness). Studio reads it: the seat is offline, "Stopped", never Idle. And Core's "attached" session is running, not
 // "not known".
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -37,15 +37,15 @@ test("through the agents route: Core's 'attached' session is running, not 'unkno
   assert.equal((await agents(t, node(), "weird"))[0].state, "unknown", "anything else unknown stays unknown");
 });
 
-test("the words: a shell in front reads 'Not running' (offline), never Idle, on the cards, the list and the agent page", () => {
+test("the words: a shell in front reads 'Stopped' (offline), never Idle, on the cards, the list and the agent page", () => {
   const a = { id: "lead@team", name: "lead", state: "running", about: { activity: "idle", lastActivity: "2026-01-01T15:00:00.000Z", agentGone: true } };
   const r = rowOf(a, { machine: "", machineId: null, asks: new Map() });
   assert.equal(r.kind, "offline"); assert.equal(r.gone, true);
-  assert.equal(stateLine(r), "Not running");
+  assert.equal(stateLine(r), "Stopped");
   const st = stateOf({ kind: r.kind, last: r.last, gone: r.gone });
-  assert.equal(st.words, "Not running"); assert.equal(st.detail, "Not running: its terminal is open, but the agent isn't running in it");
-  assert.equal(headState(a).words, "Not running", "the agent page's chip");
-  assert.deepEqual(GONE_WORDS, { words: "Not running", detail: "Not running: its terminal is open, but the agent isn't running in it" });
+  assert.equal(st.words, "Stopped"); assert.equal(st.detail, "Stopped: its terminal is open, but the agent isn't running in it");
+  assert.equal(headState(a).words, "Stopped", "the agent page's chip");
+  assert.deepEqual(GONE_WORDS, { words: "Stopped", detail: "Stopped: its terminal is open, but the agent isn't running in it" });
   // Without it: Core's idle is Idle, as before; an exited session is Offline, as before.
   const idle = rowOf({ ...a, about: { ...a.about, agentGone: undefined } }, { machine: "", machineId: null, asks: new Map() });
   assert.equal(idle.kind, "idle"); assert.equal(idle.gone, false); assert.match(stateLine(idle), /^Idle/);
@@ -62,6 +62,6 @@ test("a seat with a shell in front shows first, in Needs a look, still counted O
   const m = buildModel({ hereName: "Bench", agents: [gone, off] });
   const g = m.rows.find((r) => r.id === "lead@team"), o = m.rows.find((r) => r.id === "old@team");
   assert.ok(g && o, `rows: ${m.rows.map((r) => r.id)}`);
-  assert.equal(g.gone, true); assert.equal(g.words, "Not running"); assert.equal(needsLook(g), true); assert.equal(quietOffline(g), false); assert.equal(inFilter(g, "offline"), true);
+  assert.equal(g.gone, true); assert.equal(g.words, "Stopped"); assert.equal(needsLook(g), true); assert.equal(quietOffline(g), false); assert.equal(inFilter(g, "offline"), true);
   assert.equal(o.gone, undefined); assert.equal(needsLook(o), false, "a plain offline seat stays in the quiet group"); assert.equal(quietOffline(o), true);
 });

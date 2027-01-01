@@ -431,6 +431,284 @@ describe("a declaration that can't be written", () => {
   });
 });
 
+describe("the launch after a write that stopped between OpenRig's record and config.toml", () => {
+  const before = file({ PreToolUse: [guard()] }), edited = file({ PreToolUse: [guard("guard.sh", { timeout: 20 })] });
+  type Fixture = ReturnType<typeof fixture>;
+  /** Launches a seat, then leaves OpenRig's record as it was while config.toml was being written, as a process that stopped
+   *  just before that write, or just after it, does. */
+  const stopped = async (f: Fixture, when: "before" | "after", seat: string, declaration: string) => {
+    const record = codexToolHookRecordPath(f.config), ops = (f.adapter as any).fs, write = ops.writeFile;
+    let during: string | undefined;
+    ops.writeFile = (target: string, content: string) => {
+      if (target !== f.config) return write(target, content);
+      during = fs.readFileSync(record, "utf8");
+      if (when === "before") throw new Error("stopped");
+      write(target, content);
+    };
+    await f.launch(seat, declaration);
+    ops.writeFile = write;
+    expect(during).toBeDefined();
+    fs.writeFileSync(record, during!, { mode: 0o600 });
+  };
+
+  it("keeps an edited hook off, and says so, when it stopped before config.toml changed", async () => {
+    const f = fixture();
+    await f.launch("seat", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    const text = fs.readFileSync(f.config, "utf8");
+    await stopped(f, "before", "seat", edited);
+    expect(fs.readFileSync(f.config, "utf8")).toBe(text);
+    expect((await f.launch("seat", edited)).join("\n")).toMatch(/starts turned off/);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard("guard.sh", { timeout: 20 })]);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 0)]).toEqual({ enabled: false });
+  });
+
+  it("keeps an edited hook off, and says so, when the write failed while someone else changed config.toml", async () => {
+    const f = fixture();
+    await f.launch("seat", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    const text = fs.readFileSync(f.config, "utf8"), ops = (f.adapter as any).fs, write = ops.writeFile;
+    ops.writeFile = (target: string, content: string) => {
+      if (target !== f.config) return write(target, content);
+      write(target, `${text}\n# theirs\n`);
+      throw new Error("ENOSPC");
+    };
+    expect((await f.launch("seat", edited)).join("\n")).toMatch(/something else changed it meanwhile/);
+    ops.writeFile = write;
+    expect((await f.launch("seat", edited)).join("\n")).toMatch(/starts turned off/);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard("guard.sh", { timeout: 20 })]);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 0)]).toEqual({ enabled: false });
+  });
+
+  it("keeps an edited hook off beside the old one another seat still declares", async () => {
+    const f = fixture();
+    await f.launch("one", before); await f.launch("two", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    await stopped(f, "before", "one", edited);
+    await f.launch("one", edited);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard(), guard("guard.sh", { timeout: 20 })]);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 1)]).toEqual({ enabled: false });
+  });
+
+  it("keeps a hook off that was turned off before its declaration went away and came back", async () => {
+    const f = fixture();
+    await f.launch("seat", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    await f.launch("seat");
+    await stopped(f, "before", "seat", before);
+    await f.launch("seat", before);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 0)]).toEqual({ enabled: false });
+  });
+
+  it("follows a person who turned the hook on after it stopped with config.toml already written", async () => {
+    const f = fixture();
+    await f.launch("seat", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    await stopped(f, "after", "seat", edited);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 0)]).toEqual({ enabled: false });
+    fs.writeFileSync(f.config, fs.readFileSync(f.config, "utf8").replace("enabled = false", "enabled = true"));
+    const later = file({ PreToolUse: [guard("guard.sh", { timeout: 30 })] });
+    expect((await f.launch("seat", later)).join("\n")).not.toMatch(/starts turned off/);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard("guard.sh", { timeout: 30 })]);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 0)]).toEqual({ enabled: true });
+  });
+
+  it("follows a person who turned the old hook on after it stopped before config.toml changed", async () => {
+    const f = fixture();
+    await f.launch("seat", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    await stopped(f, "before", "seat", edited);
+    fs.writeFileSync(f.config, fs.readFileSync(f.config, "utf8").replace("enabled = false", "enabled = true"));
+    expect((await f.launch("seat", edited)).join("\n")).not.toMatch(/starts turned off/);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard("guard.sh", { timeout: 20 })]);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 0)]).toEqual({ enabled: true });
+  });
+
+  it("follows a person who turned a hook on after it came back and stopped with config.toml already written", async () => {
+    const f = fixture();
+    await f.launch("seat", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    await f.launch("seat");
+    await stopped(f, "after", "seat", before);
+    fs.writeFileSync(f.config, fs.readFileSync(f.config, "utf8").replace("enabled = false", "enabled = true"));
+    expect((await f.launch("seat", edited)).join("\n")).not.toMatch(/starts turned off/);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 0)]).toEqual({ enabled: true });
+  });
+
+  it("keeps a replaced hook off when it comes back after a person restored a config.toml with neither", async () => {
+    const f = fixture();
+    await f.launch("seat");
+    const backup = fs.readFileSync(f.config, "utf8");
+    await f.launch("seat", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    await stopped(f, "after", "seat", file({ PreToolUse: [guard("other.sh")] }));
+    fs.writeFileSync(f.config, backup);
+    expect((await f.launch("seat", before)).join("\n")).toMatch(/starts turned off/);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard()]);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 0)]).toEqual({ enabled: false });
+  });
+
+  it("remembers nothing of an edit that never reached config.toml and was taken back", async () => {
+    const f = fixture();
+    await f.launch("seat", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    const saved = fs.readFileSync(codexToolHookRecordPath(f.config), "utf8");
+    await stopped(f, "before", "seat", edited);
+    await f.launch("seat", before);
+    expect(fs.readFileSync(codexToolHookRecordPath(f.config), "utf8")).toBe(saved);
+  });
+
+  it("keeps an edited hook off when another seat's launch comes first", async () => {
+    const f = fixture();
+    await f.launch("one", before); await f.launch("two", before);
+    f.state("pre_tool_use", 0, "enabled = false");
+    await stopped(f, "before", "one", edited);
+    await f.launch("two", file({ PreToolUse: [guard("guard.sh", { timeout: 30 })] }));
+    await f.launch("one", edited);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard("guard.sh", { timeout: 20 }), guard("guard.sh", { timeout: 30 })]);
+    for (const index of [0, 1]) expect(f.read().hooks!.state[f.key("pre_tool_use", index)]).toEqual({ enabled: false });
+  });
+
+  it.each(["before", "after"] as const)("keeps a shared hook's edit off when it stopped just %s writing another hook again", async (when) => {
+    const f = fixture(), other = guard("other.sh");
+    await f.launch("two", before); await f.launch("one", file({ PreToolUse: [guard()], PostToolUse: [other] }));
+    // The person deletes OpenRig's PostToolUse hook by hand, and turns the shared one off.
+    const text = fs.readFileSync(f.config, "utf8"); fs.writeFileSync(f.config, text.slice(0, text.lastIndexOf("[[hooks.PostToolUse]]")));
+    f.state("pre_tool_use", 0, "enabled = false");
+    expect(f.read().hooks!.PostToolUse).toBeUndefined();
+    await stopped(f, when, "one", file({ PostToolUse: [other] }));
+    if (when === "after") await f.launch("one", file({ PreToolUse: [guard()], PostToolUse: [other] }));
+    expect((await f.launch("one", file({ PreToolUse: [guard("guard.sh", { timeout: 20 })], PostToolUse: [other] }))).join("\n")).toMatch(/starts turned off/);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard(), guard("guard.sh", { timeout: 20 })]);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 1)]).toEqual({ enabled: false });
+  });
+
+  it("keeps an edited hook off when the OpenRig that stopped didn't yet record what the change does", async () => {
+    const f = fixture(), record = codexToolHookRecordPath(f.config);
+    await f.launch("seat", file({ PreToolUse: [guard(), guard("guard.sh", { timeout: 20 })] }));
+    f.state("pre_tool_use", 1, "enabled = false");
+    const text = fs.readFileSync(f.config, "utf8"), old = JSON.parse(fs.readFileSync(record, "utf8")), later = file({ PreToolUse: [guard("guard.sh", { timeout: 30 })] });
+    await f.launch("seat", later);
+    // That version kept the new record with the old hooks after it, and then stopped before config.toml changed.
+    const next = JSON.parse(fs.readFileSync(record, "utf8"));
+    fs.writeFileSync(record, JSON.stringify({ ...next, hooks: [...next.hooks, ...old.hooks] }), { mode: 0o600 });
+    fs.writeFileSync(f.config, text);
+    expect((await f.launch("seat", later)).join("\n")).toMatch(/starts turned off/);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard("guard.sh", { timeout: 30 })]);
+    expect(f.read().hooks!.state[f.key("pre_tool_use", 0)]).toEqual({ enabled: false });
+  });
+
+  it("takes the old hook out, and counts the new one as OpenRig's, when the person had added it by hand after it stopped", async () => {
+    const f = fixture();
+    await f.launch("seat", before);
+    await stopped(f, "before", "seat", edited);
+    f.append('\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "guard.sh"\ntimeout = 20\nonFailure = "block"\n');
+    await f.launch("seat", edited);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard("guard.sh", { timeout: 20 })]);
+    await f.launch("seat");
+    expect(f.read().hooks!.PreToolUse ?? []).toEqual([]);
+  });
+
+  it("counts a seat that joined a shared hook in a launch whose write failed", async () => {
+    const f = fixture();
+    await f.launch("one", before);
+    await stopped(f, "before", "two", file({ PreToolUse: [guard(), guard("other.sh")] }));
+    await f.launch("one");
+    expect(f.read().hooks!.PreToolUse).toEqual([guard()]);
+  });
+
+  describe.each(["before", "after"] as const)("just %s config.toml changed, with the new hook missing from it when another seat writes that hook", (when) => {
+    const stoppedThenDeleted = async (f: Fixture, seat: string) => {
+      await stopped(f, when, seat, before);
+      const text = fs.readFileSync(f.config, "utf8"), at = text.indexOf("[[hooks.PreToolUse]]");
+      if (when === "after") fs.writeFileSync(f.config, text.slice(0, at));
+      expect(f.read().hooks!.PreToolUse).toBeUndefined();
+    };
+    /** The first seat's launch stopped, in a home another seat already uses. */
+    const interrupted = async () => { const f = fixture(); await f.launch("two"); await stoppedThenDeleted(f, "one"); return f; };
+
+    it.each<[string, (f: Fixture) => Promise<unknown>]>([
+      ["", async () => {}],
+      [", after a launch of a seat that doesn't declare it", (f) => f.launch("three")],
+      [", after another seat's launch stopped too", (f) => stopped(f, when, "three", file({ PostToolUse: [audit] }))],
+      [", after the first seat's next launch stopped too", (f) => stopped(f, "before", "one", edited)],
+      [", after a launch that couldn't read the first seat's declaration", (f) => f.launch("one", "{")],
+    ])("keeps the first seat's edit off when the person turns that hook off%s", async (_, between) => {
+      const f = await interrupted();
+      await between(f);
+      await f.launch("two", before);
+      f.state("pre_tool_use", 0, "enabled = false");
+      expect((await f.launch("one", edited)).join("\n")).toMatch(/starts turned off/);
+      expect(f.read().hooks!.PreToolUse).toEqual([guard(), guard("guard.sh", { timeout: 20 })]);
+      for (const index of [0, 1]) expect(f.read().hooks!.state[f.key("pre_tool_use", index)]).toEqual({ enabled: false });
+    });
+
+    it("keeps the first seat's edit off when the other seat's write stopped too", async () => {
+      const f = await interrupted();
+      await stoppedThenDeleted(f, "two");
+      await f.launch("two", before);
+      f.state("pre_tool_use", 0, "enabled = false");
+      expect((await f.launch("one", edited)).join("\n")).toMatch(/starts turned off/);
+    });
+
+    it("leaves the edit on when the person left that hook on", async () => {
+      const f = await interrupted();
+      await f.launch("two", before);
+      expect((await f.launch("one", edited)).join("\n")).not.toMatch(/starts turned off/);
+      expect(f.read().hooks!.state?.[f.key("pre_tool_use", 1)]).toBeUndefined();
+    });
+
+    it("takes that hook out once neither seat declares it", async () => {
+      const f = await interrupted();
+      await f.launch("two", before);
+      await f.launch("two");
+      expect(f.read().hooks!.PreToolUse).toEqual([guard()]);
+      await f.launch("one");
+      expect(f.read().hooks!.PreToolUse ?? []).toEqual([]);
+    });
+
+    it("counts that hook as OpenRig's when the person writes it by hand after another seat's launch", async () => {
+      const f = await interrupted();
+      await f.launch("three");
+      f.append('\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "guard.sh"\ntimeout = 10\nonFailure = "block"\n');
+      await f.launch("one");
+      expect(f.read().hooks!.PreToolUse ?? []).toEqual([]);
+    });
+
+    it("forgets the first seat's declaration once that seat launches without it", async () => {
+      const f = await interrupted();
+      await f.launch("one");
+      await f.launch("two", before);
+      await f.launch("two");
+      expect(f.read().hooks!.PreToolUse ?? []).toEqual([]);
+    });
+  });
+
+  it("keeps a shared hook for the other seat after it stopped just before writing that hook again", async () => {
+    const f = fixture();
+    await f.launch("one", before); await f.launch("two", before);
+    const text = fs.readFileSync(f.config, "utf8"), record = fs.readFileSync(codexToolHookRecordPath(f.config), "utf8");
+    for (const interrupted of [false, true]) {
+      fs.writeFileSync(f.config, text.slice(0, text.indexOf("[[hooks.PreToolUse]]"))); // the person deletes it by hand
+      if (interrupted) await stopped(f, "before", "one", before);
+      await f.launch("one", before);
+      expect(f.read().hooks!.PreToolUse).toEqual([guard()]);
+      expect(fs.readFileSync(codexToolHookRecordPath(f.config), "utf8")).toBe(record);
+    }
+    await f.launch("one");
+    expect(f.read().hooks!.PreToolUse).toEqual([guard()]);
+  });
+
+  it.each(["before", "after"] as const)("leaves a hook on that nobody turned off, when it stopped just %s config.toml changed", async (when) => {
+    const f = fixture();
+    await f.launch("seat", before);
+    await stopped(f, when, "seat", edited);
+    expect((await f.launch("seat", edited)).join("\n")).not.toMatch(/starts turned off/);
+    expect(f.read().hooks!.PreToolUse).toEqual([guard("guard.sh", { timeout: 20 })]);
+    expect(f.read().hooks!.state?.[f.key("pre_tool_use", 0)]).toBeUndefined();
+  });
+});
+
 it.each([
   ["another event", { Stop: [audit] }, /unknown field "Stop"/],
   ["a trust record", { PreToolUse: [guard()], state: { x: { trusted_hash: "sha256:x" } } }, /unknown field "state"/],

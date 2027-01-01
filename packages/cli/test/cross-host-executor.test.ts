@@ -203,6 +203,21 @@ describe("runCrossHostCommand", () => {
     }
   });
 
+  // `rig ps --nodes --host <id>`: the caller's id for the host, so a restart step the remote rig ps prints names it.
+  it("prefixes OPENRIG_VIA_HOST=<id> into the sh -lc line after any other prefix, through the same quoting", async () => {
+    const triple = "dev50@v-rig@origin-host";
+    const argv = ["rig", "ps", "--nodes", "--rig", "team"];
+    for (const [opts, inner] of [
+      [{ viaHost: "vm-a" }, `OPENRIG_VIA_HOST=${shellQuote("vm-a")} ${argv.map(shellQuote).join(" ")}`],
+      [{ viaHost: "vm-a", originTriple: triple }, `OPENRIG_SESSION_NAME=${shellQuote(triple)} OPENRIG_VIA_HOST=${shellQuote("vm-a")} ${argv.map(shellQuote).join(" ")}`],
+    ] as const) {
+      const capture: { command?: string; args?: readonly string[] } = {};
+      const spawn = mockSpawnFor({ exitCode: 0, stdout: "ok\n", capture });
+      await runCrossHostCommand(HOST, argv, { spawn, ...opts });
+      expect(String(capture.args?.[capture.args.length - 1] ?? "")).toBe(`sh -lc ${shellQuote(inner)}`);
+    }
+  });
+
   it("A2 — NO originTriple ⇒ NO env prefix (backward-compatible; the local/no-origin path is byte-unchanged)", async () => {
     const capture: { command?: string; args?: readonly string[] } = {};
     const spawn = mockSpawnFor({ exitCode: 0, stdout: "ok\n", capture });

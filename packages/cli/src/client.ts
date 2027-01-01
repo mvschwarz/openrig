@@ -380,6 +380,10 @@ export async function readOpenRigUrlRefusalBody(headers: Record<string, string>,
   finally { clearTimeout(timeout); void reader.cancel().catch(() => {}); }
 }
 
+/** A seat launch's wait (launch, continue, restart, set-model, and a fork, which launches its successor): the daemon answers once the
+ *  seat is up, which often takes longer than the default 5 s. */
+export const SEAT_LAUNCH_TIMEOUT_MS = 120_000;
+
 export class DaemonClient {
   readonly baseUrl: string;
   private fetchImpl: typeof fetch = fetch;

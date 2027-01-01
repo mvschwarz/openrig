@@ -26,6 +26,10 @@ import {
   type RelayReplyRefToken,
 } from "./relay-outbound.js";
 import { DispatchBuffer } from "./dispatch-buffer.js";
+import { checkCurrentTextEligibility, recordTextSkip } from "./text-route-delivery.js";
+import { connectorHasTextRoute, correlateTextReply, landTextWords, TEXT_PROVENANCE, textInboundQitemId, type TextReplyCandidate, type TextReplyCorrelation } from "./text-route-inbound.js";
+import { stripLeadingReplyCode, TextRouteStore } from "./text-route-store.js";
+import { readTextRoutesFile, textRouteSenderNotBound } from "./text-routes.js";
 import { SeenStore, nodeStateFs, type StateFsOps } from "./slack/state-store.js";
 import type { RelayOwnerNotificationReceipt } from "../queue-transition-log.js";
 import type { QueueRepository } from "../queue-repository.js";
@@ -42,7 +46,8 @@ export const RELAY_INBOUND_MAX_BODY_BYTES = 64 * 1024;
 const EVENT_ID_PATTERN = /^[A-Za-z0-9._:-]{1,256}$/;
 const MAX_REPLY_REF_CHARS = 4096;
 const MAX_REPLY_TEXT_CHARS = 32_768;
-const VALID_SEEN_STATUS_PATTERN = /^(received|processed):([0-9a-f]{64})$/;
+/** `landed:` is a text route event whose words landed as a row (its hash is the words'), text-route-inbound.ts. */
+const VALID_SEEN_STATUS_PATTERN = /^(received|processed|landed):([0-9a-f]{64})$/;
 const SUSPECT_SEEN_STATUS = "suspect";
 
 export type RelayInboundOrdering = "after-question" | "uncertain";
@@ -50,9 +55,15 @@ export type RelayInboundOrdering = "after-question" | "uncertain";
 export interface RelayInboundEnvelope {
   eventId: string;
   sender: { handle: string };
-  replyRef: string;
+  /** Required, except on a connector that's someone's urgent text route: a phone conversation carries none, and the
+   *  daemon correlates the reply by its leading code or `inReplyTo` (text-route-inbound.ts). */
+  replyRef: string | null;
   text: string;
   ordering: RelayInboundOrdering;
+  /** A text route reply that names the text it answers (for example an iMessage inline reply): that text's deliveryId. */
+  inReplyTo?: { deliveryId: string };
+  /** When the phone or network says the reply was sent, as the bridge reports it. Shown with landed words. */
+  sentAt?: string;
 }
 
 export interface RelayInboundRequestInput {
@@ -89,6 +100,9 @@ export interface RelayInboundHandlerDeps {
 
 export interface RelayInboundHandler {
   handle(input: RelayInboundRequestInput): Promise<RelayInboundResponse>;
+  /** A text bridge saw a person's join phrase: `{ handle, eventId }`, with the persisted inbound join event's id.
+   *  Each event gets its own test and reply code; retries keep them. Older bridges may omit eventId. */
+  textRouteJoined?(input: RelayInboundRequestInput): Promise<RelayInboundResponse>;
   listOutbox?(input: RelayOutboxListInput): Promise<RelayInboundResponse>;
   ackOutbox?(input: RelayOutboxAckInput): Promise<RelayInboundResponse>;
 }
@@ -210,7 +224,8 @@ function parseInboundEnvelope(
   }
 
   const obj = parsed as Record<string, unknown>;
-  const { eventId, sender, replyRef, text, ordering } = obj;
+  const { eventId, sender, replyRef, text, ordering, inReplyTo, sentAt } = obj;
+  const replyRefGiven = replyRef !== undefined && replyRef !== null;
   if (typeof eventId !== "string" || !EVENT_ID_PATTERN.test(eventId)) {
     return {
       ok: false,
@@ -238,13 +253,8 @@ function parseInboundEnvelope(
     };
   }
 
-  if (typeof replyRef !== "string" || replyRef.length === 0 || replyRef.length > MAX_REPLY_REF_CHARS) {
-    return {
-      ok: false,
-      status: 400,
-      code: "invalid_envelope",
-      message: "replyRef must be a non-empty string",
-    };
+  if (replyRefGiven && (typeof replyRef !== "string" || replyRef.length === 0 || replyRef.length > MAX_REPLY_REF_CHARS)) {
+    return MISSING_REPLY_REF;
   }
 
   if (
@@ -253,6 +263,8 @@ function parseInboundEnvelope(
     text.length > MAX_REPLY_TEXT_CHARS ||
     text.trim().length === 0
   ) {
+    // A missing replyRef is reported first, as it always was.
+    if (!replyRefGiven) return MISSING_REPLY_REF;
     return {
       ok: false,
       status: 400,
@@ -260,6 +272,12 @@ function parseInboundEnvelope(
       message: "text must be a non-empty string without NUL bytes",
     };
   }
+
+  // The two optional text route fields only help (which text a reply names, when it was sent): one the daemon can't read
+  // is left out, and the reply is taken without it, never refused for it.
+  const named = typeof inReplyTo === "object" && inReplyTo !== null && !Array.isArray(inReplyTo) ? (inReplyTo as Record<string, unknown>).deliveryId : undefined;
+  const normalizedInReplyTo = typeof named === "string" && named.length > 0 && named.length <= 512 ? { deliveryId: named } : undefined;
+  const readableSentAt = typeof sentAt === "string" && !Number.isNaN(Date.parse(sentAt)) ? sentAt : undefined;
 
   let normalizedOrdering: RelayInboundOrdering = "uncertain";
   if (ordering !== undefined) {
@@ -279,12 +297,21 @@ function parseInboundEnvelope(
     envelope: {
       eventId,
       sender: { handle: senderObj.handle },
-      replyRef,
+      replyRef: replyRefGiven ? (replyRef as string) : null,
       text: text.trim(),
       ordering: normalizedOrdering,
+      ...(normalizedInReplyTo ? { inReplyTo: normalizedInReplyTo } : {}),
+      ...(readableSentAt ? { sentAt: readableSentAt } : {}),
     },
   };
 }
+
+const MISSING_REPLY_REF = {
+  ok: false as const,
+  status: 400,
+  code: "invalid_envelope",
+  message: "replyRef must be a non-empty string",
+};
 
 function reconstructPayloadFromReceipt(
   receipt: RelayOwnerNotificationReceipt & { qitemId: string },
@@ -556,7 +583,7 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
   const attemptedStore = new SeenStore(attemptedPath, rawStateFs);
   const deliveredStore = new SeenStore(deliveredPath, rawStateFs);
   const outboundSeenStore = new SeenStore(join(deps.home, "state", "slack-outbound-seen.jsonl"), rawStateFs);
-  const inFlightByKey = new Map<string, Promise<RelayInboundResponse>>();
+  const inFlightByKey = new Map<string, Promise<unknown>>();
 
   const loadEntities =
     deps.loadEntities ??
@@ -621,11 +648,11 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
     };
   };
 
-  const runSerialized = async (
+  const runSerialized = async <T,>(
     eventKey: string,
-    fn: () => Promise<RelayInboundResponse>,
-  ): Promise<RelayInboundResponse> => {
-    const prior = inFlightByKey.get(eventKey) ?? Promise.resolve({ status: 200, body: {} });
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const prior = inFlightByKey.get(eventKey) ?? Promise.resolve();
     const next = prior.then(
       () => fn(),
       () => fn(),
@@ -638,6 +665,61 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
         inFlightByKey.delete(eventKey);
       }
     }
+  };
+
+  /** Land a text route event's words as a row that answers nothing (text-route-inbound.ts), once per event: a replay
+   *  finds the same row, and the same eventId with other words is a conflict, as for any relay event. Runs inside the
+   *  event's serialization. */
+  const landTextEvent = async (
+    eventKey: string,
+    connectorRef: string,
+    envelope: RelayInboundEnvelope,
+    sender: { entityId: string; address: string },
+    detail: { why: string; stale?: { qitemId: string; code: string }; candidates?: TextReplyCandidate[] },
+    entities: readonly HumanFragment[],
+    /** An exact reply's event fingerprint, once known: the event may already be reserved under it (`received:`), and
+     *  one event id carrying two fingerprints reads back as a suspect record. Otherwise the words' own hash. */
+    fingerprint?: string,
+  ): Promise<RelayInboundResponse> => {
+    const landedTag = `landed:${fingerprint ?? createHash("sha256").update(envelope.text).digest("hex")}`;
+    let existing: string | undefined;
+    try {
+      existing = seenStore.statuses().get(eventKey);
+    } catch {
+      return { status: 503, body: { error: "seen_store_unavailable", seenPath, message: `Relay inbound seen-store is unreadable (${seenPath}); refusing to process or acknowledge` } };
+    }
+    if (existing !== undefined && existing.startsWith("landed:") && existing !== landedTag) {
+      return { status: 409, body: { error: "event_conflict", message: "eventId was already used with a different text" } };
+    }
+    // This event already answered its question. A replay of that same exact reply, whose question has since moved on, is
+    // the same event: deduplicated, never words to land again. Other words under that id are a conflict.
+    if (existing !== undefined && existing.startsWith("processed:")) {
+      return detail.stale
+        ? { status: 200, body: { ok: true, deduplicated: true } }
+        : { status: 409, body: { error: "event_conflict", message: "eventId was already used for a different reply" } };
+    }
+    // Words this event already landed: a replay gets their row back as it was made, and nothing is worked out again. Where
+    // uncorrelated words go depends on the open asks, so an ask answered since (or the row handed on) would move it; the
+    // create would then refuse the row's id, and the bridge would send the event again at every poll. The same holds
+    // for the retry the 503 below asks for when the seen mark failed after the row was made.
+    let landed: { qitemId: string; destination: string; deduplicated: boolean };
+    try {
+      const stored = deps.queueRepo.getById(textInboundQitemId(connectorRef, envelope.eventId));
+      landed = stored ? { qitemId: stored.qitemId, destination: stored.destinationSession, deduplicated: true } : {
+        ...await landTextWords({ repo: deps.queueRepo, home: deps.home, connectorRef, eventId: envelope.eventId,
+          entityId: sender.entityId, actorSession: sender.address, entities, senderHandle: envelope.sender.handle, text: envelope.text,
+          sentAt: envelope.sentAt ?? null, receivedAt: new Date().toISOString(), why: detail.why,
+          ...(detail.stale ? { stale: detail.stale } : {}), ...(detail.candidates ? { candidates: detail.candidates } : {}) }),
+        deduplicated: false };
+    } catch (error) {
+      return { status: 500, body: { error: "internal_error", message: `The text's words could not be landed: ${error instanceof Error ? error.message : String(error)}` } };
+    }
+    try {
+      if (existing !== landedTag) seenStore.mark(eventKey, landedTag);
+    } catch {
+      return { status: 503, body: { error: "seen_store_unavailable", seenPath, message: `Words landed as ${landed.qitemId}, but the seen-store mark failed (${seenPath}); retry safely with the same eventId` } };
+    }
+    return { status: 200, body: { ok: true, landed: detail.stale ? "stale" : "uncorrelated", deduplicated: landed.deduplicated, qitemId: landed.qitemId, destination: landed.destination } };
   };
 
   return {
@@ -658,10 +740,57 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
           },
         };
       }
-      const { envelope } = parsedEnv;
+      let envelope = parsedEnv.envelope;
+
+      // 2b. A reply from someone's urgent text route carries no replyRef: correlate it by its leading code (or the text
+      // it names), or land its words as a row that answers nothing (text-route-inbound.ts). A connector is a text route's
+      // while a route names it or once its texts carried codes, so a removed route, or a route file that stopped reading,
+      // still takes the replies to texts already sent. Elsewhere a replyRef is required, as it always was.
+      let textCtx: { entityId: string; actorSession: string; code: string; qitemId: string; text: string } | null = null;
+      if (envelope.replyRef === null) {
+        if (!connectorHasTextRoute(deps.home, authenticatedConnectorRef, deps.queueRepo.db)) {
+          return { status: MISSING_REPLY_REF.status, body: { error: MISSING_REPLY_REF.code, message: MISSING_REPLY_REF.message } };
+        }
+        const textSender = resolveRelayHandle(authenticatedConnectorRef, envelope.sender.handle, entities);
+        if (textSender.kind !== "registered") {
+          return { status: 403, body: { error: "sender_not_bound", message: textRouteSenderNotBound(authenticatedConnectorRef, envelope.sender.handle) } };
+        }
+        const textEnvelope = envelope;
+        const textEventKey = computeRelayEventKey(authenticatedConnectorRef, textEnvelope.eventId);
+        type TextBranch = { response: RelayInboundResponse } | { correlation: Extract<TextReplyCorrelation, { kind: "exact" }> };
+        const correlated = await runSerialized<TextBranch>(textEventKey, async () => {
+          const correlation = correlateTextReply({ db: deps.queueRepo.db, repo: deps.queueRepo, entityId: textSender.entityId,
+            connectorRef: authenticatedConnectorRef, text: textEnvelope.text, inReplyTo: textEnvelope.inReplyTo ?? null, entities });
+          if (correlation.kind === "verified") {
+            if (correlation.words === null) return { response: { status: 200, body: { ok: true, verified: true } } as RelayInboundResponse };
+            // It verified the route and said more: those words land too, as words that answer nothing.
+            const landed = await landTextEvent(textEventKey, authenticatedConnectorRef, textEnvelope, textSender,
+              { why: correlation.why, candidates: correlation.candidates }, entities);
+            return { response: landed.status === 200 ? { status: 200, body: { ...landed.body, verified: true } } : landed };
+          }
+          if (correlation.kind === "exact") return { correlation };
+          return { response: await landTextEvent(textEventKey, authenticatedConnectorRef, textEnvelope, textSender, correlation.kind === "stale-exact"
+            ? { why: correlation.why, stale: { qitemId: correlation.record.qitemId ?? "", code: correlation.record.code } }
+            : { why: correlation.why, candidates: correlation.candidates }, entities) };
+        });
+        if ("response" in correlated) return correlated.response;
+        const exact = correlated.correlation;
+        // A code can only be typed after its text arrived: the reply is ordered after the question. The answer on record
+        // is the person's words without the code they led with.
+        envelope = { ...envelope, text: stripLeadingReplyCode(envelope.text, exact.record.code), replyRef: exact.replyRef, ordering: "after-question" };
+        textCtx = { entityId: textSender.entityId, actorSession: textSender.address, code: exact.record.code, qitemId: exact.record.qitemId ?? "", text: textEnvelope.text };
+      }
+      const offeredReplyRef = envelope.replyRef;
+      if (offeredReplyRef === null) return { status: MISSING_REPLY_REF.status, body: { error: MISSING_REPLY_REF.code, message: MISSING_REPLY_REF.message } };
+      // A text reply whose question moved on after its code went out: its words land on the asking seat (never a 409
+      // that keeps nothing).
+      const landStaleText = async (why: string, fingerprint?: string): Promise<RelayInboundResponse> =>
+        landTextEvent(computeRelayEventKey(authenticatedConnectorRef, envelope.eventId), authenticatedConnectorRef,
+          { ...envelope, text: textCtx!.text }, { entityId: textCtx!.entityId, address: textCtx!.actorSession },
+          { why, stale: { qitemId: textCtx!.qitemId, code: textCtx!.code } }, entities, fingerprint);
 
       // 3. Decode replyRef token and enforce profile match + sender handle resolution
-      const decodedRef = decodeRelayReplyRef(envelope.replyRef);
+      const decodedRef = decodeRelayReplyRef(offeredReplyRef);
       if (!decodedRef.ok) {
         return {
           status: 400,
@@ -738,11 +867,14 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
         const resolved = resolveOfferedReplyRefContext(
           deps.home,
           deps.queueRepo,
-          envelope.replyRef,
+          offeredReplyRef,
           tokenRef,
           authenticatedConnectorRef,
         );
         if (!resolved.ok) {
+          // A 503 is a store that couldn't be read just now, not a question that moved on: it passes through, so the bridge
+          // sends the reply again and it answers then. Only a refusal (403, 409) lands the words as stale.
+          if (textCtx && resolved.status !== 503) return landStaleText(`its question is no longer the one ${textCtx.code} was sent for (${resolved.code})`);
           return {
             status: resolved.status,
             body: {
@@ -758,7 +890,7 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
           eventId: envelope.eventId,
           senderHandle: envelope.sender.handle,
           actorSession,
-          replyRef: envelope.replyRef,
+          replyRef: offeredReplyRef,
           qitemId: ref.qitemId,
           episodeKey: ref.episodeKey,
           decisionRevision: ref.decisionRevision,
@@ -794,6 +926,10 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
               },
             };
           }
+          // A text reply whose words already landed as stale: the same event again finds the same row.
+          if (textCtx && existingStatus === `landed:${fingerprint}`) {
+            return landStaleText(`its question had moved on when this reply first arrived`, fingerprint);
+          }
         } else {
           // 7. Verify current target & non-update guards only for new actions before first reservation
           const targetVerified = verifyOfferedReplyTarget(
@@ -802,6 +938,7 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
             resolved.receiptKind,
           );
           if (!targetVerified.ok) {
+            if (textCtx && targetVerified.status !== 503) return landStaleText(`its question has moved on since ${textCtx.code} was sent (${targetVerified.code})`, fingerprint);
             return {
               status: targetVerified.status,
               body: {
@@ -831,7 +968,8 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
           verb,
           qitemId: ref.qitemId,
           actorSession,
-          identityProvenance: "transport:v1",
+          // A text route's reply is recorded as text, so a plain yes on a permission ask goes to an agent to judge.
+          identityProvenance: textCtx ? TEXT_PROVENANCE : "transport:v1",
           decision,
           ...(verb === "resolve" && envelope.ordering === "after-question"
             ? { answerText: envelope.text }
@@ -917,6 +1055,10 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
               }
             }
 
+            if (textCtx && (err.code === "qitem_not_found" || err.code === "decision_revision_changed" || err.code === "qitem_already_terminal"
+              || err.code === "qitem_not_leg1_parked" || err.code === "answer_not_recorded" || err.code === "answer_not_closed")) {
+              return landStaleText(`its question changed or was settled before this reply arrived (${err.code})`, fingerprint);
+            }
             const status =
               err.code === "qitem_not_found"
                 ? 404
@@ -947,6 +1089,39 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
       });
     },
 
+    async textRouteJoined(input: RelayInboundRequestInput): Promise<RelayInboundResponse> {
+      const auth = authenticateRequest(input.authorizationHeader, "text route join");
+      if (!auth.ok) return auth.response;
+      const { connectorRef, entities } = auth;
+      let handle: unknown, eventId: unknown;
+      try { ({ handle, eventId } = JSON.parse(input.rawBody) as { handle?: unknown; eventId?: unknown }); } catch { handle = undefined; }
+      if (typeof handle !== "string" || !handle) return { status: 400, body: { error: "invalid_envelope", message: "body must be { handle: <the alias the bridge mapped the phone to> }" } };
+      if (eventId !== undefined && (typeof eventId !== "string" || !EVENT_ID_PATTERN.test(eventId))) {
+        return { status: 400, body: { error: "invalid_envelope", message: "eventId must name the persisted join event (1-256 letters, digits, dots, underscores, colons or hyphens)" } };
+      }
+      const sender = resolveRelayHandle(connectorRef, handle, entities);
+      if (sender.kind !== "registered") return { status: 403, body: { error: "sender_not_bound", message: textRouteSenderNotBound(connectorRef, handle) } };
+      const routes = readTextRoutesFile(deps.home);
+      const route = routes.ok ? routes.file.routes[sender.entityId] : undefined;
+      if (!route || route.connectorRef !== connectorRef) {
+        return { status: 409, body: { error: "text_route_not_configured", message: `${sender.entityId} has no text route on '${connectorRef}' (rig gateway human set ${sender.entityId} text-route ${connectorRef})` } };
+      }
+      const store = new TextRouteStore(deps.queueRepo.db);
+      const before = store.verification(sender.entityId, connectorRef);
+      if (before.verifiedAt) return { status: 200, body: { ok: true, joined: false, alreadyVerified: true, verifiedAt: before.verifiedAt } };
+      store.recordJoined(sender.entityId, connectorRef);
+      const joined = store.verification(sender.entityId, connectorRef);
+      // A freshly consumed phrase is a new enrollment, even if the first test was accepted but never arrived.
+      // The bridge's persisted event id keeps retries/restarts on one test; handle-only older bridges keep their old id.
+      const testId = typeof eventId === "string" ? `join-${createHash("sha256").update(eventId).digest("hex")}` : joined.joinedAt;
+      const deliveryId = `text-verify:${sender.entityId}:${connectorRef}:${testId}`;
+      const record = store.allocateReplyCode({ entityId: sender.entityId, connectorRef, deliveryId, purpose: "verify", notificationKey: null, qitemId: null, replyRef: null });
+      store.recordTestDelivery(sender.entityId, connectorRef, deliveryId);
+      const name = entities.find((entity) => entity.entityId === sender.entityId)?.displayName ?? sender.entityId;
+      return { status: 200, body: { ok: true, joined: true, deliveryId, replyCode: record.code,
+        text: `OpenRig: texts are on for ${name}. Reply ${record.code} OK to confirm.` } };
+    },
+
     async listOutbox(input: RelayOutboxListInput): Promise<RelayInboundResponse> {
       const auth = authenticateRequest(input.authorizationHeader, "relay outbox");
       if (!auth.ok) return auth.response;
@@ -970,9 +1145,10 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
       }
 
       let attemptedMap: Map<string, string>;
+      let deliveredMap: Map<string, string>;
       try {
         attemptedMap = attemptedStore.statuses();
-        deliveredStore.statuses();
+        deliveredMap = deliveredStore.statuses();
       } catch {
         return errResponse(503, "seen_store_unavailable", "Relay outbound seen store is unreadable");
       }
@@ -1000,6 +1176,18 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
             "dispatch_buffer_unavailable",
             `Pending relay envelope for ${decision.decisionId} is invalid: ${valid.error}`,
           );
+        }
+        if (p.textRoute) {
+          const reportUnknown = (detail: string) => console.warn(`${decision.decisionId}: text-route-unknown: ${detail}; sending the text as decided`);
+          const eligibility = checkCurrentTextEligibility(decision, p, { home: deps.home, queueRepo: deps.queueRepo, kept: true,
+            isLocallyAccepted: () => deliveredMap.has(decision.decisionId), reportUnknown });
+          if (eligibility.kind === "skip") {
+            if (!eligibility.permanent) continue; // A route pause/move stays reversible.
+            try {
+              recordTextSkip(deps.queueRepo, decision, p, eligibility.reason, true);
+              continue; // Settled as skipped, but frozen pending correlation remains available for a late first ack.
+            } catch (error) { reportUnknown(`the skipped outcome couldn't be recorded: ${(error as Error).message}`); }
+          }
         }
         deliveries.push(valid.envelope);
       }

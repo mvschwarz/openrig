@@ -204,10 +204,11 @@ export function validatePreRestore(
     // stay critical above.
     for (const storedEntry of startupCtx.projectionEntries ?? []) {
       const entry = reanchorShippedProjectionEntry(storedEntry, undefined, exists);
-      if (pathLike(entry.sourcePath) && !exists(entry.sourcePath)) {
-        warnings.push(`projection_drift: source root missing for ${node.logicalId}: ${entry.sourcePath} (projection will be skipped at startup; session continuity is unaffected)`);
-      }
+      // #5272: restore skips on the entry's own path only. A stale spec directory beside a present entry skips nothing.
       if (pathLike(entry.absolutePath) && !exists(entry.absolutePath)) {
+        if (pathLike(entry.sourcePath) && !exists(entry.sourcePath)) {
+          warnings.push(`projection_drift: source root missing for ${node.logicalId}: ${entry.sourcePath} (projection will be skipped at startup; session continuity is unaffected)`);
+        }
         warnings.push(`projection_drift: entry missing for ${node.logicalId}: ${entry.absolutePath} (projection will be skipped at startup; session continuity is unaffected)`);
       }
     }

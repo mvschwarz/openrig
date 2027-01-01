@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { z } from "zod";
+import { lstartToMinTs } from "./codex-thread-id.js";
 
 export function isPoolAgent(db: Database.Database, nodeId: string): boolean {
   return db.prepare("SELECT 1 FROM seat_pool_slots WHERE node_id = ? LIMIT 1").get(nodeId) !== undefined;
@@ -23,3 +24,21 @@ export function readStandbyStop(db: Database.Database, nodeId: string) {
 }
 
 export type StandbyStop = NonNullable<ReturnType<typeof readStandbyStop>>;
+
+/** Positive evidence that the tmux server a standby stop kept its pane on has ended, read from the stop's own record of
+ *  that server (its pid and start time, in `identity`): the process table reads, doesn't hide that pid, and shows no
+ *  process with it, or only one started after the server did (the pid reused). False for anything else, a census that
+ *  can't be read included: not evidence of an end. tmux's own "no server" or a missing socket isn't used: a server can
+ *  outlive its socket. */
+export async function standbyServerEnded(stop: Pick<StandbyStop, "identity">,
+  census: () => Promise<import("./process-table.js").ProcessTableCensus | null>): Promise<boolean> {
+  const [, pidText, startText] = stop.identity.split("|");
+  const pid = Number(pidText), start = Number(startText);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(start) || start <= 0) return false;
+  const table = await census().catch(() => null);
+  if (!table || table.permissionHiddenPids.includes(pid)) return false;
+  const row = table.rows.find(r => r.pid === pid);
+  if (!row) return true;
+  const started = lstartToMinTs(row.startedAt);
+  return started !== undefined && started > start;
+}

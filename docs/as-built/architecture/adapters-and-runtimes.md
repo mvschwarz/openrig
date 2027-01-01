@@ -489,9 +489,18 @@ installed by `herdr-app-install.ts`.
 
 Before reconciliation, `startup.ts` calls `selectTmuxServer` in
 `domain/tmux-server-selection.ts`. `terminal.tmux_server` defaults to `inherit`;
-`isolated` selects a socket derived from the canonical OpenRig home. The effective
+`isolated` selects a socket derived from the canonical OpenRig home. Unset, a new home
+whose first kernel boot finds another home's seats on the server it would inherit
+isolates itself and keeps that server (see `docs/reference/tmux-servers.md`). The effective
 choice is persisted in `tmux-server.json`. A registered live seat, or an
-uninspectable old server, defers a requested change until a later restart.
+uninspectable old server, defers a requested change until a later restart. An
+inherited start whose launching environment names a different server (a restart inside
+another home's tmux session, or a plain-shell restart of a daemon first started inside
+tmux) is deferred the same way, but only while this home's
+seats are listed on the old server, and its record stays unpinned. Startup gives the
+selection's note, and the startup reconcile's unseen seats and other homes'
+namesakes (`startupServerMismatchNote`), to the kernel status `rig status` prints;
+transcript capture isn't reattached to those namesakes.
 The persisted `pinned` flag and active marker make isolation and migration records
 mandatory, while ordinary inherited records remain advisory. Returning to inheritance
 commits an unpinned record before clearing the marker, so offline cleanup cannot reuse

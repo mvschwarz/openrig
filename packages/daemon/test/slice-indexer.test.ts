@@ -1689,4 +1689,48 @@ describe("#2727 in-place slice closure bucketing", () => {
     expect(byName.get("03-superseded")?.status).toBe("closed");
     expect(byName.get("04-active")?.status).toBe("active");
   });
+
+  it.each(["PLANNER-BRIEF.MD", "Planner-Brief.Md"])(
+    "reads fallback frontmatter from %s while skipping non-markdown files",
+    (fileName) => {
+      const slicesDir = path.join(tmpRoot, "missions", "m-case", "slices");
+      writeSlice(slicesDir, "01-brief-only", {
+        "AAA-IGNORE.TXT": "---\ntitle: Ignored Txt\nstatus: done\nrail-item: PL-000\n---\n",
+        "AAA-IGNORE.MDX": "---\ntitle: Ignored Mdx\nstatus: done\nrail-item: PL-001\n---\n",
+        [fileName]: "---\ntitle: Uppercase Brief\nstatus: active\nrail-item: PL-901\n---\n# Brief\n",
+      });
+
+      const indexer = new SliceIndexer({ slicesRoot: path.join(tmpRoot, "missions"), dogfoodEvidenceRoot: null, db });
+      const slice = indexer.get("01-brief-only");
+      expect(slice).toBeTruthy();
+      expect(slice!.displayName).toBe("Uppercase Brief");
+      expect(slice!.status).toBe("active");
+      expect(slice!.railItem).toBe("PL-901");
+    },
+  );
+
+  it("prefers lowercase .md fallback frontmatter over uppercase .MD siblings, falling back when lowercase has none", () => {
+    const slicesDir = path.join(tmpRoot, "missions", "m-case-prec", "slices");
+    writeSlice(slicesDir, "01-both", {
+      "00-DRAFT.MD": "---\ntitle: Uppercase Draft\nstatus: draft\nrail-item: PL-001\n---\n",
+      "01-brief.md": "---\ntitle: Lowercase Brief\nstatus: active\nrail-item: PL-002\n---\n",
+    });
+    writeSlice(slicesDir, "02-empty-lower", {
+      "00-DRAFT.MD": "---\ntitle: Uppercase Fallback\nstatus: active\nrail-item: PL-003\n---\n",
+      "01-notes.md": "# No frontmatter here\n",
+    });
+
+    const indexer = new SliceIndexer({ slicesRoot: path.join(tmpRoot, "missions"), dogfoodEvidenceRoot: null, db });
+    const both = indexer.get("01-both");
+    expect(both).toBeTruthy();
+    expect(both!.displayName).toBe("Lowercase Brief");
+    expect(both!.status).toBe("active");
+    expect(both!.railItem).toBe("PL-002");
+
+    const fallback = indexer.get("02-empty-lower");
+    expect(fallback).toBeTruthy();
+    expect(fallback!.displayName).toBe("Uppercase Fallback");
+    expect(fallback!.status).toBe("active");
+    expect(fallback!.railItem).toBe("PL-003");
+  });
 });

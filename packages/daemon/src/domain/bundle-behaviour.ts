@@ -393,7 +393,9 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
               if (seen.has(once)) continue;
               seen.add(once);
               const named = effectiveNames.get(once) ?? selected;   // what the seat's folder and the merged files call it
-              if ("runtime" in resource && resource.runtime !== runtime) continue;
+              const portableMcp = category === "runtimeResources" && "type" in resource && resource.type === "mcp_servers"
+                && (runtime === "claude-code" || runtime === "codex");
+              if ("runtime" in resource && resource.runtime !== runtime && !(portableMcp && resource.runtime === "*")) continue;
               if (category === "plugins" && "pluginType" in resource &&
                 ((resource.pluginType === "codex" && runtime === "claude-code") || (resource.pluginType === "claude" && runtime === "codex"))) continue;
               const ref = "source" in resource ? resource.source.path : resource.path;
@@ -404,6 +406,7 @@ export function describeBundleBehaviour(input: DescribeBundleInput): BundleBehav
               }
               else view.toldFiles.push(fact);
               if (category === "guidance") continue; // the managed destination is listed once per seat
+              if (portableMcp) continue; // Delivered as native launch options; no resource file is projected.
               const root = runtime === "claude-code" ? ".claude" : runtime === "codex" ? ".agents" : undefined;
               if (root && category === "skills") write(seat, category, "seat_cwd", `${root}/skills/${named}`, fact.sourceRefs);
               else if (root && category === "plugins") write(seat, category, "seat_cwd", `${runtime === "codex" ? ".codex" : root}/plugins/${named}`, fact.sourceRefs);

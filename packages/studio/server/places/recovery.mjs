@@ -61,7 +61,8 @@ export async function conditionsOf({ here, machines = [], openOf = async () => n
   // its terminal; askKey and last let Needs you drop it when the agent's own ask card already answers it (askedAlready below).
   const prompts = (/** @type {any[]} */ agents, /** @type {string} */ key, /** @type {string} */ machine, /** @type {string | null} */ mid) => {
     for (const a of agents) {
-      if (recoveryOf(a)?.reason !== "prompt" || typeof a.id !== "string") continue;
+      // A shell's prompt in an agent's pane (Core: the agent dropped to its shell, about.agentGone) is no agent waiting on an answer.
+      if (recoveryOf(a)?.reason !== "prompt" || typeof a.id !== "string" || a.about?.agentGone === true) continue;
       const name = String(a.name ?? a.seat ?? a.id), cmd = typeof (a.about?.promptCommand ?? a.promptCommand) === "string" ? String(a.about?.promptCommand ?? a.promptCommand) : "";
       const prog = !cmd && typeof (a.about?.promptProgram ?? a.promptProgram) === "string" ? String(a.about?.promptProgram ?? a.promptProgram) : "";
       out.push({ id: `recovery:prompt:${key}:${a.id}`, kind: "prompt", where: machine, agents: [name], agent: a.id, ...(cmd ? { command: cmd } : prog ? { program: prog } : {}),

@@ -67,6 +67,7 @@ export interface NodeInventoryEntry {
     remainingPercentage: number | null;
     contextWindowSize: number | null;
     availability: string | null;
+    reporter?: "harness" | null;
     sampledAt: string | null;
     fresh: boolean;
     totalInputTokens?: number | null;

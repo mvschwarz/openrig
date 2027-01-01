@@ -128,12 +128,14 @@ describe("rig context — address fork + profile verb (Atom 4d)", () => {
     const withAddr = await run(port, ["get", "packs/smoke/notes.md#welcome"]);
     expect(hits.some((h) => h.startsWith("/api/context-packs/library/resolve-address"))).toBe(true);
     expect(hits.some((h) => h.startsWith("/api/context-packs/library/by-ref"))).toBe(false);
-    expect(withAddr.logs.join("\n")).toBe("THE SPAN BYTES");
+    expect(withAddr.logs).toEqual([]);
+    expect(withAddr.writes.join("")).toBe("THE SPAN BYTES");
 
     hits.length = 0;
     const bare = await run(port, ["get", "packs/smoke"]);
     expect(hits.some((h) => h.startsWith("/api/context-packs/library/resolve-address"))).toBe(false);
-    expect(bare.logs.join("\n")).toContain("WHOLE PACK BUNDLE");
+    expect(bare.logs).toEqual([]);
+    expect(bare.writes.join("")).toBe("WHOLE PACK BUNDLE");
 
     hits.length = 0;
     const wholeFile = await run(port, ["get", "packs/smoke/notes.md"]);
@@ -281,10 +283,10 @@ describe("rig context — address fork + profile verb (Atom 4d)", () => {
 
   it("PROFILE VERB: composes by situation with the grant params threaded, pieces labeled on stdout, budget + provenance warnings on stderr", async () => {
     hits.length = 0;
-    const out = await run(port, ["profile", "packs/smoke", "--situation", "handover", "--runtime", "claude", "--profile", "codex-coverage", "--rig", "r1", "--seat", "s1", "--mission", "release-x", "--slice", "slice-y", "--budget", "4"]);
+    const out = await run(port, ["profile", "packs/smoke", "--situation", "handover", "--runtime", "claude", "--profile", "codex-coverage", "--rig", "r1", "--seat", "s1", "--project", "selected", "--mission", "release-x", "--slice", "slice-y", "--budget", "4"]);
     const profileHit = hits.find((h) => h.startsWith("/api/context-packs/library/by-ref/profile"))!;
     expect(profileHit).toBeDefined();
-    for (const frag of ["situation=handover", "runtime=claude", "profile=codex-coverage", "rig=r1", "seat=s1", "mission=release-x", "slice=slice-y", "budget=4"]) {
+    for (const frag of ["situation=handover", "runtime=claude", "profile=codex-coverage", "rig=r1", "seat=s1", "project=selected", "mission=release-x", "slice=slice-y", "budget=4"]) {
       expect(profileHit).toContain(frag);
     }
     const stdout = out.logs.join("\n");
