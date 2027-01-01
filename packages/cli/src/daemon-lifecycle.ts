@@ -2527,20 +2527,24 @@ export async function getDaemonStatus(
     try {
       const res = await probeHealthzWithSettle(deps, `http://${formatDaemonHostForUrl(configured.host)}:${configured.port}/healthz`);
       const ev = await readHealthEvidence(res);
-      // Only an address answered: whose daemon is it? Another home's is said (status reads unverified); commands use it either way.
+      const health = {
+        healthy: ev.healthy,
+        reason: ev.reason,
+        eventLoop: ev.eventLoop,
+        ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}),
+        ...(ev.version ? { version: ev.version } : {}),
+      };
+      // Only an address answered: whose daemon is it? Another home's is said (status reads unverified); commands use it either
+      // way, so what it reported about itself (its terminals, background work, version) is kept for them, as for this home's.
       const owner = await noRecordOwner(deps, ev);
-      if (owner.otherHome) return { state: "unverified", port: configured.port, host: configured.host, otherHome: owner.otherHome };
+      if (owner.otherHome) return { state: "unverified", port: configured.port, host: configured.host, otherHome: owner.otherHome, ...health };
       return {
         state: "running",
         restartMayRefuse: "no-record",
         ...owner,
         port: configured.port,
         host: configured.host,
-        healthy: ev.healthy,
-        reason: ev.reason,
-        eventLoop: ev.eventLoop,
-        ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}),
-        ...(ev.version ? { version: ev.version } : {}),
+        ...health,
       };
     } catch (err) {
       // #5755: a selected home's command whose record went away stops here, never probing the configured or default daemon.
