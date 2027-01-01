@@ -438,37 +438,37 @@ export function recordDaily(records, rel, { team, since, until }) {
   return file;
 }
 
-// What `draft post` last gathered for each team and writer (<data folder>/press-daily-drafts/, one per team, writer and day), so a daily post still records its window when the writer
+// What `draft post` last gathered for each team and writer (<data folder>/press-daily-drafts/, one file per save, never rewritten by another's), so a daily post still records its window when the writer
 // rewrote the draft file and lost its `daily` block.
 const draftsOf = (records) => `${records}-drafts`;
 function draftsKept(records) {
   let names = []; try { names = fs.readdirSync(draftsOf(records)).filter((n) => n.endsWith(".json")); } catch { return []; }
-  return names.map((n) => { try { return JSON.parse(fs.readFileSync(path.join(draftsOf(records), n), "utf8")); } catch { return null; } })
-    .filter((d) => d && typeof d.team === "string" && TEAM.test(d.team) && Number.isFinite(Date.parse(d.since ?? "")) && Number.isFinite(Date.parse(d.until ?? "")));
+  const saved = names.map((n) => { try { return JSON.parse(fs.readFileSync(path.join(draftsOf(records), n), "utf8")); } catch { return null; } })
+    .filter((d) => d && typeof d.team === "string" && TEAM.test(d.team) && Number.isFinite(Date.parse(d.since ?? "")) && Number.isFinite(Date.parse(d.until ?? "")))
+    .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
+  // A team's drafts by one writer on one day are one window: the earliest start and end saved, so whichever is posted, nothing is skipped.
+  const days = new Map();
+  for (const d of saved) {
+    const key = JSON.stringify([d.team, d.author, d.date]), had = days.get(key);
+    days.set(key, had ? { ...d, since: Date.parse(had.since) < Date.parse(d.since) ? had.since : d.since, until: had.until } : d);
+  }
+  return [...days.values()];
 }
 
-/** Keep a daily draft's window. A second draft of the same day keeps the first one's: whichever of the two is posted, nothing is skipped.
+/** Keep a daily draft's window (draftsKept answers a day's earliest).
  *  Another day's draft never replaces it (the earlier one may still be unposted); this writer's month-old ones are cleared. */
 export function keepDraft(records, { team, pod, rig, date, author, since, until }) {
   // A digest of the exact address: seats may differ only in "_", "-" or case, and each keeps its own.
   const who = author ? createHash("sha256").update(String(author)).digest("hex").slice(0, 16) : "";
   if (!records || !who || !/^\d{4}-\d{2}-\d{2}$/.test(date ?? "") || typeof team !== "string" || !TEAM.test(team)) return;
-  const dir = draftsOf(records), name = `${team}.${who}.${date}.json`, file = path.join(dir, name);
-  const kept = () => draftsKept(records).find((d) => d.team === team && d.author === author && d.date === date);
+  // Each window saved has its own file, so drafts saved at once can't undo each other: nothing is read before writing.
+  const dir = draftsOf(records), file = path.join(dir, `${team}.${who}.${date}.${Date.parse(since)}-${Date.parse(until)}.json`);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  const write = (window) => fs.writeFileSync(tmp, JSON.stringify({ team, pod, ...(rig ? { rig } : {}), date, author, ...window }) + "\n");
-  const had = kept();
-  write({ since: had?.since ?? since, until: had?.until ?? until });
-  // The day's first save links (which never replaces a file), so one that arrived meanwhile is seen and the earlier window kept.
-  let first = false;
-  if (!had) try { fs.linkSync(tmp, file); fs.rmSync(tmp); first = true; } catch (e) {
-    const other = e.code === "EEXIST" ? kept() : null;   // any other failure: a folder that can't link is written as before
-    if (other) write({ since: other.since, until: other.until < until ? other.until : until });
-  }
-  if (!first) fs.renameSync(tmp, file);
+  fs.writeFileSync(tmp, JSON.stringify({ team, pod, ...(rig ? { rig } : {}), date, author, since, until }) + "\n");
+  fs.renameSync(tmp, file);
   for (const n of fs.readdirSync(dir)) {
-    const day = n.startsWith(`${team}.${who}.`) ? Date.parse(n.slice(team.length + who.length + 2, -".json".length)) : NaN;
+    const day = n.startsWith(`${team}.${who}.`) ? Date.parse(n.slice(team.length + who.length + 2, team.length + who.length + 2 + "YYYY-MM-DD".length)) : NaN;
     if (day < Date.parse(date) - KEEP_MS) fs.rmSync(path.join(dir, n), { force: true });
   }
 }

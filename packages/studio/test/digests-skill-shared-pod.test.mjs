@@ -362,3 +362,15 @@ test("two drafts saved at once keep the earlier window, whichever is saved first
     assert.equal(keptDraft(records, { id: "dev", author, now: Date.parse(`${D0}T20:00:00Z`) })?.until, early);
   }
 });
+
+test("a draft save never rewrites the file another save wrote, and the day's earliest window is answered", { skip }, (t) => {
+  const w = world(t), records = path.join(w.dir, "data", "press-daily"), drafts = `${records}-drafts`, author = "dev-lead@starter";
+  const since = "2030-01-13T05:00:00.000Z", save = (hour) => keepDraft(records, { team: "dev", pod: "dev", rig: "starter", date: D0, author, since, until: `${D0}T${hour}:00:00.000Z` });
+  const files = () => Object.fromEntries(fs.readdirSync(drafts).map((n) => [n, fs.readFileSync(path.join(drafts, n), "utf8")]));
+  for (const hour of ["06", "05", "07"]) {
+    const before = fs.existsSync(drafts) ? files() : {};
+    save(hour);
+    for (const [name, text] of Object.entries(before)) assert.equal(files()[name], text, `${name} after the ${hour}:00 save`);
+  }
+  assert.equal(keptDraft(records, { id: "dev", author, now: Date.parse(`${D0}T20:00:00Z`) })?.until, `${D0}T05:00:00.000Z`);
+});
