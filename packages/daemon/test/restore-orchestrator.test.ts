@@ -2489,6 +2489,53 @@ describe("RestoreOrchestrator", () => {
     expect(result.result.nodes[0]!.status).not.toBe("failed");
     expect(result.result.notStarted).toEqual([{ nodeId: current, logicalId: "peer", reason: "probe_failed" }]);
     expect(result.result.warnings.join("\n")).not.toContain("peer's session ended");
+    // It was never seen live, so its warning doesn't say it was.
+    expect(result.result.warnings.join("\n")).toContain("peer's liveness probe failed while this restore was starting, so restore didn't start it");
+  });
+
+  // The absent control beside it: the seat recreated on every lease call has no session in tmux. The copy that appears after the
+  // choice's one late-lease step holds no lease at all, so restore changes nothing about it: its session isn't marked detached (nor its
+  // grants revoked with that), and it's named as not started. Its stable peer restores.
+  it("a recreated seat that's absent and holds no lease isn't marked detached, and its peer restores", async () => {
+    const snap = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }, { logicalId: "peer", role: "worker", runtime: "claude-code" }], edges: [] });
+    let current = snap.data.nodes.find((node) => node.logicalId === "peer")!.id;
+    let currentSession = "";
+    const guard = leaseGuard(new Set(), { strict: true, onLease: (call) => {
+      db.prepare("DELETE FROM nodes WHERE id = ?").run(current);
+      current = rigRepo.addNode(snap.rigId, "peer", { role: "worker", runtime: "claude-code" }).id;
+      currentSession = sessionRegistry.registerSession(current, `peer-late${call}@r99`).id;
+      sessionRegistry.updateStatus(currentSession, "running");
+    } });
+    const tmux = { ...mockTmux(), probeSession: vi.fn(async () => ({ state: "absent" })), hasSession: vi.fn(async () => false), deliveryGuard: guard } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    expect(guard.calls.length).toBeLessThan(15);
+    expect(guard.ownsCustody(current)).toBe(false);
+    expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(currentSession)).toEqual({ status: "running" });
+    expect(result.result.notStarted).toEqual([{ nodeId: current, logicalId: "peer", reason: "ended" }]);
+    expect(result.result.nodes.map((n) => [n.logicalId, n.status === "failed"])).toEqual([["worker", false]]);
+  });
+
+  // In the last choice, a refusal that names no seat (an older guard) still spends the ordinary tries: it can't keep the choice going on
+  // late seats' ids alone. Here a starting seat's writing lease is refused each time, unnamed, while a recreated seat reads unknown.
+  it("in the last choice, a refusal that names no seat ends within the ordinary tries", async () => {
+    const snap = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }, { logicalId: "peer", role: "worker", runtime: "claude-code" }], edges: [] });
+    const workerId = snap.data.nodes.find((node) => node.logicalId === "worker")!.id;
+    let current = snap.data.nodes.find((node) => node.logicalId === "peer")!.id;
+    const guard = leaseGuard(new Set([workerId]), { namesRefusedSeat: false, strict: true, onLease: (call) => {
+      db.prepare("DELETE FROM nodes WHERE id = ?").run(current);
+      current = rigRepo.addNode(snap.rigId, "peer", { role: "worker", runtime: "claude-code" }).id;
+      sessionRegistry.updateStatus(sessionRegistry.registerSession(current, `peer-late${call}@r99`).id, "running");
+    } });
+    const tmux = { ...mockTmux(), probeSession: vi.fn(async (name: string) => ({ state: name.startsWith("peer-late") ? "unavailable" : "absent" })),
+      hasSession: vi.fn(async () => false), deliveryGuard: guard } as unknown as TmuxAdapter;
+
+    // The guard keeps refusing the worker's writing lease, so the restore ends with its refusal, as it did before a late seat existed.
+    await expect(createOrchestrator({ tmux }).restore(snap.id)).rejects.toMatchObject({ code: "draft_aware_lifecycle" });
+    expect(guard.calls.length).toBeLessThan(20);
   });
 
   // Live when the leases were chosen, gone by the re-check under them: the seat holds only a custody lease, so restore drops its
