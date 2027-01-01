@@ -22,6 +22,12 @@ test("the link starts only the sign-in this machine still needs, once, never bes
   assert.equal(startFromLink(open, "claude", NOW), "", "one is open: show it, never a second");
   const finishing = { signin: { current: { claude: { signedIn: false } }, attempts: [{ provider: "claude", status: "verifying", createdAt: "2026-12-12T04:59:00Z" }] } };
   assert.equal(startFromLink(finishing, "claude", NOW), "", "one is finishing");
+  // A Claude sign-in waiting to be put in place keeps its Finish or Try again: a stale ?start=claude never starts a login over it (CodeRabbit
+  // on #5331). Codex's link is unchanged.
+  const placing = { signin: { current: { claude: { signedIn: false }, codex: { signedIn: false } }, accounts: { claude: [{ accountId: "claude-aaaaaaaaaaaa", label: "m", active: false }] },
+    attempts: [{ provider: "claude", attemptId: "a1", status: "verified", activation: "failed", accountId: "claude-aaaaaaaaaaaa", createdAt: "2026-12-12T04:50:00Z" }] } };
+  assert.equal(startFromLink(placing, "claude", NOW), "", "a placement waits: no new Claude login");
+  assert.equal(startFromLink({ signin: { ...placing.signin, attempts: [{ ...placing.signin.attempts[0], activation: "set" }] } }, "claude", NOW), "claude", "CONTROL: placed, so a needed sign-in still starts");
 });
 
 test("the link's provider is read once and taken off the address at once (a reload or Back never starts a second)", () => {

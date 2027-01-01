@@ -54,6 +54,23 @@ describe("the waiting view's reused statements", () => {
     expect(new WaitingStatements(db).hasTable("late_table")).toBe(true);
   });
 
+  it("counts network request status transitions without counting unrelated daemon notes or fired wakes", () => {
+    const db = connection();
+    db.exec("CREATE TABLE network_requests (local_qitem_id TEXT PRIMARY KEY)");
+    db.prepare("INSERT INTO network_requests VALUES ('network-request')").run();
+    transition(db, "network-request", "blocked");
+    const unrelated = transition(db, "other", "blocked");
+    const changed = transition(db, "network-request", "blocked", "daemon@kernel");
+    transition(db, "other", "blocked", "daemon@kernel");
+    const fired = transition(db, "network-request", "blocked", "daemon@kernel");
+    db.prepare("INSERT INTO queue_transition_wakes VALUES (?, 'network-request', 'fired')").run(fired);
+    expect(lastMeaningfulTransition(db, "network-request")?.id).toBe(changed);
+    expect(lastMeaningfulTransition(db, "other")?.id).toBe(unrelated);
+    const many = lastMeaningfulTransitionMany(db, ["network-request", "other"]);
+    expect(many.get("network-request")?.id).toBe(changed);
+    expect(many.get("other")?.id).toBe(unrelated);
+  });
+
   it("reuses one statement per text and connection, never across connections, and caps the cached texts", () => {
     const one = connection();
     const two = connection();

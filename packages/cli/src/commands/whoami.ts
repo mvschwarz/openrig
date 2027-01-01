@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { printCommandError } from "../cli-error.js";
 import { callerAncestors, callerOwnsPane, tmuxNamesServer, type CallerAncestors } from "../caller-pane.js";
 import { Command } from "commander";
 import { readOwnHostName, resolveEffectiveHost } from "../host-selection.js";
@@ -348,10 +349,9 @@ left out. --all-peers lists every one (today's compact output).`)
 
       const source = resolveIdentitySource(opts);
       if (!source) {
-        console.error(process.env["TMUX_PANE"] && !tmuxNamesServer()
+        printCommandError(process.env["TMUX_PANE"] && !tmuxNamesServer()
           ? "Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and couldn't confirm it's this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME."
-          : "Cannot determine identity. Run inside an OpenRig-managed session, or use --session or --node-id.");
-        process.exitCode = 1;
+          : "Cannot determine identity. Run inside an OpenRig-managed session, or use --session or --node-id.", "identity_unknown", opts.json);
         return;
       }
       const status = await getDaemonStatus(deps.lifecycleDeps);

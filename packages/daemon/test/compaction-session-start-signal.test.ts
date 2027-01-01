@@ -6,7 +6,7 @@
 // and all of that survives a restart. The real enforcer, delivery guard and session transport over a fake tmux; the report is
 // the injected `compactSignalSince`, which production reads from the persisted SessionStart hook events.
 import {afterEach, expect, it, vi} from 'vitest';
-import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync} from 'node:fs';
+import {mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync, chmodSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -191,6 +191,39 @@ it('a seat that compacts on its own while the /compact waits for idle gets no /c
   expect(compacts(f)).toHaveLength(0);
   expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
   expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
+});
+
+it('seat freshness refreshed before a /compact that waited for idle reaches the restore after the seat compacts on its own, told once it is delivered', async () => {
+  const f = fixture();
+  const told = 'OpenRig: what OpenRig keeps for this seat changed since this conversation began.\n- OpenRig updated its blocks SOP.md in /w/CLAUDE.md.';
+  const seatFreshnessBeforeCompact = vi.fn(() => told);
+  const seatFreshnessDelivered = vi.fn();
+  const e = f.daemon({seatFreshnessBeforeCompact, seatFreshnessDelivered});
+  await e.maybeAutoCompact(high); const map = completeMap(e);
+  // The refresh runs, then the /compact is held before any input while the seat is busy.
+  vi.spyOn(f.transport, 'send').mockResolvedValueOnce({ok: false, reason: 'wait_for_idle_timeout', inputPhase: 'not_reached', sent: false} as any);
+  expect(await e.maybeAutoCompact(high)).toMatchObject({triggered: false, reason: 'waiting_for_idle'});
+  expect(seatFreshnessBeforeCompact).toHaveBeenCalledTimes(1);
+  expect(compacts(f)).toHaveLength(0);
+  // The seat compacts on its own before OpenRig sends /compact.
+  f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  await tick(e);
+  expect(seatFreshnessDelivered).not.toHaveBeenCalled();
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
+  for (let i = 0; i < 4; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(restores(f)[0]).toContain(OWN);
+  expect(restores(f)[0]).toContain(`After the restore, take this in too. Just before this compaction:\n${told}`);
+  expect(compacts(f)).toHaveLength(0);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  // Told once, after the restore request carrying it went in.
+  expect(seatFreshnessDelivered).toHaveBeenCalledTimes(1);
+  expect(seatFreshnessDelivered).toHaveBeenCalledWith(expect.objectContaining({sessionName: seat}), told);
+  const sendText = (f.transport as any).tmuxAdapter.sendText as ReturnType<typeof vi.fn>;
+  const restoreWrite = sendText.mock.calls.findIndex((call) => String(call[1]).includes('restoring this Claude session after compaction'));
+  expect(seatFreshnessDelivered.mock.invocationCallOrder[0]!).toBeGreaterThan(sendText.mock.invocationCallOrder[restoreWrite]!);
+  expect(seatFreshnessBeforeCompact).toHaveBeenCalledTimes(1);
 });
 
 it('a report that lands while the paste is prepared, after the first write check, gets no /compact, and the restore request names the map', async () => {
@@ -815,6 +848,100 @@ it('a report after the watch ends, or for a seat that has a new occupant, owes n
   expect(sequences(g)).toEqual({boundaries: 0, restores: 0, audits: 0});
 });
 
+// An adopt (the same process registered again, no launch) keeps the late watch, so a late report still owes
+// the sequence once; a ledger that can't be read keeps the watch without owing anything until it can.
+it('an adopt keeps the late watch: a late report from the same process owes the sequence once', async () => {
+  const f = fixture();
+  const e = await compact(f, {sameOccupantByAdoption: (_s: string, a: string, b: string) => [a, b].sort().join() === 'generation-one,generation-two'});
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) await tick(e);
+  f.generation('generation-two');
+  for (let i = 0; i < 2; i++) await tick(e);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  for (let i = 0; i < 4; i++) { f.advance(POLL); await tick(e); }
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
+it('an adoption relation that can\'t be read keeps the late watch and owes nothing until it can, then once', async () => {
+  const f = fixture();
+  let readable = false;
+  const e = await compact(f, {sameOccupantByAdoption: () => (readable ? true : null)});
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) await tick(e);
+  f.generation('generation-two');
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  readable = true;
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
+// An adoption relation the ledger can't read is not a proven replacement. Owed steps are neither sent nor
+// ended (no occupant_replaced); once the relation reads, they go once. A known launch still ends them (the test above).
+it('owed steps whose occupant relation can\'t be read are kept, not ended as replaced, and go once when it reads', async () => {
+  const f = fixture();
+  let readable = false;
+  const ended = vi.fn();
+  const e = await compact(f, {sameOccupantByAdoption: () => (readable ? true : null), onCompactionDebtEnded: ended});
+  f.generation('generation-two');
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 4; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  expect(ended.mock.calls.map(([end]) => end.reason)).not.toContain('occupant_replaced');
+  readable = true;
+  for (let i = 0; i < 8; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(ended.mock.calls.map(([end]) => end.reason)).not.toContain('occupant_replaced');
+});
+
+// After a same-occupant adoption, the relation can read "same" through a stage's write and become unreadable just after its
+// Enter. The delivered stage is still this attempt's and this occupant's: it advances, and is never sent again on the next
+// readable poll. Only a known replacement or a changed attempt stops it.
+it('a stage delivered while the relation read "same", then unreadable just after, advances and is sent once', async () => {
+  const f = fixture();
+  let enters = 0, seen = 0;
+  const tmux = (f.transport as any).tmuxAdapter;
+  const sendKeys = tmux.sendKeys;
+  tmux.sendKeys = async (target: string, keys: string[]) => { const r = await sendKeys(target, keys); if (keys.includes('Enter')) enters++; return r; };
+  // Unreadable on the first read after each Enter, readable otherwise.
+  const relation = () => { if (enters !== seen) { seen = enters; return null; } return true; };
+  const e = await compact(f, {sameOccupantByAdoption: relation});
+  f.generation('generation-two');
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 12; i++) await tick(e);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
+// An attempt whose occupant relation can't be read is kept (only a known replacement ends it), and its input still goes:
+// unknown is not evidence of another occupant. The delivery is reported, once per write.
+it('an attempt whose occupant relation can\'t be read still delivers its /compact once, and says so', async () => {
+  const f = fixture();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const e = f.daemon({sameOccupantByAdoption: () => null});
+  await e.maybeAutoCompact(high); completeMap(e);
+  f.generation('generation-two');
+  await e.maybeAutoCompact(high);
+  expect(compacts(f)).toHaveLength(1);
+  expect(warn.mock.calls.filter(([m]) => String(m).includes("occupant relation can't be read"))).toHaveLength(1);
+});
+
+// An unreadable relation keeps the attempt, but the operator's own off switch still applies to it: turned off, it stops, and no
+// /compact goes.
+it('an attempt kept for an unreadable relation still stops when compaction is turned off, and sends no /compact', async () => {
+  const f = fixture();
+  const e = f.daemon({sameOccupantByAdoption: () => null});
+  await e.maybeAutoCompact(high); completeMap(e);
+  f.generation('generation-two');
+  f.policy.enabled = false;
+  e.reconcilePreparations();
+  await tick(e);
+  expect(compacts(f)).toHaveLength(0);
+  expect(e.getPreparationState(seat)?.status).toBe('stopped');
+});
+
 it('a restart while the steps wait keeps the wait: nothing goes early, the bound runs from the original write, and a report releases them', async () => {
   const f = fixture(); const first = await compact(f);
   f.advance(4 * 60_000); await tick(first);
@@ -1261,6 +1388,211 @@ it('an occupant unreadable at restart keeps the unconfirmed attempt until it rea
   for (let i = 0; i < 5; i++) await tick(restarted);
   expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
   expect(compacts(f)).toHaveLength(1);
+});
+
+// An adoption relation that can't be read at restart keeps the deferred recovery through every poll until
+// it reads, then recovers it once; a cancel recorded after the /compact still holds once it reads.
+it('an adoption relation unread at restart keeps the late watch through polls, then its late report restores once', async () => {
+  const f = fixture(); const first = await compact(f, {}, conv);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(first);
+  expect(recordOf(first).phase).toBe('ended');
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  for (let i = 0; i < 4; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 0, restores: 0, audits: 0});
+  readable = true;
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 6; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  expect(compacts(f)).toHaveLength(1);
+});
+
+// Restart recovery reads the newest record's occupant relation once and decides from that one read: a later read that
+// faults can't end its owed work as replaced.
+it('restart recovery reads the occupant relation once: a fault on another read can\'t end the owed late watch', async () => {
+  const f = fixture(); const first = await compact(f, {}, conv);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT); await tick(first);
+  expect(recordOf(first).phase).toBe('ended');
+  f.generation('generation-two');
+  const answers: Array<boolean | null> = [true, null];
+  const ended = vi.fn();
+  const restarted = f.daemon({sameOccupantByAdoption: () => (answers.length ? answers.shift()! : true), onCompactionDebtEnded: ended});
+  await tick(restarted);
+  expect(ended.mock.calls.map(([end]) => end.reason)).not.toContain('occupant_replaced');
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 6; i++) await tick(restarted);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+});
+
+// An older cancel is judged by its own relation, not the newest record's: when the newest reads the same and the cancel's can't be
+// read, the cancel is kept for a later read, and holds once it reads.
+it('an older cancel whose own relation can\'t be read at restart is kept, and holds once it reads', async () => {
+  const f = fixture(); const first = await compact(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) await tick(first);
+  first.cancelPreparation(seat);
+  // A later explicit request, itself cancelled before its /compact: it doesn't replace the earlier cancel's stop.
+  f.generation('generation-two');
+  const adopted = f.daemon({sameOccupantByAdoption: () => true});
+  f.advance(10 * POLL);
+  void adopted.triggerManualCompact(conv);
+  await tick(adopted);
+  adopted.cancelPreparation(seat);
+  f.generation('generation-three');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: (_s: string, a: string, b: string) =>
+    [a, b].includes('generation-one') ? (readable ? true : null) : true});
+  await tick(restarted);
+  readable = true;
+  for (let i = 0; i < 2; i++) await tick(restarted);
+  // The cancel holds automatic preparation back: a high sample starts nothing new.
+  f.advance(10 * POLL);
+  await restarted.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(1);
+  expect(restarted.getPreparationState(seat)?.status).toBe('stopped');
+});
+
+it('an operator\'s cancel after the /compact, with the adoption relation unread at restart, still holds once it reads', async () => {
+  const f = fixture(); const first = await compact(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) await tick(first);
+  first.cancelPreparation(seat);
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  for (let i = 0; i < 4; i++) await tick(restarted);
+  readable = true;
+  for (let i = 0; i < 2; i++) await tick(restarted);
+  // The cancel holds automatic preparation back: a high sample starts nothing new.
+  f.advance(10 * POLL);
+  await restarted.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(1);
+  expect(restarted.getPreparationState(seat)?.status).toBe('stopped');
+});
+
+// The same cancel, with automatic admission reached while the relation still can't be read: the deferred cancelled record
+// holds it, so no fresh preparation starts. Once the relation reads, the cancel's own hold takes over, as above.
+it('a cancel deferred for an unread relation holds automatic admission before the relation reads', async () => {
+  const f = fixture(); const first = await compact(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) await tick(first);
+  first.cancelPreparation(seat);
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  f.advance(10 * POLL);
+  await restarted.maybeAutoCompact(conv);
+  const map = restarted.getPreparationState(seat);
+  if (map && map.status !== 'stopped') completeMap(restarted);
+  await restarted.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(1);
+  expect(f.writes.filter((w) => w.includes('Write a restore map'))).toHaveLength(1);
+  readable = true;
+  for (let i = 0; i < 2; i++) await tick(restarted);
+  await restarted.maybeAutoCompact(conv);
+  expect(compacts(f)).toHaveLength(1);
+});
+
+// A done record deferred for an unread relation keeps its uptake check and cooldown for a later read; a
+// cancel while it's deferred is durable, so another restart doesn't arm the cancelled check again.
+async function doneAfterLateReport(f: F) {
+  const e = await compact(f);
+  f.advance(COMPACT_SIGNAL_WAIT_MS_DEFAULT);
+  for (let i = 0; i < 4; i++) await tick(e);
+  f.advance(20 * POLL);
+  f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  for (let i = 0; i < 6; i++) await tick(e);
+  expect(recordOf(e)).toMatchObject({phase: 'done', doneAt: expect.any(Number)});
+  return e;
+}
+
+it('a done record deferred for an unread relation recovers its uptake check and cooldown once it reads, from their original clocks', async () => {
+  const f = fixture(); const first = await doneAfterLateReport(f);
+  const doneAt = recordOf(first).doneAt as number;
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  for (let i = 0; i < 3; i++) await tick(restarted);
+  expect((restarted as any).restoreUptake.has(seat)).toBe(false);
+  readable = true;
+  await tick(restarted);
+  expect((restarted as any).restoreUptake.has(seat)).toBe(true);
+  const cooldown = (restarted as any).postCompactRestoreCooldownUntil.get(seat);
+  // The clock hasn't passed the cooldown's deadline, so a recovered cooldown must be there.
+  expect(cooldown).toBe(doneAt + (restarted as any).postCompactRestoreCooldownMs);
+});
+
+// A newer restore that completed while the older done record waited has the later cooldown: the older record, once its
+// relation reads, never shortens it.
+it('a deferred done record that reads late keeps a newer restore\'s later cooldown', async () => {
+  const f = fixture(); const first = await doneAfterLateReport(f);
+  const doneAt = recordOf(first).doneAt as number;
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  for (let i = 0; i < 3; i++) await tick(restarted);
+  const newer = doneAt + (restarted as any).postCompactRestoreCooldownMs + 61_000;
+  (restarted as any).postCompactRestoreCooldownUntil.set(seat, newer);
+  readable = true;
+  await tick(restarted);
+  expect((restarted as any).postCompactRestoreCooldownUntil.get(seat)).toBe(newer);
+});
+
+// A newer attempt supersedes a deferred done record's uptake check: once the relation reads, the record's late watch and cooldown
+// are recovered, but its uptake check isn't put back over the newer attempt's.
+it('a deferred done record superseded by a newer attempt doesn\'t bring its uptake check back once its relation reads', async () => {
+  const f = fixture(); const first = await doneAfterLateReport(f);
+  const older = recordOf(first).attemptId;
+  f.generation('generation-two');
+  let readable = false;
+  const restarted = f.daemon({sameOccupantByAdoption: () => (readable ? true : null)});
+  await tick(restarted);
+  expect((restarted as any).deferredDone.has(seat)).toBe(true);
+  f.advance((restarted as any).postCompactRestoreCooldownMs + 1);
+  await restarted.maybeAutoCompact(high);
+  expect(restarted.getPreparationState(seat)?.attemptId).not.toBe(older);
+  readable = true;
+  await tick(restarted);
+  expect((restarted as any).restoreUptake.get(seat)?.attemptId).not.toBe(older);
+});
+
+it('a cancel while a done record is deferred is durable: the next restart, once the relation reads, arms nothing again', async () => {
+  const f = fixture(); const first = await doneAfterLateReport(f);
+  f.generation('generation-two');
+  const unread = f.daemon({sameOccupantByAdoption: () => null});
+  await tick(unread);
+  unread.cancelPreparation(seat);
+  expect(recordOf(first)).toMatchObject({uptakeCancelledAt: expect.any(Number)});
+  const readable = f.daemon({sameOccupantByAdoption: () => true});
+  for (let i = 0; i < 3; i++) await tick(readable);
+  expect((readable as any).restoreUptake.has(seat)).toBe(false);
+});
+
+// A cancel of a deferred done record whose write fails once stays owned by the polls' retry; once storage
+// recovers and a poll runs, it's written, and the next restart arms nothing.
+it('a cancel of a deferred done record whose write fails is retried by a poll, and the next restart arms nothing', async () => {
+  const f = fixture(); const first = await doneAfterLateReport(f);
+  const folder = dirname(recordFiles.get(first)!);
+  f.generation('generation-two');
+  const unread = f.daemon({sameOccupantByAdoption: () => null});
+  await tick(unread);
+  chmodSync(folder, 0o500);
+  try { unread.cancelPreparation(seat); } finally { chmodSync(folder, 0o700); }
+  expect(recordOf(first).uptakeCancelledAt).toBeUndefined();
+  await tick(unread);
+  expect(recordOf(first)).toMatchObject({phase: 'done', uptakeCancelledAt: expect.any(Number)});
+  // The cancel ended only the done attempt's uptake check. No stopped preparation is left in memory, so
+  // the next eligible automatic preparation starts, as after an ordinary uptake cancel.
+  expect(unread.getPreparationState(seat)?.status).not.toBe('stopped');
+  const prompts = () => f.writes.filter((w) => w.includes('Write a restore map')).length;
+  const before = prompts();
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT);
+  await unread.maybeAutoCompact(high);
+  expect(prompts()).toBe(before + 1);
+  const readable = f.daemon({sameOccupantByAdoption: () => true});
+  for (let i = 0; i < 3; i++) await tick(readable);
+  expect((readable as any).restoreUptake.has(seat)).toBe(false);
 });
 
 it('an occupant unreadable at restart that then reads as a replacement owes nothing', async () => {

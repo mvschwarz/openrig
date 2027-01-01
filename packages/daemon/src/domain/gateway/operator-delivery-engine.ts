@@ -13,7 +13,7 @@ import type { DispatchResult } from "./dispatcher.js";
 import type { HumanFragment, LoadResult } from "./human-registry.js";
 import { loadHumanRegistry } from "./human-registry.js";
 import { resolveDefaultPerson } from "./participants.js";
-import { loadConfig } from "./slack/config.js";
+import { readConfig } from "./slack/config.js";
 import { resolveSecret } from "./slack/secrets.js";
 import { resolveHumanDeliveryReadiness } from "./human-readiness.js";
 import { quietHoldFor } from "./human-quiet-windows.js";
@@ -29,6 +29,7 @@ import {
 } from "../return-route.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
+import { permissionPromptOccupants } from "../queue-wake-ladder.js";
 
 export interface OperatorDeliveryEngine {
   /** Read durable pre-marker custody without dispatching or rechecking readiness. */
@@ -47,20 +48,30 @@ export interface OperatorDeliveryEngine {
 
 /** The T+30 fire payload: the ADVERTISED op's shape, the EPISODE key carried
  *  through so the Slice 14 receipt lands current-episode-exact, and the
- *  consult bypass so the already-made decision can never re-defer (AM-F3). */
-export function buildDeferralFirePayload(row: QueueItem, notificationKey: string): Record<string, unknown> {
+ *  consult bypass so the already-made decision can never re-defer (AM-F3).
+ *  #5234: a person's permission-alert delay posts what the operator rung would have posted at once: to that person, under
+ *  the rung's title, marked so its loudness is the person's own decision at post time. */
+export function buildDeferralFirePayload(row: QueueItem, notificationKey: string,
+  opts?: { permissionAlertDelay?: { person: string } }): Record<string, unknown> {
+  const person = opts?.permissionAlertDelay?.person;
   return {
     qitemId: row.qitemId,
     notificationKey,
-    summary: row.summary ?? null,
+    summary: person && person !== row.destinationSession ? escalationSummary(row) : row.summary ?? null,
     body: row.body ?? null,
-    destinationSession: row.destinationSession ?? null,
+    destinationSession: person ?? row.destinationSession ?? null,
     sourceSession: row.sourceSession ?? null,
     ownerNotificationLevel: "ALERT",
     ownerNotificationKind: "human-required",
     tags: [...new Set([...(row.tags ?? []), "escalation"])],
     deliveryDeferralFire: true,
+    ...(person ? { permissionAlertDelay: true } : {}),
   };
+}
+
+/** The title an escalation posts under: the person sees which seat the work waits on. */
+function escalationSummary(row: QueueItem): string {
+  return `Waiting on ${row.destinationSession}: ${row.summary ?? `wake-ladder escalation: ${row.qitemId}`}`;
 }
 
 function describeDecision(d: DeliveryDecision): string {
@@ -251,13 +262,14 @@ export function makeOperatorDeliveryEngine(deps: {
       if (!human) {
         return { decision: reg.entities.length ? "undeliverable:no-default-person" : "undeliverable:no-registered-human", resolved: false, dispatched: false };
       }
-      const cfg = loadConfig(deps.home);
+      const { cfg, problem } = readConfig(deps.home);
       // A local carrier remains visible; no new gateway decision belongs to a channel that cannot post.
       // Already-accepted decisions returned above retain gateway custody, even if readiness later changes.
       try {
         const readiness = await (deps.readiness?.(human) ?? resolveHumanDeliveryReadiness({
           human,
           config: cfg,
+          configProblem: problem,
           gatewayState: deps.gatewayState?.() ?? "unavailable",
           botToken: resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined }),
           home: deps.home,
@@ -281,6 +293,10 @@ export function makeOperatorDeliveryEngine(deps: {
         // An escalation is never held, so quiet can't change this rung's decision: a failed quiet read is ignored here
         // rather than blocking the escalation.
         quiet: (() => { try { return quietHoldFor(deps.queueRepo.db, human.entityId, new Date()); } catch { return null; } })(),
+        // #5234: the person's delay for a permission-prompt alert, so the rung's marker says the post waits. The gateway
+        // makes the same decision when it delivers.
+        ...(human.prefs.permissionAlertDelayMinutes !== undefined && permissionPromptOccupants(row.tags).length > 0
+          ? { permissionAlertDelayMinutes: human.prefs.permissionAlertDelayMinutes } : {}),
       });
 
       const payload = {
@@ -288,7 +304,7 @@ export function makeOperatorDeliveryEngine(deps: {
         notificationKey,
         // The person sees which seat the work is waiting on. The sender stays the row's own, so a reply in the thread
         // still goes where the row's posts go.
-        summary: `Waiting on ${row.destinationSession}: ${row.summary ?? `wake-ladder escalation: ${row.qitemId}`}`,
+        summary: escalationSummary(row),
         body: row.body ?? null,
         destinationSession: human.address,
         sourceSession: row.sourceSession ?? null,

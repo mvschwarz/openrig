@@ -2310,6 +2310,8 @@ describe.skipIf(process.platform === "win32")("rig down under typing protection"
     fs.writeFileSync(path.join(bin, "agent.mjs"), [
       "const fixture = process.argv.splice(2, 1)[0];",
       "const runtime = process.argv[2];",
+      // Node 24.24 can report MainThread in Linux /proc even when the executable was copied under the seat's name.
+      "process.title = runtime;",
       "const leave = () => { process.stdout.write(runtime === 'codex' ? '\\x1b[?2004l\\x1b[2J\\x1b[H' : '\\x1b[?2004l\\x1b[999;1H'); process.exit(0); };",
       "process.on('SIGTERM', process.env.QO_ON_TERM === 'stay' ? () => {} : leave);",
       "let typed = '';",

@@ -40,6 +40,17 @@ describe("local Studio composition", () => {
       .toMatchObject({ versioned: ["writing"], roots: { project: "/work", writing: "/studio/data/writing" } });
   });
 
+  it("keeps the apps' marks in a file in Studio's own data, so they survive a restart", () => {
+    expect(localStudioComposition(options()).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/studio/data/annotations.json" });
+  });
+
+  it("keeps an operator's own marks file when Core's environment already names one", () => {
+    const own = { ...options(), environment: { ...options().environment, OPENRIG_STUDIO_ANNOTATIONS: "/srv/marks.json" } };
+    expect(localStudioComposition(own).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/srv/marks.json" });
+    const blank = { ...options(), environment: { ...options().environment, OPENRIG_STUDIO_ANNOTATIONS: "" } };
+    expect(localStudioComposition(blank).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/studio/data/annotations.json" });
+  });
+
   it("tells the SDK's providers which daemon is this box's own, and leaves Tailscale sign-in to the owner", () => {
     const { runtime } = localStudioComposition(options());
     expect(runtime.sdkEnvironment).toMatchObject({ STUDIO_HOSTS_DAEMON: "http://127.0.0.1:7433", STUDIO_LOCAL_OWNER: "1" });
@@ -352,4 +363,12 @@ describe("preview slots in the UI's config", () => {
     expect(desk[1]!.origins).toEqual([loopback(9482), "https://box.tailnet.example:9482"]);
     expect(desk[3]).toEqual({ port: 9484, origin: loopback(9484), origins: [loopback(9484)] });
   });
+});
+
+
+it("a later owned preview's Serve route is discovered without turning it into an initial port preference", () => {
+  const served = { origins: [], publicOrigins: [], slots: { 12001: { origins: ["https://box.tailnet.example:12001"], publicOrigins: [] } } };
+  const previews = localStudioComposition({ ...options(), served }).uiConfig.previews;
+  expect(previews.slots.map(s => s.port)).toEqual([9481, 9482, 9483, 9484]);
+  expect(previews.routes).toEqual([{ port: 12001, origin: "http://127.0.0.1:12001", origins: ["http://127.0.0.1:12001", "https://box.tailnet.example:12001"] }]);
 });

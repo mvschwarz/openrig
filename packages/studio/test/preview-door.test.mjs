@@ -93,6 +93,8 @@ test("behind a door: the slot's cookie ends when the sign-in that opened the pre
 
 test("a slot refuses a request without a valid ticket or cookie, and one marked as coming through Funnel; none reaches the app", async (t) => {
   const w = await world(t);
+  // The listener is created on first open; no preview ticket is used for the unauthenticated requests below.
+  await w.get("/api/studio/previews/shed-site/main/open", SIGNED_IN);
   const bare = await fetch(`${w.slot}/page`);
   assert.equal(bare.status, 403); assert.match((await bare.text()).replace(/&#39;/g, "'"), new RegExp(PREVIEW_WORDS.enter.replace(/[.']/g, (c) => `\\${c}`)));
   const forged = await fetch(`${w.slot}/_openrig/preview-enter?t=eyJzIjowLCJpZCI6InNoZWQtc2l0ZS9tYWluIiwiZXhwIjo5OTk5OTk5OTk5OTk5fQ.bad`, { redirect: "manual" });
@@ -119,8 +121,12 @@ test("the UI's config keeps the previews slot list Core writes from the environm
 
 test("a door can name its sign-in cookies (kept from every preview); anything but a short list of cookie names refuses to start", async (t) => {
   const dir = tmp("preview-door-cookies-"); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Each door is the same fixed module; the names it returns are data in a JSON file beside it, never written into its code.
   const door = (cookies) => { const f = path.join(dir, `d${crypto.randomBytes(4).toString("hex")}.mjs`);
-    fs.writeFileSync(f, `export default () => ({ admission: { http() {}, upgrade() {} }, ${cookies === undefined ? "" : `cookies: ${JSON.stringify(cookies)}`} });`); fs.chmodSync(f, 0o644); return f; };
+    if (cookies !== undefined) fs.writeFileSync(`${f}.json`, JSON.stringify(cookies));
+    fs.writeFileSync(f, `import fs from "node:fs";
+const at = new URL(import.meta.url).pathname + ".json";
+export default () => ({ admission: { http() {}, upgrade() {} }, ...(fs.existsSync(at) ? { cookies: JSON.parse(fs.readFileSync(at, "utf8")) } : {}) });`); fs.chmodSync(f, 0o644); return f; };
   const check = (f) => f;
   assert.deepEqual((await loadDoor(door(["s", "__Host-sid"]), {}, { check })).cookies, ["s", "__Host-sid"]);
   assert.deepEqual((await loadDoor(door(undefined), {}, { check })).cookies, []);

@@ -119,11 +119,12 @@ test("the preview slots take the same rule: the marker refused, and while expose
   // The slot's port only now, with nothing else to start before it listens: a port freed before the two Studios started could be the
   // one either of them drew, and the slot then never listened (Studio answered in its place).
   const port = await free();
-  const gw = previewGateway({ slots: [{ port, origins: [`http://127.0.0.1:${port}`] }], key: Buffer.alloc(32, 1), reg: { get: () => null }, live: () => [] });
+  const gw = previewGateway({ slots: [{ port, origins: [`http://127.0.0.1:${port}`] }], key: Buffer.alloc(32, 1),
+    reg: { get: (id) => id === "app/main" ? { id, project: "app", branch: "main", worktree: "/work/app" } : null }, live: () => app.address().port });
   let exposedNow = true;
   const guard = (req) => (exposedNow ? exposedHost.h : quietHost.h).previewGuard(req);
-  const servers = gw.listen(guard); t.after(() => servers.forEach((s) => s.close()));
-  await new Promise((r) => setTimeout(r, 50));
+  gw.listen(guard); t.after(() => gw.close());
+  await gw.assign("app/main");   // listeners start when a preview is first opened
   const post = await fetch(`http://127.0.0.1:${port}/x`, { method: "POST", body: "a" });
   assert.equal(post.status, 403); assert.equal(await post.text(), EXPOSED_WORDS.api);
   assert.equal((await fetch(`http://127.0.0.1:${port}/x`, { headers: { [FUNNEL_MARKER]: "?1" } })).status, 403);
@@ -132,8 +133,10 @@ test("the preview slots take the same rule: the marker refused, and while expose
   const read = await fetch(`http://127.0.0.1:${port}/x`);
   assert.equal(read.status, 403); assert.equal(await read.text(), EXPOSED_WORDS.api, "exposed: a read of the person's preview is refused too");
   exposedNow = false;
-  const after = await fetch(`http://127.0.0.1:${port}/x`), body = await after.text();
-  assert.ok(body !== EXPOSED_WORDS.api, "not exposed: a read is the gateway's own business (no slot assigned here: its own answer, never the guard's)");
+  const entry = await fetch((await gw.openUrl("app/main")).to, { redirect: "manual" });
+  const after = await fetch(`http://127.0.0.1:${port}/x`, { headers: { cookie: entry.headers.get("set-cookie").split(";")[0] } });
+  assert.equal(after.status, 200);
+  assert.equal(await after.text(), "app GET", "not exposed: the admitted preview reaches its own app");
 });
 
 test("a target counts unless its host is surely another computer: Core keeps the host as written ([::ffff:7f00:1], localhost., 0.0.0.0 all reach Studio)", () => {

@@ -19,7 +19,7 @@ function report(over: Record<string, unknown> = {}) {
   return { ok: true, planOnly: true, message: "planned", codexHome: HOME, peers: [], activity: { state: "idle", needsInput: null, detail: "" }, ...over };
 }
 
-function harness(opts: { plan?: Record<string, unknown>; run?: Record<string, unknown>; saved?: string[]; loggedIn?: boolean; saveFails?: string; activateFails?: string } = {}) {
+function harness(opts: { plan?: Record<string, unknown>; run?: Record<string, unknown>; saved?: string[]; loggedIn?: boolean; saveFails?: string; saveDetail?: string; activateFails?: string } = {}) {
   const calls: string[] = [];
   const homes = new Map([[HOME, { active: opts.loggedIn === false ? null as string | null : "personal", saved: new Set(opts.saved ?? ["personal", "work"]) }]]);
   const codexLogins = {
@@ -28,7 +28,7 @@ function harness(opts: { plan?: Record<string, unknown>; run?: Record<string, un
       calls.push(`save ${home} ${name}`);
       const h = homes.get(home);
       if (!h?.active) return { ok: false as const, reason: "not_configured" };
-      if (opts.saveFails) return { ok: false as const, reason: opts.saveFails };
+      if (opts.saveFails) return { ok: false as const, reason: opts.saveFails, ...(opts.saveDetail ? { detail: opts.saveDetail } : {}) };
       if (h.saved.has(name)) return { ok: false as const, reason: "name_taken" };
       h.saved.add(name);
       return { ok: true as const, name };
@@ -104,6 +104,10 @@ describe("rig provider switch --seat moves one seat to a login saved in the Code
     expect(r).toMatchObject({ outcome: "failed_safely", reasons: ["outgoing_login_not_saved"], message: expect.stringContaining("io_error") });
     expect(h.calls).toEqual(["plan dev-a@rig", `save ${HOME} ${BEFORE}`]);
     expect(h.homes.get(HOME)!.active).toBe("personal");
+    // One that belongs to somebody else says whose it is and how to fix it (#5798).
+    const theirs = harness({ saveFails: "not_owner", saveDetail: "auth.json belongs to PC\\other" });
+    expect((await theirs.svc.switchAccount({ seat: "dev-a@rig", toAccount: "work", forceUnsafe: false }, theirs.seatRestart)).message)
+      .toContain("(not_owner: auth.json belongs to PC\\other), so nothing changed");
   });
 
   // The real login files, with another command holding the recovery copy's lock (#5262). `meanwhile` runs while the

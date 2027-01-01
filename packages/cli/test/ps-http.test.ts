@@ -104,6 +104,32 @@ describe("rig ps --host HTTP", () => {
     expect(text.stdout.join("\n")).not.toContain("Start it with: rig seat launch");
   });
 
+  it("--nodes gives an adopted seat whose agent exited on another machine rig unclaim, to run on that machine", async () => {
+    vi.stubEnv("HOST_B_TOKEN", "remote-secret");
+    const seat = "ops-codex@demo";
+    const nodes = [{ rigId: "d1", rigName: "demo", logicalId: "ops.codex", canonicalSessionName: seat,
+      runtime: "codex", storedSessionStatus: "running", sessionStatus: "running",
+      agentLiveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: "2026-12-26T20:00:00.000Z", adopted: true } }];
+    const client = mockClient({
+      "/api/ps": { status: 200, data: [{ rigId: "d1", name: "demo", rigName: "demo" }] },
+      "/api/rigs/d1/nodes": { status: 200, data: nodes },
+      "/api/rigs/d1/nodes?full=true": { status: 200, data: nodes },
+    });
+    const deps: PsDeps = { lifecycleDeps: {} as PsDeps["lifecycleDeps"], clientFactory: () => client,
+      hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://x", bearer_env: "HOST_B_TOKEN" }]) };
+    for (const view of [[], ["--full"]]) {
+      const text = await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "demo", ...view]);
+      });
+      const out = text.stdout.join("\n");
+      expect(out).toContain("This seat is on host-b: run these steps there (rig unclaim acts on the daemon it runs on, and the process and tmux session are that machine's). "
+        + `It was adopted (origin=claimed), so rig seat stop refuses it: run rig unclaim ${seat}`);
+      expect(out).not.toContain(`rig seat stop ${seat}`);
+      expect(out).not.toContain("rig snapshot demo");
+      expect(out).not.toContain("--host host-b");
+    }
+  });
+
   it("--nodes calls /api/rigs/:rigId/nodes with bearer", async () => {
     vi.stubEnv("HOST_B_TOKEN", "remote-secret");
     const client = mockClient({
@@ -638,7 +664,7 @@ describe("rig ps --all-hosts fan-out", () => {
     const activityState = { activity: "idle-at-prompt", display: "idle", needsInput: { count: 0, reason: null }, decidedBy: "hook" };
     const client = mockClient({
       "/api/ps": { status: 200, data: [{ rigId: "rig-1", name: "remote-rig", rigName: "remote-rig" }] },
-      "/api/rigs/rig-1/nodes": { status: 200, data: [
+      "/api/rigs/rig-1/nodes?model=false": { status: 200, data: [
         { rigId: "rig-1", rigName: "remote-rig", logicalId: "dev.impl", sessionStatus: "running",
           activityState, resumeToken: "SECRET-TOKEN", resumeCommand: "claude --resume SECRET-TOKEN" },
       ] },
@@ -662,6 +688,34 @@ describe("rig ps --all-hosts fan-out", () => {
     expect(raw).not.toContain("SECRET-TOKEN");
     expect(raw).not.toContain("resumeToken");
     expect(raw).not.toContain("resumeCommand");
+  });
+
+  it("fan-out skips model reads only when selected JSON fields omit modelObservation", async () => {
+    vi.stubEnv("TOK_B", "secret-b");
+    const cases: Array<[string[], string]> = [
+      [["--json", "--fields", "logicalId"], "/api/rigs/rig-1/nodes?model=false"],
+      [["--json", "--fields", "logicalId,modelObservation"], "/api/rigs/rig-1/nodes"],
+      [["--json"], "/api/rigs/rig-1/nodes"],
+      [["--fields", "logicalId"], "/api/rigs/rig-1/nodes"],
+    ];
+    for (const [args, expectedPath] of cases) {
+      const node = { rigId: "rig-1", rigName: "remote-rig", logicalId: "dev.impl", sessionStatus: "running",
+        modelObservation: { status: "observed", model: "example" } };
+      const client = mockClient({
+        "/api/ps": { status: 200, data: [{ rigId: "rig-1", name: "remote-rig", rigName: "remote-rig" }] },
+        "/api/rigs/rig-1/nodes": { status: 200, data: [node] },
+        "/api/rigs/rig-1/nodes?model=false": { status: 200, data: [{ ...node, modelObservation: null }] },
+      });
+      const deps: PsDeps = {
+        lifecycleDeps: {} as PsDeps["lifecycleDeps"],
+        clientFactory: () => client,
+        hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://b", bearer_env: "TOK_B" }]),
+      };
+      await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--nodes", "-A", ...args]);
+      });
+      expect(client._calls.filter(call => call.path.includes("/nodes")).map(call => call.path)).toEqual([expectedPath]);
+    }
   });
 
   it("fan-out honors --limit and --filter on the merged items (shared composition)", async () => {

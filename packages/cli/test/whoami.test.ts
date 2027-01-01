@@ -392,11 +392,23 @@ describe("Whoami CLI", () => {
       vi.stubEnv("TMUX_TMPDIR", tmuxDir); // an empty socket folder: no default server answers
       process.env["TMUX_PANE"] = "%999999";
       const errors: string[] = [];
+      const out: string[] = [];
       vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { errors.push(a.join(" ")); });
+      vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { out.push(a.join(" ")); });
+      let code: typeof process.exitCode;
       try {
         await makeCmd().parseAsync(["node", "rig", "whoami", ...args]);
+        code = process.exitCode;
       } finally { process.exitCode = undefined; rmSync(tmuxDir, { recursive: true, force: true }); }
-      expect(errors.join("\n")).toContain("Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and couldn't confirm it's this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME.");
+      const why = "Cannot determine identity: TMUX_PANE is set without TMUX, so OpenRig can't tell which tmux server that pane is on, and couldn't confirm it's this command's own pane. Use --session or --node-id, or set OPENRIG_SESSION_NAME.";
+      expect(code).toBe(1);
+      if (args.includes("--json")) {
+        // Under --json the same words come as the command's one JSON error on stdout, with nothing on stderr.
+        expect(errors).toEqual([]);
+        expect(JSON.parse(out.join("\n"))).toEqual({ ok: false, error: { code: "identity_unknown", message: why } });
+      } else {
+        expect(errors.join("\n")).toContain(why);
+      }
     });
   });
 

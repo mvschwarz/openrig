@@ -13,9 +13,8 @@
 // another seat's restore state) and surfaces the per-seat restore-map pointer.
 
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
-const { boundForClaude } = require("./context-output.cjs");
+const { boundForClaude, launchProject } = require("./context-output.cjs");
 
 async function readStdin() {
   return new Promise((resolve) => {
@@ -54,9 +53,8 @@ function nowIso(env = process.env) {
   return typeof injected === "string" && injected.trim().length > 0 ? injected : new Date().toISOString();
 }
 
-function openrigHome(env = process.env) {
-  return firstString(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
-}
+// The shared home rule: an empty HOME counts as unset, and nothing falls back to /tmp.
+const { openrigHome } = require("./openrig-home.cjs");
 
 function sanitizeKey(value) {
   return value.replace(/[^a-zA-Z0-9_.@-]/g, "_");
@@ -232,7 +230,9 @@ function refusedContext(reason) {
 function buildRestoreContext(marker) {
   const claim = marker.claim || null;
   if (claim && claim.refused) return refusedContext(claim.refused);
-  // A marker names its packet. One that doesn't points at the explicit or launch-granted packet folder, else the home's.
+  // A marker names its packet. For older markers lacking that path, retain the explicit/legacy launch root or home fallback.
+  // New launches forward a daemon root in PACKET_ROOT; the writer ignores its home-default value, even if explicit.
+  // The legacy marker fallback below remains independent of that writer selection.
   const outputDir = firstString(marker.data.outputDir) || firstString(process.env.OPENRIG_COMPACTION_OUT_ROOT)
     || firstString(process.env.OPENRIG_COMPACTION_PACKET_ROOT) || path.join(openrigHome(), "run", "compaction-restore");
   const ack = firstString(marker.data.expectedAck) || "restored from packet at <path>; resumed at step <X>";
@@ -260,11 +260,12 @@ function buildRestoreContext(marker) {
   return pieces.join("\n");
 }
 
-// The restore context within Claude's hook field. Longer context is saved beside the marker; the notice keeps this hook's
+// The restore context within Claude's hook field. Longer context is saved in the launch project; the notice keeps this hook's
 // meaning: informational, with the restore itself still a later ordinary user message.
 function boundRestoreContext(text, marker) {
   return boundForClaude(text, {
     base: marker.filePath,
+    projectDir: launchProject(),
     notice: ({ originalChars, location, saved }) => `[OpenRig compaction restore context shortened: this context (${originalChars} characters) is too long to pass to Claude whole through a hook, so only its beginning follows. ${location} This hook output is informational context, not the action request.${saved ? " When OpenRig asks you to restore, read the complete text there." : ""}]`,
   });
 }
@@ -321,6 +322,10 @@ async function main() {
   // A Claude started elsewhere inside this seat is not the seat: leave its markers alone.
   if (!runsForThisSeatsProject()) return;
   const payload = parseJson(await readStdin());
+  // A sub-agent's compaction runs this seat's hooks with the seat's own session id and names its agent (agent_id; the seat's own
+  // conversation names none). It isn't the seat's compaction: it neither takes the seat's restore nor stamps its marker
+  // (#5694 skips it in PreCompact the same way).
+  if (typeof payload.agent_id === "string" && payload.agent_id) return;
   const eventName = hookEventName(payload);
   const found = findSentinel(payload);
   const sentinel = found && premiseMatches(found.data, payload) ? found : null;

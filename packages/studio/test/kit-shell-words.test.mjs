@@ -8,7 +8,8 @@ import { WORDS } from "../web/shell/frame.mjs";
 test("Studio's frame takes every shared chrome word from the kit, and the chooser's heading is the kit's", () => {
   for (const [k, v] of Object.entries(SHELL_WORDS)) assert.equal(WORDS[k], v, `WORDS.${k}`);
   assert.equal(WORDS.places, SHELL_WORDS.networks, "the chooser's heading");
-  assert.equal(SHELL_WORDS.allNetworks, "All networks →");
+  assert.equal(SHELL_WORDS.allNetworks, "My networks →");
+  assert.equal(SHELL_WORDS.allNetworksMenu, "My networks");
   assert.ok(Object.isFrozen(SHELL_WORDS) && Object.isFrozen(WORDS));
 });
 

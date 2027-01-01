@@ -38,7 +38,7 @@ describe("S03 policy permissions compatibility", () => {
     expect(policy.commands.some(c => c.name() === "work")).toBe(false);
     const select = seatCommand().commands.find(c => c.name() === "set-permissions")!;
     expect(select.description()).toContain("future managed launches");
-    expect(select.options.map(o => o.long)).toEqual(["--mode", "--rules", "--auto-mode", "--clear-auto-mode", "--codex-permissions", "--codex-profile", "--reason", "--operator", "--json"]);
+    expect(select.options.map(o => o.long)).toEqual(["--mode", "--rules", "--auto-mode", "--deny-instead-of-prompting", "--clear-auto-mode", "--codex-permissions", "--codex-profile", "--reason", "--operator", "--json"]);
   });
   it("posts a Codex envelope from its JSON file, or a profile with time for its native check, one choice at a time", async () => {
     const posts: unknown[][] = [];

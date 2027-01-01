@@ -23,10 +23,14 @@ describe("stub CLI journeys", () => {
   const sender = "work-worker@rig-alpha";
   const recipient = "work-worker@rig-beta";
 
-  async function cli(args: string[]) {
+  // A send the seat's own typing setting holds isn't delivered, so it exits 1 ("Retained, not delivered"). Only a call that
+  // expects that may exit 1, and its receipt must then say retained; every other call exits 0.
+  async function cli(args: string[], { retained = false } = {}) {
     const result = await runRig(args, { ...daemon!.readEnv, OPENRIG_SESSION_NAME: sender }, rigBin);
-    expect(result.code, JSON.stringify({ args, ...result })).toBe(0);
-    return JSON.parse(result.stdout);
+    expect(result.code, JSON.stringify({ args, ...result })).toBe(retained ? 1 : 0);
+    const out = JSON.parse(result.stdout);
+    if (retained) expect(out).toMatchObject({ outcome: "retained", sent: false });
+    return out;
   }
 
   beforeAll(async () => {
@@ -87,7 +91,7 @@ describe("stub CLI journeys", () => {
     try {
       const preference = await cli(["seat", "set-typing-guard", recipient, "--mode", "hold", "--reason", "fixture manual input", "--json"]);
       expect(preference).toMatchObject({ effective: true, effectiveMode: "hold", pending: false });
-      const receipt = await cli(["send", recipient, marker, "--verify", "--json"]);
+      const receipt = await cli(["send", recipient, marker, "--verify", "--json"], { retained: true });
       expect(receipt).toMatchObject({ outcome: "retained", sent: false, verified: false });
       expect(receipt.outboxIds).toHaveLength(1);
       const id = receipt.outboxIds[0];

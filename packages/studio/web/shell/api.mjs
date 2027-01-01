@@ -42,12 +42,31 @@ export async function api(path, init = {}) {
     // of a multi-part answer was taken. Dropping them made every such answer read "isn't waiting on you any more".
     ...(isObj(body?.item) ? { item: body.item } : {}), ...(isObj(body?.already) ? { already: body.already } : {}), ...(isObj(body?.next) ? { next: body.next } : {}),
     ...(body?.partlySent === true ? { partlySent: true } : {}),
+    // A send the agent's typing guard holds (the host's 409 held): whether Core types it by itself once the agent's input clears, and the
+    // held message's id for Cancel. The held route's answers: it already went, it was let go, a request that may have been filed. Dropped
+    // here, the page never showed the held bubble.
+    ...(body?.held === true ? { held: true } : {}), ...(body?.waits === true ? { waits: true } : {}),
+    ...(typeof body?.heldId === "string" && /^guard-send-[A-Za-z0-9-]{8,80}$/.test(body.heldId) ? { heldId: body.heldId } : {}),
+    ...(body?.went === true ? { went: true } : {}), ...(body?.retired === true ? { retired: true } : {}), ...(body?.unknown === true ? { unknown: true } : {}),
+    // Why it's held (Core's reason code: a half-typed message, an input OpenRig couldn't read, behind an earlier one), and a Cancel that found
+    // it already sent as a queue request (converted) or already taken off (taken).
+    ...(body?.held === true && typeof body?.code === "string" && /^[a-z_]{1,60}$/.test(body.code) ? { code: body.code } : {}),
+    ...(body?.converted === true ? { converted: true } : {}), ...(body?.taken === true ? { taken: true } : {}),
+    ...(body?.onWay === true ? { onWay: true } : {}),
+    // The line a held message carried before its words (an item, file or proposal it's about), so a queue request keeps it.
+    ...(body?.held === true && typeof body?.about === "string" && body.about.length <= 4000 ? { about: body.about } : {}),
     // A retry that finds its answer already in (Needs you's 409 for a closed item holding it) carries the first send's receipt: where the answer
     // went, and how. Dropped here, the card lost its "Sent to … to judge." line.
     ...(typeof body?.sentTo === "string" ? { sentTo: body.sentTo } : {}), ...(body?.passedOn === true ? { passedOn: true } : {}),
     ...(body?.toConversation === true ? { toConversation: true } : {}), ...(body?.notNotified === true ? { notNotified: true } : {}),
+    // A notes save Core never answered (it may have landed), or one refused because the notes changed: What I bring you reads each.
+    // Dropped here, a save that landed read as someone else's newer notes.
+    ...(body?.unconfirmed === true ? { unconfirmed: true } : {}), ...(body?.stale === true ? { stale: true } : {}),
     // A retried Accept on a context repair: Core's outcome (Fixed, Not fixed yet, Not applied). Dropped here, the card read a plain "Answered".
     ...(isObj(body?.repair) ? { repair: body.repair } : {}),
+    // A preview's open that can't go ahead (not set up, not reachable from here, its worktree gone): the preview's own card, and whether it
+    // opens from where the page is (with the command that shares it, on the tailnet). Dropped here, the page only said "no such preview".
+    ...(isObj(body?.preview) ? { preview: body.preview } : {}), ...(isObj(body?.here) ? { here: body.here } : {}),
     // A pick that reached a seat's permission prompt after it ended (Needs you's 409 'ended'): the seat whose terminal may still take it, so
     // the line links it. Dropped here, the page said "answer in its terminal." with no link.
     ...(typeof body?.terminalOf === "string" && /^[^\s@/]{1,128}@[^\s@/]{1,128}$/.test(body.terminalOf) ? { terminalOf: body.terminalOf } : {}),

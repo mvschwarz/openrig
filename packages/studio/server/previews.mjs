@@ -239,17 +239,21 @@ export function registry(dataDir, { now = () => Date.now() } = {}) {
       // An entry kept under an id of an older form (the "~" ids) is re-keyed: its worktree gets today's id.
       for (const k of Object.keys(cur)) if (!PREVIEW_ID.test(k)) delete cur[k];
       for (const f of found) {
-        let id = Object.keys(cur).find((k) => cur[k].worktree === f.worktree);
-        if (!id) { id = f.base; for (let n = 2; cur[id] && cur[id].worktree !== f.worktree; n++) id = `${f.base}-${n}`; }
+        let id = Object.keys(cur).find((k) => !cur[k].gone && cur[k].worktree === f.worktree);
+        if (!id) { id = f.base; for (let n = 2; cur[id] && (cur[id].gone || cur[id].worktree !== f.worktree); n++) id = `${f.base}-${n}`; }
         cur[id] = { ...cur[id], project: f.project, branch: f.branch, worktree: f.worktree, port: f.port, host: f.host ?? "127.0.0.1", open: f.open === true, seenAt: t };
         seen.add(id);
       }
-      for (const [id, p] of Object.entries(cur)) if (!fs.existsSync(p.worktree)) { if (!seen.has(id)) cur[id].gone = true; } else delete cur[id].gone;
+      for (const [id, p] of Object.entries(cur)) if (!p.gone && !fs.existsSync(p.worktree) && !seen.has(id)) p.gone = true;
       mem = cur; write(cur);
-      return Object.entries(cur).map(([id, p]) => ({ id, project: p.project, branch: p.branch, worktree: p.worktree,
+      return Object.entries(cur).filter(([, p]) => !p.forgotten).map(([id, p]) => ({ id, project: p.project, branch: p.branch, worktree: p.worktree,
         state: seen.has(id) ? "running" : p.gone ? "removed" : "stopped", ...(seen.has(id) ? { port: p.port, host: p.host ?? "127.0.0.1", ...(p.open ? { open: true } : {}) } : {}), seenAt: p.seenAt }));
     },
-    get(id) { const p = all()[id]; return p ? { id, ...p } : null; },
-    forget(id) { const cur = all(); if (!cur[id]) return false; delete cur[id]; mem = cur; write(cur); return true; },
+    get(id) { const p = all()[id]; return p && !p.forgotten ? { id, ...p } : null; },
+    forget(id) {
+      const cur = all(); if (!cur[id] || cur[id].forgotten) return false;
+      // Keep the identity reserved: a new worktree must never inherit this preview's app-cookie namespace.
+      cur[id].gone = cur[id].forgotten = true; mem = cur; write(cur); return true;
+    },
   };
 }

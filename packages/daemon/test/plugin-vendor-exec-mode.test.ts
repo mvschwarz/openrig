@@ -118,6 +118,44 @@ describe("PluginVendorService preserves executable mode during vendor staging (Q
     expect(perm(outHook)).toBe(0o755);
   });
 
+  it("a read-only source (a Nix store's 0444) leaves staged files the owner can write, so the next version's refresh lands", async () => {
+    const base = fs.mkdtempSync(nodePath.join(os.tmpdir(), "vendor-readonly-source-"));
+    try {
+      const assets = nodePath.join(base, "assets", "plugins");
+      const rel = seedAssets(assets);
+      const source = nodePath.join(assets, "openrig-core");
+      const readOnly = () => {
+        for (const file of realVendorFs().listFiles(source)) {
+          fs.chmodSync(nodePath.join(source, file), file === rel.hookRel ? 0o555 : 0o444);
+        }
+      };
+      readOnly();
+      const userPlugins = nodePath.join(base, "home", "plugins");
+      const svc = new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: userPlugins, fs: realVendorFs() });
+
+      await svc.ensureVendored("openrig-core");
+
+      const outHook = nodePath.join(userPlugins, "openrig-core", rel.hookRel);
+      const outSkill = nodePath.join(userPlugins, "openrig-core", rel.skillRel);
+      // The other bits still follow the source: the helper stays executable, nothing gains group or other write.
+      expect(perm(outHook)).toBe(0o755);
+      expect(perm(outSkill)).toBe(0o644);
+
+      // The next release ships a changed file, read-only again.
+      for (const file of realVendorFs().listFiles(source)) fs.chmodSync(nodePath.join(source, file), 0o644);
+      for (const manifest of [".claude-plugin", ".codex-plugin"]) {
+        fs.writeFileSync(nodePath.join(source, manifest, "plugin.json"), '{"name":"openrig-core","version":"0.2.0"}\n');
+      }
+      fs.writeFileSync(nodePath.join(source, rel.skillRel), "# compaction-restore, next release\n");
+      readOnly();
+
+      await svc.ensureVendored("openrig-core");
+
+      expect(fs.readFileSync(outSkill, "utf-8")).toBe("# compaction-restore, next release\n");
+      expect(perm(outSkill)).toBe(0o644);
+    } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  });
+
   it("leaves a symlinked unversioned global canon byte-for-byte unchanged", async () => {
     const base = fs.mkdtempSync(nodePath.join(os.tmpdir(), "vendor-global-authority-"));
     const assets = nodePath.join(base, "assets", "plugins");

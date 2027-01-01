@@ -53,7 +53,7 @@ import {
   type AllowlistRoot,
 } from "../domain/files/path-safety.js";
 import { sha256Hex } from "../domain/files/file-write-service.js";
-import { FILE_READ_TRUNCATION_BYTES } from "./files.js";
+import { FILE_READ_TRUNCATION_BYTES, compareDirectoryEntries } from "./files.js";
 
 type ContextGetter = (key: string) => unknown;
 
@@ -170,10 +170,7 @@ export function pluginsRoutes(): Hono {
               mtime: stat ? stat.mtime.toISOString() : null,
             };
           })
-          .sort((a, b) => {
-            if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
-            return a.name.localeCompare(b.name);
-          }),
+          .sort(compareDirectoryEntries),
       });
     } catch (err) {
       if (err instanceof FilePathSafetyError) return pathSafetyErrorResponse(c, err);

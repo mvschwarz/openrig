@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Held conversion uncertainty retention</title></head><body><div id="host" style="height:360px;display:flex;flex-direction:column"></div>
+<script type="module">
+import "./conversation-live.mjs";
+const h = window.harness;
+const until = async (fn) => { for (let n = 0; n < 60 && !fn(); n++) await h.wait(50); };
+const unknown = () => document.querySelector("[data-queue-unknown]");
+const savedKey = () => Object.keys(localStorage).find((k) => k.includes("unconfirmed:"));
+const saved = () => JSON.parse(localStorage.getItem(savedKey()) || "[]")[0];
+h.run = async () => {
+  const out = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail) });
+  const realNow = Date.now, original = realNow(); let now = original;
+  try {
+    localStorage.clear(); Object.assign(h.H, { messages: [], sendHeld: true, noEcho: true, requestUnknown: false, requestRefused: false });
+    Date.now = () => now;
+    await h.open(); h.ta().value = "overnight conversion"; h.ta().dispatchEvent(new Event("input"));
+    document.querySelector("#send button[type=submit]").click(); await until(() => !!document.querySelector("[data-held]"));
+    const sentAt = saved()?.at, key = savedKey();
+    now += 7 * 3600000; await h.reload();
+    check("the old held message survives before conversion", !!document.querySelector("[data-held]"));
+    h.H.requestUnknown = true;
+    document.querySelector("[data-request-held]")?.click(); await until(() => !document.querySelector("[data-held]"));
+    const record = saved(), requests = h.H.requested?.length ?? 0;
+    check("conversion uncertainty is shown immediately for an overnight held message", !!unknown() && /Not confirmed/.test(unknown().textContent));
+    check("conversion saves its own clock without changing the original matching time", record?.queueUnknownAt === now && record?.at === sentAt, JSON.stringify(record));
+    check("an uncertain conversion offers no resend", !!unknown() && !unknown().querySelector("button"));
+    await h.reload();
+    check("the new uncertainty clock survives reload", !!unknown() && saved()?.queueUnknownAt === now && saved()?.at === sentAt);
+    now += 5 * 3600000; await h.reload();
+    check("five hours after conversion the warning remains", !!unknown());
+    now += 3600000 + 1; await h.reload();
+    check("six hours after conversion the existing retention expires it", !unknown());
+    check("restoration never repeats conversion or send", (h.H.requested?.length ?? 0) === requests);
+    if (key) {
+      localStorage.setItem(key, JSON.stringify([{ text: "legacy unknown", at: original, before: 0, phase: "queueUnknown" }]));
+      await h.reload();
+      check("legacy records without a new clock keep their original expiry", !unknown());
+    }
+  } finally { Date.now = realNow; h.leave(); }
+  return out;
+};
+</script></body></html>

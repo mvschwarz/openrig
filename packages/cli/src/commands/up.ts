@@ -404,54 +404,16 @@ wait expires, check rig ps before deciding what to do next.
         }
         return rigSummariesCache;
       };
-      // OPR.0.3.3.19 (AC-7): archived rigs are excluded from default `rig up`
-      // name resolution. If <source> matches ONLY an archived rig (no active
-      // rig of that name), refuse with an honest error pointing at
-      // `rig unarchive` - never silently restore an archived rig, never
-      // silently fall through. Applies to both default and --existing paths.
-      const refuseArchivedName = async (name: string): Promise<boolean> => {
-        const activeSummaries = await fetchRigSummaries();
-        const activeMatch = activeSummaries.some((r) => r.name === name);
-        if (!activeMatch) {
-          try {
-            const archRes = await client.get<Array<{ id: string; name: string }>>(
-              "/api/rigs/summary?archived=only",
-            );
-            const archivedMatches = (archRes.data ?? []).filter((r) => r.name === name);
-            if (archivedMatches.length > 0) {
-              // `rig unarchive` resolves by rig ID, not name (it posts to
-              // /api/rigs/<rigId>/unarchive), so the remediation MUST name the
-              // id - telling the operator `rig unarchive <name>` would 404. If
-              // the name is ambiguous across multiple archived rigs, surface the
-              // id list rather than guessing a single target.
-              const ids = archivedMatches.map((r) => r.id);
-              if (opts.json) {
-                console.log(JSON.stringify({
-                  error: "rig_archived",
-                  rig: name,
-                  archivedRigIds: ids,
-                  action: ids.length === 1
-                    ? `rig unarchive ${ids[0]}`
-                    : `rig unarchive <rigId> (archived rigs named '${name}': ${ids.join(", ")})`,
-                }));
-              } else if (ids.length === 1) {
-                console.error(`Rig "${name}" is archived, so it is hidden from 'rig up' name resolution.`);
-                console.error(`  Bring it back first: rig unarchive ${ids[0]}`);
-                console.error(`  Then power it on:    rig up ${name}`);
-              } else {
-                console.error(`${ids.length} archived rigs are named "${name}"; they are hidden from 'rig up' name resolution.`);
-                console.error(`  Unarchive the one you want by id (then 'rig up'):`);
-                for (const id of ids) console.error(`    rig unarchive ${id}`);
-              }
-              process.exitCode = 1;
-              return true;
-            }
-          } catch {
-            // Archived-summary probe failed (e.g. older daemon) - fall through
-            // to normal resolution; there are no archive semantics to enforce.
-          }
+      // The archived rigs named <name> when no active rig has that name. A name that isn't a library spec restores such a rig, as
+      // /api/up does (#513: the daemon unarchives it and says so); a library name launches fresh and names them.
+      const archivedOnly = async (name: string): Promise<string[]> => {
+        if ((await fetchRigSummaries()).some((r) => r.name === name)) return [];
+        try {
+          const archRes = await client.get<Array<{ id: string; name: string }>>("/api/rigs/summary?archived=only");
+          return (archRes.data ?? []).filter((r) => r.name === name).map((r) => r.id);
+        } catch {
+          return []; // an older daemon: no archive semantics to apply
         }
-        return false;
       };
       // A restore brings the rig back from its own spec, so there is no launch to apply --env to.
       const refuseEnvOnRestore = (): boolean => {
@@ -471,7 +433,6 @@ wait expires, check rig ps before deciding what to do next.
       // With --name a bare name can only mean a library spec to launch under the new name, so a rig of the
       // same name, running or archived, does not make it ambiguous; with no library match the restore refuses --name.
       const launchingUnderNewName = rigName !== undefined;
-      if (isRigName && !launchingUnderNewName && await refuseArchivedName(source)) return;
       if (isRigName && !opts.existing) {
         try {
           const { resolveLibrarySpec } = await import("./specs.js");
@@ -482,7 +443,6 @@ wait expires, check rig ps before deciding what to do next.
           // An alias must not bypass the canonical name's existing/archive checks.
           const resolvedName = source === "first-project" && entry.name === "starter" && entry.sourceType === "builtin"
             ? entry.name : source;
-          if (!launchingUnderNewName && resolvedName !== source && await refuseArchivedName(resolvedName)) return;
           const rigMatches = launchingUnderNewName ? [] : rigSummaries.filter((r) => r.name === source || r.name === resolvedName);
           if (rigMatches.length > 0) {
             console.error(`'${source}' is ambiguous — it matches both an existing rig restore target and a library spec.`);
@@ -495,6 +455,14 @@ wait expires, check rig ps before deciding what to do next.
           sourceRef = entry.sourcePath;
           if (!opts.cwd && entry.kind === "rig" && entry.sourceType === "builtin") {
             defaultLibraryCwdOverride = process.cwd();
+          }
+          // A library name launches that library fresh, even when an archived rig has the name: someone
+          // typing a library name expects the library. The archived one is named, with the way to bring it back instead.
+          const names = launchingUnderNewName ? [] : [...new Set([source, resolvedName])];
+          for (const name of names) {
+            for (const id of await archivedOnly(name)) {
+              console.error(`Note: an archived rig named "${name}" exists (${id}); this launches the library's ${entry.name} fresh. To bring the archived one back instead: rig unarchive ${id}, then rig up ${name}.`);
+            }
           }
         } catch (resolveErr) {
           // Ambiguity within library — surface it

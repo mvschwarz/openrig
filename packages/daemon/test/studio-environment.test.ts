@@ -29,7 +29,11 @@ describe("no environment file: the composition is 0.8.0's", () => {
     const { uiConfig, runtime } = localStudioComposition(options());
     // Hashes of v0.8.0's output for these exact options (its studio-ui.json text as Core writes it, and the runtime options as JSON).
     expect(sha(JSON.stringify(uiConfig, null, 2) + "\n")).toBe("26acb2f64795ebebf8e24cc592b69af7dbe213efc6edb353f23e06db73d27dd2");
-    expect(sha(JSON.stringify(runtime))).toBe("a58d7079b0c222aa75542a0f1fdaf3f6700e9cfe4284701699d8ae423606c57c");
+    // One field added since 0.8.0, on purpose: the apps' marks are kept in a file in Studio's own data (OPENRIG_STUDIO_ANNOTATIONS), so a
+    // person's and an agent's marks survive a restart. Everything else is 0.8.0's, byte for byte.
+    const { OPENRIG_STUDIO_ANNOTATIONS: marks, ...sdk080 } = runtime.sdkEnvironment!;
+    expect(marks).toBe("/studio/data/annotations.json");
+    expect(sha(JSON.stringify({ ...runtime, sdkEnvironment: sdk080 }))).toBe("a58d7079b0c222aa75542a0f1fdaf3f6700e9cfe4284701699d8ae423606c57c");
     expect(uiConfig).not.toHaveProperty("door");
     expect(runtime.sdkEnvironment).not.toHaveProperty("STUDIO_SERVER_HOOKS");
   });

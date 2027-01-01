@@ -2,6 +2,7 @@ import { nobodyRegistered, REGISTRATION_OFFER } from "../person-registration-off
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
+import { textBridgeCommand } from "../text-bridge/command.js";
 // The human registry is home-state owned by the daemon; the verb LAZY-imports the narrow
 // @openrig/daemon/gateway-human-registry surface at invocation (the C3/crash-cart dep rail —
 // one source, no twin). Type-only import keeps the surface off the eager cli graph.
@@ -84,6 +85,9 @@ export interface HumanReadinessView {
   reason: string;
   nextAction: string | null;
   checkedAt?: string;
+  /** The person's urgent text route, reported beside the primary channel (never gating it). */
+  textRoute?: { state: string; problem?: string; joinedAt: string | null; verifiedAt: string | null; lastTextAt: string | null;
+    lastAcceptedAt: string | null; bridgeReachable: string; recordUnread?: string };
 }
 
 export type HumanReadinessLookup = (entityId: string) => Promise<HumanReadinessView>;
@@ -91,7 +95,7 @@ export type HumanReadinessLookup = (entityId: string) => Promise<HumanReadinessV
 export async function daemonHumanReadiness(entityId: string): Promise<HumanReadinessView> {
   try {
     const { DaemonClient } = await import("../client.js");
-    const response = await new DaemonClient().get<{ ok?: boolean; readiness?: HumanReadinessView; error?: unknown; message?: unknown }>(
+    const response = await new DaemonClient().get<{ ok?: boolean; readiness?: HumanReadinessView; textRoute?: HumanReadinessView["textRoute"]; error?: unknown; message?: unknown }>(
       `/api/gateway/human/${encodeURIComponent(entityId)}/readiness`,
     );
     if (response.status !== 200) {
@@ -109,7 +113,8 @@ export async function daemonHumanReadiness(entityId: string): Promise<HumanReadi
       || (readiness.checkedAt !== undefined && typeof readiness.checkedAt !== "string")) {
       throw new Error("HTTP 200: malformed delivery readiness response");
     }
-    return readiness;
+    const textRoute = response.data?.textRoute;
+    return textRoute && typeof textRoute === "object" && typeof textRoute.state === "string" ? { ...readiness, textRoute } : readiness;
   } catch (error) {
     return {
       state: "indeterminate",
@@ -410,6 +415,85 @@ Examples:
   const modeCall = (method: "get" | "put" | "post", entityId: string, suffix: string, body: Record<string, unknown> | undefined,
     json: boolean | undefined, render: (data: Record<string, any>) => void) =>
     daemonCall(method, `/api/gateway/human/${encodeURIComponent(entityId)}${suffix}`, body, json, render);
+  // A person's Needs you notes: what OpenRig learned to bring them (gateway/notes/<id>/notes.md, beside their policy). Written through the
+  // daemon, which decides whose edit it is from who's acting and tells the person once about a change they didn't make.
+  const notes = human.command("notes").description("A person's Needs you notes: what to bring them, how, and what not to, learned from what they did with past cards. Agents read them before raising a card");
+  /** Whether the person heard of a change: the update's id, or, when it couldn't be filed, that they need telling another way. */
+  const toldWords = (entityId: string, told: unknown): string =>
+    typeof told === "string" && told ? `; ${entityId} was told (${told})` : told === false ? `; ${entityId} wasn't told: the update to them couldn't be filed, so tell them another way` : "";
+  const notesPath = (entityId: string, suffix = "") => `/api/gateway/human/${encodeURIComponent(entityId)}/notes${suffix}`;
+  notes
+    .command("show <entityId>")
+    .description("Print the notes, then who changed them last and why")
+    .option("--json", "The daemon's answer as JSON, with the earlier versions")
+    .action(async (entityId: string, opts: { json?: boolean }) => {
+      await daemonCall("get", notesPath(entityId), undefined, opts.json, (d) => {
+        const last = d.last ? `\n(last: ${d.last.kind} by ${d.last.by} at ${d.last.at}${d.last.reason ? `: ${d.last.reason}` : ""}; revision ${d.revision})` : "";
+        console.log(d.text ? `${d.text}${last}` : `${entityId} has no notes yet${last}`);
+      });
+    });
+  notes
+    .command("set <entityId>")
+    .description("Replace the notes with a file's text. The person's own edit is theirs; anyone else's is recorded as their edit (or, with --distill, a distill), kept within the budget, and tells the person once")
+    .requiredOption("--file <path>", "The new notes")
+    .option("--distill", "This is a distill of what the person did with their cards (the needs-notes skill), not a hand edit")
+    .option("--reason <words>", "The change in plain words, as the person will read it (\"I'll stop bringing you …\")")
+    .option("--expect <revision>", "The revision you read; refused if the notes changed since")
+    .option("--archive-file <path>", "Observations or retired principles to keep in the archive with this change")
+    .option("--observed <time>", "With --distill: where the signals you reviewed end (the signals read's \"through\"); the next read starts there")
+    .option("--observed-after <card>", "With --observed, when that read was cut at its limit: its last card (the read's \"throughAfter\"); the next read goes on from it")
+    .option("--actor <actor>", "Named operator when outside a managed seat")
+    .option("--json", "The daemon's answer as JSON")
+    .action(async (entityId: string, opts: { file: string; distill?: boolean; reason?: string; expect?: string; archiveFile?: string; observed?: string; observedAfter?: string; actor?: string; json?: boolean }) => {
+      let text: string; let archive: string | undefined;
+      try {
+        text = readFileSync(opts.file, "utf8");
+        archive = opts.archiveFile ? readFileSync(opts.archiveFile, "utf8") : undefined;
+      } catch (err) { console.error(`refused: ${(err as Error).message}`); process.exitCode = 1; return; }
+      // --expect "" (notes not written yet) is an expectation too: refused if someone wrote them meanwhile.
+      await daemonCall("put", notesPath(entityId), { text, ...(opts.distill ? { kind: "distill" } : {}), ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.expect !== undefined ? { expect: opts.expect } : {}),
+        ...(archive !== undefined ? { archive } : {}), ...(opts.observed ? { observed: opts.observed } : {}),
+        ...(opts.observed && opts.observedAfter ? { observedAfter: opts.observedAfter } : {}), ...actorBody(opts) }, opts.json, (d) => {
+        console.log(d.changed ? `${entityId} notes: changed (revision ${d.revision}, was ${d.previous || "none"})${toldWords(entityId, d.told)}`
+          : `${entityId} notes: unchanged (revision ${d.revision})`);
+      });
+    });
+  notes
+    .command("undo <entityId>")
+    .description("Undo the current change (named by its revision): the notes go back to the version before it")
+    .requiredOption("--of <revision>", "The revision of the change to undo (it must still be the current one)")
+    .option("--actor <actor>", "Named operator when outside a managed seat")
+    .option("--json", "The daemon's answer as JSON")
+    .action(async (entityId: string, opts: { of: string; actor?: string; json?: boolean }) => {
+      await daemonCall("post", notesPath(entityId, "/undo"), { of: opts.of, ...actorBody(opts) }, opts.json,
+        (d) => console.log(`${entityId} notes: undone (revision ${d.revision}, was ${d.previous})${toldWords(entityId, d.told)}`));
+    });
+
+  human
+    .command("signals <entityId>")
+    .description("What a person did with their cards: answers, closes, and their signals (more or fewer like this, Later, Declined, Already done). Read by the distill of their notes; titles and their own words, never a card's body")
+    .option("--since <time>", "From this time (ISO). Default: since their notes last changed, else the last 30 days")
+    .option("--after <card>", "With --since: go on after this card (a read's \"throughAfter\"), for a read that was cut at its limit")
+    .option("--json", "The daemon's answer as JSON")
+    .action(async (entityId: string, opts: { since?: string; after?: string; json?: boolean }) => {
+      const q = opts.since ? `?since=${encodeURIComponent(opts.since)}${opts.after ? `&after=${encodeURIComponent(opts.after)}` : ""}` : "";
+      await daemonCall("get", `/api/gateway/human/${encodeURIComponent(entityId)}/signals${q}`, undefined, opts.json, (d) => {
+        const n = d.counts ?? {};
+        const sig = ["more", "fewer", "later", "declined", "already-done"].filter((k) => n[k]).map((k) => `${k} ${n[k]}`).join(", ");
+        console.log(`${entityId} since ${d.since}: ${n.cards} cards, ${n.answered} answered, ${n.open} open${n.stale ? ` (${n.stale} stale)` : ""}${sig ? `; ${sig}` : ""}${d.truncated ? "; more than shown" : ""}`);
+        for (const c of (d.cards ?? []) as Array<Record<string, any>>) {
+          const tags = Object.entries(c.tags ?? {}).map(([k, v]) => `${k}:${v}`).join(" ");
+          const did: string[] = [];
+          if (c.answer?.choices?.length) did.push(`answer ${c.answer.choices.map((x: string) => JSON.stringify(x)).join(", ")}${c.answeredAfterSeconds !== undefined ? ` after ${c.answeredAfterSeconds}s` : ""}`);
+          if (c.answer?.words) did.push(`said ${JSON.stringify(c.answer.words)}`);
+          if (!c.answer && c.closed) did.push(`closed${c.closed.as ? ` (${c.closed.as})` : ""}${c.acts?.length ? ` by ${c.acts.join(", ")}` : ""}`);
+          if (c.open) did.push(c.stale ? "open, stale" : "open");
+          for (const g of c.signals ?? []) did.push(`${g.signal}${g.words ? `: ${JSON.stringify(g.words)}` : ""}`);
+          console.log(`  ${c.title}  (${c.kind ?? "card"} from ${c.asker}${tags ? `, ${tags}` : ""}): ${did.join("; ")}`);
+        }
+      });
+    });
+
   const unresolvedLines = (data: Record<string, any>) => ((data.unresolved ?? []) as Array<Record<string, any>>)
     .map((u) => `  still ${u.effect.state} from ${u.modeName} (ended ${u.endedAt}): ${u.effect.consumer}${u.effect.detail ? ` (${u.effect.detail})` : ""}`);
   mode
@@ -575,9 +659,11 @@ Examples:
     .description("Show the effective record: fragment values + which defaults filled the rest, with provenance")
     .option("--json", "Complete record as JSON")
     .action(async (entityId: string, opts: { json?: boolean }) => {
-      const { showHuman, participantsView } = await import("@openrig/daemon/gateway-human-registry");
+      const { showHuman, participantsView, readTextRoutesFile } = await import("@openrig/daemon/gateway-human-registry");
       const res = showHuman(entityId);
       if (!res.ok) { console.error(`refused: ${res.error}`); process.exitCode = 1; return; }
+      const textRoutes = readTextRoutesFile();
+      const textRoute = textRoutes.ok ? textRoutes.file.routes[entityId] ?? null : undefined;
       // The person's organization, groups, policy and whether they're the default come from the participant side file.
       const view = participantsView();
       const placement = view.ok ? view.participants.find((p) => p.id === entityId) : undefined;
@@ -585,7 +671,8 @@ Examples:
         ? { organization: placement.organization, groups: placement.groups, default: placement.default, policy: placement.policy }
         : { unavailable: view.ok ? "not found" : view.error };
       const sideFileError = view.ok ? view.sideFile.error : undefined;
-      const r = { ...res.record, participant, ...(sideFileError ? { participantFileError: sideFileError } : {}), deliveryReadiness: await humanReadiness(entityId) };
+      const r = { ...res.record, participant, ...(sideFileError ? { participantFileError: sideFileError } : {}), deliveryReadiness: await humanReadiness(entityId),
+        textRoute: textRoute === undefined ? { unavailable: (textRoutes as { error: string }).error } : textRoute };
       if (opts.json) { console.log(JSON.stringify({ ok: true, record: r })); return; }
       console.log(`${r.entityId} (${r.address}) — "${r.displayName}"`);
       console.log(`  fragment: ${r.fragmentPath}`);
@@ -594,25 +681,48 @@ Examples:
       console.log(`  delivery-class: ${r.prefs.deliveryClass.value} (${r.prefs.deliveryClass.source})`);
       console.log(`  away: ${r.prefs.away.value} (${r.prefs.away.source})`);
       console.log(`  slack-subscription: ${r.slackSubscription.value} (${r.slackSubscription.source})`);
+      const delay = r.prefs.permissionAlertDelayMinutes;
+      console.log(`  permission-alert-delay: ${delay.value === null ? "none, posts at once" : `${delay.value} minute(s)`} (${delay.source})`);
       r.connectorBindings.forEach((b, i) => {
         console.log(`  binding.${i}: ${b.kind}:${b.connectorRef} role=${b.role}${b.handle ? ` handle=${b.handle}` : " [outbound-only]"}`);
       });
       console.log(`  delivery-readiness: ${r.deliveryReadiness.state} (${r.deliveryReadiness.reason})`);
       if (r.deliveryReadiness.nextAction) console.log(`  next: ${r.deliveryReadiness.nextAction}`);
+      if (textRoute) {
+        const tr = r.deliveryReadiness.textRoute;
+        console.log(`  text-route: ${textRoute.connectorRef} filter=${textRoute.filter} content=${textRoute.content}${textRoute.paused ? " paused" : ""}${tr ? ` state=${tr.state}${tr.problem ? ` (${tr.problem})` : ""}` : ""}`);
+        // A time the daemon couldn't read is unknown, never "not yet" or "none".
+        const unread = tr?.recordUnread !== undefined || tr?.state === "indeterminate";
+        const at = (value: string | null, none: string) => value ?? (unread ? "unknown" : none);
+        if (tr) console.log(`  text-route-history: joined ${at(tr.joinedAt, "not yet")}, verified ${at(tr.verifiedAt, "not yet")}, last text ${at(tr.lastTextAt, "none")}, last accepted by the bridge ${at(tr.lastAcceptedAt, "none")} (accepted is custody, not arrival); bridge reachable: ${tr.bridgeReachable}`);
+      }
+      else if (textRoute === null) console.log("  text-route: none state=not-configured");
+      else console.log(`  text-route: unavailable (${(textRoutes as { error: string }).error})`);
     });
 
   human
     .command("set <entityId> <field> <value>")
-    .description("Edit one field through the verb (same validation as add; re-projection immediate). Fields: display-name, delivery-class, away, availability (available|focus|away|off, or unset), slack-subscription (the person's Slack subscription: every-ask, the default, posts every ask to Slack too; urgent-only posts only asks created with --alert, the rest wait on Steering and the TUI; or unset), binding.<n> (a full kind:connectorRef:secretsRef:role[:handle=<id>] spec, or unset to remove that binding); and, kept in the participant side file: organization (an id, or unset), groups (comma-separated ids, or unset), policy (text, @<path> to read a file, or unset)")
+    .description("Edit one field through the verb (same validation as add; re-projection immediate). Fields: display-name, delivery-class, away, availability (available|focus|away|off, or unset), slack-subscription (the person's Slack subscription: every-ask, the default, posts every ask to Slack too; urgent-only posts only asks created with --alert, the rest wait on Steering and the TUI; or unset), permission-alert-delay (whole minutes, 1 or more: when a seat stops at a permission prompt, wait that long before OpenRig's alert posts to this person, and post nothing if the prompt is answered first; the alert still reaches agents at once; or unset to post at once, the default), binding.<n> (a full kind:connectorRef:secretsRef:role[:handle=<id>] spec, or unset to remove that binding); and, kept in the participant side file: organization (an id, or unset), groups (comma-separated ids, or unset), policy (text, @<path> to read a file, or unset); and, kept in the text route side file: text-route (the connectorRef of the person's relay binding with role secondary and a handle, which texts their phone through a text bridge; or none to remove it), text-route.filter (urgent-only, the default: asks marked --alert and escalations; or every-interrupt), text-route.content (summary, the default: asker, one line and the reply code; or full), text-route.paused (true or false)")
     .option("--reason <reason>", "Reason recorded with connector binding changes", "update human binding")
     .option("--actor <actor>", "Named operator when outside a managed seat")
     .addHelpText("after", `
+Adding a connector binding: binding.<n> with n the number of bindings the person has now (the next free slot) adds one
+beside the others, such as a secondary relay for an urgent text route, and leaves their other settings as they are.
+A person with no binding yet gets their first through rig gateway human add <entityId> --replace.
+
 Removing a connector binding (binding.<n> unset):
   - The one-primary rule stays: no replacement primary is chosen silently. If removing a primary binding would leave other bindings, the command refuses. To replace the primary in place, set its slot to the new primary spec; to promote an existing secondary binding, first save that binding's full spec (kind:connectorRef:secretsRef:role[:handle=<id>]) from rig gateway human show <entityId> --json, then unset that secondary slot, then find the primary's current slot in remainingBindings (or rig gateway human show <entityId> --json, since the primary's slot shifts down when a lower-index secondary is removed) and set it to the saved spec with role primary (promotion replaces the former primary binding; its connector reference and inbound handle are not retained as a secondary); to remove every binding, unset the secondary bindings first using their current slot indexes from remainingBindings or rig gateway human show <entityId>, then finish at binding.0 (once all secondaries are gone, the primary is at binding.0).
   - Remaining bindings are printed with their shifted binding.<n> slot indexes (the primary's slot shifts down too when a lower-index secondary is removed). Because indexes shift after removal, do not blindly retry 'binding.0 unset'; check remainingBindings, the receipt, or 'rig gateway human show <entityId>' before retrying.
   - Removing a binding keeps the person, their preferences, their other bindings and their open questions. Removing the last binding makes the current delivery episode inactive, so new missing-post findings stop (an already-open recovery item for an undelivered notice may remain); the current delivery-outcome display may disappear too, while historical receipt notes remain. It does not answer, close or cancel open questions, cancel or reroute already-prepared deliveries, or retract anything a bridge has already accepted.`)
     .action(async (entityId: string, field: string, value: string, opts: { reason: string; actor?: string }) => {
       const registry = await import("@openrig/daemon/gateway-human-registry");
+      // An urgent text route, kept in its own side file (gateway/text-routes.yaml) that older daemons don't read.
+      if (field === "text-route" || field.startsWith("text-route.")) {
+        const res = registry.setTextRoute(entityId, field, value);
+        if (!res.ok) { console.error(`refused: ${res.error}`); process.exitCode = 1; return; }
+        console.log(JSON.stringify({ ok: true, entityId, field, path: res.path, textRoute: res.file.routes[entityId] ?? null }));
+        return;
+      }
       if (field === "organization" || field === "groups" || field === "policy") {
         const clear = value === "unset";
         let input: Record<string, unknown>;
@@ -700,7 +810,8 @@ Removing a connector binding (binding.<n> unset):
       const { removeParticipantEntry } = await import("@openrig/daemon/gateway-human-registry");
       const side = removeParticipantEntry(entityId, undefined, { kind: "person" });
       console.log(JSON.stringify({ ok: true, removed: res.removed, archivedPath: res.archivedPath, ...(res.orphanRecordPath ? { orphanRecordPath: res.orphanRecordPath } : {}),
-        participantFile: side.ok ? { path: side.path } : { error: side.error } }));
+        ...(res.notesLeft ? { notesLeft: res.notesLeft } : {}), participantFile: side.ok ? { path: side.path } : { error: side.error } }));
+      if (res.notesLeft) console.error(`warning: ${res.notesLeft.error}`);
     });
 
   // ── Participants beyond people (0.7.3): shared channels, organizations, groups, readable policy and the default. All of
@@ -833,6 +944,9 @@ Removing a connector binding (binding.<n> unset):
         ? { ok: true, default: chosen.person.entityId, address: chosen.person.address, source: chosen.source }
         : { ok: true, default: null, reason: chosen.source === "none" ? chosen.reason : null }));
     });
+
+  // The reference text bridge (urgent asks by SMS beside Slack): a local program between the relay and the phone hardware.
+  cmd.addCommand(textBridgeCommand());
 
   return cmd;
 }
