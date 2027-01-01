@@ -31,6 +31,7 @@ import { tmuxSessionHome } from "./tmux-session-home.js";
 import { tmuxAttachCommand, tmuxKillSessionCommand } from "../adapters/tmux-server.js";
 
 import type { Session, Binding } from "./types.js";
+import type { HostHold } from "./host-hold.js";
 
 export type LaunchResult =
   | { ok: true; sessionName: string; session: Session; binding: Binding; warnings?: string[];
@@ -125,6 +126,8 @@ interface NodeLauncherDeps {
   listProcesses?: NativeProcessLister;
   /** Creates a folder and its parents, for `createCwd`. When omitted (most unit tests), a launch creates no folder. */
   createFolder?: (path: string) => void;
+  /** The machine's own hold while it is out of room (host-hold.ts): a new agent outside the kernel isn't started. */
+  hostHold?: () => HostHold | null;
 }
 
 /** For a kept pane: the failures that come before its takeover sent any signal, so this attempt stopped nothing. Every
@@ -134,6 +137,8 @@ export const NOTHING_STOPPED_LAUNCH_CODES: ReadonlySet<string> = new Set([
   "pane_not_found",
   // #888: the empty-shell recheck refused before any signal.
   "pane_not_empty",
+  // The machine's own hold refused before anything was touched.
+  "host_hold",
 ]);
 
 /** For a new terminal: the failures that leave none, the refusals before its creation and tmux reporting that none was
@@ -160,6 +165,7 @@ export class NodeLauncher {
   private defaultSilenceWindowSeconds: number;
   private tmuxOptionDefaults: TmuxOptionDefaultsApplier | null;
   private createFolder: ((path: string) => void) | null;
+  private hostHold: (() => HostHold | null) | null;
   private paneExit: PaneCutoverTiming;
   private listProcesses?: NativeProcessLister;
   private onSeatRenameComplete?: (from: string, to: string) => void;
@@ -195,6 +201,7 @@ export class NodeLauncher {
     this.defaultSilenceWindowSeconds = deps.defaultSilenceWindowSeconds ?? 3;
     this.tmuxOptionDefaults = deps.tmuxOptionDefaults ?? null;
     this.createFolder = deps.createFolder ?? null;
+    this.hostHold = deps.hostHold ?? null;
     this.paneExit = deps.paneExit ?? { pollMs: 100, timeoutMs: 3_000, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) };
   }
 
@@ -220,6 +227,10 @@ export class NodeLauncher {
     if (!node) {
       return { ok: false, code: "node_not_found", message: `Node ${logicalId} not found in rig` };
     }
+    // A machine out of room starts no new agent. The kernel (the Advisor and the Operator) still starts, and a restore
+    // or resume brings back an agent that was already there.
+    const hold = rig.rig.name !== "kernel" && opts?.processLimitsMode !== "recovery" ? this.hostHold?.() ?? null : null;
+    if (hold) return { ok: false, code: "host_hold", message: hold.message, retryable: true };
     const selectedRegistrationAllowed = () => !opts?.expectedNodeId || (
       !!this.rigRepo.getRig(rigId)?.nodes.some(current => current.id === node.id && current.logicalId === logicalId)
       && !!opts.beforeEffect?.() && !!opts.beforeRegistration?.()

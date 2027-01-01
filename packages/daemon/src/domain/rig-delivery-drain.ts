@@ -65,19 +65,33 @@ export class RigDeliveryDrainStore {
     const terminal = this.terminalHold;
     return !!terminal && this.admissionRead(() => terminal.active() && terminal.hold(session));
   }
-  /** Any hold in force, a maintenance drain or an unreachable terminal server: the cheap check before a per-row one. */
+  /** A machine out of room (host-hold.ts): its seats outside the kernel get no new automatic delivery until there is
+   *  room again. Owed work stays owed, as under a drain. `hold` says whether a seat waits, `active` whether the hold is on. */
+  private hostHold?: { hold: (session: string) => boolean; active: () => boolean };
+  attachHostHold(hold: (session: string) => boolean, active: () => boolean): void {
+    this.hostHold = { hold, active };
+  }
+  heldByHost(session: string): boolean {
+    const host = this.hostHold;
+    return !!host && this.admissionRead(() => host.active() && host.hold(session));
+  }
+  /** Any hold in force, a maintenance drain, an unreachable terminal server or a machine out of room: the cheap check
+   *  before a per-row one. */
   anyHeld(): boolean {
     const terminal = this.terminalHold;
-    return (!!terminal && this.admissionRead(() => terminal.active())) || this.hasActive();
+    const host = this.hostHold;
+    return (!!terminal && this.admissionRead(() => terminal.active()))
+      || (!!host && this.admissionRead(() => host.active())) || this.hasActive();
   }
   holds(session: string, jobId?: string): boolean {
     // Every job is held here, the drain's review job too: nothing typed into the terminal could reach the seat.
     if (this.heldByTerminalServer(session)) return true;
     return this.drainHolds(session, jobId);
   }
-  /** Only the maintenance drain's hold. For a path that reaches the seat without its terminal (the hook bridge's poll),
-   *  which an unreachable tmux server doesn't stop. */
+  /** The maintenance drain's hold and a machine's own hold. For a path that reaches the seat without its terminal (the
+   *  hook bridge's poll), which an unreachable tmux server doesn't stop. */
   drainHolds(session: string, jobId?: string): boolean {
+    if (this.heldByHost(session)) return true;
     return this.admissionRead(() => {
       if (!this.hasActive()) return false;
       // The owner's stored review job remains usable even when its seat belongs to another drained rig.

@@ -73,6 +73,7 @@ import { TmuxAdapter } from "./adapters/tmux.js";
 import { PsmuxAdapter } from "./adapters/psmux.js";
 import { setDaemonTmuxAttachCommand, setDaemonTmuxControl, setDaemonTmuxServer, tmuxServerArgs } from "./adapters/tmux-server.js";
 import { wireTerminalReachability } from "./domain/terminal-server-seats.js";
+import { hostHoldFromEnv } from "./domain/host-hold.js";
 import { selectTmuxServer, type TmuxServerMode } from "./domain/tmux-server-selection.js";
 import { CmuxAdapter } from "./adapters/cmux.js";
 import { execArgvCommand, execCommand, execShellCommand, execTmuxCommand } from "./adapters/tmux-exec.js";
@@ -690,6 +691,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       return decider?.session ? { session: decider.session, describe: describeDefaultReceiver(decider) } : null;
     },
   });
+  // A machine out of room holds new automatic delivery to its agents outside the kernel (host-hold.ts).
+  const hostHold = hostHoldFromEnv();
+  if (hostHold.path) {
+    queueRepoInstance.deliveryDrains.attachHostHold(session => hostHold.holdsSession(session), () => hostHold.current() !== null);
+  }
   // W1 (transactional closure): ONE OutboxHandler shared between the deps slot
   // (sender-side audit surface) and the queue repo's durable wake-intent
   // staging. Same `db`, so a stageWakeIntent() call inside a terminal
@@ -1059,6 +1065,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     runtimeSessionEnv,
     tmuxOptionDefaults,
     createFolder: (dir: string) => { fs.mkdirSync(dir, { recursive: true }); },
+    hostHold: () => hostHold.current(),
   });
 
   rigRepo.recoverSeatRename = nodeId => nodeLauncher.finishPendingSeatRename(nodeId);
