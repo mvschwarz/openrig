@@ -26,12 +26,20 @@ export const NO_TIMED_BACKSTOP = "UNVERIFIED: no timed backstop";
 // This module's statements are prepared once per connection and reused (`db/reused-statement.ts`).
 export { reusedStatement };
 
+function transitionTables(db: Database.Database): Set<string> {
+  const rows = reusedStatement(db, "SELECT name FROM sqlite_master WHERE name IN ('queue_transitions', 'queue_transition_wakes', 'network_requests')")
+    .all() as Array<{ name: string }>;
+  return new Set(rows.map((row) => row.name));
+}
+
 /** Compare with the immediately preceding row, including fired wakes, before excluding bookkeeping.
  * Inbox scans can also see new observations on rows whose tag lets intake fold work into them.
  * The existing (qitem_id, transition_id) index serves both newest-first reads
  * and predecessor lookups; no history-wide window is needed. A long excluded tail still has to be visited. */
-function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false): string {
+function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false, hasNetworkRequests = false): string {
   return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system', 'system:seat-rename')
+    ${hasNetworkRequests ? `OR (t.actor_session = 'daemon@kernel' AND EXISTS
+      (SELECT 1 FROM network_requests n WHERE n.local_qitem_id = t.qitem_id))` : ""}
     ${includeIntakeUpdates ? `OR (t.actor_session = 'daemon@kernel'
       AND t.transition_note GLOB 'Stream observation added: *'
       AND EXISTS (SELECT 1 FROM queue_items q, json_each(q.tags) tag
@@ -42,15 +50,15 @@ function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates =
 }
 
 /** A read of the existing transition log, not another progress receipt. Machine
- * actors and typed wake receipts are bookkeeping, never task progress. Historical
+ * actors and typed wake receipts are bookkeeping, except the connector's status changes on a network request. Historical
  * untyped author notes remain author testimony; their text is not classified.
  * Delivery bookkeeping uses the reserved daemon actors and must not reset the
  * ladder before it can join its dispatch marker to the delivery receipt. */
 export function lastMeaningfulTransition(db: Database.Database, id: string): { id: number; at: string } | null {
-  if (!reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transitions'").get()) return null;
-  const hasWakes = reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transition_wakes'").get() !== undefined;
+  const tables = transitionTables(db);
+  if (!tables.has("queue_transitions")) return null;
   const row = reusedStatement(db, `SELECT t.transition_id, t.ts FROM queue_transitions t
-    WHERE t.qitem_id = ? AND ${meaningfulTransitionPredicate(hasWakes)}
+    WHERE t.qitem_id = ? AND ${meaningfulTransitionPredicate(tables.has("queue_transition_wakes"), false, tables.has("network_requests"))}
     ORDER BY t.transition_id DESC LIMIT 1`).get(id) as { transition_id: number; ts: string } | undefined;
   return row ? { id: row.transition_id, at: row.ts } : null;
 }
@@ -74,12 +82,12 @@ export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonl
   const unique = [...new Set(ids)];
   const out = new Map<string, { id: number; at: string } | null>(unique.map((id) => [id, null]));
   if (unique.length === 0) return out;
-  if (!reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transitions'").get()) return out;
-  const hasWakes = reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE name = 'queue_transition_wakes'").get() !== undefined;
+  const tables = transitionTables(db);
+  if (!tables.has("queue_transitions")) return out;
   const rows = reusedStatement(db, `SELECT found.qitem_id, found.transition_id, found.ts
     FROM json_each(?) requested JOIN queue_transitions found ON found.transition_id = (
       SELECT t.transition_id FROM queue_transitions t
-      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(hasWakes, options !== undefined)}
+      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(tables.has("queue_transition_wakes"), options !== undefined, tables.has("network_requests"))}
       ORDER BY t.transition_id DESC LIMIT 1
     )`).all(JSON.stringify(unique), ...(options ? [options.inboxIntakeTag] : [])) as Array<{ qitem_id: string; transition_id: number; ts: string }>;
   for (const row of rows) out.set(row.qitem_id, { id: row.transition_id, at: row.ts });
@@ -189,12 +197,15 @@ function sweepSeconds(): number {
  *  `outside-unavailable`: the hub couldn't reach the request's outside contact just now, so nothing was sent, and the request
  *  waits under its id; `message` says so, with the hub's words. It holds only until the hub has the request. */
 export interface NetworkWait {
-  kind: "requester-question" | "another-request" | "outside-unavailable";
+  /** not-taken: the agent it went to was woken for it and hasn't taken it, or hasn't been heard from since it was sent (blockerState
+   *  says which: "woken-not-taken" or "quiet"; since: from when). */
+  kind: "requester-question" | "another-request" | "not-taken" | "outside-unavailable";
   hubQitemId: string | null;
   localQitemId: string | null;
   blockerState: string | null;
   message?: string;
   observedAt: string;
+  since?: string | null;
 }
 
 /** What this daemon last read of a blocker on another host's item (`host:<hostId>/<qitemId>`). Kept in memory only, so a

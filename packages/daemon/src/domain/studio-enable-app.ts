@@ -9,7 +9,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export type ShippedApp = { id: string; name: string; on: boolean };
+/** summary: the app's own one line from its manifest (the words live with the app), when it has one. */
+export type ShippedApp = { id: string; name: string; on: boolean; summary?: string };
 export type StudioAppEnable = { id: string; name: string; state: "active" | "failed" | "pending"; error?: string; missing?: string[]; already?: true; url?: string };
 
 /** The release ships the app's manifest but not its page: nothing was changed (a Studio start would leave it out). */
@@ -43,6 +44,18 @@ export function checkShippedAppPage(workspace: string, id: string): void {
   }
 }
 
+/** How long a turn-on waits, once it has said so, before Studio stops: the Studio host fans the event out to open pages in batches (its
+ *  live hub's BATCH_MS, 500 ms), and every page needs it before the host goes. */
+export const TURN_ON_NOTICE_MS = 1_000;
+/** Say on Core's event stream that Studio is about to restart to add `app`, then wait TURN_ON_NOTICE_MS. Every open Studio page hears it
+ *  through the host's live stream, so the restart reads "Studio is restarting to add Observatory" on any page, not "isn't answering".
+ *  An event that can't be recorded never stops the turn-on. */
+export async function announceTurningOn(app: ShippedApp, emit: (event: { type: "studio.app_turning_on"; id: string; name: string }) => unknown,
+  sleep: (ms: number) => Promise<unknown>): Promise<void> {
+  try { emit({ type: "studio.app_turning_on", id: app.id, name: app.name }); } catch { /* the pages say only that Studio isn't answering */ }
+  await sleep(TURN_ON_NOTICE_MS);
+}
+
 /** The release doesn't ship an app by that id: nothing was changed. */
 export class StudioAppNotShipped extends Error {
   constructor(message: string) { super(message); this.name = "StudioAppNotShipped"; }
@@ -65,7 +78,8 @@ export function shippedStudioApps(workspace: string): ShippedApp[] | null {
   for (const folder of fs.readdirSync(dir).sort()) {
     const manifest = readJson(path.join(dir, folder, "app.json"));
     if (!manifest || typeof manifest.id !== "string" || !manifest.id || STUDIO_OWN_APPS.has(manifest.id)) continue;
-    out.push({ id: manifest.id, name: typeof manifest.name === "string" && manifest.name ? manifest.name : manifest.id, on: apps.has(manifest.id) && kept.has(manifest.id) });
+    const summary = typeof manifest.summary === "string" ? manifest.summary.trim() : "";
+    out.push({ id: manifest.id, name: typeof manifest.name === "string" && manifest.name ? manifest.name : manifest.id, on: apps.has(manifest.id) && kept.has(manifest.id), ...(summary ? { summary } : {}) });
   }
   return out.sort((a, b) => a.id.localeCompare(b.id));
 }

@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { daemonCommand } from "../src/commands/daemon.js";
+import { CLI_VERSION } from "../src/version.js";
 import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
 vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = async () => ({ ready: true, checks: [] }); }, quietPreflightExec: async () => "" }));
@@ -74,7 +75,8 @@ function runningDeps(): LifecycleDeps {
   return {
     acquireStartLock: () => ({ recordChild: vi.fn(), release: vi.fn() }),
     spawn: vi.fn(() => { throw new Error("a running daemon is never started again"); }),
-    fetch: vi.fn(async () => ({ ok: true, json: async () => ({ pid: PID }) })),
+    // This install's own version: the start's version read finds nothing to say; these tests are about the team start.
+    fetch: vi.fn(async () => ({ ok: true, json: async () => ({ pid: PID, semver: CLI_VERSION.split(" ")[0] }) })),
     isPortOccupied: vi.fn(async () => true),
     kill: vi.fn(() => true),
     readFile: vi.fn((p: string) => p === STATE_FILE ? state : null),

@@ -2,6 +2,7 @@ import { HttpsProxyAgent, type HttpsProxyAgentOptions } from "https-proxy-agent"
 import type { ClientRequest } from "node:http";
 import { TLSSocket } from "node:tls";
 import { nodeHttpFetch } from "./long-request-fetch.js";
+import { assertSelectedEndpoint } from "./selected-endpoint.js";
 
 /** A failed proxy connection is not evidence that the daemon answered or stopped. */
 export class SandboxProxyError extends Error {
@@ -92,6 +93,8 @@ class SandboxProxyAgent<Uri extends string> extends HttpsProxyAgent<Uri> {
  * SANDBOX_RUNTIME=1 alongside HTTP(S)_PROXY and a loopback NO_PROXY that would otherwise select an unreachable
  * direct socket. The proxy still decides whether the daemon host/port is allowed; never retry outside it. */
 export function daemonFetch(baseUrl: string, direct: typeof fetch = fetch): typeof fetch {
+  // #5755: a selected home's command builds no transport to another daemon (selected-endpoint.ts).
+  assertSelectedEndpoint(baseUrl);
   return async (input, init) => {
     if (process.env.SANDBOX_RUNTIME !== "1") return direct(input, init);
     let target: URL, url: URL;

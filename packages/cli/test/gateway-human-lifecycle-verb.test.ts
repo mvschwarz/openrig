@@ -6,7 +6,7 @@ import { createServer, type Server } from "node:http";
 import { readdirSync, readFileSync } from "node:fs";
 import { createProgram } from "../src/index.js";
 import { gatewayCommand, daemonQueueRows, type HumanRowsLookup } from "../src/commands/gateway.js";
-import { humansDir, addHumanFragment, loadHumanRegistry } from "@openrig/daemon/gateway-human-registry";
+import { humansDir, addHumanFragment, loadHumanRegistry, setHumanField, setTextRoute } from "@openrig/daemon/gateway-human-registry";
 import { parse as parseYaml } from "yaml";
 
 // OPR.0.5.5.12 — `rig gateway human list|show|set|remove` verb wiring. Same harness as the
@@ -209,6 +209,48 @@ describe("rig gateway human lifecycle verbs (S12)", () => {
     expect(out.record.prefs.away.source).toBe("default");
     expect(out.record.fragmentPath).toContain("mike.yaml");
     expect(out.record.deliveryReadiness).toMatchObject({ state: "ready", ready: true });
+  });
+
+  describe("show: the text route's lines", () => {
+    const times = { joinedAt: null, verifiedAt: null, lastTextAt: null, lastAcceptedAt: null, bridgeReachable: "not measured" };
+    const addRoute = () => {
+      const bound = setHumanField("mike", "binding.1", `relay:phone-text:file:${join(home, "relay.env")}:secondary:handle=mike-phone`, home);
+      expect(bound.ok, bound.ok ? "" : bound.error).toBe(true);
+      const routed = setTextRoute("mike", "text-route", "phone-text", home);
+      expect(routed.ok, routed.ok ? "" : routed.error).toBe(true);
+    };
+    /** `human show mike` in words, with the daemon's text route report injected. */
+    const show = async (textRoute: Record<string, unknown>) => {
+      logSpy.mockClear();
+      const p = createProgram({ gatewayDeps: { humanReadiness: async (id) => ({ ...(await ready()), ...(id === "mike" ? { textRoute: textRoute as never } : {}) }) } });
+      p.exitOverride();
+      await p.parseAsync(["node", "rig", "gateway", "human", "show", "mike"]);
+      expect(process.exitCode).toBeUndefined();
+      return logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    };
+
+    it("with no route, and after text-route none, prints the not-configured line", async () => {
+      // Failure: no text-route line at all, so nothing names not-configured, a documented state.
+      expect(await show({ state: "not-configured", ...times })).toContain("  text-route: none state=not-configured");
+      addRoute();
+      const routed = await show({ state: "awaiting-join", ...times });
+      expect(routed).toContain("  text-route: phone-text filter=urgent-only content=summary state=awaiting-join");
+      expect(routed).not.toContain("state=not-configured");
+      expect(setTextRoute("mike", "text-route", "none", home).ok).toBe(true);
+      expect(await show({ state: "not-configured", ...times })).toContain("  text-route: none state=not-configured");
+    });
+
+    it("says unknown for a time the daemon couldn't read, never not yet or none, and keeps the words for one it read", async () => {
+      addRoute();
+      const unread = await show({ state: "indeterminate", problem: "the route's record couldn't be read (database is locked)", recordUnread: "database is locked", ...times });
+      // Failure: "joined not yet … last text none", which claims what nobody could read.
+      expect(unread).toContain("  text-route-history: joined unknown, verified unknown, last text unknown, last accepted by the bridge unknown (accepted is custody, not arrival)");
+      // Paused comes first, and a record it couldn't read is still unknown, beside a time it did read.
+      const paused = await show({ state: "paused", recordUnread: "database is locked", ...times, joinedAt: "2026-01-02T03:04:05.000Z" });
+      expect(paused).toContain("text-route-history: joined 2026-01-02T03:04:05.000Z, verified unknown, last text unknown, last accepted by the bridge unknown");
+      // Control: a record that was read says not yet and none.
+      expect(await show({ state: "awaiting-join", ...times })).toContain("text-route-history: joined not yet, verified not yet, last text none, last accepted by the bridge none");
+    });
   });
 
   it("set delivery-class lands in the fragment (verified at source, not from the echo)", async () => {
