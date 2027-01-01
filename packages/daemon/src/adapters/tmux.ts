@@ -40,6 +40,12 @@ export interface StandbySignalWitness {
   /** Every pre-signal observation this stop accepted, earliest first; the exit check reads all of them so a runner
    *  first seen in a later look is still required to be gone. */
   readonly observations?: StandbyProcesses[];
+  /** The caller's last check, run synchronously at the final point before the signal, after every awaited read: it
+   *  throws to refuse, and then nothing is signalled. */
+  readonly finalCheck?: () => void;
+  /** The caller's awaited proof at the same final point, before finalCheck (a positive-empty read of the seat's input
+   *  box, say): it rejects to refuse, and then nothing is signalled. */
+  readonly finalProof?: () => Promise<void>;
 }
 
 /** A non-tmux control operation may select a deadline of its own (systemd stop waits for scope termination). */
@@ -3674,6 +3680,10 @@ export class TmuxAdapter {
     }
     // This observation was accepted by the checks above and is what the signal uses: keep it for the exit check too.
     if (current && standby?.observations && !standby.observations.includes(current)) standby.observations.push(current);
+    // The caller's awaited proof after this signal's own reads, then its last synchronous check, with no await between that
+    // and the signal: a refusal at either is before any attempt.
+    await standby?.finalProof?.();
+    standby?.finalCheck?.();
     try {
       beforeWrite();
       // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.

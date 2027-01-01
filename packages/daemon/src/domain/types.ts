@@ -1036,6 +1036,9 @@ export interface NodeInventoryEntry {
   /** The stop was recorded before the seat's first start (`intentionallyStopped` is true too). */
   stoppedBeforeFirstStart?: { reason: string; operator: string | null; recordedAt: string };
   standbyStopped?: true;
+  /** The seat is on_demand (its launch recipe): it sleeps once its work is done, and new work wakes it into the same
+   *  conversation. Asleep is `standbyStopped`; awake reads as any running seat. */
+  onDemand?: true;
   /** Wake on a send, for a standby seat's current stop: `waking` while its wake runs, `wake_failed` when this stop's wake
    *  didn't bring it back (`wakeReason` says why; only this one is a problem to report). `waiting_for_capacity` is reserved:
    *  nothing reports it yet, as no limit on awake seats exists. Absent: no wake for this stop (asleep is `standbyStopped`). */
@@ -1717,6 +1720,9 @@ export interface RigSpecPodMember {
   /** #2829 slice 1 — opt-in queue-driven cold start: queued work targeting this
    * dormant seat of a running rig launches just this seat's runner. Default off. */
   coldStart?: boolean;
+  /** On demand: once its work is done (no pending or in-progress row, idle at its prompt for the quiet window), the
+   *  daemon puts the seat to sleep, keeping its conversation; new work wakes it into the same one. Default off. */
+  onDemand?: boolean;
 }
 
 export interface RigSpecPodEdge {
@@ -1739,6 +1745,8 @@ export interface RigSpecPod {
   startup?: StartupBlock;
   /** #2829 slice 1 — pod-level default for member `cold_start`; a member's own flag wins. */
   coldStart?: boolean;
+  /** Pod-level default for member `on_demand`; a member's own flag wins. */
+  onDemand?: boolean;
   members: RigSpecPodMember[];
   edges: RigSpecPodEdge[];
 }
@@ -1992,6 +2000,8 @@ export interface ExpansionPodFragment {
   id: string;
   label: string;
   summary?: string;
+  /** The pod's on_demand, its members' default, as authored (the RigSpec validator checks it). */
+  onDemand?: unknown;
   members: Array<{
     /** Canonical RigSpec member fields pass through unchanged; the schema validates them. */
     [field: string]: unknown;
