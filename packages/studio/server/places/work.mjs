@@ -933,6 +933,8 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   const projectId = found.projectUnverified ? null : metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
   // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions), and
   // whether its Operator is down (only for this machine's library: a paired machine's Operator isn't in this Core's catalog).
+  // The folder records this id now, whatever the shared look at the folders' ids still says: its rows are never read as an alias's.
+  if (projectId) c.readIds?.add(projectId);
   const shown = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
   const library = onMachine ? shown : await withOperatorDown(daemon, shown, projectId);
   const aliases = [...new Set([nodePath.basename(mdir.real), ...(missionId ? [missionId] : [])])];
@@ -1624,12 +1626,13 @@ export async function handle(req, res, args) {
   // A name a folder here records is that folder's project, whatever this machine's Core calls an alias: neither a link nor a row is moved off it.
   let recorded = null;
   const recordedIds = () => (recorded ??= sharedFolderIds(roots));
+  const readIds = new Set();   // ids a plan read from its own project record during this request
   const daemon = foldingAliases(core, async () => {
     await readCatalog(core);
     const map = aliasMap(catalogEntries());
     if (!map.size) return map;
     const ids = await recordedIds();
-    return new Map([...map].filter(([alias]) => !ids.has(alias)));
+    return new Map([...map].filter(([alias]) => !ids.has(alias) && !readIds.has(alias)));
   });
   let roots = await workRoots(cfg, daemon);
   if (Object.keys(cfg?.roots ?? {}).length) await readCatalog(daemon);   // projects Core registered deeper inside a Files root
@@ -1644,6 +1647,7 @@ export async function handle(req, res, args) {
   };
   const withUnread = (/** @type {any} */ x) => { const out = unreadOut(); if (!out.machinesUnread || !x || typeof x !== "object") return x; return x.ok === false && x.notFound ? { ...x, why: unreadWhy(), ...out } : { ...x, ...out }; };
   const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netId: args?.netId, netAddress: args?.netAddress });
+  /** @type {any} */ (c).readIds = readIds;
   /** @type {Promise<{ of: (row: any) => any, known: boolean }> | null} */ let judged = null;
   /** @type {any} */ (c).judge = () => (judged ??= sharedStuck(args));
   const url = new URL(req.url, "http://x");

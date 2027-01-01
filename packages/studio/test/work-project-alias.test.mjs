@@ -39,7 +39,7 @@ function setup({ projects, rows }) {
       json: (_r, _s, b) => { body = b; return true; }, daemon });
     return body;
   };
-  return { get, asked };
+  return { get, asked, dir };
 }
 
 const ROWS = () => [row("qitem-1", "site", "2026-01-03T00:00:00Z"), row("qitem-2", "example.com", "2026-01-02T00:00:00Z"), row("qitem-3", "other", "2026-01-01T00:00:00Z")];
@@ -138,4 +138,14 @@ test("queue views share one look at the folders' ids, rather than each reading e
   await get("/latest");
   assert.deepEqual(tree.projects.map((p) => p.id), ["other", "site"]);
   assert.deepEqual(reads.mock.calls.map((c) => String(c.arguments[0])).filter((f) => f.endsWith("project.yaml")), []);
+});
+
+test("a plan keeps its project's rows when the folder's id changed after the shared look at folder ids", async () => {
+  const { get, dir } = setup({ rows: [row("qitem-1", "web", "2026-01-02T00:00:00Z")], projects: [{ id: "elsewhere", aliases: ["web"] }] });
+  await get("/tree");
+  put(path.join(dir, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nid: web\n");
+  const plan = await get("/plan", "mission=launch");
+  assert.equal(plan.ok, true, plan.why);
+  assert.equal(plan.mission.project, "web");
+  assert.match(JSON.stringify(plan), /qitem-1/);
 });
