@@ -1,10 +1,11 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter, type ArgvExecFn, type ExecFn } from "../src/adapters/tmux.js";
 import { execArgvCommand, execTmuxCommand } from "../src/adapters/tmux-exec.js";
+import { createDaemonShutdown, DAEMON_SHUTDOWN_TIMEOUT_MS } from "../src/daemon-shutdown.js";
 
 let tmux = false;
 try { execFileSync("tmux", ["-V"], { stdio: "ignore" }); tmux = true; } catch { /* Native prerequisite absent. */ }
@@ -51,8 +52,11 @@ function privateServer(options: { userScope?: boolean } = {}) {
     }
   };
   const adapter = new TmuxAdapter(exec, undefined, argvExec, ["-f", "/dev/null", "-S", socket]);
-  /** The daemon's tmux steps at stop, in its order. */
-  const stopDaemon = async () => { await adapter.closeControlClient(); await adapter.endEmptyStartedServer(); };
+  /** The daemon's tmux steps at stop, in its order, with the whole shutdown budget left. */
+  const stopDaemon = async () => {
+    await adapter.closeControlClient();
+    await adapter.endEmptyStartedServer({ budgetMs: DAEMON_SHUTDOWN_TIMEOUT_MS });
+  };
   const answers = () => tmuxOn("list-sessions", "-F", "#{session_name}").status === 0;
   /** Whether the server still answers after a moment: tmux ends an empty server as soon as its last client leaves. */
   const answersAfter = async () => {
@@ -64,6 +68,24 @@ function privateServer(options: { userScope?: boolean } = {}) {
   const mark = () => tmuxOn("show-options", "-gqv", "@openrig-started-server").stdout.trim();
   const exitEmpty = () => tmuxOn("show-options", "-gv", "exit-empty").stdout.trim();
   return { adapter, tmuxOn, hooks, stopDaemon, answers, answersAfter, personStarts, mark, exitEmpty };
+}
+
+/** The daemon's shutdown from its tmux steps on, each step wired as in index.ts, with `timeoutMs` as the whole budget.
+ *  Once it has ended: its exit code, its receipt, and which of the steps after the tmux ones ran. */
+async function daemonShutdown(adapter: TmuxAdapter, timeoutMs: number) {
+  const dir = mkdtempSync(join(tmpdir(), "or-stop-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const receiptPath = join(dir, "daemon-shutdown.json");
+  const ran: string[] = [];
+  const code = await new Promise<number>((exit) => createDaemonShutdown({ receiptPath, timeoutMs, exit, log: () => {},
+    phases: [
+      ["tmux-control", () => adapter.closeControlClient()],
+      ["tmux-server", (phase) => adapter.endEmptyStartedServer({ budgetMs: phase.remainingMs() })],
+      ["recorder", () => { ran.push("recorder"); }],
+      ["sqlite-checkpointer", () => { ran.push("sqlite-checkpointer"); }],
+    ],
+    markClean: () => { ran.push("clean-stop record"); } })("SIGTERM"));
+  return { code, ran, receipt: JSON.parse(readFileSync(receiptPath, "utf8")) as Record<string, unknown> };
 }
 
 describe.skipIf(!tmux || process.platform === "win32")("the tmux server OpenRig started, at daemon stop", () => {
@@ -140,6 +162,20 @@ describe.skipIf(!tmux || process.platform === "win32")("the tmux server OpenRig 
     expect(s.exitEmpty()).toBe("off");
     expect(s.mark()).toBe("");
   });
+
+  it("a server that stopped answering before the daemon's stop doesn't cost the stop its clean end: every step after it runs", async () => {
+    const s = privateServer();
+    expect(await s.adapter.startServer()).toEqual({ ok: true });
+    // The server freezes: a client still connects to its socket and waits, with no answer, until its deadline.
+    const pid = Number(s.tmuxOn("display-message", "-p", "#{pid}").stdout.trim());
+    process.kill(pid, "SIGSTOP");
+    cleanup.push(() => { try { process.kill(pid, "SIGCONT"); } catch { /* gone */ } });
+    // A 3 s budget stands in for the daemon's 10 s one; the client's own deadline stays tmux's usual 30 s.
+    const stop = await daemonShutdown(s.adapter, 3_000);
+    expect(stop.receipt, "the daemon's stop with its tmux server not answering").toMatchObject({ outcome: "clean", phase: "complete" });
+    expect(stop.ran).toEqual(["recorder", "sqlite-checkpointer", "clean-stop record"]);
+    expect(stop.code).toBe(0);
+  });
 });
 
 describe("the mark on the server a start made", () => {
@@ -170,5 +206,36 @@ describe("the mark on the server a start made", () => {
     const h = host("");
     expect(await h.adapter.startServer()).toEqual({ ok: true });
     expect(h.marks()).toEqual([]);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("the stop's request, within what's left of the daemon's shutdown budget", () => {
+  /** An adapter on its own socket whose tmux calls are recorded with the deadline each was given. Without an argv exec,
+   *  every call goes through the shell transport (OPENRIG_TMUX_SHELL=1), whose tmux clients all get tmux's usual deadline. */
+  function recording(withArgvExec = true) {
+    const argvCalls: Array<{ argv: string[]; timeoutMs?: number }> = [];
+    const shellCalls: string[] = [];
+    const argvExec: ArgvExecFn = async (argv, opts) => { argvCalls.push({ argv, timeoutMs: opts?.timeoutMs }); return ""; };
+    const adapter = new TmuxAdapter(async (cmd: string) => { shellCalls.push(cmd); return ""; }, undefined,
+      withArgvExec ? argvExec : undefined, ["-S", "/tmp/or-stop.sock"]);
+    return { adapter, argvCalls, shellCalls };
+  }
+
+  it("is ended once all but 2 s of the budget is spent, the time the steps after it keep", async () => {
+    const r = recording();
+    await r.adapter.endEmptyStartedServer({ budgetMs: 9_500.7 });
+    expect(r.argvCalls).toEqual([{ timeoutMs: 7_500, argv: ["tmux", "-S", "/tmp/or-stop.sock", "if-shell", "-F",
+      "#{&&:#{==:#{@openrig-started-server},#{pid}},#{==:#{S:1},}}", "set-option -g exit-empty on"] }]);
+  });
+
+  it("isn't sent with 2 s or less left, nor through the shell transport, which can't end a tmux client sooner", async () => {
+    for (const budgetMs of [2_000, 500, 0]) {
+      const r = recording();
+      await r.adapter.endEmptyStartedServer({ budgetMs });
+      expect(r.argvCalls, `${budgetMs} ms left`).toEqual([]);
+    }
+    const shell = recording(false);
+    await shell.adapter.endEmptyStartedServer({ budgetMs: DAEMON_SHUTDOWN_TIMEOUT_MS });
+    expect(shell.shellCalls, "the shell transport").toEqual([]);
   });
 });
