@@ -242,7 +242,9 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).toHaveBeenLastCalledWith(
       "claude-seat@rig",
       expect.stringContaining("Keep in the summary: OpenRig's later restore request is operator-authorized; respond to it."),
-      expect.objectContaining({ beforeWrite: expect.any(Function) }),
+      expect.objectContaining({ beforeWrite: expect.any(Function),
+        // The /compact command is the same automatic attempt's second input, recorded with its own receipt.
+        wake: { decider: "compaction", kind: "compaction", subject: send.mock.calls[0]![2].wake.subject, evidenceKey: "command" } }),
     );
     // The full trust-channel note travels in the restore map, through the preparation prompt.
     expect(send.mock.calls[0]![1]).toContain("Trust-channel note: after compaction, OpenRig may send a later normal user message");

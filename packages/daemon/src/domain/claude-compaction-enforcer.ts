@@ -2992,7 +2992,11 @@ export class ClaudeCompactionEnforcer {
       // Idle comes from a live pane read: the newest hook can predate the rest of the preparation turn.
       const idleWait = this.compactSendIdleWaitMs + CAPTURE_READABLE_BUDGET_MS;
       return this.sessionTransport.send(input.sessionName, composed.command,
-        { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite, onInputEffect: () => { pasted = true; }, ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true } : {}) });
+        { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite, onInputEffect: () => { pasted = true; },
+          // The /compact command is the automatic attempt's second input, and the one that starts the compacting turn: it is
+          // recorded as its own attempt beside the preparation prompt's, so its receipt is kept too.
+          ...(attempt.mode === "automatic" ? { wake: { decider: "compaction", kind: "compaction" as const, subject: attempt.attemptId, evidenceKey: "command" } } : {}),
+          ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true } : {}) });
     };
     let result: Pick<SendResult, "ok" | "reason" | "outcome" | "sent" | "inputPhase" | "activity" | "heldInputBox" | "inputReadFailure">;
     let guardRefused = false;
