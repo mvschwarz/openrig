@@ -51,8 +51,12 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   // duplicate a lock-less browser still lets through, so a person never hears the same item twice.
   const check = async (d) => {
     if (!on) return;   // the watch keeps reading while Needs is mounted: only the opt-in decides what is stored or delivered
-    const v = viewer(), g = gen, changed = v !== lastViewer || pendingBaseline;   // an owed baseline reads as a change: the first complete read after a re-enable is silent
-    if (readViewer !== undefined && readViewer !== v) return;   // a person change happened mid-read: the response is the previous person's, and the next read judges the change itself
+    // The host names the person it resolved THIS read for (another tab's cookie switch can leave this tab's own viewer() stale
+    // between reads); that's authoritative over this tab's copy whenever the response carries it, so a response for a person this
+    // tab doesn't yet know it's viewing still keys and saves under that person, not under the stale local one.
+    const hostNamed = d != null && typeof d === "object" && "resolvedPersonId" in d;
+    const v = hostNamed ? d.resolvedPersonId : viewer(), g = gen, changed = v !== lastViewer || pendingBaseline;   // an owed baseline reads as a change: the first complete read after a re-enable is silent
+    if (!hostNamed && readViewer !== undefined && readViewer !== v) return;   // a person change happened mid-read (older host, no field to trust instead): the response is the previous person's, and the next read judges the change itself
     if (writes() !== startGen) return;   // the response predates the person's own write (a move, an answer): the page rejects exactly such reads, and so does the desktop path
     const run = () => {
       if (g !== gen) return null;   // queued across a choice change or a viewer reset: the captured state is void
@@ -78,6 +82,21 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   const offStart = watch.onStart?.(() => { readViewer = viewer(); startGen = writes(); });
   const offWatch = watch.add((d) => void check(d));
   watch.arm(on);
+
+  // Another tab's switch reaches this one too: the choice lives in the one storage key every tab of this origin shares.
+  // Off adopts unconditionally (a tab with alerts off has nothing to lose by agreeing); on adopts only when THIS tab
+  // already has permission granted — never asking here, since a permission ask stays the switch's own one place.
+  const onStorage = (e) => {
+    if (e?.key !== ALERTS_ON) return;
+    ++setOnSeq;   // this storage-driven choice supersedes any permission ask this tab has in flight, like a later local choice would
+    if (e.newValue === "1") {
+      if (!supported || win.Notification.permission !== "granted") return;   // not adopted: this tab would need its own ask, which only the switch gives
+      on = true; why = ""; gen++; pendingBaseline = true; watch.arm(true);
+    } else {
+      on = false; why = ""; gen++; watch.arm(false);
+    }
+  };
+  win.addEventListener?.("storage", onStorage);
 
   return {
     supported, isOn: () => on, why: () => why,
@@ -109,8 +128,9 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
       try {
         const startedViewer = viewer(); const d = await read();   // local: the enable's own read, never clobbering the in-flight watch read's viewer
         if (d != null) {
-          const v = viewer();
-          if (startedViewer === v) {
+          const hostNamed = typeof d === "object" && "resolvedPersonId" in d;
+          const v = hostNamed ? d.resolvedPersonId : viewer();
+          if (hostNamed || startedViewer === v) {
             const union = () => {
               if (!on || stale()) return;   // turned off or superseded while the read was out: no baseline write, the off path's preserved set stands
               if (!completeRead(d)) return;   // an incomplete read keeps whatever was stored, exactly as it was
@@ -136,6 +156,6 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
      *  set they stored earlier. Forcing lastViewer unknown makes the next check's own changed flag do it; clearing the
      *  stored set would not be enough (a stored set would otherwise read as "continuing"). */
     reset() { lastViewer = undefined; gen++; mySwallows.clear(); },
-    stop() { offWatch(); offStart?.(); },
+    stop() { offWatch(); offStart?.(); win.removeEventListener?.("storage", onStorage); },
   };
 }

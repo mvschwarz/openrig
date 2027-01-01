@@ -7,8 +7,8 @@ import { incompleteOf, incompleteRead, keyOf } from "../places/needs/index.mjs";
 // "everyone"); with a person chosen, the unattributed-and-theirs ones — which the server's view rewrite marks by carrying
 // no `for` (it keeps `for`, rewritten, exactly on other people's asks).
 export const countsAsYours = (item, chosen) => (chosen ? item?.for == null : true);
-// A read is complete only when it is neither partial nor still running and its references are known; anything else alerts
-// nothing and keeps the set (unknown references make the whole list's identity untrustworthy, so the baseline must not move).
+// A read counts only when it isn't flagged partial and its references are known; anything else alerts
+// nothing and keeps the set (a partial read or unknown references make the whole list's identity untrustworthy, so the baseline must not move).
 // Exported for the impure side's turn-on baseline, which must apply the same rule before unioning anything into the set.
 export const completeRead = (d) => d?.known !== false && d?.ok !== false && d?.referencesKnown !== false && !incompleteOf(d) && !incompleteRead(d);
 const complete = completeRead;

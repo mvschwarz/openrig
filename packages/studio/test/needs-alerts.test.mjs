@@ -18,11 +18,14 @@ const setup = (o = {}) => {
   const locks = { request: async (name, fn) => (locks.serial ? await locks.serial(fn) : await fn()) };
   let data = { known: true, items: [] };
   const watchers = [];
+  const storageListeners = [];
   const win = {
     document: { visibilityState: o.visibility ?? "hidden", hasFocus: () => o.focused ?? false },
     Notification: "notification" in o ? o.notification : Notification,
     isSecureContext: true,
     navigator: { locks },
+    addEventListener: (type, fn) => { if (type === "storage") storageListeners.push(fn); },
+    removeEventListener: (type, fn) => { if (type === "storage") { const i = storageListeners.indexOf(fn); if (i >= 0) storageListeners.splice(i, 1); } },
     ...(o.winLocalStorage === false ? {} : { localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) } }),
   };
   const a = needsAlerts({
@@ -35,7 +38,8 @@ const setup = (o = {}) => {
     win, ...(o.passStore === false ? {} : { store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) } }),
   });
   const feed = (d) => { data = d; watchers.forEach((fn) => fn(d)); };
-  return { a, notifs, gone, armed, store, shown, feed, readCount: () => asked, locks, watchers };
+  const fireStorage = (key, newValue) => storageListeners.forEach((fn) => fn({ key, newValue }));
+  return { a, notifs, gone, armed, store, shown, feed, readCount: () => asked, locks, watchers, fireStorage };
 };
 
 test("turning on with permission granted arms the watch and takes a baseline read", async () => {
@@ -157,6 +161,19 @@ test("a viewer change resets to a baseline for the new person", async () => {
   assert.equal(notifs.length, 1, "the new person's first read is their baseline");
 });
 
+test("a read naming the host-resolved person keys on that, not on this tab's own (stale) viewer copy", async () => {
+  const { a, feed, notifs, store } = setup({ viewer: "p1", stored: new Map([["studio:needs-alerts", "1"], ["openrig.needs.seen:p1", JSON.stringify({ already: 1 })]]) });
+  const p1Before = store.get("openrig.needs.seen:p1");
+  feed({ known: true, items: [{ id: "q1", layer: "current" }], resolvedPersonId: "p2" });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the read for p2 is p2's own baseline, not a p1 event");
+  assert.equal(store.get("openrig.needs.seen:p1"), p1Before, "nothing saved under p1's key; its stored set is unchanged byte for byte");
+  assert.ok(store.get("openrig.needs.seen:p2")?.includes("q1"), "p2's set is saved from its own baseline read");
+  feed({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }], resolvedPersonId: "p2" });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "a later read for p2 with a new item alerts it once");
+});
+
 test("without a store handed in, the page's own localStorage keeps the choice and the seen set (the real shell's path)", async () => {
   const { a, feed, notifs, store } = setup({ passStore: false });   // the real shell passes no store: the window's own must be used
   await a.setOn(true);
@@ -220,6 +237,42 @@ test("turning it off stops the watch and clears the choice", async () => {
   await a.setOn(false);
   assert.deepEqual(armed, [false, true, false], "construction off, turn-on, turn-off");
   assert.equal(a.isOn(), false);
+});
+
+test("a storage event: another tab turning alerts off also turns this tab's off, so its next read delivers nothing", async () => {
+  const { a, feed, notifs, fireStorage } = setup({ permission: "granted" });
+  await a.setOn(true);
+  assert.equal(a.isOn(), true);
+  fireStorage("studio:needs-alerts", "0");
+  assert.equal(a.isOn(), false, "turned off by the other tab's storage write");
+  feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "off: the next read delivers nothing");
+  const { a: a2, fireStorage: fireStorage2 } = setup({ permission: "granted" });
+  await a2.setOn(true);
+  fireStorage2("studio:needs-alerts", null);
+  assert.equal(a2.isOn(), false, "a cleared value (null) turns off the same as \"0\"");
+});
+
+test("a storage event: another tab turning alerts on (permission already granted here) arms this tab too, baseline first then alerts", async () => {
+  const { a, feed, notifs, fireStorage } = setup({ permission: "granted" });
+  assert.equal(a.isOn(), false);
+  fireStorage("studio:needs-alerts", "1");
+  assert.equal(a.isOn(), true, "turned on by the other tab's storage write");
+  feed({ known: true, items: [{ id: "existing", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the first read after the storage-driven enable is the baseline");
+  feed({ known: true, items: [{ id: "existing", layer: "current" }, { id: "new", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "a later new item alerts");
+});
+
+test("a storage event: another tab's turned-on value is ignored when this tab lacks permission, and requestPermission is never called", async () => {
+  let requested = 0;
+  const { a, fireStorage } = setup({ permission: "default", request: async () => { requested++; return "granted"; } });
+  fireStorage("studio:needs-alerts", "1");
+  assert.equal(a.isOn(), false, "adopted only when this tab already has permission granted");
+  assert.equal(requested, 0, "the storage path never asks for permission");
 });
 
 test("storage unavailable: an in-memory seen set still dedupes within the page", async () => {

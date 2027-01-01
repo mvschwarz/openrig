@@ -372,7 +372,7 @@ test("who you are, per browser: one browser's pick never changes another's; defa
   const humans = [{ entityId: "p1", displayName: "Maya", email: "maya@example.test" }, { entityId: "p2", displayName: "Sam" }];
   const fetchImpl = async () => new Response(JSON.stringify({ humans }));
   // The pick on a Studio (no sign-in): a view each browser keeps for itself.
-  const seen = []; const places = { needs: async (req, res, x) => { seen.push(x.viewer.entityId); x.json(200, {}); return true; } };
+  const seen = []; const places = { needs: async (req, res, x) => { seen.push(x.viewer.entityId); if (x.path === "/items") { x.json(200, { items: [] }); return true; } x.json(200, {}); return true; } };
   const get = await serve(t, { ...CFG, person: null }, { boxChat: fakeChat(), fetchImpl, places });
   const info = async (h = {}, g = get) => (await (await g("/api/studio/info", { headers: h })).json()).person;
   assert.equal(await info(), null, "two people, no default: a choice to make");
@@ -383,6 +383,11 @@ test("who you are, per browser: one browser's pick never changes another's; defa
   assert.equal(await info({ cookie: "studio_person=nobody" }), null, "a pick Core doesn't list is ignored");
   await get("/api/places/needs/x", { headers: { cookie: a } });
   assert.deepEqual(seen, ["p2"], "each browser's place calls carry its own person");
+  // The items response names the same person /api/studio/info's person.id would, for the SAME request - a cookie pick, or null
+  // with none - never a view-only sentinel: a tab keys and saves under who the read was actually for, even when its own cached
+  // copy of the viewer is stale (another tab's switch, same browser, same shared cookie).
+  assert.equal((await (await get("/api/places/needs/items", { headers: { cookie: a } })).json()).resolvedPersonId, "p2", "a cookie pick");
+  assert.equal((await (await get("/api/places/needs/items")).json()).resolvedPersonId, null, "no pick");
   const clr = await get("/api/studio/person", { method: "POST", body: JSON.stringify({ person: null }) });
   assert.match(clr.headers.get("set-cookie"), /studio_person=; .*Max-Age=0/);
   assert.equal((await get("/api/studio/person", { method: "POST", body: JSON.stringify({ person: "nobody" }) })).status, 404);
