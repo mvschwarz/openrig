@@ -309,6 +309,16 @@ describe("execution view — S27 (OPR.0.5.6.27)", () => {
     expect((result.rows[0] as Record<string, unknown>).mission).toBe(MISSION);
   });
 
+  it("defaults to the active row's newest mission tag when it names more than one: a handoff naming a new mission keeps the older first", async () => {
+    fs.mkdirSync(path.join(missionsRoot, "release-10.0", "slices"), { recursive: true });
+    db.prepare(`UPDATE queue_items SET state = 'done' WHERE qitem_id = 'qitem-lane-32'`).run();
+    db.prepare(`UPDATE queue_items SET tags = ? WHERE qitem_id = 'qitem-lane-31'`).run(
+      JSON.stringify(["mission:release-10.0", `mission:${MISSION}`, "slice:OPR.9.9.31"]),
+    );
+    const result = await projector.show("execution");
+    expect((result.rows[0] as Record<string, unknown>).mission).toBe(MISSION);
+  });
+
   it("accepts a unique body-only mission on the active row before the newer-directory fallback", async () => {
     fs.mkdirSync(path.join(missionsRoot, "release-10.0", "slices"), { recursive: true });
     db.prepare(`UPDATE queue_items SET state = 'done' WHERE qitem_id = 'qitem-lane-32'`).run();

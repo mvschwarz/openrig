@@ -24,6 +24,7 @@ import { createHash } from "node:crypto";
 import { dutiesOf, handledOf } from "./lib/duties.mjs";   // a service's schedule: its duties' reminders, and what it handled in the last day
 import { parseSpec, parseProof, readMissionYaml, missionShape, workshapeOf, deliveredRef, parseDelivered, releasePhases, missionEnded, projectTitle, parseSliceYaml, derive, layout, requirementRows, markMissingEvidence, evidenceTarget, frontmatter, unquote, noteLinks, flowMap, sourcesStatus } from "./lib/planproof.mjs";
 import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef, displaySummary } from "./lib/items.mjs";
+import { aliasMap, foldingAliases } from "./lib/project-alias.mjs";
 import { windowOf, windowed } from "./lib/window.mjs";
 import { coversAny } from "./lib/workstreams.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
@@ -97,8 +98,42 @@ function tree(items, c, folded = []) {
 // Core. Read at request time; nothing is stored.
 const DIR = /^[A-Za-z0-9][\w.-]{0,120}$/;
 const FILE_MAX = 512 * 1024;
+/** The recorded ids a mission that can't be shown still has (best-effort, never throws): its manifest's metadata.id or older top-level
+ *  id, and its SPEC's id, by the same rules the plan reads them. Work places such a mission's open requests on its row by these and its
+ *  folder name, so a request labelled with the recorded id isn't left unplaced beside it. [] when neither file can be read.
+ *  @param {any} roots @param {{ real: string }} dir @param {string} folder */
+async function recordedIdsOf(roots, dir, folder) {
+  const out = new Set();
+  try {
+    const my = await readText(roots, nodePath.join(dir.real, "mission.yaml"));
+    if (my.text !== null) {
+      const a = metadataId(my.text, "openrig.mission/v0alpha1"); if (a) out.add(a);
+      try { const o = readMissionYaml(my.text).olderId; if (o) out.add(o); } catch { /* an unreadable list still may name its id above */ }
+    }
+    const sp = await readText(roots, nodePath.join(dir.real, "SPEC.md"));
+    if (sp.text !== null) { const id = parseSpec(sp.text, { folder })?.id; if (id && DIR.test(id)) out.add(id); }
+  } catch { /* best-effort: the folder name still places it */ }
+  out.delete(folder);
+  return [...out].filter((x) => typeof x === "string" && DIR.test(x)).slice(0, 4);
+}
 function metadataId(text, schema) {
   if (!String(text ?? "").split(/\r?\n/).some((l) => l.replace(/\s+#.*$/, "").trim().replace(/["']/g, "") === `schema: ${schema}`)) return null;
+  // A project may declare `id` at the top level: Core reads that first, then metadata.id, so Work does too.
+  if (schema === "openrig.project/v0alpha1") {
+    // The key may be quoted: `"id": garden` is the same field.
+    const own = text.split(/\r?\n/).flatMap((l) => { const m = /^(?:id|"id"|'id')[ \t]*:(?=\s|$)/.exec(l); return m ? [l.slice(m[0].length)] : []; });
+    if (own.length > 1) return null;
+    const scalar = own[0]?.replace(/(^|\s)#.*$/, "").trim() ?? "";
+    // YAML tags and anchors before the value are not part of it; `!!str` alone makes the word null a name.
+    const [, props = "", value = ""] = /^((?:(?:!!str|!!null|&[^\s]+)(?:\s+|$))*)(.*)$/.exec(scalar) ?? [];
+    // An empty or null value is no id to Core (`id ?? metadata.id`), so metadata's is read below.
+    if (value && !props.includes("!!null") && (props.includes("!!str") || !/^(null|Null|NULL|~)$/.test(value))) {
+      // The numbered escapes of a double-quoted value; any other backslash leaves text that is no id.
+      const id = /^".*"$/.test(value) ? value.slice(1, -1).replace(/\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))/g,
+        (all, x, u, U) => { const code = parseInt(x ?? u ?? U, 16); return code <= 0x10ffff ? String.fromCodePoint(code) : all; }) : value.replace(/^'(.*)'$/, "$1");
+      return DIR.test(id) ? id : null;
+    }
+  }
   // Only metadata's OWN id field (its direct child), never an id nested under another metadata field. A second
   // metadata block or a second direct id is an anomaly: no identity (Not known), never a choice.
   let inside = false, seen = false, childIndent = null; const ids = [];
@@ -182,17 +217,29 @@ export async function projectFolders(base) {
 // Core's project catalog (/api/scopes/projects): each registered project's root, read at most every CATALOG_MS, its last good list kept
 // when a read fails. A Studio with Files roots of its own reads its own Core's; a fleet primary reads paired machines' folders instead.
 export const CATALOG_MS = 30_000, CATALOG_MAX = 200;
-const catalog = { at: 0, roots: /** @type {string[]} */ ([]), entries: /** @type {{ id: string, aliases: string[], rigs: string[] }[]} */ ([]),
-  flight: /** @type {Promise<void> | null} */ (null) };
+const catalog = { at: 0, roots: /** @type {string[]} */ ([]),
+  /** Each project's id, aliases and the rigs Core associates with it; rigsUnread when Core listed the project but couldn't read that
+   *  association (its rigs null, with rigsError). */
+  entries: /** @type {{ id: string, aliases: string[], rigs: string[], rigsUnread?: true }[]} */ ([]),
+  /** Core has answered a read with a project list, so entries is what Core listed rather than nothing yet. */
+  read: false,
+  /** Core listed more projects than entries keeps (CATALOG_MAX), so a project missing from entries may still be Core's. */
+  cut: false, flight: /** @type {Promise<void> | null} */ (null) };
 /** @param {any} daemon @param {number} [now] */
 export async function readCatalog(daemon, now = Date.now()) {
   if (now - catalog.at < CATALOG_MS) return;
   return (catalog.flight ??= (async () => {
     const r = await Promise.resolve(daemon("/api/scopes/projects")).catch(() => null);
+    // Core answered with its project list: what it listed (or that it listed nothing) is known. A read that failed, or an answer
+    // with no list Studio can read, leaves the Operator unchecked (operatorNodeOf) until a good read.
     if (r?.status === 200 && Array.isArray(r.body?.projects)) {
       catalog.roots = [...new Set(r.body.projects.map((x) => (typeof x?.root === "string" && nodePath.isAbsolute(x.root) && !x.root.includes("\0") ? nodePath.resolve(x.root) : null)).filter(Boolean))].slice(0, CATALOG_MAX);
       const strs = (/** @type {unknown} */ a) => (Array.isArray(a) ? a.filter((v) => typeof v === "string" && v) : []);
-      catalog.entries = r.body.projects.filter((x) => typeof x?.id === "string" && x.id).slice(0, CATALOG_MAX).map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs) }));
+      const listed = r.body.projects.filter((x) => typeof x?.id === "string" && x.id);
+      catalog.entries = listed.slice(0, CATALOG_MAX)
+        .map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs), ...(x.rigs === null || typeof x.rigsError === "string" ? { rigsUnread: /** @type {true} */ (true) } : {}) }));
+      catalog.cut = listed.length > CATALOG_MAX;
+      catalog.read = true;
     }
     catalog.at = now;   // a failed read waits CATALOG_MS too (its last good list stands), never one retry per Work read
   })().finally(() => { catalog.flight = null; }));
@@ -200,7 +247,76 @@ export async function readCatalog(daemon, now = Date.now()) {
 /** Core's catalog entries as last read (id, aliases, the rigs Core associates with each), for the library's Operator. One read for both. */
 export const catalogEntries = () => catalog.entries;
 /** Tests: forget the catalog. */
-export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.flight = null; };
+export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.read = false; catalog.cut = false; catalog.flight = null; };
+
+/** The library's filer: the kernel's Operator (its pod operator, member agent). The person's library lists the kernel under rigs. */
+export const OPERATOR = "operator.agent";
+const OPERATOR_SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
+/** The library's Operator, as Core's node list gives it: the one `operator.agent` seat of the rig Core's workspace catalog associates
+ *  with the library's project (the kernel). null when Core names no rig for it, or not exactly one such seat; `{ unread: true }` when
+ *  Core's catalog (with no earlier good copy), the project's rig association, its rig list or one of those rigs' node lists couldn't be
+ *  read, or the project has more rigs than one read checks, or isn't among the first CATALOG_MAX of a longer catalog, so whether
+ *  there is one isn't known.
+ *  `skipUnread` is a correction's lookup, as corrections found the Operator before Work's status did: a rig whose node list can't
+ *  be read is passed over, and the one Operator among the rigs that were read is the answer; it's unchecked only when none could
+ *  be read, and a project past a cut catalog is null. Work's own status never skips one, so it doesn't say down or reading from a partial read.
+ *  @param {(p: string) => Promise<any>} get @param {string} project @param {{ skipUnread?: boolean }} [opts] */
+export async function operatorNodeOf(get, project, { skipUnread = false } = {}) {
+  // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
+  await readCatalog(get);
+  if (!catalog.read) return { unread: true };
+  const list = catalogEntries();
+  const entry = list.find((x) => x.id === project) ?? list.find((x) => x.aliases.includes(project));
+  // Work's status: a project missing from a list cut at CATALOG_MAX may be one Core listed further on, so unchecked, never "no Operator".
+  // A correction keeps its earlier answer there (none found), since trying again wouldn't find it either.
+  if (!entry && catalog.cut && !skipUnread) return { unread: true };
+  if (entry?.rigsUnread) return { unread: true };
+  const rigs = Array.isArray(entry?.rigs) ? entry.rigs.filter((r) => typeof r === "string" && r) : [];
+  if (!rigs.length) return null;
+  const ps = await Promise.resolve(get("/api/ps")).catch(() => null);
+  if (ps?.status !== 200 || !Array.isArray(ps.body)) return { unread: true };
+  // The project's own rigs from Core's whole list (it isn't capped, and a rig can sit anywhere in it), at most 50 node lists a read.
+  const own = ps.body.filter((r) => r && !r.isArchived && typeof r.rigId === "string" && rigs.includes(r.rigName ?? r.name));
+  if (own.length > 50 && !skipUnread) return { unread: true };
+  const seats = new Map();
+  let read = 0;
+  for (const r of own.slice(0, 50)) {
+    const n = await Promise.resolve(get(`/api/rigs/${encodeURIComponent(r.rigId)}/nodes`)).catch(() => null);
+    const nodes = n?.status === 200 && Array.isArray(n.body) ? n.body : n?.status === 200 && Array.isArray(n.body?.nodes) ? n.body.nodes : null;
+    if (!nodes) { if (skipUnread) continue; return { unread: true }; }
+    read += 1;
+    for (const x of nodes) {
+      const lid = typeof x?.logicalId === "string" ? x.logicalId : "", seat = x?.canonicalSessionName;
+      if (lid === OPERATOR && (!x.nodeKind || x.nodeKind === "agent") && typeof seat === "string" && OPERATOR_SEAT.test(seat) && !seats.has(seat)) seats.set(seat, x);
+    }
+  }
+  if (own.length > 0 && read === 0) return { unread: true };
+  return seats.size === 1 ? [...seats.values()][0] : null;
+}
+
+/** Why the Operator is down, from its node: the failed start's stage and error as Core recorded them for this start (startupError, never
+ *  latestError, which can be an earlier start's), on one line, or null when none was recorded. @param {any} node */
+function downWhy(node) {
+  const line = (/** @type {unknown} */ s) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim() : "");
+  const error = line(node?.startupError), stage = line(node?.latestErrorStage).replace(/_/g, " ");
+  if (!error) return null;
+  const why = stage ? `${stage}: ${error}` : error;
+  return why.length > 240 ? `${why.slice(0, 239)}…` : why;
+}
+
+/** A start that failed or ended needing attention leaves the Operator down. */
+const DOWN_STARTS = new Set(["attention_required", "failed"]);
+/** A library whose Operator's newest start failed or ended needing attention (Core's recorded startup status) says its Operator is down,
+ *  with the recorded reason (status.down), so Work never says it's reading while nothing is. When Core couldn't be read, it says Studio
+ *  couldn't check (status.operatorUnread), never down or reading. A library whose Operator Core doesn't name changes nothing.
+ *  @param {any} daemon @param {any} library libraryOf's, or null @param {string} project */
+export async function withOperatorDown(daemon, library, project) {
+  if (!library) return library;
+  const node = await operatorNodeOf(daemon, project).catch(() => ({ unread: true }));
+  if (node?.unread === true) return { ...library, status: { ...library.status, operatorUnread: true } };
+  if (!DOWN_STARTS.has(node?.storedStartupStatus ?? node?.startupStatus)) return library;
+  return { ...library, status: { ...library.status, down: { why: downWhy(node) } } };
+}
 
 /** Where a mission's folder is: <root>/missions/<m>, <root>/<m> (a root that is a missions folder), or <project>/missions/<m> in a
  *  project folder (projectFolders: <root>/<project> or <root>/projects/<project>). */
@@ -816,8 +932,12 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   const parent = nodePath.dirname(mdir.real);
   const projectDir = nodePath.basename(parent) === "missions" ? nodePath.dirname(parent) : parent;
   const projectId = found.projectUnverified ? null : metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
-  // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions).
-  const library = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
+  // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions), and
+  // whether its Operator is down (only for this machine's library: a paired machine's Operator isn't in this Core's catalog).
+  // The folder records this id now, whatever the shared look at the folders' ids still says: its rows are never read as an alias's.
+  if (projectId) c.readIds?.add(projectId);
+  const shown = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
+  const library = onMachine ? shown : await withOperatorDown(daemon, shown, projectId);
   const aliases = [...new Set([nodePath.basename(mdir.real), ...(missionId ? [missionId] : [])])];
   const queries = aliases.map((m) => queryFor({ mission: m }, c));
   const collections = await Promise.all(queries.map((q) => (onMachine ? listKept(daemon, q, onMachine) : list(daemon, q))));
@@ -1134,6 +1254,34 @@ export async function servedMissions(key, read, now = Date.now(), { join = false
 }
 /** Tests: forget the served missions. */
 export const _forgetMissions = () => missionsServed.clear();
+/** The ids the project folders under these roots record as their own. */
+async function folderIds(roots) {
+  const ids = new Set();
+  for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base))
+    ids.add(metadataId((await readText(roots, nodePath.join(d, "project.yaml"))).text, "openrig.project/v0alpha1"));
+  return ids;
+}
+// Every queue view needs those ids, so they share one look: answered at once while one refresh runs, and only a first look (or one
+// unused for MISSIONS_KEEP_MS) is waited for. The views that show only queue rows wait FOLDER_IDS_WAIT_MS for it at most.
+export let FOLDER_IDS_WAIT_MS = 2_000;
+/** Tests: a shorter wait. @param {number} ms */
+export const setFolderIdsWait = (ms) => { FOLDER_IDS_WAIT_MS = ms; };
+const within = (/** @type {Set<any> | Promise<Set<any>>} */ look, /** @type {number} */ ms) => {
+  let timer;
+  return Promise.race([look, new Promise((r) => { timer = setTimeout(r, ms, null); })]).finally(() => clearTimeout(timer));
+};
+const folderIdsKept = new Map();   // roots -> { at, ids, flight }
+function sharedFolderIds(roots) {
+  const key = JSON.stringify(roots ?? {});
+  let st = folderIdsKept.get(key);
+  if (!st) { if (folderIdsKept.size >= MISSIONS_KEPT_MAX) folderIdsKept.clear(); folderIdsKept.set(key, (st = { at: 0 })); }
+  const age = Date.now() - st.at;
+  if (st.ids && age < MISSIONS_FRESH_MS) return st.ids;
+  st.flight ??= folderIds(roots).then((ids) => { st.at = Date.now(); return (st.ids = ids); }).finally(() => { st.flight = null; });
+  if (!st.ids || age >= MISSIONS_KEEP_MS) return st.flight;
+  st.flight.catch(() => {});
+  return st.ids;
+}
 /** A project's missions from its OWN folder, so a planned mission with no work
  *  items is reachable. The project is found only by its recorded project.yaml metadata.id; each mission is read as its map would be. */
 async function projectMissions(c, daemon, roots, project) {
@@ -1155,7 +1303,7 @@ async function projectMissions(c, daemon, roots, project) {
     const dir = await realInside(roots, nodePath.join(root, m));
     if (!dir || !((await isDir(nodePath.join(dir.real, "slices"))) || (await readText(roots, nodePath.join(dir.real, "mission.yaml"))).text !== null)) return null;
     let plan; try { plan = await planOf(c, daemon, roots, { mission: m, project, dir, listOnly: true }); } catch { plan = { ok: false, why: "unreadable" }; }
-    if (!plan?.ok) return { id: m, ok: false, why: plan?.why ?? "unreadable" };
+    if (!plan?.ok) { const ids = await recordedIdsOf(roots, dir, m); return { id: m, ok: false, why: plan?.why ?? "unreadable", ...(ids.length ? { recordedIds: ids } : {}) }; }
     const items = (plan.items?.length ?? 0) + (plan.mayBeRelated?.length ?? 0);
     // The Work sidebar lists every mission by title, joined to the items' tags by the recorded ids
     // (proposed slices are marked, so the sidebar never lists them).
@@ -1181,7 +1329,9 @@ async function projectMissions(c, daemon, roots, project) {
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(MISSION_READS, names.length) }, async () => { while (next < names.length) { const i = next++; got[i] = await one(names[i]); } }));
   const out = got.filter(Boolean);
-  const library = await withChatsOffer(daemon, await libraryOf(roots, dirs[0].real));
+  const shown = await withChatsOffer(daemon, await libraryOf(roots, dirs[0].real));
+  // Whether its Operator is down: only for this machine's library (a paired machine's Operator isn't in this Core's catalog).
+  const library = machinePathOf(dirs[0].real) ? shown : await withOperatorDown(daemon, shown, project);
   return { ok: true, project, title: dirs[0].title, missions: out, ...(library ? { library } : {}) };
 }
 
@@ -1475,11 +1625,26 @@ export const unreadMachines = () => machinesUnread().map((u) => ({ id: u.machine
 /** Tests: age the kept folder list (each machine's last good folders stay). */
 export const expireMachineRoots = () => { machineRootsKept = null; };
 /** Tests: forget the kept machine folders. */
-export const forgetMachineRoots = () => { machineRootsKept = null; machineRootsFlight = null; machineFolders.clear(); machineNames.clear(); forgetReads(); foundMissions.clear(); keptRows.clear(); forgetScopes(); scopesUnrelayed.clear(); };
+export const forgetMachineRoots = () => { machineRootsKept = null; machineRootsFlight = null; machineFolders.clear(); machineNames.clear(); forgetReads(); foundMissions.clear(); keptRows.clear(); forgetScopes(); scopesUnrelayed.clear(); folderIdsKept.clear(); };
 
 export async function handle(req, res, args) {
-  const { path, viewer, daemon, json, cfg } = normalize(args);
+  const { path, viewer, daemon: core, json, cfg } = normalize(args);
   if (req.method !== "GET") return false;
+  // A row tagged with a project's alias is that project's work, in every list, tree, count and plan Work reads.
+  // A name a folder here records is that folder's project, whatever this machine's Core calls an alias: neither a link nor a row is moved off it.
+  let recorded = null;
+  const recordedIds = () => (recorded ??= sharedFolderIds(roots));
+  const readIds = new Set();   // ids a plan read from its own project record during this request
+  let waited = null;   // a queue-only view's one capped wait, shared by every queue read it makes
+  const daemon = foldingAliases(core, async () => {
+    await readCatalog(core);
+    const map = aliasMap(catalogEntries());
+    if (!map.size) return map;
+    const ids = /^\/(tree|latest|item\/)/.test(path) ? await (waited ??= within(recordedIds(), FOLDER_IDS_WAIT_MS)) : await recordedIds();
+    // Not in yet: no row is moved on a guess. The look goes on, and a later read has it.
+    if (!ids) return new Map();
+    return new Map([...map].filter(([alias]) => !ids.has(alias) && !readIds.has(alias)));
+  });
   let roots = await workRoots(cfg, daemon);
   if (Object.keys(cfg?.roots ?? {}).length) await readCatalog(daemon);   // projects Core registered deeper inside a Files root
   // A paired machine Work couldn't read just now: said with the answer (its projects as of when), and a plan it can't find names that
@@ -1493,6 +1658,7 @@ export async function handle(req, res, args) {
   };
   const withUnread = (/** @type {any} */ x) => { const out = unreadOut(); if (!out.machinesUnread || !x || typeof x !== "object") return x; return x.ok === false && x.notFound ? { ...x, why: unreadWhy(), ...out } : { ...x, ...out }; };
   const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netId: args?.netId, netAddress: args?.netAddress });
+  /** @type {any} */ (c).readIds = readIds;
   /** @type {Promise<{ of: (row: any) => any, known: boolean }> | null} */ let judged = null;
   /** @type {any} */ (c).judge = () => (judged ??= sharedStuck(args));
   const url = new URL(req.url, "http://x");
@@ -1501,10 +1667,30 @@ export async function handle(req, res, args) {
   // that machine's copy. A duplicate inside one machine still says it's in more than one folder. The key rides every link the pages
   // already build from their project, so nothing else carries the machine.
   const asked = url.searchParams.get("project") ?? "", at = asked.lastIndexOf("@");
-  if (at > 0 && !Object.keys(cfg?.roots ?? {}).length && HOST_ID.test(asked.slice(at + 1))) {
+  const onOneMachine = at > 0 && !Object.keys(cfg?.roots ?? {}).length && HOST_ID.test(asked.slice(at + 1));
+  if (onOneMachine) {
     const pre = `m:${asked.slice(at + 1)}:`;
     roots = Object.fromEntries(Object.entries(roots ?? {}).filter(([k]) => k.startsWith(pre)));
     url.searchParams.set("project", asked.slice(0, at));
+  }
+  // A link that names a project by its alias is that project's. Not one that names a paired machine's copy, and not a name a folder
+  // here records: that folder's project is asked for, whatever this machine's Core calls an alias.
+  // Looking through the folders for that name is part of a bounded missions read, so it is done there, within that read's wait.
+  const boundedMissions = path === "/plan" && ["missions", "bounded"].every((k) => url.searchParams.get(k) === "1") && !url.searchParams.get("mission") && !url.searchParams.get("slice");
+  const projectOf = async (/** @type {string} */ name) => {
+    const id = aliasMap(catalogEntries()).get(name);
+    if (!id || (await recordedIds()).has(name)) return name;
+    // The shared look can be behind a folder's new id, so look again before a link is moved off the name it asked for.
+    if (!(await folderIds(roots)).has(name)) return id;
+    readIds.add(name);
+    return name;
+  };
+  if (!onOneMachine && url.searchParams.get("project")) {
+    await readCatalog(core);
+    const named = url.searchParams.get("project") ?? "";
+    if (!boundedMissions) url.searchParams.set("project", await projectOf(named));
+    // A name no folder can have (`old:site`) needs no look through the folders: it is read as its project before the name is checked.
+    else if (!DIR.test(named)) url.searchParams.set("project", aliasMap(catalogEntries()).get(named) ?? named);
   }
   const [kind, ...rest] = path.replace(/^\/+/, "").split("/").map((s) => { try { return decodeURIComponent(s); } catch { return "\u0000"; } });
   const arg = rest.join("/");
@@ -1674,7 +1860,12 @@ export async function handle(req, res, args) {
       // its way (the sidebar's, opened together with the overview), never a second read beside it, and never an answer already back.
       // (Separate reads from the overview and the sidebar would share one machine's six read slots, and some would end
       // "couldn't be read".)
-      const key = JSON.stringify([project, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), read = () => projectMissions(c, daemon, roots, project);
+      const keyOf = (/** @type {string} */ p) => JSON.stringify([p, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), key = keyOf(project);
+      // A bounded read asked by an alias shares the project's own read.
+      const read = async () => {
+        const name = boundedMissions && !onOneMachine ? await projectOf(project) : project;
+        return name === project ? projectMissions(c, daemon, roots, project) : servedMissions(keyOf(name), () => projectMissions(c, daemon, roots, name), Date.now(), { readNow: true });
+      };
       const served = url.searchParams.get("served") === "1", join = url.searchParams.get("join") === "1";
       // A page's ask again after "still reading" (join=1) takes the read it started, or its answer if that just came back.
       const asked = servedMissions(key, read, Date.now(), served || join ? { join } : { readNow: true });
@@ -1705,6 +1896,12 @@ export async function handle(req, res, args) {
   // The recorded projects, a separate read so the queue tree (and Views) never waits on the
   // Files scan.
   // On a fleet primary, each paired machine with its projects, so the sidebar can say which machines it's still reading.
+  // The library's chats line (read after the page, so the hub's answer never holds Work up).
+  // The network's chats from Studio's own network roster (the host's networkChats), each with whether it has reported.
+  if (kind === "chats") {
+    const chats = typeof args?.networkChats === "function" ? await Promise.resolve(args.networkChats()).catch(() => null) : null;
+    return json(res, 200, Array.isArray(chats) ? { ok: true, chats } : { ok: false });
+  }
   if (kind === "projects") {
     const projects = await cachedProjects(roots).catch(() => []), own = Object.keys(cfg?.roots ?? {}).length > 0;
     const machines = own ? [] : machinesOfProjects(roots).map((m) => ({ ...m, projects: m.projects.filter((id) => projects.includes(id)) })).filter((m) => m.projects.length);

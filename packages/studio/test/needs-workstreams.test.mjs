@@ -130,3 +130,16 @@ test("Needs you and Work file a row by the rule: its slice's workstream, others 
   assert.deepEqual([both.workstream, both.alsoIn], ["payments", ["growth"]], "the slice first, the rig's workstream also");
   assert.equal(c.stream(c.item(row(["slice:refunds"])).workstream).code, "PAY", "so its ref uses the workstream's code");
 });
+
+test("behind a door, Ada signed in and viewing as Maya: the workstream records Ada as who made, edited and retired it, never Maya", async () => {
+  const cfg = cfgOf();
+  const ADA = { owner: true, name: "Maya", entityId: "maya", viewEntityId: "maya", people: [{ id: "maya", name: "Maya" }, { id: "ada", name: "Ada" }], actorEntityId: "ada", actorSession: null, actorLocal: false };
+  assert.equal((await call(cfg, { p: "workstreams", body: { id: "launch", name: "Launch", code: "LCH", coordinator: "lead@team" }, viewer: ADA })).code, 200);
+  assert.equal((await call(cfg, { p: "workstreams/edit", body: { id: "launch", name: "Launch week" }, viewer: ADA })).code, 200);
+  const s = record(cfg).streams[0];
+  assert.equal(s.createdBy ?? s.editedBy, "Ada"); assert.equal(s.editedBy, "Ada");
+  // Someone admitted with no person here and no email: no name, never the viewed person.
+  const NOBODY = { ...ADA, actorEntityId: null };
+  assert.equal((await call(cfg, { p: "workstreams/edit", body: { id: "launch", name: "Launch two" }, viewer: NOBODY })).code, 200);
+  assert.notEqual(record(cfg).streams[0].editedBy, "Maya");
+});

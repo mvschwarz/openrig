@@ -56,6 +56,9 @@ export interface RemoteSendInput {
   typeWithoutChecking?: boolean;
   reason?: string;
   urgent?: boolean;
+  /** `rig send --raw` keystrokes and a no-deferral send: that machine never keeps a refused one as a queue row. */
+  raw?: boolean;
+  deliverNowOrNotAtAll?: boolean;
   /** The caller shows the sender this seat's conversation (Talk reads it back). */
   readsBack?: boolean;
   /** A checked send, as that machine's own conditional send takes it. Its outbox gives a delivery id one effect: a repeat is
@@ -117,6 +120,7 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
       session: input.session, text, exactText: raw ? undefined : input.text, verify: input.verify, force: input.force,
       waitForIdleMs: input.waitForIdleMs, dangerouslyInteract: input.dangerouslyInteract, typeWithoutChecking: input.typeWithoutChecking,
       reason: input.reason, actorSession: input.sender, ...(input.urgent ? { urgent: true } : {}),
+      ...(input.raw ? { raw: true } : {}), ...(input.deliverNowOrNotAtAll ? { deliverNowOrNotAtAll: true } : {}),
       // Only a client that shows the sender this seat's conversation says so; the receiving machine then says to answer there.
       ...(input.readsBack ? { readsBack: true } : {}),
       // The caller's conversation is on this machine, not that one: an unsigned send's notice there offers no queue create.

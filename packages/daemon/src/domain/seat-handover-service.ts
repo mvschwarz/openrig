@@ -1,3 +1,4 @@
+import { pendingSeatRenameError, SeatRenamePendingError } from "./seat-rename-paths.js";
 import { contextSampleOwnership } from "./context-sample-ownership.js";
 import { z } from "zod";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
@@ -16,7 +17,7 @@ import type { DiscoveryRepository } from "./discovery-repository.js";
 import type { EventBus } from "./event-bus.js";
 import { ActivityGrantStore } from "./activity-grants.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { shellQuote, shellWord } from "../adapters/shell-quote.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
 import { SeatStatusService, type SeatStatus, type SeatStatusResult } from "./seat-status-service.js";
 import { declaredCapabilities } from "./connection-contract.js";
@@ -138,7 +139,7 @@ class RecoveryAttemptSuperseded extends Error {}
 /** #2861 item 2: finalization refusals after the successor is ready that can change (an owner or a session going away, a
  *  transient tmux probe or commit failure), so the attempt is recorded for `--recover`; the others would refuse it again.
  *  Not successor_tmux_absent: the seat's session is gone, so there is no successor left to adopt. */
-const RECOVERABLE_FINALIZE_CODES = new Set(["discovered_not_active", "successor_already_managed", "address_conflict",
+const RECOVERABLE_FINALIZE_CODES = new Set(["rename_committed_moves_pending", "discovered_not_active", "successor_already_managed", "address_conflict",
   "tmux_probe_failed", "handover_commit_failed"]);
 
 /** A bounded labeled-from-record recap of the predecessor's last exchanges + the record path,
@@ -242,6 +243,7 @@ const occupantGeneration = z.uuid();
 
 export type SeatHandoverResult =
   | OccupantCheckFailure
+  | { ok: false; code: "rename_committed_moves_pending"; message: string; guidance?: string; warnings?: string[] }
   | { ok: true; plan: SeatHandoverPlan }
   | { ok: true; result: SeatHandoverMutationResult }
   | { ok: false; code: "missing_reason" | "invalid_source" | "successor_creation_not_implemented" | "source_not_supported" | "resume_token_unavailable" | "fork_source_not_found"; message: string; guidance: string }
@@ -630,6 +632,8 @@ export class SeatHandoverService {
     if (guard && !guard.ownsLifecycle(node.id)) {
       return guard.lifecycle([node.id], () => this.handover(input));
     }
+    const pending = pendingSeatRenameError(this.db, node.id);
+    if (pending) return { ok: false, code: pending.code, message: pending.message };
     const latestSession = this.lookupLatestSession(node.id);
     if (!latestSession) {
       return {
@@ -648,8 +652,9 @@ export class SeatHandoverService {
         guidance: "Use an unclaimed discovered successor session." };
       try { this.sessionRegistry.assertAddressAvailable(node.id, latestSession.session_name); }
       catch (error) {
+        if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, message: error.message };
         if (!(error instanceof SessionAddressConflict)) throw error;
-        return { ok: false, code: "address_conflict", message: error.message, guidance: "Choose another member name; no successor was started." };
+        return { ok: false, code: error.code, message: error.message, guidance: "Choose another member name; no successor was started." };
       }
     }
 
@@ -907,7 +912,7 @@ export class SeatHandoverService {
         // The conversation start a committed handover records before its commit, recorded for the successor that may run.
         if (recorded && failedToken) recordPrompt(failedToken.token);
         // With the attempt recorded, the guidance gains the --recover line in front.
-        const unadoptedNote = `${firstInput ? "The restore packet was passed at launch, but submission and consumption are unconfirmed. " : ""}The handover was not committed: the seat's registry binding is unchanged and OpenRig has not registered the successor as the seat's occupant. The previous occupant was already ended, and a successor was launched in pane "${pane}" of ${session}; it may still be starting there or already working. Look at the pane before acting: rig capture ${quoted}. Another handover, or rig seat launch ${quoted} --fresh --stop --reason "<why>", ends that successor if it goes ahead. Shell-looking output alone does not confirm that the successor has stopped; check the launch and process state before another handover.`;
+        const unadoptedNote = `${firstInput ? "The restore packet was passed at launch, but submission and consumption are unconfirmed. " : ""}The handover was not committed: the seat's registry binding is unchanged and OpenRig has not registered the successor as the seat's occupant. The previous agent has stopped, and a successor was launched in pane "${pane}" of ${session}; it may still be starting there or already working. Look at the pane before acting: rig capture ${quoted}. If its start failed and the pane is back at its shell, start the seat with rig launch ${shellWord(statusResult.status.rig_name)} ${shellWord(statusResult.status.logical_id)}. Another handover, or rig seat launch ${quoted} --fresh --stop --reason "<why>", ends that successor if it goes ahead. Shell-looking output alone does not confirm that the successor has stopped; check the launch and process state before another handover.`;
         return {
           ok: false,
           code: "successor_create_failed",
@@ -1985,8 +1990,9 @@ export class SeatHandoverService {
 
     try { this.sessionRegistry.assertAddressAvailable(input.node.id, discovered.tmuxSession); }
     catch (error) {
+      if (error instanceof SeatRenamePendingError) return fail({ ok: false, code: error.code, message: error.message });
       if (!(error instanceof SessionAddressConflict)) throw error;
-      return fail({ ok: false, code: "address_conflict", message: error.message, guidance: "Choose another member name; this discovered session was not bound." });
+      return fail({ ok: false, code: error.code, message: error.message, guidance: "Choose another member name; this discovered session was not bound." });
     }
 
     let tmuxPresent: boolean;
@@ -2089,7 +2095,7 @@ export class SeatHandoverService {
     // #4551: a launcher that names its conversation at its first prompt may have written its record after the launch wait.
     // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
     if ("result" in committed && input.launchedHarness) {
-      try { this.sessionRegistry.fillLateLaunchRecord(committed.result.newSessionId, input.launchedHarness.app); } catch { /* the periodic refresh reads it later */ }
+      try { await this.sessionRegistry.fillLateLaunchRecord(committed.result.newSessionId, input.launchedHarness.app); } catch { /* the periodic refresh reads it later */ }
     }
     // The newest default restore describes the committed successor, as a runtime switch's commit does: an older automatic
     // snapshot would resume the predecessor's conversation. Best-effort: the handover has committed.
@@ -2724,6 +2730,7 @@ export class SeatHandoverService {
       }
       committed = outcome;
     } catch (err) {
+      if (err instanceof SeatRenamePendingError) return { ok: false, code: err.code, message: err.message };
       if (err instanceof RecoveryAttemptSuperseded && input.recovered) {
         closeHandoverAttempt(this.db, input.recovered.attempt.id, "abandoned", "another occupant took the seat during the recovery");
         return { ok: false, code: "handover_attempt_superseded",

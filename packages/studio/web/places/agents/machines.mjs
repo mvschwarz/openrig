@@ -5,7 +5,7 @@
 // Terminal where home's Core relays it (machine-term.mjs). Its conversation stays on that machine for now, and work for it goes through the
 // lead (Core forwards it).
 // The server side is server/places/machines.mjs (GET /api/places/machines/ and /<id>/agents).
-import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boards' mono chip
+import { stateChipTpl, stateNote, aboutState } from "./state-chip.mjs";   // a header's state: the boards' mono chip
 import { html, render, nothing, repeat, mount, appIcon, trusted } from "../../shell/tpl.mjs";
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
 import { drawSeatWork, pairedConversationApi, PAIRED_STATE_MS, TWORDS, askOutcome, SWORDS } from "./machine-seat.mjs";   // the seat's real Work and its Conversation's reads and send, through home's Core
@@ -27,7 +27,12 @@ export function parseMachineAgent(agent) { const m = ROUTE.exec(String(agent ?? 
 export const hereName = (ctx) => (typeof ctx?.workspace === "string" && ctx.workspace.trim()) || MWORDS.thisMachine;
 /** The paired page's tab names, the local page's own (index.mjs TABS). */
 export const PWORDS = Object.freeze({ conversation: "Conversation", work: "Work" });
+/** A paired seat's conversation whose machine was too slow to say whether it can serve it: tried again this often, this many times by itself. */
+export const SLOW_AGAIN_MS = 5000, SLOW_TRIES = 3;
+const slowTries = new Map();   // machine|seat -> tries since its last answer
 export const MWORDS = {
+  convSlow: (/** @type {string} */ machine) => `The link to ${machine} is too slow to answer just now. Trying again…`,
+  convSlowStopped: (/** @type {string} */ machine) => `The link to ${machine} is still too slow to answer. Try again in a moment.`,
   loading: "Loading…",
   // A machine's group while its agents are read (say what it's waiting on, "Reading your Mac mini…").
   reading: (/** @type {string} */ machine) => `Reading ${machine}…`,
@@ -65,6 +70,7 @@ export const MWORDS = {
   work: (/** @type {string} */ lead) => `To give it work, ask ${lead}: it can send work to agents on your other machines.`,
   // On the machine's own page: named when the name is known.
   signIn: (name) => (name ? `Sign in ${name}'s agents` : "Sign in this machine's agents"),
+  restart: "Restart",
   openOn: (/** @type {string} */ name) => `Open on ${name}`,   // another machine's agent's Restart and Remove are on its page
   // 'Add a machine'.
   add: "Add a machine",
@@ -190,6 +196,10 @@ async function machineGroup(el, m, route, ctx, signal, fresh = false) {
   return agents.length;
 }
 
+/** A stopped agent's Restart on its own machine's Studio, its confirm open (Core's restart doesn't forward from home); "" with no address.
+ *  @param {string | undefined} page @param {string} seat */
+export const restartThere = (page, seat) => (page ? `${page.replace(/\/+$/, "")}/agents/${encodeURIComponent(seat)}?restart=1` : "");
+
 /** One agent on another machine: its state and About, drawn into the place's main slot, and its Terminal as a tab where home's Core
  *  relays it (ui.terminal: index.mjs terminal()). */
 export async function machineAgent(el, route, ctx, signal, ui) {
@@ -199,6 +209,14 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     el.dataset.copyWired = "1"; const off = installCopy(el);
     signal.addEventListener("abort", () => { off(); delete el.dataset.copyWired; }, { once: true });
   }
+  // The page paints at once, whatever the reads below cost (a paired machine's list crosses to that machine): the seat's name and the one
+  // waiting line, until the list answers and the page draws over it. A page already showing (a redraw) keeps what it shows meanwhile.
+  if (typeof el?.querySelector === "function" && !el.querySelector(".agentview"))
+    render(html`<div class="agentview" data-machine-reading><div class="ahead2"><div class="row sb"><span class="who"><span><b style="font-size:var(--or-drawer-title-size)">${seat.split("@")[0]}</b></span></span></div></div>${trusted(waiting(MWORDS.reading(seat.split("@")[0])))}</div>`, mount(el));
+  // The Conversation's first question to that machine (can it serve the conversation here?) needs only the machine and the seat, so it
+  // goes with the list read, not after it: on a paired machine each is a read that crosses to it.
+  const convFirst = !["term", "work", "knows", "about"].includes(route.tab)
+    ? Promise.resolve(ctx.api(`/api/studio/machines/${encodeURIComponent(machine)}/agents/${encodeURIComponent(seat)}/sessions`, { signal })).catch(() => null) : null;
   // The state words and the machine's name are the Agents pages' own (locations.mjs stateOf over everything.mjs rowOf, pairedName), loaded
   // here because those modules import this one.
   const [r, { rowOf }, { stateOf, asksFrom, pairedName }] = await Promise.all([readKept(ctx, `/api/places/machines/${encodeURIComponent(machine)}/agents`, signal),
@@ -236,12 +254,13 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     const row = rowOf(a, { machine: name, machineId: machine, seen: typeof r.readAt === "string" ? r.readAt : undefined, asks });
     return stateOf({ kind: row.kind, last: row.last, askAt: row.ask, seen: !!row.seen, seenAt: row.seen });
   };
-  for (const row of rows) if (row[0] === "State") row[1] = stateNow().words;   // About's State row: the same words as the chip
+  for (const row of rows) if (row[0] === "State") row[1] = aboutState({ ...stateNow(), detail: "" });   // About's State row: the same words as the chip
   const chip = () => {
     const c = el.querySelector("[data-machine-chip]"); if (!c) return;
     const st = stateNow();
+    const again = (st.kind === "stopped" || st.kind === "lost") && !a.signinNeeded ? restartThere(r.machine?.page, a.seat) : "";
     // The boards' mono chip, as every header draws a state (state-chip.mjs).
-    render(stateChipTpl(st), c);
+    render(html`${stateChipTpl(st)}${stateNote(st)}${again ? html`<a class="or-btn small" data-restart-there href=${again} target="_blank" rel="noopener">${MWORDS.restart} ↗</a>` : nothing}`, c);
   };
   render(html`<div class="agentview"><div class="ahead2"><div class="row sb"><span class="who">${appIcon(a.app)}<span><b style="font-size:20px;line-height:24px">${a.name}</b><span class="sub" data-machine-sub>${sub}</span></span></span>${
     html`<span class="row" data-machine-chip></span>`}</div>${
@@ -307,8 +326,35 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     // command to open it on that machine.
     const slot = el.querySelector("[data-conv-slot]");
     const gap = () => { if (slot) render(html`<div class="v2a-note" role="status" data-conv-gap><p>${MWORDS.convGap(a.name, name)}</p>${stepThere(a, r.machine, name)}</div>`, mount(slot)); };
-    const probe = await Promise.resolve(ctx.api(`/api/studio/machines/${encodeURIComponent(machine)}/agents/${encodeURIComponent(seat)}/sessions`, { signal })).catch(() => null);
+    // The conversation's own waiting line while that machine says whether it can serve the conversation here (a read that crosses to it).
+    if (slot) render(trusted(waiting(`Reading ${a.name}'s conversation…`)), mount(slot));
+    const probe = await (convFirst ?? Promise.resolve(ctx.api(`/api/studio/machines/${encodeURIComponent(machine)}/agents/${encodeURIComponent(seat)}/sessions`, { signal })).catch(() => null));
     if (signal.aborted) return;
+    // A link too slow to answer just now (the host's read_too_slow), or a read that didn't answer at all, is said in its own words and tried
+    // again (SLOW_AGAIN_MS, at most SLOW_TRIES times, and with Try again), never "doesn't show in this Studio yet", which is for a machine
+    // that can't serve it.
+    // tooSlow: that machine's link answered too slow. A page that can't reach its own Studio (status 0, or a gateway's unreached) is tried
+    // the same way, but in its own words: the stopped words below are only for a slow link, never blaming that machine for this Studio.
+    const tooSlow = typeof probe?.error === "string" && /_too_slow$/.test(probe.error);
+    // A machine that can serve the conversation but whose read failed (supported: true, e.g. its Core refused the read) says its own reason
+    // with Try again too, never "doesn't show in this Studio yet".
+    const failed = probe?.ok === false && probe.supported === true;
+    const slow = !probe || (probe.ok === false && (tooSlow || failed || probe.status === 0 || probe.unreached === true));
+    const key = `${machine}|${seat}`;
+    if (slow && slot) {
+      const again = () => { if (!signal.aborted) ctx.go(ctx.href({ agent: route.agent, ...(route.tab ? { tab: route.tab } : {}) }), { replace: true }); };
+      const tries = (slowTries.get(key) ?? 0) + 1; slowTries.set(key, tries);
+      // Trying again by itself SLOW_TRIES times; after that the words say it has stopped (never "Trying again…" with nothing coming), and
+      // the person's own Try again starts the count over.
+      const going = tries <= SLOW_TRIES;
+      const said = typeof probe?.why === "string" && probe.why ? probe.why : "";
+      const words = going ? said || MWORDS.convSlow(name) : tooSlow || !said ? MWORDS.convSlowStopped(name) : said;
+      render(html`<div class="v2a-note" role="status" data-conv-slow><p>${words}</p>
+        <p><button class="or-link" type="button" data-conv-again @click=${() => { slowTries.delete(key); again(); }}>Try again</button></p></div>`, mount(slot));
+      if (going) { const t = setTimeout(again, SLOW_AGAIN_MS); signal.addEventListener("abort", () => clearTimeout(t), { once: true }); }
+      return;
+    }
+    slowTries.delete(key);
     if (!probe || probe.ok === false || probe.supported !== true || typeof ui?.conversation !== "function") { gap(); return; }
     // The seat stopping or starting while the tab is open enters the page again: its chip, its conversation and its earlier sessions are
     // read anew (a stopped seat's last conversation is its newest earlier one). Drafts are kept across the entry.
@@ -321,7 +367,8 @@ export async function machineAgent(el, route, ctx, signal, ui) {
       const r = await Promise.resolve(ctx.api(`/api/places/machineask/${encodeURIComponent(machine)}`, { method: "POST", body: { seat, text } })).catch(() => null);
       const o = askOutcome(r);
       return o === "sent" ? { ok: true } : { ok: false, unknown: o === "unknown", why: o === "refused" ? r.why : o === "unknown" ? SWORDS.unknown(a.name) : SWORDS.failed }; } };
-    return ui.conversation(slot, { ...a, id: route.agent, seat }, route, ctx, signal, { canSend: false, api: pairedConversationApi(ctx, who, { onSession }), request });
+    // No canSend: whether this Studio can type to it is known only once its conversation read says (the composer fails open until then).
+    return ui.conversation(slot, { ...a, id: route.agent, seat }, route, ctx, signal, { api: pairedConversationApi(ctx, who, { onSession }), request });
   }
   if (tab === "work") return drawSeatWork(el.querySelector("[data-seat-work-slot]"), who, ctx, signal);
 }

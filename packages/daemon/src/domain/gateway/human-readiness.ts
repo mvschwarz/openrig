@@ -1,5 +1,5 @@
 import type { HumanFragment } from "./human-registry.js";
-import type { SlackConnectorConfig } from "./slack/config.js";
+import type { SlackConfigProblem, SlackConnectorConfig } from "./slack/config.js";
 import { verifyScopes, verifyChannelMembership, type ScopeVerdict } from "./slack/slack-api.js";
 import { mappedChannels } from "./slack/channel-map.js";
 import { loadRelayProfiles, type LoadRelayProfilesResult } from "./relay-config.js";
@@ -23,6 +23,8 @@ export interface HumanDeliveryReadiness {
 export interface HumanDeliveryReadinessInput {
   human: HumanFragment;
   config: SlackConnectorConfig;
+  /** Set when `config` is only the defaults, because the config file can't be used. */
+  configProblem?: SlackConfigProblem | null;
   gatewayState: string;
   botToken: string | null;
   /** Optional preloaded relay profiles; when omitted for a relay primary binding, loaded from the full human registry. */
@@ -110,6 +112,7 @@ export async function resolveHumanDeliveryReadiness(
   ): HumanDeliveryReadiness => ({ state, configured, enabled, active, ready: state === "ready", ...base, reason, nextAction });
 
   if (primary.kind !== "slack") return result("not-ready", `primary connector kind '${primary.kind}' is unsupported`, "rig gateway human show " + input.human.entityId + " --json");
+  if (input.configProblem) return result("not-ready", input.configProblem.message, "rig slack status --json");
   if (!input.botToken || !input.config.channel) return result("not-ready", "connector configuration is incomplete (bot token or channel missing)", "rig slack status --json");
   if (!enabled) return result("not-ready", "connector is configured but disabled", "rig slack enable");
   if (input.gatewayState !== "active") return result("not-ready", `gateway subsystem is ${input.gatewayState}`, "rig daemon logs");

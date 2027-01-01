@@ -4,11 +4,14 @@ import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { ConfigStore } from "./config-store.js";
 import { getOpenRigHome } from "./openrig-compat.js";
+import { selectedRecordUnusable } from "./selected-endpoint.js";
 
 /** An explicit configured DB wins; otherwise retain the last launch's --db selection. */
 export function resolveLocalDbOverride(): string | undefined {
   const configured = new ConfigStore().resolveWithSource("db.path");
   if (configured.source !== "default" && typeof configured.value === "string") return configured.value;
+  // #5755: a selected home's daemon.json that is there but can't be used is never read again (it may be a FIFO).
+  if (selectedRecordUnusable()) return undefined;
   try {
     const state = JSON.parse(readFileSync(join(getOpenRigHome(), "daemon.json"), "utf8"));
     if (typeof state?.db === "string" && state.db.length > 0) return state.db;

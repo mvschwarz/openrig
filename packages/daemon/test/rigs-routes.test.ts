@@ -63,6 +63,15 @@ describe("Rig CRUD routes", () => {
     expect(body[0].name).toBeDefined();
   });
 
+  it("GET /api/rigs excludes archived rigs unless requested", async () => {
+    const archived = repo.createRig("old-rig");
+    const active = repo.createRig("active-rig");
+    repo.archiveRig(archived.id);
+    expect((await (await app.request("/api/rigs")).json()).map((rig: { id: string }) => rig.id)).toEqual([active.id]);
+    expect((await (await app.request("/api/rigs?includeArchived=true")).json()).map((rig: { id: string }) => rig.id))
+      .toEqual([archived.id, active.id]);
+  });
+
   it("GET /api/rigs/:id -> full graph with nodes, edges, bindings", async () => {
     const rig = repo.createRig("test-rig");
     const n1 = repo.addNode(rig.id, "orchestrator", { role: "orchestrator" });
@@ -385,6 +394,18 @@ describe("Rig CRUD routes", () => {
     expect(res.status).toBe(409);
     const body = await res.json();
     expect(body.code).toBe("already_bound");
+  });
+
+  it("attach-self reports an unfinished rename before an existing binding", async () => {
+    const rig = repo.createRig("pending-route"), node = repo.addNode(rig.id, "dev.new", { runtime: "claude-code" });
+    sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "dev-new@pending-route" });
+    db.prepare(`INSERT INTO seat_renames(rename_id,node_id,from_logical_id,to_logical_id,from_session,to_session,request_json,result_json,path_moves_pending)
+      VALUES ('rename-attach-route',?,'dev.old','dev.new','dev-old@pending-route','dev-new@pending-route',?,'{"moves":[]}',1)`)
+      .run(node.id, JSON.stringify({ reason: "new role", actor: "owner@pending-route" }));
+    const res = await app.request(`/api/rigs/${rig.id}/attach-self`, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ logicalId: "dev.new", displayName: "dev-new@pending-route" }) });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "rename_committed_moves_pending", error: expect.stringMatching(/rename-attach-route.*rig seat rename/s) });
   });
 
   // -- T21: Graph projection endpoint --

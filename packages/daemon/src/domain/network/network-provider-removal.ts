@@ -1,5 +1,6 @@
 import { NetworkBindingError, type NetworkProviderRemoval } from "./network-bindings.js";
 import type { NetworkConnectorDeps } from "./network-connector.js";
+import { hubDeadline } from "./hub-deadline.js";
 
 /** One removal attempt, independent of the binding's work state and credential. A lost or invalid reply is pending,
  *  not successful removal. Terminal receipts are matched to the original provider and opaque revision by the store. */
@@ -14,11 +15,8 @@ export async function runNetworkProviderRemovalPass(deps: NetworkConnectorDeps, 
     deps.log?.("network leave: local credential unavailable");
     return;
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), deps.passTimeoutMs ?? 60_000); timer.unref?.();
-  const stop = () => controller.abort();
-  if (opts.signal?.aborted) controller.abort();
-  opts.signal?.addEventListener("abort", stop, { once: true });
+  // Counted on the wall clock too, so a machine suspended under the call ends it on resume (hub-deadline.ts).
+  const controller = hubDeadline(deps.passTimeoutMs ?? 60_000, { signal: opts.signal });
   try {
     const url = new URL(removal.hubUrl); url.pathname = url.pathname.replace(/\/+$/, "") + "/bindings/leave";
     const response = await (deps.removalFetch ?? fetch)(url, { method: "POST", signal: controller.signal, redirect: "error",
@@ -51,5 +49,5 @@ export async function runNetworkProviderRemovalPass(deps: NetworkConnectorDeps, 
         ...(typeof body.removedAt === "string" ? { removedAt: body.removedAt } : body.alreadyRemoved === true ? { alreadyRemoved: true } : { superseded: true }) } });
     deps.log?.("network leave: acked");
   } catch { defer("removal-effect-unknown"); deps.log?.("network leave: store-unreachable"); }
-  finally { clearTimeout(timer); opts.signal?.removeEventListener("abort", stop); }
+  finally { controller.end(); }
 }

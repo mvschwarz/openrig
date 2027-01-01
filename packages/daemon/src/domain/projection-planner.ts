@@ -1,6 +1,7 @@
 import nodePath from "node:path";
 import * as os from "node:os";
 import { OPENRIG_HOME } from "../openrig-compat.js";
+import { ROLE_MCP_RESOURCE } from "./role-mcp.js";
 import { isClaudeJsonFragmentType, type ClaudeJsonFragmentType, type RuntimeResource, type SkillOnRestore, type SkillResource, type StartupBlock } from "./types.js";
 import { classifyResourceProjection } from "./conflict-detector.js";
 import type { ResolvedNodeConfig, QualifiedResource, ResolvedResources } from "./profile-resolver.js";
@@ -64,6 +65,8 @@ export interface ProjectionPlan {
   conflicts: ProjectionEntry[];
   noOps: ProjectionEntry[];
   diagnostics: string[];
+  /** Runtime omissions surfaced to the operator; collision advisories already have their preflight surface. */
+  runtimeWarnings?: string[];
 }
 
 export interface ProjectionFsOps {
@@ -111,6 +114,7 @@ const CATEGORY_MAP: Record<string, ProjectionEntry["category"]> = {
 export function planProjection(input: ProjectionInput): PlanResult {
   const { config, collisions, fsOps } = input;
   const diagnostics: string[] = [];
+  const runtimeWarnings: string[] = [];
   const entries: ProjectionEntry[] = [];
 
   const rejections = projectionRejections(config, collisions);
@@ -130,7 +134,14 @@ export function planProjection(input: ProjectionInput): PlanResult {
       // Runtime resource filtering
       if (catKey === "runtimeResources") {
         const rr = qr.resource as { runtime: string; type?: string };
-        if (rr.runtime !== config.runtime) continue;
+        if (rr.runtime === "*" && rr.type === ROLE_MCP_RESOURCE) {
+          if (config.runtime !== "claude-code" && config.runtime !== "codex") {
+            const warning = `${qr.effectiveId}: role MCP declarations are not supported by ${config.runtime}; no role servers configured.`;
+            diagnostics.push(warning);
+            runtimeWarnings.push(warning);
+            continue;
+          }
+        } else if (rr.runtime !== config.runtime) continue;
       }
 
       // Plugins use a different shape: { id, source: { kind, path } } — extract path from source.
@@ -252,6 +263,7 @@ export function planProjection(input: ProjectionInput): PlanResult {
       conflicts,
       noOps,
       diagnostics,
+      ...(runtimeWarnings.length ? { runtimeWarnings } : {}),
     },
   };
 }

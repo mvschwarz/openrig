@@ -37,7 +37,6 @@ const { permissionRequestId } = require("./permission-request-id.cjs");
 const WINDOW_SECONDS = 86400;
 /** How often the hook checks that the Claude Code that started it is still there. */
 const PARENT_CHECK_MS = 2000;
-const NATIVE_HOOK = "claude-code";
 const OPTIONS = [
   { optionId: "allow", name: "Allow once", kind: "allow_once" },
   { optionId: "deny", name: "Deny", kind: "reject_once" },
@@ -83,8 +82,8 @@ function seatOf(env) {
   const nodeId = firstString(env.OPENRIG_NODE_ID, env.RIGGED_NODE_ID);
   const runtime = firstString(env.OPENRIG_RUNTIME, env.RIGGED_RUNTIME);
   const generation = firstString(env.OPENRIG_OCCUPANT_GENERATION, env.RIGGED_OCCUPANT_GENERATION);
-  if (runtime !== "claude-code" || !sessionName || !nodeId || !generation) return null;
-  return { sessionName, nodeId, generation };
+  if ((runtime !== "claude-code" && runtime !== "codex") || !sessionName || !nodeId || !generation) return null;
+  return { sessionName, nodeId, generation, runtime };
 }
 
 /** One call to the daemon with node:http (as the activity relay posts): `{ status, data }`, or null when there's no answer
@@ -140,7 +139,7 @@ function decisionFrom(data) {
 /** Submit this prompt, wait within the window, and return `{ output, outcome }`: output is the hook's stdout object, or null
  *  for no decision (Claude Code's own prompt carries on). `state.askId` names the open ask while it waits, for the signal
  *  handler's withdrawal. */
-async function answerPermission({ input, env = process.env, call, windowMs = WINDOW_SECONDS * 1000, now = Date.now, wait = sleep, state = {} }) {
+async function answerPermission({ input, env = process.env, call, windowMs = WINDOW_SECONDS * 1000, now = Date.now, wait = sleep, state = {}, startedAt }) {
   const none = (outcome) => ({ output: null, outcome });
   if (input.hook_event_name !== "PermissionRequest") return none("not a permission request");
   const seat = seatOf(env);
@@ -158,8 +157,8 @@ async function answerPermission({ input, env = process.env, call, windowMs = WIN
   const windowSeconds = Math.max(1, Math.round(windowMs / 1000));
   state.submitting = true;
   const submitted = await call("POST", "/api/activity/permission-requests", {
-    sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation, runtime: "claude-code",
-    nativeHook: NATIVE_HOOK, nativeRef: sessionId, turnId: invocation, requestId: invocation, holdSeconds: windowSeconds,
+    sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation, runtime: seat.runtime,
+    nativeHook: seat.runtime, nativeRef: sessionId, turnId: invocation, requestId: invocation, holdSeconds: windowSeconds,
     action: { tool, agent, ...(callFingerprint ? { callFingerprint } : {}),
       ...(inputJson.length <= MAX_INPUT_JSON ? { input: toolInput } : { inputText: inputJson.slice(0, MAX_INPUT_JSON), inputCut: true }) },
     toolCall: { title: tool, kind: tool },
@@ -199,7 +198,9 @@ async function answerPermission({ input, env = process.env, call, windowMs = WIN
     return { output: { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: found.decision } },
       outcome: `${found.optionId} ${how} (${askId}, asked of ${submitted?.data?.askedOf ?? "someone"})` };
   };
-  const deadline = now() + windowMs;
+  // Codex's wrapper calls the relay before this function; a caller passing startedAt (its own
+  // time before that call) keeps the window from stretching out by however long the relay took.
+  const deadline = (startedAt ?? now()) + windowMs;
   while (now() < deadline) {
     const waitSeconds = Math.min(READ_WAIT_SECONDS, Math.floor((deadline - now()) / 1000));
     if (waitSeconds < 1) break;

@@ -104,6 +104,8 @@ export interface SeatParkedDiagnosis {
     /** #2661 (b): a background shell outlives the turn, first seen at observedAt; null otherwise. The verdict does
      *  not change on it: the parked-owner consumer gives it a bounded grace. */
     backgroundWork: { rung: string; observedAt: string } | null;
+    /** A typed usage limit holds the seat (it can't take work until its reset). */
+    usageLimit?: boolean;
   };
   obligations: {
     /** The EXACT scope that ran — named, so a false absence is auditable. */
@@ -118,6 +120,41 @@ export interface SeatParkedDiagnosis {
     held: HeldObligation[];
   };
   confidence: { activity: "high" | "none"; obligations: "complete" | "truncation-possible" | "unavailable" };
+}
+
+/** What "idle" means wherever a seat's idleness is acted on, by the same diagnosis the parked-owner consumer reads: its
+ *  activity is known (unknown or stale is never idle), it's idle at its prompt with no input pending, no background work and
+ *  no usage limit, and its obligations were read completely. What it holds then (nothing, or only waits) is each caller's
+ *  own condition. A working seat is never idle. */
+/** The fields idleAtPromptWithNothingPending reads: a whole SeatParkedDiagnosis fits, and so does a consumer's own view of
+ *  one (the parked-owner consumer's, where `complete` may be absent: an absent `complete` reads as not complete). */
+export interface IdlePromptDiagnosis {
+  parked: boolean | "indeterminate";
+  activity: {
+    value: string;
+    needsInput: { count: number; reason?: string | null };
+    /** Anything but "oracle" (absent included) isn't an idle reading to trust. */
+    confidence?: string;
+    backgroundWork?: { observedAt?: string } | null;
+    usageLimit?: boolean;
+  };
+  obligations: { complete?: boolean };
+}
+
+export function idleAtPromptWithNothingPending(diagnosis: IdlePromptDiagnosis): boolean {
+  const { activity } = diagnosis;
+  return diagnosis.parked !== "indeterminate" && activity.confidence === "oracle" && activity.value === "idle-at-prompt"
+    && activity.needsInput.count === 0 && !activity.backgroundWork && !activity.usageLimit
+    && !/usage.?limit/i.test(activity.needsInput.reason ?? "")
+    && diagnosis.obligations.complete === true;
+}
+
+/** A seat idle at its prompt with nothing pending (idleAtPromptWithNothingPending) and no work: no held row (that's
+ *  waiting) and no open row other than information (`informational`, such as a notice OpenRig sent it). */
+export function idleWithNoWork(diagnosis: IdlePromptDiagnosis & { obligations: { held: readonly unknown[]; items: readonly { qitemId: string }[] } },
+  informational: (qitemId: string) => boolean = () => false): boolean {
+  return idleAtPromptWithNothingPending(diagnosis)
+    && diagnosis.obligations.held.length === 0 && diagnosis.obligations.items.every((row) => informational(row.qitemId));
 }
 
 export interface RigParkedDiagnosis {
@@ -213,6 +250,7 @@ export function diagnoseSeatParked(
     confidence: activityKnown ? "oracle" : "unknown",
     since: state?.changedAt ?? null,
     backgroundWork: state?.backgroundWork ?? null,
+    usageLimit: limit !== null,
   };
   const confidence: SeatParkedDiagnosis["confidence"] = {
     activity: activityKnown ? "high" : "none",

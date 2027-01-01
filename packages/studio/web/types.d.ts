@@ -9,7 +9,12 @@ export interface ApiInit { method?: string; body?: unknown; signal?: AbortSignal
 export type ApiRead = (path: string, init?: ApiInit) => Promise<any>;
 
 /** A place's own view state, kept per tab (sessionStorage) under the place's namespace. */
-export interface PlaceStore { get(key: string, fallback?: any): any; set(key: string, value: unknown): void }
+export interface PlaceStore {
+  get(key: string, fallback?: any): any;
+  set(key: string, value: unknown): void;
+  /** Use the receiving place's same tab state for an explicit cross-place handoff. */
+  forPlace?(place: string): PlaceStore;
+}
 
 /** The ctx every place gets (the shell's ctxFor, web/shell/app.mjs). */
 export interface PlaceCtx {
@@ -24,10 +29,18 @@ export interface PlaceCtx {
   readonly me?: unknown;
   /** Who signed in, as the account menu shows them, or null. */
   readonly viewer?: { email?: string; name?: string } | null;
+  /** A door in front of this Studio (its info carries a Sign out): People invites in place and lists who can open it. */
+  readonly behindDoor?: boolean;
+  /** A door of the host's own (info.door): it admits, but serves none of the sign-in door's routes. */
+  readonly ownDoor?: boolean;
+  /** The viewer's role at the door ("owner", "collaborator", ...), "" with none. */
+  readonly access?: string;
   /** The chosen person's id (the You menu), or null. */
   readonly person?: string | null;
   readonly lead: string | null;
   readonly workspace: string;
+  /** The workspace as configured: the key for what this browser keeps per workspace. Never shown. */
+  readonly workspaceKey?: string;
   /** What this Studio has set up (network): a place skips a read the Studio can't answer. */
   has?(capability: string): boolean;
   store: PlaceStore;
@@ -39,6 +52,17 @@ export interface PlaceCtx {
   sideless?(on: boolean): void;
   /** Draws the sidebar again in place; undefined once the route's signal has aborted. */
   refreshSidebar?(): Promise<unknown> | undefined;
+  /** The shell's shared Needs-you watch (web/shell/needs-watch.mjs), where this Studio provides one. */
+  readonly needsWatch?: {
+    /** A read's other consumers. */
+    add(fn: (d: any) => void): () => void;
+    /** A read's start, before the fetch: a consumer captures the state the read begins under. */
+    onStart?(fn: () => void): () => void;
+    mount(): () => void;
+    arm(on: boolean): void;
+    readAll(): void;
+    stop(): void;
+  };
 }
 
 /** A place's parsed route: its own keys (agent, tab, view, item, open, …). */
@@ -58,6 +82,9 @@ export interface Place {
   badge?(ctx: PlaceCtx, signal: AbortSignal): Promise<number | string | null | undefined>;
   /** The one drawer: the peek kinds this place draws (?peek=<kind>:<ref>); Files draws 'file'. */
   peekKinds?: string[];
+  /** Of those, the kinds that sit beside the page rather than over it (an agent's chat beside an app): the sidebar folds for their room
+   *  while one is open, and only its ✕ or Esc closes it, never a click on the page. */
+  sideBySide?: string[];
   /** Draw a peek's body; for a kind, return its head ({ kind, name, filesHref?, fullHref? }), which the shell draws. */
   peek?(el: HTMLElement, target: any, ctx: PlaceCtx, signal: AbortSignal): Promise<PeekHead | unknown> | PeekHead | unknown;
   [extra: string]: unknown;
@@ -148,4 +175,5 @@ export interface Agent {
   [extra: string]: unknown;
 }
 /** The drawer's head for a peek kind: 'KIND · name', then Open in Files (only when Files can open it) or Open full. */
-export type PeekHead = { kind?: string; name?: string; filesHref?: string; fullHref?: string };
+/** back: what the drawer goes back to (an app's name), shown as "‹ <name>" in place of ✕ where the drawer is a sheet over the page (a phone). */
+export type PeekHead = { kind?: string; name?: string; filesHref?: string; fullHref?: string; back?: string };

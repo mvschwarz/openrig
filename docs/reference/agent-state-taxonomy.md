@@ -100,6 +100,19 @@ The arbitrated state holds Claude's typed limit too. After `StopFailure/rate_lim
 working or idle, and `usageLimit` carries when the limit was seen and the reset it stated. Both hold until a strictly
 newer turn starts, from a hook or Claude's own status. An idle prompt, a redraw or the limit's menu doesn't clear them.
 
+What the views show of a held limit. The node inventory serves `activityState.usageLimit` with `reset`: `pending` (the
+stated reset is ahead), `passed` (it has passed and no newer turn has started, so recovery is unconfirmed, neither
+working nor still exhausted), or `unknown` (no reset was stated). While the limit holds, the legacy `agentActivity` serves
+it as well (`state: unknown`, `reason: usage_limit`), so a hook gone stale after five minutes, an idle prompt or a
+redraw never turns the seat into `running` or `idle`, and `rig ps --nodes --active` leaves it out. Two readings are kept
+instead of the limit: a pending question, when the arbitrated state counts one (the limit's own menu, which it doesn't
+count, reads as the limit); and a current sign-in or billing failure (`provider_auth_error`, `provider_billing_error`)
+recorded at or after the limit, with its own reason and attention, since waiting for the reset doesn't fix it. The limit
+and its reset stay on `activityState.usageLimit` beside either. `terminalActive` and `lastActivityAt` stay the raw terminal facts. `rig ps --nodes` shows `usage limit` with
+the reset in its reason column, its compact JSON carries `usageLimit`, and `rig seat status` prints the limit, its reset
+and when it was seen. The rig's `activeCount` still counts terminal output; `usageLimitCount` counts running seats held
+at their limit, and `activeAtUsageLimitCount` how many of the active ones are, shown as `(N at limit)` in the ACTIVE column.
+
 ### Per-seat attention in the node inventory
 
 `rig ps --nodes` carries the daemon's `needsAttention` result, using the same predicate
@@ -169,7 +182,11 @@ attention stays unknown while its existing prompt, startup and error hints remai
   with a non-blank name) and no recorded wake is an event-only HELD. Its owner chose to wait on something outside, so it is healthy:
   it stays on the held view and in `rig parked` with its blocker and last update, and no
   reminder fires for it. `rig queue resolve <id> --decision "<what happened>"` ends it.
-  Other typed gates, custom blockers and plain holds read as before.
+  Other typed gates, custom blockers and plain holds read as before. When a positively idle seat's only work is healthy
+  HELD row(s) waiting on another open agent task, the seat still reads healthy and not parked; the existing parked-owner
+  reminder may send one neutral reminder per unchanged wait showing the dependency, continuation, dependency state, and
+  assigned agent's activity (leaving both tasks, the dependency, and any review requirement unchanged, and skipping waits
+  on people, external events or other gates, and seats at an input prompt).
 - **DONE-UNSEEN** — finished work whose completion nobody consumed (herdr derives it as
   idle ∧ unseen). Declared as a concept only; no surface computes it yet.
 

@@ -236,14 +236,20 @@ function citedOf(secs) {
   return Object.fromEntries(CITED.map((k) => [k, secs.filter((x) => x.heading.trim().toLowerCase() === k).flatMap((x) => bullets(x.lines)).map(citedLine)]));
 }
 /** SOURCES.md's `## Status`, as the Operator's intake writes it: "12 of 48 sessions read; 3 skipped (…)" → { read, total, reading, line };
- *  "Not started." → { notStarted, line }; any other words → { line } (shown as written, nothing inferred); no Status section → null. */
+ *  "Not started." → { notStarted, line }; any other words → { line } (shown as written, nothing inferred); no Status section → null.
+ *  Its per-app line ("Claude Code: 40 of 40 read. Codex: 8 of 8 read." or "... No Codex sessions found on this computer.") adds
+ *  `apps: { claude, codex }`, the sessions read from each, only when it names both (never a guess for one it doesn't). */
 export function sourcesStatus(md) {
   const { sections: secs } = sections(frontmatter(md).body);
   const st = secs.find((x) => /^status$/i.test(x.heading.trim()));
   if (!st) return null;
   const line = st.lines.map((l) => l.trim()).find(Boolean) ?? "";
   const m = /(\d[\d,]*)\s+of\s+(\d[\d,]*)\b/.exec(line);
-  if (m) { const read = Number(m[1].replace(/,/g, "")), total = Number(m[2].replace(/,/g, "")); return { read, total, reading: read < total, line }; }
+  const num = (/** @type {string} */ t) => Number(t.replace(/,/g, ""));
+  const all = st.lines.join("\n"), cl = /Claude Code:\s*(\d[\d,]*)\s+of\s+\d[\d,]*\s+read/.exec(all);
+  const cx = /Codex:\s*(\d[\d,]*)\s+of\s+\d[\d,]*\s+read/.exec(all), noCx = /No Codex sessions found/i.test(all);
+  const apps = cl && (cx || noCx) ? { apps: { claude: num(cl[1]), codex: cx ? num(cx[1]) : 0 } } : {};
+  if (m) { const read = num(m[1]), total = num(m[2]); return { read, total, reading: read < total, line, ...apps }; }
   if (/^not started\b/i.test(line)) return { notStarted: true, line };
   return { line };
 }
@@ -477,9 +483,12 @@ function scalars(text, under = null) {
       if (!inside) continue;
       const indent = /^\s*/.exec(line)[0].length; childIndent ??= indent; if (indent !== childIndent) continue;
     } else if (/^\s/.test(line)) continue;
-    const m = /^\s*([A-Za-z_][\w-]*):\s*(.*?)\s*(?:#.*)?$/.exec(line);
-    if (!m || !m[2]) continue;
-    if (m[1] in out) dup.add(m[1]); out[m[1]] = unquote(m[2]);
+    const m = /^\s*([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
+    if (!m || !m[2] || m[2].startsWith("#")) continue;
+    // A hash starts a comment only after whitespace outside a quoted scalar.
+    const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?:\s+#.*)?\s*$/.exec(m[2]);
+    const value = quoted ? quoted[1] : m[2].replace(/\s+#.*$/, "");
+    if (m[1] in out) dup.add(m[1]); out[m[1]] = unquote(value);
   }
   for (const k of dup) delete out[k];
   return out;
