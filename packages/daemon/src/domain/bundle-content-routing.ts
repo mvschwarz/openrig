@@ -230,6 +230,8 @@ function skillsRouterFsOps(): SkillsRouterFsOps {
     exists: (p) => fs.existsSync(p),
     copyFile: (s, d) => fs.copyFileSync(s, d),
     mkdirp: (p) => fs.mkdirSync(p, { recursive: true }),
+    readFileBuffer: (p) => fs.readFileSync(p),
+    statMode: (p) => fs.statSync(p).mode,
   };
 }
 
@@ -239,6 +241,20 @@ function pluginsRouterFsOps(): PluginsRouterFsOps {
     isDirectory: (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } },
     mkdirp: (p) => fs.mkdirSync(p, { recursive: true }),
     copyDir: (s, d) => fs.cpSync(s, d, { recursive: true }),
+    statMode: (p) => fs.statSync(p).mode,
+    listFiles: (dir) => {
+      const out: string[] = [];
+      const walk = (d: string, prefix: string): void => {
+        for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+          const relative = prefix ? nodePath.join(prefix, entry.name) : entry.name;
+          if (entry.isDirectory()) walk(nodePath.join(d, entry.name), relative);
+          else out.push(relative);
+        }
+      };
+      walk(dir, "");
+      return out;
+    },
+    readFileBuffer: (p) => fs.readFileSync(p),
   };
 }
 

@@ -25,6 +25,22 @@ export interface PluginsRouterFsOps {
   isDirectory: (path: string) => boolean;
   mkdirp: (path: string) => void;
   copyDir: (src: string, dest: string) => void;
+  /** Relative paths under a directory, recursively (used to compare an installed copy). */
+  listFiles: (dir: string) => string[];
+  readFileBuffer: (path: string) => Buffer;
+  /** A file's permission bits, compared before a copy is skipped. */
+  statMode: (path: string) => number;
+}
+
+/** Whether an installed file matches the bundle's copy in both content and permission bits. An
+ *  unreadable destination cannot be compared, so it reads as different and the copy replaces it. */
+function matchesCopy(fs: PluginsRouterFsOps, sourceAbs: string, installedAbs: string): boolean {
+  try {
+    return (fs.statMode(installedAbs) & 0o777) === (fs.statMode(sourceAbs) & 0o777)
+      && fs.readFileBuffer(installedAbs).equals(fs.readFileBuffer(sourceAbs));
+  } catch {
+    return false;
+  }
 }
 
 /** A plugin reference in the bundle manifest. Matches the daemon's BundlePluginReference shape. */
@@ -47,10 +63,16 @@ export interface RoutePluginsInput {
 export interface RoutedPluginRecord {
   /** Plugin id from manifest.plugins[].id. */
   id: string;
-  /** "routed" = directory copied; "missing" = source not in bundle; "unsafe"
-   * = source or target escapes its bounding directory; "not_directory" =
-   * source path is not a directory. */
-  status: "routed" | "missing" | "unsafe" | "not_directory";
+  /** "routed" = the plugin's files were merged into the target; "missing" =
+   * source not in bundle; "unsafe" = source or target escapes its bounding
+   * directory; "not_directory" = source path is not a directory;
+   * "already_installed" = every file the bundle declares already matches the
+   * installed copy, so nothing was written. */
+  status: "routed" | "missing" | "unsafe" | "not_directory" | "already_installed";
+  /** For a routed plugin, the files this install's copy wrote, relative to the
+   * plugin's target directory (every file of the bundle's plugin tree, since the
+   * directory copy rewrites each one). Empty when the copy wrote nothing. */
+  changedFiles?: string[];
   /** Where the plugin landed in the target library (absolute path), if routed. */
   installedAt?: string;
   /** Human-readable detail. */
@@ -121,11 +143,31 @@ export function routePlugins(input: RoutePluginsInput, fs: PluginsRouterFsOps): 
       });
       continue;
     }
+    // An install merges into a plugin the library already holds: same-named files are replaced, files
+    // only the installed copy has stay. A copy where every declared file already matches writes nothing
+    // and is reported as already_installed. Otherwise the directory copy rewrites the whole source
+    // tree, so the record names every source file rather than only the ones whose bytes differed.
+    const sourceFiles = fs.listFiles(sourceAbs);
+    // Skip the copy only when a file matches in content AND permissions: an installed script with the
+    // bundle's bytes but without its execute bit still needs the copy, which restores the mode.
+    const unchanged = fs.exists(targetAbs) && sourceFiles.every((relativePath) =>
+      fs.exists(nodePath.join(targetAbs, relativePath))
+      && matchesCopy(fs, nodePath.join(sourceAbs, relativePath), nodePath.join(targetAbs, relativePath)));
+    if (unchanged) {
+      records.push({
+        id: plugin.id,
+        status: "already_installed",
+        installedAt: targetAbs,
+        changedFiles: [],
+      });
+      continue;
+    }
     fs.copyDir(sourceAbs, targetAbs);
     records.push({
       id: plugin.id,
       status: "routed",
       installedAt: targetAbs,
+      changedFiles: sourceFiles,
     });
   }
 

@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import nodePath from "node:path";
+import realFs from "node:fs";
+import os from "node:os";
 import { routePlugins, type PluginsRouterFsOps, type RoutePluginsInput } from "../src/domain/bundle-plugins-router.js";
 
 // Item 6 / slice-05 Checkpoint 7.3c: bundle-plugins-router pure-function tests.
@@ -17,6 +20,9 @@ function mockFs(initial: { dirs?: string[]; files?: Record<string, string> } = {
     isDirectory: (p: string) => dirs.has(p),
     mkdirp: (p: string) => { mkdirpCalls.push(p); dirs.add(p); },
     copyDir: (src: string, dest: string) => { copyCalls.push({ src, dest }); dirs.add(dest); },
+    listFiles: (dir: string) => [...files.keys()].filter((p) => p.startsWith(`${dir}/`)).map((p) => p.slice(dir.length + 1)),
+    readFileBuffer: (p: string) => Buffer.from(files.get(p) ?? "", "utf-8"),
+    statMode: () => 0o100644,
   };
 }
 
@@ -171,5 +177,180 @@ describe("routePlugins", () => {
     expect(result.records[1]!.status).toBe("missing");
     expect(result.records[2]!.status).toBe("unsafe");
     expect(result.records[3]!.status).toBe("not_directory");
+  });
+});
+
+// A bundle's plugins[] names a destination in the operator's library. Today's install merges into an
+// installed plugin: same-named files are replaced, files only the installed copy has stay. What the
+// records did not say was which files moved, so the install looked the same whether it changed one
+// file or none. These tests pin the per-file report, and the byte-identical copy that writes nothing.
+describe("bundle-plugins-router — reports which installed plugin files an install changed", () => {
+  let root: string;
+  let bundleRoot: string;
+  let targetDir: string;
+
+  beforeEach(() => {
+    root = realFs.mkdtempSync(nodePath.join(os.tmpdir(), "bundle-plugins-changed-"));
+    bundleRoot = nodePath.join(root, "bundle");
+    targetDir = nodePath.join(root, "plugins");
+  });
+
+  afterEach(() => {
+    realFs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function write(base: string, rel: string, content: string): void {
+    const full = nodePath.join(base, rel);
+    realFs.mkdirSync(nodePath.dirname(full), { recursive: true });
+    realFs.writeFileSync(full, content);
+  }
+
+  function realFsOps(record?: { copies: string[] }): PluginsRouterFsOps {
+    const listFiles = (dir: string): string[] => {
+      const out: string[] = [];
+      const walk = (d: string, prefix: string): void => {
+        for (const entry of realFs.readdirSync(d, { withFileTypes: true })) {
+          const rel = prefix ? nodePath.join(prefix, entry.name) : entry.name;
+          if (entry.isDirectory()) walk(nodePath.join(d, entry.name), rel);
+          else out.push(rel);
+        }
+      };
+      walk(dir, "");
+      return out;
+    };
+    return {
+      exists: (p) => realFs.existsSync(p),
+      isDirectory: (p) => { try { return realFs.statSync(p).isDirectory(); } catch { return false; } },
+      mkdirp: (p) => { realFs.mkdirSync(p, { recursive: true }); },
+      copyDir: (s, d) => { record?.copies.push(d); realFs.cpSync(s, d, { recursive: true }); },
+      listFiles,
+      readFileBuffer: (p) => realFs.readFileSync(p),
+      statMode: (p) => realFs.statSync(p).mode,
+    };
+  }
+
+  it("replaces a changed file, names it, and leaves a file only the install has", () => {
+    write(bundleRoot, "plugins/or1/core.js", "bundle version");
+    write(targetDir, "or1/core.js", "installed version");
+    write(targetDir, "or1/local-notes.md", "mine");
+
+    const result = routePlugins(
+      { bundleRoot, declaredPlugins: [{ id: "or1", source: { kind: "local", path: "plugins/or1" } }], targetPluginsDir: targetDir },
+      realFsOps(),
+    );
+
+    expect(result.records[0]!.status).toBe("routed");
+    expect(result.records[0]!.changedFiles).toEqual(["core.js"]);
+    expect(realFs.readFileSync(nodePath.join(targetDir, "or1/core.js"), "utf-8")).toBe("bundle version");
+    expect(realFs.readFileSync(nodePath.join(targetDir, "or1/local-notes.md"), "utf-8")).toBe("mine");
+  });
+
+  it("names every source file the directory copy writes, including unchanged ones", () => {
+    write(bundleRoot, "plugins/or1/a.js", "same bytes");
+    write(bundleRoot, "plugins/or1/b.js", "bundle version");
+    write(targetDir, "or1/a.js", "same bytes");
+    write(targetDir, "or1/b.js", "installed version");
+
+    const result = routePlugins(
+      { bundleRoot, declaredPlugins: [{ id: "or1", source: { kind: "local", path: "plugins/or1" } }], targetPluginsDir: targetDir },
+      realFsOps(),
+    );
+
+    expect(result.records[0]!.status).toBe("routed");
+    expect(result.records[0]!.changedFiles!.sort()).toEqual(["a.js", "b.js"]);
+  });
+
+  it("does not skip the copy when the installed file's permissions differ", () => {
+    write(bundleRoot, "plugins/or1/run.sh", "#!/bin/sh\n");
+    write(targetDir, "or1/run.sh", "#!/bin/sh\n");
+    const copies: string[] = [];
+    const modes = new Map<string, number>([
+      [nodePath.join(bundleRoot, "plugins/or1/run.sh"), 0o100755],
+      [nodePath.join(targetDir, "or1/run.sh"), 0o100644],
+    ]);
+
+    const result = routePlugins(
+      { bundleRoot, declaredPlugins: [{ id: "or1", source: { kind: "local", path: "plugins/or1" } }], targetPluginsDir: targetDir },
+      { ...realFsOps({ copies }), statMode: (p) => modes.get(p) ?? 0o100644 },
+    );
+
+    expect(result.records[0]!.status).toBe("routed");
+    expect(result.records[0]!.changedFiles).toEqual(["run.sh"]);
+    expect(copies).toHaveLength(1);
+  });
+
+  it("skips the copy when bytes and permissions both match", () => {
+    write(bundleRoot, "plugins/or1/run.sh", "#!/bin/sh\n");
+    write(targetDir, "or1/run.sh", "#!/bin/sh\n");
+    const copies: string[] = [];
+
+    const result = routePlugins(
+      { bundleRoot, declaredPlugins: [{ id: "or1", source: { kind: "local", path: "plugins/or1" } }], targetPluginsDir: targetDir },
+      { ...realFsOps({ copies }), statMode: () => 0o100755 },
+    );
+
+    expect(result.records[0]!.status).toBe("already_installed");
+    expect(copies).toEqual([]);
+  });
+
+  it("replaces an installed file the process cannot read instead of aborting the kind", () => {
+    write(bundleRoot, "plugins/or1/core.js", "bundle version");
+    write(targetDir, "or1/core.js", "installed version");
+    write(bundleRoot, "plugins/or2/core.js", "second plugin");
+    const unreadable = nodePath.join(targetDir, "or1/core.js");
+    const fsOps = realFsOps();
+    const readGuard: PluginsRouterFsOps = {
+      ...fsOps,
+      readFileBuffer: (p) => {
+        if (p === unreadable) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        return fsOps.readFileBuffer(p);
+      },
+    };
+
+    const result = routePlugins(
+      {
+        bundleRoot,
+        declaredPlugins: [
+          { id: "or1", source: { kind: "local", path: "plugins/or1" } },
+          { id: "or2", source: { kind: "local", path: "plugins/or2" } },
+        ],
+        targetPluginsDir: targetDir,
+      },
+      readGuard,
+    );
+
+    expect(result.records.map((r) => r.status)).toEqual(["routed", "routed"]);
+    expect(result.records[0]!.changedFiles).toEqual(["core.js"]);
+    expect(realFs.readFileSync(unreadable, "utf-8")).toBe("bundle version");
+    expect(realFs.readFileSync(nodePath.join(targetDir, "or2/core.js"), "utf-8")).toBe("second plugin");
+  });
+
+  it("writes nothing and says already_installed when every file already matches", () => {
+    write(bundleRoot, "plugins/or1/core.js", "same bytes");
+    write(targetDir, "or1/core.js", "same bytes");
+    const copies: string[] = [];
+
+    const result = routePlugins(
+      { bundleRoot, declaredPlugins: [{ id: "or1", source: { kind: "local", path: "plugins/or1" } }], targetPluginsDir: targetDir },
+      realFsOps({ copies }),
+    );
+
+    expect(result.records[0]!.status).toBe("already_installed");
+    expect(result.records[0]!.changedFiles).toEqual([]);
+    expect(copies).toEqual([]);
+  });
+
+  it("routes a plugin the library does not have and names every file", () => {
+    write(bundleRoot, "plugins/or2/core.js", "new");
+    write(bundleRoot, "plugins/or2/hooks/on.js", "hook");
+
+    const result = routePlugins(
+      { bundleRoot, declaredPlugins: [{ id: "or2", source: { kind: "local", path: "plugins/or2" } }], targetPluginsDir: targetDir },
+      realFsOps(),
+    );
+
+    expect(result.records[0]!.status).toBe("routed");
+    expect(result.records[0]!.changedFiles!.sort()).toEqual(["core.js", nodePath.join("hooks", "on.js")]);
+    expect(realFs.readFileSync(nodePath.join(targetDir, "or2/core.js"), "utf-8")).toBe("new");
   });
 });
