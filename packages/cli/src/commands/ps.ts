@@ -16,7 +16,7 @@ import { loadHostRegistry, resolveHost, selectableHostEntries, reverseViaLocalDa
 import { runCrossHostCommand, shellQuote, VIA_HOST_ENV, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
-import { formatSeatActivity as formatActivity } from "../lib/seat-activity.js";
+import { formatSeatActivity as formatActivity, usageLimitResetState, withUsageLimitReset, type UsageLimitFields } from "../lib/seat-activity.js";
 import type { AggregatedPayload, PerHostStatus } from "../lib/hosts/fanout-contract.js";
 import { isSeatRigState, seatRigLine, type SeatRigState } from "../lib/seat-rig-cli.js";
 
@@ -31,6 +31,9 @@ interface PsEntry {
    *  window. Sourced from the daemon's SeatActivityService; NEVER derived
    *  from queue/assignment state. */
   activeCount?: number;
+  /** #99: running seats held at their usage limit, and how many of `activeCount` they are. */
+  usageLimitCount?: number;
+  activeAtUsageLimitCount?: number;
   /** Slice 17 — subset of nodes with at least one pending, in-progress,
    *  or blocked qitem assigned. Sourced from queue_items; NEVER derived
    *  from tmux output. */
@@ -108,6 +111,8 @@ export interface NodeEntry {
     display: string;
     needsInput: { count: number; reason: string | null };
     decidedBy: string | null;
+    /** #99: the usage limit the activity oracle holds, its stated reset and where that reset stands. */
+    usageLimit?: (UsageLimitFields & { rung?: string }) | null;
   } | null;
   identityVerdict?: { verdict?: string; reason?: string | null; observedAt?: string | null; evidence?: { observedCommand?: string | null } | null } | null;
   /** The daemon's reading beside the lifecycle: the current identity check saw a shell in the foreground and didn't verify
@@ -252,6 +257,8 @@ const ALLOWED_RIG_FIELDS = new Set([
   "nodeCount",
   "runningCount",
   "activeCount",
+  "usageLimitCount",
+  "activeAtUsageLimitCount",
   "hasWorkCount",
   "status",
   "lifecycleState",
@@ -697,7 +704,14 @@ function selectFanOutFields(entries: Array<Record<string, unknown>>, fields: str
   });
 }
 
+/** The full table's notes: its selected diagnostic, with a served held limit's reset after it. */
+function fullNotesWithLimit(n: NodeEntry, notes: string): string {
+  return n.activityState?.usageLimit ? withUsageLimitReset(notes, n.activityState.usageLimit) : notes;
+}
+
 function hasCurrentUsageLimit(node: NodeEntry): boolean {
+  // The oracle's held limit (any runtime, Claude's included), else Codex's current at_limit hook as before.
+  if (node.activityState?.usageLimit) return true;
   const activity = node.agentActivity;
   return activity?.state === "unknown" && activity.reason === "usage_limit"
     && activity.rawEvent === "at_limit" && activity.evidenceSource === "runtime_hook"
@@ -944,6 +958,12 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       agentActivity: keepDiagnostics || hasCurrentUsageLimit(n)
         ? { state: n.agentActivity?.state ?? "unknown", reason: n.agentActivity?.reason }
         : { state: n.agentActivity?.state ?? "unknown" },
+      // #99: the held usage limit, when seen and its stated reset, as the activity word says it.
+      ...(n.activityState?.usageLimit ? { usageLimit: {
+        observedAt: n.activityState.usageLimit.observedAt,
+        resetsAt: n.activityState.usageLimit.resetsAt,
+        reset: usageLimitResetState(n.activityState.usageLimit),
+      } } : {}),
       // Work counts. Compact keeps the base pending-only key plus the active
       // total needed for honest rendering; exact state siblings remain on
       // --full and explicit --fields.
@@ -1198,12 +1218,15 @@ per-node with hostId-stamped projected rows.
 
 --active/--running narrow to agentActivity.state=running. NODE-TIER ONLY: requires --nodes
 (rig-summary rows carry no per-node activity). Cannot combine with --filter.
+A seat held at its usage limit reads unknown (usage_limit), never running, so --active leaves it
+out. The rig-level activeCount counts seats producing terminal output; activeAtUsageLimitCount says
+how many of those are held at their limit (the ACTIVE column shows "(N at limit)").
 
 --filter accepts: status, lifecycleState, name-prefix, name, agentActivity.state,
 contextUsage.percent, contextUsage.state (with --nodes). Other keys are rejected.
 
 --fields accepts (rig-level): rigId, name, rigName, nodeCount, runningCount,
-activeCount, hasWorkCount, attentionCount, status, lifecycleState, uptime,
+activeCount, usageLimitCount, activeAtUsageLimitCount, hasWorkCount, attentionCount, status, lifecycleState, uptime,
 latestSnapshot.
 --fields accepts (node-level, with --nodes): rigId, rigName, logicalId, podId,
 podNamespace, hostSelfId, canonicalSessionName, nodeKind, runtime, configuredAccount, communityHarness, launchWrapper, model, sessionStatus,
@@ -1500,7 +1523,8 @@ Exit codes:
         e.isArchived ? `${e.rigName ?? e.name} *` : (e.rigName ?? e.name),
         String(e.nodeCount),
         String(e.runningCount),
-        e.activeCount !== undefined ? String(e.activeCount) : "—",
+        // #99: terminal output from a seat held at its usage limit isn't work: the cell says how many of them are.
+        e.activeCount !== undefined ? `${e.activeCount}${e.activeAtUsageLimitCount ? ` (${e.activeAtUsageLimitCount} at limit)` : ""}` : "—",
         e.hasWorkCount !== undefined ? String(e.hasWorkCount) : "—",
         e.attentionCount !== undefined ? (e.attentionCount > 0 ? `▲${e.attentionCount}` : "0") : "—",
         e.status === "not_answering" ? "not answering" : e.status,
@@ -1518,8 +1542,9 @@ Exit codes:
       } else {
         for (let i = 0; i < widths.length; i++) widths[i] = widths[i]! - RIG_COLUMN_SEPARATOR.length;
       }
-      // STATUS and LIFECYCLE are never cut: "not answering" is wider than their usual values.
-      for (const i of [headers.indexOf("STATUS"), headers.indexOf("LIFECYCLE")]) {
+      // STATUS and LIFECYCLE are never cut: "not answering" is wider than their usual values. Nor is ACTIVE, whose
+      // "(N at limit)" says that some of that output is from seats held at their usage limit (#99).
+      for (const i of [headers.indexOf("STATUS"), headers.indexOf("LIFECYCLE"), headers.indexOf("ACTIVE")]) {
         for (const row of rows) widths[i] = Math.max(widths[i]!, stringWidth(row[i]!));
       }
       console.log(padRigRow(headers, widths));
@@ -1782,7 +1807,8 @@ async function handleNodes(
         abbrevNodeLifecycle(n.lifecycleState),
         formatActivity(n),
         formatHasWork(n.hasAssignedWork, n.assignedWorkCount ?? n.pendingWorkCount),
-        reason,
+        // #99: a held limit's reset beside whatever reason the row gives (a provider failure, a question), or alone.
+        n.activityState?.usageLimit ? withUsageLimitReset(reason, n.activityState.usageLimit) : reason,
         n.needsAttention === undefined ? "?" : n.needsAttention ? "yes" : "no",
       ));
     }
@@ -1810,11 +1836,13 @@ async function handleNodes(
         formatActivity(n),
         formatContextUsage(n.contextUsage),
         n.restoreOutcome,
-        missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.conversationUnverified ? "conversation unverified"
+        // #99: the diagnostic the column selects, with a held limit's reset after it (as the compact table does), or alone.
+        fullNotesWithLimit(n, missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.conversationUnverified ? "conversation unverified"
           : n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
           : n.inputHolds ? truncate(n.inputHolds, 30)
-          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
+          : n.activityState?.usageLimit && (n.agentActivity?.reason === "provider_auth_error" || n.agentActivity?.reason === "provider_billing_error") ? n.agentActivity.reason
+          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—")),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
     }

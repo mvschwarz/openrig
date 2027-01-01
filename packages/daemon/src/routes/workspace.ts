@@ -13,13 +13,22 @@
 //                            filesAllowlistOverride?: string }
 //     response: DoctorReport (8-check workspace-readiness report)
 //
-// No filesystem mutation. Operator picks the root + kind per invocation.
+// Mutating endpoint:
+//
+//   POST /api/workspace/register  (openrig#5910)
+//     body: { dir: string; rigName?: string; plan?: boolean }
+//     response: ProjectRegistrationResult
+//     Registers an existing project folder in the catalog. Never copies,
+//     moves or installs anything, and never writes under `dir`.
+//
+// No filesystem mutation outside /register. Operator picks the root + kind per invocation.
 //
 // Whoami / node-inventory surface workspace data through their existing
 // routes; no separate /api/workspace/whoami.
 
 import { Hono } from "hono";
 import * as path from "node:path";
+import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import {
   validateWorkspaceFrontmatter,
   type ValidateOpts,
@@ -30,9 +39,11 @@ import {
   type WorkspaceRootSource,
 } from "../domain/workspace/workspace-doctor.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
+import { registerExistingProject } from "../domain/workspace/project-registration.js";
 
-export function workspaceRoutes(): Hono {
+export function workspaceRoutes(opts?: { bearerToken?: string | null }): Hono {
   const app = new Hono();
+  app.use("/register", authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null }));
 
   app.post("/validate", async (c) => {
     const body = await c.req.json<{
@@ -156,6 +167,46 @@ export function workspaceRoutes(): Hono {
     } catch (err) {
       const message = err instanceof Error ? err.message : "internal error";
       return c.json({ error: "doctor_failed", message }, 500);
+    }
+  });
+
+  // openrig#5910 — register an existing project folder. Resolves
+  // catalogPath/workspaceRoot from the daemon's SettingsStore the same way
+  // bundle install does (never a literal); `dir` comes from the caller and
+  // stays the canonical project root — this route never materializes or
+  // touches a folder.
+  app.post("/register", async (c) => {
+    const store = c.get("settingsStore" as never) as SettingsStore | undefined;
+    if (!store) return c.json({ error: "settings_unavailable" }, 503);
+
+    const body = await c.req.json<{
+      dir?: string;
+      rigName?: string;
+      plan?: boolean;
+    }>().catch(() => ({} as never));
+
+    if (!body.dir || typeof body.dir !== "string") {
+      return c.json({ error: "dir_required", message: "dir is required" }, 400);
+    }
+    if (body.rigName !== undefined && (typeof body.rigName !== "string" || body.rigName.length === 0)) {
+      return c.json({ error: "invalid_rig_name", message: "rigName must be a non-empty string" }, 400);
+    }
+    if (body.plan !== undefined && typeof body.plan !== "boolean") {
+      return c.json({ error: "invalid_plan", message: "plan must be a boolean" }, 400);
+    }
+
+    try {
+      const catalogPath = store.resolveOne("workspace.catalog_path").value as string;
+      const workspaceRoot = store.resolveOne("workspace.root").value as string;
+      const result = registerExistingProject(
+        { dir: path.resolve(body.dir), rigName: body.rigName, catalogPath, workspaceRoot },
+        { plan: body.plan ?? false },
+      );
+      if (result.status === "conflict") return c.json(result, 409);
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "internal error";
+      return c.json({ error: "register_failed", message }, 500);
     }
   });
 
