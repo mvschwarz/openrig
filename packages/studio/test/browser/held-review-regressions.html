@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Held message persistence regressions</title></head><body><div id="host"></div>
+<script type="module">
+import { conversation, firstSend, kept, _forgetConversations } from "/web/places/agents/index.mjs";
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const until = async (test) => { for (let n = 0; n < 80 && !test(); n++) await new Promise((r) => setTimeout(r, 25)); };
+let sequence = 0;
+function world() {
+  const id = `agent-${++sequence}@team`, host = document.getElementById("host"), store = new Map();
+  const a = { id, name: "lead", capabilities: {} }, H = { sent: [], held: [], messages: [], answer: null, delay: null, ordinaryFailure: false };
+  const ctx = { workspace: id, lead: null, href: () => "/agents", go() {},
+    store: { get: (k, d) => store.has(k) ? store.get(k) : d, set: (k, v) => store.set(k, v) },
+    api: async (path, opts = {}) => {
+      if (path.endsWith("/send")) {
+        H.sent.push(opts.body.text); const heldId = `guard-send-fixture-${H.sent.length}`;
+        if (H.delay) await H.delay;
+        return H.ordinaryFailure ? { ok: false, status: 409, why: "Refused." }
+          : { ok: false, status: 409, held: true, waits: true, heldId, code: "draft_input_busy" };
+      }
+      if (path.endsWith("/held")) { H.held.push(opts.body); const r = H.answer; H.answer = null; return r ?? { ok: true }; }
+      if (path.endsWith("/sessions")) return { ok: true, supported: false };
+      if (path.includes("/files/")) return { ok: false };
+      return { ok: true, messages: H.messages.slice(), canSend: true };
+    } };
+  let ctrl = null;
+  const w = { H, host, ctx, a,
+    saved: () => { const value = kept(ctx).get("unconfirmed:" + JSON.stringify([id, ""]), []); return Array.isArray(value) ? value : []; },
+    box: () => host.querySelector("textarea"),
+    held: () => [...host.querySelectorAll("[data-held]")],
+    async open(first = false, reload = false) {
+      ctrl?.abort(); host.replaceChildren(); if (reload) _forgetConversations(); ctrl = new AbortController();
+      if (first) firstSend(host, a, ctx, ctrl.signal);
+      else await conversation(host, a, {}, ctx, ctrl.signal, { canSend: true, api: { latest: null, plainMs: 60000 } });
+      await tick();
+    },
+    type(text) { const box = w.box(); box.value = text; box.dispatchEvent(new Event("input", { bubbles: true })); },
+    async send(text) { w.type(text); w.box().closest("form").requestSubmit(); await until(() => !host.textContent.includes("Sending…")); await tick(); },
+    async act(index, request = false) {
+      const row = w.held()[index] ?? host.querySelector("[data-failed]");
+      row?.querySelector(request ? "[data-request-held],[data-resend]" : "[data-cancel-held]")?.click();
+      await until(() => !host.querySelector("[data-held] button[disabled]")); await tick();
+    },
+    close() { ctrl?.abort(); host.replaceChildren(); },
+  };
+  return w;
+}
+window.harness = { async run() {
+  const out = [], check = (name, ok, detail = "") => out.push({ name, ok: !!ok, detail: String(detail).slice(0, 400) });
+  let w = world();
+  try {
+    await w.open(true); await w.send("first held words");
+    check("first send saves held words and identity before clearing its draft", w.saved()?.[0]?.text === "first held words" && !!w.saved()[0].heldId && w.box().value === "", JSON.stringify(w.saved()));
+    await w.open(true, true);
+    check("first-send reload keeps the words and Waiting explanation", w.host.textContent.includes("first held words") && /waiting/i.test(w.host.textContent));
+    check("first-send reload keeps submitted words out of the composer", w.box()?.value === "");
+    await w.open(false, true);
+    check("the full Conversation restores that same held message and controls", w.held().length === 1 && !!w.held()[0].querySelector("[data-cancel-held]") && !!w.held()[0].querySelector("[data-request-held]"));
+  } finally { w.close(); }
+
+  w = world();
+  try {
+    let release; w.H.delay = new Promise((resolve) => { release = resolve; });
+    await w.open(true); w.type("submitted first words"); w.box().closest("form").requestSubmit(); await tick();
+    w.type("newer draft"); release(); await until(() => !w.host.textContent.includes("Sending…")); await tick();
+    check("first-send held response preserves a newer draft", w.box()?.value === "newer draft");
+    check("first-send held response saves submitted words separately", w.saved()?.some((e) => e.text === "submitted first words" && e.phase === "held"));
+  } finally { w.close(); }
+
+  w = world();
+  try {
+    let release; w.H.delay = new Promise((resolve) => { release = resolve; });
+    await w.open(true); w.type("held while leaving"); w.box().closest("form").requestSubmit(); await tick(); w.close();
+    release(); await tick(); await tick();
+    check("a held first-send result settling after navigation remains saved", w.saved()?.some((e) => e.text === "held while leaving" && e.phase === "held"));
+  } finally { w.close(); }
+
+  w = world();
+  try {
+    await w.open(); for (const text of ["held A", "held B", "held C", "held D", "held E"]) await w.send(text);
+    w.H.answer = { ok: false, status: 502, retired: true }; await w.act(4, true); await w.send("held F");
+    check("a retired conversion does not evict an active held record from storage", w.saved()?.some((e) => e.text === "held A" && e.phase === "held"));
+    await w.open(false, true);
+    check("reload restores all five messages Core still holds", w.held().length === 5 && w.held().some((e) => e.textContent.includes("held A")), w.host.textContent);
+    check("the refused conversion keeps its own Retry", !!w.host.querySelector("[data-failed] [data-resend]"));
+  } finally { w.close(); }
+
+  w = world();
+  try {
+    await w.open(); await w.send("same words"); await w.send("same words"); await w.act(0);
+    check("cancelling the first duplicate leaves the second held", w.held().length === 1);
+    w.H.messages = [{ from: "me", by: "you", text: "same words", at: new Date().toISOString() }]; await w.open();
+    check("the remaining duplicate clears on its single arriving copy", w.held().length === 0, w.host.textContent);
+  } finally { w.close(); }
+
+  w = world();
+  try {
+    w.H.messages = [{ from: "me", by: "you", text: "same old words", at: new Date(Date.now() - 60000).toISOString() }];
+    await w.open(); await w.send("same old words"); await w.send("same old words"); await w.act(0);
+    check("cancellation never mistakes an old recorded copy for the remaining send", w.held().length === 1);
+    w.H.messages.push({ from: "me", by: "you", text: "same old words", at: new Date().toISOString() }); await w.open();
+    check("a new recorded copy clears the remaining send after cancellation", w.held().length === 0);
+  } finally { w.close(); }
+
+  w = world();
+  try {
+    await w.open(); await w.send("went duplicate"); await w.send("went duplicate");
+    w.H.answer = { ok: false, went: true }; await w.act(0);
+    w.H.messages = [{ from: "me", by: "you", text: "went duplicate", at: new Date().toISOString() }]; await w.open();
+    check("a first send that already went still counts toward the second baseline", w.held().length === 1);
+    w.H.messages.push({ from: "me", by: "you", text: "went duplicate", at: new Date().toISOString() }); await w.open();
+    check("both recorded copies finally clear a went duplicate", w.held().length === 0);
+  } finally { w.close(); }
+
+  w = world();
+  try {
+    await w.open(); await w.send("restored refused conversion");
+    w.H.answer = { ok: false, status: 502, retired: true }; await w.act(0, true); await w.open(false, true);
+    w.H.answer = { ok: false, status: 502, retired: true, unknown: true }; await w.act(0, true);
+    check("Retry from a restored refusal persists the uncertain result", w.saved()?.some((e) => e.phase === "queueUnknown" && e.text === "restored refused conversion"));
+    await w.open(false, true);
+    check("another reload retains its words and Work warning without resend", !!w.host.querySelector("[data-queue-unknown]") && /couldn't confirm.*queue/.test(w.host.textContent) && !w.host.querySelector("[data-queue-unknown] button"));
+    check("the uncertain Retry never repeats the original send", w.H.sent.length === 1 && w.H.held.length === 2);
+  } finally { w.close(); }
+  return out;
+} };
+</script></body></html>
