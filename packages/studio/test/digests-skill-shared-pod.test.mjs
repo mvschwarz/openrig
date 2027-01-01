@@ -374,3 +374,19 @@ test("a draft save never rewrites the file another save wrote, and the day's ear
   }
   assert.equal(keptDraft(records, { id: "dev", author, now: Date.parse(`${D0}T20:00:00Z`) })?.until, `${D0}T05:00:00.000Z`);
 });
+
+test(`a draft that lost "daily" and "id" is not given a pod's window when it could be the whole rig's`, { skip }, async (t) => {
+  const w = world(t, { rigs: ["build"] });
+  w.fx.nodes = [{ ...w.fx.nodes[0], logicalId: "build.lead" }];
+  w.save();
+  const gather = async (pod, now) => {
+    await run$(process.execPath, [script, "draft", "post", "--rig", "build", "--pod", pod, ...w.where, "--out", w.out], { env: w.env("build", now) });
+    return JSON.parse(fs.readFileSync(w.out, "utf8"));
+  };
+  const whole = await gather("@rig", `${D0}T05:00:00Z`), pod = await gather("build", `${D0}T06:00:00Z`);
+  assert.notEqual(whole.id, pod.id);
+  const lost = { ...whole, title: "Whole rig news", summary: "Done.", lines: [{ who: "dev-lead@build", what: "The rig finished work.", links: [] }] };
+  delete lost.daily; delete lost.id;
+  await w.write("build", lost, `${D0}T07:00:00Z`);
+  assert.ok(!fs.existsSync(path.join(w.dir, "data", "press-daily", `${pod.id}.json`)), "the pod team's window didn't move");
+});

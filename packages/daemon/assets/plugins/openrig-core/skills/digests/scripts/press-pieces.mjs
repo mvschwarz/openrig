@@ -484,7 +484,9 @@ export function keptDraft(records, { id = null, pod = null, rig = null, date, au
     .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
   let fits = id ? mine.filter((d) => d.team === id) : [];
   if (!fits.length) {
-    fits = mine.filter((d) => d.pod === (id ?? pod) && (!rig || d.rig === rig));
+    // A whole rig's draft names its rig as its team, so that name can mean it or a pod of the same name.
+    const name = id ?? pod;
+    fits = mine.filter((d) => (d.pod === name || (d.pod === "@rig" && slugOf(d.rig) === name)) && (!rig || d.rig === rig));
     if (new Set(fits.map((d) => d.team)).size > 1) return null;
   }
   if (!fits.length) return null;

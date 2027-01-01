@@ -1246,7 +1246,7 @@ async function main(argv) {
       // This pod's post reminder stays at 05:00 in the owner's zone (a reminder registered at another time moves there on its next post).
       // Another rig's team: its reminder (naming it whole) reminds the writer, so the writer's own reminder for it is the one settled.
       try { if (p.me && (other || p.me === leadOf(p))) settlePost({ run: rigRun, update: (id, secs) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--json"]), pod: p.pod, lead: p.me, tz, now: nowMs, ...(other ? { rig, host } : {}) }); } catch { /* next time */ }
-      if (since != null) { try { keepDraft(records, { team: teamId, pod: slugOf(p.pod), rig: teamRig, date: postDate, author: p.me, since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() }); } catch { /* the draft's own `daily` still records it */ } }
+      if (since != null) { try { keepDraft(records, { team: teamId, pod: p.pod === WHOLE_RIG ? WHOLE_RIG : slugOf(p.pod), rig: teamRig, date: postDate, author: p.me, since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() }); } catch { /* the draft's own `daily` still records it */ } }
       return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", ...rest, rules: POST_RULES, ...(label ? { label } : {}),
         ...(other ? { rig } : {}), ...(host ? { host } : {}),
         // daily: this is the team's daily post and the window it covers; write post records it in Studio's data folder, so the next window starts there.
