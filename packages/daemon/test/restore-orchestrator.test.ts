@@ -2319,16 +2319,21 @@ describe("RestoreOrchestrator", () => {
 
   // The leases a whole-rig restore takes, as the delivery guard grants them: a writing lease on a draft-aware seat whose input
   // isn't positively absent is refused (draft_aware_lifecycle); a custody lease, which records and never types, isn't.
-  function leaseGuard(draftAware: ReadonlySet<string>, opts: { namesRefusedSeat?: boolean } = {}) {
+  function leaseGuard(draftAware: ReadonlySet<string>, opts: { namesRefusedSeat?: boolean; strict?: boolean; onLease?: (call: number) => void } = {}) {
     const writing = new Set<string>(), custody = new Set<string>();
     const calls: Array<{ writing: string[]; custody: string[] }> = [];
     return {
       calls,
       ownsLifecycle: (id: string) => writing.has(id),
       ownsCustody: (id: string) => writing.has(id) || custody.has(id),
-      rebindLifecycle: () => {}, checkInput: () => {},
+      // `strict`: a binding change without a writing lease is refused, as the real guard refuses it.
+      rebindLifecycle: (id: string) => {
+        if (opts.strict && !writing.has(id)) throw new DeliveryGuardError("guard_lease_required", "Binding changes require the complete lifecycle lease.");
+      },
+      checkInput: () => {},
       lifecycle: async <T,>(ids: string[], fn: () => Promise<T>, custodyIds: readonly string[] = []): Promise<T> => {
         calls.push({ writing: [...ids].sort(), custody: [...custodyIds].sort() });
+        opts.onLease?.(calls.length);
         const refused = [...ids].sort().find((id) => draftAware.has(id));
         if (refused) {
           throw new DeliveryGuardError("draft_aware_lifecycle", "This active seat uses draft-aware delivery. Select off mode before a writing lifecycle operation; held messages are not replayed.",
@@ -2359,6 +2364,57 @@ describe("RestoreOrchestrator", () => {
     expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["dev.qa"]);
     expect(result.result.leftInPlace?.map((seat) => seat.logicalId)).toEqual(["dev.impl"]);
     expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(liveSession.id)).toEqual({ status: "running" });
+  });
+
+  // A custody seat whose re-check can't reach tmux (the probe is unavailable, not absent) isn't proven ended: it's never marked
+  // detached or reported as ended. Here the guard won't let restore write to it, so it's named as not started for that reason.
+  it("a custody seat whose re-check probe is unavailable isn't marked detached or reported ended", async () => {
+    const rig = rigRepo.createRig("unverified-rig");
+    const seat = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime: "claude-code" });
+    const lost = rigRepo.addNode(rig.id, "dev.qa", { role: "worker", runtime: "codex" });
+    const seatSession = sessionRegistry.registerSession(seat.id, "dev-impl@unverified-rig");
+    sessionRegistry.updateStatus(seatSession.id, "running");
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(lost.id, "dev-qa@unverified-rig").id, "running");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
+    let probes = 0;
+    // Present at the lease choice; after that, tmux can't be reached for this seat (the production adapter's hasSession says false).
+    const state = (name: string) => name !== "dev-impl@unverified-rig" ? "absent" : probes++ === 0 ? "present" : "unavailable";
+    const guard = leaseGuard(new Set([seat.id]));
+    const tmux = { ...mockTmux(), probeSession: vi.fn(async (name: string) => ({ state: state(name) })),
+      hasSession: vi.fn(async (name: string) => state(name) === "present"), deliveryGuard: guard } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    expect(result.result.notStarted).toEqual([{ nodeId: seat.id, logicalId: "dev.impl", reason: "guard_refused" }]);
+    expect(result.result.warnings.join("\n")).not.toContain("dev.impl's session ended");
+    expect(db.prepare("SELECT status FROM sessions WHERE id = ?").get(seatSession.id)).toEqual({ status: "running" });
+    expect(result.result.nodes.map((n) => n.logicalId)).toEqual(["dev.qa"]);
+  });
+
+  // A seat added while the leases are being taken (here, a seat recreated under its logical id) has no lease of its own. Restore
+  // takes one for it inside the leased restore, before anything writes to it, instead of failing on the guard's refusal.
+  it("a seat recreated while the leases are taken gets its own lease, and the restore goes ahead", async () => {
+    const snap = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }, { logicalId: "peer", role: "worker", runtime: "claude-code" }], edges: [] });
+    const savedIds = snap.data.nodes.map((node) => node.id).sort();
+    const peerId = snap.data.nodes.find((node) => node.logicalId === "peer")!.id;
+    let recreated: { id: string } | null = null;
+    const guard = leaseGuard(new Set(), { strict: true, onLease: (call) => {
+      if (call !== 1) return;
+      db.prepare("DELETE FROM nodes WHERE id = ?").run(peerId);
+      recreated = rigRepo.addNode(snap.rigId, "peer", { role: "worker", runtime: "claude-code" });
+    } });
+    const tmux = { ...mockTmux(), deliveryGuard: guard } as unknown as TmuxAdapter;
+
+    const result = await createOrchestrator({ tmux }).restore(snap.id);
+
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    if (!result.ok) return;
+    expect(guard.calls[0]).toEqual({ writing: savedIds, custody: [] });
+    expect(guard.calls).toContainEqual({ writing: [recreated!.id], custody: [] });
+    expect(result.result.nodes.map((n) => n.logicalId).sort()).toEqual(["peer", "worker"]);
+    expect(result.result.nodes.every((n) => n.status !== "failed"), JSON.stringify(result.result.nodes)).toBe(true);
   });
 
   // Live when the leases were chosen, gone by the re-check under them: the seat holds only a custody lease, so restore drops its
@@ -3008,7 +3064,8 @@ describe("RestoreOrchestrator", () => {
 
     const result = await orch.restore(snap.id);
 
-    expect(result.ok ? null : result.code).not.toBe("rig_not_stopped");
+    // Asserted first, so a refusal (rig_not_stopped, restore_error) can't pass by skipping what follows.
+    expect(result.ok, JSON.stringify(result)).toBe(true);
     if (!result.ok) return;
     expect(result.result.warnings.join("\n")).toMatch(/liveness_probe_unknown: restore went ahead for 'worker' despite a failed tmux liveness probe; its result: \S+\. Verify no live seat was squatted\./);
     expect(result.result.leftInPlace).toBeUndefined();
@@ -8695,6 +8752,29 @@ describe("RestoreOrchestrator", () => {
         "SELECT * FROM events WHERE rig_id = ? AND type = 'restore.outcome_reconciled'"
       ).all(seeded.rig.id);
       expect(reconciled).toHaveLength(1);
+    });
+
+    // A later whole-rig restore that left this seat in place (its session live) records no outcome for it. The seat's latest
+    // outcome is still the earlier attempt's, so its recovery still works; a later attempt that did record the seat supersedes it.
+    it.each([true, false])("keeps the seat's earlier attempt when a later restore only left it in place (left only: %s)", async (leftOnly) => {
+      const tmux = mockTmuxForReconciler();
+      (tmux.hasSession as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+      (tmux.getPaneCommand as ReturnType<typeof vi.fn>).mockResolvedValue("claude");
+      (tmux.capturePaneContent as ReturnType<typeof vi.fn>).mockResolvedValue(["Claude Code v2.1.89", "", " ❯ accept edits on", ""].join("\n"));
+      const orch = createOrchestrator({ tmux, listProcesses: exactClaudeLineage() });
+      const seeded = seedFailedAttempt({ restoreOutcome: "attention_required", withResumeToken: true });
+      const first = (db.prepare("SELECT seq FROM events WHERE rig_id = ? AND type = 'restore.started'").get(seeded.rig.id) as { seq: number }).seq;
+      eventBus.emit({ type: "restore.started", rigId: seeded.rig.id, snapshotId: "snap-later" });
+      eventBus.emit({ type: "restore.completed", rigId: seeded.rig.id, snapshotId: "snap-later", result: {
+        snapshotId: "snap-later", preRestoreSnapshotId: null, rigResult: "fully_restored",
+        nodes: leftOnly ? [] : [{ nodeId: seeded.nodeId, logicalId: "worker", status: "resumed" }], warnings: [],
+        leftInPlace: [{ nodeId: seeded.nodeId, logicalId: "worker", sessionName: seeded.sessionName, reason: "its session is live, so restore left it as it is" }],
+      } });
+
+      const result = await orch.reconcileNodeRuntimeTruth(seeded.rig.id, seeded.nodeId);
+
+      if (leftOnly) expect(result).toMatchObject({ ok: true, attemptId: first, from: "attention_required", to: "operator_recovered" });
+      else expect(result).toMatchObject({ ok: false, code: "outcome_not_upgradable" });
     });
 
     it("upgrades attention_required -> operator_recovered when ALL preconditions hold", async () => {

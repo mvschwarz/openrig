@@ -526,6 +526,8 @@ export class RestoreOrchestrator {
     automatic?: boolean;
     /** Internal: this call runs inside the seat leases restore itself chose (below), so it doesn't choose them again. */
     leasesTaken?: boolean;
+    /** Seats that took their lease inside the leased restore (added while the leases were taken), each once. */
+    lateLeased?: string[];
     /** Internal: a later lease choice is still possible, so a re-check that disagrees with this one asks for it (LeaseChoiceChanged). */
     leaseChoiceRetry?: boolean;
     /** Internal: seats the guard refused to write to (input present or unreadable); a failed re-check probe doesn't ask to
@@ -594,6 +596,17 @@ export class RestoreOrchestrator {
       }
     }
     const guardedIds = rig.nodes.filter(node => !replacements.length || selectedIds.has(node.id)).map(node => node.id);
+    // Inside the leased restore, a seat added while the leases were taken (a member added, or a seat recreated under its
+    // logical id) holds none. It takes its own here, as the choice below would have given it, before anything writes to it;
+    // the guard's lifecycle() leaves the leases already held alone.
+    const unleased = guard && opts?.leasesTaken && !replacements.length
+      ? guardedIds.filter(id => !guard.ownsLifecycle(id) && !guard.ownsCustody(id) && !(opts?.lateLeased ?? []).includes(id)) : [];
+    if (guard && unleased.length) {
+      const look = await this.liveNodeIds(rigId);
+      const custodyOnly = unleased.filter(id => look.live.has(id) || (opts?.leaseGuardRefused ?? []).includes(id));
+      return guard.lifecycle(unleased.filter(id => !custodyOnly.includes(id)),
+        () => this.restore(snapshotId, { ...opts, lateLeased: [...(opts?.lateLeased ?? []), ...unleased] }), custodyOnly);
+    }
     if (guard && !opts?.leasesTaken && guardedIds.some(id => !guard.ownsLifecycle(id))) {
       // Only the seats this restore may launch get a writing lease. A seat whose session is live now is only recorded (left in
       // place, below), so it gets a custody lease, which never types: a draft-aware or paused live seat doesn't refuse the
@@ -1598,20 +1611,14 @@ export class RestoreOrchestrator {
       // An external CLI's claim has no tmux session; restore leaves it attached (restoreNodeWithCompensation).
       if (seatProcessOwner(resolveSeatKind(this.sessionRegistry.getBindingForNode(session.nodeId)?.attachmentType)) === "external") continue;
       try {
-        // Replacement must preserve unknown transport state before any reconciliation write.
-        if (selectedIds) {
-          const probe = await this.tmuxAdapter.probeSession(session.sessionName);
-          if (probe.state === "present") live.push(session.id);
-          else if (probe.state === "absent") stale.push(session.id);
-          else unknown.push(session.id);
-          continue;
-        }
-        const alive = await this.tmuxAdapter.hasSession(session.sessionName);
-        if (alive) {
-          live.push(session.id);
-        } else {
-          stale.push(session.id);
-        }
+        // Only a confirmed-absent session is stale (marked detached later). tmux that can't be reached is unknown, never ended:
+        // hasSession alone says false for both, so the probe is read where the adapter has one.
+        const state = typeof this.tmuxAdapter.probeSession === "function"
+          ? (await this.tmuxAdapter.probeSession(session.sessionName)).state
+          : (await this.tmuxAdapter.hasSession(session.sessionName)) ? "present" : "absent";
+        if (state === "present") live.push(session.id);
+        else if (state === "absent") stale.push(session.id);
+        else unknown.push(session.id);
       } catch {
         // tmux check failed — fail closed: classify as unknown so restore blocks
         unknown.push(session.id);
@@ -4440,7 +4447,8 @@ export class RestoreOrchestrator {
   /** A node's latest restore attempt and its outcome there (null when that attempt has no record of it). A full restore's
    *  attempt is its `restore.started`, with the outcome in the `restore.completed` after it. A subset launch
    *  (`rig launch --seats`) records only its `restore.subset_completed`, which is its attempt; a later one that names the
-   *  node is the node's latest attempt. */
+   *  node is the node's latest attempt. A full restore that only left the node in place (its session live, no outcome for it)
+   *  isn't the node's attempt: the one before it stays the node's latest, so that outcome can still be recovered. */
   private currentRestoreAttempt(rigId: string, nodeId: string): { attemptId: number; status: RestoreNodeResult["status"] | null; resumeUnproven?: boolean } | null {
     let unproven = false;
     const nodeStatusIn = (payload: string): RestoreNodeResult["status"] | null => {
@@ -4452,23 +4460,35 @@ export class RestoreOrchestrator {
         return null; // payload corruption — treat as no node record found
       }
     };
-    const started = this.db.prepare(
-      "SELECT seq FROM events WHERE rig_id = ? AND type = 'restore.started' ORDER BY seq DESC LIMIT 1",
-    ).get(rigId) as { seq: number } | undefined;
-    const subsets = this.db.prepare(
-      "SELECT seq, payload FROM events WHERE rig_id = ? AND type = 'restore.subset_completed' AND seq > ? ORDER BY seq DESC",
-    ).all(rigId, started?.seq ?? 0) as Array<{ seq: number; payload: string }>;
-    for (const subset of subsets) {
-      const status = nodeStatusIn(subset.payload);
-      if (status) return { attemptId: subset.seq, status, resumeUnproven: unproven };
+    const onlyLeftInPlace = (payload: string): boolean => {
+      try {
+        const result = (JSON.parse(payload) as { result: RestoreResult }).result;
+        return !result?.nodes?.some((n) => n.nodeId === nodeId) && (result?.leftInPlace ?? []).some((seat) => seat.nodeId === nodeId);
+      } catch { return false; }
+    };
+    const starts = this.db.prepare(
+      "SELECT seq FROM events WHERE rig_id = ? AND type = 'restore.started' ORDER BY seq DESC",
+    ).all(rigId) as Array<{ seq: number }>;
+    // Newest first: each full attempt with the subset launches after it, up to the attempt after it (`before`).
+    let before = Number.MAX_SAFE_INTEGER;
+    for (const started of [...starts, null]) {
+      const subsets = this.db.prepare(
+        "SELECT seq, payload FROM events WHERE rig_id = ? AND type = 'restore.subset_completed' AND seq > ? AND seq < ? ORDER BY seq DESC",
+      ).all(rigId, started?.seq ?? 0, before) as Array<{ seq: number; payload: string }>;
+      for (const subset of subsets) {
+        const status = nodeStatusIn(subset.payload);
+        if (status) return { attemptId: subset.seq, status, resumeUnproven: unproven };
+      }
+      if (!started) return null;
+      const completed = this.db.prepare(
+        "SELECT payload FROM events WHERE rig_id = ? AND type = 'restore.completed' AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT 1",
+      ).get(rigId, started.seq, before) as { payload: string } | undefined;
+      if (completed && onlyLeftInPlace(completed.payload)) { before = started.seq; continue; }
+      unproven = false;
+      const status = completed ? nodeStatusIn(completed.payload) : null;
+      return { attemptId: started.seq, status, resumeUnproven: unproven };
     }
-    if (!started) return null;
-    const completed = this.db.prepare(
-      "SELECT payload FROM events WHERE rig_id = ? AND type = 'restore.completed' AND seq > ? ORDER BY seq DESC LIMIT 1",
-    ).get(rigId, started.seq) as { payload: string } | undefined;
-    unproven = false;
-    const status = completed ? nodeStatusIn(completed.payload) : null;
-    return { attemptId: started.seq, status, resumeUnproven: unproven };
+    return null;
   }
 
   /** #4443: a later proof of a kept resume that couldn't be proven at launch. Called when a reader of live state (the
