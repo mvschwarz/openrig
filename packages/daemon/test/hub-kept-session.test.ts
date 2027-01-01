@@ -118,3 +118,21 @@ it("a session dropped while a look still reads it is closed only when that look 
   await pass.end();
   expect(state.closes).toBe(1);
 });
+
+it("a connect that waited on another's open opens its own when that one's pass ended it", async () => {
+  let opens = 0;
+  const connect = keptHubConnect({ open: (_url, _token, signal) => {
+    opens++;
+    return new Promise((resolve, reject) => {
+      if (opens > 1) { resolve({ lease: () => ({ listOwned: async () => [], end: async () => {} } as unknown as HubSession), close: async () => {} }); return; }
+      signal?.addEventListener("abort", () => reject(new HubError("unavailable", "The pass ended before it reached the hub.")), { once: true });
+    });
+  } });
+  const first = new AbortController(), second = new AbortController();
+  const a = connect("https://hub.example/n/a/mcp", "t", first.signal);
+  const b = connect("https://hub.example/n/a/mcp", "t", second.signal);
+  first.abort();
+  await expect(a).rejects.toMatchObject({ kind: "unavailable" });
+  await expect((await b).listOwned("pending", 5)).resolves.toEqual([]);
+  expect(opens).toBe(2);
+});

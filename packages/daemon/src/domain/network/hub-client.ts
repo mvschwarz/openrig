@@ -615,7 +615,8 @@ export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; op
   const maxAgeMs = opts.maxAgeMs ?? KEPT_HUB_SESSION_MS, now = opts.now ?? Date.now;
   const open = opts.open ?? ((hubUrl: string, token: string, signal?: AbortSignal) => openMcpHub(hubUrl, token, signal, true));
   // users: the views not yet ended. A dropped session is closed once its last view ends, so a look still reading it isn't cut off.
-  type Entry = { session: Promise<KeptHubSession>; openedAt: number; users: number; dropped: boolean };
+  // openedWith: the signal of the connect that opened it. A connect that came while it opened waits for that open.
+  type Entry = { session: Promise<KeptHubSession>; openedAt: number; users: number; dropped: boolean; openedWith: AbortSignal | undefined };
   const kept = new Map<string, Entry>();
   const keyOf = (hubUrl: string, token: string) => `${hubUrl}\n${token}`;
   const closeOf = (entry: Entry) => { void entry.session.then((s) => s.close()).catch(() => {}); };
@@ -625,18 +626,24 @@ export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; op
     if (kept.get(key) === entry) kept.delete(key);
     if (entry.users === 0) closeOf(entry);
   };
-  const connect = (async (hubUrl: string, token: string, signal?: AbortSignal): Promise<HubSession> => {
+  const connect = ((hubUrl: string, token: string, signal?: AbortSignal) => connectOnce(hubUrl, token, signal, true)) as HubConnect & { closeAll(): Promise<void>; size(): number };
+  const connectOnce = async (hubUrl: string, token: string, signal: AbortSignal | undefined, again: boolean): Promise<HubSession> => {
     const at = now();
     for (const [key, entry] of kept) if (at - entry.openedAt >= maxAgeMs) drop(key, entry);
     const key = keyOf(hubUrl, token);
     let entry = kept.get(key);
     if (!entry) {
-      entry = { session: open(hubUrl, token, signal), openedAt: at, users: 0, dropped: false };
+      entry = { session: open(hubUrl, token, signal), openedAt: at, users: 0, dropped: false, openedWith: signal };
       kept.set(key, entry);
     }
     const mine = entry;
     let session: KeptHubSession;
-    try { session = await mine.session; } catch (error) { drop(key, mine); throw error; }
+    try { session = await mine.session; } catch (error) {
+      drop(key, mine);
+      // An open the connect that made it cut short (its pass ended) isn't this connect's failure: it opens one of its own, once.
+      if (again && mine.openedWith !== signal && mine.openedWith?.aborted && !signal?.aborted) return connectOnce(hubUrl, token, signal, false);
+      throw error;
+    }
     const view = session.lease(signal);
     mine.users++;
     let ended = false;
@@ -657,7 +664,7 @@ export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; op
       if (mine.dropped && mine.users === 0) closeOf(mine);
     };
     return guarded;
-  }) as HubConnect & { closeAll(): Promise<void>; size(): number };
+  };
   connect.closeAll = async () => {
     const all = [...kept.values()];
     kept.clear();
