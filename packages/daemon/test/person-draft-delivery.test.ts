@@ -483,6 +483,36 @@ describe("a person's draft at a seat with typing protection off (transport.draft
     expect(f.submissions).toEqual(["earlier work note", "review the queue item"]);
   });
 
+  // The same, on the common path where no person's input is seen: the check's own await (reading the terminal's activity)
+  // comes after the adapter's other awaits, and the key's identity checks compare pane and occupant only. A Claude
+  // conversation change during that await takes no Enter. Red before: the recheck ran only after a box read, so this
+  // path sent the Enter to the new conversation.
+  it.each([true, false])("with no person input, a Claude conversation change during the Enter check's await takes no Enter (changed: %s)", async changed => {
+    const f = fixture();
+    await f.delivered();
+    const original = f.guard.personInputSince.bind(f.guard);
+    const pastes = f.pasted().length;
+    let paused = false;
+    vi.spyOn(f.guard, "personInputSince").mockImplementation(async (name, since, o) => {
+      if (!paused && f.pasted().length > pastes) {
+        paused = true;
+        if (changed) f.db.prepare("UPDATE sessions SET resume_token = ? WHERE id = 'sa'").run("conversation-after-clear");
+      }
+      return original(name, since, o);
+    });
+    const result = await f.send("review the queue item");
+    expect(paused).toBe(true);
+    if (changed) {
+      expect(result).toMatchObject({ ok: false, sent: true, reason: "target_runtime_conflict" });
+      expect(result.error).toContain("Enter was not sent");
+      expect(f.seat.body).toBe("review the queue item");
+      expect(f.submissions).toEqual(["earlier work note"]);
+    } else {
+      expect(result).toMatchObject({ ok: true });
+      expect(f.submissions).toEqual(["earlier work note", "review the queue item"]);
+    }
+  });
+
   // `rig send --wait-for-idle`: on a seat whose last hook reports idle, the wait ends at once whatever the box holds, so it
   // never protected a draft by itself. Red before: the message joined the draft. Now the draft is kept, as for a plain send.
   it("--wait-for-idle on the named draft case: the wait ends at once on an idle seat, and the draft is kept", async () => {

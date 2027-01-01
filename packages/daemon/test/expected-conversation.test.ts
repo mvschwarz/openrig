@@ -184,6 +184,27 @@ it("a person typing during the Enter's final conversation check gets no Enter (t
   expect(f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
   expect(f.commands.some(command => command.includes("send-keys") && command.includes("Enter"))).toBe(false);
 });
+// The same check's own await, on the path where no person's input is seen, comes after this send's conversation check.
+// A native conversation change in the same pane and occupant (an in-place /clear: a new resume token) during that await
+// takes no Enter; the key's own identity check compares pane and occupant only. Red before: the Enter went to the new
+// conversation.
+it("a Claude conversation change during the Enter's person check, with no person input, gets no Enter (typing protection off)", async () => {
+  const f = fixture("claude-code", true, false, () => true);
+  const original = f.guard!.personInputSince.bind(f.guard!);
+  let paused = false;
+  vi.spyOn(f.guard!, "personInputSince").mockImplementation(async (name, since, o) => {
+    if (!paused && f.commands.some(command => command.includes("paste-buffer"))) {
+      paused = true;
+      f.db.prepare("UPDATE sessions SET resume_token = ? WHERE node_id = ?").run("conversation-after-clear", f.node.id);
+    }
+    return original(name, since, o);
+  });
+  const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected } as never);
+  expect(paused).toBe(true);
+  expect(result).toMatchObject({ ok: false, sent: true, reason: "target_runtime_conflict" });
+  expect(f.commands.filter(command => command.includes("paste-buffer"))).toHaveLength(1);
+  expect(f.commands.some(command => command.includes("send-keys") && command.includes("Enter"))).toBe(false);
+});
 it.each(["claude-code", "codex"] as const)("conditional %s send refuses replacement after paste before Enter", async runtime => {
   const f = fixture(runtime); f.beforeKeys(f.replace);
   const result = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected } as never);

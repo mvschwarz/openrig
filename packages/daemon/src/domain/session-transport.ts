@@ -5674,6 +5674,10 @@ export class SessionTransport {
         if (readInputBox(pane, boxRuntime!, text) === "other") personHeldBack({ via: seen.via, inputAt: seen.at, since: new Date(pastedAt).toISOString() });
       } : undefined;
       const personAtKey = personGuard ? () => {
+        // After every await of the check above, and of the adapter's steps before it: a Claude seat whose binding changed
+        // meanwhile (its native conversation, in the same pane and occupant) takes no Enter, as a rotation-admitted send's
+        // beforeEnter does. The key's own identity checks compare pane and occupant, not the conversation.
+        if (rechecksBinding && bindingChanged()) throw new DeliveryGuardError("recipient_binding_changed", "the recipient's binding changed");
         const at = Number.isFinite(personCheckedAt) ? personGuard.openRigInputSince(sessionName, personCheckedAt) : null;
         if (at) personHeldBack({ via: "openrig_terminal", inputAt: at, since: new Date(pastedAt).toISOString() });
       } : undefined;
