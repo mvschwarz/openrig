@@ -266,12 +266,27 @@ describe("TalkGate", () => {
     for (const ch of "/exit") { expect(await g.admit({ type: "text", text: ch })).toEqual({ ok: true }); box += ch; }
     expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit", clear: true });
     const sent: string[][] = [];
-    expect(await g.clear(async (keys) => { sent.push(keys); if (keys.includes("C-u")) box = ""; })).toBe(true);
-    expect(sent[0]).toEqual(["C-u"]);
+    expect(await g.clear(async (keys) => { sent.push(keys); if (keys.includes("C-u")) box = ""; }, { settleMs: 0 })).toBe(true);
+    // End first: Ctrl-U deletes only to the cursor's left, so a cursor moved back would keep the line's tail.
+    expect(sent[0]).toEqual(["C-e", "C-u"]);
     expect(box).toBe("");
     // A line that won't clear (the keys don't reach it) is said as not cleared, never taken as clear.
     box = "/exit";
-    expect(await g.clear(async () => {})).toBe(false);
+    expect(await g.clear(async () => {}, { settleMs: 0 })).toBe(false);
+  });
+
+  it("clear() empties a draft of several lines: each round clears a line, and Backspace joins the line before it", async () => {
+    let lines = ["first line\\", "/exit"];   // Claude Code's "\" continuation: two lines in one draft
+    const text = () => lines.join("\n");
+    const g = new TalkGate({ foreground: async () => "claude", screen: async () => composer(`❯ ${lines.at(-1) ?? ""}`), composer: async () => ({ text: text(), at: text().length }) });
+    const cleared = await g.clear(async (keys) => {
+      for (const k of keys) {
+        if (k === "C-u") lines[lines.length - 1] = "";
+        if (k === "BSpace") { const last = lines.pop() ?? ""; if (lines.length) lines[lines.length - 1] = `${lines.at(-1)!.replace(/\\$/, "")}${last}`; else lines = [last.slice(0, -1)]; }
+      }
+    }, { settleMs: 0 });
+    expect(cleared).toBe(true);
+    expect(text()).toBe("");
   });
 
   it("front() says what's in front of the pane, so a tab can say an agent quit before anyone types", async () => {

@@ -13,6 +13,7 @@ const PORT = 19897;
 const RULE = "─".repeat(60);
 let box = "";
 const submitted: string[] = [];
+const leases: string[] = [];
 // A focus report goes to the agent, which takes it as focus, never as typing.
 const type = (s: string) => { box += s.replace(/\x1b\[[IO]/g, ""); };
 const press = (k: string) => {
@@ -37,6 +38,8 @@ beforeAll(async () => {
       stopPipePane: async () => ({ ok: true }),
       resizeWindow: async () => ({ ok: true }),
       getPaneCommand: async () => "codex",
+      // The seat's delivery lease (SeatDeliveryGuard.exclusive): typed deliveries take it, so a clear run under it can't be typed over.
+      deliveryGuard: { maybeTarget: (name: string) => ({ nodeId: `node:${name}` }), exclusive: async <T,>(nodeId: string, fn: () => T | Promise<T>) => { leases.push(nodeId); return fn(); } },
       capturePaneContent: async () => screen(),
       // No composer snapshot: Codex's composer reader often can't say, and Talk reads the screen instead.
       sendKeys: async (_n: string, keys: string[]) => { for (const k of keys) press(k); return { ok: true }; },
@@ -89,6 +92,8 @@ describe("Talk leaves nothing of a refused line in the agent's input", () => {
       await vi.waitFor(() => expect(frames.some((f) => f.type === "talk" && f.why === "leave")).toBe(true), { timeout: 2000 });
       await vi.waitFor(() => expect(box).toBe(""), { timeout: 2000 });
       expect(String(frames.find((f) => f.type === "talk" && f.why === "leave")?.line)).toContain("cleared");
+      // Under the seat's delivery lease: a delivery that arrives meanwhile waits until the input is clear, never typed into the clearing.
+      expect(leases).toContain("node:seat-op");
       deliver("From: operator-human@kernel\nQA hello");
       expect(submitted).toEqual(["From: operator-human@kernel\nQA hello"]);
     } finally { ws.close(); }

@@ -231,9 +231,11 @@ export class TalkGate {
   }
 
   /**
-   * Empty the agent's input after a refusal at Enter (decision.clear): Ctrl-U, and Backspace where shell mode stays with nothing in it, until
-   * the composer reads empty and out of shell mode, at most three rounds. true once it's seen empty; false when it couldn't be (the caller
-   * says so). send: the keys to the pane, past Talk. settleMs: the pane's redraw after each key.
+   * Empty the agent's input after a refusal at Enter (decision.clear). Each round: End then Ctrl-U (Ctrl-U deletes only to the cursor's left,
+   * so a cursor moved back would keep the line's tail), and where the input still isn't empty, Backspace: it joins the draft's line before
+   * (a draft of several lines) or leaves an empty shell mode. Until the composer reads empty and out of shell mode, at most four rounds.
+   * true once it's seen empty; false when it couldn't be (the caller says so; unreadable counts as not empty). send: the keys to the pane,
+   * past Talk. settleMs: the pane's redraw after each send.
    */
   async clear(send: (keys: string[]) => Promise<void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<boolean> {
     const settle = () => (settleMs > 0 ? new Promise<void>((r) => setTimeout(r, settleMs)) : Promise.resolve());
@@ -243,15 +245,16 @@ export class TalkGate {
       const shown = (await this.composer()) ?? promptRowText(screen);
       return shown !== null && shown.trim() === "";
     };
-    for (let round = 0; round < 3; round++) {
-      await send(["C-u"]); await settle();
-      const screen = await this.screen();
-      if (screen && composerShellMode(screen) && ((await this.composer()) ?? promptRowText(screen) ?? "").trim() === "") { await send(["BSpace"]); await settle(); }
+    for (let round = 0; round < 4; round++) {
+      await send(["C-e", "C-u"]); await settle();
+      if (await empty()) { this.line = ""; this.held = false; return true; }
+      await send(["BSpace"]); await settle();
       if (await empty()) { this.line = ""; this.held = false; return true; }
     }
     this.line = null; this.held = false;
     return false;
   }
+
 
   /** The next Ctrl-C would quit the agent: the screen says so, or one passed under a second ago at an idle prompt (an empty composer, no
    *  work running). Otherwise this Ctrl-C passes, and its time is kept. emptied: this same frame already cleared the composer (Ctrl-U),

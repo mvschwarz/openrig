@@ -239,6 +239,9 @@ export function registerTerminalWs(
       let earlyFrameBytes = 0;
       // This viewer's Talk gate (talk-gate.ts), made when the socket opens with the daemon's tmux adapter; its lines name this machine.
       let talk: TalkGate | null = null;
+      // The seat's delivery lease (SeatDeliveryGuard.exclusive, the one typed deliveries take), when its adapter has a guard for this seat:
+      // Talk clears a refused line under it. Set when the socket opens.
+      let seatLease: (<T>(fn: () => Promise<T>) => Promise<T>) | null = null;
       // When the pane last wrote to this viewer on its own: Talk's sign that the agent is writing (a Codex answer streaming draws no
       // "working" row). The echo of this viewer's own frames isn't counted, or a Ctrl-C after typing would pass as if Codex were writing.
       const outClock = new OutputClock();
@@ -274,7 +277,11 @@ export function registerTerminalWs(
               // would be typed onto it and submitted with it (a "!" line run as shell commands). Talk empties it, past itself, and says so.
               let line = talkLine(d, machineLabel);
               if (d.clear) {
-                const cleared = await talk.clear((keys) => target.input({ type: "keys", keys }, generation)).catch(() => false);
+                // Under the seat's delivery lease (SeatDeliveryGuard.exclusive, the one typed deliveries take): a delivery arriving meanwhile
+                // waits until the input is clear, never typed into it while it's cleared (its words wiped, its Enter submitting the rest).
+                const gate = talk;
+                const clearNow = () => gate.clear((keys) => target.input({ type: "keys", keys }, generation));
+                const cleared = await (seatLease ? seatLease(clearNow) : clearNow()).catch(() => false);
                 line = `${line} ${cleared ? TALK_WORDS.cleared : TALK_WORDS.notCleared}`;
               }
               if (sendTalk) sendTalk({ type: "talk", why: d.why, line, ...(d.quiet ? { quiet: true } : {}) });
@@ -314,6 +321,9 @@ export function registerTerminalWs(
         async onOpen(_evt: unknown, ws: { send(data: string | Uint8Array): void; close(code: number, reason: string): void }) {
           if (shuttingDown) { closed = true; ws.close(1001, "daemon shutting down"); return; }
           const tmux = c.get("tmuxAdapter") as TmuxAdapter | undefined;
+          const guard = (tmux as { deliveryGuard?: { maybeTarget(name: string): { nodeId: string } | null; exclusive<T>(nodeId: string, fn: () => T | Promise<T>): Promise<T> } } | undefined)?.deliveryGuard;
+          const seatNode = guard?.maybeTarget(sessionName)?.nodeId ?? null;
+          seatLease = guard && seatNode ? (fn) => guard.exclusive(seatNode, fn) : null;
           if (!tmux) { ws.close(1011, "tmux adapter unavailable"); return; }
           // Adapt the WebSocket to a broker subscriber. The broker owns the pipe,
           // the seed, the fanout, honest session-death close, and cleanup.
