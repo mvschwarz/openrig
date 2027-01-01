@@ -9,6 +9,7 @@
 //
 // The rules, in order:
 //   1. A rig delivery drain or an unreachable terminal server defers the wake. Nothing is spent; the wake stays owed.
+//      A send someone asked for explicitly passes the drain, as the routes' own drain exemption lets it.
 //   2. A dated provider hold (a usage limit until its reset, a provider error or a sign-out until its next check) holds
 //      the wake until then. A send someone asked for explicitly is never held: it goes, and says the seat is held.
 //   3. A wake already delivered on the same evidence, with no newer evidence, isn't repeated. Only a positive
@@ -136,7 +137,7 @@ export function decideWake(request: WakeRequest, reader: WakeDecisionReader): Wa
   const attemptKey = wakeAttemptKey(request.decider, request.seat.nodeId, request.subject, request.evidenceKey);
   const decision = (verdict: WakeVerdict): WakeDecision => ({ attemptKey, verdict });
 
-  if (reader.drainHolds(request.seat.sessionName, request.jobId)) {
+  if (!request.explicit && reader.drainHolds(request.seat.sessionName, request.jobId)) {
     return decision({ verdict: "defer", reason: "rig-delivery-drain" });
   }
 

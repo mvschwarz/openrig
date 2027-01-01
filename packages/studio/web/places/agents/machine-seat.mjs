@@ -120,6 +120,14 @@ export const TWORDS = Object.freeze({
   typingOff: (agent, machine) => `You can watch ${agent} and send it work here. Typing into it is off in this Studio. To type into it, use a terminal on ${machine}.`,
   // While Studio can't read that machine's list, typing is off until it can.
   unchecked: (machine) => `Typing is off until ${machine} answers. Studio can't check this agent's settings right now.`,
+  // Held by the agent's typing guard on its machine: for its own unsent text it goes by itself once that clears (the conversation's held
+  // line, with the machine); otherwise it's held there and not typed later.
+  heldBusy: (agent, machine) => `${agent}'s terminal input on ${machine} is busy, so this is waiting. It goes once the input is clear and activity settles.`,
+  heldDraft: (agent, machine) => `${agent} has a half-typed message in its terminal on ${machine}, so this is waiting. It goes once that's sent or cleared.`,
+  // The same, when OpenRig couldn't read its input there, or it waits behind an earlier held message: never "a half-typed message" it doesn't know of.
+  heldUnknown: (agent, machine) => `OpenRig couldn't confirm ${agent}'s input on ${machine} is free, so this is waiting. It goes once it is.`,
+  heldBehind: (agent, machine) => `An earlier message to ${agent} on ${machine} is still waiting, so this one waits too. It goes after that one.`,
+  held: (agent, machine) => `OpenRig on ${machine} is holding this for ${agent} and won't type it by itself. Send it again later, or send it as a queue request.`,
 });
 /** Core's resolve settles only a row parked on a person or a typed gate (external:, fold:, auth:); another blocked row would be refused. */
 export const resolvable = (/** @type {any} */ it) => it?.state === "blocked" && typeof it.blockedOn === "string"
@@ -221,8 +229,12 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       // Only a check that answers on or off decides; one with no answer (or "unknown") leaves it unknown, so the box stays open (fail open).
       if (t && (t.typing === "on" || t.typing === "off")) canSend = t.typing === "on";
       if (typeof t?.typedAs === "string") typedAs = t.typedAs;
-      // box-chat's code passes on (a read too slow for the link has its own words on the page).
-      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine), ...(typeof c?.error === "string" ? { error: c.error } : {}) };
+      // A read that never reached this Studio (status 0: a restart to add an app) or that a gateway answered for (unreached) says so, as a
+      // local agent's does, so the Conversation's line stays blank under the shell's band (readLine). box-chat's code passes on (a read too
+      // slow for the link has its own words on the page). Any other failure keeps its words only.
+      if (!c || c.ok === false) return { ok: false, why: c?.why ?? TWORDS.currentCant(who.agent, who.machineName ?? who.machine),
+        ...(c?.status === 0 || c?.unreached === true ? { status: c.status, unreached: c.unreached === true } : {}),
+        ...(typeof c?.error === "string" ? { error: c.error } : {}) };
       // The seat stopped or started while the tab is open: the page reads its state again (its chip and About).
       const now = c.none === true ? "none" : "live";
       if (session !== null && session !== now) onSession?.();
@@ -253,6 +265,11 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       // No answer, a gateway's 5xx (machinetalk's send can run longer than the edge waits), or no outcome at all: it may have arrived, so it's
       // "Not confirmed yet", never "Not sent" with Retry.
       if (!r || r.status === 0 || r.outcome === "unknown" || (r.outcome === undefined && (r.ok !== false || Number(r.status) >= 500))) return { unknown: true };
+      // Held on that machine for the agent's half-typed message: Core types it there by itself, so it's the held bubble, never Retry (a second
+      // send would be typed too). No held id: a held message on another machine can't be cancelled from here.
+      // heldLine: the bubble's line, naming the machine it's held on (the conversation's own lines don't know it).
+      if (r.outcome === "held" && r.waits === true) { const line = talkWords(r, { agent: who.agent, machine: who.machineName ?? who.machine }).words;
+        return { ok: false, held: true, waits: true, ...(typeof r.code === "string" ? { code: r.code } : {}), heldLine: line, why: line }; }
       return { ok: false, why: talkWords(r, { agent: who.agent, machine: who.machineName ?? who.machine }).words };
     },
     sessions: (/** @type {any} */ o) => ctx.api(`${base}/sessions`, o),
@@ -267,6 +284,8 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
     reading: `Reading ${who.agent}'s conversation on ${who.machineName ?? who.machine}…`,
   };
 }
+/** The held reasons that mean the agent's own input holds text (Core's draft_input_busy, and _changed: more than OpenRig's paste in it). */
+export const DRAFT_CODES = new Set(["draft_input_busy", "draft_input_changed"]);
 /** A Talk send's answer, as the person reads it; never "failed" for anything that may have arrived. */
 export function talkWords(r, { agent, machine }) {
   const o = r?.outcome;
@@ -276,6 +295,8 @@ export function talkWords(r, { agent, machine }) {
   if (o === "older") return { words: TWORDS.older(agent, machine), keepText: true, poll: false };
   if (o === "unavailable") return { words: TWORDS.unavailable(machine), keepText: true, poll: false };
   if (o === "busy") return { words: TWORDS.busy(agent, machine), keepText: true, poll: false };
+  if (o === "held") return r?.waits === true ? { words: (r?.code === "draft_input_busy" ? TWORDS.heldBusy : r?.code === "draft_input_changed" ? TWORDS.heldDraft : r?.code === "draft_held_behind_earlier" ? TWORDS.heldBehind : TWORDS.heldUnknown)(agent, machine), keepText: false, poll: false }
+    : { words: TWORDS.held(agent, machine), keepText: true, poll: false };
   if (o === "queued") return { words: TWORDS.queued(agent, machine), keepText: false, poll: false };
   if (o === "gone") return { words: TWORDS.gone(agent, machine), keepText: true, poll: false };
   if (o === "machine") return { words: "That machine isn't connected to your Studio.", keepText: true, poll: false };

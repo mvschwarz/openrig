@@ -2,6 +2,7 @@
 // a claim moves an item out of pending, and a close stores the resolution. Each test counts the local queue items that
 // carry a hub item: a lost answer, a restart, a rebinding or a revoke must never make a second one. No agent consumes
 // these items here, so the cells prove one local item per hub item, not one agent run.
+import { mirrorCopy } from "../src/domain/network/network-mirror.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
@@ -60,6 +61,8 @@ class FakeHub {
   askPersonOffered = false;
   /** Each person question's create input, as it was sent. */
   readonly personAsks: Array<{ qitemId: string; humanQuestions?: unknown; tags?: unknown }> = [];
+  /** Each close as answered elsewhere, as it was sent (the source's own question to a person). */
+  readonly elsewhere: Array<{ qitemId: string; resolution: string; answeredBy?: string | null; note?: string }> = [];
   readonly beforeBlocks = new Map<string, string>();
   /** The next claim or close of these ids takes effect, then its answer is lost. */
   readonly loseClaimAnswer = new Set<string>();
@@ -82,15 +85,13 @@ class FakeHub {
   readonly stallShow = new Set<string>();
   /** Runs while a show is waiting on the hub, before it answers; the show waits for what it returns. */
   duringShow: ((id: string) => void | Promise<void>) | null = null;
+  duringCreate: ((input: Parameters<HubSession["create"]>[0]) => void | Promise<void>) | null = null;
   /** Runs while a claim is waiting on the hub, before it takes effect; the claim waits for what it returns. */
   duringClaim: ((id: string) => void | Promise<void>) | null = null;
   /** Runs on each capability question, before it's answered: a test changes the world between a check and the create. */
   duringOffers: (() => void) | null = null;
   /** Runs right after a create stores a new item, before it answers. */
   afterCreate: ((id: string) => void) | null = null;
-  /** Runs while a create is on its way to the hub, before the hub decides anything about it; the create waits for what it
-   *  returns. Another attempt at the same request can run here: this create's answer then comes after that one's. */
-  duringCreate: ((id: string) => void | Promise<void>) | null = null;
   /** A create the hub refuses before writing anything (a requester question while one is open, say). */
   refuseCreate: ((input: { qitemId: string; requesterOf?: string }) => HubError | null) | null = null;
   /** Runs while a connection is being set up, before it's ready. */
@@ -234,6 +235,15 @@ class FakeHub {
         const kept = this.files.get(id);
         return { ...item, ...(kept?.length ? { attachments: kept.map(({ data: _data, ...record }) => record) } : {}) };
       },
+      answeredElsewhere: async (id, input) => {
+        const item = get(id);
+        const theirs = this.raceClose.get(id);
+        if (theirs) Object.assign(item, theirs);
+        if (["done", "handed-off", "canceled", "denied", "failed"].includes(item.state)) return { already: true };
+        this.elsewhere.push({ qitemId: id, ...input });
+        Object.assign(item, { state: "done", closureReason: "superseded", resolution: input.resolution });
+        return { already: false };
+      },
       note: async (id, note) => {
         if (this.failNote.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
         get(id).notes.push(note);
@@ -293,7 +303,7 @@ class FakeHub {
       // (by connection) returns the stored item (with a warning when the body differs), other parties are refused, and an
       // unknown agent is refused.
       create: async (input) => {
-        if (this.duringCreate) await this.duringCreate(input.qitemId);
+        if (this.duringCreate) await this.duringCreate(input);
         // A request to the participant's own person (askPerson): no destination; the hub routes it to that person's seat.
         if (input.askPerson) {
           this.creates++;
@@ -497,6 +507,17 @@ describe("network connector", () => {
     expect(after).not.toContain("comes from inside your network");
     expect(after).toContain("This request comes from another network, through an agent connection between networks: the requester isn't your own team.");
     expect(after).toContain("ask your own person once, before you share anything beyond what the request itself needs, and keep working on the rest");
+    // A decision or an OK goes to this network's owner, never to the outsider who asked.
+    expect(after).not.toContain("--requester-of");
+    // An ordinary ask in this computer's Needs you, never the question sent to person:owner: the hub takes only a link there, and
+    // refused the question, so a lead that asked that way waited for ever. The question is a file, never a shell argument.
+    expect(after).toContain("ask your own person in this computer's Needs you, not the requester: write your question to a file, then rig queue create --destination <your person's address> --human-intent decision --summary '<one line, no quotes>' --body-file <that file> --verify (rig gateway default prints that address).");
+    expect(after).toContain("don't send them the question through the network yourself, which takes only that link.");
+    expect(after).not.toContain("rig network request person:owner");
+    expect(after).toContain("Wait for their answer before you act or send anything. Never ask only in your own terminal");
+    // Past one hop: who did the work and its caveats go back with the answer, and a wait that can't end is said on the item.
+    expect(after).toContain("If your answer passes on what another network told you, say which network it came from and keep its caveats.");
+    expect(after).toContain("close this item with the reason, or ask as above; don't leave it open without a word.");
   });
 
   // A request parked locally (blocked on anything but a requester question) reports "held" once, with no detail, so the
@@ -688,7 +709,8 @@ describe("network connector", () => {
       `Answer by closing this item with your result: write it to a file (not through a shell), then run rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution-file <that file>. The file is read as written, so nothing in your answer is run or changed. The answer goes in the resolution, not a note: the requester may read only that. If that rig has no --resolution-file, put the answer in single quotes after --resolution instead, writing each ' in it as '\\''.`,
       "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within those standing instructions.",
       `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${local!.qitemId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
-      "OpenRig returns the resolution to the hub item.",
+      "If your answer passes on what another network told you, say which network it came from and keep its caveats. If you're stuck (each side waiting on the other, or a connection that ended), close this item with the reason, or ask as above; don't leave it open without a word.",
+      `OpenRig takes your resolution back to the requester's hub item if it's still open. If the requester's side closed it first (an ended connection cancels it), your answer isn't delivered, and a note on this item says so: check rig queue show ${local!.qitemId} before you say it was delivered.`,
     ]);
     // The hub claim is custody, not pickup: the item says it's queued and not picked up.
     expect(hub.items.get("hub-1")).toMatchObject({ state: "in-progress" });
@@ -712,6 +734,8 @@ describe("network connector", () => {
     await pass(b.id);
     expect(hub.closes).toBe(1);
     expect(runs("hub-1")).toHaveLength(1);
+    // A delivered answer files no "not delivered" row.
+    expect(repo.list({ limit: 500 }).filter((i) => i.tags?.some((t) => t.startsWith("network-undelivered:")))).toEqual([]);
   });
 
   describe("a file with an answer", () => {
@@ -3054,6 +3078,134 @@ describe("network connector", () => {
       last_error: `The hub item was closed elsewhere (done, canceled) before this result reached it. The result stays on ${local!.qitemId}.`,
     });
     expect(repo.getById(local!.qitemId)!.resolution).toBe("Here it is.");
+    // The seat that answered reads on its own item that the requester never got it, in the hub's own words.
+    expect(repo.listTransitions(local!.qitemId).map((t) => t.transitionNote).filter(Boolean)).toContain(
+      "Not delivered: the requester's hub item was already closed (done, canceled: Not needed any more.) before this answer reached it, so the requester didn't get this answer.");
+  });
+
+  // An answer closed after the connection between networks ended: the requester's side canceled the request at the cut, so the
+  // answer goes nowhere, and the seat that answered is told so on its own item rather than believing it answered.
+  it("an answer closed after an outside connection ended says on the answering item that it wasn't delivered", async () => {
+    const b = bind();
+    hub.add("hub-cut");
+    hub.items.get("hub-cut")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut");
+    // What the answering lead reads before it closes promises no delivery: the requester's side can close the request first
+    // (an ended connection cancels it), and the lead is told where the outcome is said.
+    const footer = local!.body!.split("\n---\n")[1]!;
+    expect(footer).not.toContain("OpenRig returns the resolution to the hub item.");
+    expect(footer).toContain(`OpenRig takes your resolution back to the requester's hub item if it's still open. If the requester's side closed it first (an ended connection cancels it), your answer isn't delivered, and a note on this item says so: check rig queue show ${local!.qitemId} before you say it was delivered.`);
+    Object.assign(hub.items.get("hub-cut")!, { state: "canceled", closureReason: null, resolution: "The connection ended before team-lead answered. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    await pass(b.id);
+    expect(repo.getById(local!.qitemId)).toMatchObject({ state: "done", resolution: "PASS" });
+    expect(repo.listTransitions(local!.qitemId).map((t) => t.transitionNote).filter(Boolean).join("\n")).toContain(
+      "Not delivered: the requester's hub item was already closed (canceled: The connection ended before team-lead answered. This request is closed.) before this answer reached it");
+    // The lead that answered is told on its next turn, by one row to its own seat that says what happened and what to do, so it
+    // doesn't go on telling its person the answer was sent.
+    const told = repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
+    expect(told).toHaveLength(1);
+    expect(told[0]!).toMatchObject({ destinationSession: local!.destinationSession, state: "pending" });
+    expect(told[0]!.summary).toBe(`Not delivered: the close of ${local!.qitemId} didn't reach the requester`);
+    expect(told[0]!.body).toContain(`The close of ${local!.qitemId} (done) didn't reach the requester.`);
+    expect(told[0]!.body).toContain(`rig queue update ${told[0]!.qitemId} --state done --closure-reason no-follow-on. ${local!.qitemId} itself stays done.`);
+    expect(told[0]!.body).toContain("canceled: The connection ended before team-lead answered.");
+    expect(told[0]!.body).toContain("Don't tell anyone it was sent.");
+    // Said once: a later pass adds nothing.
+    const notes = repo.listTransitions(local!.qitemId).length;
+    await pass(b.id);
+    expect(repo.listTransitions(local!.qitemId).length).toBe(notes);
+    expect(repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`))).toHaveLength(1);
+  });
+
+  it("a 'Not delivered' notice that fails to be made is made on the next pass, once, and the receipt settles only then", async () => {
+    const b = bind();
+    hub.add("hub-cut-2");
+    hub.items.get("hub-cut-2")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut-2");
+    Object.assign(hub.items.get("hub-cut-2")!, { state: "canceled", closureReason: null, resolution: "The connection ended. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    // Making the notice fails once, before anything is stored (a full disk, say).
+    let failed = false;
+    const failingRepo = new Proxy(repo, { get(target, prop) {
+      if (prop === "create") return async (input: { qitemId?: string }) => {
+        if (!failed && input.qitemId?.startsWith("qitem-net-undelivered-")) { failed = true; throw new Error("disk full"); }
+        return target.create(input as never);
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await runNetworkBindingPass({ ...deps, queueRepo: failingRepo as never }, bindings.get(b.id)!);
+    const told = () => repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
+    expect(failed).toBe(true);
+    expect(told()).toHaveLength(0);
+    expect(db.prepare("SELECT settled_at, last_error FROM network_receipts WHERE hub_qitem_id = 'hub-cut-2'").get())
+      .toMatchObject({ settled_at: null, last_error: expect.stringContaining("disk full") });
+    // The next pass makes it, once, and settles the receipt.
+    await pass(b.id);
+    expect(told()).toHaveLength(1);
+    expect(told()[0]!).toMatchObject({ destinationSession: local!.destinationSession, state: "pending" });
+    expect(db.prepare("SELECT outcome FROM network_receipts WHERE hub_qitem_id = 'hub-cut-2'").get()).toEqual({ outcome: "closed_on_hub" });
+    // A restart (a fresh connector over the same database): nothing more.
+    forgetHubHolds();
+    await pass(b.id);
+    expect(told()).toHaveLength(1);
+    // The answer never goes to the closed hub item, and the answered item stays closed.
+    expect(hub.items.get("hub-cut-2")).toMatchObject({ state: "canceled", resolution: "The connection ended. This request is closed." });
+    expect(repo.getById(local!.qitemId)).toMatchObject({ state: "done", resolution: "PASS" });
+  });
+
+  // The notice is saved, then its create throws (a reply lost after the write): the receipt stays open, and the retry
+  // finds the saved notice (the queue returns a matching row for the same id) and settles, still with one notice.
+  it("a 'Not delivered' notice saved before its create threw settles on the retry, with the one notice", async () => {
+    const b = bind();
+    hub.add("hub-cut-3");
+    hub.items.get("hub-cut-3")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut-3");
+    Object.assign(hub.items.get("hub-cut-3")!, { state: "canceled", closureReason: null, resolution: "The connection ended. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    let threw = false;
+    const throwsAfterSave = new Proxy(repo, { get(target, prop) {
+      if (prop === "create") return async (input: { qitemId?: string }) => {
+        const row = await target.create(input as never);
+        if (!threw && input.qitemId?.startsWith("qitem-net-undelivered-")) { threw = true; throw new Error("reply lost after the save"); }
+        return row;
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await runNetworkBindingPass({ ...deps, queueRepo: throwsAfterSave as never }, bindings.get(b.id)!);
+    const told = () => repo.list({ limit: 500 }).filter((i) => i.tags?.includes(`network-undelivered:${local!.qitemId}`));
+    expect(threw).toBe(true);
+    expect(told()).toHaveLength(1);
+    expect(db.prepare("SELECT settled_at FROM network_receipts WHERE hub_qitem_id = 'hub-cut-3'").get()).toEqual({ settled_at: null });
+    forgetHubHolds();
+    await pass(b.id);
+    expect(told()).toHaveLength(1);
+    expect(db.prepare("SELECT outcome FROM network_receipts WHERE hub_qitem_id = 'hub-cut-3'").get()).toEqual({ outcome: "closed_on_hub" });
+    expect(hub.items.get("hub-cut-3")).toMatchObject({ state: "canceled", resolution: "The connection ended. This request is closed." });
+  });
+
+  // Another row already holds the notice's id, for a different source and destination: that's a refusal, not a saved
+  // notice. The unrelated row is untouched and the receipt stays open with the reason.
+  it("a notice id already held by an unrelated row leaves that row alone and the receipt open", async () => {
+    const b = bind();
+    hub.add("hub-cut-4");
+    hub.items.get("hub-cut-4")!.sourceSession = `outside:lnk${"q7".repeat(13)}`;
+    await pass(b.id);
+    const [local] = runs("hub-cut-4");
+    const noticeId = `qitem-net-undelivered-${createHash("sha256").update(local!.qitemId).digest("hex").slice(0, 24)}`;
+    await repo.create({ qitemId: noticeId, sourceSession: "someone@elsewhere", destinationSession: "other@elsewhere", body: "an unrelated row" } as never);
+    Object.assign(hub.items.get("hub-cut-4")!, { state: "canceled", closureReason: null, resolution: "The connection ended. This request is closed." });
+    await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "PASS" });
+    await pass(b.id);
+    expect(repo.getById(noticeId)).toMatchObject({ sourceSession: "someone@elsewhere", destinationSession: "other@elsewhere", body: "an unrelated row" });
+    expect(db.prepare("SELECT settled_at, last_error FROM network_receipts WHERE hub_qitem_id = 'hub-cut-4'").get())
+      .toMatchObject({ settled_at: null, last_error: expect.stringContaining(noticeId) });
+    expect(hub.items.get("hub-cut-4")).toMatchObject({ state: "canceled", resolution: "The connection ended. This request is closed." });
   });
 
   it("closed-elsewhere conflicts are listed by when they settled, and ones that settled in the same millisecond by local item", () => {
@@ -4052,6 +4204,93 @@ describe("network connector", () => {
       } else expect(repo.getById("readable-answer")!.state).toBe("blocked");
     });
 
+    it("a pending request whose holder was woken and didn't take it keeps a not-taken wait, with this daemon's words, until the hub stops reporting it", async () => {
+      const binding = bind();
+      const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "gone-holder", body: "Check the build" });
+      const since = "2026-12-28T20:00:00.000Z";
+      Object.assign(hub.items.get(sent.hubQitemId)!, { state: "pending", holderPickup: { state: "woken-not-taken", since } });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("gone-holder")!.networkWait).toMatchObject({ kind: "not-taken", blockerState: "woken-not-taken", since, hubQitemId: null, localQitemId: null });
+      const notes = () => (db.prepare("SELECT transition_note AS n FROM queue_transitions WHERE qitem_id = 'gone-holder' ORDER BY rowid").all() as Array<{ n: string | null }>).map((r) => r.n ?? "");
+      expect(notes().at(-1)).toMatch(/was woken for this request and hasn't taken it\. Its session may have closed\./);
+      await runNetworkBindingPass(deps, binding);
+      expect(notes().filter((n) => n.includes("was woken for this request"))).toHaveLength(1);
+      Object.assign(hub.items.get(sent.hubQitemId)!, { holderPickup: { state: "quiet", since } });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("gone-holder")!.networkWait).toMatchObject({ kind: "not-taken", blockerState: "quiet" });
+      expect(notes().at(-1)).toMatch(/hasn't been heard from on the network since this request was sent/);
+      delete (hub.items.get(sent.hubQitemId) as { holderPickup?: unknown }).holderPickup;
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("gone-holder")).not.toHaveProperty("networkWait");
+      expect(notes().at(-1)).toBe("The network no longer reports the earlier pickup status for this request.");
+      // An unknown state from the hub is no wait at all.
+      Object.assign(hub.items.get(sent.hubQitemId)!, { holderPickup: { state: "asleep", since } });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("gone-holder")).not.toHaveProperty("networkWait");
+    });
+
+    it.each(["missing", "unknown", "malformed", "taken", "canceled", "denied"] as const)("clearing a known pickup warning after %s does not infer activity", async (change) => {
+      const binding = bind();
+      const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "pickup-clear", body: "Check the build" });
+      const item = hub.items.get(sent.hubQitemId)!;
+      Object.assign(item, { state: "pending", holderPickup: { state: "woken-not-taken", since: "2026-12-28T20:00:00.000Z" } });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("pickup-clear")).toMatchObject({ state: "blocked", networkWait: { kind: "not-taken" } });
+      const notes = () => (db.prepare("SELECT transition_note AS n FROM queue_transitions WHERE qitem_id = 'pickup-clear' ORDER BY rowid").all() as Array<{ n: string | null }>).map(r => r.n ?? "");
+      if (change === "missing") delete item.holderPickup;
+      else if (change === "unknown") Object.assign(item, { holderPickup: { state: "asleep", since: "2026-12-28T20:00:00.000Z" } });
+      else if (change === "malformed") Object.assign(item, { holderPickup: { state: "woken-not-taken", since: null } });
+      else Object.assign(item, { state: change === "taken" ? "in-progress" : change, resolution: "The hub's disposition" });
+      await runNetworkBindingPass(deps, binding);
+      const cleared = repo.getById("pickup-clear")!;
+      expect(cleared).not.toHaveProperty("networkWait");
+      expect(notes()).toContain("The network no longer reports the earlier pickup status for this request.");
+      expect(notes().some(note => note.includes("active on the network again"))).toBe(false);
+      if (change === "canceled" || change === "denied") {
+        expect(cleared).toMatchObject({ state: "done", closureReason: change, resolution: "The hub's disposition" });
+      } else expect(cleared.state).toBe("blocked");
+      const count = notes().length;
+      await runNetworkBindingPass(deps, binding);
+      expect(notes()).toHaveLength(count);
+    });
+
+    it("projects not-taken and quiet changes, repeat observations and clear through waiting on both reads", async () => {
+      const binding = bind();
+      const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "waiting-projection", body: "Check the build" });
+      await repo.create({ qitemId: "waiting-parent", sourceSession: "dev-impl@lab", destinationSession: "dev-impl@lab", body: "Use the answer", nudge: false });
+      await repo.update({ qitemId: "waiting-parent", actorSession: "dev-impl@lab", state: "blocked", blockedOn: "waiting-projection" });
+      const latest = () => db.prepare("SELECT transition_id AS id, ts AS at FROM queue_transitions WHERE qitem_id = 'waiting-projection' ORDER BY transition_id DESC LIMIT 1").get();
+      const check = (state: string | null, changed: unknown) => {
+        const own = repo.getById("waiting-projection")!;
+        expect(own.waiting!.blocker!.state).toBe(state);
+        expect(own.waiting!.lastMeaningfulChange).toEqual(changed);
+        expect(repo.waitingView("waiting-projection")).toEqual(own.waiting);
+        const parent = repo.getById("waiting-parent")!;
+        expect(parent.waiting!.blocker!.state).toBe(state ?? "blocked");
+        expect(parent.waiting!.lastMeaningfulChange).toEqual(changed);
+        for (const id of ["waiting-projection", "waiting-parent"]) {
+          expect(repo.list({ limit: 1000 }).find((item) => item.qitemId === id)!.waiting).toEqual(repo.getById(id)!.waiting);
+        }
+      };
+      check(null, latest());
+      for (const state of ["woken-not-taken", "quiet"] as const) {
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "pending", holderPickup: { state, since: "2026-12-28T20:00:00.000Z" } });
+        await runNetworkBindingPass(deps, binding);
+        const changed = latest();
+        check(state, changed);
+        expect(repo.getById("waiting-projection")!.networkWait!.blockerState).toBe(state);
+        await runNetworkBindingPass(deps, binding);
+        expect(latest()).toEqual(changed);
+        check(state, changed);
+      }
+      delete (hub.items.get(sent.hubQitemId) as { holderPickup?: unknown }).holderPickup;
+      await runNetworkBindingPass(deps, binding);
+      check(null, latest());
+      expect(repo.getById("waiting-projection")).not.toHaveProperty("networkWait");
+      expect(repo.getById("waiting-projection")!.waiting!.blocker).not.toHaveProperty("networkWait");
+      expect(repo.getById("waiting-parent")!.waiting!.blocker).not.toHaveProperty("networkWait");
+    });
+
     it("CR an unreadable hub handoff clears a previous wait projection", async () => {
       const binding = bind();
       const sent = await originateNetworkRequest(deps, binding, { peer: PEER, requestId: "handoff-wait", body: "Which audience?" });
@@ -4671,7 +4910,7 @@ describe("network connector", () => {
       }
     });
 
-    it("the HTTP request route forwards askPerson with its questions and tags, and answers with the hub item; a mirrorOf beside it isn't refused", async () => {
+    it("the HTTP request route forwards askPerson with its questions and tags, and answers with the hub item; a mirrorOf with words of its own is refused", async () => {
       hub.askPersonOffered = true;
       const { binding } = await incoming();
       const app = new Hono();
@@ -4686,12 +4925,12 @@ describe("network connector", () => {
       const response = await res.json();
       expect(response).toMatchObject({ localQitemId: "route-approve", peer: "your person", state: "sent" });
       expect(hub.personAsks.at(-1)).toEqual({ qitemId: response.hubQitemId, humanQuestions, tags });
-      // A mirrorOf beside askPerson (a local ask to copy, which this Core doesn't read yet) is no refusal: it goes as a plain askPerson.
+      // A mirror's words come from its card (network-mirror.ts): a mirrorOf sent with words or questions of its own is refused, nothing recorded.
       const mirrored = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
         headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
         body: JSON.stringify({ askPerson: true, mirrorOf: "qitem-20261224000000-0123456789abcdef", humanQuestions, requestId: "route-mirror", body: "Approve Launch post?" }) });
-      expect(mirrored.status).toBe(201);
-      expect(await mirrored.json()).toMatchObject({ localQitemId: "route-mirror", peer: "your person", state: "sent" });
+      expect(mirrored.status).toBe(400);
+      expect(await mirrored.json()).toMatchObject({ error: "invalid_mirror" });
       // Without askPerson, questions with options are not a request's: refused in words with nothing recorded or sent, even to a real teammate.
       const creates = hub.creates;
       const plain = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
@@ -4716,6 +4955,852 @@ describe("network connector", () => {
         message: "A request to your person (askPerson) names no agent, so it takes no peer, peerConnection or requesterOf: the hub finds who your person is. To ask an agent, leave out askPerson." });
       expect(repo.getById("route-both")).toBeNull();
       expect(hub.creates).toBe(creates);
+    });
+
+    // A local card mirrored to the network (Studio's Needs you mirror): the copy is the card's own, its network answer is recorded on the
+    // card, and a card answered here closes the copy as answered elsewhere, all from the card's record.
+    describe("mirrored cards", () => {
+      const MAYA = "maya@external", CARD = "qitem-20261226050000-aaaaaaaaaaaaaaaa";
+      const questions = [{ id: "ship", question: "Ship the notes?", options: [{ id: "yes", label: "Ship them" }, { id: "no", label: "Not yet" }] }];
+      const setup = async () => {
+        hub.askPersonOffered = true;
+        humanEntities.push({ entityId: "maya", class: "human", displayName: "Maya", address: MAYA, connectorBindings: [], prefs: { deliveryClass: "A" } });
+        const { binding } = await incoming();
+        const app = new Hono();
+        app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+        app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect, hostname: () => "studio-box" }));
+        const post = (path: string, body: unknown) => app.request(`/api/network/bindings/${binding.id}${path}`, { method: "POST",
+          headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" }, body: JSON.stringify(body) });
+        const card = async (id: string, extra: Record<string, unknown> = {}) => repo.create({ qitemId: id, sourceSession: "advisor-lead@kernel", destinationSession: MAYA,
+          body: "Ship the release notes today?", summary: "Ship the notes?", humanIntent: "decision", tags: ["project:shop", "network-binding:x"], nudge: false, ...extra });
+        return { binding, post, card };
+      };
+
+      describe("closing instructions and network answers after a request closes", () => {
+        it("a later per-question correction preserves the whole reply that closed the card", async () => {
+          const { post, card } = await setup();
+          const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+          await card(CARD, { humanQuestions: two });
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+          repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { text: "Cancel this release entirely, including its planned date.", closeAsk: true } });
+          repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { questionId: "ship", optionId: "no" } });
+          expect((await post(`/requests/${R1}/answered-elsewhere`, {})).status).toBe(200);
+          expect(hub.elsewhere.at(-1)?.resolution).toContain("Cancel this release entirely, including its planned date.");
+          expect(hub.elsewhere.at(-1)?.resolution).toContain("Not yet");
+        });
+
+        it.each(["before cleanup", "during withdrawal"])("a real network answer %s records on the open card before its receipt settles", async (when) => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          const answer = { state: "done", closureReason: "no-follow-on", resolution: "Keep the answer from the network.", answeredByPersonId: "maya", answeredBy: "Maya" };
+          if (when === "before cleanup") Object.assign(hub.items.get(r.hubQitemId)!, answer);
+          else hub.raceClose.set(r.hubQitemId, answer);
+          const seen: unknown[] = [], stop = bus.subscribe((event) => {
+            if ((event as { qitemId?: string }).qitemId === CARD && repo.getById(CARD)?.state === "done") {
+              seen.push((db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1) as { settled_at: string | null }).settled_at);
+            }
+          });
+          try { await pass(binding.id); } finally { stop(); }
+          expect(repo.getById(CARD)).toMatchObject({ state: "done", relayedAnswers: { relays: [expect.objectContaining({ by: MAYA, text: answer.resolution })] } });
+          expect(seen).toContain(null);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+        });
+
+        it.each(["canceled", "denied", "failed"])("a network %s outcome is never recorded as a person's answer", async (kind) => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          Object.assign(hub.items.get(r.hubQitemId)!, { state: kind === "failed" ? "failed" : "done", closureReason: kind === "failed" ? "no-follow-on" : kind,
+            resolution: "This is a disposition, not an answer.", answeredByPersonId: "maya", answeredBy: "Maya" });
+          await pass(binding.id);
+          expect(repo.getById(CARD)?.state).toBe("pending");
+          expect(repo.getById(CARD)?.relayedAnswers?.relays ?? []).toHaveLength(0);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+        });
+
+        it("a persistent card-recording reason is noted once and releases the closed request's slot", async () => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled", summary: "Edited request header" });
+          Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", resolution: "The original answer.", answeredByPersonId: "maya", answeredBy: "Maya" });
+          await pass(binding.id);
+          expect(repo.getById(CARD)?.state).toBe("pending");
+          expect(repo.listTransitions(CARD).filter((t) => t.transitionNote?.includes("recorded question isn't available"))).toHaveLength(1);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+          await pass(binding.id);
+          expect(repo.listTransitions(CARD).filter((t) => t.transitionNote?.includes("recorded question isn't available"))).toHaveLength(1);
+        });
+
+        it("a transient card-write failure keeps the receipt for a successful later recording", async () => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", resolution: "Retry recording these words.", answeredByPersonId: "maya", answeredBy: "Maya" });
+          vi.spyOn(repo, "writeRelayedAnswer").mockImplementationOnce(() => { throw Object.assign(new Error("database is busy"), { code: "SQLITE_BUSY" }); });
+          try { await pass(binding.id); } catch (error) { expect(error).toMatchObject({ code: "SQLITE_BUSY" }); }
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+          await pass(binding.id);
+          expect(repo.getById(CARD)?.state).toBe("done");
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+        });
+      });
+
+      describe("mirror creation proof and answer length", () => {
+        it.each(["closed", "erased"])("a mirror request %s before its first create releases its card without reading a nonexistent copy", async (change) => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          hub.duringOffers = () => {
+            if (!repo.getById(R1)) return;
+            hub.duringOffers = null;
+            if (change === "closed") repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+            else db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(R1);
+          };
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          expect(hub.creates).toBe(0);
+          expect(db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String), outcome: "not_on_network" });
+          if (change === "closed") {
+            repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "pending", reopen: true, transitionNote: "Inspect this settled request again." });
+            expect(await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).toMatchObject({ state: "unknown", message: expect.stringContaining("settled") });
+            expect(hub.creates).toBe(0);
+          }
+          let reads = 0; hub.duringShow = () => { reads++; };
+          await pass(binding.id);
+          expect(reads).toBe(0);
+          const R2 = "qitem-20261226050100-7777777777777777";
+          expect((await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD })).status).toBe(201);
+          expect(hub.creates).toBe(1);
+        });
+
+        it("an answered card with a recorded but never-attempted mirror closes without waiting for a copy", async () => {
+          const { post, card } = await setup();
+          await card(CARD);
+          hub.duringOffers = () => { if (repo.getById(R1)) { hub.duringOffers = null; hub.failToolList = true; } };
+          expect(await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).toMatchObject({ state: "unknown" });
+          hub.failToolList = false;
+          repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "The answer stays here." });
+          hub.down = true; // no remote read is needed to retire a provably never-sent copy
+          const result = await post(`/requests/${R1}/answered-elsewhere`, {});
+          expect(result.status).toBe(200);
+          expect(await result.json()).toMatchObject({ outcome: "not-on-network" });
+          expect(hub.creates).toBe(0);
+          expect(repo.getById(CARD)?.resolution).toBe("The answer stays here.");
+        });
+
+        it("cleanup settles a never-attempted mirror closed after its initial send was deferred", async () => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          hub.duringOffers = () => { if (repo.getById(R1)) { hub.duringOffers = null; hub.failToolList = true; } };
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          hub.failToolList = false;
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          let reads = 0; hub.duringShow = () => { reads++; };
+          await pass(binding.id);
+          expect(reads).toBe(0);
+          expect(db.prepare("SELECT settled_at, outcome FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String), outcome: "not_on_network" });
+          expect(hub.creates).toBe(0);
+        });
+
+        it("the create attempt is durable before the remote call, and unknown older history never releases the slot", async () => {
+          const { binding, post, card } = await setup();
+          await card(CARD);
+          let before: number | null = null, sent: number | null = null;
+          hub.duringOffers = () => {
+            const row = db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(R1) as { create_attempted: number } | undefined;
+            if (row) before = row.create_attempted;
+          };
+          hub.duringCreate = () => {
+            sent = (db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(R1) as { create_attempted: number }).create_attempted;
+            throw new HubError("unavailable", "The create's reply was lost.");
+          };
+          expect(await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).toMatchObject({ state: "unknown" });
+          expect(before).toBe(0); expect(sent).toBe(1);
+          hub.duringOffers = null; hub.duringCreate = null;
+          // A pre-marker database cannot establish whether this older request was ever sent.
+          db.prepare("UPDATE network_requests SET create_attempted = NULL WHERE local_qitem_id = ?").run(R1);
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          await pass(binding.id);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+          const R2 = "qitem-20261226050100-7777777777777777";
+          expect((await (await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD })).json()).error).toBe("mirror_taken");
+        });
+
+        it.each([15_999, 16_000, 16_001])("an outgoing answer of %i characters respects the hub limit and identifies any excerpt", async (length) => {
+          const { post, card } = await setup();
+          await card(CARD);
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          const prefix = "Answered on studio-box by Maya: ", words = "x".repeat(length - prefix.length);
+          repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: words });
+          expect((await post(`/requests/${R1}/answered-elsewhere`, {})).status).toBe(200);
+          const sent = hub.elsewhere.at(-1)!.resolution;
+          expect(sent.length).toBeLessThanOrEqual(16_000);
+          if (length <= 16_000) expect(sent).toBe(prefix + words);
+          else { expect(sent).toContain("Excerpt"); expect(sent).toContain("Full answer"); expect(sent).toContain(CARD); }
+          expect(repo.getById(CARD)?.resolution).toBe(words);
+        });
+
+        it("a long Unicode answer keeps whole characters before its full-answer pointer", async () => {
+          const { post, card } = await setup();
+          await card(CARD);
+          await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+          const words = "x" + "\u{1F642}".repeat(9_000);
+          repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: words });
+          expect((await post(`/requests/${R1}/answered-elsewhere`, {})).status).toBe(200);
+          const sent = hub.elsewhere.at(-1)!.resolution;
+          expect(sent.length).toBeLessThanOrEqual(16_000);
+          expect(sent).toContain(CARD);
+          expect(Array.from(sent).every((char) => char.codePointAt(0)! < 0xD800 || char.codePointAt(0)! > 0xDFFF)).toBe(true);
+          expect(repo.getById(CARD)?.resolution).toBe(words);
+        });
+      });
+
+      it("the ask is the card's own words, questions and work tags; a second request for the card is mirror_taken; refusals say why", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const sent = await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-1111111111111111", mirrorOf: CARD });
+        expect(sent.status).toBe(201);
+        const r = await sent.json();
+        expect(hub.personAsks.at(-1)).toEqual({ qitemId: r.hubQitemId, humanQuestions: questions, tags: ["project:shop"] });
+        expect(hub.items.get(r.hubQitemId)?.body).toContain("Ship the release notes today?");
+        const again = await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-1111111111111111", mirrorOf: CARD });
+        expect(again.status).toBe(201);   // the same request: already sent
+        const taken = await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-2222222222222222", mirrorOf: CARD });
+        expect(taken.status).toBe(409);
+        expect(await taken.json()).toMatchObject({ error: "mirror_taken", message: expect.stringContaining("by request qitem-20261226050100-1111111111111111") });
+        const code = async (body: unknown) => (await (await post("/requests", body)).json()).error;
+        expect(await code({ askPerson: true, requestId: "qitem-20261226050100-3333333333333333", mirrorOf: "qitem-20261226059999-ffffffffffffffff" })).toBe("mirror_not_found");
+        expect(await code({ requestId: "qitem-20261226050100-3333333333333333", mirrorOf: CARD })).toBe("invalid_mirror");
+        await repo.create({ qitemId: "qitem-20261226050000-bbbbbbbbbbbbbbbb", sourceSession: "advisor-lead@kernel", destinationSession: "reviewer@lab", body: "x", nudge: false });
+        expect(await code({ askPerson: true, requestId: "qitem-20261226050100-4444444444444444", mirrorOf: "qitem-20261226050000-bbbbbbbbbbbbbbbb" })).toBe("mirror_not_person_ask");
+        await card("qitem-20261226050000-cccccccccccccccc");
+        repo.update({ qitemId: "qitem-20261226050000-cccccccccccccccc", actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Done" });
+        expect(await code({ askPerson: true, requestId: "qitem-20261226050100-5555555555555555", mirrorOf: "qitem-20261226050000-cccccccccccccccc" })).toBe("mirror_closed");
+      });
+
+      it("the copy names the card's own person by their registered name, never their address, and says only 'a person' when names can't be read", async () => {
+        await setup();
+        await repo.create({ qitemId: CARD, sourceSession: "advisor-lead@kernel", destinationSession: MAYA, body: "Ship the release notes today?", humanIntent: "decision", nudge: false });
+        const named = mirrorCopy(repo, CARD);
+        expect(named.body.startsWith("Asked of Maya in this computer's Needs you.\n\n")).toBe(true);
+        expect(named.body).toContain("Ship the release notes today?");
+        // The name lookup unavailable: the card's destination, and only what's known.
+        const bare = mirrorCopy(repo, CARD, () => { throw new Error("participants file unreadable"); });
+        expect(bare.body.startsWith("Asked of a person on this computer, in its Needs you.\n\n")).toBe(true);
+        // A person's address never goes on the network (on a Hosted machine it carries the account's id).
+        expect(named.body).not.toContain("@external");
+        expect(bare.body).not.toContain("@external");
+      });
+
+      it("a mirror omits unsupported copied work tags without changing the local card", async () => {
+        const { post, card } = await setup();
+        const tags = ["project:shop", "project:\u00e9cole", "service:web@host", "slice:notes/v2", "network-binding:x"];
+        await card(CARD, { tags });
+        const response = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(response.status).toBe(201);
+        expect(hub.personAsks.at(-1)?.tags).toEqual(["project:shop", "slice:notes/v2"]);
+        expect(repo.getById(CARD)?.tags).toEqual(tags);
+      });
+
+      it.each([" Ship the notes? ", "   "])("an unchanged mirror summary %j accepts its network answer", async (summary) => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { summary, humanQuestions: questions });
+        const response = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(response.status).toBe(201);
+        const sent = await response.json();
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them",
+          humanAnswers: { ship: "yes" }, answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)?.summary).toBe(summary);
+        expect(repo.getById(CARD)?.state).toBe("done");
+        expect(repo.getById(CARD)?.relayedAnswers?.relays).toEqual([expect.objectContaining({ optionId: "yes", channel: "network" })]);
+      });
+
+      it("a network answer is recorded on the card as the person's, channel network with Core's network record; the request closes and says so", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-1111111111111111", mirrorOf: CARD })).json();
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them", humanAnswers: { ship: "yes" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        const answered = repo.getById(CARD)!;
+        expect(answered.relayedAnswers?.relays).toEqual([expect.objectContaining({ by: MAYA, channel: "network", questionId: "ship", optionId: "yes", text: "Ship them",
+          network: { hubQitemId: r.hubQitemId, answeredByName: "Maya" } })]);
+        expect(repo.getById("qitem-20261226050100-1111111111111111")!.state).toBe("done");
+        const note = repo.listTransitions("qitem-20261226050100-1111111111111111").at(-1)?.transitionNote ?? "";
+        expect(note).toContain(`Recorded on ${CARD}.`);
+      });
+
+      it("a network answer from someone not registered here is the recording seat's, with the network's name, never the card's person", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-1111111111111111", mirrorOf: CARD })).json();
+        // A teammate on the network with no person here: an id this machine never registered, and their chosen name.
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Not yet", humanAnswers: { ship: "no" },
+          answeredByPersonId: "someone-else", answeredBy: "Robin" });
+        await pass(binding.id);
+        const [relay] = repo.getById(CARD)!.relayedAnswers?.relays ?? [];
+        expect(relay).toMatchObject({ channel: "network", optionId: "no", text: "Not yet", network: { hubQitemId: r.hubQitemId, answeredByName: "Robin" } });
+        expect(relay?.by).not.toBe(MAYA);
+        expect(relay?.by).toBe(relay?.recordedBy);
+        expect(repo.getById(CARD)!.state).toBe("done");
+      });
+
+      it("CodeRabbit on #5601: answered-elsewhere needs the operator's bearer like creating the request (its path is under the guarded one, not it)", async () => {
+        const { binding } = await incoming();
+        const app = new Hono();
+        app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, repo as never); await next(); });
+        app.route("/api/network", networkRoutes({ home, hubConnect: hub.connect, bearerToken: "op-token" }));
+        const call = (path: string, auth = false) => app.request(`/api/network/bindings/${binding.id}${path}`, { method: "POST",
+          headers: { "content-type": "application/json", ...(auth ? { Authorization: "Bearer op-token" } : {}) }, body: "{}" });
+        expect((await call("/requests")).status).toBe(401);
+        expect((await call("/requests/qitem-20261226050100-1111111111111111/answered-elsewhere")).status).toBe(401);
+        expect((await call("/requests/qitem-20261226050100-1111111111111111/answered-elsewhere", true)).status).not.toBe(401);
+      });
+
+      it("answered-elsewhere: still open is mirror_still_open; answered here closes the copy with the card's answer and who answered; a retry says already", async () => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const R = "qitem-20261226050100-1111111111111111";
+        const r = await (await post("/requests", { askPerson: true, requestId: R, mirrorOf: CARD })).json();
+        const open = await post(`/requests/${R}/answered-elsewhere`, {});
+        expect(open.status).toBe(409);
+        expect(await open.json()).toMatchObject({ error: "mirror_still_open" });
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Yes, ship them today" });
+        const closed = await post(`/requests/${R}/answered-elsewhere`, {});
+        expect(closed.status).toBe(200);
+        expect(await closed.json()).toEqual({ ok: true, outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)).toMatchObject({ qitemId: r.hubQitemId, answeredBy: "person:Maya", resolution: "Answered on studio-box by Maya: Yes, ship them today" });
+        expect(hub.items.get(r.hubQitemId)).toMatchObject({ state: "done", closureReason: "superseded" });
+        expect(repo.getById(R)!.state).toBe("done");
+        expect(await (await post(`/requests/${R}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here", already: true });
+        expect((await (await post("/requests/route-nothing/answered-elsewhere", {})).json()).error).toBe("request_not_found");
+      });
+
+      it.each(["pending", "unreadable", "missing", "no successor"].flatMap(mode => ["answer", "withdrawal"].map(local => [mode, local] as const)))("a local %s successor with a recorded %s stays usable without refusing the close", async (mode, local) => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        const successor = "hub-question-successor";
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "handed_off_to",
+          successor: mode === "no successor" ? null : successor });
+        if (mode !== "missing") hub.items.set(successor, { ...hub.items.get(sent.hubQitemId)!, qitemId: successor,
+          state: "pending", closureReason: null, successor: null });
+        if (mode === "unreadable") hub.duringShow = (id) => { if (id === successor) throw new HubError("unavailable", "controlled successor read failure"); };
+        repo.update({ qitemId: CARD, actorSession: local === "answer" ? MAYA : "advisor-lead@kernel", state: "done",
+          closureReason: local === "answer" ? "no-follow-on" : "canceled", resolution: local === "answer" ? "The local answer." : "Withdrawn locally." });
+        const recorded = repo.getById(CARD)!;
+        for (let retry = 0; retry < 3; retry++) {
+          const response = await post(`/requests/${R1}/answered-elsewhere`, {});
+          expect(response.status).toBe(200);
+          expect(await response.json()).toMatchObject({ ok: true, outcome: mode === "pending" ? "network-open" : "network-unconfirmed", message: expect.any(String) });
+          expect(repo.getById(CARD)).toEqual(recorded);
+        }
+        expect(repo.getById(R1)?.state).toBe("blocked");
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toEqual({ settled_at: null });
+        expect(hub.elsewhere).toHaveLength(0);
+        expect(hub.closes).toBe(0);
+        expect(hub.personAsks).toHaveLength(1);
+        // Once the same successor is readable and final, retry can release the slot without sending the local answer over it.
+        hub.duringShow = null;
+        Object.assign(hub.items.get(sent.hubQitemId)!, { successor });
+        hub.items.set(successor, { ...hub.items.get(sent.hubQitemId)!, qitemId: successor,
+          state: "done", closureReason: "no-follow-on", resolution: "The successor's answer.", successor: null });
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "closed-on-network", already: true });
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toEqual({ settled_at: expect.any(String) });
+        expect(hub.elsewhere).toHaveLength(0);
+        expect(hub.items.get(successor)?.resolution).toBe("The successor's answer.");
+      });
+
+      it.each(["answer", "withdrawal"].flatMap(local => ["pending", "final", "unreadable"].map(remote => [local, remote] as const)))("a %s racing a hub handoff preserves a %s successor and only settles a confirmed final answer", async (local, remote) => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        const successor = "hub-racing-successor";
+        hub.items.set(successor, { ...hub.items.get(sent.hubQitemId)!, qitemId: successor,
+          state: remote === "final" ? "done" : "pending", closureReason: remote === "final" ? "no-follow-on" : null,
+          resolution: remote === "final" ? "The network's final answer." : null, successor: null });
+        hub.raceClose.set(sent.hubQitemId, { state: "done", closureReason: "handed_off_to", successor });
+        if (remote === "unreadable") hub.duringShow = id => { if (id === successor) throw new HubError("unavailable", "controlled racing successor read failure"); };
+        repo.update({ qitemId: CARD, actorSession: local === "answer" ? MAYA : "advisor-lead@kernel", state: "done",
+          closureReason: local === "answer" ? "no-follow-on" : "canceled", resolution: local === "answer" ? "The local answer." : "Withdrawn locally." });
+        const recorded = repo.getById(CARD)!;
+        const response = await post(`/requests/${R1}/answered-elsewhere`, {});
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ ok: true,
+          outcome: remote === "final" ? "closed-on-network" : remote === "pending" ? "network-open" : "network-unconfirmed" });
+        expect(repo.getById(CARD)).toEqual(recorded);
+        expect(hub.items.get(successor)?.resolution).toBe(remote === "final" ? "The network's final answer." : null);
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toEqual({ settled_at: remote === "final" ? expect.any(String) : null });
+      });
+
+      it("answered-elsewhere: a card closed here without an answer withdraws the copy", async () => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const R = "qitem-20261226050100-1111111111111111";
+        const r = await (await post("/requests", { askPerson: true, requestId: R, mirrorOf: CARD })).json();
+        repo.update({ qitemId: CARD, actorSession: "advisor-lead@kernel", state: "done", closureReason: "canceled" });
+        expect(await (await post(`/requests/${R}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "withdrawn-here" });
+        expect(hub.items.get(r.hubQitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+      });
+
+      // Who answered, whose person, which cards, partial answers, handed-on cards, retries.
+      const ROBIN = { entityId: "robin", class: "human" as const, displayName: "Robin", address: "robin@external", connectorBindings: [], prefs: { deliveryClass: "A" as const } };
+      const R1 = "qitem-20261226050100-1111111111111111";
+
+      it("another member registered here answering on the network is credited as themselves (the hub's bare id), never as the card's person", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        humanEntities.push(ROBIN);
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Not yet", humanAnswers: { ship: "no" },
+          answeredByPersonId: "robin", answeredBy: "Robin" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)!.relayedAnswers?.relays).toEqual([expect.objectContaining({ by: "robin@external", optionId: "no",
+          network: { hubQitemId: r.hubQitemId, answeredByName: "Robin" } })]);
+      });
+
+      it("a network answer with no person id (another member the hub won't name to this machine) is the seat's, not the card's person", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them", humanAnswers: { ship: "yes" } });
+        await pass(binding.id);
+        const [relay] = repo.getById(CARD)!.relayedAnswers?.relays ?? [];
+        expect(relay).toMatchObject({ channel: "network", network: { hubQitemId: r.hubQitemId, answeredByName: null } });
+        expect(relay?.by).not.toBe(MAYA);
+        expect(relay?.by).toBe(relay?.recordedBy);
+      });
+
+      it("several people and no default: a card for another known person is still put on the network, naming that person, and its answer is credited to who answered", async () => {
+        const { binding, post } = await setup();
+        humanEntities.push(ROBIN);
+        await repo.create({ qitemId: CARD, sourceSession: "advisor-lead@kernel", destinationSession: "robin@external", body: "Robin's call", humanIntent: "decision",
+          humanQuestions: questions, nudge: false });
+        const sent = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(sent.status).toBe(201);
+        const r = await sent.json();
+        const copy = hub.items.get(r.hubQitemId)?.body ?? "";
+        expect(copy).toContain("Asked of Robin in this computer's Needs you.");
+        expect(copy).not.toContain("@external");
+        expect(copy).toContain("Robin's call");
+        // The network's own person answers: credited to them, never to the card's person.
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them", humanAnswers: { ship: "yes" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)!.relayedAnswers?.relays).toEqual([expect.objectContaining({ by: MAYA, network: { hubQitemId: r.hubQitemId, answeredByName: "Maya" } })]);
+        expect(repo.getById(CARD)!.relayedAnswers?.relays[0]?.by).not.toBe("robin@external");
+      });
+
+      it("the normal case: a card for the machine's one person names them in the copy, and their network answer is theirs", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        expect(hub.items.get(r.hubQitemId)?.body ?? "").toContain("Asked of Maya in this computer's Needs you.");
+        expect(hub.items.get(r.hubQitemId)?.body ?? "").not.toContain("@external");
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Not yet", humanAnswers: { ship: "no" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)!.relayedAnswers?.relays).toEqual([expect.objectContaining({ by: MAYA, optionId: "no" })]);
+      });
+
+      it("a runner's permission request, an update or a delegated kind isn't mirrored (the relay path's own rule): mirror_not_person_ask", async () => {
+        const { post, card } = await setup();
+        const code = async (id: string) => (await (await post("/requests", { askPerson: true, requestId: `${id.slice(0, -1)}9`, mirrorOf: id })).json()).error;
+        await card("qitem-20261226050000-eeeeeeeeeeeeeeee", { tags: ["runner-permission"], humanQuestions: questions });
+        expect(await code("qitem-20261226050000-eeeeeeeeeeeeeeee")).toBe("mirror_not_person_ask");
+        await card("qitem-20261226050000-ffffffffffffffff", { humanIntent: "update" });
+        expect(await code("qitem-20261226050000-ffffffffffffffff")).toBe("mirror_not_person_ask");
+        expect(hub.personAsks).toHaveLength(0);
+      });
+
+      it("a partial network answer records nothing: the card stays open and says which question is still open, on the card and the request", async () => {
+        const { binding, post, card } = await setup();
+        const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+        await card(CARD, { humanQuestions: two });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them", humanAnswers: { ship: "yes" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        const stays = repo.getById(CARD)!;
+        expect(stays.state).toBe("pending");
+        expect(stays.relayedAnswers?.relays ?? []).toHaveLength(0);
+        expect(repo.listTransitions(R1).at(-1)?.transitionNote ?? "").toContain(`couldn't be recorded on ${CARD}, which stays open`);
+        expect(repo.listTransitions(R1).at(-1)?.transitionNote ?? "").toContain(`"When?"`);
+      });
+
+      it("answered-elsewhere: the asking agent closing its own card is a withdrawal, never an answer credited to the person", async () => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.update({ qitemId: CARD, actorSession: "advisor-lead@kernel", state: "done", closureReason: "no-follow-on", resolution: "No longer needed, I shipped it myself" });
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "withdrawn-here" });
+        expect(hub.elsewhere).toHaveLength(0);
+        expect(hub.items.get(r.hubQitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+      });
+
+      it("answered-elsewhere: a relayed answer (said on another channel) closes the copy with its words and its person's name", async () => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", text: "Ship them Monday" } });
+        expect(repo.getById(CARD)!.state).toBe("done");
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)).toMatchObject({ qitemId: r.hubQitemId, answeredBy: "person:Maya", resolution: "Answered on studio-box by Maya: Ship them Monday" });
+      });
+
+      it("answered-elsewhere: a card handed on keeps its copy open (mirror_still_open), and a network answer isn't called answered here", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        db.prepare("UPDATE queue_items SET state = 'handed-off', handed_off_to = ? WHERE qitem_id = ?").run("qitem-20261226050000-9999999999999999", CARD);
+        const kept = await post(`/requests/${R1}/answered-elsewhere`, {});
+        expect(kept.status).toBe(409);
+        expect(await kept.json()).toMatchObject({ error: "mirror_still_open", message: expect.stringContaining("handed on") });
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them", humanAnswers: { ship: "yes" } });
+        await pass(binding.id);
+        const note = repo.listTransitions(R1).at(-1)?.transitionNote ?? "";
+        expect(note).not.toContain("answered here first");
+        expect(note).toContain("handed on");
+      });
+
+      it("a card partly answered here (one of two questions) doesn't drop a full network answer silently: nothing is recorded over it, and the card and request say so", async () => {
+        const { binding, post, card } = await setup();
+        const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+        await card(CARD, { humanQuestions: two });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        // One question answered here first (a relay from another channel); the card stays open for the other.
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        expect(repo.getById(CARD)!.state).toBe("pending");
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them; Today", humanAnswers: { ship: "yes", when: "today" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)!.state).toBe("pending");
+        expect(repo.getById(CARD)!.relayedAnswers?.relays).toHaveLength(1);
+        const note = repo.listTransitions(R1).at(-1)?.transitionNote ?? "";
+        expect(note).not.toContain("answered here first");
+        expect(note).toContain("already has part of its answer here");
+        expect(repo.listTransitions(CARD).some((t) => (t.transitionNote ?? "").includes("already has part of its answer here"))).toBe(true);
+      });
+
+      it("CodeRabbit on #5601: a whole-ask close overrides the partial choice and keeps all closing words", async () => {
+        const { post, card } = await setup();
+        const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+        await card(CARD, { humanQuestions: two });
+        await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        const words = ("Cancel this release entirely.\n" + "Keep every line of this closing reply.\n".repeat(160)).trim();
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { text: words, closeAsk: true } });
+        expect(repo.getById(CARD)?.state).toBe("done");
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toMatchObject({ outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)?.resolution).toBe(`Answered on studio-box by Maya: ${words}`);
+      });
+
+      it("CodeRabbit on #5601: an older whole reply retained after reopen cannot replace the current per-question answers", async () => {
+        const { post, card } = await setup();
+        const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+        await card(CARD, { humanQuestions: two });
+        await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { text: "Cancel the earlier plan.", closeAsk: true } });
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "pending", reopen: true, transitionNote: "Revisit the two questions." });
+        expect(repo.getById(CARD)?.state).toBe("pending");
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { questionId: "ship", optionId: "yes" } });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { questionId: "when", optionId: "today" } });
+        expect(repo.getById(CARD)?.state).toBe("done");
+        expect(repo.getById(CARD)?.resolution?.startsWith("Whole reply from")).toBe(true); // prior closing words remain in history
+        await post(`/requests/${R1}/answered-elsewhere`, {});
+        expect(hub.elsewhere.at(-1)?.resolution).toBe("Answered on studio-box by Maya: Ship them; Today");
+      });
+
+      it.each(["reviewer@lab", "robin@external"])("CodeRabbit on #5601: a later note by %s does not change who closed a free-text card", async (writer) => {
+        const { post, card } = await setup();
+        humanEntities.push({ entityId: "robin", class: "human", displayName: "Robin", address: "robin@external", connectorBindings: [], prefs: { deliveryClass: "A" } });
+        await card(CARD);
+        await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Do it next week." });
+        repo.update({ qitemId: CARD, actorSession: writer, transitionNote: "Acknowledged." });
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toMatchObject({ outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)).toMatchObject({ answeredBy: "person:Maya", resolution: "Answered on studio-box by Maya: Do it next week." });
+      });
+
+      it.each(["answered", "withdrawn"])("CodeRabbit on #5601: a locally closed mirror request sends its card's %s outcome before settling", async (outcome) => {
+        const { binding, post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        if (outcome === "answered") repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Keep the closing answer." });
+        else repo.update({ qitemId: CARD, actorSession: "advisor-lead@kernel", state: "done", closureReason: "canceled", resolution: "No longer needed." });
+        repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+        await pass(binding.id);
+        expect(hub.items.get(sent.hubQitemId)?.state).toBe("done");
+        if (outcome === "answered") expect(hub.elsewhere.at(-1)).toMatchObject({ answeredBy: "person:Maya", resolution: "Answered on this machine by Maya: Keep the closing answer." });
+        else expect(hub.items.get(sent.hubQitemId)?.closureReason).toBe("canceled");
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+      });
+
+      it("CodeRabbit on #5601: cleanup also reads a person's close made during its hub read", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+        hub.duringShow = (id) => {
+          if (id !== sent.hubQitemId) return;
+          hub.duringShow = null;
+          repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "Keep this answer from the round trip." });
+        };
+        await pass(binding.id);
+        expect(hub.elsewhere.at(-1)).toMatchObject({ answeredBy: "person:Maya", resolution: "Answered on this machine by Maya: Keep this answer from the round trip." });
+        expect(db.prepare("SELECT outcome FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ outcome: "answered_here" });
+      });
+
+      it("CodeRabbit on #5601: a failed close keeps the receipt and a handed-on card keeps its live copy", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "The person's answer." });
+        repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+        hub.duringShow = (id) => { if (id === sent.hubQitemId) throw new HubError("unavailable", "controlled lost read"); };
+        await pass(binding.id);
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+        expect(hub.items.get(sent.hubQitemId)?.state).toBe("pending");
+        hub.duringShow = null;
+        db.prepare("UPDATE queue_items SET state = 'handed-off', handed_off_to = ? WHERE qitem_id = ?").run("qitem-successor", CARD);
+        await pass(binding.id);
+        expect(hub.items.get(sent.hubQitemId)?.state).toBe("pending");
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", resolution: "The network's own answer wins." });
+        await pass(binding.id);
+        expect(hub.items.get(sent.hubQitemId)?.resolution).toBe("The network's own answer wins.");
+        expect(repo.getById(CARD)?.state).toBe("handed-off");
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: expect.any(String) });
+      });
+
+      it.each(["delayed success", "lost reply"])("CodeRabbit on #5601: %s cannot release the slot on a missing read before the original create lands", async (mode) => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        let entered!: () => void, release!: () => void;
+        const started = new Promise<void>((resolve) => { entered = resolve; }), resume = new Promise<void>((resolve) => { release = resolve; });
+        let createInput: Parameters<HubSession["create"]>[0] | undefined;
+        hub.duringCreate = async (input) => {
+          createInput = input; entered();
+          if (mode === "lost reply") { hub.duringCreate = null; throw new HubError("unavailable", "the reply was lost; the remote write may still apply"); }
+          await resume; hub.duringCreate = null;
+        };
+        const pending = post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        try {
+          await started;
+          if (mode === "lost reply") expect(await (await pending).json()).toMatchObject({ state: "unknown" });
+          repo.update({ qitemId: R1, actorSession: "reviewer@lab", state: "done", closureReason: "canceled" });
+          await pass(binding.id);
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+          const retry = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+          expect(retry).toMatchObject({ state: "unknown", message: expect.stringContaining("an earlier send may still arrive") });
+          expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+          const R2 = "qitem-20261226050100-7777777777777777";
+          expect((await (await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD })).json()).error).toBe("mirror_taken");
+          release(); await pending;
+          if (mode === "lost reply") {
+            const session = await hub.connect(binding.hubUrl, "fixture");
+            await session.create(createInput!); await session.end();
+          }
+          await pass(binding.id);
+          expect(hub.items.get(createInput!.qitemId)?.state).toBe("done");
+          expect((await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD })).status).toBe(201);
+          expect([...hub.items.values()].filter((item) => item.state === "pending" && hub.personAsks.some((ask) => ask.qitemId === item.qitemId))).toHaveLength(1);
+        } finally { release(); await pending; hub.duringCreate = null; }
+      });
+
+      it("CodeRabbit on #5601: explicit answered-elsewhere keeps an unknown create unresolved until the late copy is visible", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD);
+        let input: Parameters<HubSession["create"]>[0] | undefined;
+        hub.duringCreate = (value) => { input = value; hub.duringCreate = null; throw new HubError("unavailable", "create reply unknown"); };
+        expect(await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).toMatchObject({ state: "unknown" });
+        repo.update({ qitemId: CARD, actorSession: MAYA, state: "done", closureReason: "no-follow-on", resolution: "The local closing answer." });
+        expect((await post(`/requests/${R1}/answered-elsewhere`, {})).status).toBe(503);
+        expect(db.prepare("SELECT settled_at FROM network_requests WHERE local_qitem_id = ?").get(R1)).toMatchObject({ settled_at: null });
+        const session = await hub.connect(binding.hubUrl, "fixture"); await session.create(input!); await session.end();
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toMatchObject({ outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)?.resolution).toBe("Answered on studio-box by Maya: The local closing answer.");
+      });
+
+      it.each(["summary", "question"])("CodeRabbit on #5601: a changed %s cannot receive the old question's network answer", async (changed) => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        if (changed === "summary") repo.update({ qitemId: CARD, actorSession: "advisor-lead@kernel", summary: "Approve a different release?" });
+        else db.prepare("UPDATE queue_items SET human_questions = ? WHERE qitem_id = ?").run(JSON.stringify([{ ...questions[0], question: "Approve a different release?" }]), CARD);
+        Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "The original release is approved.", humanAnswers: { ship: "yes" }, answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        expect(repo.getById(CARD)?.state).toBe("pending");
+        expect(repo.getById(CARD)?.relayedAnswers?.relays ?? []).toHaveLength(0);
+        expect(repo.listTransitions(CARD).at(-1)?.transitionNote).toContain("reworded");
+        expect(repo.getById(R1)?.resolution).toContain("The original release is approved.");
+      });
+
+      it.each(["corrected", "reopened", "handed on"])("CodeRabbit on #5601: a card %s during the hub read is classified again before any outgoing close", async (change) => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", text: "The older answer." } });
+        hub.duringShow = (id) => {
+          if (id !== sent.hubQitemId) return;
+          hub.duringShow = null;
+          if (change === "corrected") repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { text: "The corrected answer." } });
+          else if (change === "reopened") db.prepare("UPDATE queue_items SET state = 'pending', closure_reason = NULL WHERE qitem_id = ?").run(CARD);
+          else db.prepare("UPDATE queue_items SET state = 'handed-off', handed_off_to = ? WHERE qitem_id = ?").run("qitem-successor", CARD);
+        };
+        const result = await post(`/requests/${R1}/answered-elsewhere`, {});
+        if (change === "corrected") {
+          expect(result.status).toBe(200);
+          expect(hub.elsewhere.at(-1)?.resolution).toBe("Answered on studio-box by Maya: The corrected answer.");
+        } else {
+          expect(result.status).toBe(409);
+          expect(await result.json()).toMatchObject({ error: "mirror_still_open" });
+          expect(hub.elsewhere).toHaveLength(0);
+          expect(hub.items.get(sent.hubQitemId)?.state).toBe("pending");
+        }
+      });
+
+      it("CodeRabbit on #5601: a same-id retry after its person stops being a registered address returns what was sent", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const first = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        // The registry can't be read now, so the card's address doesn't read as a person's.
+        const unreadable = vi.spyOn(repo, "isPersonAddress").mockReturnValue(false);
+        const again = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(again.status).toBe(201);
+        expect(await again.json()).toMatchObject({ localQitemId: R1, hubQitemId: first.hubQitemId });
+        expect(hub.personAsks).toHaveLength(1);
+        // A new request for the card is still checked, and refused.
+        expect((await (await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-7777777777777777", mirrorOf: CARD })).json()).error).toBe("mirror_not_person_ask");
+        unreadable.mockRestore();
+      });
+
+      it("CodeRabbit on #5601: a relay corrected by the person goes to the network as the correction, not the relay", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: MAYA, direct: { questionId: "ship", optionId: "no" } });
+        expect(repo.getById(CARD)!.humanAnswers).toMatchObject({ ship: "no" });
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here" });
+        expect(hub.elsewhere.at(-1)?.resolution).toContain("Not yet");
+        expect(hub.elsewhere.at(-1)?.resolution).not.toContain("Ship them");
+      });
+
+      it("CodeRabbit on #5601: a network answer to two questions is announced only once both are recorded; a refused second leaves nothing announced", async () => {
+        const { binding, post, card } = await setup();
+        const two = [...questions, { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "later", label: "Later" }] }];
+        await card(CARD, { humanQuestions: two });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        const real = repo.writeRelayedAnswer.bind(repo);
+        let writes = 0;
+        vi.spyOn(repo, "writeRelayedAnswer").mockImplementation((input, envelope) => {
+          if (++writes === 2) throw new QueueRepositoryError("relayed_answer_refused", "refused on purpose");
+          return real(input, envelope);
+        });
+        // What a subscriber reads of the card whenever it's told the card changed.
+        const seen: number[] = [];
+        const stop = bus.subscribe((event) => {
+          if ((event as { qitemId?: string }).qitemId === CARD) seen.push(repo.getById(CARD)?.relayedAnswers?.relays.length ?? 0);
+        });
+        Object.assign(hub.items.get(r.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Ship them; Today", humanAnswers: { ship: "yes", when: "today" },
+          answeredByPersonId: "maya", answeredBy: "Maya" });
+        await pass(binding.id);
+        stop();
+        expect(writes).toBe(2);
+        expect(repo.getById(CARD)!.relayedAnswers?.relays ?? []).toHaveLength(0);
+        expect(seen.every((relays) => relays === 0)).toBe(true);
+      });
+
+      it("CodeRabbit on #5601: a card answered while the hub is asked isn't put on the network", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        hub.duringOffers = () => {
+          hub.duringOffers = null;
+          repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", questionId: "ship", optionId: "yes", text: "Ship them" } });
+        };
+        const sent = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(await sent.json()).toMatchObject({ error: "mirror_closed" });
+        expect(hub.personAsks).toHaveLength(0);
+        expect(repo.getById(R1)).toBeFalsy();
+      });
+
+      it("CodeRabbit on #5601: a mirror request closed here while its card is open withdraws the network copy before the card is free again", async () => {
+        const { binding, post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const r = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'canceled' WHERE qitem_id = ?").run(R1);
+        await pass(binding.id);
+        expect(hub.items.get(r.hubQitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+        expect(repo.getById(CARD)!.state).toBe("pending");
+        // The card is free for one new request, which is its only live copy.
+        const R2 = "qitem-20261226050100-7777777777777777";
+        const again = await post("/requests", { askPerson: true, requestId: R2, mirrorOf: CARD });
+        expect(again.status).toBe(201);
+        expect([...hub.items.values()].filter((item) => item.state === "pending" && hub.personAsks.some((a) => a.qitemId === item.qitemId))).toHaveLength(1);
+      });
+
+      it("CodeRabbit on #5601: answered-elsewhere's retry returns the recorded outcome, whatever happened to the card since", async () => {
+        const { post, card } = await setup();
+        await card(CARD);
+        await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.writeRelayedAnswer({ qitemId: CARD, actorSession: "reviewer@lab", relay: { attributedTo: MAYA, channel: "slack", text: "Ship them Monday" } });
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here" });
+        db.prepare("UPDATE queue_items SET state = 'pending', closure_reason = NULL WHERE qitem_id = ?").run(CARD);
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here", already: true });
+        db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(CARD);
+        expect(await (await post(`/requests/${R1}/answered-elsewhere`, {})).json()).toEqual({ ok: true, outcome: "answered-here", already: true });
+      });
+
+      it("a same-id retry after the person is renamed, or their name stops being readable, returns what was sent: the first copy stands", async () => {
+        const { post, card } = await setup();
+        await card(CARD, { humanQuestions: questions });
+        const first = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        const sentCopy = hub.items.get(first.hubQitemId)?.body ?? "";
+        expect(sentCopy).toContain("Asked of Maya in this computer's Needs you.");
+        const maya = humanEntities.find((e) => e.address === MAYA)!;
+        maya.displayName = "Maya Rivera";   // renamed
+        const renamed = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(renamed.status).toBe(201);
+        expect(await renamed.json()).toMatchObject({ localQitemId: R1, hubQitemId: first.hubQitemId });
+        maya.displayName = "";              // no readable name now
+        const unreadable = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(unreadable.status).toBe(201);
+        expect(await unreadable.json()).toMatchObject({ localQitemId: R1, hubQitemId: first.hubQitemId });
+        // The first recorded copy is the one on the hub, and the only one.
+        expect(hub.items.get(first.hubQitemId)?.body).toBe(sentCopy);
+        expect(hub.personAsks).toHaveLength(1);
+        // A real change to the card's words is still said as such; a second request for the card is still mirror_taken.
+        db.prepare("UPDATE queue_items SET body = ? WHERE qitem_id = ?").run("Ship the release notes on Monday?", CARD);
+        expect((await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json()).error).toBe("mirror_words_differ");
+        expect((await (await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-7777777777777777", mirrorOf: CARD })).json()).error).toBe("mirror_taken");
+      });
+
+      it("a registered name that is an e-mail address (a Hosted person with no chosen name) reads as 'a person on this computer'", async () => {
+        await setup();
+        humanEntities.find((e) => e.address === MAYA)!.displayName = "maya.rivera@example.com";
+        await repo.create({ qitemId: CARD, sourceSession: "advisor-lead@kernel", destinationSession: MAYA, body: "Ship the release notes today?", humanIntent: "decision", nudge: false });
+        const copy = mirrorCopy(repo, CARD);
+        expect(copy.body.startsWith("Asked of a person on this computer, in its Needs you.\n\n")).toBe(true);
+        expect(copy.body).not.toContain("@");
+      });
+
+      it("the same request retried after its card closed returns what was sent, not mirror_closed", async () => {
+        const { post, card } = await setup();
+        await card(CARD);
+        const sent = await (await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD })).json();
+        repo.update({ qitemId: CARD, actorSession: "advisor-lead@kernel", state: "done", closureReason: "canceled" });
+        const again = await post("/requests", { askPerson: true, requestId: R1, mirrorOf: CARD });
+        expect(again.status).toBe(201);
+        expect(await again.json()).toMatchObject({ localQitemId: R1, hubQitemId: sent.hubQitemId });
+        expect((await (await post("/requests", { askPerson: true, requestId: "qitem-20261226050100-6666666666666666", mirrorOf: CARD })).json()).error).toBe("mirror_closed");
+      });
     });
 
     it("pins the route by work id, mirrors its wait, and resumes the same work on the explicit answer", async () => {
@@ -5740,11 +6825,43 @@ describe("network connector", () => {
       const creates = hub.creates;
       await pass(b.id);
       expect(hub.creates).toBe(creates);
+      // An ended connection won't come back: the refusal says so, and what to do instead of waiting to resend.
+      hub.refuseCreate = () => new HubError("refused", "The connection with Research desk ended. Nothing was sent.", "outside_ended");
+      const ended = await send(b.id, "req-out-ended", "Draft the launch post", contact);
+      const endedWords = "That connection has ended and won't come back, so resending won't reach it. Close the work this was for with that reason, or ask your own person in this computer's Needs you (rig queue create --destination <your person's address> --human-intent decision) whether to connect again.";
+      expect(ended).toMatchObject({ state: "refused", message: expect.stringContaining(endedWords) });
+      expect(repo.getById("req-out-ended")!.resolution).toContain("The connection with Research desk ended. Nothing was sent. (outside_ended)");
+      expect(repo.getById("req-out-ended")!.resolution).toContain(endedWords);
       hub.refuseCreate = null;
       // Only the hub's own shape passes through; anything else is still looked up as a member.
       const malformed = "outside:someone";
       await expect(send(b.id, "req-bad", "Draft the launch post", malformed)).rejects.toMatchObject({ code: "peer_not_found" });
       expect(repo.getById("req-bad")).toBeNull();
+    });
+
+    // The network's own notes (notes:read, notes:write): the hub answers them itself, and no agent holds that address. Before
+    // this change Core looked notes:read up as a member and refused it with peer_not_found ("No agent at notes:read"), so a
+    // computer's agent couldn't read or write the project's notes.
+    it("a notes read or write goes to the hub as given, with no team lookup, and its answer comes back", async () => {
+      const b = bind();
+      hub.seats.set("notes:read", "con_network-hub");
+      hub.seats.set("notes:write", "con_network-hub");
+      const lookups = hub.teamCalls.length;
+      const read = await send(b.id, "req-notes-read", "All notes", "notes:read");
+      expect(read.state).toBe("sent");
+      expect(hub.teamCalls.length).toBe(lookups);
+      expect(hub.createDestinations.at(-1)).toBe("notes:read");
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-notes-read")).toEqual({ peer_connection: null });
+      answer(read.hubQitemId, { state: "done", closureReason: "no-follow-on", resolution: "Notes for Launch: none yet." });
+      await pass(b.id);
+      expect(repo.getById("req-notes-read")).toMatchObject({ state: "done", resolution: "Notes for Launch: none yet." });
+      const write = await send(b.id, "req-notes-write", "Note: note-plan\nTitle: Plan\nRevision: 0\n\nShip on Thursday.", "notes:write");
+      expect(write.state).toBe("sent");
+      expect(hub.teamCalls.length).toBe(lookups);
+      expect(hub.createDestinations.at(-1)).toBe("notes:write");
+      // Anything else with a colon is still looked up as a member, and refused there.
+      await expect(send(b.id, "req-notes-bad", "Hi", "notes:delete")).rejects.toMatchObject({ code: "peer_not_found" });
+      expect(repo.getById("req-notes-bad")).toBeNull();
     });
 
     // The hub's own envelope for an outside contact it can't reach just now (outside_unavailable: paused for recovery, the link
@@ -5845,7 +6962,7 @@ describe("network connector", () => {
       // While the command's first create is on its way, the contact pauses and a pass tries the request: the hub can't reach
       // it. Then the contact is back, and the command's create lands.
       let overlapped = false;
-      hub.duringCreate = async (id) => {
+      hub.duringCreate = async ({ qitemId: id }) => {
         if (id !== hubId || overlapped) return;
         overlapped = true;
         reachable = false;
@@ -5887,7 +7004,7 @@ describe("network connector", () => {
       hub.refuseCreate = (input) => input.qitemId === hubId && late ? new HubError("unavailable", paused, "outside_unavailable") : null;
       let retried: Awaited<ReturnType<typeof send>> | undefined;
       let overlapped = false;
-      hub.duringCreate = async (id) => {
+      hub.duringCreate = async ({ qitemId: id }) => {
         if (id !== hubId || overlapped) return;
         overlapped = true;
         retried = await send(b.id, "req-out-late", "Draft the launch post", contact);
@@ -5922,7 +7039,7 @@ describe("network connector", () => {
       // The seat's own send: canceled while its create is on its way, then the hub's answer is that it can't reach the contact.
       const sendId = networkHubRequestId(b, "req-out-cancel-send");
       hub.refuseCreate = (input) => input.qitemId === sendId ? new HubError("unavailable", paused, "outside_unavailable") : null;
-      hub.duringCreate = async (id) => { if (id === sendId) repo.update({ qitemId: "req-out-cancel-send", actorSession: b.localSession, state: "done", closureReason: "canceled" }); };
+      hub.duringCreate = async ({ qitemId: id }) => { if (id === sendId) repo.update({ qitemId: "req-out-cancel-send", actorSession: b.localSession, state: "done", closureReason: "canceled" }); };
       const sent = await send(b.id, "req-out-cancel-send", "Draft the launch post", contact);
       hub.duringCreate = null;
       const afterSend = await reads("req-out-cancel-send", sent.continuationQitemId!);
@@ -5937,7 +7054,7 @@ describe("network connector", () => {
       const first = await send(b.id, "req-out-cancel-pass", "Draft the launch post", contact);
       expect(first.state).toBe("unknown");
       hub.refuseCreate = (input) => input.qitemId === passId ? new HubError("unavailable", paused, "outside_unavailable") : null;
-      hub.duringCreate = async (id) => { if (id === passId) repo.update({ qitemId: "req-out-cancel-pass", actorSession: b.localSession, state: "done", closureReason: "canceled" }); };
+      hub.duringCreate = async ({ qitemId: id }) => { if (id === passId) repo.update({ qitemId: "req-out-cancel-pass", actorSession: b.localSession, state: "done", closureReason: "canceled" }); };
       await pass(b.id);
       hub.duringCreate = null;
       hub.refuseCreate = null;
@@ -5959,7 +7076,7 @@ describe("network connector", () => {
       const sendId = networkHubRequestId(b, "req-out-ended");
       hub.refuseCreate = (input) => input.qitemId === sendId ? new HubError("unavailable", paused, "outside_unavailable") : null;
       // The binding is disconnected while its create is on its way, and the connector notes its open requests, as a disconnect does.
-      hub.duringCreate = async (id) => { if (id === sendId) { bindings.disconnect(b.id); noteEndedBindingRequests(deps, bindings.get(b.id)!); } };
+      hub.duringCreate = async ({ qitemId: id }) => { if (id === sendId) { bindings.disconnect(b.id); noteEndedBindingRequests(deps, bindings.get(b.id)!); } };
       const sent = await send(b.id, "req-out-ended", "Draft the launch post", contact);
       hub.duringCreate = null;
       hub.refuseCreate = null;
@@ -5997,7 +7114,7 @@ describe("network connector", () => {
       let bError: string | null = null;
       const row = () => db.prepare("SELECT binding_id, remote_wait, last_error, settled_at FROM network_requests WHERE local_qitem_id = 'req-out-replaced'").get() as
         { binding_id: string; remote_wait: string | null; last_error: string | null; settled_at: string | null };
-      hub.duringCreate = async (id) => {
+      hub.duringCreate = async ({ qitemId: id }) => {
         if (id !== sendId || b) return;
         bindings.disconnect(a.id);
         noteEndedBindingRequests(deps, bindings.get(a.id)!);

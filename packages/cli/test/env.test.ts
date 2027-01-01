@@ -46,6 +46,7 @@ describe("rig env", () => {
   let port: number;
   let probeStatus = "fresh";
   let probeError: string | undefined;
+  let serviceKind: "unknown" | undefined;
   let kept: string | undefined;
   const requests: string[] = [];
 
@@ -87,7 +88,7 @@ describe("rig env", () => {
             projectName: "my-rig",
             receipt: {
               kind: "compose",
-              services: [{ name: "vault", status: "running", health: "healthy" }],
+              services: [{ name: "vault", status: "running", health: "healthy", ...(serviceKind ? { kind: serviceKind } : {}) }],
               waitFor: [],
               capturedAt: "2026-04-09T00:00:00Z",
             },
@@ -146,6 +147,14 @@ describe("rig env", () => {
     const output = logs.join("\n");
     expect(output).toContain("vault");
     expect(output).toContain("running");
+  });
+
+  it("env status says when a container's kind is unknown", async () => {
+    serviceKind = "unknown";
+    try {
+      const { logs } = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "env", "status", "my-rig"]); });
+      expect(logs).toContain("  vault: running (healthy), kind unknown: a replica or a one-off of docker compose run");
+    } finally { serviceKind = undefined; }
   });
 
   it("env status --json returns machine-readable output", async () => {

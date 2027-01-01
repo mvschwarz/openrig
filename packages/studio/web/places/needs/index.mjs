@@ -7,6 +7,7 @@
 // escaped: markdown()'s output, and the shared string helpers from work/view.mjs and shell/window.mjs (tagline, textHtml,
 // recordedAnswerHtml, tourChip, windowLine) until those have template versions.
 import { liveClient } from "../../live.mjs";
+import { DRAFT_CODES } from "../agents/machine-seat.mjs";   // the input-busy and input-changed held reasons
 import { kernelRole } from "../agents/names.mjs";
 import { kernelNameOf } from "../agents/kernel-team.mjs";   // the kernel's members by their names (the one mapping)
 import { qs } from "../../shell/html.mjs";
@@ -56,6 +57,14 @@ export const answerTiming = { writeMs: 30_000, recheckMs: 10_000, undoMs: 5_000 
 // page's timers, and nothing is sent.
 /** @type {Map<string, { until: number, timer: any, tick: any }>} */
 const holds = new Map();
+/** A question held by the agent's typing guard, by Core's reason (agents/index.mjs HELD_WORDS, for a question): a half-typed message only when
+ *  Core says so. @param {string | undefined} code @param {string} name */
+const heldQuestion = (code, name) => (code === "draft_input_busy"
+  ? `${name}'s terminal input is busy, so your question is waiting. It goes once the input is clear and activity settles.`
+  : DRAFT_CODES.has(String(code))
+  ? `${name} has a half-typed message in its terminal, so your question is waiting. It goes once that's sent or cleared.`
+  : code === "draft_held_behind_earlier" ? `An earlier message to ${name} is still waiting, so your question waits too. It goes after that one.`
+  : `OpenRig couldn't confirm ${name}'s input is free, so your question is waiting. It goes once it is.`);
 /** The mounted Needs you page's redraw (the newest main()), for a held answer that lands after a navigation. */
 let liveDraw = /** @type {null | (() => void)} */ (null);
 /** Cancel a held answer; true when there was one. @param {string} k */
@@ -119,8 +128,8 @@ const atLeast = (n, unread) => (unread ? (n > 0 ? `${n}+` : "?") : n);
  *  still unfinished, up to BADGE_REREADS_MAX (a read that never finishes still stops). */
 export const REREAD_MS = [4000, 9000, 15000];
 const BADGE_REREADS_MAX = 40;
-/** The badge's answer as the nav shows it: "?" unread, "n+" partial, a sure count, or none. @param {any} d */
-const badgeOf = (d) => (d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null);
+/** The badge's answer as the nav shows it: "?" unread or a failed read, "n+" partial, a sure count, or none. @param {any} d */
+const badgeOf = (d) => (d?.ok === false || d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null);
 /** A badge answer the nav can show: a count, or unread. A failed read (ctx.api's { ok: false, status } for an HTTP or network error) or one with
  *  no usable count isn't one: it never clears an uncertain badge. @param {any} d */
 const usableBadge = (d) => !!d && typeof d === "object" && d.ok !== false && (typeof d.count === "number" || d.unread === true);
@@ -215,18 +224,24 @@ export { withPaths };
 // Keyboard triage keeps your place in the pile: after L or A the next card is focused, even when
 // the decision re-enters the view. viewKey -> the index of the card header to focus on the next draw.
 const triageFocus = new Map();
-// History's count (a counter that visibly goes up): History's own read,
-// plus the answers made here since that read, so it goes up the moment a card is answered. A read that held its most is a floor ("200+").
-const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0 };
-const historyCountWords = () => (historyCount.n === null ? null : `${historyCount.n + historyCount.since}${historyCount.bounded ? "+" : ""}`);
-/** Takes History's count from a read of that view; true when it changed. @param {any} x */
-const noteHistory = (x) => {
+// Quick counts cover closed local items or mirrored local decision cards; only an opened History read counts all its cards.
+// Keep the scope beside the number so a partial local count is never labelled as the assembled History count.
+const historyCount = { n: /** @type {number | null} */ (null), bounded: false, since: 0, scope: "history", key: "" };
+const historyKey = (viewKey, days = 14) => `${viewKey ?? ""}\n${days}`;
+export const formatHistoryCount = (n, bounded, scope) => (n === null ? null : `${n}${bounded ? "+" : ""}${scope === "closed-items" ? " closed items" : scope === "local-cards" ? " local cards" : ""}`);
+const historyCountWords = () => formatHistoryCount(historyCount.n === null ? null : historyCount.n + historyCount.since, historyCount.bounded, historyCount.scope);
+/** Takes History's count from a read of that view; a late quick read cannot replace a full read. @param {any} x @param {string | null} [quickKey] */
+const noteHistory = (x, quickKey = null) => {
   if (!x?.known) return false;
+  const key = x.viewKey == null ? historyCount.key : historyKey(x.viewKey, x.window?.days ?? 14);
+  if (quickKey !== null && (historyCount.key !== quickKey || key !== quickKey || (historyCount.scope === "history" && historyCount.n !== null))) return false;
   const n = typeof x.count === "number" ? x.count : Array.isArray(x.items) ? x.items.length : null;
   if (n === null) return false;
   const was = historyCountWords();
   historyCount.n = n; historyCount.bounded = x.bounded === true; historyCount.since = 0;
-  if (Array.isArray(x.items) && x.items.length) historyRead = x;   // a count-only read has no cards to search
+  historyCount.scope = x.countScope === "closed-items" || x.countScope === "local-cards" ? x.countScope : "history";
+  historyCount.key = key;
+  if (quickKey === null && Array.isArray(x.items)) historyRead = x;   // a quick count never replaces the full list, even when that list is empty
   return historyCountWords() !== was;
 };
 let primingHistory = /** @type {Promise<boolean> | null} */ (null);
@@ -243,8 +258,11 @@ const primeReplies = (ctx) => (primingReplies ??= Promise.resolve(ctx.api("/api/
 // After an answer, Later or Decline on the open card, the next card opens and its first choice takes focus, never
 // the page: the key of that card until its choice is drawn.
 let focusChoiceFor = "";
-/** History's count without opening it: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
-const primeHistory = (ctx) => (primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x)));
+/** Closed local items without opening History: one read per page load (the sidebar asks when it has none yet). @param {any} ctx */
+const primeHistory = (ctx) => {
+  const key = historyCount.key;
+  return primingHistory ??= Promise.resolve(ctx.api(`/api/places/needs/items${qs({ layer: "decided", count: "1" })}`)).catch(() => null).then((x) => noteHistory(x, key));
+};
 const views = new Map();     // Transient selections/outcomes belong to one queue perspective, including in-flight callbacks.
 /** The mounted page's redraw for each perspective: a press answered after its page was left (and the page entered again) draws the page
  *  that's open now, never the one that was left. */
@@ -1243,13 +1261,21 @@ export default /** @satisfies {import("../../types").Place} */ ({
   async sidebar(el, r, ctx, signal) {
     styles("/places/home/home.css"); styles("/places/needs/needs.css");
     const d = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
+    if (d?.known && !d.everyone) {
+      const key = historyKey(d.viewKey ?? historyCount.key.split("\n")[0], r.layer === "decided" ? r.window ?? 14 : 14);
+      if (historyCount.key !== key) {
+        historyCount.n = null; historyCount.bounded = false; historyCount.since = 0;
+        historyCount.scope = "history"; historyCount.key = key;
+        primingHistory = null; historyRead = null;
+      }
+    }
     const root = rootIn(el);
     const filters = filterOf(/** @type {any} */ (r));
     const row = (/** @type {string} */ key, /** @type {unknown} */ label, /** @type {unknown} */ count, /** @type {boolean} */ cur, /** @type {any} */ target, sub = "") =>
       html`<div class="or-tree-row" data-level="0" data-key=${key}><a class="or-tree-item" href=${ctx.href({ needs: target })} aria-current=${cur ? "page" : nothing}><span class="or-tree-label">${label}${
         sub ? html` <span class="or-tree-sub">${sub}</span>` : nothing}</span>${count === "?" ? html`<span class="or-tree-count" title=${NWORDS.countUnknownWhy}><span aria-hidden="true">–</span><span class="vh">${NWORDS.countUnknownWhy}</span></span>`
           : count !== null && count !== undefined && count !== "" ? html`<span class="or-tree-count">${count}</span>` : nothing}</a></div>`;
-    // History's count comes from its own read: asked once when there's none yet, and drawn when it lands.
+    // Before History opens, the one quick read labels its closed-local-item count; the opened list replaces it.
     if (r.layer === "decided") noteHistory(d);
     else if (historyCount.n === null && !d.everyone && d.known) primeHistory(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });
     if (repliesCount === null && !d.everyone && d.known) primeReplies(ctx).then((changed) => { if (changed && !signal.aborted) draw(); });
@@ -1658,7 +1684,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (oi && decisionOf(oi, notes, viewState(d.viewKey).chosen.get(keyOf(oi)) ?? {})?.kind === "standing") reachNames(oi, notes, ctx).then((again) => { if (again && !signal.aborted) draw(); });
     };
     // The badge is what waits on the viewed person (the list below is the team's): the read's own count of theirs, else the layer count.
-    const badge = (data) => ctx.badge(data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
+    // A failed read is the unread "?": a null here would read as a confirmed nothing in the title and the icon.
+    const badge = (data) => ctx.badge(data.ok === false || data.failed === true ? "?" : data.counts ? (atLeast(typeof data.yours === "number" ? data.yours : data.counts.current ?? 0, incompleteOf(data)) || null) : null);
     /** Draw again in place, from the current read and view state. */
     const redraw = async () => { await prepare(); if (!signal.aborted) draw(); };
     // New items never move the page: on Current, a newer read's cards this entry hasn't shown wait behind "N new · Show".
@@ -1702,9 +1729,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const writeApi = async (path, init) => { writeMark++; try { return await ctx.api(path, init); } finally { writeMark++; } };
     // Every write names the view it was drawn for (null with nobody chosen); the card's own row is what it acts on, whoever it's for.
     const viewOf = (/** @type {any} */ _i) => d.viewKey ?? null;
-    const reread = async () => {
-      const seq = ++readSeq, mark = writeMark;
-      const newer = await Promise.resolve(ctx.api(url, { fresh: true })).catch(() => null);
+    // applyRead is the read's landing: everything after the fetch. reread adds the place's own fetch; the shared watch's
+    // read feeds applyRead directly when this view's url is the watch's own — so the place never reads in parallel
+    // with the watch, one fetch per trigger.
+    const applyRead = async (newer, seq = ++readSeq, mark = writeMark) => {
       if (signal.aborted || seq !== readSeq || mark !== writeMark) return;   // overtaken by a newer read, or by the person's own write
       if (!newer || newer.ok === false || JSON.stringify(newer) === JSON.stringify(d)) return;
       // A card find supplied stays while it's the open one: Decided's list (newest 50 of 14 days) doesn't hold it.
@@ -1716,8 +1744,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (d.ok !== false && d.known) badge(d);
       ctx.refreshSidebar?.()?.catch?.(() => {});
     };
+    const reread = async () => { const seq = ++readSeq, mark = writeMark; await applyRead(await Promise.resolve(ctx.api(url, { fresh: true })).catch(() => null), seq, mark); };
     if (d.ok === false || !d.known) {
       draw();
+      if (d.ok === false || d.failed === true) badge(d);   // only a failed read: a plain unknown (an older host) writes nothing, leaving the last badge as it was
       // A first read that failed (the host dropped as the page opened) used to leave the error up for good: the
       // poll below starts only after a good read. Keep asking at the poll's pace while the page is visible; once a read answers, the route is
       // entered again through the router and draws (no reload, no leaving and coming back).
@@ -1760,6 +1790,22 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Needs you keeps itself current while
     // it's open (an ask filed from the CLI used to show only on reload). A bounded poll, one read every NEEDS_POLL_MS while the page is visible, stopped by the route's signal. A newer read lands
     // in place (keyed cards), so an open card, a draft, a choice and focus all stay; an unchanged read draws nothing.
+    // The loop above was lifted into the shared shell-level watch when the shell passes one (ctx.needsWatch): the same two
+    // triggers and floors, one items read per trigger feeding the place, the alerts and the badge. While alerts are off the
+    // watch's behaviour is this loop's own (it pauses while hidden, reads on return); while they are on it runs wherever the
+    // person is, hidden included, and this place stays current through it. Without a watch (this module's own tests), the
+    // loop below runs exactly as it always did.
+    const shared = ctx.needsWatch ?? null;
+    if (shared) {
+      // This view's default url is exactly the watch's read: the shared read is applied straight, never fetched in parallel.
+      // A layered or widened view keeps its own read, on the watch's trigger — never its own timer.
+      const sameRead = url === "/api/places/needs/items";
+      let start;   // the guards the shared read began under: a write during the fetch is one the response must not land over
+      const offStart = shared.onStart?.(() => { start = { seq: ++readSeq, mark: writeMark }; });
+      const offSub = shared.add((d) => { if (signal.aborted) return; if (sameRead) { void applyRead(d, start?.seq, start?.mark).then(() => readWorking()); } else { void reread(); void readWorking(); } });
+      const offMount = shared.mount();
+      signal.addEventListener("abort", () => { offSub(); offMount(); offStart?.(); }, { once: true });
+    } else {
     let pollTimer = /** @type {any} */ (null);
     // No reads (each refresh costs every other machine 220-250 ms) while the tab is hidden, one read when it
     // comes back, and every NEEDS_IDLE_POLL_MS once nobody has touched the page for NEEDS_IDLE_MS. Nothing a person sees changes.
@@ -1781,6 +1827,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     }) : null;
     signal.addEventListener("abort", () => { clearTimeout(pollTimer); clearTimeout(eventTimer); offLive?.(); }, { once: true });
     poll();
+    }
 
     // The open card's thread with its owner. A read draws only when the thread changed; reads stop THREAD_FOR_MS after the last
     // open or question (then "Check for an answer" asks again), when the card closes, or when the person leaves the page.
@@ -1797,12 +1844,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
         notes.set(k, { ...cur, why }); return true;
       }
       const msgs = threadOf(res.messages, i.id), canSend = res.canSend === true, key = JSON.stringify(msgs);
-      if (key === cur.key && !cur.why && cur.canSend === canSend) return false;
+      const question = cur.heldQuestion;
+      const arrived = question && msgs.filter(m => ["me", "user"].includes(m.from) && m.text?.trim() === question.text).length > question.before;
+      if (key === cur.key && !cur.why && cur.canSend === canSend && !arrived) return false;
       for (const m of msgs) {
         if (m.from !== "agent" || tmd.has(m.text)) continue;
         tmd.set(m.text, await bodyHtml(m.text, ctx, signal)); if (signal.aborted) return false;
       }
       notes.set(k, { ...notes.get(k), msgs: msgs.map((m) => (m.from === "agent" ? { ...m, html: tmd.get(m.text) } : m)), key, why: null, canSend,
+        ...(arrived && notes.get(k)?.heldQuestion === question ? { heldQuestion: null, ...(notes.get(k)?.status === question.status ? { status: null, warn: false } : {}) } : {}),
         ...(canSend ? {} : { status: res.why ?? "Sending to agents isn't turned on for this machine.", warn: false }) });
       return true;
     };
@@ -1821,7 +1871,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         if (globalThis.document?.visibilityState !== "hidden" && await threadRead(r.open) && !signal.aborted) draw();
         // The agent has replied and isn't still working or at a choice in its terminal: stop. A new question (or Check again) starts the
         // reads again. An interim line ("The files are under…") between tool calls isn't the end of the answer.
-        if (notes.get(k)?.msgs?.at(-1)?.from === "agent" && !ownerBusy(r.open)) return;
+        if (notes.get(k)?.msgs?.at(-1)?.from === "agent" && !notes.get(k)?.heldQuestion && !ownerBusy(r.open)) return;
         if (!signal.aborted) threadPoll();
       }, threadDelay(r.open ? notes.get(`thread:${r.open}`) : null));
       threadTimer?.unref?.();
@@ -1835,7 +1885,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       notes.set(`thread:${id}`, { ...(th ?? { msgs: null }), open: true, until: keep ? th.until : Date.now() + THREAD_FOR_MS, since: keep ? th.since : Date.now(), idle: false });
       draw();
       if (await threadRead(id) && !signal.aborted) draw();
-      if (!signal.aborted && (notes.get(`thread:${id}`)?.msgs?.at(-1)?.from !== "agent" || ownerBusy(id))) threadPoll();   // answered and done: nothing to wait for
+      if (!signal.aborted && (notes.get(`thread:${id}`)?.heldQuestion || notes.get(`thread:${id}`)?.msgs?.at(-1)?.from !== "agent" || ownerBusy(id))) threadPoll();   // answered and done: nothing to wait for
     };
     // A refused send is drawn again here, from this page's read, never by entering the view again: a fresh read could be refused
     // too (the write emptied the shared cache), and the card and its words would go with it.
@@ -1893,7 +1943,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           await ctx.refreshSidebar?.();
           const newer = await load(ctx, r.layer, r.window ?? ""); if (signal.aborted) return;
           summary = summaryFor(newer); draw();
-          badge(newer);
+          if (newer.ok !== false && newer.known) badge(newer);   // a failed re-read keeps the last badge - the title's own reader may have just written its "?"
         } catch { /* The confirmed card stays moved; the next ordinary read can retry the sidebar. */ }
         return;
       }
@@ -2037,7 +2087,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
-        historyCount.since++; ctx.refreshSidebar?.()?.catch?.(() => {});
+        // Both quick scopes count local cards for the viewed person, not every card this team view can answer.
+        const person = d.viewAddress ?? `${d.viewKey}@external`;
+        const countedHere = !i.machine && i.assignee?.address === person && (!i.for || i.for.address === person);
+        const alreadyInHistory = historyCount.scope === "history" && historyRead?.viewKey === d.viewKey
+          && historyKey(historyRead.viewKey, historyRead.window?.days ?? 14) === historyCount.key
+          && historyRead.items?.some((card) => keyOf(card) === keyOf(i));
+        if (historyCount.key === historyKey(d.viewKey, 14) && !alreadyInHistory && (historyCount.scope === "history" || countedHere)) historyCount.since++;
+        ctx.refreshSidebar?.()?.catch?.(() => {});
         if (r.open === keyOf(i)) { nextOpen = after0 ? keyOf(after0) : ""; focusChoiceFor = nextOpen; }
         else if (at0 >= 0 && !triageFocus.has(d.viewKey)) triageFocus.set(d.viewKey, at0);
       }   // only a confirmed answer retires the draft
@@ -2207,7 +2264,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
           // Words in its box can't go with a pick: said, and nothing sent (they stay, for Decide).
           if (wordsOn(it)) { notes.set(keyOf(it), { outcome: "refused", why: PICK_WORDS.prompt }); draw(); return; }
           pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
-        const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
+        // Pressing the picked option again clears it; with no pick left, there's nothing to ask which question the words are for.
+        const m = { ...(chosen.get(ds.opt) ?? {}) }; if (m[ds.q] === ds.o) delete m[ds.q]; else m[ds.q] = ds.o;
+        if (!Object.keys(m).length) notes.delete(`askFor:${ds.opt}`);
+        chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
       }
       // One press on an open card (onePressOf), or A there: pressAnswer.
       if (ds.press) { const it = find(ds.press); if (it) pressAnswer(it, ds.q ?? "", ds.o ?? ""); return; }
@@ -2328,6 +2388,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const id = ds.tsend, i = find(id), o = askeeOf(i, ctx.lead), k = `thread:${id}`; if (!o) return;
         const text = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`))?.value.trim() ?? "";
         if (!text) { notes.set(k, { ...notes.get(k), status: "Write your question first.", warn: true }); draw(); return; }
+        const before = (notes.get(k)?.msgs ?? []).filter(m => ["me", "user"].includes(m.from) && m.text?.trim() === text).length;
         notes.set(k, { ...notes.get(k), pending: true, status: null }); draw();
         const s = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/send`,
           { method: "POST", body: { text, about: { item: i.id, ref: i.reference?.ref ?? null, title: i.title ?? "" } } })).catch(() => ({ unknown: true }));
@@ -2335,10 +2396,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const out = s.unknown || (s.ok === false && (s.status === 0 || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")
           ? { status: `Sent. ${capFirst(agentName(o))} hasn't confirmed it got your question yet.`, warn: false }
           : s.ok === false && s.waiting ? { status: `Not sent. ${capFirst(agentName(o))} is waiting on a choice in its terminal. Answer it there, then ask again.`, warn: true, term: true }
+          // A replayed held question is already waiting there; asking again would type a duplicate.
+          : s.ok === false && s.held && s.waits ? { status: heldQuestion(s.code, capFirst(agentName(o))), warn: false, sent: true }
           : s.ok === false ? { status: `${capFirst(agentName(o))} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
           : { status: null, warn: false, sent: true };
         if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) notes.set(`tdraft:${id}`, "");
-        notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}) });
+        notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, ...(out.sent ? { follow: false } : {}),
+          heldQuestion: s.ok === false && s.held && s.waits ? { text, status: out.status, before } : null });
         if (signal.aborted) return;
         await threadGo(id); return;
       }
@@ -2426,7 +2490,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     el.addEventListener("focusin", (e) => { if (refocus && !(/** @type {Element} */ (e.target)).matches?.(`[data-open="${CSS.escape(refocus)}"]`)) refocus = null; });
   },
 
-  // A failed read is "?" (the unread zero), never no badge: no badge means nothing is waiting.
+  // A failed read is "?" (the unread unknown), never no badge: no badge means nothing is waiting.
   async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); if (d?.refreshing === true) void settleBadge(ctx); return badgeOf(d); },
 });
 
