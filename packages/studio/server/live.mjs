@@ -12,6 +12,9 @@ import { stuckOf } from "./places/work.mjs";   // Work's own Stuck rule over Cor
 
 /** The event types Live, Work and Needs you draw from: queue transitions, messages between agents, a wake's outcome and Needs you. */
 export const LIVE_TYPES = Object.freeze(["queue.", "qitem.", "chat.message", "agent.activity", "wake."]);
+/** What the live stream carries to open pages: Live's types, plus Core's word that a turn-on is about to restart Studio
+ *  (studio.app_turning_on), so every page says "Studio is restarting to add <app>" while it's down. Live's replayed history keeps LIVE_TYPES. */
+export const STREAM_TYPES = Object.freeze([...LIVE_TYPES, "studio.app_turning_on"]);
 export const CLOSE_AFTER_MS = 30_000, BATCH_MS = 500, QUEUE_CAP = 500, RETRY_MS = Object.freeze([1_000, 2_000, 5_000, 15_000, 30_000]);
 
 /** One SSE block's fields from text: { id, event, data } per complete block; the rest is returned to keep. */
@@ -35,7 +38,7 @@ export function parseSse(buffer) {
  */
 // Timers never hold the host's process open on their own.
 const unrefTimer = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; };
-export function createLiveHub({ daemon, bearer = "", fetchImpl = fetch, types = LIVE_TYPES, closeAfterMs = CLOSE_AFTER_MS, batchMs = BATCH_MS,
+export function createLiveHub({ daemon, bearer = "", fetchImpl = fetch, types = STREAM_TYPES, closeAfterMs = CLOSE_AFTER_MS, batchMs = BATCH_MS,
   queueCap = QUEUE_CAP, setTimer = unrefTimer, clearTimer = clearTimeout } = {}) {
   const subs = new Map();   // send -> { queue: [], timer, gap }
   let abort = null, lastId = null, status = "closed", closeTimer = null, retryTimer = null, tries = 0, opened = 0;

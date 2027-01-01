@@ -270,6 +270,8 @@ import { lstatLinkInfo } from "./domain/restore-guidance.js";
 import { managedBlockRecords } from "./domain/managed-block-records.js";
 import { noticeHarnessNotStarted } from "./domain/harness-not-started-notice.js";
 import { watchOperatorDown } from "./domain/operator-down-notice.js";
+import { seatFreshnessBeforeCompaction, seatFreshnessDelivered, tellRestoredSeat } from "./domain/seat-freshness.js";
+import { readFootprintAnswer } from "./domain/footprint-choice.js";
 import { noticeRosterReady } from "./domain/roster-ready-notice.js";
 import {
   getCompatibleOpenRigPath,
@@ -1280,6 +1282,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     resolveClaudeFragments,
     armContinuity: async (rigId, nodeId) => persistedArmSeatContinuity ? persistedArmSeatContinuity(rigId, nodeId) : null,
     harnessNotStartedNotice: (input) => noticeHarnessNotStarted(db, queueRepoInstance, input),
+    // A seat resumed with its own conversation is told once what OpenRig changed for it since it began (seat-freshness).
+    seatFreshness: (input) => tellRestoredSeat({ create: (row) => queueRepoInstance.create(row),
+      claudeLaunch: (nodeId, launchedSessionId) => sessionRegistry.latestClaudeLaunch(nodeId, launchedSessionId ? { excludeSessionId: launchedSessionId } : {}),
+      records: managedBlockRecords(db) }, input),
   });
 
   // #2829 slice 1 — queue-driven seat cold start: the queue's positive no-receiver
@@ -1666,6 +1672,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     await codexAdapter.ensureCodexCorePluginAtBoot(codexNodes.some(({ id }) => Boolean(seatCodexCorePluginDir({ id, runtime: "codex" }, db))));
   } catch (err) {
     console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
+  }
+
+  // The seat rig links OpenRig made in this home lead to this daemon's CLI from here on, so a seat kept running across an
+  // upgrade to an install in another folder runs it at its next rig call. A link someone changed is left as it is and named.
+  try {
+    const { pairedRigCliPath } = await import("./domain/seat-launch-environment.js");
+    const cli = pairedRigCliPath();
+    if (cli) {
+      const { pointSeatRigLinks, seatRigLinkLines } = await import("./domain/seat-rig-links.js");
+      for (const line of seatRigLinkLines(pointSeatRigLinks(nodePath.resolve(OPENRIG_HOME), cli))) console.log(`[openrig] seat rig links: ${line}`);
+    }
+  } catch (err) {
+    console.error(`[openrig] seat rig links warning: ${(err as Error).message}`);
   }
 
   recordStartupPhase(slowOpRecorder, endManagedPlugins());
@@ -3867,6 +3886,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
               watchdogHistoryLogInstance,
             );
           },
+          // Seat freshness: OpenRig's unedited blocks are refreshed just before /compact, and the restore request says once
+          // what changed, recorded as told when that request is delivered.
+          seatFreshnessBeforeCompact: (seat) => seatFreshnessBeforeCompaction({ db,
+            claudeManagedBlockFile: (rigId) => rigRepo.getRigClaudeManagedBlockFile(rigId),
+            seatSkillsLineYes: () => { try { return readFootprintAnswer(new ContextPackSettingsStore()).state === "yes"; } catch { return false; } },
+            claudeLaunch: (nodeId) => sessionRegistry.latestClaudeLaunch(nodeId) }, seat),
+          seatFreshnessDelivered: (seat, text) => seatFreshnessDelivered({ db }, seat, text),
         },
       )
     : undefined;

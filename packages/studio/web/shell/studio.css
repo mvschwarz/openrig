@@ -907,7 +907,9 @@ openrig-shell[narrow] .fl-table .fl-changed{display:none}
 .ap-offsec{margin-top:24px}
 .ap-offlist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
 .ap-offrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--or-line);border-radius:var(--or-radius-card)}
-.ap-offname{flex:1 1 12ch;min-width:0;font-weight:600}
+.ap-offtext{flex:1 1 24ch;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ap-offname{min-width:0;font-weight:600}
+.ap-offsum{color:var(--or-text-2);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
 .ap-offrow > .ap-msg{flex-basis:100%}
 .ap-offrow .or-btn[aria-disabled="true"]{opacity:.6;cursor:progress}
 .ap-cardhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}

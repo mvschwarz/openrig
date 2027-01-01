@@ -108,6 +108,38 @@ test("a person's answer handed to an agent reads You, their name or Someone in t
   assert.ok(!JSON.stringify(all.map((m) => m.address ?? "")).includes("@external"));
 });
 
+test("a Studio with one person (no sign-in, no Viewing as pick): that person's own sends read 'You', never their login name", async (t) => {
+  // A fresh Core registers its installing person as owner, named by the login when the account has no full name ("jdoe"). With no
+  // sign-in everyone at this port acts as Core's only person, so that person's sends are this viewer's, even when box-chat named no binding.
+  const MSGS = [{ from: "user", text: "Turn on Observatory.", at: "t1", by: "owner@external" }, { from: "agent", text: "On.", at: "t2" }];
+  const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { viewer: { address: "maya@team" }, messages: MSGS.map((m) => ({ ...m })) }] };
+  const one = async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: [{ entityId: "owner", displayName: "jdoe", address: "owner@external" }] }) : new Response("{}", { status: 404 });
+  const get = await serve(t, CFG, { boxChat: chat, fetchImpl: one });
+  assert.deepEqual((await (await get("/api/studio/agents/lead%40team/conversation")).json()).messages.map((m) => [m.text, m.by ?? m.byName ?? null]),
+    [["Turn on Observatory.", "you"], ["On.", null]]);
+  // The configured person stands for this port's owner the same way.
+  const two = async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: [{ entityId: "owner", displayName: "jdoe", address: "owner@external" }, { entityId: "sam", displayName: "Sam" }] }) : new Response("{}", { status: 404 });
+  const get2 = await serve(t, { ...CFG, person: "owner" }, { boxChat: chat, fetchImpl: two });
+  assert.deepEqual((await (await get2("/api/studio/agents/lead%40team/conversation")).json()).messages.map((m) => m.by ?? m.byName ?? null), ["you", null]);
+});
+
+test("that one person's sends read 'You' in every page of a conversation: the newest window, a page back with or without its token, a page forward", async (t) => {
+  const GEN = "0123456789abcdef";
+  const MSGS = [{ from: "user", text: "Turn on Observatory.", at: "t1", by: "owner@external" }, { from: "agent", text: "On.", at: "t2" }];
+  const chat = (token) => ({ handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
+    : [200, { viewer: { address: "maya@team" }, ...(token ? { generation: GEN } : {}), messages: MSGS.map((m) => ({ ...m })) }] });
+  const one = async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: [{ entityId: "owner", displayName: "jdoe", address: "owner@external" }] }) : new Response("{}", { status: 404 });
+  const who = async (get, q) => ((await (await get(`/api/studio/agents/lead%40team/conversation${q}`)).json()).messages ?? []).map((m) => m.by ?? m.byName ?? null);
+  const get = await serve(t, CFG, { boxChat: chat(true), fetchImpl: one });
+  for (const q of ["", `?before=9000&generation=${GEN}`, `?forward=10&generation=${GEN}`]) assert.deepEqual(await who(get, q), ["you", null], q || "newest");
+  const tokenless = await serve(t, CFG, { boxChat: chat(false), fetchImpl: one });
+  for (const q of ["?before=9000", "?forward=10"]) assert.deepEqual(await who(tokenless, q), ["you", null], `${q} without a token`);
+  // Several people and none chosen: nobody is assumed in any page; each send reads as its person's name.
+  const two = async (u) => String(u).includes("/api/gateway/connections") ? Response.json({ humans: [{ entityId: "owner", displayName: "jdoe", address: "owner@external" }, { entityId: "sam", displayName: "Sam" }] }) : new Response("{}", { status: 404 });
+  const many = await serve(t, CFG, { boxChat: chat(true), fetchImpl: two });
+  for (const q of ["", `?before=9000&generation=${GEN}`, `?forward=10&generation=${GEN}`]) assert.deepEqual(await who(many, q), ["jdoe", null], q || "newest");
+});
+
 test("box-chat's own-send marks: 'You' only from this viewer's own human binding; names for people; the customer seat is nobody's 'You'", async (t) => {
   // The send log marks turns by the address the send was made as. Maya is human-bound; 'cus@ws' is the customer seat that the local page
   // sends as.

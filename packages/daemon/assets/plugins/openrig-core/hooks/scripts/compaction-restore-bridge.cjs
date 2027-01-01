@@ -324,6 +324,10 @@ async function main() {
   // A Claude started elsewhere inside this seat is not the seat: leave its markers alone.
   if (!runsForThisSeatsProject()) return;
   const payload = parseJson(await readStdin());
+  // A sub-agent's compaction runs this seat's hooks with the seat's own session id and names its agent (agent_id; the seat's own
+  // conversation names none). It isn't the seat's compaction: it neither takes the seat's restore nor stamps its marker
+  // (#5694 skips it in PreCompact the same way).
+  if (typeof payload.agent_id === "string" && payload.agent_id) return;
   const eventName = hookEventName(payload);
   const found = findSentinel(payload);
   const sentinel = found && premiseMatches(found.data, payload) ? found : null;
