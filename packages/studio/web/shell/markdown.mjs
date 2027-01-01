@@ -194,7 +194,7 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
           if (r === SLOW || done()) return SLOW;
           // Not in the agent's own folder: as Files names it, from the Files roots (an agent links "pottery-site/muddy-paws/index.html" as
           // Files shows it, while its own folder is elsewhere: it read "(not available)"). Inside the same time limit.
-          if (!fileOf(r) && !file && seat && r?.code !== "outside_files") { const again = await ask(false); if (again === SLOW || done()) return SLOW; return fileOf(again); }
+          if (!fileOf(r) && !file && seat && (r?.code !== "outside_files" || href.includes("/"))) { const again = await ask(false); if (again === SLOW || done()) return SLOW; return fileOf(again); }
           return fileOf(r);
         } catch { return done() ? SLOW : null; }
       })());

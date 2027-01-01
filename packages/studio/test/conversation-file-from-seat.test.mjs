@@ -77,6 +77,8 @@ test("a known seat outside Files never links another folder's same-named README"
   for (const folder of [selected, excluded]) fs.mkdirSync(folder);
   fs.writeFileSync(path.join(selected, "README.md"), "Selected folder's notes");
   fs.writeFileSync(path.join(excluded, "README.md"), "Agent's own notes");
+  fs.mkdirSync(path.join(selected, "pottery-site", "muddy-paws"), { recursive: true });
+  fs.writeFileSync(path.join(selected, "pottery-site", "muddy-paws", "index.html"), "<h1>Muddy Paws</h1>");
   const cfg = { port: 0, origins: [], roots: { selected, agent: excluded }, filesRoots: { selected }, apps: [], owner: null,
     writes: false, daemon: "http://seat-files.invalid", dataDir: path.join(dir, "data") };
   const handler = await createHost(cfg, { files: filesBridge(cfg, 1), fetchImpl: async (url) => {
@@ -97,6 +99,11 @@ test("a known seat outside Files never links another folder's same-named README"
   assert.doesNotMatch(html, /href=/, "the other folder's README must never open");
   assert.match(html, /not available/);
   assert.equal(asked.length, 1, "the page keeps the known-outside answer");
+  asked.length = 0;
+  const qualified = await markdown("See [Pottery page](pottery-site/muddy-paws/index.html).", { ctx, seat: "builder@fixture", toFile: (f) => `/files/${f.root}/${f.path}` });
+  assert.match(qualified, /href="\/files\/selected\/pottery-site\/muddy-paws\/index\.html"/);
+  assert.doesNotMatch(qualified, /not available/);
+  assert.deepEqual(asked.map((url) => /seat=/.test(url)), [true, false], "a folder-qualified mention retries from Files roots");
   const unknown = await ctx.api("/api/studio/files/resolve?target=README.md&seat=unknown%40fixture");
   assert.deepEqual(unknown, { file: { root: "selected", path: "README.md" } }, "unknown cwd keeps today's fallback");
   const absolute = await ctx.api(`/api/studio/files/resolve?target=${encodeURIComponent(path.join(selected, "README.md"))}&seat=builder%40fixture`);
