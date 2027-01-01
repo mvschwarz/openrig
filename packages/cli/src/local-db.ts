@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
 import type Database from "better-sqlite3";
@@ -40,14 +40,12 @@ function launchRecordDb(home: string): string | undefined | null {
  *  told from here: a path that isn't absolute (a relative one, which its daemon opened from whatever folder it started in,
  *  or an in-memory one), a config.json that can't be read, a daemon.json that's there but can't be read or parsed (it
  *  may name a database elsewhere), one whose --db differs from the db.path (a start by hand with --db, or db.path edited
- *  since that launch: either may be the file its daemon opened), or either file there but not a plain file (a FIFO would
- *  block the read). */
+ *  since that launch: either may be the file its daemon opened), or either file not shown to be a plain file or missing
+ *  (plainFileAt: a FIFO would block the read, and a link into a folder that can't be searched hides what it holds). */
 export function resolveHomeDb(home: string): string | undefined {
+  if (plainFileAt(join(home, "daemon.json")) === null || plainFileAt(join(home, "config.json")) === null) return undefined;
   let value: unknown;
   try {
-    for (const file of ["daemon.json", "config.json"]) {
-      if (existsSync(join(home, file)) && !statSync(join(home, file)).isFile()) return undefined;
-    }
     value = new ConfigStore(join(home, "config.json")).resolveFileValue("db.path");
   } catch {
     return undefined;
@@ -57,6 +55,19 @@ export function resolveHomeDb(home: string): string | undefined {
   if (recorded === null || (configured.source === "file" && recorded !== undefined && recorded !== value)) return undefined;
   const selected = resolveLocalDbOverride(home, configured, () => recorded) ?? join(home, "openrig.sqlite");
   return isAbsolute(selected) ? selected : undefined;
+}
+
+/** Whether a plain file is at `file`, by stat (which follows a link): true when it is, false when nothing is there (no
+ *  such file, or a file where a folder would be), and null when that can't be told: something there that isn't a plain
+ *  file, or a path that can't be looked at (a folder on the way can't be searched). existsSync can't tell these apart:
+ *  it's false for any failure. */
+export function plainFileAt(file: string): boolean | null {
+  try {
+    return statSync(file).isFile() ? true : null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? false : null;
+  }
 }
 
 /** This home's database, opened read-only without requiring the local daemon. better-sqlite3 loads only when this is

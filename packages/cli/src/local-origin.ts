@@ -1,7 +1,6 @@
-import { statSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { validateHostRegistry } from "./host-registry.js";
-import { openDbReadonlyAt, openLocalDbReadonly } from "./local-db.js";
+import { openDbReadonlyAt, openLocalDbReadonly, plainFileAt } from "./local-db.js";
 
 /** Read the boot-minted identity without requiring the local daemon or minting a replacement. */
 export function readLocalOrigin(): string | undefined {
@@ -12,14 +11,8 @@ export function readLocalOrigin(): string | undefined {
  *  it holds none, and null when whether it holds one can't be told: its folder can't be looked into, it isn't a plain
  *  file (a FIFO would block the open), or it can't be opened or queried. */
 export function readOriginAt(dbPath: string): string | undefined | null {
-  let plainFile: boolean;
-  try {
-    plainFile = statSync(dbPath).isFile();
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR" ? undefined : null;
-  }
-  return plainFile ? readOrigin(() => openDbReadonlyAt(dbPath), null) : null;
+  const there = plainFileAt(dbPath);
+  return there ? readOrigin(() => openDbReadonlyAt(dbPath), null) : there === false ? undefined : null;
 }
 
 /** The identity `open`'s database holds (undefined for none), or `unread` when it can't be opened or queried. */
