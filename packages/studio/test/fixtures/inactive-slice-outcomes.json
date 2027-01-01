@@ -1,0 +1,525 @@
+{
+ "about": "Two synthetic snapshots posted on #5949 (one active member, inactive members accepted, closed-only or unconfigured), with each shown slice's own outcome on its ladder row as Core's execution view supplies it. Studio's Work and the TUI read the same file and must agree.",
+ "fixtures": [
+  {
+   "name": "mixed",
+   "execution": {
+    "view": "execution",
+    "mission": "mixed",
+    "derived_at": "2026-12-31T00:00:00.000Z",
+    "sources": {},
+    "q1_lanes": [],
+    "q2_sequencing": [
+     {
+      "slice_id": "one",
+      "dir": "one",
+      "depends_on": [],
+      "work_rows": [],
+      "planned_owners": [],
+      "blocked_on_rows": [],
+      "next_up": false
+     },
+     {
+      "slice_id": "two",
+      "dir": "two",
+      "depends_on": [],
+      "work_rows": [],
+      "planned_owners": [],
+      "blocked_on_rows": [],
+      "next_up": false
+     },
+     {
+      "slice_id": "three",
+      "dir": "three",
+      "depends_on": [],
+      "work_rows": [],
+      "planned_owners": [],
+      "blocked_on_rows": [],
+      "next_up": false
+     }
+    ],
+    "q3_care": [],
+    "q4_ladder": [
+     {
+      "slice_id": "one",
+      "dir": "one",
+      "recorded_status": {
+       "word": "active",
+       "bucket": "active",
+       "basis": "Synthetic SPEC.md status"
+      },
+      "locked": {
+       "value": false
+      },
+      "built": {
+       "candidate_sha": "INDETERMINATE"
+      },
+      "reviewed": {
+       "value": "INDETERMINATE"
+      },
+      "folded": {
+       "value": "INDETERMINATE"
+      },
+      "adopted": {
+       "value": "INDETERMINATE"
+      },
+      "readiness": {
+       "configured": true,
+       "state": "ready",
+       "revision": "synthetic-readiness-one",
+       "issues": [],
+       "history": [
+        {
+         "ref": "proof/judgments/00000001.md",
+         "id": "one-receipt-1",
+         "verdict": "accept",
+         "previous": null
+        }
+       ],
+       "items": [
+        {
+         "id": "item-1",
+         "index": 1,
+         "text": "Invented outcome 1",
+         "state": "accepted",
+         "reason": "Synthetic contract fixture",
+         "judgment": {
+          "id": "one-receipt-1",
+          "actor": "judge@fixture",
+          "at": "2026-12-30T00:00:00Z",
+          "verdict": "accept",
+          "previous": null,
+          "subject": {
+           "kind": "artifact",
+           "ref": "proof/evidence.md"
+          },
+          "evidence": [
+           {
+            "ref": "proof/evidence.md",
+            "sha256": "eb44ea3d9ea7c2f062043ce420353435cc7b4fd91292890db5162094b6b050ca"
+           }
+          ]
+         }
+        }
+       ],
+       "policy": {
+        "judges": [
+         "judge@fixture"
+        ]
+       }
+      }
+     },
+     {
+      "slice_id": "two",
+      "dir": "two",
+      "recorded_status": {
+       "word": "closed-wontfix",
+       "bucket": "closed",
+       "basis": "Synthetic SPEC.md status"
+      },
+      "locked": {
+       "value": false
+      },
+      "built": {
+       "candidate_sha": "INDETERMINATE"
+      },
+      "reviewed": {
+       "value": "INDETERMINATE"
+      },
+      "folded": {
+       "value": "INDETERMINATE"
+      },
+      "adopted": {
+       "value": "INDETERMINATE"
+      },
+      "readiness": {
+       "configured": true,
+       "state": "ready",
+       "revision": "synthetic-readiness-two",
+       "issues": [],
+       "history": [
+        {
+         "ref": "proof/judgments/00000001.md",
+         "id": "two-receipt-1",
+         "verdict": "accept",
+         "previous": null
+        }
+       ],
+       "items": [
+        {
+         "id": "item-1",
+         "index": 1,
+         "text": "Invented outcome 1",
+         "state": "accepted",
+         "reason": "Synthetic contract fixture",
+         "judgment": {
+          "id": "two-receipt-1",
+          "actor": "judge@fixture",
+          "at": "2026-12-30T00:00:00Z",
+          "verdict": "accept",
+          "previous": null,
+          "subject": {
+           "kind": "artifact",
+           "ref": "proof/evidence.md"
+          },
+          "evidence": [
+           {
+            "ref": "proof/evidence.md",
+            "sha256": "eb44ea3d9ea7c2f062043ce420353435cc7b4fd91292890db5162094b6b050ca"
+           }
+          ]
+         }
+        }
+       ],
+       "policy": {
+        "judges": [
+         "judge@fixture"
+        ]
+       }
+      }
+     },
+     {
+      "slice_id": "three",
+      "dir": "three",
+      "recorded_status": {
+       "word": "closed-wontfix",
+       "bucket": "closed",
+       "basis": "Synthetic SPEC.md status"
+      },
+      "locked": {
+       "value": false
+      },
+      "built": {
+       "candidate_sha": "INDETERMINATE"
+      },
+      "reviewed": {
+       "value": "INDETERMINATE"
+      },
+      "folded": {
+       "value": "INDETERMINATE"
+      },
+      "adopted": {
+       "value": "INDETERMINATE"
+      },
+      "readiness": {
+       "configured": false,
+       "state": "legacy",
+       "revision": "synthetic-readiness-three",
+       "issues": [],
+       "history": [],
+       "items": [],
+       "policy": null
+      }
+     }
+    ],
+    "q5_park": [],
+    "readiness": {
+     "revision": "synthetic-mission",
+     "historicalStatus": "active",
+     "state": "ready",
+     "activeSlices": 1,
+     "issues": [],
+     "slices": [
+      {
+       "scope": "one",
+       "id": "one",
+       "readiness": {
+        "configured": true,
+        "state": "ready",
+        "revision": "synthetic-readiness-one",
+        "issues": [],
+        "history": [
+         {
+          "ref": "proof/judgments/00000001.md",
+          "id": "one-receipt-1",
+          "verdict": "accept",
+          "previous": null
+         }
+        ],
+        "items": [
+         {
+          "id": "item-1",
+          "index": 1,
+          "text": "Invented outcome 1",
+          "state": "accepted",
+          "reason": "Synthetic contract fixture",
+          "judgment": {
+           "id": "one-receipt-1",
+           "actor": "judge@fixture",
+           "at": "2026-12-30T00:00:00Z",
+           "verdict": "accept",
+           "previous": null,
+           "subject": {
+            "kind": "artifact",
+            "ref": "proof/evidence.md"
+           },
+           "evidence": [
+            {
+             "ref": "proof/evidence.md",
+             "sha256": "eb44ea3d9ea7c2f062043ce420353435cc7b4fd91292890db5162094b6b050ca"
+            }
+           ]
+          }
+         }
+        ],
+        "policy": {
+         "judges": [
+          "judge@fixture"
+         ]
+        }
+       },
+       "dependsOn": [],
+       "dependsOnBasis": "slice.yaml",
+       "eligible": true
+      }
+     ]
+    }
+   },
+   "expected": {
+    "complete": 2,
+    "total": 3,
+    "state": "in-progress",
+    "next": "Nothing lined up next yet."
+   }
+  },
+  {
+   "name": "fully-accepted-inactive",
+   "execution": {
+    "view": "execution",
+    "mission": "fully-accepted-inactive",
+    "derived_at": "2026-12-31T00:00:00.000Z",
+    "sources": {},
+    "q1_lanes": [],
+    "q2_sequencing": [
+     {
+      "slice_id": "one",
+      "dir": "one",
+      "depends_on": [],
+      "work_rows": [],
+      "planned_owners": [],
+      "blocked_on_rows": [],
+      "next_up": false
+     },
+     {
+      "slice_id": "two",
+      "dir": "two",
+      "depends_on": [],
+      "work_rows": [],
+      "planned_owners": [],
+      "blocked_on_rows": [],
+      "next_up": false
+     }
+    ],
+    "q3_care": [],
+    "q4_ladder": [
+     {
+      "slice_id": "one",
+      "dir": "one",
+      "recorded_status": {
+       "word": "active",
+       "bucket": "active",
+       "basis": "Synthetic SPEC.md status"
+      },
+      "locked": {
+       "value": false
+      },
+      "built": {
+       "candidate_sha": "INDETERMINATE"
+      },
+      "reviewed": {
+       "value": "INDETERMINATE"
+      },
+      "folded": {
+       "value": "INDETERMINATE"
+      },
+      "adopted": {
+       "value": "INDETERMINATE"
+      },
+      "readiness": {
+       "configured": true,
+       "state": "ready",
+       "revision": "synthetic-readiness-one",
+       "issues": [],
+       "history": [
+        {
+         "ref": "proof/judgments/00000001.md",
+         "id": "one-receipt-1",
+         "verdict": "accept",
+         "previous": null
+        }
+       ],
+       "items": [
+        {
+         "id": "item-1",
+         "index": 1,
+         "text": "Invented outcome 1",
+         "state": "accepted",
+         "reason": "Synthetic contract fixture",
+         "judgment": {
+          "id": "one-receipt-1",
+          "actor": "judge@fixture",
+          "at": "2026-12-30T00:00:00Z",
+          "verdict": "accept",
+          "previous": null,
+          "subject": {
+           "kind": "artifact",
+           "ref": "proof/evidence.md"
+          },
+          "evidence": [
+           {
+            "ref": "proof/evidence.md",
+            "sha256": "eb44ea3d9ea7c2f062043ce420353435cc7b4fd91292890db5162094b6b050ca"
+           }
+          ]
+         }
+        }
+       ],
+       "policy": {
+        "judges": [
+         "judge@fixture"
+        ]
+       }
+      }
+     },
+     {
+      "slice_id": "two",
+      "dir": "two",
+      "recorded_status": {
+       "word": "closed-wontfix",
+       "bucket": "closed",
+       "basis": "Synthetic SPEC.md status"
+      },
+      "locked": {
+       "value": false
+      },
+      "built": {
+       "candidate_sha": "INDETERMINATE"
+      },
+      "reviewed": {
+       "value": "INDETERMINATE"
+      },
+      "folded": {
+       "value": "INDETERMINATE"
+      },
+      "adopted": {
+       "value": "INDETERMINATE"
+      },
+      "readiness": {
+       "configured": true,
+       "state": "ready",
+       "revision": "synthetic-readiness-two",
+       "issues": [],
+       "history": [
+        {
+         "ref": "proof/judgments/00000001.md",
+         "id": "two-receipt-1",
+         "verdict": "accept",
+         "previous": null
+        }
+       ],
+       "items": [
+        {
+         "id": "item-1",
+         "index": 1,
+         "text": "Invented outcome 1",
+         "state": "accepted",
+         "reason": "Synthetic contract fixture",
+         "judgment": {
+          "id": "two-receipt-1",
+          "actor": "judge@fixture",
+          "at": "2026-12-30T00:00:00Z",
+          "verdict": "accept",
+          "previous": null,
+          "subject": {
+           "kind": "artifact",
+           "ref": "proof/evidence.md"
+          },
+          "evidence": [
+           {
+            "ref": "proof/evidence.md",
+            "sha256": "eb44ea3d9ea7c2f062043ce420353435cc7b4fd91292890db5162094b6b050ca"
+           }
+          ]
+         }
+        }
+       ],
+       "policy": {
+        "judges": [
+         "judge@fixture"
+        ]
+       }
+      }
+     }
+    ],
+    "q5_park": [],
+    "readiness": {
+     "revision": "synthetic-mission",
+     "historicalStatus": "active",
+     "state": "ready",
+     "activeSlices": 1,
+     "issues": [],
+     "slices": [
+      {
+       "scope": "one",
+       "id": "one",
+       "readiness": {
+        "configured": true,
+        "state": "ready",
+        "revision": "synthetic-readiness-one",
+        "issues": [],
+        "history": [
+         {
+          "ref": "proof/judgments/00000001.md",
+          "id": "one-receipt-1",
+          "verdict": "accept",
+          "previous": null
+         }
+        ],
+        "items": [
+         {
+          "id": "item-1",
+          "index": 1,
+          "text": "Invented outcome 1",
+          "state": "accepted",
+          "reason": "Synthetic contract fixture",
+          "judgment": {
+           "id": "one-receipt-1",
+           "actor": "judge@fixture",
+           "at": "2026-12-30T00:00:00Z",
+           "verdict": "accept",
+           "previous": null,
+           "subject": {
+            "kind": "artifact",
+            "ref": "proof/evidence.md"
+           },
+           "evidence": [
+            {
+             "ref": "proof/evidence.md",
+             "sha256": "eb44ea3d9ea7c2f062043ce420353435cc7b4fd91292890db5162094b6b050ca"
+            }
+           ]
+          }
+         }
+        ],
+        "policy": {
+         "judges": [
+          "judge@fixture"
+         ]
+        }
+       },
+       "dependsOn": [],
+       "dependsOnBasis": "slice.yaml",
+       "eligible": true
+      }
+     ]
+    }
+   },
+   "expected": {
+    "complete": 2,
+    "total": 2,
+    "state": "done",
+    "next": "Every slice is done."
+   }
+  }
+ ]
+}

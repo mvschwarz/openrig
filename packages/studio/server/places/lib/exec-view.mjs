@@ -69,7 +69,8 @@ export function reduceExecution(/** @type {any} */ row) {
     const seq = q2.find((s) => s.slice_id === l.slice_id || s.dir === l.dir) ?? null, care = q3.find((c) => c.slice_id === l.slice_id) ?? null;
     const lane = lanes.find((x) => x.slice === l.slice_id || x.slice === l.dir) ?? null, park = lane ? parks.find((p) => p.qitem_id === lane.qitem_id) ?? null : null;
     const work = Array.isArray(seq?.work_rows) && seq.work_rows.length ? seq.work_rows : lane ? [lane] : [];
-    const f = /** @type {any} */ ({ id: l.slice_id, dir: l.dir, seq, lane, park, work, ladder: l, readiness: ready.get(l.dir) ?? null });
+    // The slice's own outcome, on its ladder row (Core reads an inactive slice's too); an older Core's mission readiness covers active ones.
+    const f = /** @type {any} */ ({ id: l.slice_id, dir: l.dir, seq, lane, park, work, ladder: l, readiness: l.readiness ?? ready.get(l.dir) ?? null });
     f.problem = problemOf(f); f.state = stateWord(f); f.next = nextOf(f);
     const s = {
       id: str(l.slice_id), dir: str(l.dir), wave: known(care?.build_wave) ? care.build_wave : null, reviewModel: known(care?.review_model) ? care.review_model : null,
