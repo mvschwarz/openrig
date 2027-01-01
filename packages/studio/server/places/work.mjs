@@ -18,7 +18,8 @@ export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's 
 import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
 import { proofChanged } from "../../web/places/work/proof-changed.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
-import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
+import { keptAnswers } from "./lib/kept-answers.mjs";   // the last good answers on disk, for the first Work after a restart
+import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig, watchMachineFailures, machineOkAt } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
 import { createHash } from "node:crypto";
 import { dutiesOf, handledOf } from "./lib/duties.mjs";   // a service's schedule: its duties' reminders, and what it handled in the last day
@@ -1209,7 +1210,10 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
 // them. A first read still waits; an answer younger than MISSIONS_FRESH_MS (one page's burst of reads) is current; one up to
 // MISSIONS_KEEP_MS old answers at once WITH its servedAt while one refresh runs, and the page asks again with join=1, which waits for
 // that same refresh (never a second) and redraws.
-export const MISSIONS_FRESH_MS = 5_000, MISSIONS_KEEP_MS = 10 * 60_000, MISSIONS_KEPT_MAX = 200;
+// Kept a day, and on disk (kept-answers.mjs): a page draws a project from its last good answer at once, saying it's updating, and
+// redraws when the refresh lands. A project read through a paired machine can take minutes cold, so without a keep that outlasts a
+// restart, each load after the keep ran out, and the first Work after every restart, showed nothing for that long.
+export const MISSIONS_FRESH_MS = 5_000, MISSIONS_KEEP_MS = 24 * 60 * 60_000, MISSIONS_KEPT_MAX = 200;
 /** How long a bounded missions read (Work's pages) holds its request before answering "still reading": well under the 100 s a web front
  *  in front of a Studio allows one request. */
 export let MISSIONS_WAIT_MS = 45_000;
@@ -1217,17 +1221,24 @@ export let MISSIONS_WAIT_MS = 45_000;
 export const setMissionsWait = (ms) => { MISSIONS_WAIT_MS = ms; };
 const STILL_READING = Symbol("still reading");
 const missionsServed = new Map();   // key -> { at, good, flight }
-/** @param {string} key @param {() => Promise<any>} read @param {number} now @param {{ join?: boolean, readNow?: boolean }} [o] */
-export async function servedMissions(key, read, now = Date.now(), { join = false, readNow = false } = {}) {
+/** kept: the disk keep (kept-answers.mjs), so the first read after a restart starts from the last good answer.
+ *  @param {string} key @param {() => Promise<any>} read @param {number} now
+ *  @param {{ join?: boolean, readNow?: boolean, kept?: { get: (kind: "missions", key: string) => any, put: (kind: "missions", key: string, value: any, at: number) => void } | null }} [o] */
+export async function servedMissions(key, read, now = Date.now(), { join = false, readNow = false, kept = null } = {}) {
   let s = missionsServed.get(key);
-  if (!s) { if (missionsServed.size >= MISSIONS_KEPT_MAX) missionsServed.delete(missionsServed.keys().next().value); s = { at: 0, good: null, flight: null }; missionsServed.set(key, s); }
+  if (!s) {
+    if (missionsServed.size >= MISSIONS_KEPT_MAX) missionsServed.delete(missionsServed.keys().next().value);
+    const k = kept?.get("missions", key);
+    // From disk: a last good answer, never a current one (local: read by this process), so it's served with its servedAt and refreshed.
+    s = { at: k?.at ?? 0, good: k?.value ?? null, flight: null, local: false }; missionsServed.set(key, s);
+  }
   const st = s;
   // An answer is as old as the read it came from: stamped with when that read started (now), not when it finished.
-  const refresh = () => (st.flight ??= read().then((v) => { if (v?.ok) { st.good = v; st.at = now; } return v; }).finally(() => { st.flight = null; }));
+  const refresh = () => (st.flight ??= read().then((v) => { if (v?.ok) { st.good = v; st.at = now; st.local = true; kept?.put("missions", key, v, now); } return v; }).finally(() => { st.flight = null; }));
   const age = now - st.at;
   // readNow (a page's own read): the read already on its way, else a read now; never an answer that has already come back.
   if (readNow) return refresh();
-  if (st.good && age < MISSIONS_FRESH_MS) return st.good;
+  if (st.good && st.local !== false && age < MISSIONS_FRESH_MS) return st.good;
   // The page's second ask (join): the refresh its served answer started (refresh joins a read in flight), or a read now; never served again.
   if (join) return refresh();
   if (st.good && age < MISSIONS_KEEP_MS) { refresh().catch(() => {}); return { ...st.good, servedAt: new Date(st.at).toISOString() }; }
@@ -1278,7 +1289,16 @@ async function projectMissions(c, daemon, roots, project) {
         ...(x.cited ? { cited: { done: x.cited.done.length, open: x.cited.open.length, next: x.cited.next.length } } : {}), ...(x.notes ? { notes: { files: x.notes.files, updated: x.notes.updated } } : {}), ...(x.proposed ? { proposed: x.proposed } : {}),
         ...(x.area ? { area: (({ docs, items, ...sum }) => sum)(x.area) } : {}) })), noWork: plan.itemsKnown !== false && items === 0 && (plan.slices ?? []).every((x) => !x.itemCount) };
   };
-  const names = (await subdirs(root, 50)).sort(), got = new Array(names.length);
+  // No missions folder is no missions; one that's there and can't be listed (or a paired machine out of reach) is a failed read, never an
+  // empty answer: that would replace the last good missions, and be kept for the next start.
+  let names;
+  try { names = (await fs.readdir(root, { withFileTypes: true })).filter((e) => e.isDirectory() && !e.name.startsWith(".")).slice(0, 50).map((e) => e.name).sort(); }
+  catch (e) {
+    const err = /** @type {any} */ (e);
+    if ((err?.code !== "ENOENT" && err?.code !== "ENOTDIR") || err?.down) return { ok: false, why: `Studio couldn't list project ${project}'s missions just now.` };
+    names = [];
+  }
+  const got = new Array(names.length);
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(MISSION_READS, names.length) }, async () => { while (next < names.length) { const i = next++; got[i] = await one(names[i]); } }));
   const out = got.filter(Boolean);
@@ -1319,14 +1339,26 @@ export async function nodeNames(roots, { project = "", mission = "", slice = "" 
   return names;
 }
 
+/** The key a roots set's projects are kept by (in memory and on disk). @param {any} roots */
+export const projectsKey = (roots) => JSON.stringify([roots ?? {}, catalog.roots]);
+/** Tests: a restart, as far as the projects list goes (the disk keep stays). */
+export const _forgetProjects = () => projectsCache.clear();
+/** Whether this process has scanned these roots' projects (or is scanning them) since it started. @param {any} roots */
+export const projectsKnown = (roots) => !!projectsCache.get(projectsKey(roots))?.ids;
 export function cachedProjects(roots, now = Date.now(), scan = recordedProjects) {
-  const k = JSON.stringify([roots ?? {}, catalog.roots]), hit = projectsCache.get(k);   // a new catalog project reads anew
+  const k = projectsKey(roots), hit = projectsCache.get(k);   // a new catalog project reads anew
   const refresh = () => {
     const e = projectsCache.get(k) ?? {};
     if (e.inflight) return e.inflight;
-    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now() }); return ids; },
-      () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now() }); return e.ids; } projectsCache.delete(k); return []; })
-      .finally(() => { const cur = projectsCache.get(k); if (cur) delete cur.inflight; });
+    // scannedAt: when the scan that found these ids started (a failed refresh keeps the last good ids and their scannedAt; at is when
+    // this entry was last tried, for PROJECTS_MS). unread: the scan's own record of the machines it couldn't read (the roots discovery
+    // these roots came from, and every machine read that failed while it ran), kept with its ids, so a machine read well during or
+    // after the scan (by any read) doesn't make a list that misses its projects look complete.
+    const started = Date.now(), watch = watchMachineFailures(), rootsDown = rootsDownOf.get(roots) ?? [];
+    const failedRoots = rootsFailed.has(roots);
+    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now(), scannedAt: started, unread: unreadOf(watch.failed, rootsDown), ...(failedRoots || scanIncomplete.has(ids) ? { incomplete: true } : {}) }); return ids; },
+      () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now(), scannedAt: e.scannedAt ?? e.at, unread: e.unread ?? [], ...(e.incomplete ? { incomplete: true } : {}) }); return e.ids; } projectsCache.delete(k); return []; })
+      .finally(() => { watch.stop(); const cur = projectsCache.get(k); if (cur) delete cur.inflight; });
     projectsCache.set(k, e);
     return e.inflight;
   };
@@ -1350,6 +1382,18 @@ export async function projectDirOf(roots, id) {
 export { metadataId, readText };
 async function recordedProjects(roots) {
   const ids = new Set(), on = new Map(), titles = new Map();
+  // One of this Studio's own roots that can't be listed (no permission, a failing disk; not one that isn't there), or its projects/ folder
+  // (Core's default home for projects, which holds them all), makes the scan incomplete: its projects are missing because they weren't
+  // read, not because they're gone. projects/ is checked the way projectFolders lists it: a real folder of the root, not a link. (A
+  // paired machine's failed reads are recorded by the machine watch instead.)
+  let incomplete = false;
+  const unread = (/** @type {any} */ err) => { if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") incomplete = true; };
+  for (const [key, base] of Object.entries(roots ?? {})) {
+    if (key.startsWith("m:")) continue;
+    await fs.readdir(base).catch(unread);
+    const projects = nodePath.join(base, "projects");
+    if (await fs.lstat(projects).then((st) => st.isDirectory(), () => false)) await fs.readdir(projects).catch(unread);
+  }
   for (const [key, base] of Object.entries(roots ?? {})) for (const d of await projectFolders(base)) {
     const text = (await readText(roots, nodePath.join(d, "project.yaml"))).text, id = metadataId(text, "openrig.project/v0alpha1");
     if (!id || !DIR.test(id)) continue;
@@ -1364,7 +1408,9 @@ async function recordedProjects(roots) {
   projectHomes.set(JSON.stringify(roots ?? {}), on);
   if (projectTitles.size > 50) projectTitles.clear();
   projectTitles.set(JSON.stringify(roots ?? {}), titles);
-  return [...ids].sort();
+  const out = [...ids].sort();
+  if (incomplete) scanIncomplete.add(out);
+  return out;
 }
 /** Which paired machine holds each recorded project, from the last scan of these folders (a fleet primary's "m:<machine>:<folder>" roots):
  *  machine id -> its project ids. The sidebar says which machines it's still reading while their projects' own reads are on the way. */
@@ -1542,6 +1588,12 @@ export async function closersFor(daemon, items, c, { max = CLOSER_MAX, budgetMs 
  *  @param {any} cfg @param {any} daemon */
 const MACHINE_ROOTS_MS = 60_000;
 let machineRootsKept = /** @type {{ at: number, roots: Record<string, string> } | null} */ (null), machineRootsFlight = /** @type {Promise<any> | null} */ (null);
+// The machines a roots discovery couldn't read, kept WITH the roots object it made: a request that took those roots scans them later (after
+// its other reads), by which time a newer discovery may have replaced the kept roots; that one's failures are its own.
+const rootsDownOf = /** @type {WeakMap<object, [string, string][]>} */ (new WeakMap());
+/** Roots from a discovery whose machine list couldn't be read (its empty roots aren't "no machines"), and the ids of a scan that
+ *  couldn't list one of this Studio's own roots: neither is complete, so neither becomes the next start's kept list. */
+const rootsFailed = /** @type {WeakSet<object>} */ (new WeakSet()), scanIncomplete = /** @type {WeakSet<string[]>} */ (new WeakSet());
 // Each machine's last good folder list and its name, so a machine out of reach keeps its folders (and their kept reads) for a while
 // instead of vanishing from Work: { at, names: [folder] }. Its name is the machine list's.
 const machineFolders = new Map(), machineNames = new Map();
@@ -1550,8 +1602,9 @@ export async function workRoots(cfg, daemon, { machines = machinesDefault, now =
   setMachineReads(daemon);
   if (machineRootsKept && now - machineRootsKept.at < MACHINE_ROOTS_MS) return machineRootsKept.roots;
   return (machineRootsFlight ??= (async () => {
-    const list = await machines.machines(daemon).catch(() => ({ machines: [] }));
+    const list = await machines.machines(daemon).catch(() => ({ machines: [], why: "unread" }));
     const listed = (list.machines ?? []).filter((m) => m && typeof m.id === "string");
+    /** @type {[string, string][]} */ const downs = [];   // the machines this discovery couldn't read, kept with its roots
     // A machine with no name of its own (machines.mjs says "Unnamed machine") is named by its id here, so Work's unread line says which one.
     for (const m of listed) machineNames.set(m.id, String(m.unnamed || !m.name ? m.id : m.name));
     const got = await Promise.all(listed.map(async (m) => {
@@ -1564,17 +1617,25 @@ export async function workRoots(cfg, daemon, { machines = machinesDefault, now =
       }
       const down = m.reach === "unreachable" ? "unreachable" : machineDown(r);
       noteMachineRead(m.id, !down, down);
+      if (down) downs.push([m.id, down]);
       const kept = machineFolders.get(m.id);
       return down && kept && Date.now() - kept.at < KEEP_MS ? kept.names.map((n) => [m.id, n]) : [];
     }));
     const roots = {};
     for (const [id, name] of got.flat()) { const base = machineBase(id, name); if (base) roots[`m:${id}:${name}`] = base; }
-    machineRootsKept = { at: Date.now(), roots };
+    machineRootsKept = { at: Date.now(), roots }; rootsDownOf.set(roots, downs);
+    if (list.why) rootsFailed.add(roots);
     return roots;
   })().finally(() => { machineRootsFlight = null; }));
 }
 /** The paired machines Work couldn't read just now, by name, each with when its projects were last read well. */
 export const unreadMachines = () => machinesUnread().map((u) => ({ id: u.machine, name: machineNames.get(u.machine) ?? u.machine, asOf: u.asOf, ...(u.why === "older" ? { older: true } : {}) }));
+/** A scan's own unread machines (failed reads while it ran, and its roots discovery's), said as unreadMachines says them.
+ *  @param {Map<string, string>} failed @param {[string, string][]} rootsDown */
+const unreadOf = (failed, rootsDown) => {
+  const all = new Map(rootsDown); for (const [m, why] of failed) all.set(m, why);
+  return [...all].map(([id, why]) => { const ok = machineOkAt(id); return { id, name: machineNames.get(id) ?? id, asOf: ok ? new Date(ok).toISOString() : null, ...(why === "older" ? { older: true } : {}) }; });
+};
 /** Tests: age the kept folder list (each machine's last good folders stay). */
 export const expireMachineRoots = () => { machineRootsKept = null; };
 /** Tests: forget the kept machine folders. */
@@ -1772,15 +1833,15 @@ export async function handle(req, res, args) {
     if ((mission && !DIR.test(mission)) || (slice && !DIR.test(slice)) || (project && !DIR.test(project)) || (!mission && !slice && !missionsOnly)) return json(res, 404, { ok: false, why: "There's nothing at this address." });
     if (!Object.keys(roots ?? {}).length) return json(res, 200, { ok: false, noRoots: true, why: unreadWhy() ?? "Studio can't read any project folders here, so plans can't be shown.", ...unreadOut() });
     if (missionsOnly) {
-      // served=1 (the sidebar's read): the last good answer at once, refreshed behind. A page's own read (the overview, the project page,
-      // the library following its first pass) is read now, so what it shows is current; "now" joins the same project's read already on
-      // its way (the sidebar's, opened together with the overview), never a second read beside it, and never an answer already back.
+      // served=1 (the sidebar's and the overviews' first read): the last good answer at once, refreshed behind; their next ask (join=1)
+      // waits for that same refresh. A page's own current read (the project page, the library following its first pass) is read now;
+      // "now" joins the same project's read already on its way, never a second read beside it, and never an answer already back.
       // (Separate reads from the overview and the sidebar would share one machine's six read slots, and some would end
       // "couldn't be read".)
       const key = JSON.stringify([project, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), read = () => projectMissions(c, daemon, roots, project);
       const served = url.searchParams.get("served") === "1", join = url.searchParams.get("join") === "1";
       // A page's ask again after "still reading" (join=1) takes the read it started, or its answer if that just came back.
-      const asked = servedMissions(key, read, Date.now(), served || join ? { join } : { readNow: true });
+      const asked = servedMissions(key, read, Date.now(), { ...(served || join ? { join } : { readNow: true }), kept: keptAnswers(cfg) });
       // bounded=1 (Work's own pages): never hold the request past MISSIONS_WAIT_MS. A large project read through a paired machine can take
       // minutes the first time (each mission is many file reads), and a web front in front of a Studio may cut a request at 100 s.
       // Past the wait it answers
@@ -1815,6 +1876,12 @@ export async function handle(req, res, args) {
     return json(res, 200, Array.isArray(chats) ? { ok: true, chats } : { ok: false });
   }
   if (kind === "projects") {
+    // Just started (nothing scanned yet): the last good list from disk at once, with its servedAt, while the scan runs; the page asks
+    // again with join=1, which waits for that scan. Without it, the first Work after a restart waits for the whole cold scan, blank.
+    // A kept list older than the keep window (a day, as plan answers) isn't served; the scan answers.
+    const kept = keptAnswers(cfg), pkey = projectsKey(roots), k0 = url.searchParams.get("join") === "1" || projectsKnown(roots) ? null : kept.get("projects", pkey);
+    const last = k0 && Date.now() - k0.at < MISSIONS_KEEP_MS ? k0 : null;
+    if (last) { cachedProjects(roots).catch(() => []); return json(res, 200, { ...last.value, servedAt: new Date(last.at).toISOString(), ...unreadOut() }); }
     const projects = await cachedProjects(roots).catch(() => []), own = Object.keys(cfg?.roots ?? {}).length > 0;
     const machines = own ? [] : machinesOfProjects(roots).map((m) => ({ ...m, projects: m.projects.filter((id) => projects.includes(id)) })).filter((m) => m.projects.length);
     // A project on more than one machine: each copy by its key ("<id>@<machine>", what its reads ask for) and its machine's name, so
@@ -1824,7 +1891,21 @@ export async function handle(req, res, args) {
     for (const m of machines) for (const id of m.projects) (perMachine[id] ??= []).push({ key: `${id}@${m.id}`, machine: m.name });
     for (const id of Object.keys(perMachine)) if (perMachine[id].length < 2) delete perMachine[id];
     const titles = Object.fromEntries(Object.entries(titlesOfProjects(roots)).filter(([k]) => projects.includes(k.replace(/@[^@]*$/, ""))));
-    return json(res, 200, { ok: true, projects, ...(Object.keys(titles).length ? { titles } : {}), ...(machines.length ? { machines } : {}), ...(Object.keys(perMachine).length ? { perMachine } : {}), ...unreadOut() });
+    const answer = { ok: true, projects, ...(Object.keys(titles).length ? { titles } : {}), ...(machines.length ? { machines } : {}), ...(Object.keys(perMachine).length ? { perMachine } : {}) };
+    // A machine unread now, or when the scan behind these ids ended: said with the list either way (the page keeps that machine's rows
+    // while any is said), since a later good read of the machine doesn't put its projects in a list scanned without them.
+    const scanned = projectsCache.get(pkey), now = unreadOut().machinesUnread ?? [];
+    const before = own || scanned?.ids !== projects ? [] : (scanned.unread ?? []).filter((/** @type {any} */ u) => !now.some((n) => n.id === u.id));
+    const unread = [...now, ...before];
+    // Kept for the next start: the answer of a scan that succeeded (an empty one too, so removed projects don't come back), stamped with
+    // when that scan started; a refresh that failed rewrites the last good ids with that same scannedAt. Not a scan that failed with
+    // nothing to fall back on (no entry), nor a list with a machine unread (a partial list would become the next start's baseline and
+    // drop that machine's rows), nor one whose machine list or one of whose own roots couldn't be read (incomplete).
+    if (scanned?.ids && scanned.ids === projects && !unread.length && !scanned.incomplete) kept.put("projects", pkey, answer, scanned.scannedAt ?? Date.now());
+    // An incomplete scan says so (incomplete: one of this Studio's own roots, or the machine list, couldn't be read), so the page keeps
+    // the rows a served list named until a complete scan leaves them out, as it does while a machine is unread.
+    const incomplete = !!(scanned?.incomplete && scanned.ids === projects);
+    return json(res, 200, { ...answer, ...(unread.length ? { machinesUnread: unread } : {}), ...(incomplete ? { incomplete: true } : {}) });
   }
 
   // Home's "Latest", the five items

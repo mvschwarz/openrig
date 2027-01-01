@@ -49,7 +49,14 @@ const reads = new Map();   // machine -> { okAt, downAt, why, down }
 /** Record a machine read: ok, or why it couldn't be read ("unreachable" | "older" | "refused"). @param {string} machine @param {boolean} ok @param {string | null} [why] */
 export const noteMachineRead = (machine, ok, why = null) => noteRead(machine, ok, why);
 // The latest note decides (down), never the clock: a good read and a failed one in the same millisecond still say the failed one.
-const noteRead = (machine, ok, why = null) => { const r = reads.get(machine) ?? { okAt: 0, downAt: 0, why: null, down: false }; r.down = !ok; if (ok) r.okAt = Date.now(); else { r.downAt = Date.now(); r.why = why ?? "unreachable"; } reads.set(machine, r); };
+const noteRead = (machine, ok, why = null) => { const r = reads.get(machine) ?? { okAt: 0, downAt: 0, why: null, down: false }; r.down = !ok; if (ok) r.okAt = Date.now(); else { r.downAt = Date.now(); r.why = why ?? "unreachable"; } reads.set(machine, r);
+  if (!ok) for (const w of watchers) w.set(machine, r.why); };
+// A scan's own record of the machines it couldn't read: every failed machine read while it watches (a later good read doesn't undo it).
+const watchers = new Set();
+/** Watch failed machine reads from now until stop(): failed is machine -> why. @returns {{ failed: Map<string, string>, stop: () => void }} */
+export function watchMachineFailures() { const failed = new Map(); watchers.add(failed); return { failed, stop: () => { watchers.delete(failed); } }; }
+/** When a machine was last read well (ms; 0: never). @param {string} machine */
+export const machineOkAt = (machine) => reads.get(machine)?.okAt ?? 0;
 /** The machines whose latest read couldn't read them, each with when it was last read well (null: never) and why ("older": a Core that
  *  doesn't carry files across, said as needing a newer OpenRig). @returns {{ machine: string, asOf: string | null, why: string }[]} */
 export function machinesUnread() {
