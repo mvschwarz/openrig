@@ -9,6 +9,7 @@ import { shellQuote } from "../src/adapters/shell-quote.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { codexDaemonSupportProbe } from "../src/domain/codex-daemon-support.js";
 import { probeCodexVersion } from "../src/domain/codex-version.js";
+import { pointSeatRigLinks } from "../src/domain/seat-rig-links.js";
 
 const exec = promisify(execFile), roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -114,6 +115,26 @@ it("B: a reused link remains rig-only; unexpected contents are preserved and fal
   expect(await f.launch.command("seat@rig", "claude")).toBe("claude");
   expect(readdirSync(path.dirname(rig)).sort()).toEqual(["node", "rig"]);
   expect(readlinkSync(rig)).toBe(realpathSync(f.cli)); expect(f.warn).toHaveBeenCalledTimes(1);
+});
+
+it("B: a launch points its own folder's link back to its CLI when OpenRig pointed it at another one", async () => {
+  const f = fixture(), command = "/bin/sh -c 'command -v rig'";
+  const rig = (await f.run(await f.launch.command("seat@rig", command))).stdout.trim();
+  // A later install's daemon pointed this home's links at its own CLI; this install runs again (a rollback, say).
+  const later = path.join(f.root, "later-cli"); f.exe(later, "#!/bin/sh\nprintf later-rig\\n\n");
+  pointSeatRigLinks(f.env.OPENRIG_HOME, realpathSync(later));
+  expect(readlinkSync(rig)).toBe(realpathSync(later));
+  expect((await f.run(await f.launch.command("seat@rig", command))).stdout.trim()).toBe(rig);
+  expect(readlinkSync(rig)).toBe(realpathSync(f.cli)); expect(readdirSync(path.dirname(rig))).toEqual(["rig"]);
+  expect(f.warn).not.toHaveBeenCalled();
+});
+it("B: a link something else changed is left as it is and the launch falls back", async () => {
+  const f = fixture(), command = "/bin/sh -c 'command -v rig'";
+  const rig = (await f.run(await f.launch.command("seat@rig", command))).stdout.trim();
+  const mine = path.join(f.root, "my-rig"); f.exe(mine, "#!/bin/sh\nexit 0\n");
+  rmSync(rig); symlinkSync(mine, rig);
+  expect(await f.launch.command("seat@rig", "claude")).toBe("claude");
+  expect(readlinkSync(rig)).toBe(mine); expect(f.warn).toHaveBeenCalledTimes(1);
 });
 
 it("export helper resolves executable from cwd when PATH has empty segments", () => {

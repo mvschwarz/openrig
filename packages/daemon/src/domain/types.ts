@@ -477,6 +477,8 @@ export type RigEvent =
   // settings.changed: an HTTP caller set or reset a setting that defines what this daemon may reach.
   // Stored, so a person asking later why the file surface changed has something to find.
   | { type: "settings.changed"; key: string; action: "set" | "reset" }
+  // A turn-on is about to restart Studio to add this app (studio-enable-app.ts announceTurningOn); open Studio pages say so.
+  | { type: "studio.app_turning_on"; id: string; name: string }
   // PL-004 Phase C: daemon-native Watchdog supervision tree events.
   // Three policies in scope (periodic-reminder, artifact-pool-ready,
   // edge-artifact-required); workflow-keepalive deferred to Phase D.
@@ -1165,7 +1167,10 @@ export interface NodeInventoryEntry {
     seq: number;
     lastSwap: { generation: string; at: string } | null;
     /** A typed usage limit ended the last turn (the activity reads unknown): when it was seen and its stated reset. */
-    usageLimit?: { rung: string; observedAt: string; resetsAt: string | null };
+    usageLimit?: { rung: string; observedAt: string; resetsAt: string | null;
+      /** Where the stated reset stands at this read: ahead (pending), passed with recovery unconfirmed until newer
+       *  evidence (passed), or not stated (unknown). See heldUsageLimitOf. */
+      reset: "pending" | "passed" | "unknown" };
   } | null;
   /**
    * ARCH RULING 3a947fb1 (FR-7 additive) — the seat's RAW `lastActivityAt`

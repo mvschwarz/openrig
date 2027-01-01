@@ -33,11 +33,11 @@ test("a bare id opens its card on another machine; a read that missed a machine 
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   // One search across views (searchViews), shared by Go to a ref, ?ref= and a bare id; filters cleared.
   assert.match(src, /const s = await searchViews\(ctx, r, awayNow\?\.size \? \{ \.\.\.d, items: d\.items\.filter\(\(i\) => !awayNow\.has\(keyOf\(i\)\)\) \} : d, byOpenKey\(r\.open\), signal, byOpenId\(r\.open\)\); if \(!s\) return;\n\s+if \(s\.item\) \{ ctx\.go\(ctx\.href\(\{ needs: \{ layer: s\.layer, open: keyOf\(s\.item\) \} \}\), \{ replace: true \}\); return; \}/);
-  assert.match(src, /if \(s\.failed\) viewsUnread = true; else if \(!String\(r\.open\)\.includes\("\/"\)\) bareRef = r\.open;/, "a failed view: the unread note; in no view: find's fallback, for a bare id only");
+  assert.match(src, /if \(!String\(r\.open\)\.includes\("\/"\)\) \{ bareRef = r\.open; bareViewsFailed = s\.failed; \} else if \(s\.failed\) viewsUnread = true;/, "in no view: find's fallback for a bare id, even when a view failed (its 'not here' then isn't definite); a machine's key that a failed view may hold: the unread note");
   assert.match(src, /if \(r\.open && d\?\.known && !\(d\.items \?\? \[\]\)\.some\(\(i\) => keyOf\(i\) === r\.open && !awayNow\?\.has\(keyOf\(i\)\)\)\)/, "any key is searched in every view, another machine's <machine>/<id> included");
   assert.match(src, /\? \(viewsUnread \|\| incompleteRead\(d\)/, "a failed view is a read that may be missing it");
   assert.equal((src.match(/for \(const layer of \[r\.layer, \.\.\./g) ?? []).length, 1, "one copy of the view search");
-  assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);
+  assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\) \|\| offMayHold\(d, r\.open\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);
   assert.match(src, /export const incompleteRead = \(x\) => \(x\?\.machinesDown\?\.length \?\? 0\) > 0 \|\| !!x\?\.partial \|\| \(x\?\.unreadable \?\? 0\) > 0 \|\| !!x\?\.listBounded \|\| !!\(x\?\.servedFrom && x\?\.refresh === "failed"\);/);
 });
 
@@ -153,8 +153,12 @@ test("a partly read view counts as unread; a bare id's find miss keeps 'isn't wa
   assert.deepEqual(await searchViews(ctx, { layer: "current" }, { known: true, items: [], machinesDown: ["m2"] }, byOpenId("qitem-x"), sig), { failed: true });
   assert.deepEqual(await searchViews(ctx, { layer: "current" }, { known: true, items: [] }, byOpenId("qitem-x"), sig), { failed: false });
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(incompleteRead\(x\)\) failed = true;/);
-  assert.match(src, /if \(bareRef\) \{ if \(definite\) \{ refMiss = definite; r = \{ \.\.\.r, open: "" \}; \} else if \(!f \|\| f\.ok === false\) viewsUnread = true; \}/, "a bare id: definite answers only; else the page's own line");
+  assert.match(src, /if \(incompleteRead\(x\) \|\| offMayHold\(x, r\.open\)\) failed = true;/);
+  // A machine that isn't connected wasn't read: a miss that may be there is "couldn't be checked", a miss elsewhere is a miss.
+  const off = { known: true, items: [], machinesOff: [{ id: "lab", name: "Lab", since: null }] };
+  assert.deepEqual(await searchViews(ctx, { layer: "current", open: "lab/qitem-x" }, off, byOpenId("lab/qitem-x"), sig), { failed: true });
+  assert.deepEqual(await searchViews(ctx, { layer: "current", open: "dock/qitem-x" }, off, byOpenId("dock/qitem-x"), sig), { failed: false });
+  assert.match(src, /const sure = definite && !\(bareViewsFailed && f\?\.found === false\);\n\s+if \(bareRef\) \{ if \(sure\) \{ refMiss = definite; r = \{ \.\.\.r, open: "" \}; \} else if \(!f \|\| f\.ok === false \|\| bareViewsFailed\) viewsUnread = true; \}/, "a bare id: definite answers only; else the page's own line, or the unread note when a view wasn't read whole");
   assert.match(src, /refMiss = NWORDS\.refNotYet\(shown\);   \/\/ r\.open stays/, "not yet: the card still opens on a later reread");
   // One search: the sidebar's Go to a ref box folded into the list's search; a ?ref= link still finds its card (find above).
   assert.doesNotMatch(src, /nd-goref/, "no second search box in the sidebar");

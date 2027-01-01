@@ -85,6 +85,8 @@ export interface DeliveryOutcome {
   sent?: boolean;
   /** Failed occurrence is finished; a recurring job can start its next normal cycle. */
   occurrenceComplete?: boolean;
+  /** The occurrence's duty was done elsewhere, as an operator recorded: complete and accounted once, never a delivery. */
+  fulfilledElsewhere?: boolean;
   /** A retained receipt or retry time was checked; no new input attempt happened. */
   deferred?: boolean;
   reconciled?: boolean;
@@ -151,6 +153,9 @@ export interface WatchdogDeliverySource {
 }
 
 /** The status a delivery is recorded under: at a queue-only seat, what the reminder became, never a typed `ok`. */
+/** The history's skip reason for an occurrence an operator recorded as fulfilled elsewhere (no reminder delivered). */
+export const OCCURRENCE_FULFILLED_ELSEWHERE = "occurrence_fulfilled_elsewhere";
+
 export function deliveryStatusLabel(delivery: Pick<DeliveryOutcome, "status" | "code">): string {
   return delivery.status === "ok" && isQueueOnlyDeliveryCode(delivery.code) ? delivery.code : delivery.status;
 }
@@ -1280,12 +1285,14 @@ export class WatchdogPolicyEngine {
       history = this.historyLog.record({
         jobId: job.jobId,
         evaluatedAt,
-        outcome: delivery.reconciled ? "skipped" : delivery.status === "retained" ? "skipped" : delivery.status === "ok" ? "sent"
+        outcome: delivery.fulfilledElsewhere || delivery.reconciled ? "skipped" : delivery.status === "retained" ? "skipped" : delivery.status === "ok" ? "sent"
           : isRefusedInteractive(delivery.error) ? "refused" : "failed",
-        skipReason: delivery.reconciled ? "delivery_receipt_reconciled" : delivery.status === "retained" ? "typing_guard_retained" : null,
+        skipReason: delivery.fulfilledElsewhere ? OCCURRENCE_FULFILLED_ELSEWHERE
+          : delivery.reconciled ? "delivery_receipt_reconciled" : delivery.status === "retained" ? "typing_guard_retained" : null,
         deliveryTargetSession: actualTarget,
-        // `sent` with a queue-only status (watchdog-history-log.ts) means it reached the seat's queue, not typed.
-        deliveryStatus: deliveryStatusLabel(delivery),
+        // `sent` with a queue-only status (watchdog-history-log.ts) means it reached the seat's queue, not typed. An occurrence
+        // fulfilled elsewhere says so, never a delivery status of its own.
+        deliveryStatus: delivery.fulfilledElsewhere ? OCCURRENCE_FULFILLED_ELSEWHERE : deliveryStatusLabel(delivery),
         deliveryMessage: digest?.line ?? delivery.sentMessage ?? sentMessage ?? outcome.message,
         // OPR.0.5.6.24 — the delivery error/reason string survives into the
         // durable record so a policy can distinguish an interactive-prompt

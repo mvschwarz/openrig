@@ -8,7 +8,8 @@ import { esc } from "./html.mjs";
 import { api } from "./api.mjs";
 import { peopleOutcome } from "./people.mjs";
 import { swrCache, busyTyping } from "./cache.mjs";
-import { updateWatch, onReach, UPDATE_WORDS, reloadKeepingTyped, resumeCarry } from "./update.mjs";
+import { updateWatch, onReach, UPDATE_WORDS, TURN_ON_WORDS, TURNING_FRESH_MS, turningOf, bandOf, watchAdded, reloadKeepingTyped, resumeCarry } from "./update.mjs";
+import { liveClient } from "../live.mjs";
 import "../kit/or-icon.mjs";   // <or-icon>: the rail's icons, by name from the UI kit's registry
 import "./openrig-shell.mjs";
 import { wipBand, installWip } from "./wip.mjs";   // the work-in-progress line until launch (one switch there)  // <openrig-shell>: the one Studio shell's frame (header, switcher, tool strip, sidebar, drawer, phone bar)
@@ -16,13 +17,16 @@ import "../kit/drawer.mjs";     // <or-drawer>: the one drawer (beside for readi
 import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
 import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { titleSync } from "./title.mjs";   // the Needs-you count in the tab title and the opt-in app-icon badge
+import { liveClient } from "../live.mjs";   // the page's one Live stream, shared with the places
 
 const app = document.getElementById("studio");
 // info comes from the host (server-side identity); me is null until and unless the host says who is signed in.
-const S = { col: false, sideless: false, held: null, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity };
+const S = { col: false, sideless: false, held: null, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity, iconBadgeWhy: "" };
 // Taps feel instant: every place reads through one shared stale-while-revalidate cache (./cache.mjs), so a
 // place it has seen draws at once from its last good answer, and a changed answer redraws the view, unless the person is typing there.
 let redrawSoon = null;
+let viewerAt = 0;   // the title read's view of who is viewing: bumped on every viewer change, so a read the previous viewer started commits nothing
 const cache = swrCache(api, { onChange: (path) => {
   if (!S.read?.seen.has(path) || redrawSoon) return;
   // Never under the person's hands: not while they type or hold a draft, nor once they've touched the view since it drew.
@@ -89,7 +93,7 @@ export function go(to, { replace = false } = {}) {
 
 // ---------- the ctx every place gets ----------
 function ctxFor(place, read = S.read ?? cache.reader()) {
-  const ns = `studio:${place.id}:`;
+  const ns = `studio:${place.id}:`, at = viewerAt;   // the ctx belongs to the viewer it was built for
   return {
     api: read, go, href,
     /** This view keeps itself current; background changes never redraw it (it's redrawn by navigation only). */
@@ -121,7 +125,7 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
       get: (k, d = null) => { try { const v = sessionStorage.getItem(ns + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
       set: (k, v) => { try { sessionStorage.setItem(ns + k, JSON.stringify(v)); } catch { /* private mode: view state only */ } },
     },
-    badge: (n) => { S.badges[place.id] = n; drawStrip(); },
+    badge: (n) => { if (viewerAt !== at) return; S.badges[place.id] = n; drawStrip(); },   // a view mounted for a previous viewer writes nothing into the next one's strip
     // openrig.ai's pages for this Studio (frame.mjs siteLinks): Account, Plan & billing, Invite people, a hosted machine; "" when unknown.
     get cloud() { return siteLinks(S.info, deskOf()); },
   };
@@ -216,7 +220,8 @@ function headerNodes() {
   const shown = mp ? { ...links, account: "" } : links;
   return placesNodes() + helpHtml(links.help)
     + accountHtml({ email: viewerEmail(), name: S.info.me?.name ?? "", links: shown,
-      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp });
+      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp,
+      iconBadge: { supported: title.supported, on: title.isOn(), why: S.iconBadgeWhy } });
 }
 /** Replace the shell's children that carry one of these slots; the rest (tools, sidebar, page, drawer) are left as they are. */
 function setSlots(slots, html) {
@@ -248,11 +253,49 @@ function drawHeader() {
     (dest ?? sh.shadowRoot?.querySelector('[part="switcher-button"]'))?.focus({ preventScroll: true });
   }
 }
+/** The account menu's icon switch after a choice: updated in place where it stands - a header redraw rebuilds
+ *  header-actions, which would close the very menu the person just used. */
+function refreshIconBadgeSwitch() {
+  const input = shell()?.querySelector("input[data-icon-badge]");
+  if (!input) { drawHeader(); return; }   // no switch drawn (unsupported, or the header has yet to draw): a redraw is safe there
+  input.checked = title.isOn();
+  const label = input.closest("label");
+  const note = label?.parentElement?.querySelector(':scope > .st-mnote[data-icon-badge-note]') ?? null;
+  if (S.iconBadgeWhy) {
+    const p = note ?? document.createElement("p");
+    p.className = "st-mnote"; p.dataset.iconBadgeNote = ""; p.textContent = S.iconBadgeWhy;
+    if (!note) label?.after(p);
+  } else note?.remove();
+}
 function drawStrip() {
   const cur = parse().place.id, sh = shell();
   for (const el of [...sh.querySelectorAll(':scope > [slot="tools"]')]) el.remove();
   sh.querySelector(":scope > [slot=sidebar]")?.insertAdjacentHTML("beforebegin", toolsHtml(shownPlaces(), cur, S.badges, icon));
+  title.apply(S.badges.needs);   // the title and the icon take the same value the strip just drew, whatever wrote it
 }
+// The title's Needs-you prefix (title.mjs): one more reader of the same badge read the strip uses, woken by the live stream's queue
+// events (the place's own floor, so a burst is one fetch) and by the person's return to the tab — a hidden tab still hears the
+// stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset.
+// The one Needs-badge read both readers share: the title's refresh and the 30 s loop await the same in-flight promise
+// instead of racing (a cached hit can never supersede the forced-fresh read, and a render's cancellation can never kill
+// the loop's read — the flight's signal is its own, a read's lifetime tied to no render). One flight at a time; a caller
+// arriving while one is out joins it. The flight still goes through the shared cache as a forced-fresh reader: fresh
+// bypasses hits but the answer lands via keep(), so the shell's gated loop reads the same fresh value; this publisher is the revalidator.
+let needsFlight = null;
+const needsBadge = () => {
+  if (needsFlight) return needsFlight;
+  const at = viewerAt;   // the flight belongs to the viewer it started under: a change mid-read discards the result
+  const p = shownPlaces().find((x) => x.id === "needs");
+  if (!p?.badge) return Promise.resolve(null);
+  needsFlight = Promise.resolve(p.badge(ctxFor(p, cache.reader({ fresh: true })), new AbortController().signal)).then((n) => {
+    if (viewerAt !== at) return undefined;   // a read the previous viewer started commits nothing
+    if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); }   // drawStrip's title.apply keeps the one publisher
+    title.markRead();
+    return n;
+  }).finally(() => { needsFlight = null; });
+  return needsFlight;
+};
+const title = titleSync({ read: needsBadge, live: liveClient(globalThis) });
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
 // It reads a file (Files) or any kind a place declares in peekKinds (knowledge, decisions, results). Its head is
 // 'KIND · name' ('LEARNED.md · Testing', 'DECIDED', 'result.md'), then Open in Files or Open full, and ✕; Esc closes it.
@@ -369,15 +412,39 @@ const onInfo = (/** @type {any} */ next) => {
 };
 const upd = updateWatch({ readInfo: () => api("/api/studio/info"), visible: () => document.visibilityState !== "hidden", onInfo });
 onReach((status) => upd.noteAnswer(status));
+// A turn-on restarting Studio (Apps' Turn on, or an agent's rig ui enable-app): Core says so on its event stream a moment before Studio
+// stops, heard here on the page's one live client, so the band says "Studio is restarting to add <app>" rather than "isn't answering".
+// Back, once Apps lists it, the band offers it ("<app> is on." Open), until it's opened or dismissed; a page already on it never shows that.
+const turnOn = { turning: /** @type {{ id: string, name: string, at: number } | null} */ (null), added: /** @type {{ id: string, name: string } | null} */ (null),
+  expires: /** @type {any} */ (null) };
+const onAppPage = (/** @type {string} */ id) => location.pathname === `/apps/${encodeURIComponent(id)}`;
+liveClient(window)?.listen((m) => {
+  for (const e of m.events ?? []) {
+    const t = turningOf(e); if (!t) continue;
+    turnOn.turning = { ...t, at: Date.now() }; turnOn.added = null;
+    // While Studio stays away the watcher says nothing more, so the band redraws itself when the restart's words go stale (bandOf's
+    // TURNING_FRESH_MS), one timer for the turn-on now tracked.
+    clearTimeout(turnOn.expires); turnOn.expires = setTimeout(drawUpdate, TURNING_FRESH_MS);
+    upd.expectAway(); drawUpdate();
+  }
+});
 // "updated" promises typed words only when the version a Reload goes to says it puts them back (upd.carries); "away" never offers Reload.
-const updatedWords = () => (upd.carries ? UPDATE_WORDS.updated : UPDATE_WORDS.updatedNoCarry);
-const updateBand = () => (upd.state === "ok" ? "" : `<div class="or-notice ${upd.state === "updated" ? "accent" : "warn"} band upd" role="status"><p>${esc(upd.state === "updated" ? updatedWords() : UPDATE_WORDS.away)}</p>${upd.state === "updated" ? `<button class="or-btn small" type="button" data-update-reload>${esc(UPDATE_WORDS.reload)}</button>` : ""}</div>`);
+const updateBand = () => { const b = bandOf({ state: upd.state, carries: upd.carries, turning: turnOn.turning, added: turnOn.added, now: Date.now() }); return !b ? ""
+  : `<div class="or-notice ${b.tone} band upd" role="status"><p>${esc(b.text)}</p>${b.reload ? `<button class="or-btn small" type="button" data-update-reload>${esc(UPDATE_WORDS.reload)}</button>` : ""}${
+    b.open ? `<a class="or-btn small" href="/apps/${encodeURIComponent(b.open.id)}" data-turned-open>${esc(TURN_ON_WORDS.open(b.open.name))}</a><button class="or-btn small ghost" type="button" data-turned-dismiss>${esc(TURN_ON_WORDS.dismiss)}</button>` : ""}</div>`; };
 function drawUpdate() {
   const sh = app.querySelector(":scope > openrig-shell"); if (!sh) return;
   sh.querySelector(":scope > .upd")?.remove();
-  if (upd.state !== "ok") sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", updateBand());
+  const band = updateBand(); if (band) sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", band);
 }
-upd.events.addEventListener("change", drawUpdate);
+upd.events.addEventListener("change", () => {
+  // Back after a turn-on's restart: offered only once Apps lists it (a turn-on that failed offers nothing; the Apps row or the agent says
+  // why). Not listed yet, Apps is asked again a few times (watchAdded); still not, the restart's words stay for the next time it's away.
+  const t = turnOn.turning;
+  if (upd.state === "ok" && t) void watchAdded({ t, current: (x) => turnOn.turning === x && upd.state === "ok", list: () => api("/api/studio/apps"),
+    done: (x) => { turnOn.turning = null; turnOn.added = onAppPage(x.id) ? null : { id: x.id, name: x.name }; drawUpdate(); } });
+  drawUpdate();
+});
 installWip();
 
 // The sidebar column (column.mjs): the person's collapse choice (S.col) and the route's own "no sidebar" (S.sideless, ctx.sideless).
@@ -388,6 +455,10 @@ export async function render({ soft = false } = {}) {
   // A place this Studio doesn't show isn't reachable by its URL either: it opens Home instead.
   if (!shownPlaces().includes(place)) { history.replaceState(null, "", landing()); return render(); }
   S.ctrl?.abort(); S.ctrl = new AbortController(); const signal = S.ctrl.signal;
+  // The turn-on band's app opened by any route (Apps opens it itself after its own Turn on): its offer is done.
+  if (turnOn.added && onAppPage(turnOn.added.id)) { turnOn.added = null; drawUpdate(); }
+  // A turn-on's restart isn't over because a page asked for the app's URL (an answer from before the restart is ok too): it ends only once
+  // Apps lists the app (watchAdded's done), which then skips the offer for a page already on it.
   const t0 = performance.now();
   // A redraw keeps where the person was scrolled.
   const scrolls = soft ? [...app.querySelectorAll(".vmain, .vside")].map((el) => el.scrollTop) : null;
@@ -447,7 +518,11 @@ export async function render({ soft = false } = {}) {
   // changed badge never redraws the page.
   if (soft || performance.now() - S.badgesAt < 30_000) return;
   S.badgesAt = performance.now();
-  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (!signal.aborted && n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
+  const at = viewerAt;   // the pass belongs to the viewer it ran under: no badge completion may land in the next viewer's strip
+  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) {
+    if (p.id === "needs") { void needsBadge().catch(() => {}); continue; }   // the shared flight: its own signal, its own viewer guard, its own markRead
+    Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (signal.aborted || viewerAt !== at) return; if (n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
+  }
 }
 
 // ---------- events ----------
@@ -474,10 +549,16 @@ document.addEventListener("or-drawer-close", (e) => { if (!S.closingDrawer && e.
 // People's "Add me" made this browser's person (the host set the Viewing as pick): read who's viewing again for the header and badges, in
 // place, never a remount (People keeps its own line that says so).
 document.addEventListener("studio-person-changed", async () => {
-  cache.reset(); S.badges = {}; S.badgesAt = -Infinity;
+  cache.reset(); S.badges = {}; S.badgesAt = -Infinity; viewerAt++; title.reset();
   S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed();
 });
 document.addEventListener("toggle", (e) => { if (e.target?.matches?.("[data-account-menu]") && e.target.open && S.info.choosable) { loadPeople(); drawYouMenu(); } }, true);
+// The icon-badge switch: one change, the one moment a permission may be asked (where the platform needs one); refused, it goes
+// back off and the menu says why.
+document.addEventListener("change", (e) => {
+  const t = e.target?.closest?.("[data-icon-badge]"); if (!t || !app.contains(t)) return;
+  void title.setIconOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { S.iconBadgeWhy = r.ok ? "" : (r.why ?? ""); refreshIconBadgeSwitch(); });
+});
 document.addEventListener("click", (e) => {
   const t = e.target.closest("a,button"); if (!t || !app.contains(t)) return;
   if (t.dataset.updateReload !== undefined) {   // the update band's: carry only into a version that puts the words back
@@ -488,6 +569,8 @@ document.addEventListener("click", (e) => {
     });
     return;
   }
+  // The turn-on band's Open (a link, followed below) and Dismiss: either way it's done.
+  if (t.dataset.turnedOpen !== undefined || t.dataset.turnedDismiss !== undefined) { turnOn.added = null; drawUpdate(); if (t.dataset.turnedDismiss !== undefined) return; }
   if (t.dataset.sidebar) { toggleSidebar(t); return; }
   if (t.id === "vx") { go(withPeek(null), { replace: true }); return; }
   if (t.dataset.peopleRetry) { loadPeople(); drawYouMenu(); return; }
@@ -495,7 +578,7 @@ document.addEventListener("click", (e) => {
     api("/api/studio/person", { method: "POST", body: { person: t.dataset.personDefault ? null : t.dataset.person } }).then(async (r) => {
       if (r.ok === false) { const m = app.querySelector("#peoplemsg"); if (m) m.textContent = r.why; return; }
       cache.reset();   // another person's view: nothing read for the last one is reused
-      S.badges = {}; S.badgesAt = -Infinity;
+      S.badges = {}; S.badgesAt = -Infinity; title.reset(); viewerAt++;
       S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed(); render();
     }); return;
   }

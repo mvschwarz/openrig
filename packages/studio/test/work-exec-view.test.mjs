@@ -40,11 +40,32 @@ test("Core's execution view reduced as the TUI does: plan order, states, problem
   assert.equal(by["01-menu"].after, null, "depends_on not recorded reads unknown, never none");
   assert.deepEqual(x.closed, [{ id: "M.5", dir: "05-old", state: "closed" }]);
   assert.equal(x.waves[1].reviewModel, "MEDIUM: one review");
-  assert.deepEqual([x.complete, x.total, x.working, x.waiting], [1, 5, 1, 1], "the closed slice counts as complete, as the TUI counts it");
+  assert.deepEqual([x.complete, x.total, x.working, x.waiting], [0, 5, 1, 1], "a closed slice with no accepted outcome isn't done, as the TUI counts it");
   assert.deepEqual(x.now.map((n) => n.dir), ["02-prices", "03-fonts"]);
   assert.equal(x.next.dir, "01-menu"); assert.equal(x.next.words, null, "no reason recorded: just the slice, never a guessed one");
   assert.equal(by["02-prices"].ladder.find((r) => r.rung === "built").state, "not recorded");
   assert.equal(by["02-prices"].ladder.find((r) => r.rung === "live").state, "not applicable");
+});
+
+// One meaning of done in Studio and the TUI (execution-model.ts outcomeComplete): a slice is done when its outcome is accepted. Closed or
+// declared done without that reads as closed, not done; a closed slice whose outcome was accepted is done.
+test("a slice is done only when its outcome is accepted, as the TUI counts it: closed or declared done alone isn't done", () => {
+  const accepted = { configured: true, state: "ready", items: [{ state: "accepted" }] };
+  const row = (dirs) => ({ derived_at: "2026-12-16T05:00:00Z", q1_lanes: [], q3_care: [], q5_park: [],
+    q2_sequencing: dirs.map(([dir, id]) => seq(dir, id)), q4_ladder: dirs.map(([dir, id, word, bucket]) => ladder(dir, id, word, bucket)),
+    readiness: { slices: dirs.filter((d) => d[4]).map(([dir]) => ({ scope: dir, readiness: accepted })) } });
+  // Closed with an accepted outcome: done. Closed without one, and declared done without one: not done.
+  const mixed = reduceExecution(row([["01-a", "M.1", "closed-stale", "closed", true], ["02-b", "M.2", "closed-stale", "closed"], ["03-c", "M.3", "done", "done"]]));
+  assert.deepEqual([mixed.complete, mixed.total, mixed.open], [1, 3, true]);
+  assert.notEqual(mixed.nextWhy, "Every slice is done.");
+  assert.equal(plan.EXEC_WORDS.progressLine(mixed), "1 of 3 slices done");
+  // Every slice closed, none accepted: the mission is still in progress, never "Done".
+  const shut = reduceExecution(row([["01-a", "M.1", "closed-stale", "closed"], ["02-b", "M.2", "closed-stale", "closed"]]));
+  assert.deepEqual([shut.complete, shut.open], [0, true]);
+  assert.notEqual(shut.nextWhy, "Every slice is done.");
+  // Every outcome accepted (one of them also closed): Done.
+  const all = reduceExecution(row([["01-a", "M.1", "closed-stale", "closed", true], ["02-b", "M.2", "active", "active", true]]));
+  assert.deepEqual([all.complete, all.open, all.next, all.nextWhy], [2, false, null, "Every slice is done."]);
 });
 
 test("the route: mission and project as written; an older Core or a refusal reads as no view", async () => {
@@ -63,7 +84,7 @@ test("the mission page leads with how the work runs: Now / Next / Progress, then
   const h = toHtml(plan.executionHtml(d, ctx)), t = h.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
   assert.match(t, /How the work runs · In progress · 5 slices/);
   // The glance's Progress cell: the count with its bar, then the TUI's own progress line.
-  assert.match(t, /Progress 1 of 5 slices done · 1 working · 1 waiting/);
+  assert.match(t, /Progress 0 of 5 slices done · 1 working · 1 waiting/, "the closed slice has no accepted outcome, so it is not done");
   // The board: the process left to right, every step shown with its count.
   assert.deepEqual([...h.matchAll(/data-step="([a-z]+)"/g)].map((m) => m[1]), ["planned", "building", "review", "qa", "proven"]);
   const col = (k) => h.slice(h.indexOf(`data-step="${k}"`), h.indexOf("data-step=", h.indexOf(`data-step="${k}"`) + 10) >>> 0 || undefined);
