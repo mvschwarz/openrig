@@ -790,7 +790,7 @@ test("a load begun before a failed save, answered after it, keeps the page's new
   assert.equal(store.unsaved("board"), false);
 });
 
-// The desk's F1 on KpHtY: the older read answers while the save is still on its way (its POST not yet back). The page's list is the one
+// KpHtY: the older read answers while the save is still on its way (its POST not yet back). The page's list is the one
 // being saved, not the board as read: handing back the older board drops the new mark, and the next save would then remove it from the
 // board too (the base would carry it). Whether that save then works or fails, the mark stays.
 for (const outcome of ["works", "fails"]) test(`an older load answered while a save is still on its way keeps the mark being saved (the save ${outcome})`, async () => {
@@ -826,7 +826,7 @@ function sdkLayer(store) {
   };
 }
 
-// KpHtb (Major), Root's (b): a mark drawn while the layer moves to another board is kept for the board it was drawn on, shown there once
+// KpHtb (Major): a mark drawn while the layer moves to another board is kept for the board it was drawn on, shown there once
 // that board's read answers, and saved there; the old board's marks never move. No second draw.
 test("a mark drawn during a switch to a new board lands on that board, shown without a redraw; the old board's marks never move", async () => {
   const { annotationStore } = await host();

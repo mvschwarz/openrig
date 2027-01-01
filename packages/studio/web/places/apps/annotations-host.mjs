@@ -123,7 +123,7 @@ export function annotationStore(ctx, signal) {
   // that moment names the new board but carries the old board's list (KpHtb). Written as it is, it would copy the old board's marks into
   // the new one. So it's never written as it is: only the marks the person drew then (ids the old board's list doesn't have) are kept for
   // the board they were drawn on, pending, and saved there once that board's load answers, in the list the layer then shows. Existing marks
-  // never move between boards, and the person never draws again (Root's (b), 01-01). A poll's reload of the same board leaves it as it is.
+  // never move between boards, and the person never draws again. A poll's reload of the same board leaves it as it is.
   /** @type {string | null} */ let current = null;
   /** @type {Map<string, unknown[]>} */ const pending = new Map();
   /** @type {Map<string, { resolve: () => void, reject: (e: unknown) => void }[]>} */ const waiting = new Map();
@@ -133,7 +133,7 @@ export function annotationStore(ctx, signal) {
   /** @type {Map<string, number>} */ const edits = new Map();
   /** @type {Map<string, unknown[]>} */ const mineUnsaved = new Map();
   // The list of the latest save this page began on each board, from the moment it begins: until its answer comes back, held is still the
-  // board as last read, so a load answering meanwhile must hand back this list (the desk's F1 on KpHtY).
+  // board as last read, so a load answering meanwhile must hand back this list (KpHtY).
   /** @type {Map<string, unknown[]>} */ const latest = new Map();
   /** A list with these marks in it: each replaces the one of its id, or is added at the end. */
   const withMarks = (/** @type {unknown[]} */ list, /** @type {unknown[]} */ marks) => {
