@@ -141,6 +141,7 @@ test('the overviews group by project; a retired service folds away; no green',as
   const groups=[{project:'ops',title:'Shop Ops',services:ok.filter((m)=>m.workshape==='service'),missions:ok.filter((m)=>m.workshape!=='service')}];
   const h=servicesOverview(groups,ctx);
   for(const w of['<h2 class="t" style="margin-top:4px">Services</h2>','Standing responsibilities others rely on.','Shop Ops','Accounts','Support','admin-a','standby agent-a','Grouped by project.'])assert.ok(h.includes(w),w);
+  assert.match(h, /<span class="sub">Stuck<\/span><b class="bad">2<\/b>/, 'both stuck items belong to one service');
   assert.ok(!h.includes('dot ok'),'no green');
   const ret=servicesOverview([{...groups[0],services:groups[0].services.map((m)=>m.id==='legacy'?{...m,service:{...m.service,status:'retired'}}:m)}],ctx);assert.match(ret,/Retired \(1\)/);
   const mo=missionsOverview(groups,ctx,(m)=>`<a class="rel">${m.title}</a>`);

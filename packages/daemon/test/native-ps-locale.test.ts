@@ -36,7 +36,7 @@ function installLocaleAwarePs(): string {
     '  *) started="Mi 30 Sep 21:44:48 2026" ;;',
     "esac",
     'case "$2" in',
-    '  *ucomm*) printf \'%s\\n\' "PID PPID PGID TPGID UCOMM STARTED COMMAND" "101 1 101 101 codex $started codex resume tok-1 $OPENRIG_PS_MARKER" "102 1 102 102 zsh $started -zsh" ;;',
+    '  *ucomm*) printf \'%s\\n\' "PID PPID PGID TPGID STAT UCOMM STARTED COMMAND" "101 1 101 101 S+ codex $started codex resume tok-1 $OPENRIG_PS_MARKER" "102 1 102 102 S+ zsh $started -zsh" ;;',
     '  *) printf \'%s\\n\' "PID PPID STARTED COMMAND" "101 1 $started codex resume tok-1 $OPENRIG_PS_MARKER" "102 1 $started -zsh" ;;',
     "esac",
     "",

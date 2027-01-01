@@ -364,3 +364,11 @@ describe("preview slots in the UI's config", () => {
     expect(desk[3]).toEqual({ port: 9484, origin: loopback(9484), origins: [loopback(9484)] });
   });
 });
+
+
+it("a later owned preview's Serve route is discovered without turning it into an initial port preference", () => {
+  const served = { origins: [], publicOrigins: [], slots: { 12001: { origins: ["https://box.tailnet.example:12001"], publicOrigins: [] } } };
+  const previews = localStudioComposition({ ...options(), served }).uiConfig.previews;
+  expect(previews.slots.map(s => s.port)).toEqual([9481, 9482, 9483, 9484]);
+  expect(previews.routes).toEqual([{ port: 12001, origin: "http://127.0.0.1:12001", origins: ["http://127.0.0.1:12001", "https://box.tailnet.example:12001"] }]);
+});

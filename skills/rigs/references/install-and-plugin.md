@@ -25,7 +25,8 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   https://openrig.dev/docs/setup-reference#before-you-start. Setup
   checks Node, tmux and the logins. It installs tmux (with Homebrew, when present) or the chosen harness (with npm) if
   either is missing, installs Herdr for the OpenRig view unless they decline it (`--no-herdr`), and adds an OpenRig
-  block to `~/.tmux.conf`, so say all of that first. It doesn't start the daemon. Then `rig doctor`. A login it reports
+  block to `~/.tmux.conf`, so say all of that first, in one message with the CLI install itself, before you run
+  either (SKILL.md step 1 has the words). It doesn't start the daemon. Then `rig doctor`. A login it reports
   missing isn't harmless: say which one, and that a team may need it (`starter` runs its reviewer on Codex). Pass it on
   in the handoff so the operator fits the team before anything starts.
 

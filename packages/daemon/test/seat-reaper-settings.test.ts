@@ -20,10 +20,10 @@ function withoutSeatScaleEnv<T>(run: () => T): T {
 
 
 
-it("registers the same six seat-scale keys in both settings twins", () => {
+it("registers the same seven seat-scale keys in both settings twins", () => {
   // Given the daemon and CLI's machine-consumed key lists.
   const cli = readFileSync(new URL("../../cli/src/config-store.ts", import.meta.url), "utf8");
-  const expected = ["enabled", "observe", "idle_threshold_minutes", "max_reaps_per_24h", "protected_rigs", "opt_in_rigs"]
+  const expected = ["enabled", "observe", "idle_threshold_minutes", "max_reaps_per_24h", "on_demand_quiet_seconds", "protected_rigs", "opt_in_rigs"]
     .map(key => `policies.seat_scale.${key}`);
   // When selecting the new namespace.
   const keys = SETTINGS_VALID_KEYS.filter(key => key.startsWith("policies.seat_scale."));
@@ -41,7 +41,7 @@ it("defaults to disabled observation and validates policy limits", () => {
   const values = withoutSeatScaleEnv(() => SETTINGS_VALID_KEYS.filter(key => key.startsWith("policies.seat_scale."))
     .map(key => store.resolveOne(key).value));
   // Then default posture and bounds are conservative.
-  expect(values).toEqual([false, true, 240, 12, '["coordination"]', "[]"]);
+  expect(values).toEqual([false, true, 240, 12, 120, '["coordination"]', "[]"]);
   const cli = new ConfigStore(join(root, "config.json"));
   for (const key of SETTINGS_VALID_KEYS.filter(key => key.startsWith("policies.seat_scale."))) {
     expect(cli.resolveOne(key).value).toEqual(store.resolveOne(key).value);
@@ -57,6 +57,9 @@ it("rejects non-hours thresholds and malformed rig lists in both twins", () => {
   for (const store of stores) {
     expect(() => store.set("policies.seat_scale.idle_threshold_minutes", "59")).toThrow();
     expect(() => store.set("policies.seat_scale.max_reaps_per_24h", "0")).toThrow();
+    // An on_demand seat's quiet window: whole seconds, 30..86400.
+    expect(() => store.set("policies.seat_scale.on_demand_quiet_seconds", "29")).toThrow();
+    expect(() => store.set("policies.seat_scale.on_demand_quiet_seconds", "86401")).toThrow();
     expect(() => store.set("policies.seat_scale.protected_rigs", "coordination")).toThrow();
     expect(() => store.set("policies.seat_scale.opt_in_rigs", '[42]')).toThrow();
     // #3836 review: both writers reject what the daemon's zod reader rejects — a cap the

@@ -51,12 +51,15 @@ test("Core's answer: a refusal says nothing was sent; a timeout or 5xx is never 
 test("host.mjs lets a queue create through only in exactly the Ask row's shape", async () => {
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   const def = src.slice(src.indexOf("const ASK_FIELDS"), src.indexOf("const daemonPost"));
-  const studioAsk = new Function(`${def}; return studioAsk;`)();
+  const identity = src.slice(src.indexOf("export const isPrincipal"), src.indexOf("const DOOR_WORDS")).replaceAll("export const ", "const ");
+  const studioAsk = new Function(`${identity}\n${def}; return studioAsk;`)();
   const row = askRow({ hostId: "box2", seat: "lead@team", actor: "maya@external", text: "Is it green?\nDetails" });
   assert.equal(row.summary, "Is it green?");
   assert.equal(studioAsk("/api/queue/create", row), true);
   assert.equal(studioAsk("/api/queue/create", askRow({ hostId: "box2", seat: "lead@team", actor: "maya@external", text: "Hi", actedBy: "visitor@example.com" })), true, "the one acted-by tag naming who typed it");
   // Someone a door admits with no person and no email: the Ask goes, named exactly so; any other acted-by with a space is still refused.
+  const longEmail = `${"p".repeat(64)}@${Array(3).fill("a".repeat(60)).join(".")}.test`;
+  assert.equal(studioAsk("/api/queue/create", askRow({ hostId: "box2", seat: "lead@team", actor: "human@host", text: "Hi", actedBy: longEmail })), true, "an admitted long email uses the same metadata shape");
   const nobody = askRow({ hostId: "box2", seat: "lead@team", actor: "human@host", text: "Hi", actedBy: "Someone signed in to this Studio" });
   assert.deepEqual(nobody.tags, [ASK_TAG, "acted-by:Someone signed in to this Studio"]);
   assert.equal(studioAsk("/api/queue/create", nobody), true, "the door's no-person name goes through the gate");

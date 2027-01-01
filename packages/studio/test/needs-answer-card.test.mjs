@@ -309,9 +309,10 @@ test("an answer: Sending… on Decide, then Answered · just now in place, with 
   assert.equal(gone, 0, "the view isn't entered again");
 });
 
-// An answer takes its card out of Current at once: one line says what was decided and who it went to, and the next
-// card opens. Later does the same, with Undo; an answer has none (it has already gone to the agent).
-test("click through: an answer leaves Current at once, its line says what and to whom, and the next card opens", async () => {
+// An answer takes its card out of Current at once: one line says what was decided and who it went to. A click leaves that line where the
+// card was and opens nothing, so the page doesn't jump; the triage keys still move on. Later does the same, with Undo; an answer has none
+// (it has already gone to the agent).
+test("an answer by click leaves Current at once, its line where the card was says what and to whom, and no other card opens", async () => {
   const a = itemOf("qitem-ct-a", { ask: { intent: "decision", questions: [q1] } }), b = itemOf("qitem-ct-b", { ask: { intent: "decision", questions: [q1] } });
   const closed = { ...a, open: false, ask: { ...a.ask, recorded: { text: "Yes", by: { kind: "you" } } } };
   const went = [];
@@ -321,13 +322,10 @@ test("click through: an answer leaves Current at once, its line says what and to
   await needs.main(e, { layer: "current", stream: "all", open: a.id }, ctx, signal);
   await decideYes(e, a.id);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(went.length, 1, "one move: to the next card");
-  assert.match(went[0], /open=qitem-ct-b/);
-  const next = el();
-  await needs.main(next, { layer: "current", stream: "all", open: b.id }, ctx, signal);
-  assert.doesNotMatch(next.innerHTML, /data-open="qitem-ct-a"/, "the answered card isn't in the list");
-  assert.match(next.innerHTML, /data-answered-line[\s\S]*Plan qitem-ct-a[\s\S]*Yes\.[\s\S]*Sent to harbor-lead\.[\s\S]*In History ›/, "what was decided, and who it went to");
-  assert.match(next.innerHTML, /data-open="qitem-ct-b"[^>]*aria-expanded="true"/, "the next card is open");
+  assert.equal(went.length, 0, "no move: the page stays where it is");
+  assert.doesNotMatch(e.innerHTML, /data-open="qitem-ct-a"/, "the answered card isn't in the list");
+  assert.match(e.innerHTML, /<article class="ask-card nd-doneat" data-line-for="qitem-ct-a">[\s\S]*data-answered-line[\s\S]*Plan qitem-ct-a[\s\S]*Yes\.[\s\S]*Sent to harbor-lead\.[\s\S]*In History ›[\s\S]*data-open="qitem-ct-b"/, "what was decided, and who it went to, where the card was");
+  assert.doesNotMatch(e.innerHTML, /aria-expanded="true"/, "no card is open");
 });
 
 test("Later takes the card out with one line and Undo; Undo puts it back in Current", async () => {
@@ -377,9 +375,9 @@ test("Decline on a gone asker's card says it wasn't told, at once and after", as
   assert.doesNotMatch(e.innerHTML, /is told you won|Tell it yourself in Talk/);
 });
 
-// The Decline line stays on screen from the click to its last words: while the asker is told, and while the page reads its list again
-// for the next card (it used to blank there, between the answer from the server and the newly read page).
-test("Decline's line never blanks: 'Telling the asker…' at once, then its last words through the next card's read", async () => {
+// The Decline line stays on screen from the click to its last words, while the asker is told (it used to blank between the answer from
+// the server and the next read).
+test("Decline's line never blanks: 'Telling the asker…' at once, then its last words where the card was", async () => {
   const a = itemOf("qitem-dk-a"), b = itemOf("qitem-dk-b");
   const defer = () => { let go; const p = new Promise((r) => { go = r; }); return { p, go }; };
   const post = defer(), went = [];
@@ -392,16 +390,10 @@ test("Decline's line never blanks: 'Telling the asker…' at once, then its last
   assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. Telling the asker…/, "at once, while the asker is told");
   post.go({ ok: true, id: a.id, record: { layer: "withdrawn" }, tell: { told: true } });
   await click; await new Promise((r) => setTimeout(r, 5));
-  assert.equal(went.length, 1); assert.match(went[0], /open=qitem-dk-b/, "the next card opens");
-  // The page enters itself again for the next card; its list is read again (slowly here). The line is there the whole time.
-  const read = defer(), next = el();
-  const entry = needs.main(next, { layer: "current", stream: "all", open: b.id }, { ...ctx, api: async (_u, o) => (o?.method === "POST" ? null : read.p) }, signal);
-  await new Promise((r) => setTimeout(r, 5));
-  assert.match(next.innerHTML, /or-wait-what">Reading what&#39;s waiting on you…/, "still reading");
-  assert.match(next.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. [^<]+ is told you won't answer it\./, "the line stays while the list is read");
-  read.go(body("maya-dk", [b])); await entry;
-  assert.match(next.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. [^<]+ is told you won't answer it\./, "and once it's read");
-  assert.match(next.innerHTML, /data-open="qitem-dk-b"[^>]*aria-expanded="true"/);
+  // By click: no other card opens and the page doesn't enter itself again, so the line stays where the card was, with its last words.
+  assert.equal(went.length, 0, "no move");
+  assert.match(e.innerHTML, /data-line-for="qitem-dk-a"><p class="nd-done" role="status" data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. [^<]+ is told you won't answer it\./, "its last words, in its place");
+  assert.doesNotMatch(e.innerHTML, /aria-expanded="true"/, "no card is open");
 });
 
 // An update's Acknowledge and Hide say what they did in one plain line, as Later does (no Undo); the newest line shows.
@@ -637,4 +629,60 @@ test("the Saves as line shows words with a pick at their question, as the Decisi
   assert.equal(decisionOf(one, notes, { q1: "yes" }).decision, "Yes: Only weekdays");
   const two = itemOf("ask-saves-two", { ask: { intent: "decision", questions: [q1, q2], answers: {} } });
   assert.equal(decisionOf(two, new Map([["own:ask-saves-two", "Only weekdays"]]), { q1: "yes" }).decision, "Yes");
+});
+
+// Two answers to one card in flight: an older one's reply that comes back last decides nothing unless it landed.
+async function lateAfterNewer(viewKey, late, newer) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const it = itemOf(viewKey, { ask: { intent: "decision", questions: [q1] } });
+  const e = el(), route = { layer: "current", stream: "all", open: it.id };
+  let n = 0;
+  const replies = [async () => ({ ok: false, status: 0, why: "This machine isn't answering." }), async () => { await sleep(150); return late(it); }, async () => newer(it)];
+  const ctx = { ...ctxOf(viewKey, [it], null), api: async (_u, o) => (o?.method === "POST" ? replies[Math.min(n++, replies.length - 1)]() : body(viewKey, [it])) };
+  await needs.main(e, route, ctx, signal);
+  await decideYes(e, it.id);   // Yes: not confirmed, so its own check goes out
+  await sleep(50);             // the check is still on its way when No is decided
+  await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "no" } }) } });
+  await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { decide: it.id } }) } });
+  await sleep(200);
+  await needs.main(e, route, ctx, signal);
+  return { html: e.innerHTML, posts: n };
+}
+const closedWith = (it, o, text) => ({ ...it, open: false, ask: { ...it.ask, answers: { q1: o }, recorded: { text, by: { kind: "you" }, provenance: null } } });
+
+test("an older answer's check that comes back unconfirmed after a newer answer was recorded leaves the newer answer's receipt", async () => {
+  const was = answerTiming.recheckMs; answerTiming.recheckMs = 20;
+  try {
+    const r = await lateAfterNewer("v-late-unknown", () => ({ ok: false, status: 0, why: "This machine isn't answering." }), (it) => ({ ok: true, outcome: "recorded", item: closedWith(it, "no", "No") }));
+    assert.equal(r.posts, 3);
+    assert.doesNotMatch(r.html, /Not confirmed/, "No was recorded; Yes's late check changes nothing");
+    assert.match(r.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), /No\. Answered as you/, "No's receipt stays, and the card stays answered");
+  } finally { answerTiming.recheckMs = was; }
+});
+
+test("an older answer's check that finds it landed still says so when a newer answer came back as not sent", async () => {
+  const was = answerTiming.recheckMs; answerTiming.recheckMs = 20;
+  try {
+    const r = await lateAfterNewer("v-late-landed", (it) => ({ ok: false, status: 409, outcome: "changed", why: "This is done now.", item: closedWith(it, "yes", "Yes") }),
+      (it) => ({ ok: false, status: 409, outcome: "changed", why: "This is closed now, so your answer wasn't sent.", item: closedWith(it, "yes", "Yes") }));
+    assert.equal(r.posts, 3);
+    assert.doesNotMatch(r.html, /wasn(?:&#39;|')t sent/, "Yes landed: never 'your answer wasn't sent'");
+    assert.match(r.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), /Yes\. Answered as you/, "Yes's own receipt");
+  } finally { answerTiming.recheckMs = was; }
+});
+
+test("'Still checking' comes back 30 minutes after the team check finished, however often the page is drawn in between", async () => {
+  const now0 = Date.now, T = Date.parse("2026-12-29T03:00:00Z");
+  try {
+    const it = itemOf("ask-check-window", { ask: { intent: "decision", questions: [q1] } });
+    const read = (over) => ({ ...ctxOf("v-check-window", [it], null), api: async () => ({ ...body("v-check-window", [it]), ...over }) });
+    const e = el(), route = { layer: "current", stream: "all", open: it.id };
+    Date.now = () => T;
+    await needs.main(e, route, read({}), signal);   // the team check is done
+    Date.now = () => T + 20 * 60_000;                 // a draw with no new read (a choice picked on the open card)
+    await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "yes" } }) } });
+    Date.now = () => T + 45 * 60_000;                 // the server checks again, and it's been 45 minutes since the check finished
+    await needs.main(e, route, read({ conditionsRefreshing: true }), signal);
+    assert.match(e.innerHTML, /Still checking whether any of your agents is stuck/);
+  } finally { Date.now = now0; }
 });

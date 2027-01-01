@@ -1,3 +1,4 @@
+import { readClaudeDenyInsteadOfPromptingForLaunch } from "./domain/claude-permission-rules.js";
 import { withClaudeSeatFolder } from "./adapters/claude-settings-transport.js";
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
 import { applySeatRenameConfigMove } from "./domain/seat-rename-config.js";
@@ -13,6 +14,7 @@ import { ActivityGrantStore } from "./domain/activity-grants.js";
 import { judgeContextGrantDelivery, runnerGrantIssuer } from "./domain/runner-grant-launch.js";
 import { piAccountStateRoot } from "./domain/pi-account-state.js";
 import { SeatColdStarter } from "./domain/seat-cold-start.js";
+import { readSeatOnDemand } from "./domain/seat-standby.js";
 import { StandbySends } from "./domain/standby-send.js";
 import { EnvironmentStartup } from "./domain/environment-startup.js";
 import { EnvironmentPlatform } from "./domain/environment-platform.js";
@@ -27,7 +29,7 @@ import { TerminalPolicyStore } from "./domain/terminal-policy.js";
 import { daemonDatabaseWarnings } from "./daemon-db-path.js";
 import { physicalSessionName } from "./domain/session-registry.js";
 import { WakeGate, recordWatchdogWakes, wakeSeatResolver } from "./domain/wake-gate.js";
-import { ProviderHoldsStore, WakeAttemptsStore, wakeDecisionReader } from "./domain/wake-records.js";
+import { ProviderHoldsStore, WakeAttemptsStore, providerHoldReader, wakeDecisionReader } from "./domain/wake-records.js";
 import { ProviderHoldReconciler, providerHoldSeedSeats } from "./domain/provider-hold-reconciler.js";
 import { makeWatchdogDeliver, remoteSeatOfTarget, watchdogQueueWriters } from "./domain/watchdog-delivery.js";
 import { fileURLToPath } from "node:url";
@@ -161,7 +163,7 @@ import { ResumeMetadataRefresher } from "./domain/resume-metadata-refresher.js";
 import { observeCodexPaneProcess, observeClaudePaneStartedAt, listNativeProcessesOrThrow, listNativeProcesses } from "./domain/native-process-lineage.js";
 import { TranscriptStore } from "./domain/transcript-store.js";
 import { resumeRunningTranscriptCaptures, wireTranscriptCaptureStops } from "./domain/transcript-capture.js";
-import { probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting, sendReceipt, type SendResult } from "./domain/session-transport.js";
+import { makeLivePermissionPromptReader, probeSessionActivity, SessionTransport, inspectComposerInput, draftDeliveryAllows, readDraftDeliverySetting, sendReceipt, type SendResult } from "./domain/session-transport.js";
 import { AgentActivityStore, seatSignedOut } from "./domain/agent-activity-store.js";
 import { nodeExecutorConfirmedStopped, readCurrentSeatActivity, readSeatActivityAsRigPs } from "./domain/node-inventory.js";
 import { HistoryQuery } from "./domain/history-query.js";
@@ -259,7 +261,7 @@ import {
 import { MissionControlAuditBrowse } from "./domain/mission-control/audit-browse.js";
 import { MissionControlNotificationDispatcher } from "./domain/mission-control/notification-dispatcher.js";
 import { notificationAdapterFromEnv } from "./domain/mission-control/notification-adapter-from-env.js";
-import { OPENRIG_HOME } from "./openrig-compat.js";
+import { OPENRIG_HOME, userHome } from "./openrig-compat.js";
 import { homeIsolationAdvisory } from "./domain/home-isolation.js";
 import { CodexConfigChanges } from "./domain/codex-config-changes.js";
 import { materializeBuiltinPolicyReference } from "./domain/builtin-policy-reference.js";
@@ -420,7 +422,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // This daemon's own routes, once they exist: a watchdog reminder for another host's seat, and an idle lead notice for a
   // lead on another host, go through its queue create.
   let selfApp: Hono | null = null;
-  const daemonHome = os.homedir();
+  // The account home even when HOME is empty (the shared rule in openrig-home.cjs): seats are launched with it.
+  const daemonHome = userHome();
   const configuredCodexHome = process.env.CODEX_HOME || undefined;
   const configuredClaudeHome = process.env.CLAUDE_CONFIG_DIR;
   if (configuredCodexHome && !nodePath.isAbsolute(configuredCodexHome)) {
@@ -805,23 +808,25 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // global default; per-seat windows are not wired to the live poll).
   const seatStructuralActivityService = new SeatStructuralActivityService(tmuxAdapter);
   const selfReportIdentities = new SeatIdentityStore(db);
+  // Built further down; the permission reader uses it to enlarge a pane too small to read.
+  let permissionReadTransport: SessionTransport | undefined;
   const seatActivityService = new SeatActivityService({
     tmux: tmuxAdapter,
     structuralActivity: seatStructuralActivityService,
     defaultWindowSeconds: 3,
-    permissionPromptReader: async (sessionName, runtime) => {
-      if (runtime === "claude-code") {
+    permissionPromptReader: makeLivePermissionPromptReader({
+      tmuxAdapter,
+      claudeInTmux: (sessionName) => {
         const context = sessionRegistry.findResumeContextByName(sessionName);
-        if (!context || context.runtime !== runtime
-            || sessionRegistry.getBindingForNode(context.nodeId)?.attachmentType !== "tmux") return null;
-      }
-      const activity = await probeSessionActivity({ sessionName, runtime, attachmentType: "tmux", tmuxAdapter,
-        visibleScreenOnly: runtime === "claude-code" });
-      if (activity.state === "unknown") return null;
-      if (runtime === "claude-code" && activity.state === "needs_input"
-          && !["permission_prompt", "selection_prompt"].includes(activity.reason)) return null;
-      return activity.state === "needs_input" && ["permission_prompt", "selection_prompt", "hook_trust_gate"].includes(activity.reason);
-    },
+        return context?.runtime === "claude-code"
+          && sessionRegistry.getBindingForNode(context.nodeId)?.attachmentType === "tmux";
+      },
+      binding: (sessionName) => {
+        const context = sessionRegistry.findResumeContextByName(sessionName);
+        return context ? sessionRegistry.getBindingForNode(context.nodeId) : null;
+      },
+      transport: () => permissionReadTransport,
+    }),
     permissionPromptChanged: (sessionName, confirmed, runtime, verified) => {
       const latest = agentActivityStore.getLatestForNode({ sessionName });
       // The record keeps whether the prompt was seen: an unverified confirmation still holds input as needs_input, and isn't a
@@ -1078,7 +1083,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const relay = claudeActivityRelayPath(OPENRIG_HOME);
   const readHookAssets = { exists: fs.existsSync, readFile: (file: string) => fs.readFileSync(file, "utf8") };
   const claudeLaunchTelemetry: ClaudeLaunchTelemetry = async (input) => {
+    const denyInsteadOfPrompting = readClaudeDenyInsteadOfPromptingForLaunch(db, input.nodeId, input.warnings);
     if (input.args.includes("--bare") || input.args.includes("--safe-mode")) {
+      if (denyInsteadOfPrompting !== undefined) input.warnings.push("Claude launch settings are disabled; the saved denyInsteadOfPrompting choice was not passed.");
       input.onStatusLineDecision?.({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
       return withClaudeSeatFolder(input.args, undefined, { openrigHome: OPENRIG_HOME, session: input.session },
         input.cwd, input.warnings, { onSeatFolderAdded: input.onSeatFolderAdded });
@@ -1129,7 +1136,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     if (!collector) input.warnings.push("OpenRig could not stage its Claude context collector in instance state.");
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events, seatFolder: input.seatFolder,
-      throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
+      throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId), denyInsteadOfPrompting,
       onStatusLineDecision: input.onStatusLineDecision, onSeatFolderAdded: input.onSeatFolderAdded,
       prepareLocalCleanup: collector && !input.keepProjectSettings
         ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
@@ -1628,11 +1635,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // skills.core_leave_out: the skills this machine keeps out of its copy (a digests skill it maintains itself, say), every start.
     const leaveOut = coreLeaveOutSkills(new ContextPackSettingsStore().resolveOne("skills.core_leave_out").value);
     await vendorService.ensureVendored("openrig-core", leaveOut);
+    // Global skills go under the account home skill discovery scans (profile-resolver.ts), even when HOME is empty.
     for (const skill of ["openrig-skills", "refocusing"]) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", skill, [
-          nodePath.join(os.homedir(), ".claude", "skills"),
-          nodePath.join(os.homedir(), ".agents", "skills"),
+          nodePath.join(daemonHome, ".claude", "skills"),
+          nodePath.join(daemonHome, ".agents", "skills"),
         ]);
       } catch (err) {
         console.error(`[openrig] global ${skill} skill setup warning: ${(err as Error).message}`);
@@ -1646,8 +1654,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       && fs.existsSync(nodePath.join(userPluginsDir, "openrig-core", "skills", "building-studio-apps", "SKILL.md"))) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", "building-studio-apps", [
-          nodePath.join(os.homedir(), ".claude", "skills"),
-          nodePath.join(os.homedir(), ".agents", "skills"),
+          nodePath.join(daemonHome, ".claude", "skills"),
+          nodePath.join(daemonHome, ".agents", "skills"),
         ]);
       } catch (err) {
         console.error(`[openrig] global building-studio-apps skill setup warning: ${(err as Error).message}`);
@@ -1660,8 +1668,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     try {
       const { getDaemonVersion } = await import("./domain/daemon-version.js");
       vendorService.ensureSkillDirGlobally(nodePath.resolve(import.meta.dirname, "../assets/skills/rigs"), "rigs", getDaemonVersion(), [
-        nodePath.join(os.homedir(), ".claude", "skills"),
-        nodePath.join(os.homedir(), ".agents", "skills"),
+        nodePath.join(daemonHome, ".claude", "skills"),
+        nodePath.join(daemonHome, ".agents", "skills"),
       ]);
     } catch (err) {
       console.error(`[openrig] global rigs skill setup warning: ${(err as Error).message}`);
@@ -2368,6 +2376,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       t.attachWakeGate(wakeGate);
       // PL-004 Phase A revision (R1): wire QueueRepository's wake-path so
       // create / handoff / handoff-and-complete nudge by default.
+      permissionReadTransport = t;
       queueRepoInstance.attachTransport(t);
       // PL-004 Phase B: wire classifier-lease-manager liveness check from
       // the sessions table. Lease holder is "alive" iff there is at least
@@ -3529,6 +3538,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     deps.seatReaper = new SeatReaperService({
       db, eventBus, activity: seatActivityService, guard: tmuxAdapter.deliveryGuard,
       postCompactStagePending: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
+      // On demand: the seat's saved launch recipe says so (member, else pod), as it says cold_start.
+      // Work that arrived while a stop was under way is woken again once it's done, which resumes the seat.
+      rewakeAfterStop: (sessionName) => queueRepoInstance.rewakeAfterStandbyStop(sessionName),
+      onDemand: (nodeId) => readSeatOnDemand(db, nodeId,
+        (db.prepare("SELECT logical_id FROM nodes WHERE id = ?").get(nodeId) as { logical_id: string } | undefined)?.logical_id),
       lifecycle: new SeatLifecycleService({ db, eventBus, rigRepo, sessionRegistry, tmuxAdapter }),
       capture: seat => deriveResumeToken({ runtime: seat.runtime, sessionName: seat.canonicalSessionName ?? "", nodeId: seat.nodeId }, {
         contextUsageStore, claudeProcessStartedAt, resumeTokenCapturer: resumeMetadataRefresher,
@@ -4081,10 +4095,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
     const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
     const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
-    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId });
+    const installationStore = new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId,
+      // Each listed seat's provider hold goes with its runtime: the hold in force for the seat's current occupant, as the wake
+      // decision reads it. A seat whose occupant the ledger can't name reads unknown, and is left out of the map (never a clear).
+      providerHold: providerHoldReader(providerHoldsStore, (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null) });
     deps.fleetInventory = new FleetInventoryExporter({
       installations: installationStore,
-      // Each enrollment's seat runtimes, in the same rounds, shared or not: sent again only when they changed.
+      // Each enrollment's seat runtimes and provider holds, in the same rounds, shared or not: runtimes when they changed, holds
+      // when they changed and once a minute after the account last acknowledged them.
       identities: { refreshRuntimes: (installation) => installationStore.refreshRuntimes(bindings, installation) },
       // Each enrollment's machine directory, read in the same rounds, shared or not; a provided directory file is read too.
       directory: new MachineDirectory(),

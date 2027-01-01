@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { defaultListProcesses } from "../src/adapters/codex-runtime-adapter.js";
 import { readNativeProcessArguments } from "../src/domain/native-process-arguments.js";
 import { findExactNativeResumeProcess, verifyCodexPaneProcess } from "../src/domain/native-process-lineage.js";
+import { readProcessTableCensusNow } from "../src/domain/process-table.js";
 // The fixture's synthetic PIDs must never inspect host processes.
 vi.mock("../src/domain/native-process-arguments.js", async importOriginal => ({
   ...await importOriginal<typeof import("../src/domain/native-process-arguments.js")>(),
@@ -24,20 +25,38 @@ afterEach(() => {
   if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
 });
 
+it("reads a zombie state from the macOS process census", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  scratch = fs.mkdtempSync(path.join(os.tmpdir(), "codex-process-read-"));
+  const output = [
+    "PID PPID PGID TPGID STAT UCOMM LSTART COMMAND",
+    "101 1 101 101 S+ codex Sat Jan  1 12:00:00 2000 codex",
+    "102 101 102 101 Z+ build Sat Jan  1 12:00:00 2000 build <defunct>",
+  ];
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  fs.writeFileSync(path.join(scratch, "ps"), `#!/bin/sh\nprintf '%s\\n' ${output.map(quote).join(" ")}\n`, { mode: 0o755 });
+  vi.stubEnv("PATH", scratch);
+  const census = await readProcessTableCensusNow();
+  expect(census.rows.map(row => ({ pid: row.pid, name: row.executableName, state: row.state }))).toEqual([
+    { pid: 101, name: "codex", state: "S" },
+    { pid: 102, name: "build", state: "Z" },
+  ]);
+});
+
 it("reads foreground identity through the real async executable and parser path", async () => {
   // ps is the process table's source off Linux.
   Object.defineProperty(process, "platform", { value: "darwin" });
   scratch = fs.mkdtempSync(path.join(os.tmpdir(), "codex-process-read-"));
   // A hermetic ps executable; no provider, tmux or daemon is launched.
   const output = [
-    "PID PPID PGID TPGID UCOMM LSTART COMMAND",
-    "101 1 101 102 zsh Sat Jan  1 12:00:00 2000 -zsh",
-    "102 101 102 102 node Sat Jan  1 12:00:00 2000 node /opt/bin/codex -C /project",
-    "103 102 102 102 codex Sat Jan  1 12:00:00 2000 /opt/vendor/bin/codex -C /project",
-    "104 1 104 -1 node Sat Jan  1 12:00:00 2000 node /tmp/other.js --label codex",
+    "PID PPID PGID TPGID STAT UCOMM LSTART COMMAND",
+    "101 1 101 102 S+ zsh Sat Jan  1 12:00:00 2000 -zsh",
+    "102 101 102 102 S+ node Sat Jan  1 12:00:00 2000 node /opt/bin/codex -C /project",
+    "103 102 102 102 S+ codex Sat Jan  1 12:00:00 2000 /opt/vendor/bin/codex -C /project",
+    "104 1 104 -1 S+ node Sat Jan  1 12:00:00 2000 node /tmp/other.js --label codex",
     // Linux task names may contain spaces (prctl PR_SET_NAME / process.title).
-    "106 1 106 -1 tmux: server    Sat Jan  1 12:00:00 2000 tmux new-session -d",
-    "107 1 107 -1 node (vitest 1) Sat Jan  1 12:00:00 2000 node (vitest 1)",
+    "106 1 106 -1 S+ tmux: server    Sat Jan  1 12:00:00 2000 tmux new-session -d",
+    "107 1 107 -1 S+ node (vitest 1) Sat Jan  1 12:00:00 2000 node (vitest 1)",
     "broken row",
     "105 1 105 0",
   ];
@@ -47,14 +66,14 @@ it("reads foreground identity through the real async executable and parser path"
     + `printf '%s\\n' ${output.map(quote).join(" ")}\n`, { mode: 0o755 });
   vi.stubEnv("PATH", scratch);
   const rows = await defaultListProcesses();
-  expect(fs.readFileSync(path.join(scratch, "args"), "utf8")).toBe("-Ao\npid,ppid,pgid,tpgid,ucomm,lstart,command\n");
+  expect(fs.readFileSync(path.join(scratch, "args"), "utf8")).toBe("-Ao\npid,ppid,pgid,tpgid,stat,ucomm,lstart,command\n");
   expect(rows).toEqual([
-    { pid: 101, ppid: 1, pgid: 101, tpgid: 102, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000", command: "-zsh" },
-    { pid: 102, ppid: 101, pgid: 102, tpgid: 102, executableName: "node", startedAt: "Sat Jan  1 12:00:00 2000", command: "node /opt/bin/codex -C /project" },
-    { pid: 103, ppid: 102, pgid: 102, tpgid: 102, executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "/opt/vendor/bin/codex -C /project", argv: null },
-    { pid: 104, ppid: 1, pgid: 104, tpgid: -1, executableName: "node", startedAt: "Sat Jan  1 12:00:00 2000", command: "node /tmp/other.js --label codex" },
-    { pid: 106, ppid: 1, pgid: 106, tpgid: -1, executableName: "tmux: server", startedAt: "Sat Jan  1 12:00:00 2000", command: "tmux new-session -d" },
-    { pid: 107, ppid: 1, pgid: 107, tpgid: -1, executableName: "node (vitest 1)", startedAt: "Sat Jan  1 12:00:00 2000", command: "node (vitest 1)" },
+    { pid: 101, ppid: 1, pgid: 101, tpgid: 102, state: "S", executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000", command: "-zsh" },
+    { pid: 102, ppid: 101, pgid: 102, tpgid: 102, state: "S", executableName: "node", startedAt: "Sat Jan  1 12:00:00 2000", command: "node /opt/bin/codex -C /project" },
+    { pid: 103, ppid: 102, pgid: 102, tpgid: 102, state: "S", executableName: "codex", startedAt: "Sat Jan  1 12:00:00 2000", command: "/opt/vendor/bin/codex -C /project", argv: null },
+    { pid: 104, ppid: 1, pgid: 104, tpgid: -1, state: "S", executableName: "node", startedAt: "Sat Jan  1 12:00:00 2000", command: "node /tmp/other.js --label codex" },
+    { pid: 106, ppid: 1, pgid: 106, tpgid: -1, state: "S", executableName: "tmux: server", startedAt: "Sat Jan  1 12:00:00 2000", command: "tmux new-session -d" },
+    { pid: 107, ppid: 1, pgid: 107, tpgid: -1, state: "S", executableName: "node (vitest 1)", startedAt: "Sat Jan  1 12:00:00 2000", command: "node (vitest 1)" },
   ]);
   // A rejected helper (including a policy timeout) must leave the table intact.
   vi.mocked(readNativeProcessArguments).mockRejectedValueOnce(new Error("argv helper rejected"))
@@ -104,11 +123,11 @@ it("keeps the foreground Codex deliverable beyond the argv reader's 128-process 
   scratch = fs.mkdtempSync(path.join(os.tmpdir(), "codex-process-budget-"));
   const started = "Sat Jan  1 12:00:00 2000";
   const output = [
-    "PID PPID PGID TPGID UCOMM LSTART COMMAND",
-    `101 1 101 102 zsh ${started} -zsh`,
-    ...Array.from({ length: 128 }, (_, index) => `${200 + index} 1 ${200 + index} ${200 + index} codex ${started} codex resume recorded`),
-    `400 101 102 102 codex ${started} codex resume recorded`,
-    `401 1 401 -1 codex ${started} codex resume recorded`,
+    "PID PPID PGID TPGID STAT UCOMM LSTART COMMAND",
+    `101 1 101 102 S+ zsh ${started} -zsh`,
+    ...Array.from({ length: 128 }, (_, index) => `${200 + index} 1 ${200 + index} ${200 + index} S+ codex ${started} codex resume recorded`),
+    `400 101 102 102 S+ codex ${started} codex resume recorded`,
+    `401 1 401 -1 S+ codex ${started} codex resume recorded`,
   ];
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   fs.writeFileSync(path.join(scratch, "ps"), `#!/bin/sh\nprintf '%s\\n' ${output.map(quote).join(" ")}\n`, { mode: 0o755 });

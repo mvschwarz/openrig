@@ -664,7 +664,7 @@ describe("rig ps --all-hosts fan-out", () => {
     const activityState = { activity: "idle-at-prompt", display: "idle", needsInput: { count: 0, reason: null }, decidedBy: "hook" };
     const client = mockClient({
       "/api/ps": { status: 200, data: [{ rigId: "rig-1", name: "remote-rig", rigName: "remote-rig" }] },
-      "/api/rigs/rig-1/nodes": { status: 200, data: [
+      "/api/rigs/rig-1/nodes?model=false": { status: 200, data: [
         { rigId: "rig-1", rigName: "remote-rig", logicalId: "dev.impl", sessionStatus: "running",
           activityState, resumeToken: "SECRET-TOKEN", resumeCommand: "claude --resume SECRET-TOKEN" },
       ] },
@@ -688,6 +688,34 @@ describe("rig ps --all-hosts fan-out", () => {
     expect(raw).not.toContain("SECRET-TOKEN");
     expect(raw).not.toContain("resumeToken");
     expect(raw).not.toContain("resumeCommand");
+  });
+
+  it("fan-out skips model reads only when selected JSON fields omit modelObservation", async () => {
+    vi.stubEnv("TOK_B", "secret-b");
+    const cases: Array<[string[], string]> = [
+      [["--json", "--fields", "logicalId"], "/api/rigs/rig-1/nodes?model=false"],
+      [["--json", "--fields", "logicalId,modelObservation"], "/api/rigs/rig-1/nodes"],
+      [["--json"], "/api/rigs/rig-1/nodes"],
+      [["--fields", "logicalId"], "/api/rigs/rig-1/nodes"],
+    ];
+    for (const [args, expectedPath] of cases) {
+      const node = { rigId: "rig-1", rigName: "remote-rig", logicalId: "dev.impl", sessionStatus: "running",
+        modelObservation: { status: "observed", model: "example" } };
+      const client = mockClient({
+        "/api/ps": { status: 200, data: [{ rigId: "rig-1", name: "remote-rig", rigName: "remote-rig" }] },
+        "/api/rigs/rig-1/nodes": { status: 200, data: [node] },
+        "/api/rigs/rig-1/nodes?model=false": { status: 200, data: [{ ...node, modelObservation: null }] },
+      });
+      const deps: PsDeps = {
+        lifecycleDeps: {} as PsDeps["lifecycleDeps"],
+        clientFactory: () => client,
+        hostRegistryLoader: mockRegistry([{ id: "host-b", transport: "http", url: "http://b", bearer_env: "TOK_B" }]),
+      };
+      await captureLogs(async () => {
+        await makeCmd(deps).parseAsync(["node", "rig", "ps", "--all-hosts", "--nodes", "-A", ...args]);
+      });
+      expect(client._calls.filter(call => call.path.includes("/nodes")).map(call => call.path)).toEqual([expectedPath]);
+    }
   });
 
   it("fan-out honors --limit and --filter on the merged items (shared composition)", async () => {
