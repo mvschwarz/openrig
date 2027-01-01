@@ -100,6 +100,10 @@ test("a known seat outside Files never links another folder's same-named README"
   assert.match(html, /not available/);
   assert.equal(asked.length, 1, "the page keeps the known-outside answer");
   asked.length = 0;
+  const fragment = await markdown("See [my notes](README.md#a/b).", { ctx, seat: "builder@fixture", toFile: (f) => `/files/${f.root}/${f.path}` });
+  assert.doesNotMatch(fragment, /href=/, "a slash in a fragment does not name a folder");
+  assert.equal(asked.length, 1);
+  asked.length = 0;
   const qualified = await markdown("See [Pottery page](pottery-site/muddy-paws/index.html).", { ctx, seat: "builder@fixture", toFile: (f) => `/files/${f.root}/${f.path}` });
   assert.match(qualified, /href="\/files\/selected\/pottery-site\/muddy-paws\/index\.html"/);
   assert.doesNotMatch(qualified, /not available/);
