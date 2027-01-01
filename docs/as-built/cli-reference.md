@@ -1240,6 +1240,10 @@ for input and receipt examples, rollback, and snapshot behavior.
 |---|---|---|
 | `rig restore-check` | — | `--json`<br>`--full`<br>`--ready`<br>`--rig <name>`<br>`--no-queue`<br>`--no-hooks` |
 
+For a stopped Pi seat that restore would stop for lack of a resume token, `rig restore-check` and the restore preview
+(`rig up <rig> --existing --plan`) end their text with `Conversation record: unused.`, `used.` or `unknown.` The line
+reports what the seat's runner recorded when it last stopped. It changes no verdict and nothing restore does.
+
 ### restore-packet
 
 | Invocation | Aliases | Declared options |
