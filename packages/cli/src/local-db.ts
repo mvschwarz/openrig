@@ -36,7 +36,9 @@ function launchRecordDb(home: string): string | undefined | null {
  *  (that file, not this shell's environment), else its daemon.json's --db, else its default. Undefined when it can't be
  *  told from here: a path that isn't absolute (a relative one, which its daemon opened from whatever folder it started in,
  *  or an in-memory one), a config.json that can't be read, a daemon.json that's there but can't be read or parsed (it
- *  may name a database elsewhere), or either file there but not a plain file (a FIFO would block the read). */
+ *  may name a database elsewhere), one whose --db differs from the db.path (a start by hand with --db, or db.path edited
+ *  since that launch: either may be the file its daemon opened), or either file there but not a plain file (a FIFO would
+ *  block the read). */
 export function resolveHomeDb(home: string): string | undefined {
   let value: unknown;
   try {
@@ -48,8 +50,8 @@ export function resolveHomeDb(home: string): string | undefined {
     return undefined;
   }
   const recorded = launchRecordDb(home);
-  if (recorded === null) return undefined;
   const configured = { source: typeof value === "string" && value.length > 0 ? "file" : "default", value };
+  if (recorded === null || (configured.source === "file" && recorded !== undefined && recorded !== value)) return undefined;
   const selected = resolveLocalDbOverride(home, configured, () => recorded) ?? join(home, "openrig.sqlite");
   return isAbsolute(selected) ? selected : undefined;
 }
