@@ -196,7 +196,9 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
       if (path.dirname(file) === directory(seat)) {
         const staged = readStagedSettings(file, seat, true);
         if (!staged) throw new Error("invalid staged settings");
-        source = staged.source;
+        // A verified plain stage is original inline JSON, not an authored file. Keep it as the source of a private
+        // overlay so a later choice can remove our additions without losing continuation's inline settings.
+        source = staged.source ?? (!path.basename(file).startsWith("private-") ? staged.value : undefined);
         if (source) fallback = replaceSelected(source);
         raw = staged.value;
       } else source = file;
@@ -347,4 +349,18 @@ export function transportClaudeSettings(args: string[], seat: ClaudeSettingsSeat
     } catch (error) { warnings.push(`Claude settings file pruning failed: ${(error as Error).message}`); }
   }
   return result;
+}
+
+/** Read only the final inline value or this seat's verified private stage; never read a foreign authored file here. */
+export function sentClaudeDenyInsteadOfPrompting(args: readonly string[], seat: ClaudeSettingsSeat): import("../domain/claude-permission-rules.js").AppliedClaudeDenyInsteadOfPrompting {
+  const selected = lastClaudeSettingsEntry(args);
+  if (!selected) return null;
+  try {
+    const raw = selected.value.trimStart().startsWith("{") ? selected.value : readStagedSettings(selected.value, seat, true)?.value;
+    if (raw === undefined) return { unknown: "settings_file" };
+    const permissions = settingsObject(raw).permissions as Record<string, unknown> | undefined;
+    if (permissions !== undefined && (!permissions || typeof permissions !== "object" || Array.isArray(permissions))) return { unknown: "settings_file" };
+    const value = permissions?.denyInsteadOfPrompting;
+    return value === undefined ? null : typeof value === "boolean" ? value : { unknown: "settings_file" };
+  } catch { return { unknown: "settings_file" }; }
 }

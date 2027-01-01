@@ -218,6 +218,7 @@ export type RigEvent =
   | { type: "node.env_changed"; rigId: string; nodeId: string; logicalId: string; set: string[]; unset: string[]; reason: string; operator: string | null }
   | { type: "node.permissions_to_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; reason: string; operator: string | null }
   | { type: "node.permission_rules_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
+  | { type: "node.claude_prompt_handling_changed"; rigId: string; nodeId: string; from: unknown; to: boolean | null; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.claude_auto_mode_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.claude_denied_mcp_servers_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.permissions_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; source: "seat_selection"; effect: "future_launches_only"; replaced?: unknown }
@@ -1533,6 +1534,7 @@ export interface LegacyRigSpecNode {
   advisor?: string;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoMode;
+  claudeDenyInsteadOfPrompting?: boolean;
   claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServers;
   /** A Claude seat's own subscription token file, by reference (spec `claude_token`); read as Claude starts. */
   claudeTokenRef?: import("./claude-seat-token.js").ClaudeSeatTokenRef;
@@ -1667,6 +1669,7 @@ export interface RigSpecPodMember {
   permissionPolicy?: string;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoMode;
+  claudeDenyInsteadOfPrompting?: boolean;
   claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServers;
   /** A Claude seat's own subscription token file, by reference (spec `claude_token`); read as Claude starts. */
   claudeTokenRef?: import("./claude-seat-token.js").ClaudeSeatTokenRef;
@@ -2019,6 +2022,7 @@ export interface ExpansionPodFragment {
     codexConfigProfile?: string;
     claudePermissions?: unknown;
     claudeAutoMode?: unknown;
+    claudeDenyInsteadOfPrompting?: unknown;
     claudeDeniedMcpServers?: unknown;
     claudeToken?: unknown;
     claudeMcp?: unknown;

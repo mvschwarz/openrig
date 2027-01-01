@@ -1,4 +1,4 @@
-import { readClaudePermissionRules } from "./claude-permission-rules.js";
+import { readClaudePermissionRules, readClaudeDenyInsteadOfPrompting } from "./claude-permission-rules.js";
 import { readClaudeAutoModeForLaunch } from "./claude-auto-mode.js";
 import { readClaudeDeniedMcpServersForLaunch } from "./claude-denied-mcp-servers.js";
 import { readCodexMemberPermissions } from "./codex-member-permissions.js";
@@ -287,6 +287,8 @@ export class RigSpecExporter {
       if (rules !== undefined) specNode.claudePermissions = rules;
       const autoMode = node.runtime === "claude-code" ? this.savedAutoMode(node.id).block : undefined;
       if (autoMode !== undefined) specNode.claudeAutoMode = autoMode;
+      const promptChoice = node.runtime === "claude-code" ? readClaudeDenyInsteadOfPrompting(this.db, node.id) : undefined;
+      if (promptChoice !== undefined) specNode.claudeDenyInsteadOfPrompting = promptChoice;
       const deniedMcpServers = node.runtime === "claude-code" ? this.savedDeniedMcpServers(node.id).names : undefined;
       if (deniedMcpServers !== undefined) specNode.claudeDeniedMcpServers = deniedMcpServers;
       if (node.runtime === "claude-code" && node.claudeTokenRef && !node.accountHome && node.claudeTokenRef.kind !== "api-key") specNode.claudeTokenRef = node.claudeTokenRef;
@@ -393,6 +395,8 @@ export class RigSpecExporter {
     if (rules !== undefined) member.claudePermissions = rules;
     const autoMode = node.runtime === "claude-code" ? this.savedAutoMode(node.id).block : undefined;
     if (autoMode !== undefined) member.claudeAutoMode = autoMode;
+    const promptChoice = node.runtime === "claude-code" ? readClaudeDenyInsteadOfPrompting(this.db, node.id) : undefined;
+    if (promptChoice !== undefined) member.claudeDenyInsteadOfPrompting = promptChoice;
     const deniedMcpServers = node.runtime === "claude-code" ? this.savedDeniedMcpServers(node.id).names : undefined;
     if (deniedMcpServers !== undefined) member.claudeDeniedMcpServers = deniedMcpServers;
     if (node.runtime === "claude-code" && node.claudeTokenRef && !node.accountHome && node.claudeTokenRef.kind !== "api-key") member.claudeTokenRef = node.claudeTokenRef;

@@ -69,6 +69,7 @@ interface WorldOptions {
   roleMcp?: RoleMcpReader;
   openrigMcpOptOut?: true;
   statusLineDecision?: StatusLineDecision | null;
+  claudeDenyInsteadOfPrompting?: boolean | null;
   claudeNotesFolder?: string | null;
   appliedLaunch?: ReturnType<typeof observeClaudePermission>;
   shape?: Shape;
@@ -431,6 +432,7 @@ function world(options: WorldOptions = {}) {
       launchGenerations.push(["build", binding.launchGeneration]);
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [],
         ...(options.statusLineDecision === undefined ? {} : { statusLineDecision: options.statusLineDecision }),
+        ...(options.claudeDenyInsteadOfPrompting === undefined ? {} : { claudeDenyInsteadOfPrompting: options.claudeDenyInsteadOfPrompting }),
         ...(options.claudeNotesFolder === undefined ? {} : { claudeNotesFolder: options.claudeNotesFolder }),
         ...(options.appliedLaunch ? { appliedLaunch: options.appliedLaunch } : {}) };
     },
@@ -538,6 +540,17 @@ async function planThenRun(w: ReturnType<typeof world>, extra: { restartAnyway?:
 const effects = (calls: string[]) => calls.filter((call) => call !== "restartSelections" && !call.startsWith("retireArm "));
 
 describe("rig seat restart --keep-conversation, Claude: the plan", () => {
+  it.each([true, false, null])("records only the dispatched restart's prompt choice (%s), preserving the current mode", async value => {
+    const w = world({ claudeDenyInsteadOfPrompting: value });
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    const prior = { ...observeClaudePermission("--permission-mode auto"), claudeDenyInsteadOfPrompting: false };
+    expect(store.recordGeneration(generation, prior)).toBe(true);
+    await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(store.readCurrent(w.node.id)?.claudeDenyInsteadOfPrompting).toBe(false);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)).toMatchObject({ value: "auto", claudeDenyInsteadOfPrompting: value });
+  });
   it.each(["restarted", "attention", "not-sent"].flatMap(result => ["/new-own", null].map(folder => ({ result, folder }))))(
     "records only the dispatched replacement's notes folder ($result, $folder)", async ({ result, folder }) => {
       const w = world({ claudeNotesFolder: folder,
@@ -617,6 +630,33 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
     expect(store.readCurrent(w.node.id)).toBeNull();
     expect(w.db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
+  });
+
+  it.each([true, false])("records a known prompt choice without a prior observation and avoids another restart (%s)", async value => {
+    const w = world({ launchRecord: {}, claudeDenyInsteadOfPrompting: value });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(Number(value), w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    const recorded = store.readCurrent(w.node.id);
+    expect(recorded).toMatchObject({ generationUuid: w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid,
+      runtime: "claude-code", axis: "permission", state: "unknown", value: null, claudeDenyInsteadOfPrompting: value });
+    expect(recorded).not.toHaveProperty("claudeAutoMode");
+    expect(recorded).not.toHaveProperty("approvalPolicy");
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change", change: { applies: false, unknown: [], reasons: [] } });
+  });
+
+  it("does not recreate an invalidated observation after a successful restart with a known prompt choice", async () => {
+    const w = world({ launchRecord: {}, claudeDenyInsteadOfPrompting: true });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = 1 WHERE id = ?").run(w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    expect(store.invalidateGeneration(generation)).toBe(true);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)).toBeNull();
+    expect(w.db.prepare("SELECT COUNT(*) AS n FROM applied_launch_observations").get()).toEqual({ n: 0 });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ change: { applies: true,
+      unknown: [expect.stringContaining("last launch's denyInsteadOfPrompting")] } });
   });
 
   it("has no effects: nothing signalled, built, journalled or recorded", async () => {
@@ -1014,6 +1054,69 @@ describe("rig seat restart --keep-conversation, Claude: MCP plan", () => {
 });
 
 describe("rig seat restart --keep-conversation, Claude: nothing to change", () => {
+  it.each([true, false, null])("shows the saved prompt choice (%s) and how to apply it without predicting effective settings", async value => {
+    const w = world({ launchRecord: {}, claudeDenyInsteadOfPrompting: value });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(value === null ? null : Number(value), w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    store.recordGeneration(generation, { ...observeClaudePermission(""), claudeDenyInsteadOfPrompting: value === null ? true : null });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ change: { applies: false, reasons: [], unknown: [] }, savedNotApplied: expect.arrayContaining([
+      expect.stringContaining(`Saved denyInsteadOfPrompting: ${value ?? "inherit"}`),
+    ]) });
+    expect(plan.savedNotApplied.join(" ")).toContain("--keep-conversation --restart-anyway");
+    expect(plan.savedNotApplied.join(" ")).toContain("true in user, managed or authored --settings still wins");
+    expect(w.builds).toEqual([]);
+    expect(effects(w.calls)).toEqual([]);
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change" });
+    expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ outcome: "restarted" });
+    expect(store.readCurrent(w.node.id)?.claudeDenyInsteadOfPrompting).toBe(value);
+  });
+
+  it.each([[1, 0], [0, null], [null, 1]])("refuses a stale plan when the saved prompt choice changes from %s to %s", async (before, after) => {
+    const w = world({ launchRecord: {} });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(before, w.node.id);
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(after, w.node.id);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "apply choice", fingerprint: plan.fingerprint, restartAnyway: true }))
+      .toMatchObject({ ok: false, code: "plan_changed" });
+    expect(effects(w.calls)).toEqual([]);
+    expect(w.events()).toEqual([]);
+  });
+
+  it.each([undefined, { unknown: "settings_file" as const }])("keeps an unobserved last prompt choice under unknown (%j)", async applied => {
+    const w = world({ launchRecord: {} });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = 1 WHERE id = ?").run(w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    store.recordGeneration(w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid,
+      { ...observeClaudePermission(""), ...(applied === undefined ? {} : { claudeDenyInsteadOfPrompting: applied }) });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ change: { applies: true, reasons: [], unknown: [expect.stringContaining("last launch's denyInsteadOfPrompting")] } });
+    expect(w.builds).toEqual([]);
+    expect(effects(w.calls)).toEqual([]);
+  });
+
+  it.each([0, null])("doesn't infer a recurring change from saved %s when an authored true was passed", async saved => {
+    const w = world({ launchRecord: {}, runningOptions: ["--settings", '{"permissions":{"denyInsteadOfPrompting":true}}'] });
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(saved, w.node.id);
+    const store = new AppliedLaunchObservationStore(w.db);
+    store.recordGeneration(w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid,
+      { ...observeClaudePermission(""), claudeDenyInsteadOfPrompting: true });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change", change: { applies: false, reasons: [], unknown: [] } });
+    expect(effects(w.calls)).toEqual([]);
+  });
+
+  it("shows an unreadable saved prompt choice without refusing the plan or repairing its bytes", async () => {
+    const w = world({ launchRecord: {} });
+    w.db.pragma("ignore_check_constraints = ON");
+    w.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = 2 WHERE id = ?").run(w.node.id);
+    w.db.pragma("ignore_check_constraints = OFF");
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ ok: true, savedNotApplied: expect.arrayContaining([expect.stringContaining("Saved denyInsteadOfPrompting: unavailable")]) });
+    expect(w.db.prepare("SELECT claude_deny_instead_of_prompting AS choice FROM nodes WHERE id = ?").get(w.node.id)).toEqual({ choice: 2 });
+    expect(effects(w.calls)).toEqual([]);
+  });
+
   it("conclusive: the version recorded at the running Claude's launch is the target's; no restart", async () => {
     const w = world({ launchRecord: {} });
     const result = await planThenRun(w);

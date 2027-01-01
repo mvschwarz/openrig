@@ -1,3 +1,4 @@
+import { sentClaudeDenyInsteadOfPrompting } from "./claude-settings-transport.js";
 import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers, capturedClaudeDeniedMcpServers, handwrittenClaudeDeniedMcpServers, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
@@ -257,6 +258,7 @@ export class ClaudeResumeAdapter {
     if (sentDenied === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its denied MCP server list; status shows the list as unknown.");
     const appliedLaunch = { ...observeClaudePermission(posture), ...(claudeNotesFolder ? { claudeNotesFolder } : {}), ...(statusLineDecision ? { statusLineDecision } : {}),
       claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode,
+      claudeDenyInsteadOfPrompting: sentClaudeDenyInsteadOfPrompting(managed || (continuation?.args && executable) ? nativeArgs : launchArgs, settingsSeat),
       claudeDeniedMcpServers: sentDenied === undefined ? { unknown: "settings_file" as const } : sentDenied,
       ...(deniedNotApplied ? { claudeDeniedMcpNotApplied: deniedNotApplied } : {}) };
 

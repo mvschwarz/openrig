@@ -1,3 +1,4 @@
+import { readClaudeDenyInsteadOfPromptingForLaunch } from "./domain/claude-permission-rules.js";
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
 import { applySeatRenameConfigMove } from "./domain/seat-rename-config.js";
 import { appSkillsOf } from "./domain/studio-app-skills.js";
@@ -259,7 +260,7 @@ import {
 import { MissionControlAuditBrowse } from "./domain/mission-control/audit-browse.js";
 import { MissionControlNotificationDispatcher } from "./domain/mission-control/notification-dispatcher.js";
 import { notificationAdapterFromEnv } from "./domain/mission-control/notification-adapter-from-env.js";
-import { OPENRIG_HOME } from "./openrig-compat.js";
+import { OPENRIG_HOME, userHome } from "./openrig-compat.js";
 import { homeIsolationAdvisory } from "./domain/home-isolation.js";
 import { CodexConfigChanges } from "./domain/codex-config-changes.js";
 import { materializeBuiltinPolicyReference } from "./domain/builtin-policy-reference.js";
@@ -420,7 +421,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // This daemon's own routes, once they exist: a watchdog reminder for another host's seat, and an idle lead notice for a
   // lead on another host, go through its queue create.
   let selfApp: Hono | null = null;
-  const daemonHome = os.homedir();
+  // The account home even when HOME is empty (the shared rule in openrig-home.cjs): seats are launched with it.
+  const daemonHome = userHome();
   const configuredCodexHome = process.env.CODEX_HOME || undefined;
   const configuredClaudeHome = process.env.CLAUDE_CONFIG_DIR;
   if (configuredCodexHome && !nodePath.isAbsolute(configuredCodexHome)) {
@@ -1080,7 +1082,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const relay = claudeActivityRelayPath(OPENRIG_HOME);
   const readHookAssets = { exists: fs.existsSync, readFile: (file: string) => fs.readFileSync(file, "utf8") };
   const claudeLaunchTelemetry: ClaudeLaunchTelemetry = async (input) => {
+    const denyInsteadOfPrompting = readClaudeDenyInsteadOfPromptingForLaunch(db, input.nodeId, input.warnings);
     if (input.args.includes("--bare") || input.args.includes("--safe-mode")) {
+      if (denyInsteadOfPrompting !== undefined) input.warnings.push("Claude launch settings are disabled; the saved denyInsteadOfPrompting choice was not passed.");
       input.onStatusLineDecision?.({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
       return withoutClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session }, input.cwd, input.warnings, input.denied, input.onSeatFolderAdded);
     }
@@ -1130,7 +1134,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     if (!collector) input.warnings.push("OpenRig could not stage its Claude context collector in instance state.");
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events, seatFolder: input.seatFolder,
-      throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
+      throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId), denyInsteadOfPrompting,
       onStatusLineDecision: input.onStatusLineDecision, denied: input.denied, onSeatFolderAdded: input.onSeatFolderAdded,
       prepareLocalCleanup: collector && !input.keepProjectSettings
         ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
@@ -1629,11 +1633,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // skills.core_leave_out: the skills this machine keeps out of its copy (a digests skill it maintains itself, say), every start.
     const leaveOut = coreLeaveOutSkills(new ContextPackSettingsStore().resolveOne("skills.core_leave_out").value);
     await vendorService.ensureVendored("openrig-core", leaveOut);
+    // Global skills go under the account home skill discovery scans (profile-resolver.ts), even when HOME is empty.
     for (const skill of ["openrig-skills", "refocusing"]) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", skill, [
-          nodePath.join(os.homedir(), ".claude", "skills"),
-          nodePath.join(os.homedir(), ".agents", "skills"),
+          nodePath.join(daemonHome, ".claude", "skills"),
+          nodePath.join(daemonHome, ".agents", "skills"),
         ]);
       } catch (err) {
         console.error(`[openrig] global ${skill} skill setup warning: ${(err as Error).message}`);
@@ -1647,8 +1652,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       && fs.existsSync(nodePath.join(userPluginsDir, "openrig-core", "skills", "building-studio-apps", "SKILL.md"))) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", "building-studio-apps", [
-          nodePath.join(os.homedir(), ".claude", "skills"),
-          nodePath.join(os.homedir(), ".agents", "skills"),
+          nodePath.join(daemonHome, ".claude", "skills"),
+          nodePath.join(daemonHome, ".agents", "skills"),
         ]);
       } catch (err) {
         console.error(`[openrig] global building-studio-apps skill setup warning: ${(err as Error).message}`);
@@ -1661,8 +1666,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     try {
       const { getDaemonVersion } = await import("./domain/daemon-version.js");
       vendorService.ensureSkillDirGlobally(nodePath.resolve(import.meta.dirname, "../assets/skills/rigs"), "rigs", getDaemonVersion(), [
-        nodePath.join(os.homedir(), ".claude", "skills"),
-        nodePath.join(os.homedir(), ".agents", "skills"),
+        nodePath.join(daemonHome, ".claude", "skills"),
+        nodePath.join(daemonHome, ".agents", "skills"),
       ]);
     } catch (err) {
       console.error(`[openrig] global rigs skill setup warning: ${(err as Error).message}`);
