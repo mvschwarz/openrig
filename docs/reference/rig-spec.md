@@ -1641,7 +1641,10 @@ What you can do today:
 
 - **To leave out every claude.ai connector for one member,** set `ENABLE_CLAUDEAI_MCP_SERVERS: "false"` in that member's
   `env` (Claude Code's "[Disable claude.ai connectors](https://code.claude.com/docs/en/mcp#disable-claude-ai-connectors)").
-  It removes all of them, not a chosen few. Stop the seat and launch it again, as in the example below, then check
+  It removes all of them, not a chosen few. The spec's `env` applies to seats made from the spec. A seat that already
+  exists launches with its saved environment, not the edited file, so save the value on it first with
+  `rig seat set-env <seat> ENABLE_CLAUDEAI_MCP_SERVERS=false --reason "<why>"` (see
+  [Launch environment](#launch-environment)). Stop the seat and launch it again, as in the example below, then check
   which servers the seat loaded (`/mcp` in the seat) rather than assuming.
 - **Leaving out one named server for one seat** isn't an OpenRig setting yet. It's proposed in
   [#5322](https://github.com/mvschwarz/openrig/pull/5322).
