@@ -1135,6 +1135,64 @@ describe("connected seats' execution metadata", () => {
       unread: () => { unread = true; }, stop: () => { stopped = true; }, refresh: () => store.refreshRuntimes(bindings, store.list().find(i => i.id === inst.id)!) };
   }
   const shownHold = (until = Date.now() + 60_000): ProviderHoldShown => ({ kind: "usage_limit", until: new Date(until).toISOString(), since: new Date(Date.now() - 1000).toISOString(), resetStated: true });
+  function timestampedState(w: Awaited<ReturnType<typeof prepared>>, kind: "prompt" | "limit") {
+    const reset = new Date(Date.now() + 3_600_000).toISOString();
+    const observe = () => w.set(kind === "prompt"
+      ? { activity: "idle-at-prompt", usageLimit: null, needsInput: { count: 1, reason: "permission_prompt" },
+        needsInputEvidence: { rung: "needs-input-chrome", observedAt: new Date(Date.now()).toISOString() } }
+      : { activity: "unknown", needsInput: { count: 0, reason: null },
+        usageLimit: { rung: "lifecycle-hooks", observedAt: new Date(Date.now()).toISOString(), resetsAt: reset } });
+    observe();
+    return { observe, field: kind === "prompt" ? "prompt" : "usageLimit" };
+  }
+  it.each(["prompt", "limit"] as const)("nested observation timestamps alone keep %s reports coalesced for sixty seconds", async kind => {
+    const w = await prepared();
+    try {
+      const s = timestampedState(w, kind);
+      await w.refresh();
+      const first = (account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"][s.field].observedAt;
+      const count = account.runtimeOnly.length;
+      w.advance(15_000); s.observe();
+      expect(await w.refresh()).toBe("unchanged");
+      expect(account.runtimeOnly).toHaveLength(count);
+      w.advance(45_000); s.observe();
+      expect(await w.refresh()).toBe("sent");
+      const sent = (account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"];
+      expect(sent[s.field].observedAt).not.toBe(first);
+      expect(sent[s.field].observedAt).toBe(new Date(Date.now()).toISOString());
+    } finally { w.clock.mockRestore(); }
+  });
+  it.each(["prompt", "limit"] as const)("nested observation timestamps alone preserve the %s transient retry delay", async kind => {
+    const w = await prepared();
+    try {
+      const s = timestampedState(w, kind);
+      account.runtimesAnswer = { status: 503, body: { error: "unavailable" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "account_unavailable" });
+      const count = account.runtimeOnly.length;
+      w.advance(15_000); s.observe();
+      const outcome = await w.refresh().catch((error: { code: string }) => error.code);
+      expect({ outcome, calls: account.runtimeOnly.length - count }).toEqual({ outcome: "unchanged", calls: 0 });
+      w.advance(285_000); s.observe(); account.runtimesAnswer = null;
+      expect(await w.refresh()).toBe("sent");
+      expect(account.runtimeOnly).toHaveLength(count + 1);
+    } finally { w.clock.mockRestore(); }
+  });
+  it.each(["prompt", "limit"] as const)("a real %s change still retries immediately after a transient failure", async kind => {
+    const w = await prepared();
+    try {
+      const s = timestampedState(w, kind);
+      account.runtimesAnswer = { status: 503, body: { error: "unavailable" } };
+      await expect(w.refresh()).rejects.toMatchObject({ code: "account_unavailable" });
+      w.advance(15_000); s.observe(); account.runtimesAnswer = null;
+      if (kind === "prompt") w.set({ needsInput: { count: 1, reason: "selection_prompt" } });
+      else w.set({ usageLimit: { rung: "lifecycle-hooks", observedAt: new Date(Date.now()).toISOString(),
+        resetsAt: new Date(Date.now() + 7_200_000).toISOString() } });
+      expect(await w.refresh()).toBe("sent");
+      const sent = (account.runtimeOnly.at(-1)! as any).seatStates["dev-a@lab"];
+      if (kind === "prompt") expect(sent.prompt.reason).toBe("selection_prompt");
+      else expect(sent.usageLimit.resetsAt).toBe(new Date(Date.now() + 7_200_000).toISOString());
+    } finally { w.clock.mockRestore(); }
+  });
   it("omits an unread usage limit beneath a recognized prompt on the actual identities refresh", async () => {
     const w = await prepared(() => null);
     try {

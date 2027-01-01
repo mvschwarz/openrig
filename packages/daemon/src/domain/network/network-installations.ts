@@ -1350,7 +1350,9 @@ export class NetworkInstallationStore {
     };
     const executionFor = (current: NetworkInstallation, listed: Listed[]) => {
       const reports = this.seatStatesFor(bindings, current, listed);
-      const stateText = JSON.stringify(Object.fromEntries(Object.entries(reports).map(([local, { observedAt: _at, ...facts }]) => [local, facts])));
+      // Observation times refresh the wire report, not its meaning. Keep reasons, resets and binding/key facts in the comparison.
+      const stateText = JSON.stringify(Object.fromEntries(Object.entries(reports).map(([local, { observedAt: _at, prompt, usageLimit, ...facts }]) =>
+        [local, { ...facts, prompt: prompt && { reason: prompt.reason }, usageLimit: usageLimit && { resetsAt: usageLimit.resetsAt } }])));
       const cached = runtimesSent.get(current.id), last = cached?.account === current.installationId ? cached : undefined;
       const now = Date.now(), text = JSON.stringify(this.runtimesFor(listed));
       // Every send carries runtimes: a status change cannot bypass a refusal of the same runtimes.
