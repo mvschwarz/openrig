@@ -631,7 +631,7 @@ export function isSettingsValidKey(key: string): key is SettingsValidKey {
  * of the event stream could not see before is that they changed at all, so a change is published as
  * `settings.changed`. Recording it is the point; refusing it would take away a path people use.
  */
-export const BOUNDARY_SETTING_KEYS: readonly SettingsValidKey[] = ["files.allowlist", "progress.scan_roots"];
+export const BOUNDARY_SETTING_KEYS: readonly SettingsValidKey[] = ["files.allowlist", "progress.scan_roots", "queue.write_check"];
 
 export function isBoundarySettingKey(key: string): boolean {
   return (BOUNDARY_SETTING_KEYS as readonly string[]).includes(key);

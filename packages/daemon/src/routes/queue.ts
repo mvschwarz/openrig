@@ -476,7 +476,7 @@ export function queueRoutes(opts: {
       evidenceRef: body.evidenceRef ?? null, priority: body.priority, tags: body.tags ?? null };
     const check = await rowWriteCheck(c, { op, route, qitemId, identity,
       fields: (row) => ({ to: given.to, targetHost: given.host, body: given.body ?? row.body, summary: given.summary, evidenceRef: given.evidenceRef,
-        priority: given.priority ?? row.priority, tags: given.tags, ...(op === "queue.handoff_and_complete" ? { resolution: resolution ?? null } : {}) }) });
+        priority: given.priority ?? row.priority, tags: handoffSuccessorTags(given.tags, row.tags), ...(op === "queue.handoff_and_complete" ? { resolution: resolution ?? null } : {}) }) });
     const snapshot = check.snapshot;
     const guard = snapshot ? (): Response | null => {
       const held = switchCustody(c, identity.session);

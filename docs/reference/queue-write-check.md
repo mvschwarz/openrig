@@ -38,7 +38,8 @@ any effect, forward or stage. After the check, the route's own state and custody
 before the write.
 
 These are not checked: the person-answer routes (`/answer-conversations`, `/relayed-answer`, `/delegated-decision`,
-`/fallback`, Mission Control's `/action`, the core app's answers and gateway inbound), `/pull/staged/push` (the sender
+`/fallback`, the core app's answers and gateway inbound), Mission Control's `/action` (not a person-answer route: its
+route and handoff verbs create a successor row with a caller-chosen body, and that row is not checked), `/pull/staged/push` (the sender
 handing its own already-checked staged rows to a receiver), and every writer inside the daemon that doesn't go through
 these routes (sweeps, the watchdog, workflows, a refused send kept as a queue row). Identity rules are unchanged: an
 unsigned send is still allowed where it was allowed, and the checker sees `signed: false`.
@@ -116,6 +117,10 @@ successor forwarded here, a send or broadcast with `host`) it is that daemon's h
 (its relay header, or for a handoff successor the header naming the daemon that minted the successor's id). It is the
 forwarder's own claim, given as data. A forwarded create whose caller had no sender identity carries neither header, so
 its `forwardedFrom` is `null`. A pull accept has the object form above.
+
+Any caller can set `x-openrig-relay` and `x-openrig-minted-by` on a request; the daemon doesn't verify them. So a
+non-null `forwardedFrom` is an unverified advisory and never identity, authority or an audit record, and `null` proves
+nothing: it doesn't show that the write came from no other daemon.
 
 ### Size
 

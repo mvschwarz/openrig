@@ -73,6 +73,18 @@ describe("a boundary setting changed over HTTP is recorded on the event stream",
     } finally { f.done(); }
   });
 
+  it("publishes settings.changed when queue.write_check is set or reset (the check that judges the caller)", async () => {
+    const f = build();
+    try {
+      expect((await f.post("queue.write_check", "")).status).toBe(200);
+      expect((await f.del("queue.write_check")).status).toBe(200);
+      expect(f.changes()).toMatchObject([
+        { type: "settings.changed", key: "queue.write_check", action: "set" },
+        { type: "settings.changed", key: "queue.write_check", action: "reset" },
+      ]);
+    } finally { f.done(); }
+  });
+
   it("stays quiet for a setting that does not define a boundary", async () => {
     const f = build();
     try {

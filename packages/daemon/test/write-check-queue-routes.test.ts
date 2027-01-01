@@ -212,6 +212,12 @@ describe("per route: allow and refuse (test 3)", () => {
     expect(daemon.repo.getById(third.qitemId)!.state).toBe("pending");
   });
 
+  it("a handoff without tags shows the checker the successor's tags (the source row's), not null", async () => {
+    const item = await row(daemon, { tags: ["alpha", "beta"] });
+    expect((await post(daemon, `/${item.qitemId}/handoff`, { toSession: GAMMA, nudge: false }, as(BETA))).status).toBe(201);
+    expect(daemon.calls.at(-1)!.input).toMatchObject({ op: "queue.handoff", fields: { tags: ["alpha", "beta"] } });
+  });
+
   it("a checker that fails open lets the write go, and the answer carries the advisory", async () => {
     daemon.setDecide(() => ({ verdict: "fail-open", message: "exited 3: policy file missing" }));
     const res = await post(daemon, "/create", { destinationSession: BETA, body: "b", nudge: false }, as(ALPHA));
