@@ -1158,7 +1158,10 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
     ? currentClaudeThemeMenu(paneContent) : null;
   // Claude's settings panel (/config) fires no hook and draws its own search field in place of the input box, so text typed into
   // it lands in that field. Its current footer names it (currentClaudeSettingsPanel), so it holds a send as Claude's other menus do.
-  const settingsPanel = options.runtime === undefined || options.runtime === "claude-code"
+  // Only on a Claude seat or one whose runtime isn't known: the daemon's pane reading passes a seat's known runtime as seatRuntime,
+  // and another agent's output quoting the panel isn't a Claude dialog.
+  const panelRuntime = options.runtime ?? options.seatRuntime;
+  const settingsPanel = panelRuntime == null || panelRuntime === "claude-code"
     ? currentClaudeSettingsPanel(paneContent) : null;
   // The program's own /model picker: its highlighted row can sit above the scan window, and Enter there confirms it.
   const modelPicker = options.runtime === "codex" ? currentCodexModelPicker(paneContent)

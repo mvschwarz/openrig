@@ -8,6 +8,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -31,6 +32,23 @@ describe("Claude's settings panel reads as a dialog on its pane", () => {
   });
   it("on a Codex seat the same text is its output, not a Claude dialog", () => {
     expect(classifyPaneActivity(pane("config-open.txt"), { runtime: "codex" }).reason).not.toBe("selection_prompt");
+  });
+});
+
+// The daemon's pane reading (SeatStructuralActivityService.pollSeat) passes a seat's known runtime as seatRuntime. It arms the
+// held-wake retry on attention, so another agent's output that quotes the panel must not read as a Claude dialog there.
+describe("the daemon's pane reading reads the panel only on a Claude seat, or one whose runtime isn't known", () => {
+  const poll = (screen: string, runtime: string | null) =>
+    new SeatStructuralActivityService({ capturePaneContent: async () => screen } as never).pollSeat("worker@settings", null, runtime);
+  it.each(["codex", "pi", "omp"])("a %s seat showing the panel's text is its output, not a Claude dialog", async (runtime) => {
+    for (const name of ["config-open.txt", "config-search-typed.txt"]) {
+      expect((await poll(pane(name), runtime))?.reason, name).not.toBe("selection_prompt");
+    }
+  });
+  it.each(["claude-code", null])("seat runtime %s: the open panel needs its person", async (runtime) => {
+    for (const name of ["config-open.txt", "config-search-typed.txt"]) {
+      expect(await poll(pane(name), runtime), name).toMatchObject({ state: "attention", reason: "selection_prompt" });
+    }
   });
 });
 
