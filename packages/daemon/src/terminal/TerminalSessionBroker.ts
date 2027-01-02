@@ -88,6 +88,21 @@ export interface BrokerTmux {
   capturePaneContent(name: string, lines: number, opts?: { escapeSequences?: boolean }): Promise<string | null>;
 }
 
+/** A session's input order and writer records. The registry gives the same lane to each broker that follows another for one session,
+ *  so a write still queued on a broker its last viewer left (an image path behind slow input) stays ahead of the next viewer's input,
+ *  and that viewer's Talk cleanup sees it as another writer's. */
+export interface InputLane {
+  queue: Promise<void>;
+  writeSeq: number;
+  lastWrite: Map<string, number>;
+  /** The newest write of any writer whose record was dropped to keep the map small (WRITERS_KEPT). */
+  droppedSeq: number;
+}
+
+export function newInputLane(): InputLane {
+  return { queue: Promise.resolve(), writeSeq: 0, lastWrite: new Map(), droppedSeq: 0 };
+}
+
 export interface BrokerOptions {
   /** Explicit web fixed-geometry opt-in. Default false; native clients otherwise own the PTY size. */
   fixedGeometry?: boolean | (() => boolean);
@@ -105,6 +120,8 @@ export interface BrokerOptions {
   onEmpty?: (sessionName: string) => void;
   /** Report an owned resource cleanup failure (or its later verified success) to the daemon registry. */
   onCleanup?: (resource: string, error: Error | null) => void;
+  /** The session's input lane, shared with the brokers before and after this one (the registry passes it). Default: this broker's own. */
+  inputLane?: InputLane;
 }
 
 /** Client-driven input. There is deliberately NO resize message (FR-7). */
@@ -221,7 +238,7 @@ export class TerminalSessionBroker {
   private livenessInterval: ReturnType<typeof setInterval> | null = null;
   private lastSize = 0;
   private outputDecoder = new StringDecoder("utf8");
-  private inputQueue: Promise<void> = Promise.resolve();
+  private readonly lane: InputLane;
   // Native Windows: counts failed texts. Input that took an earlier count is cancelled (see input).
   private failedTexts = 0;
   // Singleflight the pipe-open as a shared promise so EVERY concurrent attach
@@ -254,6 +271,7 @@ export class TerminalSessionBroker {
     this.maxHistoryBytes = opts.maxHistoryBytes ?? MAX_HISTORY_BYTES;
     this.onEmpty = opts.onEmpty;
     this.onCleanup = opts.onCleanup;
+    this.lane = opts.inputLane ?? newInputLane();
   }
 
   get subscriberCount(): number {
@@ -372,21 +390,18 @@ export class TerminalSessionBroker {
 
   /** Each write to the pane, counted, with the last one from each writer (`source`, a viewer's socket): Talk's cleanup stops when another
    *  viewer wrote after its mark, drawn yet or not (a write succeeds before the harness redraws it). */
-  private writeSeq = 0;
-  private lastWrite = new Map<string, number>();
-  /** The newest write of any writer whose record was dropped to keep the map small (WRITERS_KEPT): a mark older than it answers "another
-   *  viewer wrote", since that writer can't be told apart any more. */
-  private droppedSeq = 0;
+
   /** Record a write to the pane by `source`, including one made outside this queue (the image route's typed path), so Talk's cleanup
    *  reads it as that writer's. Insertion order is write order (a writer's record moves to the end on each write), so the first is the
    *  oldest writer; past WRITERS_KEPT it's dropped, conservatively (droppedSeq). */
   noteWrite(source: string): void {
-    this.lastWrite.delete(source);
-    this.lastWrite.set(source, ++this.writeSeq);
-    if (this.lastWrite.size > WRITERS_KEPT) {
-      const [oldest, seq] = this.lastWrite.entries().next().value as [string, number];
-      this.lastWrite.delete(oldest);
-      this.droppedSeq = Math.max(this.droppedSeq, seq);
+    const lane = this.lane;
+    lane.lastWrite.delete(source);
+    lane.lastWrite.set(source, ++lane.writeSeq);
+    if (lane.lastWrite.size > WRITERS_KEPT) {
+      const [oldest, seq] = lane.lastWrite.entries().next().value as [string, number];
+      lane.lastWrite.delete(oldest);
+      lane.droppedSeq = Math.max(lane.droppedSeq, seq);
     }
   }
 
@@ -405,11 +420,11 @@ export class TerminalSessionBroker {
   }
 
   /** The count of writes so far: a mark for foreignWriteSince. */
-  writeMark(): number { return this.writeSeq; }
+  writeMark(): number { return this.lane.writeSeq; }
   /** Whether a writer other than `source` wrote to the pane after `mark` (a write with no source counts as another writer's). */
   foreignWriteSince(source: string, mark: number): boolean {
-    if (this.droppedSeq > mark) return true;
-    for (const [who, seq] of this.lastWrite) if (who !== source && seq > mark) return true;
+    if (this.lane.droppedSeq > mark) return true;
+    for (const [who, seq] of this.lane.lastWrite) if (who !== source && seq > mark) return true;
     return false;
   }
 
@@ -913,8 +928,8 @@ export class TerminalSessionBroker {
   }
 
   private enqueueInput(op: () => Promise<void>): Promise<void> {
-    const run = this.inputQueue.then(op, op);
-    this.inputQueue = run.catch(() => {});
+    const run = this.lane.queue.then(op, op);
+    this.lane.queue = run.catch(() => {});
     return run;
   }
 }
@@ -928,6 +943,8 @@ export class TerminalBrokerRegistry {
   private readonly brokers = new Map<string, TerminalSessionBroker>();
   private readonly pendingTeardown = new Map<string, Promise<void>>();
   private readonly cleanupErrors = new Map<string, Error>();
+  /** Each session's input lane, kept from one broker to the next while a write is still queued or a broker holds it. */
+  private readonly lanes = new Map<string, InputLane>();
 
   constructor(private readonly tmux: BrokerTmux, private readonly opts: BrokerOptions = {}) {}
 
@@ -964,8 +981,11 @@ export class TerminalBrokerRegistry {
     let broker = this.brokers.get(sessionName);
     if (!broker || broker.isTorndown) {
       const priorTeardown = broker?.teardownComplete;
+      const lane = this.lanes.get(sessionName) ?? newInputLane();
+      this.lanes.set(sessionName, lane);
       broker = new TerminalSessionBroker(sessionName, this.tmux, {
         ...this.opts,
+        inputLane: lane,
         onCleanup: (resource, error) => {
           if (error) this.cleanupErrors.set(resource, error);
           else this.cleanupErrors.delete(resource);
@@ -975,6 +995,10 @@ export class TerminalBrokerRegistry {
           if (this.brokers.get(name) === broker) {
             this.brokers.delete(name);
           }
+          // The lane goes once the writes already queued on it are done, unless a new broker for the session has taken it.
+          void lane.queue.then(() => {
+            if (!this.brokers.has(name) && this.lanes.get(name) === lane) this.lanes.delete(name);
+          });
           this.opts.onEmpty?.(name);
         },
       });

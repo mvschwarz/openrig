@@ -9,6 +9,7 @@ import {
   type BrokerTmux,
   type TerminalSubscriber,
 } from "../src/terminal/TerminalSessionBroker.js";
+import { brokerCleanupSend } from "../src/terminal/talk-gate.js";
 
 // ---- test doubles -----------------------------------------------------------
 
@@ -212,11 +213,60 @@ describe("TerminalSessionBroker", () => {
     const mark = broker.writeMark();
     await broker.input({ type: "text", text: "b" }, undefined, "viewer-b");
     for (let i = 0; i < 40; i++) await broker.input({ type: "text", text: "." }, undefined, `passer-${i}`);
-    expect((broker as unknown as { lastWrite: Map<string, number> }).lastWrite.size).toBeLessThanOrEqual(32);
+    expect((broker as unknown as { lane: { lastWrite: Map<string, number> } }).lane.lastWrite.size).toBeLessThanOrEqual(32);
     expect(broker.foreignWriteSince("viewer-a", mark)).toBe(true);
     // A writer that keeps writing keeps its record; a mark after every write says nobody else wrote.
     await broker.input({ type: "text", text: "c" }, undefined, "viewer-a");
     expect(broker.foreignWriteSince("viewer-a", broker.writeMark())).toBe(false);
+  });
+
+  // The session's input lane is kept only while a broker holds it or a write on it is still queued.
+  it("drops a session's input lane once its last viewer left and nothing is queued on it", async () => {
+    const registry = new TerminalBrokerRegistry(makeTmux(), { pollMs: 10 });
+    const lanes = () => (registry as unknown as { lanes: Map<string, unknown> }).lanes;
+    try {
+      const a = makeSub();
+      const broker = await registry.attach("dev@rig", a);
+      expect(lanes().has("dev@rig")).toBe(true);
+      broker.detach(a);
+      await vi.waitFor(() => expect(lanes().has("dev@rig")).toBe(false));
+    } finally { await registry.dispose().catch(() => {}); }
+  });
+
+  // An image path queued behind slow input can outlive its broker: the last viewer leaves, and the next viewer gets a new broker. That
+  // write is still the session's, in the session's input order: the next viewer's cleanup sees it and doesn't erase the path, whether
+  // the path lands before the cleanup key is asked for or after.
+  it.each(["before", "after"])("an image write queued when the last viewer left is kept by the next viewer's cleanup (it lands %s the key is asked for)", async (when) => {
+    let pane = "", slowInFlight = false, release!: () => void;
+    const slow = new Promise<void>((r) => { release = r; });
+    const tmux = makeTmux({
+      sendText: async (_n, text) => { if (text === "slow") { slowInFlight = true; await slow; } pane += text; return { ok: true }; },
+      sendKeys: async (_n, keys) => { if (keys.includes("C-u")) pane = ""; return { ok: true }; },
+    });
+    const registry = new TerminalBrokerRegistry(tmux, { pollMs: 10 });
+    try {
+      const a = makeSub();
+      const first = await registry.attach("dev@rig", a);
+      const slowInput = first.input({ type: "text", text: "slow" }, undefined, "viewer-a");
+      // The image is queued behind that slow write, which is in flight.
+      await vi.waitFor(() => expect(slowInFlight).toBe(true));
+      const image = first.writeInOrder("image-paste", async () => { pane += "image.png "; });
+      first.detach(a);
+      await vi.waitFor(() => expect(first.isTorndown).toBe(true));
+      const b = makeSub();
+      const next = await registry.attach("dev@rig", b);
+      expect(next).not.toBe(first);
+      // The next viewer's line begins (its mark) while the image is still queued.
+      const cleanup = brokerCleanupSend(next, "viewer-b", next.writeMark());
+      let sent: Promise<boolean | "interrupted"> | undefined;
+      if (when === "after") sent = cleanup(["C-e", "C-u"], async () => true);
+      release();
+      await Promise.allSettled([slowInput, image]);
+      sent ??= cleanup(["C-e", "C-u"], async () => true);
+      const answer = await sent;
+      expect(pane).toContain("image.png");
+      expect(answer).toBe("interrupted");
+    } finally { await registry.dispose().catch(() => {}); }
   });
 
   it("test 3b: serializes rapid input before calling tmux (ordering preserved)", async () => {
