@@ -81,6 +81,8 @@ export function signIn(loc = globalThis.location) {
 export function doorLink(v) {
   if (typeof v !== "string" || !v || v.length > 2048 || /[\u0000- \u007f\\]/.test(v)) return "";
   if (v.startsWith("/")) return v.startsWith("//") ? "" : v;
+  // Written as an https URL ("https://…"): "https:host/…" parses, yet the browser reads it as a path on this Studio.
+  if (!/^https:\/\//i.test(v)) return "";
   try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password ? v : ""; } catch { return ""; }
 }
 

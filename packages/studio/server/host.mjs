@@ -192,6 +192,8 @@ export function accountLink(a) {
 export function doorLinkOf(v) {
   if (typeof v !== "string" || !v || v.length > 2048 || /[\u0000-\u0020\u007f\\]/.test(v)) return null;
   if (v.startsWith("/")) return v.startsWith("//") ? null : v;
+  // Written as an https URL ("https://…"): "https:host/…" parses, yet a browser reads it as a path on this Studio.
+  if (!/^https:\/\//i.test(v)) return null;
   try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password ? v : null; } catch { return null; }
 }
 /** The own computer's way back: with no account link in config, the openrig.ai this computer is enrolled with is Core's own record, GET /api/network/bindings installations[].site. Exactly one

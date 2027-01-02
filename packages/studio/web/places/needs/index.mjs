@@ -1229,7 +1229,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const clipped = long && !full;
   // A context repair card answers Accept or Not now only: no Decline.
   const declineBtn = !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick && !i.contextRepair ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing;
-  const withdrawBox = !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(i, named, !!i.senderGone)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing;
+  const withdrawBox = !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} ?hidden=${!notes.get(`wreason:${keyOf(i)}`)}><label><span class="sub">${withdrawWords(i, named, !!i.senderGone)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)} value=${notes.get(`wreason:${keyOf(i)}`) ?? ""}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing;
   const termLink = senderHref && !i.senderGone && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing;
   const shownFold = foldShown(keyOf(i), notes.get(`own:${keyOf(i)}`));
   const body = html`<div class="bd">${why ? html`<div class="why${clipped ? " clip" : ""}" data-clip=${clipped ? keyOf(i) : nothing}>${typeof mainHtml === "string" ? trusted(mainHtml) : mainHtml ?? textHtml(sp ? sp.mainText : why)}</div>${
@@ -2496,7 +2496,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const keepSent = cur?.op === op && cur.outcome === "sent" && !confirmed;
         if (own && !keepSent) notes.set(`reply:${id}`, { id, op, attempt: cur?.attempt ?? attempt, text, ...(confirmed ? { outcome: "sent", at: res.at, kind: res.kind } : res.signedOut === true ? { outcome: "signedout" } : uncertain ? { outcome: "uncertain" }
           : res.outcome === "changed" ? { outcome: "changed", why: res.why } : { outcome: "failed", why: res.why }) });
-        if (own && confirmed && notes.get(`draft:${id}`) === text) { notes.delete(`draft:${id}`); if (readWords(find(id), "reply") === text) writeWords(find(id), "reply", ""); }
+        if (own && confirmed && notes.get(`draft:${id}`) === text) { notes.delete(`draft:${id}`); if (readWords(find(id), "reply").trim() === text) writeWords(find(id), "reply", ""); }   // as sent: trimmed
         if (!uncertain && ctx.store.get(k) === op && (confirmed || cur?.attempt === attempt)) ctx.store.set(k, null);   // only an unconfirmed send keeps its id for a retry; never retire another's
         // If the person has left this view, don't redraw (or remount) the page they're on now.
         if (signal.aborted) { fresh(); return; }
@@ -2619,7 +2619,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // The line shows at once while the asker is told (no line for 2.5 s), then says what happened.
         const goneOf = goneToldOf;
         notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: goneOf(find(ds.withdraw)) ?? NWORDS.declining }); draw();
-        const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); if (!res.signedOut) notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
+        const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); if (!res.signedOut) notes.set(ds.withdraw, { outcome: "refused", why: res.why });
+          // Signed out: the page is drawn again (keepHere), and the reason only lived in its box. It's kept, with its box open, for the
+          // Decline after signing in.
+          else if (reason) notes.set(`wreason:${ds.withdraw}`, reason); } else { notes.delete(`wreason:${ds.withdraw}`); const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
           words: goneOf(it) ?? (res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(askerWords(it))) }); } await moved(t, ds.withdraw, res); return; }
       if (ds.tstart) {
@@ -2662,7 +2665,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           : s.ok === false && s.held && s.waits ? { status: heldQuestion(s.code, capFirst(agentName(o))), warn: false, sent: true }
           : s.ok === false ? { status: `${capFirst(agentName(o))} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
           : { status: null, warn: false, sent: true };
-        if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) { notes.set(`tdraft:${id}`, ""); writeWords(i, "question", ""); }
+        if (out.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) { notes.set(`tdraft:${id}`, ""); if (readWords(i, "question").trim() === text) writeWords(i, "question", ""); }   // another tab's newer words stay
         notes.set(k, { ...notes.get(k), pending: false, status: out.status, warn: out.warn, term: out.term === true, signedOut: out.signedOut === true, ...(out.sent ? { follow: false } : {}),
           heldQuestion: s.ok === false && s.held && s.waits ? { text, status: out.status, before } : null });
         if (signal.aborted) return;

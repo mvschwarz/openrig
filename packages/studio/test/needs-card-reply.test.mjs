@@ -269,3 +269,23 @@ test('behind a door, someone admitted with no person and no email: an answer and
   assert.equal(r.code,200,JSON.stringify(r.body));
   assert.equal(posts.at(-1).auditNotes.actedBy,'Someone signed in to this Studio','a reply names who acted');
 });
+
+// A reply kept in this browser as it was typed (with its newline) goes once Core confirms it, though what's sent is trimmed; words
+// that differ from what went (a newer edit, another tab's) stay.
+test('a confirmed reply clears its kept words however they were spaced; newer words stay',async()=>{
+  const {d}=fake(),cfg=cfgOf();
+  const src=fs.readFileSync(new URL('../web/places/needs/index.mjs',import.meta.url),'utf8');
+  const branch=src.slice(src.indexOf('      if (ds.send || ds.resend)'),src.indexOf('      if (ds.retryRead !=='));
+  const click=new Function('ds','notes','el','ctx','d','t','CSS','opId','replyState','fresh','location','signal','find','draw','readWords','writeWords',`const writeApi=(p,i)=>ctx.api(p,i);const forPath=(p)=>p;const viewOf=()=>d.viewKey;return (async()=>{${branch}})();`);
+  const run=async(kept)=>{
+    const ops=new Map(),notes=new Map(),writes=[];let n=0;
+    notes.set(`draft:${FYI}`,'Looks good\n');
+    await click({send:FYI},notes,{querySelector:(s)=>s.startsWith('textarea')?{value:'Looks good\n'}:null},
+      {store:{get:(k)=>ops.get(k),set:(k,v)=>ops.set(k,v)},api:async(_p,init)=>(await call(d,cfg,{method:'POST',p:'reply',body:init.body})).body,go:()=>{}},
+      {viewKey:'maya'},{},{escape:(s)=>s},()=>`op-client-${String(++n).padStart(12,'0')}`,()=>'',()=>{},{pathname:'/needs',search:''},new AbortController().signal,
+      ()=>({id:FYI,revision:null}),()=>{},()=>kept,(_i,kind,text)=>writes.push([kind,text]));
+    return writes;
+  };
+  assert.deepEqual(await run('Looks good\n'),[['reply','']],'the confirmed words, as typed, are cleared');
+  assert.deepEqual(await run('Looks good, and one more thing'),[],'newer words stay');
+});

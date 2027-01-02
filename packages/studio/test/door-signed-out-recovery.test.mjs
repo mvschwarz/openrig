@@ -117,8 +117,35 @@ test("the page keeps what's typed in a reply or question box, and a reply kept f
   typed("textarea[data-reply]", { dataset: { reply: it.id }, value: "Use A4, please" });
   typed("textarea[data-tq]", { dataset: { tq: it.id }, value: "Which printer?" });
   assert.equal(readWords(it, "reply"), "Use A4, please"); assert.equal(readWords(it, "question"), "Which printer?");
-  // The next page (after Sign in, or a renew's reload): the reply is back in its box, open.
+  // The next page (after Sign in, or a renew's reload): a fresh copy of Needs you (nothing carried in its memory), with only this
+  // browser's storage. The reply is back in its box, open.
+  const fresh = await import(`../web/places/needs/index.mjs?next-page=${Date.now()}`);
   const next = mk();
-  await needsMod.default.main(next, { layer: "current", stream: "all", open: it.id }, ctx, new AbortController().signal); await settle();
-  assert.doesNotMatch(next.innerHTML, new RegExp(`data-note-box="${it.id}"[^>]*hidden`));
+  await fresh.default.main(next, { layer: "current", stream: "all", open: it.id }, ctx, new AbortController().signal); await settle();
+  assert.doesNotMatch(next.innerHTML, new RegExp(`data-note-box="${it.id}"[^>]*hidden`), "the kept reply opens its box");
+  // And with nothing kept, a fresh page's box is folded: it's the kept words that open it.
+  useStorage();
+  const bare = await import(`../web/places/needs/index.mjs?bare-page=${Date.now()}`);
+  const third = mk();
+  await bare.default.main(third, { layer: "current", stream: "all", open: it.id }, ctx, new AbortController().signal); await settle();
+  assert.match(third.innerHTML, new RegExp(`data-note-box="${it.id}"[^>]*hidden`));
+});
+
+test("a Decline the door refuses as signed out keeps its reason, in its open box, for the Decline after signing in", async () => {
+  useStorage();
+  const it = card("qitem-decline-kept");
+  const ctx = { api: async (_p, o) => (o?.method === "POST" ? { ok: false, status: 403, signedOut: true, why: "This machine isn't open to you." }
+    : { known: true, viewKey: "v-1", items: [it], counts: { current: 1 }, workstreams: [], unregistered: [], none: 1, canWrite: true, canAnswer: true }),
+    href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } };
+  const mod = await import(`../web/places/needs/index.mjs?decline=${Date.now()}`);
+  const reason = { value: "Wait for the review" };
+  const e = fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; },
+    querySelector: (q) => (q.startsWith("input[data-reason=") ? reason : null) });
+  const settle = async () => { for (let n = 0; n < 30; n++) await new Promise((r) => setTimeout(r, 0)); };
+  await mod.default.main(e, { layer: "current", stream: "all", open: it.id }, ctx, new AbortController().signal); await settle();
+  assert.match(e.innerHTML, new RegExp(`data-wd="${it.id}"[^>]*hidden`), "folded until More ways to answer opens it");
+  await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, matches: () => false, dataset: { withdraw: it.id } }), matches: () => false } });
+  await settle();
+  assert.doesNotMatch(e.innerHTML, new RegExp(`data-wd="${it.id}"[^>]*hidden`), "drawn again open");
+  assert.match(e.innerHTML, /data-reason="qitem-decline-kept"[^>]*value="Wait for the review"|value="Wait for the review"[^>]*data-reason="qitem-decline-kept"/);
 });
