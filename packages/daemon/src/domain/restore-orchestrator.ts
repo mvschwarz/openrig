@@ -1,4 +1,4 @@
-import { captureClaudeContinuation, resolveContinuationModel, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { captureClaudeContinuation, resolveContinuationModel, withoutSideloadedOptions, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
 import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
 import { observeSolePane } from "./pane-binding-observation.js";
@@ -136,7 +136,7 @@ import { effectiveRestorePolicy, isOrdinaryTerminalSeat, type RestoreSeatFacts, 
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { communityHarnessStopsRestore } from "./community-harness-presets.js";
 import { seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
-import { pluginPathsOf } from "./claude-core-plugin-env.js";
+import { claudeSideloadEnabled, pluginPathsOf, sideloadOffExtraSkillsRoots } from "./claude-core-plugin-env.js";
 import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type SeatLaunchAdditions } from "./seat-launch-additions.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
@@ -1789,6 +1789,8 @@ export class RestoreOrchestrator {
     const liveNode = this.rigRepo.getRig(rigId)?.nodes.find(current => current.logicalId === node.logicalId
       && (!opts?.selectedHistory || current.id === node.id));
     const nodeId = node.id;
+    // #3245: launch.claude_sideload, read once for this seat's restore: its captured arguments, router, launch and resume.
+    const sideload = claudeSideloadEnabled();
     // The seat's live state (its binding and sessions) is on the node the launcher uses, found by logical id: a seat
     // recreated after the snapshot runs under a new id. The snapshot's id stays the key for the snapshot's own data.
     const seatNodeId = liveNode?.id ?? nodeId;
@@ -2074,7 +2076,7 @@ export class RestoreOrchestrator {
         error: `${node.logicalId}'s pane no longer holds only the shell its agent exited into, so nothing was stopped or started there.` };
     }
     // Read before takeover ends the process. An unavailable witness keeps normal launch resolution unchanged.
-    const continuation = keptPane && node.runtime === "claude-code" ? await this.claudeContinuationExecutable(keptPane, opts?.keepClaudeLaunch, this.sessionRegistry.getBindingForNode(seatNodeId)?.tmuxSession ?? undefined, seatNodeId) : undefined;
+    const continuation = keptPane && node.runtime === "claude-code" ? await this.claudeContinuationExecutable(keptPane, sideload, opts?.keepClaudeLaunch, this.sessionRegistry.getBindingForNode(seatNodeId)?.tmuxSession ?? undefined, seatNodeId) : undefined;
     // A model this launch was given (`keepModel`) goes with the captured launch, whose --model it replaces.
     const claudeExecutable = continuation?.executable, claudeLauncher = continuation?.launcher;
     const claudeLaunch = continuation?.launch && opts?.keepModel ? { ...continuation.launch, keepModel: opts.keepModel } : continuation?.launch;
@@ -2243,7 +2245,10 @@ export class RestoreOrchestrator {
         for (const file of rehydrated.refused) warnings?.push(`Restore: ${file} is not inside this seat's storage (a link on the way); nothing written there`);
         // The seat's generated router is rebuilt from what is now in its storage, for either runtime.
         try {
-          const router = writeSeatSkillRouter(seatSkills);
+          // #3245: with launch.claude_sideload off, as the start writes it: a file to read that lists openrig-core's skills too.
+          const saved = data.nodeStartupContext?.[nodeId];
+          const router = writeSeatSkillRouter(seatSkills, node.runtime === "claude-code" && !sideload ? { claudeWithoutPlugin: true,
+            extraSkillsRoots: sideloadOffExtraSkillsRoots({ id: nodeId, runtime: node.runtime }, this.db, sideload, saved ? pluginPathsOf(saved.projectionEntries) : undefined) } : undefined);
           if (router.kept) warnings?.push(`Restore: ${seatRouterKeptNote(router)}`);
         } catch (error) {
           warnings?.push(`Restore: seat_router_not_written: ${(error as Error).message}`);
@@ -2295,6 +2300,7 @@ export class RestoreOrchestrator {
     if (selectionNotice) warnings?.push(selectionNotice);
     const launchResult = await this.nodeLauncher.launchNode(rigId, node.logicalId, {
       ...launchOpts,
+      claudeSideload: sideload,
       ...(opts?.standby ? { standby: opts.standby } : {}),
       // #3253: a restore or resume is a recovery: nothing of the seat runs, so a limit that can't be applied doesn't stop
       // it. It goes ahead with a structured warning, and the request stays stored for a fresh launch to apply.
@@ -2394,7 +2400,7 @@ export class RestoreOrchestrator {
       ...(compensation.ran ? { compensated: true as const } : {}) } : checked;
   }
 
-  private async claudeContinuationExecutable(pane: string, keepLaunch = false, session?: string, nodeId?: string):
+  private async claudeContinuationExecutable(pane: string, sideload: boolean, keepLaunch = false, session?: string, nodeId?: string):
     Promise<{ executable: string; launch?: ClaudeContinuationLaunch; launcher?: NonNullable<NodeBinding["claudeLauncher"]> } | undefined> {
     const native = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
       ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
@@ -2410,11 +2416,17 @@ export class RestoreOrchestrator {
       const osExecutable = native.process.executablePath ?? (await this.readExecutablePaths([native.process.pid]).catch(() => new Map<number, string>())).get(native.process.pid) ?? null;
       const launcher = await this.claudeContinuationLauncher(nodeId, native.process, osExecutable);
       if (!keepLaunch) return { executable: selected, ...(launcher ? { launcher } : {}) };
-      const launch = await captureClaudeContinuation(native.process.pid, selected, session ? env => this.tmuxAdapter.differingSessionEnv(session, env) : undefined);
+      const captured = await captureClaudeContinuation(native.process.pid, selected, session ? env => this.tmuxAdapter.differingSessionEnv(session, env) : undefined);
+      // #3245: a token-only provider switch relaunches these arguments, so they leave off what a fresh launch would.
+      const launch = sideload ? captured : withoutSideloadedOptions(captured);
       const current = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
         ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
       if (!current || current.process.pid !== native.process.pid || current.process.startedAt !== native.process.startedAt) return undefined;
-      return { executable: selected, launch, ...(launcher ? { launcher } : {}) };
+      // Read before the old Claude is stopped: its occupant's record says which deny list OpenRig sent it.
+      // An unknown generation has no record of its own: the newest one is the previous occupant's.
+      const applied = nodeId && !this.sessionRegistry.isOccupantGenerationUnknown(nodeId) ? this.appliedLaunchStore.readCurrent(nodeId)?.claudeDeniedMcpServers : undefined;
+      return { executable: selected, launch: applied === undefined ? launch : { ...launch, appliedDeniedMcpServers: applied },
+        ...(launcher ? { launcher } : {}) };
     } catch { return undefined; }
   }
 
@@ -2759,8 +2771,8 @@ export class RestoreOrchestrator {
     rigId: string,
     data: SnapshotData,
     sessionName: string,
-    launchResult?: { ok: true; sessionName: string; session: import("./types.js").Session; binding: import("./types.js").Binding;
-      processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice },
+    launchResult: { ok: true; sessionName: string; session: import("./types.js").Session; binding: import("./types.js").Binding;
+      claudeSideload: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice },
     opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; freshOnMissingConversation?: boolean; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; keepModel?: string; onKeptModel?: (kept: KeptModel) => void; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
       onSessionLaunched?: (nodeId: string, sessionId: string) => void;
       /** #2940: set by a fresh replacement refused for a shutdown, which undoes its own shells (the provisional one it
@@ -3106,7 +3118,7 @@ export class RestoreOrchestrator {
         const seatNodeId = launchResult?.session.nodeId ?? node.id;
         const resumeOutcome = await this.attemptResume(seatNodeId, sessionName, resumeType, resumeToken, launchCwd, this.liveCodexProfile(rigId, node, selected?.nodeId), modelForRestore(), this.resolveRestorePosture(seatNodeId, rigId), effortForRestore(), warnings, node.advisor,
           beforeNative ? () => beforeNative(launchedSessionId, launchResult?.binding.id) : undefined, opts?.claudeExecutable, opts?.claudeLaunch,
-          opts?.codexGuidance?.written ? opts.codexGuidance : undefined, !!legacyFork);
+          opts?.codexGuidance?.written ? opts.codexGuidance : undefined, !!legacyFork, launchResult.claudeSideload);
         if (legacyFork && launchedSessionId) {
           const rejected = resumeOutcome.kind === "retry_fresh" && resumeOutcome.claudeReopenRejected;
           recordForkReopen(this.db, legacyFork, launchedSessionId, forkGeneration, rejected ? "unavailable" : "unknown");
@@ -3511,6 +3523,7 @@ export class RestoreOrchestrator {
             const replayAsRestore = baseStatus !== "fresh-primed";
             const startupResult = await startupOrch.startNode({
               rigId,
+              claudeSideload: launchResult.claudeSideload,
               // The live node, where the launch registered this session; the replay inputs stay the snapshot's.
               nodeId: launchResult.session.nodeId,
               sessionId: launchResult.session.id,
@@ -3910,6 +3923,8 @@ export class RestoreOrchestrator {
     claudeLaunch?: ClaudeContinuationLaunch,
     codexGuidance?: CodexGuidanceObservation,
     observeClaudeReopen = false,
+    /** #3245: launch.claude_sideload as this restore read it (its launch's); absent is on. */
+    claudeSideload?: boolean,
   ): Promise<
     | { kind: "resumed"; launchedProcess?: ClaudeLaunchedProcess; claudeReopenReady?: true }
     | { kind: "retry_fresh"; claudeReopenRejected?: true }
@@ -3924,6 +3939,7 @@ export class RestoreOrchestrator {
     let claudeNativeDefault = false;
     let claudePermissions: import("./claude-permission-rules.js").ClaudePermissionRules | undefined;
     let claudeAutoMode: import("./claude-auto-mode.js").ClaudeAutoModeChoice | undefined;
+    let claudeDeniedMcpServers: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServersChoice | undefined;
     let claudeMcp: ClaudeMcp | undefined;
     let launchWrapper: string[] | undefined;
     let codexPermissions: import("./codex-member-permissions.js").CodexMemberPermissions | undefined;
@@ -3940,6 +3956,7 @@ export class RestoreOrchestrator {
       claudeNativeDefault = override.claudeNativeDefault === true;
       claudePermissions = override.claudePermissions;
       claudeAutoMode = override.claudeAutoMode;
+      claudeDeniedMcpServers = override.claudeDeniedMcpServers;
       claudeMcp = runtime === "claude-code" ? readSeatClaudeMcp(this.db, nodeId) : undefined;
       launchWrapper = isLaunchWrapperRuntime(runtime) ? readSeatLaunchWrapper(this.db, nodeId) : undefined;
       codexPermissions = override.codexPermissions;
@@ -3954,7 +3971,7 @@ export class RestoreOrchestrator {
       const claudeTail: unknown[] = advisor
         ? [effort, nonInterruptive, kernelAuthority, teamPermissionDefault, advisor] : launchTail;
       // OPR.0.7.0.9: the seat's own launch additions follow the Advisor.
-      const launch = nodeId ? seatLaunchAdditionsForLaunch(this.db, nodeId) : { missing: [] as string[], refused: [] as string[] };
+      const launch = nodeId ? seatLaunchAdditionsForLaunch(this.db, nodeId, claudeSideload !== false) : { missing: [] as string[], refused: [] as string[] };
       for (const file of launch.missing) warnings?.push(`${sessionName}: seat_launch_addition_missing: ${file} is not in this seat's storage; launched without it`);
       for (const reason of launch.refused) warnings?.push(`${sessionName}: seat_launch_addition_refused: ${reason}; launched without it`);
       const tail: unknown[] = claudePermissions !== undefined
@@ -3968,7 +3985,7 @@ export class RestoreOrchestrator {
       const wrappedTail = claudeAutoMode !== undefined ? [...continuationTail, ...Array(Math.max(0, 12 - continuationTail.length)).fill(undefined), claudeAutoMode] : continuationTail;
       if (beforeNative && !beforeNative()) return { kind: "attention_required", message: "The selected seat, settings or history changed during native preparation; resume was not dispatched." };
       // Keep the reserved generation in its final positional slot even when optional restore inputs are absent.
-      const resumeTail = launchGeneration === undefined && !observeClaudeReopen ? wrappedTail : [
+      const generationTail = launchGeneration === undefined && !observeClaudeReopen ? wrappedTail : [
         ...wrappedTail,
         ...Array(Math.max(0, 13 - wrappedTail.length)).fill(undefined),
         launchGeneration,
@@ -3978,11 +3995,18 @@ export class RestoreOrchestrator {
       // new-team Auto default carries its fallback. Their slots follow the reopen observation (14) and the script (15) that the
       // resume signature carries before them: the native default at 16, the fallback at 17.
       const nativeTail = claudeNativeDefault || automaticPermissionFallback
-        ? [...resumeTail, ...Array(Math.max(0, 16 - resumeTail.length)).fill(undefined), claudeNativeDefault ? true : undefined,
+        ? [...generationTail, ...Array(Math.max(0, 16 - generationTail.length)).fill(undefined), claudeNativeDefault ? true : undefined,
           ...(automaticPermissionFallback ? [automaticPermissionFallback] : [])]
-        : resumeTail;
+        : generationTail;
+      // #3245: only a launch with the setting off says so, so an ordinary resume's arguments stay as they were. Its slot
+      // follows the native default (16) and the fallback (17): 18.
+      const resumeTail = claudeSideload === false
+        ? [...nativeTail, ...Array(Math.max(0, 18 - nativeTail.length)).fill(undefined), false] : nativeTail;
+      // The denied MCP servers follow launch.claude_sideload (18): 19.
+      const deniedTail = claudeDeniedMcpServers === undefined ? resumeTail
+        : [...resumeTail, ...Array(Math.max(0, 19 - resumeTail.length)).fill(undefined), claudeDeniedMcpServers];
       const result = await this.claudeResume.resume(sessionName, resumeType, resumeToken, cwd, resolvedPosture, model, permissionMode, nodeId,
-        ...(nativeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string, observeClaudeReopen?: boolean, script?: string, claudeNativeDefault?: boolean, automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback]));
+        ...(deniedTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string, observeClaudeReopen?: boolean, script?: string, claudeNativeDefault?: boolean, automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback, claudeSideload?: boolean, claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServersChoice]));
       if (result.ok) {
         // OPR.0.7.0.9: the resumed conversation's own start, as on the pod-aware path.
         const promptNote = launch.additions?.appendSystemPromptFile && nodeId && resumeToken ? systemPromptPendingNoteForNode(this.db, nodeId, resumeToken) : undefined;

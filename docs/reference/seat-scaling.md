@@ -68,20 +68,22 @@ only standby seats reports zero running seats, but queued work can still resume 
 ## Configuration
 
 Keys live in the daemon user-settings store and in the CLI config store (both
-lists carry the same six keys):
+lists carry the same seven keys):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `policies.seat_scale.enabled` | `false` | Master kill switch. While it is `false`, no seat is examined and no clock is kept. |
 | `policies.seat_scale.observe` | `true` | OBSERVE mode: log `decision: "would-reap-observe"` and stop nothing. |
 | `policies.seat_scale.idle_threshold_minutes` | `240` | How long every predicate must hold before a reap (60–525600). |
-| `policies.seat_scale.max_reaps_per_24h` | `12` | Rolling-24h cap on stops that consumed effect (complete or partial) (1–10000). |
+| `policies.seat_scale.max_reaps_per_24h` | `12` | Rolling-24h cap on idle-reaping stops that consumed effect (complete or partial) (1–10000). An `on_demand` seat's sleep after its work doesn't count. |
+| `policies.seat_scale.on_demand_quiet_seconds` | `120` | How long an `on_demand` seat waits, idle with no pending or in-progress work, before it sleeps (30–86400). It replaces the idle threshold for those seats only; see [rig-spec.md, On-demand seats](rig-spec.md#on-demand-seats). |
 | `policies.seat_scale.protected_rigs` | `["coordination"]` | Rigs that are never reaped. `coordination` is always protected. |
-| `policies.seat_scale.opt_in_rigs` | `[]` | Rigs the reaper may manage. Empty means nothing is touched. |
+| `policies.seat_scale.opt_in_rigs` | `[]` | Rigs whose idle seats the reaper may reap. Empty means no idle reaping; `on_demand` seats sleep after their work without it. |
 
 A fresh install is unchanged: `enabled` is off, so the reaper performs no probe and
-writes no state. A rig is only managed once it is named in `opt_in_rigs` **and**
-`enabled` is on, and a seat is only stopped once `observe` is off as well: with
+writes no state. A rig's idle seats are only reaped once it is named in `opt_in_rigs` **and**
+`enabled` is on (an `on_demand` seat needs only `enabled`; see rig-spec.md, On-demand seats), and a seat is only stopped
+once `observe` is off as well: with
 `observe` on, the default, the reaper only logs `would-reap-observe`.
 
 ## Receipts

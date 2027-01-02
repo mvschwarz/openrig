@@ -100,6 +100,8 @@ function requirementRestriction(requirementsRead: unknown): string | undefined {
   if (!isRecord(requirements)) return "configRequirements/read returned an unrecognized shape";
   for (const [key, value] of Object.entries(requirements)) {
     if (value == null || UNRELATED_REQUIREMENTS.has(key)) continue;
+    // Local-session admission is separate from network access; only the documented true value is unrelated.
+    if (key === "allowLocal" && value === true) continue;
     if (key === "allowedSandboxModes" && Array.isArray(value) && value.includes("workspace-write")) continue;
     return `a managed requirement (${key}) may restrict network access`;
   }

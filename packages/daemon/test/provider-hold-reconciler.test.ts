@@ -56,8 +56,37 @@ describe("ProviderHoldReconciler", () => {
     reconciler.onEvent(event(activity({ reason: "provider_error", rawSubtype: "server_error" })));
     reconciler.onEvent(event(activity({ reason: "usage_limit_cleared", state: "unknown", rawEvent: "Notification", rawSubtype: "usage_limit_cleared" })));
     expect(holds.open(seat).map((h) => h.kind)).toEqual(["provider_error"]);
-    reconciler.onEvent(event(activity({ reason: "running", state: "running", rawEvent: "UserPromptSubmit" })));
+    reconciler.onEvent(event(activity({ reason: "running", state: "running", rawEvent: "PreToolUse" })));
     expect(holds.open(seat)).toEqual([]);
+  });
+
+  it("keeps a hold through the prompt of the wake that re-checks it, so the backoff grows (S5)", () => {
+    const t = (iso: string) => new Date(iso);
+    now = t("2026-05-16T10:00:01.000Z");
+    reconciler.onEvent(event(activity({ reason: "provider_error", rawSubtype: "server_error", eventAt: "2026-05-16T10:00:00.000Z" })));
+    expect(holds.open(seat)[0]!.holdUntil).toBe("2026-05-16T10:05:00.000Z");
+    // The hold ends; a wake starts a turn (its prompt is submitted) and the provider fails it again.
+    now = t("2026-05-16T10:05:31.000Z");
+    reconciler.onEvent(event(activity({ reason: "running", state: "running", rawEvent: "UserPromptSubmit", eventAt: "2026-05-16T10:05:30.000Z" })));
+    expect(holds.open(seat).map((h) => h.kind)).toEqual(["provider_error"]);
+    now = t("2026-05-16T10:05:41.000Z");
+    reconciler.onEvent(event(activity({ reason: "provider_error", rawSubtype: "server_error", eventAt: "2026-05-16T10:05:40.000Z" })));
+    expect(holds.open(seat)).toMatchObject([{ kind: "provider_error", holdUntil: "2026-05-16T10:15:40.000Z", checks: 1 }]);
+    // A turn that goes on (a tool call) is recovery.
+    reconciler.onEvent(event(activity({ reason: "running", state: "running", rawEvent: "PreToolUse", eventAt: "2026-05-16T10:05:50.000Z" })));
+    expect(holds.open(seat)).toEqual([]);
+  });
+
+  it("starts the backoff again for a stop long after the last hold ended (S5)", () => {
+    now = new Date("2026-05-16T10:00:01.000Z");
+    reconciler.onEvent(event(activity({ reason: "provider_error", rawSubtype: "server_error", eventAt: "2026-05-16T10:00:00.000Z" })));
+    now = new Date("2026-05-16T10:06:01.000Z");
+    reconciler.onEvent(event(activity({ reason: "provider_error", rawSubtype: "server_error", eventAt: "2026-05-16T10:06:00.000Z" })));
+    expect(holds.open(seat)).toMatchObject([{ holdUntil: "2026-05-16T10:16:00.000Z", checks: 1 }]);
+    // Weeks later, with no recovery seen in between: a new episode, on the first step again.
+    now = new Date("2026-06-02T09:00:01.000Z");
+    reconciler.onEvent(event(activity({ reason: "provider_error", rawSubtype: "server_error", eventAt: "2026-06-02T09:00:00.000Z" })));
+    expect(holds.open(seat)).toMatchObject([{ holdUntil: "2026-06-02T09:05:00.000Z", checks: 0 }]);
   });
 
   it("creates nothing from an unreadable or stale report, or from an unrelated event", () => {

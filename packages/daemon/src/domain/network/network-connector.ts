@@ -21,7 +21,7 @@ import path from "node:path";
 import { detectTable, QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
-import { connectMcpHub, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
+import { connectMcpHub, keptHubConnect, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { askingPerson, carriedRequesterWaitNote, carriedRequesterWaitVersion, FINAL_ITEM_HOPS, finalItem, handoffChain, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
@@ -170,7 +170,7 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
     const items = await hub.listOwned("pending", INBOUND_CHECK_LIMIT);
     if (opts.signal?.aborted || !current()) return { error: "ended" };
-    // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
+    // The deadline ends a call still waiting; an answer that came back anyway is too late to use.
     // The elapsed time decides too: a busy process can finish reading the answer before the deadline's timer has run.
     if (deadline.expired()) return { error: "unavailable" };
     return { pending: binding.connectionId ? items.filter((item) => item.destinationConnection === binding.connectionId).map((item) => item.qitemId) : [] };
@@ -431,8 +431,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   // A pass its deadline ended, by its timer or by the wall clock before its timer has noticed: said once, the same way either way.
   const endedByDeadline = (): NetworkPassResult => {
     deps.bindings.recordError(binding.id, opts.signal?.aborted
-      ? "The connector stopped during this pass and closed its connection to the hub."
-      : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
+      ? "The connector stopped during this pass and ended its calls to the hub."
+      : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its calls to the hub were ended. The next pass tries again.`);
     return { ...result, error: "unavailable" };
   };
 
@@ -731,8 +731,19 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         item.sourceSession.startsWith("outside:")
           ? `This request comes from another network, through an agent connection between networks: the requester isn't your own team. Share only what ${instructions ? "those standing instructions" : "this seat's sharing instructions"} allow. If they say nothing about a request like this, ask your own person once, before you share anything beyond what the request itself needs, and keep working on the rest; don't ask again for the same request.`
           : `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
-        `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
-        "OpenRig returns the resolution to the hub item.",
+        // A decision about a request from another network is this network's owner's to make: the requester there isn't
+        // anyone this seat answers to. It's an ordinary ask in this computer's Needs you, and its Studio sends the owner one link
+        // to it (needs-notify). The hub's person:owner takes only that link, so the question itself never goes there: outside
+        // text never reaches the owner's mail or phone. The question is a file, since it may quote the other network.
+        item.sourceSession.startsWith("outside:")
+          ? "If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask your own person in this computer's Needs you, not the requester: write your question to a file, then rig queue create --destination <your person's address> --human-intent decision --summary '<one line, no quotes>' --body-file <that file> --verify (rig gateway default prints that address). This computer's Studio sends your network's owner a link to it; don't send them the question through the network yourself, which takes only that link. Wait for their answer before you act or send anything. Never ask only in your own terminal, where nobody looks, and never substitute your own answer for the owner's decision."
+          : `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
+        // Past one hop, the answer is often another network's: who did the work and its caveats go back with it. A wait that
+        // can't end (a deadlock, an ended connection) is said on the item, so the person never reads it as work going on.
+        "If your answer passes on what another network told you, say which network it came from and keep its caveats. If you're stuck (each side waiting on the other, or a connection that ended), close this item with the reason, or ask as above; don't leave it open without a word.",
+        // Delivery isn't known when the seat closes: the requester's side may have closed the request first (an ended
+        // connection cancels it). reportBack then settles it as closed_on_hub and notes on this item that it wasn't delivered.
+        `OpenRig takes your resolution back to the requester's hub item if it's still open. If the requester's side closed it first (an ended connection cancels it), your answer isn't delivered, and a note on this item says so: check rig queue show ${localId} before you say it was delivered.`,
       ].join("\n"),
       // The requester's connection rides beside its address, so a reader can follow the agent, not its name.
       tags: [`network-binding:${binding.id}`, `network-hub-item:${item.qitemId}`, `network-requester:${item.sourceSession}`,
@@ -1253,6 +1264,43 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // It counts as our result only when the hub item shows our state, closure reason and resolution. Otherwise the
       // local result stays here, and status shows the hub item as closed elsewhere.
       if (shown.state !== state || !sentResolution(shown.resolution, words, resolution, file ? file.name : null) || (shown.closureReason ?? null) !== closureReason) {
+        // The seat that answered reads on its own item that the answer went nowhere (as for a file that didn't go, below),
+        // in the hub's own words: an ended connection between networks cancels the request on the requester's side.
+        const how = `${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}${shown.resolution ? `: ${shown.resolution.slice(0, 200)}` : ""}`;
+        // A note on a closed item wakes nobody, and the seat that answered may already have told its person the answer was
+        // sent. One row to that seat, made once per receipt, puts the truth in its next turn.
+        // "The close of", not "your answer": the item may have been ended by someone other than the seat it goes to.
+        const notice = `qitem-net-undelivered-${createHash("sha256").update(receipt.local_qitem_id).digest("hex").slice(0, 24)}`;
+        try {
+          await deps.queueRepo.create({
+            qitemId: notice,
+            sourceSession: LOCAL_SOURCE, destinationSession: end.destinationSession,
+            summary: `Not delivered: the close of ${end.qitemId} didn't reach the requester`,
+            body: [
+              `The close of ${end.qitemId} (${end.state}) didn't reach the requester. The requester's hub item was already closed (${how}) before it got there, so it wasn't delivered and won't be.`,
+              "Don't tell anyone it was sent. If you told your person or another agent that it was, tell them it wasn't, and why. There's nothing to resend: a closed request takes no answer, and an ended connection doesn't come back.",
+              `Close this item once you've done that: rig queue update ${notice} --state done --closure-reason no-follow-on. ${end.qitemId} itself stays ${end.state}.`,
+            ].join("\n\n"),
+            // Not tagged with the hub item: it isn't that item's local work.
+            tags: [`network-binding:${binding.id}`, `network-undelivered:${end.qitemId}`],
+          });
+        } catch (error) {
+          // Every error leaves the receipt open with the reason, so the next pass (or a restart) tries again under the same
+          // id before anything is settled. A notice already saved comes back from that retry as the matching row; an id
+          // held by another row (a different source or destination) is refused, and stays unsettled rather than counted.
+          const why = `couldn't tell ${end.destinationSession} that ${end.qitemId} wasn't delivered (${notice}): ${error instanceof Error ? error.message : String(error)}`;
+          deps.log?.(`network ${binding.id}: ${why}`);
+          deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE binding_id = ? AND hub_qitem_id = ?").run(why.slice(0, 500), receipt.binding_id, receipt.hub_qitem_id);
+          continue;
+        }
+        try {
+          deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE,
+            transitionNote: `Not delivered: the requester's hub item was already closed (${how}) before this answer reached it, so the requester didn't get this answer.` });
+        } catch (error) {
+          deps.log?.(`network ${binding.id}: couldn't note on ${end.qitemId} that its answer wasn't delivered: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        // Settled only now, with the notice made: settling first would leave a failed or interrupted notice with no pass
+        // to make it, since only open receipts are reported back.
         mark("settled_at", receipt, "closed_on_hub", `The hub item was closed elsewhere (${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}) before this result reached it. The result stays on ${local.qitemId}.`);
         deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was closed elsewhere; its local result stays on ${local.qitemId}`);
         continue;
@@ -1614,8 +1662,13 @@ export class NetworkConnectorService {
     this.inboundCheckMs = opts.inboundCheckMs ?? INBOUND_CHECK_MS;
     this.maxBackoffMs = Math.max(this.intervalMs, opts.maxBackoffMs ?? 300_000);
     this.random = opts.random ?? Math.random;
+    // One kept MCP session per binding's hub and credential, for every pass and look (hub-client.ts keptHubConnect), instead of a new
+    // session each time: a cycle was initialize, initialized, a stream GET and then its calls. A connect that was given (tests, a probe) is kept as given.
+    if (!deps.connect) { this.kept = keptHubConnect(); this.deps = { ...deps, connect: this.kept }; }
   }
   private readonly random: () => number;
+  /** The kept sessions this service opened (none when its connect was given), closed at stop. */
+  private readonly kept: ReturnType<typeof keptHubConnect> | null = null;
 
   start(): void {
     this.stopped = false;
@@ -1674,6 +1727,7 @@ export class NetworkConnectorService {
     const settled = await Promise.allSettled([this.inFlight, this.removalInFlight, this.startResync, ...checks]);
     if (grace) clearTimeout(grace);
     cutoff?.abort();
+    await this.kept?.closeAll().catch(() => {});
     const failed = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
     if (failed) throw failed.reason;
   }

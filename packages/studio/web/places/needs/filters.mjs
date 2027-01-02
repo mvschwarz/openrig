@@ -11,6 +11,8 @@ import { kernelRole } from "../agents/names.mjs";
 /** A name that starts a sentence ("your Operator decided" -> "Your Operator decided"); a name of its own is left as it is. @param {string} w */
 export const capFirst = (w) => (typeof w === "string" && /^your /.test(w) ? `Y${w.slice(1)}` : w);
 export const NWORDS = {
+  // A held reply whose asker couldn't be read: delivered, and said (review on #5747).
+  heldAskerUnknown: "Couldn't check who asked this.",
   // Nobody chosen: everything that needs anyone on the team, each card for its person; picking a name puts theirs first.
   everyoneLine: "These need someone on your team. To see yours first, pick your name:",
   everyoneNone: "Nothing needs anyone right now.",
@@ -66,8 +68,10 @@ export const NWORDS = {
   views: "Views", streams: "Workstreams",
   current: "Current", later: "Saved for later", laterShort: "Saved", withdrawn: "Declined", fyi: "FYI", historyView: "History", replies: "Your replies",
   quiet: (/** @type {number} */ n) => `${n} more workstream${n === 1 ? "" : "s"}, nothing waiting`,
-  keys: "↑↓ move · Enter open · L later · C copy ref",
-  copy: (/** @type {string} */ r) => `Copy ref ${r}`,
+  keys: "↑↓ move · Enter open · A answer as recommended · L later · C copy link",
+  undoRefused: "Couldn't bring it back just now.",
+  copy: "Copy a link to this card",
+  copied: "Link copied.",
   copyAnswer: "Copy your answer",
   noMatch: "Nothing here matches these filters.",
   urgent: { urgent: "Urgent", critical: "Critical" },

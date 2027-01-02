@@ -106,4 +106,10 @@ test("copy: a click copies data-copy (else the words), marks it copied for a mom
   root.dispatchEvent(event("click", plain)); await new Promise((r) => setTimeout(r, 0));
   assert.equal(live.textContent, "No copy of rig network connect"); assert.equal(plain.getAttribute("data-copied"), null);
   off2();
+  // A control can say its own words when copied (data-copy-said): a link copies its address but says "Link copied."
+  const link = new El({ "data-copy": "https://studio.example/needs?ref=REF-0023", "data-copy-said": "Link copied." }); link.parent = root;
+  const off3 = installCopy(root, { doc, clipboard: { writeText: async (t) => { copied.push(t); } } });
+  root.dispatchEvent(event("click", link)); await new Promise((r) => setTimeout(r, 0));
+  assert.equal(copied.at(-1), "https://studio.example/needs?ref=REF-0023"); assert.equal(live.textContent, "Link copied.");
+  off3();
 });

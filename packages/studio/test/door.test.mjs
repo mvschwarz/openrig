@@ -63,6 +63,8 @@ function fakeCore(people = [{ entityId: "ada", displayName: "Ada" }, { entityId:
     if (p === "/api/gateway/connections") return ok({ humans: people });   // Core's list carries no email unless a test gives one
     if (p === "/api/ps") return ok([{ rigId: "rig-1", name: "team" }]);
     if (p === "/api/rigs/rig-1/nodes") return ok([{ rigName: "team", logicalId: "build.qa", canonicalSessionName: "dev-qa@team", nodeKind: "agent", runtime: "codex", sessionStatus: "running" }]);
+    if (p.startsWith("/api/seat/retire-held-message/")) return ok({ ok: true });
+    if (p === "/api/queue/create") return ok({ qitemId: JSON.parse(init.body).qitemId });
     if (p.startsWith("/api/seat/stop/")) return ok({ ok: true });
     if (p === "/api/rigs/rig-1/launch-plan") return ok({ nodes: [{ logicalId: "build.qa", intendedAction: "resume-original" }] });
     if (p.endsWith("/launch")) return ok({ status: "running" });
@@ -162,6 +164,61 @@ test("a door's person id that isn't registered acts as no one, never as another 
   assert.equal((await byEmail.restart(SIGNED_IN)).status, 200);
   assert.equal(byEmail.core.writes.find((w) => w.p.startsWith("/api/seat/stop/")).body.operator, "ada@external");
   globalThis.__door = {};
+});
+
+test("a held queue conversion uses the admitted actor, not the person selected for viewing", async (t) => {
+  t.after(() => { globalThis.__door = {}; });
+  for (const [person, expected] of [["ada", "ada@external"], ["guest", "human@host"]]) {
+    globalThis.__door = { principal: { person, email: `${person}@example.test` } };
+    const s = await studio(t, { door: doorFile("cookie"), customer: "owner@team" });
+    const r = await fetch(`${s.origin}/api/studio/agents/dev-qa%40team/held`, {
+      method: "POST", headers: { "content-type": "application/json", origin: s.origin, cookie: "s=ada; studio_person=owner" },
+      body: JSON.stringify({ heldId: "guard-send-0b1c2d3e-door", as: "request", text: "Check the draft" }),
+    });
+    assert.equal(r.status, 200, await r.text());
+    const queued = s.core.writes.find(w => w.p === "/api/queue/create");
+    assert.deepEqual(queued?.body.tags, person === "guest" ? ["studio-ask", "acted-by:guest@example.test"] : ["studio-ask"]);
+    assert.equal(queued?.body.sourceSession, expected, `${person}: a view pick or configured customer never supplies the actor behind a door`);
+    const retired = s.core.writes.find(w => w.p.startsWith("/api/seat/retire-held-message/"));
+    assert.ok(retired?.body.reason.endsWith(`by ${expected}.`), retired?.body.reason);
+  }
+});
+
+// CodeRabbit on #5747: a sleeping agent's queue request goes as the admitted actor, with who acted beside the terminal's person, as a held
+// message's conversion does (door.md: attribution beside a fallback write).
+test("a sleeping agent's queue request behind a door uses the admitted actor, and records who acted beside the terminal's person", async (t) => {
+  t.after(() => { globalThis.__door = {}; });
+  for (const [person, expected] of [["ada", "ada@external"], ["guest", "human@host"]]) {
+    globalThis.__door = { principal: { person, email: `${person}@example.test` } };
+    const s = await studio(t, { door: doorFile("cookie"), customer: "owner@team" });
+    const r = await fetch(`${s.origin}/api/studio/agents/dev-qa%40team/wake-request`, {
+      method: "POST", headers: { "content-type": "application/json", origin: s.origin, cookie: "s=ada; studio_person=owner" },
+      body: JSON.stringify({ text: "Check the draft", id: "0123456789abcdef01234567" }),
+    });
+    assert.equal(r.status, 200, await r.text());
+    const queued = s.core.writes.find(w => w.p === "/api/queue/create");
+    assert.equal(queued?.body.sourceSession, expected, `${person}: the admitted actor`);
+    assert.deepEqual(queued?.body.tags, person === "guest" ? ["studio-ask", "acted-by:guest@example.test"] : ["studio-ask"], `${person}: who acted, beside the terminal's person`);
+  }
+});
+
+test("held conversion keeps an admitted long guest email in full and retains the no-email fallback", async (t) => {
+  t.after(() => { globalThis.__door = {}; });
+  const address = `${"p".repeat(64)}@${Array(3).fill("a".repeat(60)).join(".")}.test`;
+  assert.equal(address.length, 252);
+  for (const email of [address, null]) {
+    globalThis.__door = { principal: { person: "guest", email } };
+    const s = await studio(t, { door: doorFile("cookie"), customer: "owner@team" });
+    const r = await fetch(`${s.origin}/api/studio/agents/dev-qa%40team/held`, {
+      method: "POST", redirect: "manual", headers: { "content-type": "application/json", origin: s.origin, cookie: "s=ada; studio_person=owner" },
+      body: JSON.stringify({ heldId: "guard-send-longguest01", as: "request", text: "Check the draft" }),
+    });
+    assert.equal(r.status, 200, await r.text());
+    const queued = s.core.writes.find(w => w.p === "/api/queue/create");
+    assert.equal(queued?.body.sourceSession, "human@host");
+    assert.deepEqual(queued?.body.tags, ["studio-ask", `acted-by:${email ?? "Someone signed in to this Studio"}`]);
+    if (email) assert.equal(queued.body.tags[1].slice("acted-by:".length), address, "no truncation of the admitted identity");
+  }
 });
 
 test("principalPerson takes only a person id in the people list's shape", () => {

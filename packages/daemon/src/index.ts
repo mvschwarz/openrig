@@ -9,7 +9,7 @@ import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js"
 import { keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioStaysOff, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
 import { readStudioEnvironment } from "./domain/studio-environment.js";
 import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
-import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
+import { NO_SERVED_ORIGINS, serveWatch, previewOriginPorts, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
 import { appSkillsOf } from "./domain/studio-app-skills.js";
@@ -536,7 +536,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let studioServeTimer: ReturnType<typeof setInterval> | undefined;
   // The owner's serve config, read through their tailscale CLI (looked for again at each read, so one installed later is
   // found), and the Serve addresses the running Studio was composed with, so a change restarts it with the new list.
-  const studioServe = serveWatch({ findTailscale: () => tailscaleCli(() => {
+  const studioServe = serveWatch({ previewPorts: () => previewOriginPorts(path.join(process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio"), "data", "studio-ui", "preview-origins.json")), findTailscale: () => tailscaleCli(() => {
     try { return launchExecutable("tailscale", process.env.PATH ?? "", process.cwd()); } catch { return ""; }
   }) });
   deps.studioServeConfig = () => studioServe.serveConfig();
@@ -624,7 +624,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         payload, studioDir, daemonUrl: `http://${formatDaemonHostForUrl(connectHost)}:${daemonPort}`,
         // A NEW Studio's writing folder, beside media (Writing in 0.8.0); an existing Studio keeps its roots.
         writingRoot: path.join(studioDir, "data", "writing"),
-        coreVersion: getDaemonVersion(), environment: { ...process.env },
+        // Studio uses this daemon's home, never one it works out again from HOME: a second daemon can't steer it at another home.
+        coreVersion: getDaemonVersion(), environment: { ...process.env, OPENRIG_HOME },
         // Vendored at startup, before this; Studio's host registers the Press duties with this copy's digests skill.
         corePluginDir: vendoredCorePluginDir(),
         // Studio's header names the machine: the configured host.name, else the host's short name.
@@ -1104,6 +1105,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["terminal-sessions", () => closeTerminalSessions()],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
+      // Then the server OpenRig started, which `tmux -D` keeps up while the daemon runs: it ends if no session is left.
+      // Its request is bounded by what's left of this budget, so a server that doesn't answer can't hold the steps after.
+      ["tmux-server", (phase) => deps.tmuxAdapter.endEmptyStartedServer({ budgetMs: phase.remainingMs() })],
       ["recorder", async () => {
         deps.requestPhaseObserver?.close();
         if (await drainSlowOpRecorderOnShutdown(deps.slowOpRecorder) !== 0) {

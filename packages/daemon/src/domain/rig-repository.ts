@@ -3,6 +3,7 @@ import { assertNoPendingSeatPathReuse, hasPendingSeatRenamePaths, pendingSeatRen
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { validateClaudeAutoMode } from "./claude-auto-mode.js";
+import { validateClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
 import { validateClaudeMcp, type ClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, parseStoredLaunchWrapper, validateLaunchWrapper } from "./launch-wrapper.js";
 import { parseStoredProcessLimits, serializeProcessLimits, validateProcessLimits, type ProcessLimits } from "./process-limits.js";
@@ -350,6 +351,8 @@ interface NodeOptions {
   permissionPolicy?: string;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoMode;
+  claudeDenyInsteadOfPrompting?: boolean;
+  claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServers;
   /** A seat a rig spec materializes (migration 214): with no explicit choice or policy, its Claude launches without a
    *  permission flag. Direct callers that leave it out create a seat that keeps the acceptEdits floor. */
   nativePermissionDefault?: boolean;
@@ -792,9 +795,19 @@ export class RigRepository {
       // Required rule persistence is atomic with creation, including direct repository callers.
       if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
     }
+    if (opts?.claudeDenyInsteadOfPrompting !== undefined) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_deny_instead_of_prompting requires a claude-code seat");
+      if (typeof opts.claudeDenyInsteadOfPrompting !== "boolean") throw new Error("claude_deny_instead_of_prompting must be a Boolean");
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
     if (opts?.claudeAutoMode !== undefined) {
       if (opts.runtime !== "claude-code") throw new Error("claude_auto_mode requires a claude-code seat");
       validateClaudeAutoMode(opts.claudeAutoMode);
+      if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
+    }
+    if (opts?.claudeDeniedMcpServers !== undefined) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_denied_mcp_servers requires a claude-code seat");
+      validateClaudeDeniedMcpServers(opts.claudeDeniedMcpServers);
       if (!this.db.inTransaction) return this.db.transaction(() => this.addNode(rigId, logicalId, opts))();
     }
     if (opts?.codexPermissions !== undefined) {
@@ -912,6 +925,9 @@ export class RigRepository {
       throw new Error("claude_token needs the current database schema; the seat wasn't created");
     }
 
+    if (opts?.claudeDenyInsteadOfPrompting !== undefined) {
+      this.db.prepare("UPDATE nodes SET claude_deny_instead_of_prompting = ? WHERE id = ?").run(opts.claudeDenyInsteadOfPrompting ? 1 : 0, id);
+    }
     if (opts?.nativePermissionDefault && this.hasNodeColumn("native_permission_default")) {
       this.db.prepare("UPDATE nodes SET native_permission_default = 1 WHERE id = ?").run(id);
     }
@@ -924,6 +940,11 @@ export class RigRepository {
       if (opts.runtime !== "claude-code") throw new Error("claude_auto_mode requires a claude-code seat");
       this.db.prepare("UPDATE nodes SET claude_auto_mode_json = ? WHERE id = ?")
         .run(JSON.stringify(validateClaudeAutoMode(opts.claudeAutoMode)), id);
+    }
+    if (opts?.claudeDeniedMcpServers !== undefined) {
+      if (opts.runtime !== "claude-code") throw new Error("claude_denied_mcp_servers requires a claude-code seat");
+      this.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json = ? WHERE id = ?")
+        .run(JSON.stringify(validateClaudeDeniedMcpServers(opts.claudeDeniedMcpServers)), id);
     }
 
     if (opts?.codexPermissions !== undefined) {

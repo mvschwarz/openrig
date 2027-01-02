@@ -179,3 +179,15 @@ test("open windows: what meets an open window's end joins it (still open); exact
   const t = trimToWindow({ pages: [], below: [open] }, 8000, "x");
   assert.deepEqual(t, { pages: [], below: [{ from: 3000, to: 8000, n: 0, open: true }] }, "cut at the window's new start, still open");
 });
+
+// CodeRabbit on #5747: a queue request's bubble goes once its hand-off is in the record, in the newest window or a loaded page above it.
+test("a queue request's hand-off is found by its id in the newest window and in this record's loaded pages, never in an uncertain one", async () => {
+  const { filedHandoffs } = await import("../web/places/agents/history-pages.mjs");
+  const h = (/** @type {string} */ id) => ({ from: "other", handoff: true, qitemId: id, text: "Are you there?" });
+  const page = (/** @type {any[]} */ messages, extra = {}) => ({ id: 1, from: 0, to: 1, messages, v: 1, ...extra });
+  assert.ok(filedHandoffs([h("qitem-wake-a")], [], false).has("qitem-wake-a"), "the newest window");
+  assert.ok(filedHandoffs([], [page([h("qitem-wake-b")])], false).has("qitem-wake-b"), "a loaded page above it");
+  assert.ok(!filedHandoffs([], [page([h("qitem-wake-c")], { unconfirmed: true })], false).has("qitem-wake-c"), "an uncertain page: not this record's for sure");
+  assert.ok(!filedHandoffs([], [page([h("qitem-wake-d")])], true).has("qitem-wake-d"), "a read that can't say it's the same record");
+  assert.ok(!filedHandoffs([{ from: "other", text: "Are you there?", qitemId: "qitem-wake-e" }], [], false).has("qitem-wake-e"), "only a hand-off");
+});

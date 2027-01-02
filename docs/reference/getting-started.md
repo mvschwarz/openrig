@@ -84,9 +84,19 @@ Don't copy credentials into a project to get around them.
 
 You need Node.js 22 (22.14.0 or newer) or 24 and tmux, on macOS or Linux, and one working Claude
 Code or Codex account: one is enough, since the kernel Operator adapts the
-shipped `starter` team to whichever you have. On Linux, the distribution's own
-Node.js can be older (Ubuntu 24.04's is 18); install a supported version with
-[nvm](https://github.com/nvm-sh/nvm) (`nvm install 22`) or NodeSource. Studio, the
+shipped `starter` team to whichever you have. On Linux, a distribution's Node.js
+can be too old (Ubuntu 24.04's is 18). Even with a supported version, `npm install -g`
+can fail with `EACCES` when npm's global folder isn't writable by your account. If
+the failed path is inside the global prefix shown by `npm prefix -g`, install
+Node.js for your own account with [nvm](https://github.com/nvm-sh/nvm)
+(`nvm install 22`, then `nvm alias default 22` if nvm already had another default),
+open a new terminal and run the installer again. For a cache
+path or another location, follow npm's error for that path instead. If you use only
+Claude Code, add `--providers claude`
+(`curl -fsSL https://openrig.dev/install.sh | sh -s -- --providers claude`). Without
+it, setup also installs Codex, and if Codex's sign-in is all that's left,
+`INSTALLED, SETUP NOT COMPLETE` still means OpenRig is installed: run
+`rig setup --providers claude`. Studio, the
 web page OpenRig serves, needs Python 3 (the `python3` command) for signing agents in
 from its Sign-ins, and `ttyd` for its Terminal app's Shell tab ([what Studio needs](studio-local-install.md#what-studio-needs)).
 
@@ -987,8 +997,9 @@ If the project has no work tree, start with `rig workspace doctor` and
 the actual intended outcome before creating work. `rig scope` retains what is
 being built. When repeated coordination warrants a workflow, discover with
 `rig workflow specs`, inspect its owners and inputs, and instantiate the
-selected name with `rig workflow instantiate --help`. A workflow is not needed
-merely to make the first local change.
+selected name with `rig workflow instantiate --help`. To write your own, see
+[Workflow specs](workflow-specs.md). A workflow is not needed merely to make the
+first local change.
 
 For a continuing team, [OpenRig Software Factory](../../packages/daemon/specs/agents/shared/skills/core/openrig-software-factory/SKILL.md)
 offers manual/team work, queue-supported orchestration without Workflow, and an
@@ -1019,6 +1030,11 @@ default), what is cleared, and the costs below. For a switch to Claude Code it a
 checks, by reading `claude --help`, that the installed Claude Code offers the selected
 permission mode, and names a blocker when it doesn't or can't tell; the real switch
 checks again before it launches. Nothing changes until you run it without `--dry-run`.
+
+Retiring the old occupant can stop work it started, such as a long-running build.
+For a Codex or Claude Code seat, the dry run lists the names and PIDs of child
+processes it can verify. If it can't verify the list, check the terminal before
+switching. An empty list only describes what was running at the time of the check.
 
 Use `--runtime pi` to move a Claude Code or Codex seat to Pi; use `--runtime
 claude-code` or `--runtime codex` to move back. Pi uses a fresh managed state
@@ -1704,6 +1720,7 @@ retain who acts next. Creating or editing a mission does not start work. You can
 instantiate a named workflow with `rig workflow instantiate <name> --root-objective <text> --created-by <session>` (both options are needed), or explicitly
 inspect an authored lifecycle with `rig workflow compile` and create its runtime
 with `rig workflow instantiate-lifecycle`. Compilation alone does not start work.
+[Workflow specs](workflow-specs.md) describes the spec format and how a run moves.
 [OpenRig Software Factory](../../packages/daemon/specs/agents/shared/skills/core/openrig-software-factory/SKILL.md)
 shows a small reviewed example and how to retain custody through a genuine wait.
 
@@ -2060,6 +2077,20 @@ start and at later Codex launches, so a Codex home that several daemons use foll
 whichever set it up most recently. The startup "home isolation advisory" names which of
 these apply. For a test that needs its own OpenRig, use another machine, such as a VM
 or VPS.
+
+Two homes on one machine also need two daemon ports. A home with no daemon record
+(no `daemon.json`, and no `OPENRIG_URL`) checks whose daemon answers at its
+`daemon.port`, comparing the host id that daemon reports with the one in this home's
+database. Its commands use whatever daemon answers there. When it's another home's, the
+first command that checks the daemon, as most do, warns whose it is (naming the home
+beside this one whose own database holds that daemon's id, when exactly one does and every
+other home beside it can be checked) and how
+to go on: set `OPENRIG_HOME` to that home to work in it, or give this home its own port
+with `rig config set daemon.port <port>` and run `rig daemon start`. `rig daemon status`
+and `rig status` say the same, and `rig status --json` reports `state: "unverified"`
+with the other home under `daemon.otherHome`. When whose daemon it is can't be told (it
+reports no host id, or this home has no database yet), the first command that checks the
+daemon warns that OpenRig couldn't tell.
 
 ## Daemon start wait
 

@@ -502,7 +502,7 @@ export default function createNetwork(cfg, deps = {}) {
     },
 
     // The one send: to the agent an opaque id names (its page's composer).
-    async send(agentId, { text: body, about } = {}) {
+    async send(agentId, { text: body, about, picture } = {}) {
       if (bad) return { ok: false, why: WHY.setup };
       const key = keyOf(); if (!key) return { ok: false, why: WHY.setup };
       const request = String(body ?? "").trim(); if (!request) return { ok: false, why: "Write the request first." };
@@ -527,7 +527,8 @@ export default function createNetwork(cfg, deps = {}) {
       let r = await tool(key, "rig_queue_create", args, until);
       if (outcome(r) === "unknown") r = await tool(key, "rig_queue_create", args, until);
       const o = outcome(r);
-      if (o === "written") return { ok: true, id: opaque(key, "item", qitemId) };
+      // This adapter's queue transport carries words only. The host forwards this flag to the composer's existing warning.
+      if (o === "written") return { ok: true, id: opaque(key, "item", qitemId), ...(picture ? { pictureNotSent: true } : {}) };
       if (o === "unknown") return UNKNOWN;
       if (r.refused === "not_accepted") return { ok: false, why: WHY.notAccepted };
       if (r.refused === "gone") return { ok: false, why: WHY.gone };

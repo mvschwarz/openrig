@@ -209,6 +209,14 @@ export interface DaemonStatus {
   /** Home-resolution honesty: set when the resolved home lacks daemon state but a live sibling
    *  home (or a HOME-MOVED marker) exists — callers name BOTH paths, never assert down. */
   siblingHint?: { resolvedHome: string; siblingHome: string; /** an explicit HOME-MOVED marker, not just a live adjacent home */ moved?: true };
+  /** This home has no daemon record, and the daemon answering at its configured address is another home's: its /healthz
+   *  host id differs from this home's own (the comparison DaemonClient.localInstanceId makes). Commands still use it, and
+   *  the first that checks the daemon through its status says whose it is. `home` is the one home beside this one whose
+   *  own database holds the id that daemon reported, when exactly one does. */
+  otherHome?: { resolvedHome: string; hostId: string; ownHostId: string; pid?: number; home?: string };
+  /** This home has no daemon record, and whose daemon answers at its configured address couldn't be checked: it reported
+   *  no host id ("daemon"), or this home's own couldn't be read ("home"). It's used as before, with a warning. */
+  ownerUnread?: "daemon" | "home";
   port?: number;
   host?: string;
   pid?: number;
@@ -264,10 +272,45 @@ function isPlainHttpOrigin(url: string): boolean {
   }
 }
 
-/** Build the daemon HTTP URL from status. Uses persisted host or defaults to 127.0.0.1. */
+let daemonOwnerSaid = false;
+
+/** Build the daemon HTTP URL from status. Uses persisted host or defaults to 127.0.0.1. A command reaches the daemon at
+ *  this URL, so a daemon this home has no record of is said here when it's another home's (status.otherHome) or whose it
+ *  is couldn't be checked (status.ownerUnread): once per process, on stderr. The command goes on either way. */
 export function getDaemonUrl(status: DaemonStatus): string {
   if (status.origin) return status.origin;
+  if ((status.otherHome || status.ownerUnread) && !daemonOwnerSaid) {
+    daemonOwnerSaid = true;
+    const whose = status.otherHome ? statusGuardMessage(status) : undefined;
+    console.error(`Warning: ${whose ? `${whose.fact} ${whose.consequence} ${whose.action}` : ownerUnreadWords(status)}`);
+  }
   return `http://${formatDaemonHostForUrl(status.host ?? DEFAULT_HOST)}:${status.port}`;
+}
+
+/** The daemon's address as a person reads it: host and port. */
+function daemonAddress(status: Pick<DaemonStatus, "host" | "port">): string {
+  return `${formatDaemonHostForUrl(status.host ?? DEFAULT_HOST)}:${status.port ?? DEFAULT_PORT}`;
+}
+
+/** How to run this home's own daemon beside one that holds its port: another port (the next one, or the one below at the top
+ *  of the range), then a start. This shell's OPENRIG_PORT (or RIGGED_PORT) wins over daemon.port, so when one is set, it's
+ *  the one to change. */
+function ownPortStep(port: number | undefined): string {
+  const current = port ?? DEFAULT_PORT;
+  const next = current < 65535 ? current + 1 : current - 1;
+  const variable = ["OPENRIG_PORT", "RIGGED_PORT"].find((name) => readOpenRigEnv(name) !== undefined);
+  return variable ? `change ${variable} to ${next} (it overrides daemon.port), then rig daemon start`
+    : `rig config set daemon.port ${next}, then rig daemon start`;
+}
+
+/** What `rig daemon status` and the first command to use the daemon say when whose daemon it is couldn't be checked. */
+export function ownerUnreadWords(status: DaemonStatus): string {
+  const why = status.ownerUnread === "home"
+    ? "this home's own identity couldn't be read (it has no database yet, or the database couldn't be opened)"
+    : "the daemon didn't report which OpenRig home it belongs to";
+  return `This OpenRig home has no daemon record, and OpenRig couldn't tell whether the daemon at ${daemonAddress(status)} is this home's: `
+    + `${why}. Commands from this home use it as this home's. If it belongs to another OpenRig home, set OPENRIG_HOME to that home's `
+    + `folder, or run this home's own daemon on another port: ${ownPortStep(status.port)}.`;
 }
 
 /**
@@ -310,6 +353,18 @@ export function daemonNotRunningError(): DaemonNotRunningError {
 export function statusGuardMessage(status: DaemonStatus): DaemonNotRunningError {
   if (status.state === "stopped" || status.state === "stale") {
     return daemonNotRunningError();
+  }
+  // Another home's daemon holds this home's address, and this home has no record of its own. Only rig daemon status and
+  // rig status say it this way, and the first command to use that daemon warns with it: commands still use it.
+  if (status.otherHome) {
+    const other = status.otherHome;
+    return {
+      fact: `The daemon at ${daemonAddress(status)}${other.pid !== undefined ? ` (pid ${other.pid})` : ""} belongs to another OpenRig home`
+        + `${other.home ? `, ${other.home}` : ""}, not this one (${other.resolvedHome}).`,
+      consequence: `Its identity is ${other.hostId} and this home's is ${other.ownHostId}, and this home has no daemon record. Commands from this home use it.`,
+      action: `To work in that home, ${other.home ? `set OPENRIG_HOME=${other.home}` : "set OPENRIG_HOME to its folder"}. `
+        + `To run this home's own daemon beside it on another port: ${ownPortStep(status.port)}.`,
+    };
   }
   const causeCode = status.probeErrorCode ? { causeCode: status.probeErrorCode } : {};
   if (isBlockedConnectionCode(status.probeErrorCode)) {
@@ -1428,10 +1483,9 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     // would run before the bind fails.
     if (await deps.isPortOccupied?.(probeHost, port)) throw new Error(occupiedPortGuidance(port));
   } else {
-    let recoveredRunning = false;
+    let recoveredRunning: Awaited<ReturnType<typeof fetchDaemonProbe>> | undefined;
     try {
-      await fetchDaemonProbe(deps, `http://${formatDaemonHostForUrl(probeHost)}:${port}/healthz`, HEALTHZ_PROBE_TIMEOUT_MS);
-      recoveredRunning = true;
+      recoveredRunning = await fetchDaemonProbe(deps, `http://${formatDaemonHostForUrl(probeHost)}:${port}/healthz`, HEALTHZ_PROBE_TIMEOUT_MS);
     } catch (error) {
       const code = connectionErrorCode(error);
       if (isBlockedConnectionCode(code)) {
@@ -1447,7 +1501,10 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
       }
     }
     if (recoveredRunning) {
-      throw new Error(`Daemon already running on port ${port}, but daemon state is missing`);
+      // Another home's daemon on this home's port is said as status says it, with how to start this home's own beside it.
+      const { otherHome } = await noRecordOwner(deps, await readHealthEvidence(recoveredRunning));
+      const whose = otherHome ? statusGuardMessage({ state: "unverified", host: probeHost, port, otherHome }) : undefined;
+      throw new Error(`Daemon already running on port ${port}, but daemon state is missing${whose ? `: ${whose.fact} ${whose.action}` : ""}`);
     }
   }
   const daemonEntry = path.join(getDaemonPath(), "dist/index.js");
@@ -2338,6 +2395,45 @@ export function pendingStartEndpoint(deps: LifecycleDeps): { pid: number; since?
     ...(reservation.host ? { host: reservation.host } : {}), ...(reservation.port ? { port: reservation.port } : {}) };
 }
 
+/** Whose daemon answered at this home's address when this home has no record of one: the /healthz host id against this
+ *  home's own, the comparison DaemonClient.localInstanceId makes. The same id is this home's daemon (nothing to add);
+ *  another id is another home's (named when one home beside this one holds that id in its own database); an id missing
+ *  on either side can't be told. This home's database is read only when the daemon reported an id. */
+async function noRecordOwner(deps: LifecycleDeps, ev: { selfHostId?: string; pid?: number }): Promise<Pick<DaemonStatus, "otherHome" | "ownerUnread">> {
+  if (!ev.selfHostId) return { ownerUnread: "daemon" };
+  const own = await resolveOriginSelfHostId(deps).catch(() => undefined);
+  if (!own) return { ownerUnread: "home" };
+  if (own === ev.selfHostId) return {};
+  const home = await siblingHomeWithId(deps, ev.selfHostId);
+  return { otherHome: { resolvedHome: deps.homeDir ?? OPENRIG_DIR, hostId: ev.selfHostId, ownHostId: own,
+    ...(ev.pid !== undefined ? { pid: ev.pid } : {}), ...(home ? { home } : {}) } };
+}
+
+/** The one home beside this one whose own database holds `hostId`, the id the answering daemon reported: that daemon's
+ *  home, shown by the same identity read as this home's own, and not by a PID that a stale daemon.json may still name.
+ *  Each home's database is the one it chooses for itself (resolveHomeDb: its configured db.path, else its last launch's
+ *  --db, else its default), opened at the path as written. None is named when two or more homes hold the id (a copied
+ *  home, or a shared host.name), or when a home's database can't be told from here or is there but can't be read, since
+ *  that home might be the one. Never throws: a failed read just names none. */
+async function siblingHomeWithId(deps: LifecycleDeps, hostId: string): Promise<string | undefined> {
+  if (!deps.listDir) return undefined;
+  try {
+    const { readOriginAt } = await import("./local-origin.js");
+    const { resolveHomeDb } = await import("./local-db.js");
+    const home = deps.homeDir ?? OPENRIG_DIR;
+    const parent = path.dirname(home);
+    const homes = deps.listDir(parent).filter((entry) => entry.startsWith(".openrig") && entry !== path.basename(home))
+      .map((entry) => ({ home: path.join(parent, entry), db: resolveHomeDb(path.join(parent, entry)) }));
+    if (homes.some(({ db }) => db === undefined)) return undefined;
+    const ids = homes.map(({ db }) => readOriginAt(db!));
+    if (ids.includes(null)) return undefined;
+    const holders = homes.filter((_, i) => ids[i] === hostId);
+    return holders.length === 1 ? holders[0]!.home : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function getDaemonStatus(
   deps: LifecycleDeps,
   options: GetDaemonStatusOptions = {},
@@ -2431,16 +2527,24 @@ export async function getDaemonStatus(
     try {
       const res = await probeHealthzWithSettle(deps, `http://${formatDaemonHostForUrl(configured.host)}:${configured.port}/healthz`);
       const ev = await readHealthEvidence(res);
-      return {
-        state: "running",
-        restartMayRefuse: "no-record",
-        port: configured.port,
-        host: configured.host,
+      const health = {
         healthy: ev.healthy,
         reason: ev.reason,
         eventLoop: ev.eventLoop,
         ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}),
         ...(ev.version ? { version: ev.version } : {}),
+      };
+      // Only an address answered: whose daemon is it? Another home's is said (status reads unverified); commands use it either
+      // way, so what it reported about itself (its terminals, background work, version) is kept for them, as for this home's.
+      const owner = await noRecordOwner(deps, ev);
+      if (owner.otherHome) return { state: "unverified", port: configured.port, host: configured.host, otherHome: owner.otherHome, ...health };
+      return {
+        state: "running",
+        restartMayRefuse: "no-record",
+        ...owner,
+        port: configured.port,
+        host: configured.host,
+        ...health,
       };
     } catch (err) {
       // #5755: a selected home's command whose record went away stops here, never probing the configured or default daemon.
@@ -2579,11 +2683,12 @@ function readDatabaseWarnings(value: unknown): string[] {
 async function readHealthEvidence(
   res: { ok: boolean; json?: () => Promise<unknown> },
 ): Promise<{ healthy: boolean; reason?: DaemonStatus["reason"]; eventLoop?: DaemonEventLoopEvidence; databaseWarnings?: string[];
-  terminals?: DaemonTerminalsEvidence; backgroundWork?: DaemonStatus["backgroundWork"]; listeners?: DaemonListenerEvidence; pid?: number; version?: DaemonBuild }> {
+  terminals?: DaemonTerminalsEvidence; backgroundWork?: DaemonStatus["backgroundWork"]; listeners?: DaemonListenerEvidence; pid?: number; version?: DaemonBuild;
+  selfHostId?: string }> {
   if (!res.ok) return { healthy: false };
   if (!res.json) return { healthy: true };
   try {
-    const body = (await res.json()) as { eventLoop?: Partial<DaemonEventLoopEvidence>; databaseWarnings?: unknown; terminals?: unknown; backgroundWork?: unknown; pid?: unknown } | null;
+    const body = (await res.json()) as { eventLoop?: Partial<DaemonEventLoopEvidence>; databaseWarnings?: unknown; terminals?: unknown; backgroundWork?: unknown; pid?: unknown; selfHostId?: unknown } | null;
     const version = readDaemonBuild(body);
     const warnings = readDatabaseWarnings(body?.databaseWarnings);
     const terminals = readTerminalsEvidence(body?.terminals);
@@ -2592,8 +2697,11 @@ async function readHealthEvidence(
     // #4181: the PID that answered, which a record's bearer checks must name to describe this daemon.
     const pid = typeof body?.pid === "number" ? body.pid : undefined;
     const listeners = readDaemonListenerEvidence(body);
+    // Which home's daemon this is (the id it minted in its database), as the words may print it.
+    const selfHostId = typeof body?.selfHostId === "string" && body.selfHostId.length > 0 && body.selfHostId.length <= 256
+      && !/[\x00-\x1f\x7f]/.test(body.selfHostId) ? body.selfHostId : undefined;
     const context = { ...(warnings.length ? { databaseWarnings: warnings } : {}), ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}),
-      ...(pid !== undefined ? { pid } : {}), ...(listeners ? { listeners } : {}), ...(version ? { version } : {}) };
+      ...(pid !== undefined ? { pid } : {}), ...(listeners ? { listeners } : {}), ...(version ? { version } : {}), ...(selfHostId ? { selfHostId } : {}) };
     const el = body?.eventLoop;
     if (el && typeof el.healthy === "boolean" && typeof el.lagMeanMs === "number") {
       const eventLoop: DaemonEventLoopEvidence = {
