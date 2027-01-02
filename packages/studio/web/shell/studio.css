@@ -839,7 +839,7 @@ mark[data-hit]{background:color-mix(in srgb,currentColor 18%,transparent);color:
 [data-about-card] .or-status{white-space:normal}   /* About's state words wrap in the kit's lined facts */
 .v2a-runs{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px}
 .v2a-aboutacts{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
-.v2a-remove{margin-left:16px}
+.v2a-remove:not(:first-child){margin-left:16px}
 .v2a-confirm{margin:0;max-width:560px}
 /* Phone: "‹ Agents › rig › pod", the name, then the chip with "<App> · <location>"; the tabs scroll; no header actions. */
 .v2a-break{flex-basis:100%;height:0}
