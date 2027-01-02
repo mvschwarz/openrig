@@ -37,6 +37,7 @@ import {
   type ReactNode,
 } from "react";
 import { useRouterState } from "@tanstack/react-router";
+import { safeDecodeURIComponent } from "../../lib/utils.js";
 
 export type ExplorerMode = "overlay" | "opaque";
 
@@ -71,11 +72,11 @@ const TopologyOverlayContext = createContext<TopologyOverlayContextValue>({
  *  route. */
 export function parseActiveRigId(pathname: string): string | null {
   const seat = pathname.match(/^\/topology\/seat\/([^/]+)\//);
-  if (seat) return decodeURIComponent(seat[1]!);
+  if (seat) return safeDecodeURIComponent(seat[1]!);
   const pod = pathname.match(/^\/topology\/pod\/([^/]+)\//);
-  if (pod) return decodeURIComponent(pod[1]!);
+  if (pod) return safeDecodeURIComponent(pod[1]!);
   const rig = pathname.match(/^\/topology\/rig\/([^/]+)$/);
-  if (rig) return decodeURIComponent(rig[1]!);
+  if (rig) return safeDecodeURIComponent(rig[1]!);
   return null;
 }
 

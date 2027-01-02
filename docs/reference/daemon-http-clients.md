@@ -535,11 +535,14 @@ resolved first, so when the registry can't be read, any address it could resolve
 `member@rig`, since a person's id can be spelled that way) comes back unknown, even if a seat or hosted member has that name. That
 answer, and an address none of them has, comes back with `route: null`, every capability `unknown`, and the reason.
 
-Each typed send also records what happened to it, in the daemon's `transport.delivery_evidence` event, as
+A typed send's result is kept in the daemon's `transport.delivery_evidence` event, as
 `outcome: { fact, reporter, route }`. `fact` is `accepted` (typed and submitted, with `renderVerified: true` when
 the screen showed it), `held`, `not-delivered`, `failed-effect-unknown` or `unknown`. A prompt answer typed without Enter on a send that
 succeeded is `unknown`: whether the prompt took it isn't known; if the send failed after typing, it's
-`failed-effect-unknown`. `reporter` says who established it.
+`failed-effect-unknown`. `reporter` says who established it. For a message whose last undelivered result is still
+remembered, an unchanged retry reuses that delivery-evidence record. Changed results and sends that reach the input are
+recorded as before. The daemon remembers at most 5,000 messages; a restart or removal from this memory makes the next
+retry write a new record.
 None of them means the member read the work: picking it up is a claim on the row.
 
 What reads these declarations:

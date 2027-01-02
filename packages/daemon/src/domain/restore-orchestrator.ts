@@ -3,6 +3,7 @@ import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObser
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { automaticRestoreOverrides, type AutomaticSeatReplacement } from "./existing-rig-restore.js";
+import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { captureKernelRestoreWitness, probeInterruptedKernelRestore, seatWasReleased, type InterruptedKernelRestore, type KernelRestoreSeat, type KernelRestoreWitness } from "./kernel-restore-recovery.js";
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
@@ -68,6 +69,8 @@ import type {
   NodeStartupSnapshot,
   RestoreExcludedNode,
   RestoreKeptDownNode,
+  RestoreLeftInPlaceNode,
+  RestoreNotStartedNode,
   RestoreValidationBlocker,
   NodeInventoryEntry,
 } from "./types.js";
@@ -161,6 +164,23 @@ export interface SelectedRestoreHistory {
 
 /** Restore outcomes that leave a session running (or parked on a prompt), the seats whose continuity notice is armed again. */
 const CONTINUITY_ARMED_STATUSES: ReadonlySet<RestoreNodeResult["status"]> = new Set(["resumed", "rebuilt", "fresh-primed", "attention_required", "operator_recovered"]);
+
+/** A seat restored although its tmux liveness probe failed: a failed probe isn't proof of a live seat, so the restore goes on
+ *  and says so (subset launch and whole-rig restore alike; the whole-rig restore names the seat's own result). */
+/** How many times a whole-rig restore chooses its seat leases before it reports what its re-check found (LeaseChoiceChanged). */
+const LEASE_CHOICE_TRIES = 3;
+
+/** Thrown inside the leases, before any change, when the re-check disagrees with the lease choice: restore chooses again. */
+class LeaseChoiceChanged extends Error {
+  /** `unknownNodeIds`: custody seats whose re-check probe failed, to lease for writing on the next choice. */
+  constructor(readonly unknownNodeIds: string[] = []) { super("The seats' state changed between the lease choice and the re-check; choosing the leases again."); }
+}
+
+function probeUnknownWarning(logicalId: string, outcome?: string): string {
+  // A whole-rig restore reports it after the seat's restore, with what that restore did (a launch, or no session started).
+  if (outcome !== undefined) return `liveness_probe_unknown: restore went ahead for '${logicalId}' despite a failed tmux liveness probe; its result: ${outcome}. Verify no live seat was squatted.`;
+  return `liveness_probe_unknown: launched '${logicalId}' despite a failed tmux liveness probe — verify no live seat was squatted`;
+}
 
 export function rollupRestoreRigResult(nodes: RestoreNodeResult[]): RestoreRigResult {
   if (nodes.length === 0) return "failed";
@@ -504,6 +524,19 @@ export class RestoreOrchestrator {
     preserveStoppedInitial?: boolean;
     /** Internal unattended entry; explicit requests coordinate before taking seat leases. */
     automatic?: boolean;
+    /** Internal: this call runs inside the seat leases restore itself chose (below), so it doesn't choose them again. */
+    leasesTaken?: boolean;
+    /** Seats that took their lease inside the leased restore (added while the leases were taken), each once. */
+    lateLeased?: string[];
+    /** The last lease choice, after its move budget: nothing asks for another choice, and a late seat takes only custody. */
+    leaseFinal?: boolean;
+    /** Seats a lease choice's look found live, for the words about a seat whose re-check then failed. */
+    leaseSeenLive?: string[];
+    /** Internal: a later lease choice is still possible, so a re-check that disagrees with this one asks for it (LeaseChoiceChanged). */
+    leaseChoiceRetry?: boolean;
+    /** Internal: seats the guard refused to write to (input present or unreadable); a failed re-check probe doesn't ask to
+     *  write them again. */
+    leaseGuardRefused?: string[];
     /** Exact automatic attempt selected after startup reconciliation. */
     interruptedKernelRestore?: InterruptedKernelRestore;
     /** Internal exact occupants selected after the unattended attempt has settled. */
@@ -567,8 +600,83 @@ export class RestoreOrchestrator {
       }
     }
     const guardedIds = rig.nodes.filter(node => !replacements.length || selectedIds.has(node.id)).map(node => node.id);
-    if (guard && guardedIds.some(id => !guard.ownsLifecycle(id))) {
-      return guard.lifecycle(guardedIds, () => this.restore(snapshotId, opts));
+    // Inside the leased restore, a seat added while the leases were taken (a member added, or a seat recreated under its
+    // logical id) holds none. It takes its own here, as the choice below would have given it, before anything writes to it;
+    // the guard's lifecycle() leaves the leases already held alone. It runs once per lease choice: a seat that appears again after
+    // it (something recreating it during every lease call brings a new id each time) holds no lease and isn't launched (below).
+    const unleased = guard && opts?.leasesTaken && !replacements.length && !opts?.lateLeased
+      ? guardedIds.filter(id => !guard.ownsLifecycle(id) && !guard.ownsCustody(id)) : [];
+    if (guard && unleased.length) {
+      const look = await this.liveNodeIds(rigId);
+      const custodyOnly = unleased.filter(id => opts?.leaseFinal || look.live.has(id) || (opts?.leaseGuardRefused ?? []).includes(id));
+      return guard.lifecycle(unleased.filter(id => !custodyOnly.includes(id)),
+        () => this.restore(snapshotId, { ...opts, lateLeased: [...(opts?.lateLeased ?? []), ...unleased] }), custodyOnly);
+    }
+    if (guard && !opts?.leasesTaken && guardedIds.some(id => !guard.ownsLifecycle(id))) {
+      // Only the seats this restore may launch get a writing lease. A seat whose session is live now is only recorded (left in
+      // place, below), so it gets a custody lease, which never types: a draft-aware or paused live seat doesn't refuse the
+      // whole restore. The classification runs again under the leases, and a seat that changed meanwhile is handled as that
+      // re-check finds it. An explicit replacement keeps its writing leases on every selected seat.
+      // When the re-check disagrees with this choice before any change (a custody seat no longer live), or the guard refuses a
+      // writing lease (a draft-aware seat that came up since the look), the leases are given back and chosen again, up to
+      // LEASE_CHOICE_TRIES times. After the last, the re-check's findings are reported as they are.
+      // A seat whose last re-check under a custody lease was a failed probe isn't proven live, so it isn't left down
+      // unrestored: the next choice gives it a writing lease whatever the look says (`writeUnknown`), and it goes through the
+      // ordinary restore with the probe warning. Only the guard refusing to write to that seat (draft-aware, its input present
+      // or unreadable) keeps it out: that seat alone goes back to custody (`guardRefused`) and is named. Each seat moves each
+      // way at most once.
+      // Each choice reads the rig's seats again, so a seat added while an earlier choice's leases were taken joins this one with
+      // the same state (writeUnknown, guardRefused) as any other seat.
+      // Those moves are bounded by a fixed budget set here, two for each seat the restore started with (the most its own seats
+      // can use), since a seat recreated during every lease call brings a new id each time. When it's spent, one last choice
+      // (`final`) gives every seat that wasn't there at the start, or is live, or was refused, a custody lease, and asks for no
+      // further choice: an unknown seat is named as not started and its peers restore. In that choice only the starting seats
+      // hold writing leases, so a refusal there moves one of them to custody, at most once each.
+      const writeUnknown = new Set<string>(), guardRefused = new Set<string>();
+      const startingIds = new Set(guardedIds), seenLive = new Set<string>();
+      let tries = LEASE_CHOICE_TRIES, moves = 2 * startingIds.size, final = false;
+      for (let first = true; ; first = false) {
+        if (!first && !replacements.length) {
+          const current = this.rigRepo.getRig(rigId);
+          if (current) guardedIds.splice(0, guardedIds.length, ...current.nodes.map(node => node.id));
+        }
+        const look = replacements.length ? { live: new Set<string>(), unknown: new Set<string>() } : await this.liveNodeIds(rigId);
+        for (const id of look.live) seenLive.add(id);
+        const liveNow = new Set([...look.live].filter(id => !writeUnknown.has(id)).concat([...guardRefused]));
+        const custody = (id: string) => liveNow.has(id) || (final && !startingIds.has(id));
+        try {
+          return await guard.lifecycle(guardedIds.filter(id => !custody(id)),
+            () => this.restore(snapshotId, { ...opts, leasesTaken: true, ...(replacements.length ? {} : {
+              ...(final ? { leaseFinal: true } : tries > 1 ? { leaseChoiceRetry: true } : {}), leaseGuardRefused: [...guardRefused], leaseSeenLive: [...seenLive] }) }),
+            guardedIds.filter(custody));
+        } catch (error) {
+          if (replacements.length || (final && error instanceof LeaseChoiceChanged)) throw error;
+          // A seat moves to a writing lease once; a retry that names only seats already moved counts as an ordinary try.
+          if (error instanceof LeaseChoiceChanged && error.unknownNodeIds.some(id => !writeUnknown.has(id) && !guardRefused.has(id))) {
+            for (const id of error.unknownNodeIds) if (!guardRefused.has(id)) writeUnknown.add(id);
+            if (--moves <= 0) final = true;
+            continue;
+          }
+          if (error instanceof LeaseChoiceChanged && tries > 1) { tries--; continue; }
+          // The last ordinary try still found an unknown seat under custody: one last choice, which asks for no other.
+          if (error instanceof LeaseChoiceChanged) { final = true; continue; }
+          if (error instanceof DeliveryGuardError && error.code === "draft_aware_lifecycle") {
+            // The refusal names its seat: only that one goes to custody, and the rest keep their writing leases. A refusal
+            // that names none (an older guard) can be about any seat whose liveness couldn't be read, so those go instead.
+            const refused = error.nodeId ? (guardRefused.has(error.nodeId) ? [] : [error.nodeId])
+              : [...new Set([...writeUnknown, ...look.unknown])].filter(id => !guardRefused.has(id));
+            if (refused.length) {
+              for (const id of refused) { guardRefused.add(id); writeUnknown.delete(id); }
+              // In the last choice only starting seats hold writing leases, so a refusal moves on only when it moves one of them;
+              // one that names late seats alone (an unnamed refusal) spends the ordinary tries below.
+              if (!final) { if (--moves <= 0) final = true; continue; }
+              if (refused.some(id => startingIds.has(id))) continue;
+            }
+            if (tries > 1) { tries--; continue; }
+          }
+          throw error;
+        }
+      }
     }
     const selectionOutcome = opts?.snapshotSelection ? null : this.snapshotRepo.selectRestoreUsable(rigId, snapshotId);
     if (selectionOutcome && !selectionOutcome.ok) return selectionOutcome;
@@ -579,9 +687,53 @@ export class RestoreOrchestrator {
     // changes occur — critical for pre_restore snapshot ordering (snapshot
     // must capture original DB state, not post-reconciliation state).
     const classification = await this.classifyRunningSessions(rigId, replacements.length ? selectedIds : undefined);
-    if (classification.unknown.length > 0 || classification.live.some(id => !replacements.some(target => target.sessionId === id))) {
+    // An explicit replacement of startup's exact occupants keeps its own check: any other live or unknown session refuses it.
+    if (replacements.length && (classification.unknown.length > 0 || classification.live.some(id => !replacements.some(target => target.sessionId === id)))) {
       return { ok: false, code: "rig_not_stopped", message: `Rig ${rigId} has live sessions. Stop the rig with 'rig down' before restoring, or use the latest auto-pre-down snapshot.` };
     }
+    // A whole-rig restore doesn't stop for one seat. A seat whose session is confirmed live is left as it is, named, and
+    // not launched, detached or stopped; a live terminal isn't proof its agent runs, so it isn't reported as restored or
+    // running. A seat whose liveness probe failed goes through the ordinary restore, as a subset launch does, with a warning
+    // (probeUnknownWarning): a failed probe isn't proof of a live seat.
+    const rigSessions = new Map(this.sessionRegistry.getSessionsForRig(rigId).map(session => [session.id, session]));
+    const leftInPlace: RestoreLeftInPlaceNode[] = [];
+    if (!replacements.length) {
+      for (const sessionId of classification.live) {
+        const session = rigSessions.get(sessionId);
+        const node = session && rig.nodes.find(current => current.id === session.nodeId);
+        if (!session || !node || leftInPlace.some(seat => seat.nodeId === node.id)) continue;
+        leftInPlace.push({ nodeId: node.id, logicalId: node.logicalId, sessionName: session.sessionName, reason: "its session is live, so restore left it as it is" });
+      }
+    }
+    const leftInPlaceIds = new Set(leftInPlace.map(seat => seat.nodeId));
+    // A seat that was live when the leases were chosen holds only a custody lease. If the re-check no longer finds it live,
+    // restore asks for a new lease choice before any change while one is left (above). After the last, it doesn't launch the
+    // seat on that lease: a confirmed-absent session is marked detached, as a subset launch marks a dead non-target, and a
+    // failed probe leaves it as it is. Either way the seat is named, and the rig isn't read as fully restored.
+    // A seat with no lease at all (it appeared after this choice's late-lease step) is handled the same way: it isn't written to.
+    const endedBeforeLease = guard && !replacements.length
+      ? rig.nodes.filter(node => !guard.ownsLifecycle(node.id) && !leftInPlaceIds.has(node.id)) : [];
+    const unknownNodeIds = new Set(classification.unknown.flatMap(sessionId => rigSessions.get(sessionId)?.nodeId ?? []));
+    if (endedBeforeLease.length && opts?.leaseChoiceRetry) throw new LeaseChoiceChanged();
+    // After the last ordinary choice, a custody seat whose re-check probe failed asks for one more choice with a writing lease,
+    // unless the guard has already refused to write to it.
+    const guardRefusedIds = new Set(opts?.leaseGuardRefused ?? []);
+    const unknownUnderCustody = endedBeforeLease.filter(node => unknownNodeIds.has(node.id) && !guardRefusedIds.has(node.id));
+    if (unknownUnderCustody.length && !opts?.leaseFinal) throw new LeaseChoiceChanged(unknownUnderCustody.map(node => node.id));
+    const endedBeforeLeaseIds = new Set(endedBeforeLease.map(node => node.id));
+    // Restore plans from the snapshot's node ids and launches by logical id, so the seats it leaves alone are matched by logical
+    // id too: a seat recreated after the snapshot, under a new node id, is still the same seat.
+    const untouchedLogicalIds = new Set([...leftInPlace.map(seat => seat.logicalId), ...endedBeforeLease.map(node => node.logicalId)]);
+    const probeUnknownLogicalIds = [...new Set(classification.unknown.flatMap(sessionId => {
+      const nodeId = rigSessions.get(sessionId)?.nodeId;
+      const node = nodeId && !leftInPlaceIds.has(nodeId) && !endedBeforeLeaseIds.has(nodeId) ? rig.nodes.find(current => current.id === nodeId) : undefined;
+      return node ? [node.logicalId] : [];
+    }))];
+    const withLeftInPlace = leftInPlace.length > 0 ? { leftInPlace } : {};
+    // The seats this restore leaves down without starting are recorded per seat, with why, as well as named in a warning.
+    const notStarted: RestoreNotStartedNode[] = endedBeforeLease.map(node => ({ nodeId: node.id, logicalId: node.logicalId,
+      reason: unknownNodeIds.has(node.id) ? (guardRefusedIds.has(node.id) ? "guard_refused" : "probe_failed") : "ended" }));
+    const withNotStarted = notStarted.length > 0 ? { notStarted } : {};
     // Recheck the interrupted attempt with the seat leases held, before any restore mutation.
     let kernelRecovery: KernelRestoreWitness | undefined;
     if (opts?.interruptedKernelRestore) {
@@ -660,6 +812,7 @@ export class RestoreOrchestrator {
         // A kept-down agent is not among the seats this restore resumes; it is compared as an agent outside it.
         attachedLogicalIds: observed.attachedLogicalIds,
         keptDownLogicalIds: keptLogicalIds,
+        leftInPlaceLogicalIds: [...untouchedLogicalIds],
       });
       const validation = { blockers: checked.blockers, warnings: [...poolWarnings, ...checked.warnings] };
       const topology = resolveSnapshotRestoreTopology(snapshot.data);
@@ -690,14 +843,14 @@ export class RestoreOrchestrator {
         ...notIntended.filter(skippedDrained).map((excluded) => excluded.nodeId),
         ...planned.flatMap((entry) => keptDownByLogicalId.get(entry.node.logicalId) ?? []),
       ]);
-      const keptDown: RestoreKeptDownNode[] = liveNodes.filter((current) => keptDownIds.has(current.id))
+      const keptDown: RestoreKeptDownNode[] = liveNodes.filter((current) => keptDownIds.has(current.id) && !leftInPlaceIds.has(current.id))
         .map((current) => ({ nodeId: current.id, logicalId: current.logicalId,
           reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started"
             : stoppedAfterStart.has(current.logicalId) ? "deliberately stopped, not started"
             : unclaimed.has(current.logicalId) ? "unclaimed, not started" : "drained pool agent, not started",
           ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rigId} ${current.id}` } : {}) }));
       const withKeptDown = keptDown.length > 0 ? { keptDown } : {};
-      const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster");
+      const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster" && !leftInPlaceIds.has(excluded.nodeId));
       // A required startup file that is missing holds only its own seat. That seat isn't launched, because it would start
       // without its startup content; it's reported failed with the reason, and the rest of the rig restores. Any other
       // blocker, or holds on every seat this restore would launch, still stops the whole restore before any mutation.
@@ -709,11 +862,11 @@ export class RestoreOrchestrator {
         const reason = `${blocker.message} ${blocker.remediation}`;
         heldForStartup.set(blocker.nodeId, heldForStartup.has(blocker.nodeId) ? `${heldForStartup.get(blocker.nodeId)} ${reason}` : reason);
       }
-      const planIds = planned.filter(entry => !keptDownByLogicalId.has(entry.node.logicalId)).map(entry => entry.node.id);
+      const planIds = planned.filter(entry => !keptDownByLogicalId.has(entry.node.logicalId) && !untouchedLogicalIds.has(entry.node.logicalId)).map(entry => entry.node.id);
       const rigWide = validation.blockers.some((blocker) => !SEAT_STARTUP_BLOCKERS.has(blocker.code) || !blocker.nodeId);
       // A selection whose every seat is kept down has nothing to launch: not a validation failure, but a restore that
       // keeps them down (below). A rig-wide blocker still fails it first.
-      const nothingToLaunch = planIds.length === 0 && keptDown.length > 0;
+      const nothingToLaunch = planIds.length === 0 && (keptDown.length > 0 || untouchedLogicalIds.size > 0);
       if (rigWide || (!nothingToLaunch && planIds.every((id) => heldForStartup.has(id)))) {
         const result: RestoreResult = {
           snapshotId,
@@ -726,6 +879,8 @@ export class RestoreOrchestrator {
           intendedRoster: topology.intendedRoster,
           excludedNodes,
           ...withKeptDown,
+          ...withLeftInPlace,
+          ...withNotStarted,
         };
         return {
           ok: false,
@@ -742,8 +897,11 @@ export class RestoreOrchestrator {
       if (opts?.nonInterruptive !== undefined) this.rigRepo.setRigNonInterruptive(rigId, opts.nonInterruptive);
 
       // 2b. NOW mark stale sessions as detached (safe: we've captured the
-      // pre-restore snapshot and confirmed no live/unknown sessions remain)
+      // pre-restore snapshot; live sessions are left in place, and unknown ones aren't stale). Only a seat this restore holds a lease
+      // on: one that appeared after its leases were taken holds none, so nothing about it is changed (its session and grants stay).
       for (const sessionId of classification.stale) {
+        const nodeId = rigSessions.get(sessionId)?.nodeId;
+        if (guard && !replacements.length && nodeId && !guard.ownsCustody(nodeId)) continue;
         this.sessionRegistry.markDetached(sessionId);
       }
       if (opts?.automatic) kernelRecovery ??= captureKernelRestoreWitness(this.db, this.sessionRegistry, rig);
@@ -784,6 +942,8 @@ export class RestoreOrchestrator {
               excludedNodes,
               // A single-seat launch does not rerun this service gate. Keep the facts without recommending it.
               ...(keptDown.length > 0 ? { keptDown: keptDown.map(({ nodeId, logicalId, reason }) => ({ nodeId, logicalId, reason })) } : {}),
+              ...withLeftInPlace,
+              ...withNotStarted,
             };
             this.eventBus.emit({
               type: "restore.completed",
@@ -805,11 +965,22 @@ export class RestoreOrchestrator {
       const restoreWarnings: string[] = [...validation.warnings];
       const heldLogicalIds = snapshot.data.nodes.filter((node) => heldForStartup.has(node.id)).map((node) => node.logicalId);
       restoreWarnings.push(...this.conversationPartners(rigId, reportData, observed, opts?.freshLogicalIds, currentRuntimes,
-        [...heldLogicalIds, ...keptLogicalIds]));
+        [...heldLogicalIds, ...keptLogicalIds, ...untouchedLogicalIds]));
+      for (const seat of leftInPlace) {
+        restoreWarnings.push(`Restore: ${seat.logicalId} has a live session (${seat.sessionName}), so restore left it as it is. `
+          + "A live session doesn't show its agent is running: check it with rig ps.");
+      }
+      for (const node of endedBeforeLease) {
+        restoreWarnings.push(unknownNodeIds.has(node.id) && guardRefusedIds.has(node.id)
+          ? `Restore: ${node.logicalId}'s liveness probe failed, and its delivery guard wouldn't let restore write to it (its input is present or couldn't be read), so restore didn't start it or mark its session. Check it with rig ps, then restore the rig again.`
+          : unknownNodeIds.has(node.id)
+          ? `Restore: ${node.logicalId}'s liveness probe failed while this restore was starting${(opts?.leaseSeenLive ?? []).includes(node.id) ? " (its session was live a moment before)" : ""}, so restore didn't start it or mark its session. Check it with rig ps, then restore the rig again.`
+          : `Restore: ${node.logicalId}'s session ended while this restore was starting, so restore didn't start it. Restore the rig again to bring it back.`);
+      }
       if (this.rigRepo.getRigNonInterruptive(rigId)) restoreWarnings.push(nonInterruptiveSummary(true));
       else if (opts?.nonInterruptive === false) restoreWarnings.push(nonInterruptiveSummary(false));
       for (const entry of plan) {
-        if (keptDownByLogicalId.has(entry.node.logicalId)) continue;
+        if (keptDownByLogicalId.has(entry.node.logicalId) || untouchedLogicalIds.has(entry.node.logicalId)) continue;
         const held = heldForStartup.get(entry.node.id);
         if (held) {
           nodeResults.push({ nodeId: entry.node.id, logicalId: entry.node.logicalId, status: "failed", error: `Not launched: ${held}` });
@@ -829,6 +1000,11 @@ export class RestoreOrchestrator {
         }
       }
 
+      // A seat restored despite a failed liveness probe: its warning says what its restore did, from its own result.
+      for (const logicalId of probeUnknownLogicalIds) {
+        const seatResult = nodeResults.find(result => result.logicalId === logicalId);
+        if (seatResult) restoreWarnings.push(probeUnknownWarning(logicalId, seatResult.status));
+      }
       for (const skipped of skippedSeats) {
         restoreWarnings.push(`Restore: ${skipped.logicalId} was skipped: it's a seat of this rig but not in this snapshot's intended roster (it was added or claimed after that roster was recorded), so restore didn't start it.`);
       }
@@ -848,17 +1024,21 @@ export class RestoreOrchestrator {
           + `${drainedKept.length === 1 ? "is a drained seat pool agent" : "are drained seat pool agents"}, kept down until the pool brings `
           + `${drainedKept.length === 1 ? "it" : "them"} back.`);
       }
+      if (nothingToLaunch && keptDown.length === 0 && endedBeforeLease.length === 0) restoreWarnings.push("Restore: nothing needed restoring: every seat has a live session, left as it is.");
       const rolledUp = nothingToLaunch ? "fully_restored" : rollupRestoreRigResult(nodeResults);
       const restoreResult: RestoreResult = {
         snapshotId,
         preRestoreSnapshotId: preRestoreSnapshot.id,
-        rigResult: rolledUp === "fully_restored" && skippedSeats.length > 0 ? "partially_restored" : rolledUp,
+        // A seat this restore didn't start (skipped, or one that changed under its lease) keeps the rig from reading whole.
+        rigResult: rolledUp === "fully_restored" && (skippedSeats.length > 0 || endedBeforeLease.length > 0) ? "partially_restored" : rolledUp,
         nodes: nodeResults,
         warnings: restoreWarnings,
         snapshotSelection,
         intendedRoster: topology.intendedRoster,
         excludedNodes,
         ...withKeptDown,
+        ...withLeftInPlace,
+        ...withNotStarted,
       };
       const notice = await this.noticeBareShells(rigId, `restore attempt ${attemptId}`, nodeResults, restoreWarnings);
       if (notice) restoreResult.harnessNotStarted = notice;
@@ -1285,9 +1465,7 @@ export class RestoreOrchestrator {
         // launch this node (same path as stale/no-session below) and surface the uncertainty as a
         // NON-blocking warning so an operator/agent can verify no live seat was squatted. isLive stays
         // the no-squat guard.
-        subsetWarnings.push(
-          `liveness_probe_unknown: launched '${node.logicalId}' despite a failed tmux liveness probe — verify no live seat was squatted`,
-        );
+        subsetWarnings.push(probeUnknownWarning(node.logicalId));
       }
 
       // Stale or no session (or probe-unknown, per the inversion above) — launchable. Accumulate this
@@ -1434,12 +1612,23 @@ export class RestoreOrchestrator {
     return { binding, sessions };
   }
 
+  /** The nodes whose running session tmux confirms live now, and those whose probe failed, read without mutating anything:
+   *  restore chooses its leases from them (a custody lease for a seat it will leave in place), then classifies again under
+   *  those leases. */
+  private async liveNodeIds(rigId: string): Promise<{ live: Set<string>; unknown: Set<string> }> {
+    const { live, unknown } = await this.classifyRunningSessions(rigId);
+    const sessions = new Map(this.sessionRegistry.getSessionsForRig(rigId).map(session => [session.id, session.nodeId]));
+    return { live: new Set(live.flatMap(id => sessions.get(id) ?? [])), unknown: new Set(unknown.flatMap(id => sessions.get(id) ?? [])) };
+  }
+
   /**
    * Classify ALL DB-running sessions against tmux reality without mutating DB.
    * Scans every session (not just latest-per-node) to catch older live sessions
    * behind newer detached rows. Returns structured classification for the caller
-   * to act on: live sessions block restore, stale sessions get marked detached
-   * AFTER the pre_restore snapshot is captured, unknown sessions fail closed.
+   * to act on: a whole-rig restore leaves a seat with a live session as it is, and
+   * an explicit replacement is refused by one; stale sessions get marked detached
+   * AFTER the pre_restore snapshot is captured; a seat with an unknown session goes
+   * through the ordinary restore with a warning (a replacement is refused by one).
    */
   private async classifyRunningSessions(rigId: string, selectedIds?: Set<string>): Promise<{
     live: string[];
@@ -1455,20 +1644,14 @@ export class RestoreOrchestrator {
       // An external CLI's claim has no tmux session; restore leaves it attached (restoreNodeWithCompensation).
       if (seatProcessOwner(resolveSeatKind(this.sessionRegistry.getBindingForNode(session.nodeId)?.attachmentType)) === "external") continue;
       try {
-        // Replacement must preserve unknown transport state before any reconciliation write.
-        if (selectedIds) {
-          const probe = await this.tmuxAdapter.probeSession(session.sessionName);
-          if (probe.state === "present") live.push(session.id);
-          else if (probe.state === "absent") stale.push(session.id);
-          else unknown.push(session.id);
-          continue;
-        }
-        const alive = await this.tmuxAdapter.hasSession(session.sessionName);
-        if (alive) {
-          live.push(session.id);
-        } else {
-          stale.push(session.id);
-        }
+        // Only a confirmed-absent session is stale (marked detached later). tmux that can't be reached is unknown, never ended:
+        // hasSession alone says false for both, so the probe is read where the adapter has one.
+        const state = typeof this.tmuxAdapter.probeSession === "function"
+          ? (await this.tmuxAdapter.probeSession(session.sessionName)).state
+          : (await this.tmuxAdapter.hasSession(session.sessionName)) ? "present" : "absent";
+        if (state === "present") live.push(session.id);
+        else if (state === "absent") stale.push(session.id);
+        else unknown.push(session.id);
       } catch {
         // tmux check failed — fail closed: classify as unknown so restore blocks
         unknown.push(session.id);
@@ -4321,7 +4504,8 @@ export class RestoreOrchestrator {
   /** A node's latest restore attempt and its outcome there (null when that attempt has no record of it). A full restore's
    *  attempt is its `restore.started`, with the outcome in the `restore.completed` after it. A subset launch
    *  (`rig launch --seats`) records only its `restore.subset_completed`, which is its attempt; a later one that names the
-   *  node is the node's latest attempt. */
+   *  node is the node's latest attempt. A full restore that only left the node in place (its session live, no outcome for it)
+   *  isn't the node's attempt: the one before it stays the node's latest, so that outcome can still be recovered. */
   private currentRestoreAttempt(rigId: string, nodeId: string): { attemptId: number; status: RestoreNodeResult["status"] | null; resumeUnproven?: boolean } | null {
     let unproven = false;
     const nodeStatusIn = (payload: string): RestoreNodeResult["status"] | null => {
@@ -4333,23 +4517,37 @@ export class RestoreOrchestrator {
         return null; // payload corruption — treat as no node record found
       }
     };
-    const started = this.db.prepare(
-      "SELECT seq FROM events WHERE rig_id = ? AND type = 'restore.started' ORDER BY seq DESC LIMIT 1",
-    ).get(rigId) as { seq: number } | undefined;
-    const subsets = this.db.prepare(
-      "SELECT seq, payload FROM events WHERE rig_id = ? AND type = 'restore.subset_completed' AND seq > ? ORDER BY seq DESC",
-    ).all(rigId, started?.seq ?? 0) as Array<{ seq: number; payload: string }>;
-    for (const subset of subsets) {
-      const status = nodeStatusIn(subset.payload);
-      if (status) return { attemptId: subset.seq, status, resumeUnproven: unproven };
+    const onlyLeftInPlace = (payload: string): boolean => {
+      try {
+        const result = (JSON.parse(payload) as { result: RestoreResult }).result;
+        return !result?.nodes?.some((n) => n.nodeId === nodeId) && (result?.leftInPlace ?? []).some((seat) => seat.nodeId === nodeId);
+      } catch { return false; }
+    };
+    const starts = this.db.prepare(
+      "SELECT seq FROM events WHERE rig_id = ? AND type = 'restore.started' ORDER BY seq DESC",
+    ).all(rigId) as Array<{ seq: number }>;
+    // Newest first: each full attempt with the subset launches after it, up to the attempt after it (`before`).
+    let before = Number.MAX_SAFE_INTEGER;
+    for (const started of [...starts, null]) {
+      // In this read and the one below, the type list is idx_events_restore_rig_seq's own condition. It lets each read use
+      // that index instead of every later event of the rig; the `type =` after it keeps the one type read.
+      const subsets = this.db.prepare(
+        "SELECT seq, payload FROM events WHERE rig_id = ? AND type IN ('restore.completed', 'restore.subset_completed', 'restore.outcome_reconciled') AND type = 'restore.subset_completed' AND seq > ? AND seq < ? ORDER BY seq DESC",
+      ).all(rigId, started?.seq ?? 0, before) as Array<{ seq: number; payload: string }>;
+      for (const subset of subsets) {
+        const status = nodeStatusIn(subset.payload);
+        if (status) return { attemptId: subset.seq, status, resumeUnproven: unproven };
+      }
+      if (!started) return null;
+      const completed = this.db.prepare(
+        "SELECT payload FROM events WHERE rig_id = ? AND type IN ('restore.completed', 'restore.subset_completed', 'restore.outcome_reconciled') AND type = 'restore.completed' AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT 1",
+      ).get(rigId, started.seq, before) as { payload: string } | undefined;
+      if (completed && onlyLeftInPlace(completed.payload)) { before = started.seq; continue; }
+      unproven = false;
+      const status = completed ? nodeStatusIn(completed.payload) : null;
+      return { attemptId: started.seq, status, resumeUnproven: unproven };
     }
-    if (!started) return null;
-    const completed = this.db.prepare(
-      "SELECT payload FROM events WHERE rig_id = ? AND type = 'restore.completed' AND seq > ? ORDER BY seq DESC LIMIT 1",
-    ).get(rigId, started.seq) as { payload: string } | undefined;
-    unproven = false;
-    const status = completed ? nodeStatusIn(completed.payload) : null;
-    return { attemptId: started.seq, status, resumeUnproven: unproven };
+    return null;
   }
 
   /** #4443: a later proof of a kept resume that couldn't be proven at launch. Called when a reader of live state (the

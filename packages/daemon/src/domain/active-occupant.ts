@@ -117,7 +117,7 @@ function seatArgument(logicalId: string, rigName: string): string {
 }
 
 /** The one-seat command that starts a seat fresh, quoted for a shell. Restore reasons name it rather than a whole-rig
- *  `rig up --existing --fresh`, which is refused while sibling seats run, the state a partial restore leaves. */
+ *  `rig up --existing --fresh`, which restores the rig's other eligible seats too. */
 export function freshSeatLaunchCommand(logicalId: string, rigName: string): string {
   return `rig seat launch ${seatArgument(logicalId, rigName)} --fresh --reason "<why>"`;
 }

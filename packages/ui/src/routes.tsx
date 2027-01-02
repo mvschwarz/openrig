@@ -20,6 +20,7 @@ import {
 import { QueryClientProvider } from "@tanstack/react-query";
 import { DaemonHealthProvider } from "./components/DaemonHealthProvider.js";
 import { queryClient } from "./lib/query-client.js";
+import { safeDecodeURIComponent } from "./lib/utils.js";
 import { AppShell } from "./components/AppShell.js";
 import { RigGraph } from "./components/RigGraph.js";
 import { ImportFlow } from "./components/ImportFlow.js";
@@ -383,7 +384,7 @@ const liveNodeDetailsRoute = createRoute({
   path: "/rigs/$rigId/nodes/$logicalId",
   component: () => {
     const { rigId, logicalId } = useParams({ from: "/rigs/$rigId/nodes/$logicalId" });
-    return <LiveNodeDetails rigId={rigId} logicalId={decodeURIComponent(logicalId)} />;
+    return <LiveNodeDetails rigId={rigId} logicalId={safeDecodeURIComponent(logicalId)} />;
   },
 });
 
