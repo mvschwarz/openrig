@@ -492,8 +492,10 @@ const notesOf = (value: unknown): HubNote[] => {
   for (const t of value as Array<Record<string, unknown>>) {
     const state = typeof t?.state === "string" ? t.state : null;
     const text = typeof t?.transitionNote === "string" ? t.transitionNote.trim() : "";
-    if (prior !== null && state === prior && text && typeof t.transitionId === "string" && t.transitionId)
-      out.push({ id: t.transitionId, at: typeof t.ts === "string" ? t.ts : "", by: typeof t.actorSession === "string" ? t.actorSession : "",
+    // The hub's transition id is its row id, a number; a string one is taken as it is.
+    const id = typeof t?.transitionId === "number" && Number.isFinite(t.transitionId) ? String(t.transitionId) : typeof t?.transitionId === "string" ? t.transitionId : "";
+    if (prior !== null && state === prior && text && id)
+      out.push({ id, at: typeof t.ts === "string" ? t.ts : "", by: typeof t.actorSession === "string" ? t.actorSession : "",
         byConnection: typeof t.actorConnection === "string" && t.actorConnection ? t.actorConnection : null, text });
     if (state) prior = state;
   }

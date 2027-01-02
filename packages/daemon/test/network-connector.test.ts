@@ -6775,19 +6775,102 @@ describe("network connector", () => {
         expect(delivered()).toEqual([]);
       });
 
-      it("a writer the team can't be read for now is delivered by a later pass", async () => {
+      it("a writer the team can't be read for now fails open: the note arrives by the name the hub gives, once", async () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-team");
         await send(b.id, "req-team");
-        notes.set(hubId, [{ id: "tr-team", at: "2026-06-01T10:00:00.000Z", by: "person@n-net", byConnection: LEE, text: "One question." }]);
+        notes.set(hubId, [{ id: "tr-team", at: "2026-06-01T10:00:00.000Z", by: "lee@n-net", byConnection: "conunknownwriteraaaaaaaaaaaaa", text: "One question." }]);
         teamFails = 1;
         const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-        // Lee's note isn't the latest person's note the hub names here (none is), so only the team tells.
-        deps.connect = ((inner) => async (u: string, t: string, sg?: AbortSignal) => { const s = await inner(u, t, sg); return { ...s, show: async (id: string) => { const it = await s.show(id); return { ...it, personNote: null }; } }; })(deps.connect!);
         await pass(b.id);
-        expect(delivered()).toEqual([]);
+        await pass(b.id);
         warn.mockRestore();
+        expect(delivered().map((i) => i.summary)).toEqual(["lee noted on your network request: One question."]);
+      });
+
+      it("the answer and a note in the same pass: the note's carried copy is the same delivery, again and again", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-final");
+        await send(b.id, "req-final");
+        note(hubId, DANA, "Approved.");
+        answer(hubId, { state: "done", closureReason: "no-follow-on", resolution: "Fine." });
+        const copy = { id: "msg-final", from: "Dana", text: 'A note on your request "Review the release notes": Approved.', thread: hubId, at: "2026-06-01T10:00:00.000Z" };
+        carry = [copy];
         await pass(b.id);
-        expect(delivered().map((i) => i.summary)).toEqual(["Lee noted on your network request: One question."]);
+        expect(repo.getById("req-final")!.state).toBe("done");
+        carry = [copy];
+        await pass(b.id);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Approved."]);
+        expect(noteLines("req-final")).toEqual(["Dana, on the network: Approved."]);
+      });
+
+      it("a message on a request settled here earlier, that no read of it showed, still arrives, once", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-settled");
+        await send(b.id, "req-settled");
+        answer(hubId, { state: "done", closureReason: "no-follow-on", resolution: "Fine." });
+        await pass(b.id);
+        expect(repo.getById("req-settled")!.state).toBe("done");
+        const late = { id: "msg-late", from: "Dana", text: 'A note on your request "Review the release notes": Thanks, all good.', thread: hubId, at: "2026-06-01T11:00:00.000Z" };
+        carry = [late];
+        await pass(b.id);
+        carry = [late];
+        await pass(b.id);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Thanks, all good."]);
+      });
+
+      it("a note owed when the answer arrives keeps the request from settling: its answer lost, its create failing once, it arrives once", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-owed");
+        await send(b.id, "req-owed");
+        // The note's carried copy went with an answer that was lost: only the request has it now, in its final show.
+        note(hubId, DANA, "Last thing: add the date.");
+        answer(hubId, { state: "done", closureReason: "no-follow-on", resolution: "Fine." });
+        const create = repo.create.bind(repo);
+        let failed = 0;
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (input.qitemId?.startsWith("qitem-netnote-") && failed++ === 0) throw new Error("disk full");
+          return create(input);
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await pass(b.id);
+        expect(failed).toBe(1);
+        expect(delivered()).toEqual([]);
+        expect(repo.getById("req-owed")!.state).not.toBe("done");
+        spy.mockRestore(); warn.mockRestore();
+        await pass(b.id);
+        await pass(b.id);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Last thing: add the date."]);
+        expect(repo.getById("req-owed")!.state).toBe("done");
+      });
+
+      it("the team unreadable on the request's final show: its note still arrives, once", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-final-team");
+        await send(b.id, "req-final-team");
+        notes.set(hubId, [{ id: "tr-ft", at: "2026-06-01T10:00:00.000Z", by: "sam@n-net", byConnection: "conunknownsamaaaaaaaaaaaaaaaa", text: "Ship it." }]);
+        answer(hubId, { state: "done", closureReason: "no-follow-on", resolution: "Fine." });
+        teamFails = 5;
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await pass(b.id);
+        await pass(b.id);
+        warn.mockRestore();
+        expect(delivered().map((i) => i.summary)).toEqual(["sam noted on your network request: Ship it."]);
+        expect(repo.getById("req-final-team")!.state).toBe("done");
+      });
+
+      it("an agent's progress in a person's words is never that person's note; another person's same words still arrive", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-words");
+        await send(b.id, "req-words");
+        note(hubId, DANA, "Looks good.");
+        await pass(b.id);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Looks good."]);
+        // The hub still names Dana's as the latest person's note; an agent, not yet read as one here, writes the same words.
+        const AGENT2 = "conagentsecondaaaaaaaaaaaaaaa";
+        const list = notes.get(hubId)!;
+        list.push({ id: "tr-agent2", at: "2026-06-01T10:10:00.000Z", by: "reviewer@n-net", byConnection: AGENT2, text: "Looks good." });
+        deps.connect = ((inner) => async (u: string, t: string, sg?: AbortSignal) => { const x = await inner(u, t, sg); return { ...x,
+          team: async (rig?: string) => { const tm = await x.team(rig) as Record<string, unknown>; return { ...tm, seats: [...((tm.seats as unknown[]) ?? []), { connection: AGENT2, kind: "agent", label: "Reviewer" }] }; } }; })(deps.connect!);
+        await pass(b.id);
+        expect(delivered()).toHaveLength(1);
+        note(hubId, LEE, "Looks good.");
+        await pass(b.id);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Looks good.", "Lee noted on your network request: Looks good."]);
       });
 
       it("the carried copy of a note on a request this seat follows is that note's one delivery, by its transition", async () => {
