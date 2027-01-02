@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Network agent: Reconnect's races</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+</head>
+<body>
+<!-- Reconnect on a network agent held offline, against the roster reads around it: a read in flight when the press lands, a rename while the
+     press is pending, and a roster that leaves the agent out. Driven by network-reconnect.mjs's window.harness; the ctx is fake. -->
+<script type="module" src="./network-reconnect.mjs"></script>
+</body></html>
