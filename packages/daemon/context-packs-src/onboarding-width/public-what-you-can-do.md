@@ -234,10 +234,13 @@ unseen — which makes messages the one delivery channel that never gets skipped
   of being added to it. When Enter still doesn't submit it, on a Claude Code or Codex seat, the next
   send isn't typed onto it: it returns `target_needs_input` with `sent: false`. Look with
   `rig capture <seat>` and press Enter in that pane before sending again.
-  **Each send records one `transport.delivery_evidence` event**, best effort: what was admitted, what
+  **A send's `transport.delivery_evidence` record** says, best effort, what was admitted, what
   reached the input, what the screen check showed, and for which occupant. Read it as what was known
   about the delivery, not proof the agent read it; where the input landed can read unknown, and a
-  missing record doesn't show there was no send.
+  missing record doesn't show there was no send. For a message whose last undelivered result is still
+  remembered, an unchanged retry reuses that delivery-evidence record. Changed results and sends that
+  reach the input are recorded as before. The daemon remembers at most 5,000 messages; a restart or
+  removal from this memory makes the next retry write a new record.
   Since 0.7.16 a direct send that finds no receiver keeps the message in your outbox: the CLI
   prints "Recorded, not delivered" and `rig walk` stops there. It reached no seat's terminal (the
   Destination status line says why: no such seat or rig, an archived rig, a hosted member, or a
