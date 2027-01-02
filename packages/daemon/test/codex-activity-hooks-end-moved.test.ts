@@ -172,6 +172,40 @@ describe("hooks off after Codex moved OpenRig's END marker", () => {
     expect(codex.errors()).toEqual([warning("SessionStart, UserPromptSubmit, Stop, PermissionRequest")]);
   });
 
+  const stopCommands = (text: string) => ((parseToml(text) as { hooks: Record<string, Groups> }).hooks.Stop ?? [])
+    .map((group) => group.hooks.map((handler) => handler.command));
+
+  // One command string that runs OpenRig's relay and something else is the person's, whichever comes first.
+  it.each([
+    ["a person's script, then OpenRig's relay", `node "/home/test/notify.cjs" && ${COMMAND}`],
+    ["OpenRig's relay, then another command", `${COMMAND} && echo done`],
+  ])("leaves a hook whose one command runs %s, and says so", (_name, command) => {
+    const config = AFTER_DISABLE.replace(`[[hooks.Stop.hooks]]\ntype = "command"\ncommand = '${COMMAND}'`, `[[hooks.Stop.hooks]]\ntype = "command"\ncommand = '${command}'`);
+    expect(config).not.toBe(AFTER_DISABLE);
+    const codex = home(config);
+    const off = codex.off();
+    expect(stopCommands(off)).toEqual([[command]]);
+    expect(off).toContain(`[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = '${command}'\ntimeout = 5\n`);
+    expect(markers(off)).toEqual([]);
+    expect(codex.errors()).toEqual([warning("Stop")]);
+  });
+
+  // OpenRig writes one group per event, so a block that held two would lose one on the next launch, and a person's later
+  // group would move away from the choices Codex keeps by position.
+  it("with a second relay-only group for an event, hooks on leaves every group where it is, and off moves the person's choice with their hook", () => {
+    const copy = `[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = '${COMMAND}'\ntimeout = 5\n`;
+    const person = `[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "/home/test/bin/notify-done"\n`;
+    const config = `${AFTER_DISABLE.replace("[[hooks.PermissionRequest]]\n", `${copy}\n[[hooks.PermissionRequest]]\n`)}\n${person}\n[hooks.state."${CONFIG}:stop:2:0"]\nenabled = false\n`;
+    const codex = home(config);
+    const on = codex.on();
+    expect(stopCommands(on)).toEqual([[COMMAND], [COMMAND], ["/home/test/bin/notify-done"]]);
+    expect(on).toBe(config);
+    const off = codex.off();
+    expect(stopCommands(off)).toEqual([["/home/test/bin/notify-done"]]);
+    expect((parseToml(off) as { hooks: { state: Record<string, unknown> } }).hooks.state[`${CONFIG}:stop:0:0`]).toEqual({ enabled: false });
+    expect(codex.errors()).toEqual([]);
+  });
+
   // A home that keeps its hooks in hooks.json gets OpenRig's there too; a block whose END moved is still OpenRig's block.
   it.each([["END moved", AFTER_DISABLE], ["in order", IN_ORDER]])("with a hooks.json (%s), the next launch moves OpenRig's four hooks there", (_name, config) => {
     const codex = home(config);
