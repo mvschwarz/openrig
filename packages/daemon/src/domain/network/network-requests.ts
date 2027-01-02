@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
+import { erasedIdKind } from "../queue-erased-id.js";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
 import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, shownHubUrl, teamMembers, type HubAttachmentInput, type HubCloseResult, type HubCarriedMessage, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
@@ -2137,7 +2138,8 @@ function noteRecipient(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, bindi
 async function deliverNetworkNote(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, binding: NetworkBinding, target: NoteTarget,
   note: { by: string; text: string }, id: string): Promise<boolean> {
   const text = note.text.trim();
-  if (!text || deps.queueRepo.getById(id)) return true;
+  // Here already, or here once and erased since (the queue let a delivered note go): delivered, never written again.
+  if (!text || deps.queueRepo.getById(id) || erasedIdKind(deps.db, id) !== undefined) return true;
   const seat = target ? noteRecipient(deps, binding, target) : currentSession(deps.db, binding.nodeId);
   if (!seat || seat === OPENRIG_SENDER) { console.warn(`[network] A note from ${note.by} on ${binding.id} has no seat here to reach yet; a later pass delivers it.`); return false; }
   const title = target ? (String(target.local.summary ?? "").trim() || target.receipt.hub_qitem_id) : "";
@@ -2164,6 +2166,9 @@ async function deliverNetworkNote(deps: Pick<NetworkRequestDeps, "db" | "queueRe
         ...(target ? [`network-request:${target.local.qitemId}`, `network-hub-item:${target.receipt.hub_qitem_id}`] : [])],
     });
   } catch (error) {
+    // Its id was erased here (queue retention that deletes rows, or an erasure by id): it was delivered, and the seat's queue let it go.
+    // It's never written again under that id or another, and the notes after it go on.
+    if (error instanceof QueueRepositoryError && error.code === "qitem_erased") return true;
     console.warn(`[network] A note from ${note.by} couldn't be brought to ${seat} now (${error instanceof Error ? error.message : String(error)}); a later pass delivers it.`);
     return false;
   }
@@ -2204,12 +2209,14 @@ export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db"
   // becomes of its local item meanwhile. The message itself is kept for the next pass too, while the daemon runs: a message whose words
   // match no note on the request (no transition brings it) is delivered only by that. Its note's transition, or its own message id,
   // still stops a second copy.
-  const owe = (receipt: RequestRow, message: HubCarriedMessage) => {
+  const markOwed = (receipt: RequestRow) => {
     try { markNotesOwed(deps, receipt.local_qitem_id); } catch (error) {
       console.warn(`[network] A note owed on ${receipt.local_qitem_id} couldn't be recorded (${error instanceof Error ? error.message : String(error)}); it's kept for the next pass.`);
     }
-    leaveCarried(binding.id, [message]);
   };
+  const owe = (receipt: RequestRow, message: HubCarriedMessage) => { markOwed(receipt); leaveCarried(binding.id, [message]); };
+  // A note already here by its transition id: its item, or the id's erasure (the queue let a delivered note go).
+  const here = (id: string) => !!deps.queueRepo.getById(id) || erasedIdKind(deps.db, id) !== undefined;
   // Each message with the number of the batch it came in; a read remembers the batch it began in.
   let batch = 0, quiet = false, teamLooked = false;
   const queue = messages.map((message) => ({ message, batch })), reads = new Map<string, { batch: number; item: HubItem }>();
@@ -2245,16 +2252,18 @@ export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db"
       onRequest++;
       const words = (NOTE_MESSAGE.exec(message.text)?.[1] ?? message.text).trim(), hubId = target.receipt.hub_qitem_id;
       if (deps.queueRepo.getById(messageItemId(binding.id, message.id))) continue;
-      // brought: its note reached the seat by its transition. waits: the read knows its note, and an earlier note on the request is still
-      // not here (its write failed), so it waits behind that one (kept, and its request stays owed) rather than going ahead by its own id.
-      // Anything else is delivered as it is, failing open: no read, no notes, no note in its words by its writer, or its own note the first
-      // not here.
+      // brought: its note is here by its transition (every note in its words by its writer is). waits: the read knows its note, and an
+      // earlier note on the request is still not here (its write failed), so it waits behind that one (kept, and its request stays owed)
+      // rather than going ahead by its own id. Anything else is delivered as it is, failing open: no read, no notes, no note in its words by
+      // its writer, or its own note the first not here. A note on the request that couldn't be written keeps the request owed either way.
+      let notesFailed = false;
       const brought = await onHub(async (view): Promise<"brought" | "waits" | "copy"> => {
         const had = reads.get(hubId);
         let item = had && had.batch >= came ? had.item : undefined;
         if (!item) { const began = batch; item = await view.show(hubId); reads.set(hubId, { batch: began, item }); }
         if (!item.notes?.length) return "copy";
         const all = await deliverRequestNotes(deps, binding, view, target, item, () => { quiet = true; });
+        if (!all) notesFailed = true;
         const inWords = item.notes.filter((n) => n.text === words);
         // A writer whose team name isn't known here yet (this daemon just started) is looked up, so its note is recognized.
         if (!quiet && !teamLooked && inWords.some((n) => n.byConnection && !personName.has(n.byConnection))) {
@@ -2263,14 +2272,20 @@ export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db"
         }
         const mine = inWords.filter((n) => noteWriterName(n) === message.from.trim());
         if (!mine.length) return "copy";
-        if (all) return "brought";
+        // Already here by its transition (this pass's read brought it, or an earlier one did), even when a later note failed: no copy.
+        const missing = mine.filter((n) => !here(noteItemId(hubId, n.id)));
+        if (all || !missing.length) return "brought";
+        // Only the matches not here yet decide: one delivered before (the same words earlier) never lets this message go ahead.
         const notes = item.notes, known = personConnections.get(binding.id);
         const first = notes.findIndex((n) => n.byConnection && n.byConnection !== binding.connectionId && known?.get(n.byConnection) !== false
-          && !deps.queueRepo.getById(noteItemId(hubId, n.id)));
-        return first >= 0 && mine.every((n) => notes.indexOf(n) > first) ? "waits" : "copy";
+          && !here(noteItemId(hubId, n.id)));
+        return first >= 0 && missing.every((n) => notes.indexOf(n) > first) ? "waits" : "copy";
       });
       if (brought === "brought") { read++; continue; }
       if (brought === "waits") { waited++; owe(target.receipt, message); continue; }
+      // The request's other notes stay owed whatever becomes of this message's own copy (its going through doesn't stand for them), so a
+      // request settled here is read again and they still come.
+      if (notesFailed) markOwed(target.receipt);
       copies++;
       if (!(await deliverNetworkNote(deps, binding, target, { by: message.from, text: words }, messageItemId(binding.id, message.id)))) { failed++; owe(target.receipt, message); }
     } catch (error) {

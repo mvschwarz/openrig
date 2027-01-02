@@ -7633,6 +7633,99 @@ describe("network connector", () => {
         expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-carry-order'").get()).toEqual({ settled: 1, outcome: "local_closed" });
       });
 
+      // Red before: the queue erased a delivered note's item (retention that deletes rows, or an erasure by id) while its request stayed
+      // open; each pass tried to write that id again, the queue refused it every time, and the notes after it never came.
+      it("a delivered note whose item the queue erased, on a request still open, isn't written again, and the notes after it still come", async () => {
+        const b = bind(), X = networkHubRequestId(b, "req-erased");
+        await send(b.id, "req-erased");
+        note(X, DANA, "First: which branch?");
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await pass(b.id);
+        const first = delivered()[0]!;
+        const report = await eraseQueue(db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: first.qitemId, action: "delete" }] } });
+        expect(report.error).toBeUndefined();
+        expect(repo.getById(first.qitemId)).toBeNull();
+        note(X, DANA, "Second: never mind, main.");
+        const creates = vi.spyOn(repo, "create");
+        await pass(b.id);
+        const again = creates.mock.calls.filter(([input]) => input.qitemId === first.qitemId).length;
+        creates.mockRestore(); warn.mockRestore();
+        expect(again).toBe(0);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Second: never mind, main."]);
+        expect(noteLines("req-erased")).toEqual(["Dana, on the network: First: which branch?", "Dana, on the network: Second: never mind, main."]);
+      });
+
+      // Red before: the message's own note failed first, so its copy went as it is; that copy going through marked nothing owed, and on a
+      // request closed here the note after it was never read again.
+      it("on a request closed here, a note that failed stays owed when the message's own copy goes through: the later note still comes, once", async () => {
+        const b = bind(), X = await closedHere(b, "req-owed-copy");
+        note(X, DANA, "First: which branch?");
+        note(X, DANA, "Second: never mind, main.");
+        const create = repo.create.bind(repo);
+        let once = true;
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (once && input.summary?.includes("First: which branch?")) { once = false; throw new Error("disk full"); }
+          return create(input);
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        carry = [copyOf(X, "Dana", notes.get(X)![0]!.at, "First: which branch?")];
+        await pass(b.id);
+        await pass(b.id);
+        await pass(b.id);
+        spy.mockRestore(); warn.mockRestore();
+        // The first note's copy went as it is, and its transition came too (the disclosed copy-plus-transition limit); the second comes once.
+        expect(danaSaid()).toEqual(["Dana noted on your network request: First: which branch?", "Dana noted on your network request: First: which branch?",
+          "Dana noted on your network request: Second: never mind, main."]);
+        expect(noteLines("req-owed-copy").at(-1)).toBe("Dana, on the network: Second: never mind, main.");
+      });
+
+      // Red before: the wait counted the first "Approved." already delivered, so the second went ahead of "Wait." as it is, and that copy
+      // going through left "Wait." unowed on the settled request.
+      it("one writer's A, B, A on a request closed here, B's write failing once, only the second A carried: B, then A, each once", async () => {
+        const b = bind(), X = await closedHere(b, "req-aba-wait");
+        const three = aba(X);
+        writeNote(X, three[0]!);
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        carry = [copyOf(X, "Dana", three[0]!.at, three[0]!.text, three[0]!.msg)];
+        await pass(b.id);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Approved."]);
+        writeNote(X, three[1]!);
+        writeNote(X, three[2]!);
+        const create = repo.create.bind(repo);
+        let once = true;
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (once && input.summary?.includes("Wait.")) { once = false; throw new Error("disk full"); }
+          return create(input);
+        });
+        carry = [copyOf(X, "Dana", three[2]!.at, three[2]!.text, three[2]!.msg)];
+        await pass(b.id);
+        await pass(b.id);
+        await pass(b.id);
+        spy.mockRestore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+        expect(noteLines("req-aba-wait")).toEqual(["Dana, on the network: Approved.", "Dana, on the network: Wait.", "Dana, on the network: Approved."]);
+      });
+
+      // Red before: the read brought the message's note by its transition, a later note failed, and the message then went as it is too.
+      it("a note the request's read already brought isn't copied again when a later note on it fails to save", async () => {
+        const b = bind(), X = networkHubRequestId(b, "req-brought");
+        await send(b.id, "req-brought");
+        note(X, DANA, "First: which branch?");
+        note(X, DANA, "Second: never mind, main.");
+        const create = repo.create.bind(repo);
+        let once = true;
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (once && input.summary?.includes("Second: never mind, main.")) { once = false; throw new Error("disk full"); }
+          return create(input);
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await deliverCarriedMessages(deps, bindings.get(b.id)!, [copyOf(X, "Dana", notes.get(X)![0]!.at, "First: which branch?")], "tok-1");
+        expect(danaSaid()).toEqual(["Dana noted on your network request: First: which branch?"]);
+        await pass(b.id);
+        spy.mockRestore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: First: which branch?", "Dana noted on your network request: Second: never mind, main."]);
+      });
+
       // Red before: the pass's finally delivered what the hub handed over with a new hub read after shutdown had aborted it, so a
       // stalled hub could hold shutdown past its budget. Now, once aborted, each message is written here as it is.
       it("messages handed over when shutdown aborts a pass are written here as they are, with no new hub call", async () => {
