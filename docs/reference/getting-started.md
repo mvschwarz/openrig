@@ -2076,6 +2076,20 @@ whichever set it up most recently. The startup "home isolation advisory" names w
 these apply. For a test that needs its own OpenRig, use another machine, such as a VM
 or VPS.
 
+Two homes on one machine also need two daemon ports. A home with no daemon record
+(no `daemon.json`, and no `OPENRIG_URL`) checks whose daemon answers at its
+`daemon.port`, comparing the host id that daemon reports with the one in this home's
+database. Its commands use whatever daemon answers there. When it's another home's, the
+first command that checks the daemon, as most do, warns whose it is (naming the home
+beside this one whose own database holds that daemon's id, when exactly one does and every
+other home beside it can be checked) and how
+to go on: set `OPENRIG_HOME` to that home to work in it, or give this home its own port
+with `rig config set daemon.port <port>` and run `rig daemon start`. `rig daemon status`
+and `rig status` say the same, and `rig status --json` reports `state: "unverified"`
+with the other home under `daemon.otherHome`. When whose daemon it is can't be told (it
+reports no host id, or this home has no database yet), the first command that checks the
+daemon warns that OpenRig couldn't tell.
+
 ## Daemon start wait
 
 `rig daemon start` waits up to 180 seconds for the child it started to answer on its

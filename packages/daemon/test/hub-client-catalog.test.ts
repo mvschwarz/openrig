@@ -104,3 +104,12 @@ it("keeps pickup metadata and answer attribution together when decoding a hub sh
     expect(unknown).toMatchObject({ answeredByPersonId: "maya", answeredBy: "Maya" });
   } finally { await hub.end(); }
 });
+
+it("a result's answer is its first text part: a part the hub adds after it (carried messages) doesn't break the parse", async () => {
+  const { parseHubToolResult } = await import("../src/domain/network/hub-client.js");
+  const carried = { type: "text", text: "1 message for you:\nfrom reviewer: see the note" };
+  expect(parseHubToolResult({ content: [{ type: "text", text: "[{\"qitemId\":\"q1\"}]" }, carried], structuredContent: { messages: { items: [] } } }))
+    .toEqual([{ qitemId: "q1" }]);
+  expect(parseHubToolResult({ content: [{ type: "text", text: "{\"ok\":" }, { type: "text", text: "true}" }] })).toEqual({ ok: true });
+  expect(() => parseHubToolResult({ content: [{ type: "text", text: "not json" }, carried] })).toThrow(/isn't JSON/);
+});

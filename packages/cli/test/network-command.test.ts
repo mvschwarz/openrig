@@ -797,6 +797,21 @@ it("lists the network's outside contacts under Outside this network, with whom e
   ].join("\n"));
 });
 
+// The hub marks an outside contact whose side said its agent can't be reached right now, while a request waits for it there:
+// its line says so after its name; the request still waits and goes to it when it's back.
+it("says an outside contact can't be reached right now when the hub marks it, and nothing when it doesn't", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const away = { address: `outside:lnk${"e6".repeat(13)}`, name: "Lee's Brand Writer", network: "Lee's network", worksWith: "release-lead", state: "active", reachable: false };
+  const here = { address: `outside:lnk${"f7".repeat(13)}`, name: "marketing", network: "Sally's network", worksWith: "release-lead", state: "active" };
+  hubPeers([], undefined, undefined, [away, here]);
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([
+    `Peers ${OWN} can send to:`, "Outside this network (the agent each works with sends to it):",
+    `  ${away.address}  Lee's Brand Writer · can't be reached right now · from Lee's network · works with release-lead`,
+    `  ${here.address}  marketing · from Sally's network · works with release-lead`,
+  ].join("\n"));
+});
+
 it("lists the hub's peers without the asking seat itself, in text and JSON; from a hub that gives no connections, by its exact address", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   // The same seat name at another machine is another agent: only the binding's own address is left out.
