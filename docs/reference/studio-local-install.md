@@ -56,6 +56,10 @@ Studio runs on the Node.js that runs OpenRig. Three parts of it need more on thi
 
 Studio starts with three apps on: Files, Writing and Terminal. A new Studio starts with those and a folder for Writing; a Studio you already set up keeps its own choices. It ships other apps turned off: `rig ui apps` lists every app it ships and whether each is on, and `rig ui enable-app <id>` turns one on (Studio restarts for a moment). Apps can also show a local preview of your own project, under Your product.
 
+### Reading an agent's terminal with a screen reader
+
+An agent's Terminal tab can give its output to a screen reader. It's off at first, because a busy terminal can be noisy. In the Terminal tab, press Tab until you reach Terminal options (a "…" button beside Live, which appears when it has the keyboard's focus), open it and choose Turn on screen reader mode. This browser remembers the choice for every agent's terminal. While it's on, the button stays in view, and the same menu turns it off. When more than about 20 lines arrive at once, it says there's too much output, then reads the last lines on the screen once the output stops. Read the terminal line by line to hear the rest.
+
 ### The Terminal app's Shell tab needs ttyd
 
 The Terminal app's Shell tab, a shell on this computer, needs [ttyd](https://github.com/tsl0922/ttyd). The rest of Studio works without it, each agent's own Terminal tab included. Without ttyd, the Shell tab says "Terminal needs ttyd on this computer." with the reason "ttyd isn't installed on this computer. Install it (https://github.com/tsl0922/ttyd), then start the Studio again: a local Studio starts its own shell." and a Check again button.

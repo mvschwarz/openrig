@@ -1,0 +1,92 @@
+# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: shared:codex-default-config
+[mcp_servers.exa]
+url = "https://mcp.exa.ai/mcp"
+
+[mcp_servers.context7]
+url = "https://mcp.context7.com/mcp"
+# END OPENRIG MANAGED CODEX CONFIG FRAGMENT: shared:codex-default-config
+
+[projects."/home/test/work"]
+trust_level = "trusted"
+
+[features]
+hooks = true
+
+
+
+
+
+[marketplaces.openrig]
+source_type = "local"
+source = "/home/test/.openrig/plugins"
+
+[plugins."openrig-core@openrig"]
+enabled = true
+
+[tui]
+screen_reader_detection_done = true
+
+[hooks.state]
+
+[hooks.state."openrig-core@openrig:hooks/codex.json:session_start:0:0"]
+trusted_content_hash = "sha256:plugin-content"
+trusted_hash = "sha256:plugin-session_start-0-0"
+
+[hooks.state."openrig-core@openrig:hooks/codex.json:user_prompt_submit:0:0"]
+trusted_content_hash = "sha256:plugin-content"
+trusted_hash = "sha256:plugin-user_prompt_submit-0-0"
+
+[hooks.state."openrig-core@openrig:hooks/codex.json:user_prompt_submit:1:0"]
+trusted_content_hash = "sha256:plugin-content"
+trusted_hash = "sha256:plugin-user_prompt_submit-1-0"
+
+[hooks.state."openrig-core@openrig:hooks/codex.json:stop:0:0"]
+trusted_content_hash = "sha256:plugin-content"
+trusted_hash = "sha256:plugin-stop-0-0"
+
+[hooks.state."openrig-core@openrig:hooks/codex.json:post_compact:0:0"]
+trusted_content_hash = "sha256:plugin-content"
+trusted_hash = "sha256:plugin-post_compact-0-0"
+
+[hooks.state."openrig-core@openrig:hooks/codex.json:permission_request:0:0"]
+trusted_content_hash = "sha256:plugin-content"
+trusted_hash = "sha256:plugin-permission_request-0-0"
+# END OPENRIG MANAGED ACTIVITY HOOKS
+
+[hooks.state."/home/test/.codex/config.toml:session_start:0:0"]
+trusted_hash = "sha256:openrig-session-start"
+
+[hooks.state."/home/test/.codex/config.toml:user_prompt_submit:0:0"]
+trusted_hash = "sha256:openrig-user-prompt-submit"
+enabled = false
+
+[hooks.state."/home/test/.codex/config.toml:stop:0:0"]
+trusted_hash = "sha256:openrig-stop"
+
+[hooks.state."/home/test/.codex/config.toml:permission_request:0:0"]
+trusted_hash = "sha256:openrig-permission-request"
+
+# BEGIN OPENRIG MANAGED ACTIVITY HOOKS
+[[hooks.SessionStart]]
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = 'node "/home/test/.openrig/runtime/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"'
+timeout = 5
+
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = 'node "/home/test/.openrig/runtime/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"'
+timeout = 5
+
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = 'node "/home/test/.openrig/runtime/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"'
+timeout = 5
+
+[[hooks.PermissionRequest]]
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = 'node "/home/test/.openrig/runtime/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"'
+timeout = 5

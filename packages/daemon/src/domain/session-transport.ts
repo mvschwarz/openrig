@@ -1065,6 +1065,9 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
     }
     paneContent = lines.join("\n");
   }
+  // A complete framed Codex box (#5213) reads as the unframed one, so its prompt row stays among the last rows read below:
+  // on a framed screen those were the closing rule, the status line and the hint.
+  if (!options.runtime || options.runtime === "codex") paneContent = codexFrameRulesAsBlank(paneContent.split("\n")).join("\n");
   const lastNonBlank = trimPaneLines(paneContent);
   if (lastNonBlank.length === 0) {
     return { state: "unknown", reason: "empty_capture", evidence: null };
@@ -1870,15 +1873,19 @@ function promptAnswerStaged(pane: string | null, answer: string, runtime: string
   if (runtime !== "codex" && runtime !== "claude-code") return "not_staged";
   if (!pane) return "unreadable";
   const promptClass = composerPromptClassForRuntime(runtime);
-  const lines = pane.split("\n");
+  // A complete framed Codex box's closing rule ends its input as the blank row it replaces does (codexFrameRulesAsBlank).
+  const lines = runtime === "codex" ? codexFrameRulesAsBlank(pane.split("\n")) : pane.split("\n");
   // Only the LAST prompt line of this runtime's glyph set can be the current input;
   // everything above it is transcript history, and another harness's glyph is not ours.
   const inputIndex = findComposerInputLineIndex(lines, promptClass);
   // A numbered choice (`.` or `)`), e.g. `» 1)` or `❯ 1.`, is a menu selection, never the answer.
   if (inputIndex >= 0 && composerNumberedChoicePattern(promptClass).test(lines[inputIndex]!.trimStart())) return "not_staged";
-  // Where the input ends: Codex closes the composer on a blank line, Claude Code on a rule line.
-  const end = inputIndex < 0 ? -1 : lines.findIndex((line, index) => index > inputIndex && (runtime === "codex"
-    ? line.trim() === "" : /^[─═-]{10,}$/.test(line.trim())));
+  // Where the input ends: a recognized Codex box's own blank boundary, since a draft can hold a blank row; otherwise
+  // Codex's first blank line, or Claude Code's rule line. A framed box left as drawn (codexFrameRulesAsBlank) ends at a
+  // rule, so it keeps the first-blank search.
+  const boxEnd = runtime === "codex" ? codexFooterSeparator(lines) : -1;
+  const end = inputIndex < 0 ? -1 : boxEnd > inputIndex && !lines[boxEnd]!.trim() ? boxEnd
+    : lines.findIndex((line, index) => index > inputIndex && (runtime === "codex" ? line.trim() === "" : /^[─═-]{10,}$/.test(line.trim())));
   if (end <= inputIndex) return currentMenuKeyHint(lines) ? "not_staged" : "unrecognized";
   return lines.slice(inputIndex, end).join("\n").trimStart().slice(1).trim() === answer.trim() ? "staged" : "not_staged";
 }
@@ -1950,12 +1957,37 @@ function codexFooterSeparator(lines: string[], allowNativePath = true): number {
   // the prompt, then only indented continuations through this closing rule. Do not truncate a longer draft
   // at a typed rule, or borrow an indented quoted frame or numbered selector from the transcript.
   const promptClass = composerPromptClassForRuntime("codex");
-  const inputAt = findComposerInputLineIndex(lines.slice(0, separator), promptClass);
+  const inputAt = codexBoxPromptRow(lines, separator);
   const prompt = readComposerPromptLine(lines[inputAt] ?? "", promptClass);
   if (!prompt || prompt.indent || numbered.test(lines[inputAt]!) || !alignedRuleAt(lines[inputAt - 1] ?? "", 0)
     || closesFramedPromptAbove(lines, inputAt - 1, 0, promptClass, prompt.glyph)
-    || lines.slice(inputAt + 1, separator).some((row) => rule(row) || (row.trim() && !row.startsWith(" ".repeat(prompt.prefix))))) return -1;
+    || lines.slice(inputAt + 1, separator).some((row) => rule(row) || numbered.test(row.trimStart())
+      || (row.trim() && !row.startsWith(" ".repeat(prompt.prefix))))) return -1;
   return separator;
+}
+
+/** The box's prompt row above `separator`. In a framed box (a rule at `separator`) it's the last prompt row at column 0,
+ *  so a draft row that itself starts with `›` is the box's own indented continuation, not its prompt. Above a blank
+ *  separator it's the last prompt row, as before. */
+function codexBoxPromptRow(lines: string[], separator: number): number {
+  const promptClass = composerPromptClassForRuntime("codex");
+  if (!lines[separator]!.trim()) return findComposerInputLineIndex(lines.slice(0, separator), promptClass);
+  for (let i = separator - 1; i >= 0; i--) if (readComposerPromptLine(lines[i]!, promptClass)?.indent === "") return i;
+  return -1;
+}
+
+/** The rows with a complete framed Codex box's two rules read as the blank rows they replace (#5213): the closing rule
+ *  codexFooterSeparator accepts, and the opening rule directly above the box's prompt row that it requires. Readers that
+ *  look at the screen's last rows, or at the row above the box, then read either layout alike. Any other screen, and a
+ *  rule that isn't a complete frame's, is returned as it is. So is a box with a row below its prompt row that itself
+ *  starts with a prompt glyph: those readers take the last such row as the prompt, so they read that box as before
+ *  (codexInputBox still reads it as the person's draft). */
+export function codexFrameRulesAsBlank(lines: string[]): string[] {
+  const close = codexFooterSeparator(lines);
+  if (close < 0 || !lines[close]!.trim()) return lines;
+  const promptAt = codexBoxPromptRow(lines, close);
+  if (findComposerInputLineIndex(lines.slice(promptAt + 1, close)) >= 0) return lines;
+  return lines.map((line, i) => (i === promptAt - 1 || i === close ? "" : line));
 }
 
 /** The current Codex input box: its normalized text ("" when empty), its rows as drawn (the prompt glyph removed)
@@ -1966,7 +1998,7 @@ function codexInputBox(pane: string, allowNativePath = true): { text: string; ro
   const separator = codexFooterSeparator(lines, allowNativePath);
   if (separator < 0) return null;
   const promptClass = composerPromptClassForRuntime("codex");
-  const inputAt = findComposerInputLineIndex(lines.slice(0, separator), promptClass);
+  const inputAt = codexBoxPromptRow(lines, separator);
   if (inputAt < 0 || composerNumberedChoicePattern(promptClass).test(lines[inputAt]!.trimStart())) return null;
   const rows = lines.slice(inputAt, separator);
   // Only indented continuation rows belong to the input; anything else is not an input box.
@@ -2710,6 +2742,8 @@ export interface SendResult {
    *  under transport.verify_input_box, whose own rule decides. Absent where the seat's hooks aren't known to report,
    *  unless OpenRig's own text was still in the input box after the retries (then `unconfirmed`). */
   submission?: "reported" | "unconfirmed";
+  /** For an unconfirmed submission, whether OpenRig's text is known to remain in the input box. */
+  submissionStaged?: boolean;
   checkedIdentity?: ExpectedConversation;
   identityContract?: 1;
   existingInput?: ExistingInput;
@@ -3434,6 +3468,9 @@ export class SessionTransport {
   /** The managed compaction state OpenRig has recorded for a seat (the compaction enforcer's), for the sender's notice. */
   private compactionObserver?: (sessionName: string) => { stage: string; detail: string } | null;
   private evidenceFailureLogged = false;
+  /** The last not-delivered record per message: a retry whose fact matches it adds no row (a failed wake retries about
+   *  once a second, and events retention is off by default). Bounded; a delivered send clears its message. */
+  private readonly lastUndelivered = new Map<string, { state: string; attemptId: string }>();
   setCompactionObserver(observer: (sessionName: string) => { stage: string; detail: string } | null): void {
     this.compactionObserver = observer;
   }
@@ -3588,8 +3625,19 @@ export class SessionTransport {
       // An outbox read that fails leaves admission unknown, never none or a partial list.
       let admissionUnknown = false;
       const admitted = outboxIds.filter((id) => { try { return Boolean(outbox.getById(id)); } catch { admissionUnknown = true; return false; } });
+      const written = writtenFact(result);
+      // One record per message per state while nothing reaches its input: a retry with the same fact names that record.
+      const keyed = opts?.deliveryId ?? outboxIds[0];
+      const state = keyed && written === "none" ? JSON.stringify([seat.kind, seat.pane, seat.occupant, admissionUnknown ? "unknown" : admitted,
+        result.outcome ?? null, result.verified ?? null, result.reason ?? null, bridgeUnavailable, usageLimit]) : null;
+      const previous = keyed ? this.lastUndelivered.get(keyed) : undefined;
+      if (state && previous?.state === state) {
+        try { opts?.onDeliveryEvidence?.(previous.attemptId); } catch { /* as below */ }
+        return;
+      }
       // A paste the guard withheld the Enter of is named by the attempt id its receipt keeps.
       const attemptId = result.withheldPaste?.attemptId ?? randomUUID();
+      if (keyed) this.lastUndelivered.delete(keyed);
       try { opts?.onDeliveryEvidence?.(attemptId); } catch { /* the evidence is recorded whatever a listener does */ }
       this.eventBus.emit({
         type: "transport.delivery_evidence", sessionName: result.sessionName ?? sessionName, seatKind: seat.kind,
@@ -3600,6 +3648,11 @@ export class SessionTransport {
         ...(bridgeUnavailable ? { hookBridgeUnavailable: bridgeUnavailable } : {}),
         ...(usageLimit ? { usageLimit } : {}),
       });
+      // Only a record that was written stands for later retries.
+      if (keyed && state) {
+        this.lastUndelivered.set(keyed, { state, attemptId });
+        if (this.lastUndelivered.size > 5000) this.lastUndelivered.delete(this.lastUndelivered.keys().next().value!);
+      }
     } catch (err) {
       if (!this.evidenceFailureLogged) {
         this.evidenceFailureLogged = true;
@@ -4360,15 +4413,8 @@ export class SessionTransport {
     // External CLI seats never wait: main refuses them before anything else,
     // and a probe or wait would only delay that refusal (or mistake it for
     // an absent session).
-    if (seatInboundTransport(resolveSeatKind(meta.attachmentType)) === "none") {
-      return { ok: false, failure: {
-        ok: false,
-        sessionName,
-        reason: "transport_unavailable",
-        error: `Session '${sessionName}' is attached as an external CLI node. Inbound tmux transport is unavailable for this target.`,
-        sent: false, inputPhase: "not_reached",
-      } };
-    }
+    const inbound = this.idleInboundRefusal(sessionName, meta.attachmentType);
+    if (inbound) return { ok: false, failure: inbound };
     const runtime = meta.runtime;
     if (runtime && runtime !== "terminal" && runtime !== "claude-code") {
       const unverified = await this.unverifiedShellForeground(sessionName, runtime, meta.pane, meta.resumeToken, meta.rotation);
@@ -4401,38 +4447,8 @@ export class SessionTransport {
         sent: false,
       } };
     }
-    try {
-      const target = this.absenceProbeTarget(sessionName);
-      const observedAt = this.now().toISOString();
-      const probe = await this.tmuxAdapter.probeSession(sessionName);
-      if (probe.state === "absent") {
-        this.recordSessionMissingVerdict(target, observedAt);
-        return { ok: false, failure: {
-          ok: false,
-          sessionName,
-          reason: "session_missing",
-          error: `Session '${sessionName}' not found: tmux reports no session with this name. No text was sent. Check available sessions with: rig ps --nodes`,
-          sent: false, inputPhase: "not_reached",
-        } };
-      }
-      if (probe.state === "transport_unavailable") {
-        return { ok: false, failure: {
-          ok: false,
-          sessionName,
-          reason: "tmux_unavailable",
-          error: `The tmux server could not be reached (${probe.cause}). Whether session '${sessionName}' exists was not determined. No text was sent.`,
-          sent: false, inputPhase: "not_reached",
-        } };
-      }
-    } catch (err) {
-      return { ok: false, failure: {
-        ok: false,
-        sessionName,
-        reason: "tmux_unavailable",
-        error: `The tmux session probe failed unexpectedly (${err instanceof Error ? err.message : String(err)}). Whether session '${sessionName}' exists was not determined. No text was sent.`,
-        sent: false, inputPhase: "not_reached",
-      } };
-    }
+    const presence = await this.probeIdleSession(sessionName);
+    if (presence) return { ok: false, failure: presence };
     const deadlineAt = this.monotonicNow() + timeoutMs;
     const preWait = await this.waitForIdle({
       sessionName,
@@ -4523,17 +4539,9 @@ export class SessionTransport {
     const changedRecipient = (sent = false): SendResult => ({ ok: false, sessionName, sent, ...(opts?.deliverNowOrNotAtAll ? { inputPhase: sent ? "written" as const : "not_reached" as const } : {}), reason: "target_runtime_conflict",
       error: sent ? "Recipient binding changed after paste; Enter was not sent." : "Recipient binding changed; no text was sent." });
     const checkClaudeTarget = async (): Promise<SendResult | null> => {
-      if (runtime !== "claude-code") return null;
-      if (bindingChanged()) return changedRecipient();
-      const observation = await this.claudeDeliveryObservation(sessionName, sessionMeta.pane, sessionMeta.resumeToken, sessionMeta.rotation);
-      if (bindingChanged()) return changedRecipient();
-      if (observation.state === "idle_shell" || observation.state === "conflict") {
-        return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: observation.state === "idle_shell" ? "target_runtime_not_running" : "target_runtime_conflict",
-          error: `Refused: ${observation.detail}. No text was sent.${observation.detail === STALE_BOUND_PANE
-            ? ` If the seat was resumed by hand in its session, run: rig reconcile-session ${sessionName}` : ""}` };
-      }
-      if (observation.state === "unknown") runtimeAdvisory = `runtime: ${observation.detail}; delivery proceeds without verified native identity.`;
-      return null;
+      const checked = await this.checkClaudeIdleTarget(sessionName, sessionMeta, changedRecipient);
+      if (checked.advisory) runtimeAdvisory = checked.advisory;
+      return checked.refusal ?? null;
     };
     // #331: with mouse on, scrolling a seat pane puts it in tmux copy mode. A paste still reaches
     // the input there, but copy mode swallows the Enter, so the send would report ok while the
@@ -5635,7 +5643,7 @@ export class SessionTransport {
     if (ownLeftoverSubmitted) sendAdvisory = ["OpenRig first submitted its own earlier message, which was still in the seat's input box; this one went after it.", sendAdvisory].filter(Boolean).join(" ");
     const reported = submission?.state === "reported";
     const submissionResult: Partial<SendResult> = {
-      ...(submission?.state === "reported" ? { submission: "reported" as const } : submission?.state === "unconfirmed" ? { submission: "unconfirmed" as const } : {}),
+      ...(submission?.state === "reported" ? { submission: "reported" as const } : submission?.state === "unconfirmed" ? { submission: "unconfirmed" as const, submissionStaged: submission.staged } : {}),
       ...(ownLeftoverSubmitted ? { ownPasteSubmitted: true as const } : {}),
     };
 
@@ -5959,6 +5967,90 @@ export class SessionTransport {
     const unrecordedVersion = otherClientVersions(frame ?? "", "claude-code").map((version) => version.replace(/[.+-]+$/, ""))
       .filter((version) => !RECORDED_CLIENT_VERSIONS["claude-code"].test(version)).at(-1);
     return { empty: false, detail: `the input box doesn't read empty (${reading})`, ...(unrecordedVersion ? { unrecordedVersion } : {}) };
+  }
+
+  private idleInboundRefusal(sessionName: string, attachmentType: string | null): SendResult | null {
+    if (seatInboundTransport(resolveSeatKind(attachmentType)) !== "none") return null;
+    return { ok: false, sessionName, reason: "transport_unavailable",
+      error: `Session '${sessionName}' is attached as an external CLI node. Inbound tmux transport is unavailable for this target.`,
+      sent: false, inputPhase: "not_reached" };
+  }
+
+  /** The same presence check used before a managed send's idle wait. It never changes pane/input state. */
+  private async probeIdleSession(sessionName: string): Promise<SendResult | null> {
+    try {
+      const target = this.absenceProbeTarget(sessionName);
+      const observedAt = this.now().toISOString();
+      const probe = await this.tmuxAdapter.probeSession(sessionName);
+      if (probe.state === "absent") {
+        this.recordSessionMissingVerdict(target, observedAt);
+        return {
+          ok: false,
+          sessionName,
+          reason: "session_missing",
+          error: `Session '${sessionName}' not found: tmux reports no session with this name. No text was sent. Check available sessions with: rig ps --nodes`,
+          sent: false, inputPhase: "not_reached",
+        };
+      }
+      if (probe.state === "transport_unavailable") {
+        return {
+          ok: false,
+          sessionName,
+          reason: "tmux_unavailable",
+          error: `The tmux server could not be reached (${probe.cause}). Whether session '${sessionName}' exists was not determined. No text was sent.`,
+          sent: false, inputPhase: "not_reached",
+        };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        sessionName,
+        reason: "tmux_unavailable",
+        error: `The tmux session probe failed unexpectedly (${err instanceof Error ? err.message : String(err)}). Whether session '${sessionName}' exists was not determined. No text was sent.`,
+        sent: false, inputPhase: "not_reached",
+      };
+    }
+    return null;
+  }
+
+  private async checkClaudeIdleTarget(sessionName: string, meta: ReturnType<SessionTransport["getSessionMeta"]>,
+    changed: () => SendResult): Promise<{ refusal?: SendResult; advisory?: string }> {
+    if (meta.runtime !== "claude-code") return {};
+    const bindingChanged = () => JSON.stringify(this.getSessionMeta(sessionName)) !== JSON.stringify(meta);
+    if (bindingChanged()) return { refusal: changed() };
+    const observation = await this.claudeDeliveryObservation(sessionName, meta.pane, meta.resumeToken, meta.rotation);
+    if (bindingChanged()) return { refusal: changed() };
+    if (observation.state === "idle_shell" || observation.state === "conflict") {
+      return { refusal: { ok: false, sessionName, sent: false, inputPhase: "not_reached",
+        reason: observation.state === "idle_shell" ? "target_runtime_not_running" : "target_runtime_conflict",
+        error: `Refused: ${observation.detail}. No text was sent.${observation.detail === STALE_BOUND_PANE
+          ? ` If the seat was resumed by hand in its session, run: rig reconcile-session ${sessionName}` : ""}` } };
+    }
+    return observation.state === "unknown"
+      ? { advisory: `runtime: ${observation.detail}; delivery proceeds without verified native identity.` } : {};
+  }
+
+  /** Read-only managed restore completion: native presence/runtime checks and the audit's idle wait.
+   *  No composer mutation, input lease, paste, Enter, or delivery evidence. ok means readiness, not uptake. */
+  async waitForRestoreReadiness(sessionName: string,
+    opts: Pick<SendOpts, "allowDraftWhileIdle" | "allowUnknownWhileIdle" | "readinessFromPaneOnly"> & { waitForIdleMs: number }): Promise<SendResult> {
+    sessionName = physicalSessionName(this.db, sessionName);
+    const meta = this.getSessionMeta(sessionName);
+    const inbound = this.idleInboundRefusal(sessionName, meta.attachmentType);
+    if (inbound) return inbound;
+    if (!Number.isFinite(opts.waitForIdleMs) || opts.waitForIdleMs <= 0) return { ok: false, sessionName,
+      reason: "invalid_wait_for_idle", error: "waitForIdleMs must be a positive number. No text was sent.", sent: false, inputPhase: "not_reached" };
+    const presence = await this.probeIdleSession(sessionName);
+    if (presence) return presence;
+    const ready = await this.waitForIdle({ sessionName, runtime: meta.runtime, attachmentType: meta.attachmentType,
+      timeoutMs: opts.waitForIdleMs, binding: { sessionName, nodeId: meta.nodeId, occupant: meta.occupant, pane: meta.pane },
+      readinessFromPaneOnly: opts.readinessFromPaneOnly === true, allowDraft: opts.allowDraftWhileIdle === true,
+      allowUnknown: opts.allowUnknownWhileIdle === true });
+    if (!ready.ok) return { ...ready, sessionName, sent: false, inputPhase: "not_reached" };
+    const checked = await this.checkClaudeIdleTarget(sessionName, meta, () => ({ ok: false, sessionName, sent: false,
+      inputPhase: "not_reached", reason: "target_runtime_conflict", error: "Recipient binding changed; no text was sent." }));
+    if (checked.refusal) return { ...checked.refusal, activity: ready.activity, waitedMs: ready.waitedMs, attempts: ready.attempts };
+    return { ...ready, sessionName, sent: false, inputPhase: "not_reached", ...(checked.advisory ? { warning: checked.advisory } : {}) };
   }
 
   /** Wait on the existing classifier without occupying the input/lifecycle lease. With `singleObservation`, one

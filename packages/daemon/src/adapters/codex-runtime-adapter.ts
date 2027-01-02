@@ -876,9 +876,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * pane or processes can't be read is `unknown`, never not running; an unbound seat, or a session tmux says is gone, isn't
    * running.
    */
-  private async codexSeatsRunningIn(codexHome: string, exceptNodeId: string | undefined): Promise<{ running: string[]; unknown: string[]; unlisted?: true }> {
+  private async codexSeatsRunningIn(codexHome: string, exceptNodeId: string | undefined): Promise<{ running: string[]; unknown: string[]; homeUnreadable?: string[]; unlisted?: true }> {
     const running: string[] = [];
     const unknown: string[] = [];
+    const homeUnreadable: string[] = [];
     if (!this.listCodexSeats) return { running, unknown };
     let seats: CodexSeatRecord[];
     try { seats = await this.listCodexSeats(); }
@@ -900,9 +901,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     for (const seat of live) {
       const values = seat.pids.map(pid => homes.get(pid));
       if (values.some(home => home && nodePath.isAbsolute(home) && realPathOf(home) === target)) running.push(seat.session);
-      else if (values.some(home => !home || !nodePath.isAbsolute(home))) unknown.push(`${seat.session} (Codex home unreadable)`);
+      else if (values.some(home => !home || !nodePath.isAbsolute(home))) {
+        unknown.push(`${seat.session} (Codex home unreadable)`);
+        homeUnreadable.push(seat.session);
+      }
     }
-    return { running, unknown };
+    return { running, unknown, homeUnreadable };
   }
 
   /** Whether a tmux session's pane runs a Codex process: the pane's own process or one below it. */
@@ -1459,6 +1463,21 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    */
   removeCodexActivityHooks(home?: string): void {
     this.removeCodexActivityHooksFromSource(home, "both");
+    // A hook left running OpenRig's relay keeps the hooks on: say so, rather than let "off" look done.
+    const configPath = this.resolveCodexConfigPath(home);
+    const current = this.activityRelayPath ? `node "${this.activityRelayPath}"` : undefined;
+    const readers: Array<[string, (text: string) => { hooks?: unknown }]> = [
+      [configPath, (text) => parseToml(text) as { hooks?: unknown }],
+      [nodePath.join(nodePath.dirname(configPath), "hooks.json"), parseCodexHooksJson],
+    ];
+    for (const [file, read] of readers) {
+      let events: string[];
+      try { events = this.fs.exists(file) ? eventsRunningOpenRigRelay(read(this.fs.readFile(file)).hooks, current) : []; }
+      catch { continue; } // A file that can't be read was already reported by the removal.
+      if (events.length > 0) {
+        console.error(`[openrig] codex activity hooks are off, but ${file} still has hooks that run OpenRig's activity relay (${events.join(", ")}): OpenRig left them because they're outside its marked block or also run another command; delete those relay commands from that file to turn them off`);
+      }
+    }
   }
 
   private removeCodexActivityHooksFromSource(home: string | undefined, source: "inline" | "json" | "both", onWrite?: (file: string, content: string | undefined) => void): void {
@@ -2932,7 +2951,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const cwd = binding.cwd;
     const targetPath = nodePath.join(cwd, "AGENTS.md");
     const queued = binding.guidanceLaunchInstructions && binding.tmuxSession ? this.launchInstructions.get(binding.tmuxSession) : undefined;
-    if (!queued || blockId === SEAT_SKILLS_BOOTSTRAP_BLOCK_ID || isPerSeatRoleGuidance(blockId, sourcePath)) {
+    if (!queued || !codexGuidanceMayUseDeveloperInstructions(blockId, sourcePath)) {
       // A seat folder this machine doesn't have isn't recreated to hold it (insideMissingFolder). Guidance queued for the
       // launch below still goes with it.
       if (insideMissingFolder(targetPath, cwd, this.folderPresent)) {
@@ -3805,6 +3824,11 @@ export function codexAcceptsDeveloperInstructions(version: string): boolean {
   return parseInt(match[1]!, 10) > 0 || parseInt(match[2]!, 10) >= 164;
 }
 
+/** The skills pointer keeps its file placement; per-seat roles never join launch guidance. */
+export function codexGuidanceMayUseDeveloperInstructions(blockId: string, sourcePath?: string): boolean {
+  return blockId !== SEAT_SKILLS_BOOTSTRAP_BLOCK_ID && !isPerSeatRoleGuidance(blockId, sourcePath);
+}
+
 /** Codex 0.178.0 or later restores each thread's saved workspace roots on resume and refuses `--add-dir` (#5016). */
 export { codexResumeKeepsSavedRoots };
 
@@ -3954,6 +3978,7 @@ function upsertCodexActivityHooks(content: string, relayPath: string): string {
   let next = upsertCodexFeaturesHooksEnabled(content);
   // Keep unmarked groups at their existing positions; a partial set still needs its other events.
   next = retargetOpenRigRelayGroups(next, command, current) ?? next;
+  next = repairActivityHookMarkers(next, current);
   const pattern = new RegExp(
     `${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_BEGIN)}([\\s\\S]*?)${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_END)}\\n?`,
     "m"
@@ -3991,6 +4016,75 @@ function keptInActivityBlock(inner: string, current?: string): string {
   const lines = inner.split("\n");
   return tomlSections(inner, current).filter((section) => !section.openRig)
     .map(({ start, end }) => lines.slice(start, end).join("\n")).join("\n").trim();
+}
+
+/** OpenRig's activity-hook marker pair in `content` (the first document-level BEGIN and the first END after it), by
+ *  the same rule as the config-fragment markers. OpenRig writes no other comment among its hooks, so `isOtherComment`
+ *  (a document-level comment that isn't one of these markers) is a line of the person's or of Codex's. */
+function activityHookMarkers(content: string) {
+  const markers = managedMarkerPair(content, OPENRIG_ACTIVITY_HOOKS_BEGIN, OPENRIG_ACTIVITY_HOOKS_END);
+  const isOtherComment = (at: number) => markers.topLevel[at] === true && !markers.isMarker(at) && /^\s*#/.test(markers.lines[at]!);
+  return { ...markers, isOtherComment };
+}
+
+/**
+ * When Codex rewrites all of `[hooks.state]` (a person turning a hook off or on in /hooks does), the tables lose their
+ * file position and are printed after the last table before them, which can be above OpenRig's block. The END comment
+ * is the comment just above OpenRig's first trust table, so it goes up with them: END then sits above BEGIN, or is
+ * gone. Put END back after OpenRig's groups that follow BEGIN, and drop any other marker line, so the block reads as one
+ * again and stays where it is; a comment after the last of them, at the end of the file, stays after END. Left as it is
+ * when the pair is in order, or no OpenRig group follows BEGIN, or those groups hold two for one event (the block holds
+ * one per event, so the next upsert would drop one and move a person's later group away from the choices Codex keeps by
+ * position), or another comment sits among them (the upsert writes the block again from OpenRig's groups alone, so it
+ * would go). Removal still finds them all by their relay.
+ */
+function repairActivityHookMarkers(content: string, current?: string): string {
+  const { lines, topLevel, isMarker, isOtherComment, begin, close } = activityHookMarkers(content);
+  if (begin < 0 || close >= 0) return content;
+  const sections = tomlSections(content, current);
+  const first = sections.findIndex((section) => section.header > begin);
+  if (first < 0 || !sections[first]!.openRig || sections[first]!.start > begin) return content;
+  let last = first;
+  while (last + 1 < sections.length && sections[last + 1]!.openRig) last++;
+  const events = sections.slice(first, last + 1).flatMap(({ path }) => path.length === 2 ? [path[1]] : []);
+  if (new Set(events).size < events.length) return content;
+  const end = sectionTextEnd(lines, topLevel, sections[last]!);
+  if (lines.some((_, at) => at > begin && at < end && isOtherComment(at))) return content;
+  const out = lines.map((line, at) => at === begin || !isMarker(at) ? [line] : []);
+  out.splice(end, 0, [OPENRIG_ACTIVITY_HOOKS_END]);
+  return out.flat().join("\n");
+}
+
+/**
+ * Removal for a block whose END Codex moved away (see repairActivityHookMarkers): OpenRig's groups are found by the
+ * relay they run, wherever they are, and removed with the blank lines and markers just above them; every other marker
+ * line goes too. Everything else stays exactly as it is: a person's group, one that also runs something else, every
+ * other line, and every other comment, even one inside OpenRig's group or after its last group at the end of the file
+ * (the last table runs to the end of the file). Without any marker the text is returned as it is.
+ */
+function stripUnpairedActivityHooks(content: string, current?: string): string {
+  const { lines, topLevel, isMarker, isOtherComment } = activityHookMarkers(content);
+  if (!lines.some((_, at) => isMarker(at))) return content;
+  const drop = new Set<number>();
+  for (const section of tomlSections(content, current)) {
+    if (!section.openRig) continue;
+    const end = sectionTextEnd(lines, topLevel, section);
+    for (let at = section.start; at < end; at++) if (!isOtherComment(at)) drop.add(at);
+  }
+  lines.forEach((_, at) => { if (isMarker(at)) drop.add(at); });
+  return lines.filter((_, at) => !drop.has(at)).join("\n");
+}
+
+/** OpenRig's events that a parsed config.toml's or hooks.json's `hooks` still runs OpenRig's activity relay for. */
+function eventsRunningOpenRigRelay(hooks: unknown, current?: string): string[] {
+  const runs = (command: unknown) => callsOpenRigRelay(command, current);
+  return OPENRIG_ACTIVITY_HOOK_EVENTS.filter((event) => {
+    const groups = (hooks as Record<string, unknown> | null | undefined)?.[event];
+    return Array.isArray(groups) && groups.some((group) => {
+      const { command, hooks: handlers } = (group ?? {}) as { command?: unknown; hooks?: unknown };
+      return runs(command) || (Array.isArray(handlers) && handlers.some((handler) => runs((handler as { command?: unknown } | null)?.command)));
+    });
+  });
 }
 
 /** Point every inline group that runs OpenRig's relay (from any install) at `command` (TOML text), in place; null when
@@ -4050,6 +4144,13 @@ function tomlSections(text: string, current?: string): TomlSection[] {
   return sections;
 }
 
+/** Where `section`'s own lines end: before the document-level comments and blank lines after its last line. Only the
+ *  file's last section can have any, since the ones above a table are that table's. */
+function sectionTextEnd(lines: string[], topLevel: boolean[], { header, end }: TomlSection): number {
+  while (end - 1 > header && topLevel[end - 1] && /^\s*(?:#.*)?$/.test(lines[end - 1]!)) end--;
+  return end;
+}
+
 // New trust is written under one key per hook: the file's resolved path, or its plain path when it isn't on the real
 // filesystem. Codex versions may spell a linked file or folder differently; such a hook can need review again.
 function codexHookTrustSource(file: string): string {
@@ -4097,10 +4198,18 @@ function openRigActivityGroup(command: string): { hooks: Array<Record<string, un
 /** Where OpenRig's activity relay ships, in this install or an earlier one (the absolute path moves on upgrade). */
 const OPENRIG_ACTIVITY_RELAY_SUFFIX = "/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs";
 
-/** A hook command that runs OpenRig's own shipped activity relay, not a person's script that shares its name. */
+/** A hook command that runs OpenRig's own shipped activity relay and nothing else: not a person's script that shares its
+ *  name, nor one command string that also runs something of theirs. */
 function isOpenRigRelayCommand(command: unknown): boolean {
-  const relay = typeof command === "string" ? /^node "(.*)"$/.exec(command)?.[1] : undefined;
+  const relay = typeof command === "string" ? /^node "([^"]*)"$/.exec(command)?.[1] : undefined;
   return relay !== undefined && relay.replaceAll("\\", "/").endsWith(OPENRIG_ACTIVITY_RELAY_SUFFIX);
+}
+
+/** A hook command that runs OpenRig's relay anywhere in it, alone or with other commands: what the hooks-off warning looks
+ *  for. Removal takes only a command that runs nothing else (isOpenRigRelayCommand). */
+function callsOpenRigRelay(command: unknown, current?: string): boolean {
+  return typeof command === "string" && ((current !== undefined && command.includes(current))
+    || [...command.matchAll(/node "[^"]*"/g)].some(([call]) => isOpenRigRelayCommand(call)));
 }
 
 /** OpenRig's own group, exactly as it authors it: no matcher, and one handler with only our fields, our status and
@@ -4372,15 +4481,16 @@ function rekeyCodexHookStateText(content: string, prefix: string, newIndexOf: (i
 /**
  * OPR.0.4.1.10 B3 — remove the OpenRig-managed activity-hooks sentinel block (durable disable).
  * Strips ONLY the BEGIN..END block (plus the leading blank-line separator it was appended with);
- * leaves all other content — user-owned hooks, [features], project trust — untouched. Returns the
- * input unchanged when the block is absent.
+ * leaves all other content — user-owned hooks, [features], project trust — untouched. When Codex has
+ * moved END away, OpenRig's groups are found by their relay instead (stripUnpairedActivityHooks).
+ * Returns the input unchanged when there's no marker.
  */
 function stripCodexActivityHooks(content: string, current?: string): string {
   const pattern = new RegExp(
     `\\n*${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_BEGIN)}([\\s\\S]*?)${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_END)}[ \\t]*\\n?`,
     "m"
   );
-  if (!pattern.test(content)) return content;
+  if (!pattern.test(content)) return stripUnpairedActivityHooks(content, current);
   // Tables Codex printed inside the block (its rewritten `[hooks.state]`) aren't ours to remove.
   return content.replace(pattern, (_span, inner: string) => {
     const kept = keptInActivityBlock(inner, current);
@@ -4600,20 +4710,24 @@ function dropCollidingFragmentTables(
   };
 }
 
-/** `content`'s lines and this fragment's marker pair: the first document-level BEGIN and the first END after it. */
+/** `content`'s lines and this fragment's marker pair. */
 function fragmentMarkerPair(content: string, id: string) {
-  const start = `# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`;
-  const end = `# END OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`;
+  return managedMarkerPair(content, `# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`, `# END OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`);
+}
+
+/** `content`'s lines and one managed block's marker pair: the first document-level `start` and the first `end` after
+ *  it. Any other marker line is a stray, such as one Codex moved with the table it sat above. */
+function managedMarkerPair(content: string, start: string, end: string) {
   const lines = content.split("\n");
   const topLevel = lineStartsAtDocumentLevel(content);
   const isMarker = (at: number) => topLevel[at] === true && (lines[at]!.trim() === start || lines[at]!.trim() === end);
   const begin = lines.findIndex((line, at) => isMarker(at) && line.trim() === start);
   const close = begin < 0 ? -1 : lines.findIndex((line, at) => at > begin && isMarker(at) && line.trim() === end);
-  return { start, end, lines, isMarker, begin, close };
+  return { start, end, lines, topLevel, isMarker, begin, close };
 }
 
 function upsertManagedCodexConfigFragment(content: string, id: string, fragment: string): string {
-  const { start, end, lines, isMarker, begin, close } = fragmentMarkerPair(content, id);
+  const { start, end, lines, topLevel, isMarker, begin, close } = fragmentMarkerPair(content, id);
   const inBlock = (at: number) => close >= 0 && at > begin && at < close;
 
   // Codex 0.164.0 prints every table it rewrites (all of `[mcp_servers]` on `codex mcp add`) after the others, and the
@@ -4624,8 +4738,7 @@ function upsertManagedCodexConfigFragment(content: string, id: string, fragment:
   for (const section of tomlSections(content)) {
     const value = ours.get(JSON.stringify(section.path));
     if (inBlock(section.header) || value === undefined) continue;
-    let stop = section.end;
-    while (stop - 1 > section.header && /^\s*(?:#.*)?$/.test(lines[stop - 1]!)) stop--;
+    const stop = sectionTextEnd(lines, topLevel, section);
     if (!isDeepStrictEqual(tomlTableValue(lines.slice(section.header, stop).join("\n"), section.path), value)) continue;
     for (let at = section.start; at < stop; at++) if (at >= section.header || !/\S/.test(lines[at]!)) drop.add(at);
   }
@@ -4901,13 +5014,19 @@ export function codexCorePluginNotice(result: CodexCorePluginResult, configPath:
   return result.reason;
 }
 
-function corePluginWait(input: { home: string; version: string; installed: string[] | null; running: string[]; unknown: string[]; unlisted?: true }): string {
+function corePluginWait(input: { home: string; version: string; installed: string[] | null; running: string[]; unknown: string[]; homeUnreadable?: string[]; unlisted?: true }): string {
   const installed = input.installed?.length ? `${CODEX_CORE_PLUGIN} ${input.installed.join(", ")}` : `the ${CODEX_CORE_PLUGIN} version installed there`;
   const parts = [`${CODEX_CORE_PLUGIN} ${input.version} waits to install in ${input.home}: replacing ${installed} under a running Codex turns off its hooks (refocus and compaction context) until that Codex restarts.`];
   if (input.running.length > 0) parts.push(`Codex seats running there: ${input.running.join(", ")}.`);
   if (input.unknown.length > 0) {
     const one = input.unknown.length === 1;
     parts.push(`Couldn't tell whether ${input.unknown.join(", ")} ${one ? "is" : "are"} running there, so ${one ? "it counts" : "they count"} as running.`);
+  }
+  // #5254: such a seat holds every home on the machine, so stopping only the seats of this home doesn't clear the wait.
+  if (input.homeUnreadable?.length) {
+    const one = input.homeUnreadable.length === 1;
+    parts.push(`${input.homeUnreadable.join(", ")} may run in another Codex home and still ${one ? "holds" : "hold"} this install until OpenRig can read ${one ? "its" : "each one's"} home or that Codex exits.`
+      + ` rig seat restart <seat> --keep-conversation --reason "<why>" reads the home the same way, so it refuses and stops nothing until that home can be read.`);
   }
   if (input.unlisted) parts.push("OpenRig's records of its Codex seats couldn't be read, so a seat may be running there.");
   parts.push(`Until it installs, Codex seats there, new ones included, start with ${installed}.`

@@ -3006,6 +3006,31 @@ describe("SessionTransport", () => {
       expect(fact.outcome).toEqual({ fact: "accepted", reporter: "openrig-observed", route: "typed" });
     });
 
+    // A kept message retried while its seat can't take it (a failed wake waits about a second between passes) was recorded
+    // on every pass: 192 rows in 3 minutes for one message, kept forever with events retention off. One record per message
+    // per state: a pass whose fact matches the last recorded one for that message adds none and names that record.
+    it("a message that keeps not reaching its seat is recorded once per state, not on every retry", async () => {
+      seedCanonicalRig();
+      let present = false;
+      const transport = createTransport(mockTmux({ hasSession: async () => present, capturePaneContent: async () => "hello" }), { eventBus: new EventBus(db) });
+      const named: string[] = [];
+      const send = (id: string) => transport.send("dev-impl@my-rig", "hello", { deliveryId: id, onDeliveryEvidence: (attempt) => { named.push(attempt); } });
+      for (let pass = 0; pass < 5; pass++) expect((await send("msg-1")).ok).toBe(false);
+      const first = evidence().filter((fact) => fact.messageId === "msg-1");
+      expect(first).toHaveLength(1);
+      expect(first[0]).toMatchObject({ written: "none" });
+      // Each pass still names the one record that describes it.
+      expect(named).toEqual(Array(5).fill(first[0].attemptId));
+      // Another message has its own record.
+      await send("msg-2");
+      expect(evidence().filter((fact) => fact.messageId === "msg-2")).toHaveLength(1);
+      // A change of state is recorded: here the seat is back and the message goes in.
+      present = true;
+      expect((await send("msg-1")).ok).toBe(true);
+      const after = evidence().filter((fact) => fact.messageId === "msg-1");
+      expect(after.map((fact) => fact.written)).toEqual(["none", "submitted"]);
+    });
+
     it("records a typed wake to a Codex seat with its own labelled outcome, on the typed route", async () => {
       seedCanonicalRig("codex");
       await createTransport(typing(), { eventBus: new EventBus(db) }).send("dev-impl@my-rig", "hello");

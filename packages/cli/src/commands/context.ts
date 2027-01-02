@@ -36,7 +36,7 @@ import { DaemonClient, formatDaemonHostForUrl } from "../client.js";
 import { enumArg, renderCaughtTransportError, writeStdout } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl, startDaemon, statusGuardMessage } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
-import { resolveWorkPosition, resolveWorkProject, type WorkInstallPlan } from "../lib/work-install.js";
+import { readWorkInstallPiece, resolveWorkPosition, resolveWorkProject, type WorkInstallPlan } from "../lib/work-install.js";
 import { composeWorlds, worldContentLines, type WorldContent, type WorldWork } from "../lib/world-content.js";
 import {
   reconcileSkillLoadout,
@@ -359,13 +359,14 @@ Examples:
       // replacement's when it's replaced), then the project's install.worlds. A world that couldn't be delivered is named.
       const worldContent = opts.deliver ? await deliverWorlds(result, opts.runtime) : undefined;
       if (worldContent?.some((world) => world.error)) process.exitCode = 1;
+      const delivery = opts.deliver ? result.pieces.map(readWorkInstallPiece) : [];
+      const deliveryWarnings = [...result.warnings, ...delivery.flatMap((entry) => entry.warnings)];
       if (opts.json) {
         const output = opts.deliver
           ? {
               ...result,
-              pieces: result.pieces.map((piece) => piece.exists
-                ? { ...piece, content: readFileSync(piece.path, "utf8") }
-                : piece),
+              pieces: delivery.map((entry) => entry.piece),
+              warnings: deliveryWarnings,
               worldContent,
               ...(skillLoadout ? { skillLoadout, skillProjection } : {}),
             }
@@ -374,13 +375,13 @@ Examples:
         return;
       }
       if (opts.deliver) {
-        for (const planned of result.pieces) {
+        for (const { piece: planned } of delivery) {
           if (!planned.exists) {
             console.log(`=== ${planned.address} (absent: ${planned.path}) ===`);
             continue;
           }
           console.log(`=== ${planned.altitude} ${planned.address} ===`);
-          console.log(readFileSync(planned.path, "utf8"));
+          console.log(planned.content);
         }
         for (const line of worldContentLines(worldContent ?? [])) console.log(line);
         printWorkInstallSelectors(result, (opts.topology ?? "").split(",").map((id) => id.trim()).filter(Boolean));
@@ -392,7 +393,7 @@ Examples:
           if (skillProjection.freshLaunchRequired) console.log("skills  fresh seat process required to observe changed ambient skills");
           if (!opts.applySkills) console.log("skills  read-only; add --apply-skills to reconcile");
         }
-        for (const warning of result.warnings) console.error(`Warning: ${warning}`);
+        for (const warning of deliveryWarnings) console.error(`Warning: ${warning}`);
         return;
       }
       const selectedByLabels: Record<string, string> = {

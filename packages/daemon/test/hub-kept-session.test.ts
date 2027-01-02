@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { HubError, keptHubConnect, KEPT_HUB_SESSION_MS, type HubSession } from "../src/domain/network/hub-client.js";
+import { readFileSync } from "node:fs";
+import { carriedMessagesOf, HubError, keptHubConnect, KEPT_HUB_SESSION_MS, type HubSession } from "../src/domain/network/hub-client.js";
 
 // The connector used to open a new MCP session for every pass and every look (initialize, initialized, a stream GET, then its
 // calls). keptHubConnect keeps one per hub address and credential. These fix its rules; the mocked SDK below shows one connect for many calls.
 const fixture = vi.hoisted(() => ({ connects: 0, closes: 0, calls: [] as Array<{ name: string; signal: AbortSignal | undefined }>, fail: null as Error | null,
-  listTools: null as null | ((options?: { signal?: AbortSignal }) => Promise<unknown>) }));
+  listTools: null as null | ((options?: { signal?: AbortSignal }) => Promise<unknown>), result: null as unknown }));
 vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
   Client: class {
     connect = async () => { fixture.connects++; };
@@ -13,11 +14,12 @@ vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
     callTool = async (params: { name: string }, _schema: unknown, options?: { signal?: AbortSignal }) => {
       fixture.calls.push({ name: params.name, signal: options?.signal });
       if (fixture.fail) { const e = fixture.fail; fixture.fail = null; throw e; }
+      if (fixture.result) { const r = fixture.result; fixture.result = null; return r; }
       return { content: [{ type: "text", text: "[]" }] };
     };
   },
 }));
-beforeEach(() => { fixture.connects = 0; fixture.closes = 0; fixture.calls = []; fixture.fail = null; fixture.listTools = null; });
+beforeEach(() => { fixture.connects = 0; fixture.closes = 0; fixture.calls = []; fixture.fail = null; fixture.listTools = null; fixture.result = null; });
 afterEach(() => vi.restoreAllMocks());
 
 /** A fake kept-session opener: counts opens and closes, and lets a test make one call fail. */
@@ -234,4 +236,69 @@ it("a refused connection is a request that never reached the hub", async () => {
   const reset = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) });
   expect(hubFailure(refused)).toMatchObject({ kind: "unavailable", notSent: true });
   expect(hubFailure(reset)).toMatchObject({ kind: "unavailable", notSent: false });
+});
+
+it("a result's carried messages are kept for the connector, once, and the result still reads as the tool's own answer", async () => {
+  const connect = keptHubConnect();
+  const message = { id: "m-1", from: "Dana", text: 'A note on your request "Review": Looks good.', thread: "hub-1", at: "2026-06-01T10:00:00.000Z" };
+  fixture.result = { content: [{ type: "text", text: "[]" }, { type: "text", text: '\nFrom Dana (thread "hub-1"): "A note on your request..."' }],
+    structuredContent: { messages: { items: [message], more: 0 } } };
+  const hub = await connect("https://hub.example/n/a/mcp", "tok");
+  expect(await hub.listOwned("pending", 5)).toEqual([]);
+  expect(hub.carried?.()).toEqual([message]);
+  expect(hub.carried?.()).toEqual([]);
+  await hub.end();
+  const next = await connect("https://hub.example/n/a/mcp", "tok");
+  await next.listOwned("pending", 5);
+  expect(next.carried?.()).toEqual([]);
+  await connect.closeAll();
+});
+
+it("carried messages: both of the hub's shapes, none from an error, and a malformed entry left out", () => {
+  const item = { id: "m-2", from: "Lee", text: "Ping.", at: "2026-06-01T10:00:00.000Z" };
+  expect(carriedMessagesOf({ structuredContent: { ok: true, messages: [item], more: 0 } })).toEqual([{ ...item, thread: null }]);
+  expect(carriedMessagesOf({ structuredContent: { messages: { items: [item, { id: "", text: "x" }, { id: "m-3" }, null], more: 0 } } })).toEqual([{ ...item, thread: null }]);
+  expect(carriedMessagesOf({ isError: true, structuredContent: { messages: { items: [item] } } })).toEqual([]);
+  expect(carriedMessagesOf({ structuredContent: { messages: "none" } })).toEqual([]);
+  expect(carriedMessagesOf({})).toEqual([]);
+});
+
+it("the hub's real show answer: the person's note and every note-only transition beside the item are read", async () => {
+  const connect = keptHubConnect();
+  // The hub's transition id is its row id: a number (network-core.js transitions()).
+  const tr = (transitionId: number, state: string, note: string | null, actorConnection: string | null = "conpersondana") =>
+    ({ transitionId, qitemId: "hub-1", ts: `2026-06-01T10:00:0${transitionId}.000Z`, state, transitionNote: note, actorSession: "person-dana@n-net", actorConnection });
+  const answer = { viewer: { seat: "dev-impl@lab" }, item: { qitemId: "hub-1", sourceSession: "dev-impl@lab", destinationSession: "person-dana@n-net", state: "pending" },
+    personNote: { by: "Dana", at: "2026-06-01T10:00:03.000Z", text: "Second." },
+    transitions: [tr(1, "pending", "Created.", "conseat"), tr(2, "pending", "First."), tr(3, "pending", "Second."), tr(4, "in-progress", "Picked up.", "conseat")] };
+  fixture.result = { content: [{ type: "text", text: JSON.stringify(answer) }] };
+  const hub = await connect("https://hub.example/n/a/mcp", "tok");
+  const shown = await hub.show("hub-1");
+  expect(shown.personNote).toEqual({ by: "Dana", at: "2026-06-01T10:00:03.000Z", text: "Second." });
+  // The first transition is the create, and the last changes state: neither is a note.
+  expect(shown.notes).toEqual([
+    { id: "2", at: "2026-06-01T10:00:02.000Z", by: "person-dana@n-net", byConnection: "conpersondana", text: "First." },
+    { id: "3", at: "2026-06-01T10:00:03.000Z", by: "person-dana@n-net", byConnection: "conpersondana", text: "Second." }]);
+  await connect.closeAll();
+});
+
+// The hub's own answers, captured from the hub in-process (an agent's request, then two notes from the network's owner) and kept to the
+// fields the connector reads: its rig_queue_show result, with the latest note's carried copy, and its rig_team result's seats.
+const REAL = JSON.parse(readFileSync(new URL("./fixtures/hub-show-person-notes.json", import.meta.url), "utf8")) as { shown: unknown; team: unknown };
+
+it("the hub's captured show answer: both person's notes by their numeric transition ids, the latest person's note, and its carried copy", async () => {
+  const connect = keptHubConnect();
+  fixture.result = REAL.shown;
+  const hub = await connect("https://hub.example/n/a/mcp", "tok");
+  const shown = await hub.show("qitem-cap1");
+  expect(shown.personNote).toMatchObject({ by: "Rowan", text: "Second: never mind, main." });
+  expect(shown.notes?.map((n) => [n.id, n.text, n.byConnection])).toEqual([
+    ["5", "First: which branch?", "conrowanaaaaaaaaaaaaaaaaaaaaa"], ["6", "Second: never mind, main.", "conrowanaaaaaaaaaaaaaaaaaaaaa"]]);
+  expect(hub.carried?.().map((m) => [m.from, m.thread, m.text])).toEqual([["Rowan", "qitem-cap1", 'A note on your request "Ship the notes today?": Second: never mind, main.']]);
+  await connect.closeAll();
+});
+
+it("the hub's captured team answer names the network's owner as a person", () => {
+  const sc = (REAL.team as { structuredContent: { seats: Array<{ connection: string; kind: string; label: string }> } }).structuredContent;
+  expect(sc.seats.find((e) => e.connection === "conrowanaaaaaaaaaaaaaaaaaaaaa")).toMatchObject({ kind: "person", label: "Rowan" });
 });

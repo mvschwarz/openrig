@@ -561,7 +561,8 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         type Peer = { session?: string; label?: string | null; unavailable?: string | null; caveat?: string | null };
         // A cross-network contact (an agent invited from another network): the hub relays a request to its address only
         // from the agent it works with.
-        type Outside = { address?: string; name?: string; network?: string; worksWith?: string; state?: string };
+        // reachable: false while its side says the agent can't be reached right now and a request waits for it there (the hub's mark).
+        type Outside = { address?: string; name?: string; network?: string; worksWith?: string; state?: string; reachable?: boolean };
         const team = (d.team ?? {}) as { seats?: Peer[]; hostedMembers?: Peer[]; outside?: Outside[] };
         const peers = [...(team.seats ?? []), ...(team.hostedMembers ?? [])].filter((p) => typeof p.session === "string");
         const outside = (Array.isArray(team.outside) ? team.outside : []).filter((o) => typeof o?.address === "string");
@@ -570,7 +571,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
           const note = p.unavailable || p.caveat;
           return `  ${p.session}${p.label ? `  ${p.label}` : ""}${note ? `  ${note}` : ""}`;
         }), ...(outside.length ? ["Outside this network (the agent each works with sends to it):", ...outside.map((o) =>
-          `  ${o.address}  ${[o.name, o.network ? `from ${o.network}` : "", o.worksWith ? `works with ${o.worksWith}` : ""].filter(Boolean).join(" · ")}`
+          `  ${o.address}  ${[o.name, o.reachable === false ? "can't be reached right now" : "", o.network ? `from ${o.network}` : "", o.worksWith ? `works with ${o.worksWith}` : ""].filter(Boolean).join(" · ")}`
           // The hub's own states: "unavailable" for now (its work stays queued); any other state shows as the hub names it.
           + (!o.state || o.state === "active" ? "" : o.state === "unavailable" ? "  temporarily unavailable; requests wait" : `  ${o.state}`))] : [])].join("\n");
       });

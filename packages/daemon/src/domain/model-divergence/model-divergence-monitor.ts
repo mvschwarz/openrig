@@ -23,7 +23,7 @@
 
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import { CANONICAL_MODEL_PINS, isUnmappedClaudeSelector } from "../spec-validation-advisory.js";
+import { CANONICAL_MODEL_PINS, CLAUDE_ALIAS_MEASURED_ON, isUnmappedClaudeSelector } from "../spec-validation-advisory.js";
 
 export interface PinnedSeat {
   nodeId: string;
@@ -62,8 +62,9 @@ export interface ModelDivergenceProclamation {
  *  (the current-generation join reads the live process table). */
 export type EffectiveModelRead =
   /** `pinReadings`: the pin's readings the record may match (default: the pin itself). The Pi
-   *  reader supplies Pi's own (`piSeatPinReadings`). */
-  | { ok: true; model: string; pinReadings?: string[] }
+   *  reader supplies Pi's own (`piSeatPinReadings`).
+   *  `clientVersion`: the Claude Code version that wrote the record, when it's known. */
+  | { ok: true; model: string; pinReadings?: string[]; clientVersion?: string }
   | { ok: false; reason: string };
 
 export interface ModelDivergenceMonitorDeps {
@@ -210,6 +211,10 @@ export class ModelDivergenceMonitor {
       this.markPending(key, seat, "pin has no fixed model id", `answered ${read.model} but has nothing to compare it with`);
       return;
     }
+    if (seat.runtime === "claude-code" && pins.some((pin) => aliasPredatesMeasurement(pin, read.model, read.clientVersion))) {
+      this.markPending(key, seat, `what this alias means on Claude Code ${read.clientVersion} isn't known`, `answered ${read.model} but has nothing to compare it with`);
+      return;
+    }
     this.pendingPolls.delete(key);
     this.pendingReasons.delete(key);
     if (pins.some((pin) => modelsMatch(pin, read.model, seat.runtime))) {
@@ -351,6 +356,27 @@ const BEDROCK_PROFILE = /^(?:(?:global|us|eu|apac|jp|au|us-gov)\.)?anthropic\./;
 export function canonicalModelPin(pinned: string): string {
   const pin = pinned.trim().toLowerCase();
   return (CANONICAL_MODEL_PINS[pin] ?? pin).toLowerCase();
+}
+
+/** Whether a Claude seat's answer leaves its alias pin unjudged (#5274): another model of the alias's own family, from a
+ *  Claude Code older than the one the table's id was measured on. That version may resolve the alias to an earlier id,
+ *  so the table's id isn't what to expect. Any other family, a full model id, an unknown version and the measured
+ *  version or a newer one are compared as usual. */
+export function aliasPredatesMeasurement(pinned: string, effective: string, clientVersion?: string | null): boolean {
+  const alias = pinned.trim().replace(/\[1m\]$/i, "").toLowerCase();
+  const measuredOn = CLAUDE_ALIAS_MEASURED_ON[alias];
+  if (!measuredOn || !clientVersion || modelsMatch(pinned, effective, "claude-code")) return false;
+  const family = (model: string) => /^claude-([a-z]+)-/.exec(model.trim().toLowerCase().replace(BEDROCK_PROFILE, ""))?.[1];
+  return family(effective) === family(canonicalModelPin(alias)) && isOlderVersion(clientVersion, measuredOn);
+}
+
+/** Both are plain x.y.z releases; anything else isn't called older. */
+function isOlderVersion(version: string, than: string): boolean {
+  const release = /^\d+\.\d+\.\d+$/;
+  if (!release.test(version) || !release.test(than)) return false;
+  const a = version.split(".").map(Number), b = than.split(".").map(Number);
+  const at = a.findIndex((part, i) => part !== b[i]);
+  return at !== -1 && a[at]! < b[at]!;
 }
 // (The self-expiring CLAUDE_ALIAS_MIGRATION_BRIDGE and its SPEC_VALIDATION_CAPABILITIES sentinel
 // gate completed their arc and are DELETED per the bridge's own deletion contract: the 5.3

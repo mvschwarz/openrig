@@ -23,8 +23,13 @@ it("keeps complete short and long human briefs durable while bounding summaries 
     resolveSender: () => ({ admitted: true, source: "human-fixture@external" }),
   });
   try {
-    for (const [index, text] of ["Short complete brief.", "x".repeat(1799) + "🧪\nKeep this final condition."].entries()) {
-      const event = { type: "message", user: "U-FIXTURE", channel: "C-FIXTURE", text, ts: `1000.${index}` };
+    const long = "x".repeat(1799) + "🧪\nKeep this final condition.";
+    const briefs = [
+      ["A &amp; B &lt; C &gt; D, literal &amp;lt; &amp;amp;.", "A & B < C > D, literal &lt; &amp;."],
+      [long, long],
+    ] as const;
+    for (const [index, [wire, text]] of briefs.entries()) {
+      const event = { type: "message", user: "U-FIXTURE", channel: "C-FIXTURE", text: wire, ts: `1000.${index}` };
       const result = await router.route(event);
       expect(result.disposition).toBe("accepted");
       const row = repo.getById(result.qitemId!)!;

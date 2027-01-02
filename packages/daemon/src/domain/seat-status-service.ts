@@ -1,5 +1,6 @@
 import { claudeDenyInsteadOfPromptingStatus, type ClaudeDenyInsteadOfPromptingStatus } from "./claude-permission-rules.js";
 import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-mode.js";
+import { claudeDeniedMcpServersStatus, type ClaudeDeniedMcpServersStatus } from "./claude-denied-mcp-servers.js";
 import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
 import path from "node:path";
@@ -125,6 +126,7 @@ export interface SeatStatus {
     /** A Claude seat's autoMode block, saved against the last launch's; absent when neither has one. */
     claudeAutoMode?: ClaudeAutoModeStatus;
     claudeDenyInsteadOfPrompting?: ClaudeDenyInsteadOfPromptingStatus;
+    claudeDeniedMcpServers?: ClaudeDeniedMcpServersStatus;
   };
 }
 
@@ -447,8 +449,10 @@ export class SeatStatusService {
     const autoModeStatus = (account?: PermissionAccount) => {
       const status = runtime === "claude-code" ? claudeAutoModeStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeAutoMode,
         account ? /--permission-mode auto\b/.test(account.nativeArgument ?? "") : undefined) : undefined;
+      const denied = runtime === "claude-code" ? claudeDeniedMcpServersStatus(this.rigRepo.db, nodeId,
+        lastLaunchArguments?.claudeDeniedMcpServers, lastLaunchArguments?.claudeDeniedMcpNotApplied) : undefined;
       const prompts = runtime === "claude-code" ? claudeDenyInsteadOfPromptingStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeDenyInsteadOfPrompting) : undefined;
-      return { ...(status ? { claudeAutoMode: status } : {}), ...(prompts ? { claudeDenyInsteadOfPrompting: prompts } : {}) };
+      return { ...(status ? { claudeAutoMode: status } : {}), ...(prompts ? { claudeDenyInsteadOfPrompting: prompts } : {}), ...(denied ? { claudeDeniedMcpServers: denied } : {}) };
     };
     // Each fact is read on its own, so one that can't be read doesn't hide the others.
     const store = new NativePermissionStore(this.rigRepo.db);

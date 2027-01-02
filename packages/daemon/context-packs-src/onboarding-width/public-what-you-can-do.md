@@ -240,10 +240,13 @@ unseen — which makes messages the one delivery channel that never gets skipped
   of being added to it. When Enter still doesn't submit it, on a Claude Code or Codex seat, the next
   send isn't typed onto it: it returns `target_needs_input` with `sent: false`. Look with
   `rig capture <seat>` and press Enter in that pane before sending again.
-  **Each send records one `transport.delivery_evidence` event**, best effort: what was admitted, what
+  **A send's `transport.delivery_evidence` record** says, best effort, what was admitted, what
   reached the input, what the screen check showed, and for which occupant. Read it as what was known
   about the delivery, not proof the agent read it; where the input landed can read unknown, and a
-  missing record doesn't show there was no send.
+  missing record doesn't show there was no send. For a message whose last undelivered result is still
+  remembered, an unchanged retry reuses that delivery-evidence record. Changed results and sends that
+  reach the input are recorded as before. The daemon remembers at most 5,000 messages; a restart or
+  removal from this memory makes the next retry write a new record.
   Since 0.7.16 a direct send that finds no receiver keeps the message in your outbox: the CLI
   prints "Recorded, not delivered" and `rig walk` stops there. It reached no seat's terminal (the
   Destination status line says why: no such seat or rig, an archived rig, a hosted member, or a
@@ -1540,6 +1543,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   of an ordinary nodes read (`nodes.inventory.build`, `nodes.inventory.activity_sync`,
   `nodes.inventory.terminal_work`). These nodes records are written after a slow call completes; a
   missing record doesn't rule out unfinished work or work outside those steps.
+  The log rotates past 1 MiB and keeps 3 rotated files by default; to keep more history, set
+  `rig config set daemon.slow_operations_max_bytes <bytes>` and `rig config set daemon.slow_operations_backups <1-1000>`
+  and restart the daemon. Disk use is about (backups + 1) x max_bytes, and how long that covers depends on traffic.
   Starting the daemon with `OPENRIG_MUTATION_TRACE=1` in its environment (off by default; no
   `rig config` key) also records state-changing requests to its main port there: the method,
   path, the status it prepared and the session header the caller sent, not proof anything changed.
@@ -1870,7 +1876,10 @@ version, from checking the environment to a useful report to the OpenRig team.
   settings, added to user and managed settings; `--clear-auto-mode` clears it, and `claude_auto_mode` on
   the member declares it. Without `"$defaults"`, a list may replace Claude's built-in entries for that
   section, unless another scope (user or managed settings) keeps `"$defaults"` there; OpenRig warns
-  but doesn't add it, and `claude auto-mode config` shows the effective lists. `--codex-permissions <file>` gives one Codex seat its own
+  but doesn't add it, and `claude auto-mode config` shows the effective lists. `--denied-mcp-servers <names...>` lists MCP
+  server names for one Claude seat, such as `"claude.ai Slack"`, and OpenRig passes these names to
+  Claude Code as `deniedMcpServers`; `--clear-denied-mcp-servers` clears the list, and
+  `claude_denied_mcp_servers` on the member declares it. `--codex-permissions <file>` gives one Codex seat its own
   sandbox and approval settings (`sandbox`, `approval`, and for `workspace-write` also
   `network_access`, `writable_roots`, `exclude_tmpdir_env_var` and `exclude_slash_tmp`), passed as
   flags on every managed launch, resume, restore and handover; `codex_permissions` on the member

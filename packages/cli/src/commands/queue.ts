@@ -446,7 +446,8 @@ async function withClient<T>(
   if (status.state === "unverified" && status.siblingHint) {
     console.error(`note: OPENRIG_HOME may be wrong — resolved ${status.siblingHint.resolvedHome}, live sibling ${status.siblingHint.siblingHome}`);
   }
-  const baseUrl = status.state === "running" && status.port !== undefined
+  // Another home's daemon at this home's address is used too, through getDaemonUrl, which says whose it is.
+  const baseUrl = (status.state === "running" || status.otherHome) && status.port !== undefined
     ? getDaemonUrl(status)
     : new DaemonClient().baseUrl;
   const client = deps.clientFactory(baseUrl);

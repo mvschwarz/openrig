@@ -31,7 +31,7 @@ import { seatGuidanceFile } from "./restore-guidance.js";
 import { resolveSeatSkillRouter, scanSeatSkills, seatSkillPaths, seatSkillPathsForNode } from "./seat-skill-storage.js";
 import { findManagedBlocks } from "./managed-blocks.js";
 import { decideManagedBlock, managedBlockRecords } from "./managed-block-records.js";
-import { codexAcceptsDeveloperInstructions } from "../adapters/codex-runtime-adapter.js";
+import { codexAcceptsDeveloperInstructions, codexGuidanceMayUseDeveloperInstructions } from "../adapters/codex-runtime-adapter.js";
 import { seatRuntimeHome } from "./seat-runtime-home.js";
 import { isPathInsideRoot } from "./cwd-resolution.js";
 
@@ -374,14 +374,19 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
   // 2. The seat's own guidance file: OpenRig's blocks, each named by its source, and the text written around them.
   const byBlockId = new Map(files.map((f) => [f.path, f]));
   const guidance = input.guidanceFile ? read(input.guidanceFile) : null;
+  const blocks = guidance === null ? [] : managedBlocksIn(guidance);
+  const blocksInFile = new Set(blocks.map((block) => block.id));
   const delivered = new Set<string>();
   let missingGuidance: SeatContext["missingGuidance"];
   const meantForGuidance = () => files.filter((f) => (f.deliveryHint === "auto" ? resolveConcreteHint(f.path, read(f.absolutePath) ?? "", f.orientation) : f.deliveryHint) === "guidance_merge");
   // A Codex 0.164+ start may give OpenRig's blocks with its launch (developer instructions), writing no AGENTS.md (#875), and no
-  // record says which this start did. With no blocks in AGENTS.md, that's unknown: its blocks are shown from their sources.
-  const launchCarried = !!input.guidanceMayBeLaunchInstructions && (guidance === null || managedBlocksIn(guidance).length === 0) && meantForGuidance().length > 0;
+  // record says which this start did. Missing launch-capable blocks are unknown, even when other blocks are in AGENTS.md.
+  const launchFiles = input.guidanceMayBeLaunchInstructions
+    ? meantForGuidance().filter((file) => !blocksInFile.has(file.path) && codexGuidanceMayUseDeveloperInstructions(file.path, file.absolutePath))
+    : [];
+  const launchCarried = launchFiles.length > 0;
   if (launchCarried) {
-    const meant = meantForGuidance().filter((f, i, a) => a.findIndex((g) => g.path === f.path) === i);
+    const meant = launchFiles.filter((f, i, a) => a.findIndex((g) => g.path === f.path) === i);
     notes.push(`Codex 0.164 and later get OpenRig's blocks with the launch (its developer instructions) rather than in ${input.guidanceFile ? nodePath.basename(input.guidanceFile) : "AGENTS.md"}, and OpenRig doesn't record which way this seat's start went, so ${meant.map((f) => f.path).join(", ")} ${meant.length === 1 ? "is" : "are"} shown from ${meant.length === 1 ? "its source" : "their sources"} as they are now.`);
     for (const f of meant) {
       const text = read(f.absolutePath);
@@ -391,9 +396,10 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
         notes: [text === null ? `Its source ${f.absolutePath} isn't there now.` : "Given with the launch's developer instructions or in AGENTS.md: OpenRig didn't record which."] });
     }
   }
-  if (input.guidanceFile && guidance === null && !launchCarried) {
-    // The launch meant these for the file; with no file, the seat reads none of them.
-    const meant = meantForGuidance().map((f) => f.path).filter((x, i, a) => a.indexOf(x) === i);
+  const missingFromFile = meantForGuidance().filter((file) => !delivered.has(file.path));
+  if (input.guidanceFile && guidance === null && (!launchCarried || missingFromFile.length > 0)) {
+    // File-only blocks remain a gap even when other blocks may have arrived with the launch.
+    const meant = missingFromFile.map((f) => f.path).filter((x, i, a) => a.indexOf(x) === i);
     notes.push(`The seat's guidance file ${input.guidanceFile} isn't there now, so ${runtimeName} loads none of its blocks${meant.length ? `: ${meant.join(", ")}` : ""}.`);
     if (meant.length) missingGuidance = { file: input.guidanceFile, files: meant };
   }
@@ -405,7 +411,6 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
     }
   }
   if (input.guidanceFile && guidance !== null) {
-    const blocks = managedBlocksIn(guidance);
     let at = 0;
     const seatText = (from: number, to: number) => {
       // Text written around the blocks, one piece per top-level heading, so a person sees its sections.

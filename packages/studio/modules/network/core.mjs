@@ -626,8 +626,13 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // returns where it stands and never sends twice). Refused: Core closed the local row failed and says why.
       let r = await post(path, payload);
       if (!(r?.status === 201 && r.body?.state === "sent") && !(r?.status === 201 && r.body?.state === "refused") && !(r?.status >= 400 && r?.status < 500)) r = await post(path, payload);
-      // A Core that doesn't send attachments answers sent without them: the words went, the picture didn't, and the person is told.
-      if (r?.status === 201 && r.body?.state === "sent" && r.body?.localQitemId === requestId) return { ok: true, id: requestId, ...(payload.attachments && !(Array.isArray(r.body?.attachments) && r.body.attachments.length) ? { pictureNotSent: true } : {}) };
+      // Sent with a picture: what became of it is Core's reply's file, as the hub answered (went, not_sent, unknown). A reply without it
+      // (an older Core) says nothing either way, so it's unknown, never went or refused. A picture Core itself can't send stops the whole
+      // request (invalid_file, file_not_sent, below).
+      if (r?.status === 201 && r.body?.state === "sent" && r.body?.localQitemId === requestId) {
+        const outcome = payload.attachments ? r.body?.file?.outcome : null;
+        return { ok: true, id: requestId, ...(outcome === "not_sent" ? { pictureNotSent: true, pictureWhy: "network" } : payload.attachments && outcome !== "went" ? { pictureUnknown: true } : {}) };
+      }
       // The picture couldn't go (Core: invalid_file, file_not_sent): nothing was sent.
       if (r?.status >= 400 && r?.status < 500 && (r.body?.error === "invalid_file" || r.body?.error === "file_not_sent")) return { ok: false, why: "The picture couldn't go to the network, so nothing was sent." };
       if (r?.status === 201 && r.body?.state === "refused") return { ok: false, why: "The network didn't accept this request." };

@@ -78,6 +78,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
@@ -125,6 +126,21 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     expect(() => store.set("terminal.tmux_server", "isolate")).toThrow('must be "inherit" or "isolated"');
   });
 
+  it("persists and validates the restore audit mode with env > file > default resolution", () => {
+    const store = new ConfigStore(configPath), key = "policies.claude_compaction.post_restore_audit_mode";
+    expect(store.resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("separate");
+    store.set(key, "with_restore");
+    expect(new ConfigStore(configPath).resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("with_restore");
+    for (const value of ["", "auto", "WITH_RESTORE", "with_restore ", "true"]) expect(() => store.set(key, value)).toThrow(/must be/);
+    vi.stubEnv("OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE", "separate");
+    expect(store.resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("separate");
+    vi.stubEnv("OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE", "invalid");
+    expect(store.resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("with_restore");
+    vi.unstubAllEnvs();
+    writeFileSync(configPath, JSON.stringify({policies:{claudeCompaction:{postRestoreAuditMode:["with_restore"]}}}));
+    expect(store.resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("separate");
+  });
+
   it("VALID_KEYS includes legacy, user-settings, ui.preview, recovery, agents, feed, and transcript-rotation keys", () => {
     const expected = [
       "daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms",
@@ -133,6 +149,8 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "daemon.queue_wait_max_seconds",
       // The browser boundary's two allowlists, saved.
       "daemon.allowed_hosts", "daemon.allowed_origins",
+      // The slow-operation log's size and rotated-file count.
+      "daemon.slow_operations_max_bytes", "daemon.slow_operations_backups",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",
@@ -199,6 +217,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "policies.claude_compaction.message_inline",
       "policies.claude_compaction.message_file_path",
       "policies.claude_compaction.post_restore_audit_instruction",
+      "policies.claude_compaction.post_restore_audit_mode",
       "policies.claude_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable watchdog auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",

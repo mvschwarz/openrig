@@ -170,7 +170,7 @@ test("the paired agent's header: 'Claude Code · main · Lane P', the Agents pag
   assert.doesNotMatch(fn, /kindLine|stateWord|MWORDS\.unnamed/, "no 'Terminal agent', 'Running' or 'Unnamed machine'");
   assert.match(fn, /const name = pairedName\(r\?\.machine \?\? \{ id: machine \}, list \?\? undefined\);/, "the tree's own name for it");
   assert.match(fn, /rowOf\(a, \{ machine: name, machineId: machine, seen: typeof r\.readAt === "string" \? r\.readAt : undefined, asks \}\)/, "a last-seen read is Last seen");
-  assert.match(fn, /stateOf\(\{ kind: row\.kind, last: row\.last, askAt: row\.ask, seen: !!row\.seen, seenAt: row\.seen \}\)/);
+  assert.match(fn, /stateOf\(\{ kind: row\.kind, last: row\.last, askAt: row\.ask, seen: !!row\.seen, seenAt: row\.seen, sleep: row\.sleep \}\)/);
   assert.match(fn, /el\.addEventListener\("agent-state", \(\) => \{ chip\(\); drawLimit\(\); \}, \{ signal \}\);/, "the Terminal saying Core's session is gone");
   assert.match(fn, /asks = new Map\(\[\.\.\.asksFrom\(d\)\]/, "an open ask from it is Needs you");
   assert.match(fn, /const who = \{ machine, seat, agent: a\.name, machineName: name, app: a\.app \};/);
@@ -441,6 +441,17 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "avery@example.com").byName, AT_THIS_COMPUTER);
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, null).byName, AT_THIS_COMPUTER, "typedAs unknown: still never the address");
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
+});
+
+// CodeRabbit on #5747: a paired agent's refresh takes off what the fresh read leaves out (a limit that's over, a sleep that ended), so a
+// woken agent never reads asleep from the earlier read.
+test("a paired agent's refresh: a sleep or a limit the fresh read leaves out is taken off; one it carries is kept", async () => {
+  const { takeFresh } = await import("../web/places/agents/machines.mjs");
+  const a = { seat: "s@r", state: "exited", sleep: { state: "asleep" }, usageLimit: { resetsAt: "x" } };
+  takeFresh(a, { seat: "s@r", state: "running" });
+  assert.equal(a.state, "running"); assert.equal("sleep" in a, false, "woken: no sleep kept"); assert.equal("usageLimit" in a, false);
+  takeFresh(a, { seat: "s@r", state: "exited", sleep: { state: "wake_failed" } });
+  assert.deepEqual(a.sleep, { state: "wake_failed" }, "a fresh sleep is kept");
 });
 
 test("a locked request box's tooltip says why: its machine doesn't let Studio type, or can't be checked; else none", async () => {
