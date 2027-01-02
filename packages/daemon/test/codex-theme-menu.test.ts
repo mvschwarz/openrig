@@ -22,6 +22,9 @@ describe("Codex's theme picker", () => {
     expect(currentCodexThemePicker(theme)).toBe("Select Syntax Theme");
     expect(classifyPaneActivity(theme, { runtime: "codex" })).toMatchObject({ state: "attention", reason: "selection_prompt" });
   });
+  it("is read by the check just before Enter too (a picker opened while the wake was typed)", () => {
+    expect(classifyPaneActivity(theme, { runtime: "codex", currentClaudeDialogueOnly: true }).reason).toBe("selection_prompt");
+  });
   it("still recognizes it once text was typed into its filter", () => {
     expect(currentCodexThemePicker(filtered)).toBe("Select Syntax Theme");
     expect(classifyPaneActivity(filtered, { runtime: "codex" }).reason).toBe("selection_prompt");
