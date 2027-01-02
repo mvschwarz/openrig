@@ -94,6 +94,8 @@ export interface NodeBinding extends Binding {
 // -- Resolved startup file with source-root provenance --
 
 export interface ResolvedStartupFile {
+  /** Builder provenance for the implicit culture and authored member overlays; never inferred from a path. */
+  origin?: "rig_culture" | "member";
   /** Explicit per-seat role orientation; never inferred from the filename. */
   orientation?: "role";
   path: string;

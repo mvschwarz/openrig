@@ -18,7 +18,11 @@ import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile, ProjectionResult
 import { resolveConcreteHint } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan } from "../src/domain/projection-planner.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import type { StartupAction } from "../src/domain/types.js";
+import type { StartupAction, StartupFile } from "../src/domain/types.js";
+import { PodRigInstantiator } from "../src/domain/rigspec-instantiator.js";
+import { PodRepository } from "../src/domain/pod-repository.js";
+import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { deriveOriented, issueStartupChallenge, verifyStartupProof, STARTUP_PROOF_INSTRUCTION_LINE } from "../src/domain/startup-proof.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
@@ -2644,6 +2648,151 @@ describe("StartupOrchestrator", () => {
       if (firstInput) expect(JSON.parse(records[0]!.payload)).toMatchObject({ path, submission: "unconfirmed" });
       else expect(path).toBeUndefined();
     } finally { nodeFs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  describe("#5975 rig culture in a community first input", () => {
+    async function launchCulture(opts: { names?: string[]; contents?: Record<string, string | undefined>; firstInput?: boolean; resume?: boolean; restore?: boolean; rebuild?: boolean; realBuilder?: boolean; unmarked?: boolean; reload?: boolean } = {}) {
+      const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "culture-first-input-"));
+      try {
+        nodeFs.writeFileSync(nodePath.join(dir, "synth.yaml"), `format: 1\nname: synth\ncommand: synth\nmaintainer: Example\nnames_conversation: true\nresume: true\n${opts.firstInput === false ? "" : "first_input: true\n"}startup_assisted: false\n`);
+        const seed = seedSession();
+        db.prepare("UPDATE nodes SET runtime='synth' WHERE id=?").run(seed.nodeId);
+        rigRepo.setRigStartupLayers(seed.rigId, { root: "/", cultureFile: "culture.md" });
+        let content: string | undefined;
+        const adapter = new CommunityHarnessRuntimeAdapter("synth", { presetsDir: () => dir,
+          launchResultRoot: () => nodePath.join(dir, "state", "launch-results"),
+          tmux: { hasSession: async () => true, getPaneCommand: async () => "node", sendShellCommand: async (_session, command, beforeInput) => {
+            beforeInput?.();
+            const path = /OPENRIG_FIRST_INPUT='([^']+)'/.exec(command)?.[1];
+            if (path) content = nodeFs.readFileSync(path, "utf8");
+            return { ok: true as const };
+          } } });
+        const delivery = vi.spyOn(adapter, "deliverStartup");
+        const texts: Record<string, string | undefined> = { "/culture.md": "CULTURE_SENTINEL", "/agent.md": "AGENT_SENTINEL", "/profile.md": "PROFILE_SENTINEL",
+          "/rig.md": "RIG_SENTINEL", "/pod.md": "POD_SENTINEL", "/member.md": "MEMBER_SENTINEL", "/repeat.md": "REPEAT_SENTINEL", ...opts.contents };
+        const names = opts.names ?? ["culture.md"];
+        let files: ResolvedStartupFile[] = names.map((name, index) => ({ path: name, absolutePath: `/${name}`, ownerRoot: "/",
+          ...(!opts.unmarked && name === "culture.md" ? { origin: index === names.indexOf("culture.md") ? "rig_culture" as const : "member" as const } : {}),
+          deliveryHint: !opts.unmarked && name === "culture.md" && index === names.indexOf("culture.md") ? "guidance_merge" : "send_text", required: true, appliesOn: ["fresh_start", "restore"] }));
+        const orchestrator = createOrchestrator({ readFile: path => {
+          const text = texts[path as keyof typeof texts];
+          if (text === undefined) throw new Error("fixture unreadable");
+          return text;
+        } });
+        if (opts.realBuilder) {
+          const [agentRoot, profileRoot, rigRoot, memberRoot] = ["agent", "profile", "rig", "member"].map(name => nodePath.join(dir, name));
+          const culture = nodePath.join(rigRoot!, "culture.md");
+          Object.assign(texts, { [culture]: "CULTURE_SENTINEL", [nodePath.join(agentRoot!, "role.md")]: "ROLE_SENTINEL",
+            [nodePath.join(profileRoot!, "profile.md")]: "PROFILE_SENTINEL", [nodePath.join(rigRoot!, "rig.md")]: "RIG_SENTINEL",
+            [nodePath.join(memberRoot!, "member.md")]: "MEMBER_SENTINEL" });
+          const readFile = (path: string) => {
+            const text = texts[path];
+            if (text === undefined) throw new Error(`fixture unreadable: ${path}`);
+            return text;
+          };
+          const builder = new PodRigInstantiator({ db, rigRepo, podRepo: new PodRepository(db), sessionRegistry, eventBus,
+            nodeLauncher: new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux }),
+            startupOrchestrator: orchestrator, fsOps: { readFile, exists: path => texts[path] !== undefined }, adapters: { synth: adapter } });
+          const file = (path: string): StartupFile => ({ path, deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] });
+          rigRepo.setRigStartupLayers(seed.rigId, { root: rigRoot!, cultureFile: "culture.md" });
+          // Use the production builder, including its auto-hint resolution, rather than hand-building resolved entries.
+          files = builder["buildResolvedStartupFiles"](
+            { startup: { files: [file(nodePath.relative(agentRoot!, culture)), file("role.md"), file(nodePath.relative(agentRoot!, culture))] } },
+            agentRoot!, { startup: { files: [file(nodePath.relative(agentRoot!, nodePath.join(profileRoot!, "profile.md"))), file(nodePath.relative(agentRoot!, culture))] } },
+            { root: rigRoot!, cultureFile: "culture.md", defaultOnboardingPack: false, startup: { files: [file("rig.md"), file("culture.md")], actions: [] } },
+            memberRoot!, { id: "dev", label: "Development", members: [], edges: [] },
+            { id: "impl", agentRef: "local:agent", profile: "default", runtime: "synth", cwd: memberRoot!,
+              startup: { files: [file(nodePath.relative(memberRoot!, culture)), file("member.md"), file(nodePath.relative(memberRoot!, culture))], actions: [] } });
+        }
+        if (opts.reload) {
+          db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'synth')")
+            .run(seed.nodeId, JSON.stringify(files));
+          const lifecycle = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
+          const loaded = lifecycle.readStartupContext(seed.nodeId, dir);
+          expect(loaded.ok).toBe(true);
+          if (!loaded.ok) throw new Error(loaded.refusal.message);
+          files = loaded.context.resolvedStartupFiles;
+          expect(files.filter(file => file.origin).map(file => file.origin)).toEqual(["rig_culture", "member", "member", "member"]);
+        }
+        const result = await orchestrator.startNode(makeInput(seed, { adapter, includeDurableObligations: true, resolvedStartupFiles: files,
+          startupActions: [makeAction({ type: "startup_proof", value: "authenticated" }), makeIdentityAction()],
+          ...(opts.resume ? { resumeToken: "native-one", resumeType: "community:synth" } : {}),
+          ...(opts.restore || opts.resume ? { isRestore: true } : {}),
+          ...(opts.rebuild ? { rebuildArtifacts: [{ ...files[0]!, path: "handover.md", absolutePath: "/member.md", deliveryHint: "send_text" }] } : {}) }));
+        expect(result.ok, JSON.stringify(result)).toBe(true);
+        return { content, warnings: (result.warnings ?? []).join(" "), remaining: delivery.mock.calls.flatMap(([left]) => left.map(file => file.path)) };
+      } finally { nodeFs.rmSync(dir, { recursive: true, force: true }); }
+    }
+
+    it("includes a culture-only fresh start and no longer reports that file skipped", async () => {
+      const r = await launchCulture();
+      expect(r.content).toContain("CULTURE_SENTINEL");
+      expect(r.remaining).not.toContain("culture.md");
+      expect(r.warnings).not.toContain("culture.md");
+    });
+
+    it("keeps culture after agent/profile and before overlays, obligations and challenge", async () => {
+      const r = await launchCulture({ names: ["agent.md", "profile.md", "culture.md", "rig.md", "pod.md", "member.md"] });
+      const tokens = ["OpenRig-generated identity", "AGENT_SENTINEL", "PROFILE_SENTINEL", "CULTURE_SENTINEL", "RIG_SENTINEL", "POD_SENTINEL", "MEMBER_SENTINEL", "read durable obligations", "startup orientation challenge"];
+      for (let i = 1; i < tokens.length; i++) {
+        expect(r.content).toContain(tokens[i]);
+        expect(r.content!.indexOf(tokens[i - 1]!)).toBeLessThan(r.content!.indexOf(tokens[i]!));
+      }
+    });
+
+    it("deduplicates only the same culture workaround, leaving other repeated files in place", async () => {
+      const r = await launchCulture({ names: ["culture.md", "repeat.md", "repeat.md", "culture.md"] });
+      expect(r.content?.split("CULTURE_SENTINEL")).toHaveLength(2);
+      expect(r.content?.split("REPEAT_SENTINEL")).toHaveLength(3);
+      expect(r.remaining).not.toContain("culture.md");
+    });
+
+    it.each([false, true])("keeps authored culture order and repeats through the real builder, replacing only one member copy (reload: %s)", async reload => {
+      const r = await launchCulture({ realBuilder: true, reload });
+      expect(r.content?.match(/[A-Z]+_SENTINEL/g)).toEqual([
+        "CULTURE_SENTINEL", "ROLE_SENTINEL", "CULTURE_SENTINEL", "PROFILE_SENTINEL", "CULTURE_SENTINEL",
+        "CULTURE_SENTINEL", "RIG_SENTINEL", "CULTURE_SENTINEL", "MEMBER_SENTINEL", "CULTURE_SENTINEL",
+      ]);
+    });
+
+    it.each(["agent", "", null, 42])("rejects malformed persisted startup origin without rewriting it (%j)", origin => {
+      const seed = seedSession();
+      const files = JSON.stringify([{ path: "culture.md", absolutePath: "/culture.md", ownerRoot: "/", origin,
+        deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] }]);
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'synth')")
+        .run(seed.nodeId, files);
+      const lifecycle = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
+      expect(lifecycle.readStartupContext(seed.nodeId, "/")).toMatchObject({ ok: false, refusal: { code: "startup_context_malformed" } });
+      expect(db.prepare("SELECT resolved_files_json FROM node_startup_context WHERE node_id=?").get(seed.nodeId)).toEqual({ resolved_files_json: files });
+    });
+
+    it("does not infer implicit culture provenance from unmarked authored paths", async () => {
+      const r = await launchCulture({ names: ["culture.md", "culture.md"], unmarked: true });
+      expect(r.content?.match(/CULTURE_SENTINEL/g)).toHaveLength(2);
+    });
+
+    it("omits an over-budget culture whole together with later files without refusing launch", async () => {
+      const r = await launchCulture({ names: ["agent.md", "culture.md", "member.md"], contents: { "/culture.md": "Z".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES) } });
+      expect(r.content).toContain("AGENT_SENTINEL");
+      expect(r.content).not.toContain("ZZZZ");
+      expect(r.content).not.toContain("MEMBER_SENTINEL");
+      expect(r.remaining).toEqual(["culture.md", "member.md"]);
+      expect(r.warnings).toContain("culture.md, member.md didn't fit");
+      expect(Buffer.byteLength(r.content!)).toBeLessThanOrEqual(COMMUNITY_FIRST_INPUT_BUDGET_BYTES);
+    });
+
+    it.each(["", undefined])("reports empty or unreadable culture as not delivered (%s)", async text => {
+      const r = await launchCulture({ contents: { "/culture.md": text } });
+      expect(r.content).not.toContain("CULTURE_SENTINEL");
+      expect(r.remaining).toEqual(["culture.md"]);
+      expect(r.warnings).toContain("not delivered: culture.md");
+    });
+
+    it.each([{ firstInput: false }, { resume: true }, { restore: true }, { rebuild: true }])("leaves other startup paths unchanged: %j", async opts => {
+      const r = await launchCulture(opts);
+      expect(r.content ?? "").not.toContain("CULTURE_SENTINEL");
+      expect(r.remaining).toContain("culture.md");
+    });
   });
 
   // #3562: the launch-time first input folds every send_text file, so it stops at a size budget an argument-based launcher
