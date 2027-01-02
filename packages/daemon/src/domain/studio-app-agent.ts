@@ -6,13 +6,14 @@ import { applySeatSkills, appSkillsForSeat, reconcileAppSkills, resolveSeat, typ
 import { AppAgentStore, appAssignedTo, type AppAgent, type AppSkills } from "./studio-app-skills.js";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
 
-/** A seat by its rig and logical id (an app's record), at its latest session: null when it's gone. */
+/** A seat by its rig and logical id (an app's record), at its latest session: null when it's gone or takes no skills. The seat is read from
+ *  that rig's own node, never looked up again by its session name, which another rig may have taken since. */
 export function seatOf(db: Database.Database, rigId: string, logicalId: string): SeatRef | null {
-  const row = db.prepare(`SELECT s.session_name AS sessionName FROM sessions s JOIN nodes n ON n.id = s.node_id
-    WHERE n.rig_id = ? AND n.logical_id = ? ORDER BY s.id DESC LIMIT 1`).get(rigId, logicalId) as { sessionName: string } | undefined;
-  if (!row) return null;
-  const r = resolveSeat(db, row.sessionName);
-  return r.ok ? r.seat : null;
+  const row = db.prepare(`SELECT n.id AS nodeId, n.rig_id AS rigId, n.logical_id AS logicalId, n.runtime AS runtime, n.cwd AS cwd, s.session_name AS sessionName
+    FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE n.rig_id = ? AND n.logical_id = ? ORDER BY s.id DESC LIMIT 1`).get(rigId, logicalId) as
+    { nodeId: string; rigId: string; logicalId: string; runtime: string | null; cwd: string | null; sessionName: string } | undefined;
+  if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return null;
+  return { nodeId: row.nodeId, rigId: row.rigId, logicalId: row.logicalId, runtime: row.runtime, sessionName: row.sessionName, cwd: row.cwd ?? "." };
 }
 
 export interface AppAgentDeps {
@@ -136,9 +137,12 @@ export async function setAppAgent(deps: AppAgentDeps, appId: string, session: st
 }
 
 /** refreshAppAgents for a caller that never waits on it: the deps are built inside the chain, so a failure there (a settings file that
- *  can't be read) is reported through `warn` like any other, never an unhandled rejection. */
+ *  can't be read) is reported through `warn` like any other, never an unhandled rejection; and a seat whose copy couldn't be written (an
+ *  operator's edit in the way) is reported too, though the refresh itself resolved. */
 export function refreshAppAgentsQuietly(build: () => AppAgentDeps, warn: (message: string) => void): Promise<void> {
-  return Promise.resolve().then(() => refreshAppAgents(build())).then(() => {}, (e: unknown) => { warn(`app skills not refreshed: ${(e as Error)?.message ?? String(e)}`); });
+  return Promise.resolve().then(() => refreshAppAgents(build())).then((moves) => {
+    for (const m of moves ?? []) if (m?.disk && !m.disk.ok) warn(`app skills not refreshed on ${m.seat}: ${m.disk.errors.join("; ") || "the copy couldn't be written"}`);
+  }, (e: unknown) => { warn(`app skills not refreshed: ${(e as Error)?.message ?? String(e)}`); });
 }
 
 /** Re-project every recorded app's skills from the app as it is now (an update, a moved release, a removed app), on its agent's seat:

@@ -340,6 +340,81 @@ export function archiveWhereClause(col: string, filter?: RigArchiveFilter): stri
   return `${col} IS NULL`;
 }
 
+export interface ListRigsByNameOptions {
+  /** Include archived generations after live ones (newest archived first). Defaults to true; pass false to omit archived rigs. */
+  includeArchived?: boolean;
+}
+
+export interface NamedRigRow extends Rig {
+  archivedAt: string | null;
+}
+
+function rigTableColumns(db: Database.Database): Set<string> {
+  const rows = db.prepare("PRAGMA table_info(rigs)").all() as Array<{ name?: string }>;
+  return new Set(rows.map((row) => row.name).filter((name): name is string => typeof name === "string"));
+}
+
+/**
+ * Return every rig with `name` in one fixed preference order:
+ *   1. Live rigs (`archived_at IS NULL`) oldest first (`created_at ASC, rowid ASC`)
+ *   2. Archived generations (`archived_at IS NOT NULL`) newest first (`created_at DESC, rowid DESC`)
+ *
+ * Pass `{ includeArchived: false }` to omit archived rigs. Adapts to older schemas lacking
+ * `archived_at`, `created_at`, or `updated_at` while letting genuine SQLite read errors propagate.
+ */
+export function listRigsByName(
+  db: Database.Database,
+  name: string,
+  opts?: ListRigsByNameOptions,
+): NamedRigRow[] {
+  const includeArchived = opts?.includeArchived ?? true;
+  const cols = rigTableColumns(db);
+  const hasArchivedAt = cols.has("archived_at");
+  const hasCreatedAt = cols.has("created_at");
+  const hasUpdatedAt = cols.has("updated_at");
+
+  const whereParts = ["name = ?"];
+  if (hasArchivedAt) {
+    const archiveCond = archiveWhereClause("archived_at", { includeArchived });
+    if (archiveCond) whereParts.push(archiveCond);
+  }
+
+  let orderBy: string;
+  if (hasArchivedAt && includeArchived) {
+    orderBy = hasCreatedAt
+      ? `archived_at IS NOT NULL ASC,
+         CASE WHEN archived_at IS NULL THEN created_at END ASC,
+         CASE WHEN archived_at IS NULL THEN rowid END ASC,
+         created_at DESC,
+         rowid DESC`
+      : `archived_at IS NOT NULL ASC,
+         CASE WHEN archived_at IS NULL THEN rowid END ASC,
+         rowid DESC`;
+  } else {
+    orderBy = hasCreatedAt ? "created_at ASC, rowid ASC" : "rowid ASC";
+  }
+
+  const selectCols = [
+    "id",
+    "name",
+    hasCreatedAt ? "created_at" : "'' AS created_at",
+    hasUpdatedAt ? "updated_at" : "'' AS updated_at",
+    hasArchivedAt ? "archived_at" : "NULL AS archived_at",
+  ].join(", ");
+
+  const rows = db
+    .prepare(`SELECT ${selectCols} FROM rigs WHERE ${whereParts.join(" AND ")} ORDER BY ${orderBy}`)
+    .all(name) as Array<RigRow & { archived_at: string | null }>;
+
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    archivedAt: row.archived_at,
+  }));
+}
+
 interface NodeOptions {
   role?: string;
   runtime?: string;
@@ -748,8 +823,7 @@ export class RigRepository {
    *  workspace_json is absent in legacy test fixtures). */
   private hasRigColumn(columnName: string): boolean {
     try {
-      return this.db.prepare("PRAGMA table_info(rigs)").all()
-        .some((row) => (row as { name?: string }).name === columnName);
+      return rigTableColumns(this.db).has(columnName);
     } catch {
       return false;
     }
@@ -1344,11 +1418,8 @@ export class RigRepository {
 
   /** #174: seat-ref resolution sees only unarchived rigs, as default reads do since migration 042. */
   findUnarchivedRigsByName(name: string): Rig[] {
-    const archived = this.hasRigColumn("archived_at") ? " AND archived_at IS NULL" : "";
-    const rows = this.db
-      .prepare(`SELECT * FROM rigs WHERE name = ?${archived} ORDER BY created_at`)
-      .all(name) as RigRow[];
-    return rows.map((r) => this.rowToRig(r));
+    return listRigsByName(this.db, name, { includeArchived: false })
+      .map(({ id, name: rigName, createdAt, updatedAt }) => ({ id, name: rigName, createdAt, updatedAt }));
   }
 
   /** #3634: the names that still have an unarchived row (every name before migration 042). */

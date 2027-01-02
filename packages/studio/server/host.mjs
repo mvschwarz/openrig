@@ -1561,7 +1561,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Decisions you can point to: a decision is a Core stream item. Besides emitting one, the host links it to its source row
   // (act, which also keeps it from retention) and archives it (retire, or the old one after a change), on decision ids only. Emit itself
   // is checked by the decisions module, which writes only a valid record.
-  const DECISION_WRITE = /^\/api\/stream\/decision-\d{8}-\d{4}-[a-z0-9-]{1,60}\/(act|archive)$/;
+  // The same ids as the decisions place (lib/decisions.mjs ID), a network's included.
+  const DECISION_WRITE = /^\/api\/stream\/decision-\d{8}-\d{4}-[a-z0-9-]{1,110}\/(act|archive)$/;
   // ...and tells the owner of each open row that cited a changed or retired decision, with a queue row (Core delivers it to the seat;
   // its annotate alone notifies nobody). Only that notice: tagged decision-notice, its summary one of the two the decisions module writes.
   const decisionNotice = (p, b) => p === "/api/queue/create" && Array.isArray(b?.tags) && b.tags.includes("decision-notice")
@@ -4987,12 +4988,40 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // this Studio's roots.
           const kind = !ab && ["slice", "release"].includes(b.about?.kind) ? b.about.kind : null;
           const slice = kind ? absOfRoot(b.about.folder?.root, b.about.folder?.path) : null;
-          const oneLine = (t, n) => String(t ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, n);
-          const line = ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + String(ab.title).slice(0, 160) : ""}\n\n`
+          // One line of plain text, always: every kind of line break (CR, LF, NEL, U+2028/9) is a space, and the invisible marks that
+          // change direction or hide text (zero-width, bidi embeddings and isolates, BOM) are dropped.
+          // A cut never splits a surrogate pair: it backs up one unit (the same budget, never half a character).
+          const cutUnits = (s, n) => (n > 0 && n < s.length && /[\uD800-\uDBFF]/.test(s[n - 1]) && /[\uDC00-\uDFFF]/.test(s[n]) ? s.slice(0, n - 1) : s.slice(0, n));
+          const oneLine = (t, n) => cutUnits(String(t ?? "").replace(/[\t\r\n\u0085\u2028\u2029]+/g, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/ {2,}/g, " ").trim(), n);
+          // The agent sidebar (web/shell/talk.mjs): the page the person had open, as data from Studio: its name and its address on this
+          // Studio (a path on this origin, never another site's: no backslash, which a browser reads as a slash). One line, as data, with no
+          // control or format character in it, and whole: up to talk.mjs's PAGE_PATH_MAX (2,000), never cut short into another address.
+          // Only from this Studio's own page (its Origin).
+          const pg = b.page && typeof b.page === "object" && typeof b.page.path === "string" && /^\/(?!\/)[^\s\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{0,1999}$/u.test(b.page.path) ? b.page : null;
+          const origin = typeof req.headers.origin === "string" && /^https?:\/\/[^\s/]+$/.test(req.headers.origin) ? req.headers.origin : "";
+          const about = ab ? `About ${ab.ref ? String(ab.ref).slice(0, 20) + " " : ""}(${ab.item})${ab.title ? ": " + oneLine(ab.title, 160) : ""}\n\n`
             : slice ? `About proposed ${kind} (${slice})${oneLine(b.about.title, 160) ? ": " + oneLine(b.about.title, 160) : ""}\n\n` : "";
-          if ((line + text).length > 4000) return json(res, 400, { ok: false, why: `This message is too long. The limit is 4,000 characters${ab ? ", including an attached item" : slice ? ", including the proposal's folder" : ""}. Shorten it and try again.` });
+          if ((about + text).length > 4000) return json(res, 400, { ok: false, why: `This message is too long. The limit is 4,000 characters${ab ? ", including an attached item" : slice ? ", including the proposal's folder" : ""}. Shorten it and try again.` });
+          // The page line goes only in the room the person's message leaves: it never costs them any of their allowance. The page's name
+          // (text Studio doesn't control: a heading, an app's crumb) is quoted; when the whole line doesn't fit, the name is cut ("…"), and
+          // when even that doesn't fit, the line is left out. The answer says which (page: sent | trimmed | left out).
+          const room = 4000 - (about + text).length, said = (/** @type {string} */ n) => `Sent from Studio while your person had "${n}" open: ${origin}${pg.path}.\n\n`;
+          // Page metadata sent but not usable as given (an address that isn't a plain path here) is left out the same way, and said: why too.
+          let pageLine = "", page = b.page !== undefined && b.page !== null ? "left out" : undefined;
+          const pageWhy = b.page !== undefined && b.page !== null && !pg ? "address" : undefined;
+          if (pg) {
+            // A name past 120 characters is cut ("…"), which is a trimmed line too, never reported as sent whole.
+            const whole = oneLine(pg.name, Infinity).replace(/"/g, "'"), cut = whole.length > 120;
+            const name = (cut ? cutUnits(whole, 119) + "…" : whole) || "a page";
+            if (said(name).length <= room) { pageLine = said(name); page = cut ? "trimmed" : "sent"; }
+            else {
+              const keep = room - said("…").length;
+              if (keep >= 1) { pageLine = said(cutUnits(name, keep) + "…"); page = "trimmed"; }
+            }
+          }
+          const line = about + pageLine;
           const [code, s] = await call(viewer, a.key, { method: "POST", body: { text: line + text, request_id: randomUUID().replace(/-/g, ""), conversation: a.conversation ?? null }, ...named(a) });   // null, never dropped by JSON: a first send names no conversation
-          if (code === 200) return json(res, 200, { delivered: s.delivery === "delivered" || s.delivery === "verified", outcome: s.delivery });
+          if (code === 200) return json(res, 200, { delivered: s.delivery === "delivered" || s.delivery === "verified", outcome: s.delivery, ...(page ? { page } : {}), ...(pageWhy ? { pageWhy } : {}) });
           if (code === 503 && s?.result === "unknown") return json(res, 200, { delivered: false, unknown: true, why: s.reason });
           // Held by the agent's typing guard (box-chat's 409 held): why, whether Core types it by itself once the agent's input clears
           // (waits), and the held message's id, so the page can say so instead of "Not sent", and let the person cancel it.

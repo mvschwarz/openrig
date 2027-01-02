@@ -206,7 +206,8 @@ function sliceFacts(execution: ExecutionViewSnap, scopes: readonly MissionScopes
       name: sliceName(scope, dir),
       order: Number.isFinite(seqIndex) ? seqIndex : seq.length + index,
       ladder,
-      readiness: readinessRows[readinessScopes.get(dir) ?? -1]?.readiness ?? scope?.readiness ?? null,
+      // The slice's own outcome on its ladder row first (Core reads an inactive slice's too), then mission readiness, then the scope record.
+      readiness: (ladder["readiness"] as ReadinessSnap | null | undefined) ?? readinessRows[readinessScopes.get(dir) ?? -1]?.readiness ?? scope?.readiness ?? null,
       cells,
       rank: reachedRank(cells),
       sequencing: seq[seqIndex] ?? null,

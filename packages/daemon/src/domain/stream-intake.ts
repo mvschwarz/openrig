@@ -7,6 +7,7 @@ import { detectTable, type QueueRepository } from "./queue-repository.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { RUNNER_PERMIT_TAG } from "./runner-permissions.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
+import { listRigsByName } from "./rig-repository.js";
 import { STREAM_INTAKE_KERNEL_SEAT } from "./stream-intake-target.js";
 
 export const STREAM_INTAKE_TAG = "stream-subscription";
@@ -461,16 +462,23 @@ export class StreamIntakeCoordinator {
 
     if (configured === "queue.worker") {
       try {
-        const rows = this.db
-          .prepare(
-            `SELECT s.session_name FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
-             WHERE r.name = ? AND n.logical_id = ?
-             ORDER BY r.archived_at IS NOT NULL ASC, s.id DESC`
-          )
-          .all(STREAM_INTAKE_KERNEL_SEAT.rig, STREAM_INTAKE_KERNEL_SEAT.logicalId) as { session_name: string }[];
-        for (const row of rows) {
-          if (row.session_name && this.queueRepo.acceptsDestination(row.session_name)) {
-            return row.session_name;
+        const rigs = listRigsByName(this.db, STREAM_INTAKE_KERNEL_SEAT.rig);
+        const liveIds = rigs.filter((r) => r.archivedAt === null).map((r) => r.id);
+        const archivedIds = rigs.filter((r) => r.archivedAt !== null).map((r) => r.id);
+        for (const rigIds of [liveIds, archivedIds]) {
+          if (rigIds.length === 0) continue;
+          const placeholders = rigIds.map(() => "?").join(", ");
+          const rows = this.db
+            .prepare(
+              `SELECT s.session_name FROM sessions s JOIN nodes n ON n.id = s.node_id
+               WHERE n.rig_id IN (${placeholders}) AND n.logical_id = ?
+               ORDER BY s.id DESC`
+            )
+            .all(...rigIds, STREAM_INTAKE_KERNEL_SEAT.logicalId) as { session_name: string }[];
+          for (const row of rows) {
+            if (row.session_name && this.queueRepo.acceptsDestination(row.session_name)) {
+              return row.session_name;
+            }
           }
         }
       } catch {

@@ -351,7 +351,7 @@ test("a self-updating view (the wall) is never redrawn under it by a background 
   const app = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
   assert.match(app, /if \(S\.touched \|\| S\.live \|\| busyTyping\(/, "the soft-redraw guard honours a live view");
   assert.match(app, /S\.touched = false; S\.live = false;/, "every navigation starts not-live");
-  assert.match(app, /live: \(\) => \{ S\.live = true; \}/);
+  assert.match(app, /live: \(\) => \{ if \(!beside\) S\.live = true; \}/, "the page's own view still sets it (only a view beside the page doesn't)");
   // The wall's live tiles are the Agents page's Cards, which declare themselves live the same way.
   assert.match(fs.readFileSync(new URL("../web/places/agents/views.mjs", import.meta.url), "utf8"), /ctx\.live\?\.\(\);/, "the Agents page declares itself live");
 });

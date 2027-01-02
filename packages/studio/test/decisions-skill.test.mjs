@@ -118,6 +118,25 @@ test("covers: a node and what's under it; a rig-only decision covers its rig", (
   assert.equal(covers({}, { rig: "r" }), false);
 });
 
+// A network's decision reaches the rows that network sent this seat (the connector tags them network:<id>), and no other row.
+test("a network's Standing decision is listed for the work that network sent, never for other work", () => {
+  const NET = rec({ id: "decision-20261225-1002-refund-window", title: "Refund window", decision: "Keep it at 30 days", reason: null, words: null,
+    scope: { network: "net_harbor" }, source: { network: "net_harbor", via: "chat", app: null } });
+  assert.equal(covers({ network: "net_harbor" }, { network: "net_harbor", rig: "bakery" }), true);
+  assert.equal(covers({ network: "net_harbor" }, { network: "net_other", rig: "bakery" }), false);
+  assert.equal(covers({ network: "net_harbor" }, { project: "importer", rig: "bakery" }), false);
+  const run = fakeRig({ items: [item(NET)],
+    me: { session: "dev-build@bakery", asDestination: { recent: [
+      { qitemId: "qitem-net", state: "in-progress", tags: ["network-binding:bind_1", "network:net_harbor"], summary: "Refund question" },
+      { qitemId: "qitem-own", state: "in-progress", tags: ["project:importer"], summary: "Own work" }] } } });
+  const work = myWork(run);
+  assert.deepEqual(work.map((w) => w.scope.network), ["net_harbor", undefined]);
+  const out = forWork(readAll(run), work, citesOf(readAll(run), run));
+  assert.deepEqual(out.map((w) => w.area.map((d) => d.id)), [[NET.id], []]);
+  assert.equal(reachWords(NET.scope), " (this network's work)");
+  assert.equal(appliesTo(NET.scope), "the work this network sends");
+});
+
 // The script runs as a program however it's reached: through a path with a space (a %20 in its URL) or a symlinked folder (Node
 // realpaths the main module, argv[1] isn't). It would print nothing and exit 0 there, which an agent would read as "no decisions".
 // A fake `rig` on RIG_BIN answers, so the run shows the script's own output.
@@ -292,4 +311,23 @@ test("a Standing decision linked to a row outside its area isn't that work's own
   assert.deepEqual(outside.area.map((d) => d.id), []);
   assert.deepEqual(untagged.own.map((d) => d.id), [ELSE.id]);
   assert.deepEqual(inside.own.map((d) => d.id), [ELSE.id]);
+});
+
+// A one-time network decision cited on a row (rig stream act <id> --work <row>) is that row's own only when the row is the network's:
+// cited on another network's row, or one from no network, it isn't listed as decided for that work. The rig check holds here too.
+test("a cited one-time network decision is listed only for that network's rows; a network decision naming a rig needs that rig", () => {
+  const ONE = rec({ id: "decision-20261225-1003-refund-once", title: "Refund once", decision: "Refund order 1182", kind: "one-time", reason: null, words: null,
+    scope: { network: "net_harbor" }, source: { network: "net_harbor", via: "chat", app: null } });
+  const work = [
+    { row: "qitem-net", chain: ["qitem-net"], scope: { network: "net_harbor", rig: "bakery" } },
+    { row: "qitem-other", chain: ["qitem-other"], scope: { network: "net_other", rig: "bakery" } },
+    { row: "qitem-own", chain: ["qitem-own"], scope: { project: "importer", rig: "bakery" } }];
+  const cites = new Map([[ONE.id, new Set(["qitem-net", "qitem-other", "qitem-own"])]]);
+  const out = forWork([{ ...ONE, status: "active" }], work, cites);
+  assert.deepEqual(out.map((w) => w.own.map((d) => d.id)), [[ONE.id], [], []]);
+  // A local one-time decision cited anywhere is unchanged.
+  const LOCAL = rec({ id: "decision-20261225-1004-local", kind: "one-time" });
+  assert.deepEqual(forWork([{ ...LOCAL, status: "active" }], work, new Map([[LOCAL.id, new Set(["qitem-own"])]])).map((w) => w.own.length), [0, 0, 1]);
+  assert.equal(covers({ network: "net_harbor", project: "importer", rig: "greystone" }, { network: "net_harbor", project: "importer", rig: "bakery" }), false);
+  assert.equal(covers({ network: "net_harbor", project: "importer", rig: "greystone" }, { network: "net_harbor", project: "importer", rig: "greystone" }), true);
 });

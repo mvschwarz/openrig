@@ -1,0 +1,54 @@
+✻ Brewed for 9s · done 6:29 AM
+
+❯ OpenRig: runtime switch 01MBAHDH3EMQS35FG3A608DFCG committed. You now hold
+  dev-review@starter on claude-code; the codex occupant has retired. Carry on
+  from the handover: the seat's queue rows and claims are yours.
+
+● Bash(rig whoami --json)
+  ⎿  {
+       "resolvedBy": "node_id",
+       "identity": {
+     … +35 lines (ctrl+o to expand)
+
+● Bash(rig queue list --owned --limit 1000)
+  ⎿  [
+       {
+         "pickup": {
+     … +45 lines (ctrl+o to expand)
+
+● I now hold dev-review@starter on claude-code. rig whoami --json confirms it,
+  and dev-build@starter is the only peer.
+
+  The only open row is qitem-roster-ready-08f1e722724ac750feb7. Its summary is
+  "Team seats and edges recorded (information only)", so it isn't a review
+  assignment. I haven't claimed it or started any review.
+
+  I'm waiting for dev-build to hand off a review row. When one arrives, I'll
+  claim it, read the decisions already made for that work, and check the
+  candidate against its claimed behaviors.
+
+✻ Cooked for 3s · done 6:29 AM
+
+❯ /config
+
+────────────────────────────────────────────────────────────────────────────────
+  Settings  Status   Config   Usage   Stats
+
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ⌕ [OpenRig watchdog scheduler · policy: parked-owner-consumer · job: 0…  │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+  No settings match "[OpenRig watchdog scheduler · policy:
+  parked-owner-consumer · job: 0…"
+
+  ↓ to navigate · ↑ to switch tabs · Esc to clear
+
+
+
+
+
+
+
+
+
+─────────────────────────────────────────────────────────── dev-review@starter ─
+
