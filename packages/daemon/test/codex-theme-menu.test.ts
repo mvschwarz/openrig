@@ -17,7 +17,17 @@ const codexComposer = "› Ask Codex to do anything\n\n  gpt-6.1-sol default · 
 // What a wake typed into it leaves: the filter holds the text, and no theme matches.
 const filtered = theme.replace("Type to filter themes...", "Ordinary synthetic peer message").replace(/^(\s*)(›\s+)?(base16|catppuccin)\S*.*$/gm, "");
 
+// Its narrow form (theme_picker.rs at 0.171.0): when the themes sentence doesn't fit the pane (with the default path, 71 columns or fewer, and
+// 94-140 where the preview narrows the list) or the themes path doesn't start with ~, the line under the header is this instead.
+const narrow = theme.replace("Custom .tmTheme files can be added to the ~/.codex/themes directory.", "Move up/down to live preview themes");
+
 describe("Codex's theme picker", () => {
+  it("recognizes its narrow form too, with the other line under the header", () => {
+    expect(currentCodexThemePicker(narrow)).toBe("Select Syntax Theme");
+    expect(classifyPaneActivity(narrow, { runtime: "codex" }).reason).toBe("selection_prompt");
+    expect(currentCodexThemePicker(narrow + "\n" + codexComposer)).toBeNull();
+    expect(currentCodexThemePicker(narrow.split("\n").map(line => "> " + line).join("\n"))).toBeNull();
+  });
   it("recognizes the real picker on a Codex seat", () => {
     expect(currentCodexThemePicker(theme)).toBe("Select Syntax Theme");
     expect(classifyPaneActivity(theme, { runtime: "codex" })).toMatchObject({ state: "attention", reason: "selection_prompt" });
@@ -34,6 +44,7 @@ describe("Codex's theme picker", () => {
     ["quoted", theme.split("\n").map(line => "> " + line).join("\n")],
     ["fenced output", "```text\n" + theme + "\n```"],
     ["no instruction line", theme.replace("Custom .tmTheme files can be added to the ~/.codex/themes directory.", "")],
+    ["another line under the header", theme.replace("Custom .tmTheme files can be added to the ~/.codex/themes directory.", "Move up/down to choose a tool")],
     ["an unknown footer", theme.replace("enter select · esc back", "enter approve · esc back")],
     ["no header", theme.replace("Select Syntax Theme", "Select Tools")],
     ["footer only", "Select Syntax Theme\nenter select · esc back"],
