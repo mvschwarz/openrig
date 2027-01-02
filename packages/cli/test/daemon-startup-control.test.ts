@@ -901,6 +901,67 @@ describe("partial registration and rollback results are reported as they are", (
   });
 });
 
+describe("an earlier-named linked unit that's already stopped, where disable --now removes it and then exits 5", () => {
+  const EARLIER = "openrig-daemon.service";
+  const NOT_LOADED_AFTER_DISABLE = ok("", 5, `Removed "/home/you/.config/systemd/user/default.target.wants/${EARLIER}".\nRemoved "/home/you/.config/systemd/user/${EARLIER}".\nFailed to stop ${EARLIER}: Unit ${EARLIER} not loaded.\n`);
+
+  /** A linked unit for this home: disable --now takes both links, then finds no unit to stop. `after`: what the
+   *  manager reads once that has run. */
+  function withLinkedEarlier(over: { disable?: ProbeRun; after?: { enabled?: ProbeRun; show?: ProbeRun } } = {}) {
+    const world = linuxWorld();
+    const exec = world.ctx.probe.exec;
+    let removed = false;
+    const ran: string[] = [];
+    world.ctx.probe.exec = async (file, args, opts) => {
+      const key = [file, ...args].join(" ");
+      if (!key.includes(EARLIER)) return exec(file, args, opts);
+      ran.push(key);
+      if (key === `systemctl --user disable --now ${EARLIER}`) { removed = true; return over.disable ?? NOT_LOADED_AFTER_DISABLE; }
+      if (key === `systemctl --user is-enabled ${EARLIER}`) return removed ? over.after?.enabled ?? ok("not-found\n", 4) : ok("enabled\n");
+      if (key === `systemctl --user show ${EARLIER} -p ActiveState -p MainPID`) return over.after?.show ?? ok("MainPID=0\nActiveState=inactive\n");
+      return ok(["LoadState=loaded", "ActiveState=inactive", "SubState=dead", "MainPID=0", `FragmentPath=/home/you/.config/systemd/user/${EARLIER}`,
+        "NeedDaemonReload=no", "ExecStart={ path=/usr/bin/node ; argv[]=/usr/bin/node /usr/lib/node_modules/@openrig/cli/daemon/dist/index.js ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }",
+        `Environment=OPENRIG_HOME=${HOME}`, "EnvironmentFiles=", ""].join("\n"));
+    };
+    return { ...world, ran };
+  }
+  const turnedOff = `Turned off the systemd user unit ${EARLIER} (the name the earlier samples used)`;
+
+  it("on: it's turned off, and this home's unit is written and started", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = withLinkedEarlier();
+    expect(await turnStartupOn(world.ctx)).toBe(true);
+    expect(world.ran).toContain(`systemctl --user disable --now ${EARLIER}`);
+    expect(world.out.join("\n")).toContain(turnedOff);
+    expect(world.files.has(world.unitPath)).toBe(true);
+    expect(world.pid()).not.toBe(0);
+  });
+
+  it("off: it's turned off, and startup reads as off", async () => {
+    const world = withLinkedEarlier();
+    expect(await turnStartupOff(world.ctx)).toBe(true);
+    expect(world.out.join("\n")).toContain(turnedOff);
+    expect(world.err).toEqual([]);
+  });
+
+  it.each<[string, Parameters<typeof withLinkedEarlier>[0]]>([
+    ["it still runs", { after: { show: ok("MainPID=4100\nActiveState=active\n") } }],
+    ["it's still stopping", { after: { show: ok("MainPID=4100\nActiveState=deactivating\n") } }],
+    ["whether it runs can't be read", { after: { show: ok("", 1, "Failed to connect to bus: No medium found\n") } }],
+    ["it's still enabled", { after: { enabled: ok("enabled\n") } }],
+    ["whether it's registered can't be read", { after: { enabled: ok("", 1, "Failed to connect to bus: No medium found\n") } }],
+    ["the failure is another one", { disable: ok("", 1, "Failed to disable unit: Access denied\n") }],
+    ["systemctl timed out", { disable: { code: null, stdout: "", stderr: `Unit ${EARLIER} not loaded.\n`, failure: "systemctl timed out after 30 s" } }],
+  ])("on: still fails, writing nothing, when %s", async (_why, over) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = withLinkedEarlier(over);
+    expect(await turnStartupOn(world.ctx)).toBe(false);
+    expect(world.out.join("\n")).not.toContain(turnedOff);
+    expect(world.files.size).toBe(0);
+    expect(world.err[0]).toContain("the registration under the earlier samples' name couldn't be turned off");
+  });
+});
+
 describe("a stop that fell back to SIGTERM says so on success too", () => {
   it("on again: the manager's stop fails, SIGTERM stops it cleanly, and on says so, never 'started by hand'", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
