@@ -242,7 +242,8 @@ describe("reading the environment file", () => {
     expect(base).not.toHaveProperty("signOut"); expect(base).not.toHaveProperty("invite");
     for (const key of ["signOut", "invite"]) {
       for (const bad of ["", "//elsewhere.example.test/out", "http://studio.example.test/out", "javascript:alert(1)", "relative/out", "/a b",
-        "/a\\b", "https://user:pass@studio.example.test/out", "/x\u0000", 42, null, { url: "/out" }, `/${"x".repeat(2048)}`])
+        "/a\\b", "https://user:pass@studio.example.test/out", "/x\u0000", 42, null, { url: "/out" }, `/${"x".repeat(2048)}`,
+        "https:people.example.test/out", "https:/people.example.test/out"])
         await refused(write({ door: doorFile, [key]: bad }), `a ${key} that isn't a path`);
     }
   });

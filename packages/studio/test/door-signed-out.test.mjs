@@ -183,6 +183,8 @@ test("the account menu: the admitted person's email; Sign out and Invite people 
   // An invite the page can't use is left out.
   assert.doesNotMatch(accountHtml({ email: "a@example.test", invite: "javascript:alert(1)" }), /Invite people/);
   assert.doesNotMatch(accountHtml({ email: "a@example.test", invite: "//elsewhere.example.test" }), /Invite people/);
+  // An https URL not written as one ("https:host/..."): the browser would read it as a path on this Studio.
+  assert.doesNotMatch(accountHtml({ email: "a@example.test", invite: "https:people.example.test/i" }), /Invite people/);
 });
 
 test("Invite people's link: the door's when it names one, else the network's as before", () => {

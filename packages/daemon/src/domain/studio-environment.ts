@@ -234,6 +234,8 @@ export function agentPortRefusal(env: StudioEnvironment, own: { ui: number; sdk:
 export function doorLink(v: unknown): string | null {
   if (typeof v !== "string" || !v || v.length > 2048 || /[\u0000-\u0020\u007f\\]/.test(v)) return null;
   if (v.startsWith("/")) return v.startsWith("//") ? null : v;
+  // Written as an https URL ("https://…"): "https:host/…" parses, yet a browser reads it as a path on the Studio.
+  if (!/^https:\/\//i.test(v)) return null;
   try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password ? v : null; } catch { return null; }
 }
 

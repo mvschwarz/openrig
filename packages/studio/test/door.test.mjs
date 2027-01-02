@@ -643,7 +643,9 @@ test("viewerOf: behind a door the principal's email and no owner name; with no d
 test("doorLinkOf and loadConfig: signOut and invite are a same-origin path or an https URL, else nothing", () => {
   for (const ok of ["/out", "/door/sign-out?next=%2F", "https://studio.example.test/out", "https://people.example.test/i#x"]) assert.equal(doorLinkOf(ok), ok);
   for (const bad of [undefined, null, "", 42, "//elsewhere.example.test", "/\\elsewhere", "/a b", "http://studio.example.test/out", "javascript:alert(1)",
-    "https://user:pw@studio.example.test/", "out", "/x\u0000", `/${"x".repeat(2048)}`]) assert.equal(doorLinkOf(bad), null, JSON.stringify(bad));
+    "https://user:pw@studio.example.test/", "out", "/x\u0000", `/${"x".repeat(2048)}`,
+    // An https URL that isn't written as one: a browser reads it as a path on this Studio, so it would never reach the door.
+    "https:people.example.test/out", "https:/people.example.test/out"]) assert.equal(doorLinkOf(bad), null, JSON.stringify(bad));
   const d = tmp();
   const at = (c) => { const f = path.join(d, "c.json"); fs.writeFileSync(f, JSON.stringify({ port: 0, ...c })); return loadConfig(f, { HOME: d }); };
   assert.deepEqual([at({}).signOut, at({}).invite], [null, null]);
