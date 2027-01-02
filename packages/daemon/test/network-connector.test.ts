@@ -6934,7 +6934,7 @@ describe("network connector", () => {
         return (["Approved.", "Wait.", "Approved."] as const).map((text, i) => ({ text, at: new Date(t0 + i * 500).toISOString(), tr: `tr-aba${i}-${hubId}`, msg: `msg-aba${i}-${hubId}` }));
       };
       const writeNote = (hubId: string, n: { text: string; at: string; tr: string }) =>
-        notes.get(hubId)!.push({ id: n.tr, at: n.at, by: "person@n-net", byConnection: DANA, text: n.text });
+        (notes.get(hubId) ?? notes.set(hubId, []).get(hubId)!).push({ id: n.tr, at: n.at, by: "person@n-net", byConnection: DANA, text: n.text });
       const danaSaid = () => delivered().map((i) => i.summary).filter((x) => x.startsWith("Dana"));
 
       it("one writer's A, B, A half a second apart, from the request with the first delivered before the rest were read: three deliveries", async () => {
@@ -6962,6 +6962,44 @@ describe("network connector", () => {
         carry = copies();
         await pass(b.id);
         expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+      });
+
+      it("one writer's A delivered from the request with its copy lost, then B and A again only as copies after the request was closed here: three deliveries, across a restart", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-aba-lost");
+        await send(b.id, "req-aba-lost");
+        const three = aba(hubId);
+        writeNote(hubId, three[0]!);
+        await pass(b.id);
+        expect(danaSaid()).toHaveLength(1);
+        repo.update({ qitemId: "req-aba-lost", actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+        await pass(b.id);
+        carry = three.slice(1).map((n) => copyOf(hubId, "Dana", n.at, n.text, n.msg));
+        await pass(b.id);
+        vi.resetModules();
+        const fresh = await import("../src/domain/network/network-connector.js");
+        carry = three.slice(1).map((n) => copyOf(hubId, "Dana", n.at, n.text, n.msg));
+        await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+      });
+
+      it("two networks' requests with the same hub transition id: one paired with its copy doesn't hide the other's note, across a restart", async () => {
+        const rigs = new RigRepository(db), node2 = rigs.addNode(rigs.createRig("lab2").id, "impl", { runtime: "claude-code" });
+        db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-net2', ?, 'dev-impl@lab2', 'running')").run(node2.id);
+        const one = bind(), two = bindings.create({ session: "dev-impl@lab2", hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "tok-2", connection: "con_other", network: "net_other" }), r = networkHubRequestId(one, "req-net-one"), q = networkHubRequestId(two, "req-net-two");
+        await send(one.id, "req-net-one");
+        await send(two.id, "req-net-two");
+        const at = new Date().toISOString();
+        carry = [copyOf(r, "Dana", at, "Ship it.", "msg-net-one")];
+        await pass(one.id);
+        (notes.get(r) ?? notes.set(r, []).get(r)!).push({ id: "41", at, by: "person@n-net", byConnection: DANA, text: "Ship it." });
+        await pass(one.id);
+        (notes.get(q) ?? notes.set(q, []).get(q)!).push({ id: "41", at: new Date(Date.parse(at) + 3_000).toISOString(), by: "person@n-net", byConnection: DANA, text: "Hold it." });
+        await pass(two.id);
+        vi.resetModules();
+        const fresh = await import("../src/domain/network/network-connector.js");
+        await fresh.runNetworkBindingPass(deps, bindings.get(one.id)!);
+        await fresh.runNetworkBindingPass(deps, bindings.get(two.id)!);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Ship it.", "Dana noted on your network request: Hold it."]);
       });
 
       it("one writer's A, B, A: the first by its copy, then all three in the request, then the last two copies, across a restart: three deliveries", async () => {
