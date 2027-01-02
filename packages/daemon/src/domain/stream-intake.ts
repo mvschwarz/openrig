@@ -461,15 +461,17 @@ export class StreamIntakeCoordinator {
 
     if (configured === "queue.worker") {
       try {
-        const row = this.db
+        const rows = this.db
           .prepare(
             `SELECT s.session_name FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
              WHERE r.name = ? AND n.logical_id = ?
-             ORDER BY s.id DESC LIMIT 1`
+             ORDER BY r.archived_at IS NOT NULL ASC, s.id DESC`
           )
-          .get(STREAM_INTAKE_KERNEL_SEAT.rig, STREAM_INTAKE_KERNEL_SEAT.logicalId) as { session_name: string } | undefined;
-        if (row?.session_name && this.queueRepo.acceptsDestination(row.session_name)) {
-          return row.session_name;
+          .all(STREAM_INTAKE_KERNEL_SEAT.rig, STREAM_INTAKE_KERNEL_SEAT.logicalId) as { session_name: string }[];
+        for (const row of rows) {
+          if (row.session_name && this.queueRepo.acceptsDestination(row.session_name)) {
+            return row.session_name;
+          }
         }
       } catch {
         // Fallback or database error
