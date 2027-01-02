@@ -175,6 +175,114 @@ describe("reading the environment file", () => {
     await refused(write({ door: doorFile, account: { url: "javascript:alert(1)" } }), "account");
     await refused(write({ door: doorFile, network: { module: "../x.mjs" } }), "network");
   });
+
+  it("signOut and invite: a same-origin path or an https URL, read into the env and on into the UI's config", async () => {
+    const { doorFile, write } = setup();
+    const env = await readStudioEnvironment(write({ door: doorFile, signOut: "/door/sign-out", invite: "https://people.example.test/invite?for=studio" }), quiet);
+    expect(env).toMatchObject({ signOut: "/door/sign-out", invite: "https://people.example.test/invite?for=studio" });
+    const { uiConfig } = localStudioComposition({ ...options(), environmentFile: env });
+    expect(uiConfig).toMatchObject({ signOut: "/door/sign-out", invite: "https://people.example.test/invite?for=studio" });
+    // The other way round is fine too: an https sign-out, a path to invite.
+    expect(await readStudioEnvironment(write({ door: doorFile, signOut: "https://studio.example.test/out", invite: "/people" }), quiet))
+      .toMatchObject({ signOut: "https://studio.example.test/out", invite: "/people" });
+    // Unset: neither is read, and the UI's config carries neither.
+    const plain = await readStudioEnvironment(write({ door: doorFile }), quiet);
+    expect(plain.signOut).toBeUndefined(); expect(plain.invite).toBeUndefined();
+    const base = localStudioComposition({ ...options(), environmentFile: plain }).uiConfig as Record<string, unknown>;
+    expect(base).not.toHaveProperty("signOut"); expect(base).not.toHaveProperty("invite");
+  });
+
+  it("a dropped link's warning never carries its user name or password: they're masked", async () => {
+    const { doorFile, write } = setup();
+    for (const bad of ["https://user:pass@studio.example.test/out", "https:user:pass@studio.example.test/out", "http://ada:s3cret@people.example.test/i", "https://user:pa@ss@studio.example.test/out",
+      "//user:pass@studio.example.test/out", " https://user:pass@studio.example.test/out"]) {
+      const lines: string[] = [];
+      await readStudioEnvironment(write({ door: doorFile, signOut: bad }), { log: (line: string) => lines.push(line) });
+      const said = lines.find((l) => l.includes("warning: the signOut")) ?? "";
+      expect(said, bad).toContain("dropped");
+      for (const secret of ["pass", "pa@ss", "s3cret", "user:", "ada:"]) expect(said, bad).not.toContain(secret);
+      expect(said, bad).toContain("***@");
+    }
+    // A user name or password with a character a link can't hold (a space, a slash, "?", "#", a quote): nothing before the last "@"
+    // is shown, whatever it holds.
+    for (const bad of ["https://user:pa ss@studio.example.test/out", "https://user:p/ss@studio.example.test/out", "https://user:pa?ss@studio.example.test/out",
+      "https://user:pa#ss@studio.example.test/out", 'https://user:pa"ss@studio.example.test/out', "https://us er:pass@studio.example.test/out"]) {
+      const lines: string[] = [];
+      await readStudioEnvironment(write({ door: doorFile, signOut: bad }), { log: (line: string) => lines.push(line) });
+      const said = lines.find((l) => l.includes("warning: the signOut")) ?? "";
+      expect(said, bad).toContain("dropped");
+      expect(said, bad).toContain("***@studio.example.test/out");
+      // The value as shown (the file's own path, in the same line, isn't the link).
+      const shown = / the signOut (.*) isn't a path /.exec(said)?.[1] ?? "";
+      expect(shown, bad).toBe('"***@studio.example.test/out"');
+    }
+    // A query or fragment can carry a secret too (a token, a key, a signature): it isn't shown.
+    // (Dropped ones: a valid https link with a query is kept, and nothing is logged for it.)
+    for (const bad of ["http://studio.example.test/out?token=abc123", "relative/out#sig=abc123"]) {
+      const lines: string[] = [];
+      await readStudioEnvironment(write({ door: doorFile, invite: bad }), { log: (line: string) => lines.push(line) });
+      const said = lines.find((l) => l.includes("warning: the invite")) ?? "";
+      expect(said, bad).toContain("dropped");
+      expect(said, bad).not.toContain("abc123");
+      expect(said, bad).not.toContain("token=");
+    }
+  });
+
+  it("a signOut or invite the page can't use is dropped with a warning naming the field and the rule, and Studio still starts", async () => {
+    // The page and the host leave a bad door link out, so an optional link is never a reason to keep a whole Studio off behind its door.
+    const { doorFile, write } = setup();
+    for (const key of ["signOut", "invite"]) {
+      for (const bad of ["", "//elsewhere.example.test/out", "http://studio.example.test/out", "javascript:alert(1)", "relative/out", "/a b",
+        "/a\\b", "https://user:pass@studio.example.test/out", "/x\u0000", 42, null, { url: "/out" }, `/${"x".repeat(2048)}`]) {
+        const lines: string[] = [];
+        const env = await readStudioEnvironment(write({ door: doorFile, [key]: bad }), { log: (line: string) => lines.push(line) });
+        expect(env, JSON.stringify(bad)).not.toHaveProperty(key);
+        expect(lines.some((l) => l.includes(`warning: the ${key}`) && l.includes("https://") && l.includes("dropped")), JSON.stringify(bad)).toBe(true);
+      }
+    }
+  });
+
+  it("an https link written without its // ('https:host/...'): dropped with a warning naming the field, and Studio still starts", async () => {
+    const { doorFile, write } = setup();
+    // It parses as https, yet a browser reads it as a path on the Studio's own address: the page and the host drop it. A file that
+    // has one started Studio before (with a link that went nowhere), so it isn't a reason to keep Studio off now.
+    for (const key of ["signOut", "invite"]) {
+      for (const bad of ["https:people.example.test/out", "https:/people.example.test/out"]) {
+        const lines: string[] = [];
+        const env = await readStudioEnvironment(write({ door: doorFile, [key]: bad }), { log: (line: string) => lines.push(line) });
+        expect(env).not.toHaveProperty(key);
+        expect(lines.some((l) => l.includes(`warning: the ${key}`) && l.includes("https://") && l.includes("dropped"))).toBe(true);
+      }
+    }
+  });
+
+  it("doorTimeoutMs: a whole number of milliseconds from 500 to 30000, read into the env and on into the UI's config", async () => {
+    const { doorFile, write } = setup();
+    for (const ms of [500, 8000, 30000]) {
+      const env = await readStudioEnvironment(write({ door: doorFile, doorTimeoutMs: ms }), quiet);
+      expect(env.doorTimeoutMs).toBe(ms);
+      expect(localStudioComposition({ ...options(), environmentFile: env }).uiConfig).toMatchObject({ doorTimeoutMs: ms });
+    }
+    // Unset: the UI's config carries none, so the UI keeps its own bound.
+    const plain = await readStudioEnvironment(write({ door: doorFile }), quiet);
+    expect(plain.doorTimeoutMs).toBeUndefined();
+    expect(localStudioComposition({ ...options(), environmentFile: plain }).uiConfig).not.toHaveProperty("doorTimeoutMs");
+    for (const bad of [0, 499, 30001, 1500.5, -1, "2000", null, true, [2000]])
+      await refused(write({ door: doorFile, doorTimeoutMs: bad }), "a doorTimeoutMs that isn't a whole number of milliseconds from 500 to 30000");
+  });
+
+  it("pressDuties: true or false, read into the env and on into the UI's config; unset, the UI's default", async () => {
+    const { doorFile, write } = setup();
+    for (const on of [false, true]) {
+      const env = await readStudioEnvironment(write({ door: doorFile, pressDuties: on }), quiet);
+      expect(env.pressDuties).toBe(on);
+      expect(localStudioComposition({ ...options(), environmentFile: env }).uiConfig).toMatchObject({ pressDuties: on });
+    }
+    const plain = await readStudioEnvironment(write({ door: doorFile }), quiet);
+    expect(plain.pressDuties).toBeUndefined();
+    expect(localStudioComposition({ ...options(), environmentFile: plain }).uiConfig).not.toHaveProperty("pressDuties");
+    for (const bad of ["false", 0, null, {}, []]) await refused(write({ door: doorFile, pressDuties: bad }), "a pressDuties that isn't true or false");
+  });
 });
 
 describe("a declared port", () => {

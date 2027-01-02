@@ -6,6 +6,7 @@ import { stateChipTpl, stateMark, stateNote } from "./state-chip.mjs";   // a he
 import { SEAT_WORDS, SEAT_KIND } from "./everything.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
 import { qs } from "../../shell/html.mjs";
+import { renewOnce } from "../../shell/renew.mjs";
 import { busyTyping } from "../../shell/cache.mjs";
 import { markdown, limited } from "../../shell/markdown.mjs";
 // One template layer (shell/tpl.mjs: lit-html, escaping by default; keyed rows update in place).
@@ -2749,6 +2750,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         clearTimeout(talkTimer); tl.textContent = f.why === "plain" && agentSeat ? TMODE.quitLine : f.line; tl.classList.add("warn");
         talkTimer = setTimeout(() => { talkTimer = null; if (signal.aborted) return; showFront(); }, TALK_LINE_MS);
       },
+      renew: () => !signal.aborted && renewOnce(),
       onGeometry: paired ? (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); } : null,
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;

@@ -100,6 +100,6 @@ test("a refused Later or Bring back is said on the action card, as on any card (
   const src = (await import('node:fs')).readFileSync(new URL('../web/places/needs/index.mjs', import.meta.url), 'utf8');
   assert.match(src, /if \(isActionCard\(i\)\) return actionCard\(i, r, data, named, notes\.get\(keyOf\(i\)\) \?\? null\);/);
   assert.match(src, /n\?\.outcome === "refused" && typeof n\.why === "string" && n\.why \? html`<p class="warn" role="status" data-refused>\$\{n\.why\}<\/p>`/);
-  // The layer write's refusal is stored under the card's own key (the Later button's data-id).
-  assert.match(src, /if \(res\.ok === false\) notes\.set\(ds\.id, \{ outcome: "refused", why: res\.why \}\)/);
+  // The layer write's refusal is stored under the card's own key (the Later button's data-id); signed out, the page says that instead.
+  assert.match(src, /if \(res\.ok === false && !res\.signedOut\) notes\.set\(ds\.id, \{ outcome: "refused", why: res\.why \}\)/);
 });

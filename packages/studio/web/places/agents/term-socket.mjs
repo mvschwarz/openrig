@@ -10,7 +10,9 @@
 // page can say it wasn't sent), and the page is told 'down' with a way to reconnect. Nothing typed while it's down is kept or replayed: a
 // sign-in code typed into a dead socket must never arrive late.
 //
-// Why sockets close: a network drop, a host restart or Core can close it any time; every close is 'down'.
+// Why sockets close: a network drop, a host restart or Core can close it any time; every close is 'down'. Behind a door, a door that wants
+// the person to sign in again closes it with 4005: that reloads the page once (shell/renew.mjs); when the guard refuses, it's 'down' too.
+import { RENEW_CLOSE } from "../../shell/renew.mjs";
 
 // Keys Core's terminal takes by name (tmux key names); everything else goes as literal text.
 const NAMED = { "\r": "Enter", "\x7f": "BSpace", "\t": "Tab", "\x1b": "Escape", "\x03": "C-c", "\x04": "C-d", "\x1a": "C-z", "\x0c": "C-l",
@@ -37,11 +39,12 @@ export const EARLY_MAX_FRAMES = 32;
  * 'connecting' | 'open' | 'down', with info { everOpened, code, reason, error } on 'down' (everOpened: THIS attempt ever opened).
  * onGeometry: the pane's size, from Core's geometry frame (a BINARY frame of UTF-8 JSON {"type":"geometry","cols":N,"rows":M}, sent only to a
  * socket opened with ?geometry=1; output is always a text frame, so the two never mix). Never written to the terminal.
+ * renew: the reload-once guard for 4005 (it returns true when it reloaded).
  * onTalk: Talk's lines from Core (a socket opened with ?talk=1; routes/terminal-ws.ts), as talkFrame reads them. Never written to the
  * terminal: a line there was wiped by the agent's next redraw.
- * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onTalk?: ((f: any) => void) | null }} o
+ * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, renew?: () => boolean, onGeometry?: ((cols: number, rows: number) => void) | null, onTalk?: ((f: any) => void) | null }} o
  */
-export function termConnection({ connect, term, typing, onState, onGeometry = null, onTalk = null }) {
+export function termConnection({ connect, term, typing, onState, renew = () => false, onGeometry = null, onTalk = null }) {
   let ws = null, gen = 0, state = "", opened = false;
   /** What was typed while this attempt connects, in order (frames), sent when it opens. @type {any[]} */
   let early = [], earlyChars = 0, earlyOver = false;
@@ -92,6 +95,10 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     };
     ws.onclose = (e) => {
       if (my !== gen) return;
+      if (e?.code === RENEW_CLOSE) {
+        if (typing) { term.options.disableStdin = true; term.blur?.(); }   // nothing goes in while the page reloads
+        if (renew()) return;
+      }
       const code = Number(e?.code) || 0;
       // Core refused what was typed while it connected (more than it keeps before the pane is attached): none of it reached the pane.
       if (code === 1009 && flushed > 0) { const lost = flushed; flushed = 0; earlyChars = lost; }

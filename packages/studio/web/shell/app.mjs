@@ -7,6 +7,7 @@ import { backOf, backWords } from "./back.mjs";
 import { PLACES } from "./registry.mjs";
 import { esc } from "./html.mjs";
 import { api } from "./api.mjs";
+import { keepSignedOutBand, signIn, signOut, setBehindDoor } from "./session.mjs";
 import { peopleOutcome } from "./people.mjs";
 import { swrCache, busyTyping } from "./cache.mjs";
 import { updateWatch, onReach, UPDATE_WORDS, TURN_ON_WORDS, TURNING_FRESH_MS, turningOf, bandOf, watchAdded, reloadKeepingTyped, resumeCarry } from "./update.mjs";
@@ -17,7 +18,7 @@ import { wipBand, installWip } from "./wip.mjs";   // the work-in-progress line 
 import "../kit/drawer.mjs";     // <or-drawer>: the one drawer (beside for reading)
 import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
-import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, mergeDoorInfo, productLabel } from "./frame.mjs";
 import { titleSync } from "./title.mjs";   // the Needs-you count in the tab title and the opt-in app-icon badge
 import { needsWatch } from "./needs-watch.mjs";
 import { needsAlerts } from "./needs-alerts.mjs";
@@ -104,8 +105,8 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     askAbout: ({ item, agent, ref, title }) => go(href({ agent: agent || S.info.lead || "everything", tab: "conv", about: item }) + (ref ? `&ref=${encodeURIComponent(ref)}` : "") + (title ? `&title=${encodeURIComponent(title)}` : "")),
     peek: (target) => go(withPeek(target)),
     get me() { return S.info.me; },
-    // Who signed in, as the account menu shows them ({ email, name? }; null on a Studio with no sign-in): People's "(you)" card.
-    get viewer() { return S.info.viewer ?? null; },
+    // Who signed in, as the account menu shows them ({ email, name? }; null on a Studio with no door): People's "(you)" card.
+    get viewer() { return viewerNow(); },
     // The sign-in door in front of this Studio (its info carries a Sign out): it serves the sign-in routes, so People invites in place and
     // lists who can open it. Core on its own has none (local only). access: the viewer's role at the door ("owner", "collaborator", ...).
     get behindDoor() { return !!S.info.signOut; },
@@ -152,7 +153,9 @@ const hereName = () => (S.info.machinePage?.studio ? MACHINE.name(workspaceName(
 // Your mode: At my desk, the one that's live; Away is coming soon.
 // Nothing is stored. Its home is the account menu.
 /** Who is reading, as the account menu names them: the verified sign-in's address (the host reads it), else the registered person. */
-const viewerEmail = () => S.info.viewer?.email ?? "";
+// Behind a door the host's me is the admitted person ({ name, email }); with no door it's this computer's owner ({ name }, no email).
+const viewerEmail = () => (typeof S.info.me?.email === "string" ? S.info.me.email : "");
+const viewerNow = () => (viewerEmail() ? { email: viewerEmail(), ...(S.info.me?.name ? { name: String(S.info.me.name) } : {}) } : null);
 // "Viewing as" names only the person Studio resolved for Needs you (the pick, else this browser's default). With none, it names nobody, so
 // it can never disagree with Needs you's "Choose who you're viewing as…".
 const viewingName = () => S.info.person?.name ?? "";
@@ -223,7 +226,7 @@ function headerNodes() {
   const shown = mp ? { ...links, account: "" } : links;
   return placesNodes() + helpHtml(links.help)
     + accountHtml({ email: viewerEmail(), name: S.info.me?.name ?? "", links: shown,
-      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp,
+      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp, invite: typeof S.info.invite === "string" ? S.info.invite : "", signOut: !!S.info.signOut,
       iconBadge: { supported: title.supported, on: title.isOn(), why: S.iconBadgeWhy },
       needsAlerts: { supported: alerts.supported, on: alerts.isOn(), why: S.needsAlertsWhy } });
 }
@@ -441,7 +444,7 @@ function shell() {
     + `<div slot="sidebar" class="vside"></div>${wipBand()}${updateBand()}<div class="vmain" tabindex="-1"></div>${drawerHtml(null)}</openrig-shell>`;
   sh = app.querySelector(":scope > openrig-shell");
   // The icon-only strip's label beside its icon is the kit shell's own (1.33.0).
-  drawHeader(); drawExposed();   // an exposure read before the shell existed is drawn now
+  drawHeader(); drawExposed(); drawSignedOut();   // an exposure, or being signed out, before the shell existed is drawn now
   return sh;
 }
 
@@ -453,6 +456,10 @@ function drawExposed() {
   if (S.info?.exposed?.why) sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", exposedBand());
 }
 
+// Signed out behind a door (session.mjs): a band on every page, with Sign in, until a good answer comes back. A Studio with no door never
+// shows it.
+const drawSignedOut = keepSignedOutBand(() => app.querySelector(":scope > openrig-shell"));
+
 // Studio updating under the open page (update.mjs: running boxes update themselves, and the reload must be gentle). The
 // same band, in place, never a remount: "isn't answering ... may be updating" while this Studio's server is away, then "has been updated"
 // with Reload once it answers with another version. Reload carries what the person typed into the same boxes.
@@ -463,6 +470,9 @@ const onInfo = (/** @type {any} */ next) => {
   // The Funnel exposure band follows every accepted read (Core restarts the same Studio build when its funnels change): added, kept or
   // removed in place, never remounting the page.
   const ex = mergeExposed(S.info, next); if (ex.changed) { S.info = ex.info; drawExposed(); }
+  // The person the door admits now, and whether a door is in front (a first read that failed left none): the account menu names them,
+  // and a door's sign-in refusal reads as signed out only behind a door.
+  const dr = mergeDoorInfo(S.info, next); if (dr.changed) { S.info = dr.info; setBehindDoor(S.info.door === true); drawHeader(); }
   const m = mergeNetworkInfo(S.info, next); if (!m.changed) return;
   S.info = m.info; drawHeader(); document.dispatchEvent(new CustomEvent("studio-network"));
 };
@@ -635,6 +645,10 @@ document.addEventListener("click", (e) => {
   if (t.dataset.turnedOpen !== undefined || t.dataset.turnedDismiss !== undefined) { turnOn.added = null; drawUpdate(); if (t.dataset.turnedDismiss !== undefined) return; }
   if (t.dataset.sidebar) { toggleSidebar(t); return; }
   if (t.id === "vx") { go(withPeek(null), { replace: true }); return; }
+  if (t.dataset.signin !== undefined) { signIn(); return; }   // the band's, and any place's "Sign in" / "Sign in to send"
+  if (t.dataset.signout !== undefined && S.info.signOut) {
+    signOut(/** @type {HTMLButtonElement} */ (t), { to: S.info.signOut, say: (w) => { const m = app.querySelector("#youmsg"); if (m) m.textContent = w; } }); return;
+  }
   if (t.dataset.peopleRetry) { loadPeople(); drawYouMenu(); return; }
   if (t.dataset.person || t.dataset.personDefault) {
     api("/api/studio/person", { method: "POST", body: { person: t.dataset.personDefault ? null : t.dataset.person } }).then(async (r) => {
@@ -669,6 +683,7 @@ addEventListener("pagehide", saveScroll);
 
 // Who and where: the host's own answer (workspace name, the lead, the resolved person). Missing: neutral words, never invented.
 S.info = await api("/api/studio/info").then((r) => (r.ok === false ? S.info : r)).catch(() => S.info); drawExposed();
+setBehindDoor(S.info.door === true);   // only behind a door is a sign-in refusal read as signed out
 upd.start(S.info);   // the version this page's code came with
 // A Studio that knows no owner's zone yet (its config names none) takes this browser's, once: its Press then follows the person's day.
 let ownerZoneReady = false;

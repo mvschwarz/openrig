@@ -10,15 +10,26 @@
 // first). It was dropped here, so a page could only branch on a stub's reason, never the real one.
 // It keeps a short machine `code` the same way (Files' save: "maybe_saved", a write whose outcome isn't known, so Save stays off). It was
 // dropped here, so the page re-enabled Save after an uncertain write and a second press sent it again.
+// Behind a door (server/door.md): its renew answer reloads the page once (renew.mjs), and its refusal marks this Studio signed out until a
+// good answer comes back (session.mjs). The answer itself is returned as before, with signedOut: true on a refusal, so the page that asked
+// can keep what the person typed and say why. A Studio with no door never answers either way.
 import { noteReach } from "./update.mjs";
+import { isRenew, renewOnce } from "./renew.mjs";
+import { signedOutBy, setSignedOut } from "./session.mjs";
 const GATEWAY_DOWN = new Set([502, 503, 504, 520, 521, 522, 523, 524, 530]);
 const isObj = (/** @type {unknown} */ v) => !!v && typeof v === "object" && !Array.isArray(v);
+// Each request's place in the order it was sent, and the latest one whose answer said whether the page is signed in: an answer changes
+// that only when its request was sent after the one that last did, so a slow older success never undoes a newer sign-out (nor an older
+// refusal a newer success).
+let sent = 0, said = 0;
 export async function api(path, init = {}) {
+  const mine = ++sent;
   const opts = { ...init, headers: { accept: "application/json", ...(init.body && typeof init.body !== "string" ? { "content-type": "application/json" } : {}), ...(init.headers ?? {}) } };
   if (opts.body && typeof opts.body !== "string") opts.body = JSON.stringify(opts.body);
   let res;
   try { res = await fetch(path, { credentials: "same-origin", ...opts }); }
   catch (e) { if (!init.signal?.aborted && e?.name !== "AbortError") noteReach(0); return { ok: false, status: 0, why: "This machine isn't answering." }; }
+  if (isRenew(res)) renewOnce();
   let body = null; try { body = await res.json(); } catch { /* not JSON */ }
   // Reach (update.mjs): any answer from this Studio means it's there. A gateway's own answer (cloudflared's 502 or Cloudflare's 52x/530 in
   // front of a Hosted Studio whose UI is restarting) means it isn't. Studio's own 5xx always carry its JSON (a `why`,
@@ -28,8 +39,10 @@ export async function api(path, init = {}) {
     || typeof body.ok === "boolean" || typeof body.outcome === "string" || typeof body.kind === "string");
   const unreached = GATEWAY_DOWN.has(res.status) && !studioAnswer;
   noteReach(unreached ? 0 : res.status);
+  const signedOut = signedOutBy(res, body);
+  if ((signedOut || res.ok) && mine > said) { said = mine; setSignedOut(!!signedOut); }
   const terminalUnavailable = body?.code === 4503 && /^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/terminal$/.test(path);
-  if (!res.ok) return { ok: false, status: res.status, ...(unreached ? { unreached: true } : {}), ...(terminalUnavailable ? { code: 4503 } : typeof body?.code === "string" && /^[a-z_]{1,40}$/.test(body.code) ? { code: body.code } : {}), ...(typeof body?.outcome === "string" ? { outcome: body.outcome } : {}), ...(body?.terminal === true ? { terminal: true } : {}), ...(body?.waiting === true ? { waiting: true } : {}), ...(body?.asleep === true ? { asleep: true } : {}), ...(body?.cantWake === true ? { cantWake: true } : {}), ...(body?.update === true ? { update: true } : {}), ...(body?.asleep === true && typeof body?.about === "string" && body.about.length <= 4000 ? { about: body.about } : {}), ...(body?.unknown === true ? { unknown: true } : {}), ...(body?.unreachable === true ? { unreachable: true } : {}), ...(typeof body?.kind === "string" && /^[a-z_]{1,40}$/.test(body.kind) ? { kind: body.kind } : {}), ...(typeof body?.reason === "string" && /^[a-z_-]{1,40}$/.test(body.reason) ? { reason: body.reason } : {}),
+  if (!res.ok) return { ok: false, status: res.status, ...(unreached ? { unreached: true } : {}), ...(signedOut ? { signedOut: true } : {}), ...(terminalUnavailable ? { code: 4503 } : typeof body?.code === "string" && /^[a-z_]{1,40}$/.test(body.code) ? { code: body.code } : {}), ...(typeof body?.outcome === "string" ? { outcome: body.outcome } : {}), ...(body?.terminal === true ? { terminal: true } : {}), ...(body?.waiting === true ? { waiting: true } : {}), ...(body?.asleep === true ? { asleep: true } : {}), ...(body?.cantWake === true ? { cantWake: true } : {}), ...(body?.update === true ? { update: true } : {}), ...(body?.asleep === true && typeof body?.about === "string" && body.about.length <= 4000 ? { about: body.about } : {}), ...(body?.unknown === true ? { unknown: true } : {}), ...(body?.unreachable === true ? { unreachable: true } : {}), ...(typeof body?.kind === "string" && /^[a-z_]{1,40}$/.test(body.kind) ? { kind: body.kind } : {}), ...(typeof body?.reason === "string" && /^[a-z_-]{1,40}$/.test(body.reason) ? { reason: body.reason } : {}),
     // A refused write's own account of the item as it is now: Needs you's 409 'changed' carries the closed item (so the page can tell this
     // answer having landed from someone else's), where it was already answered, what happened next on another machine, and whether part
     // of a multi-part answer was taken. Dropping them made every such answer read "isn't waiting on you any more".

@@ -722,7 +722,7 @@ test("hosted: the Manage network link is the configured https account page with 
   // when the host sends it, and escaped.
   const frame = fs.readFileSync(new URL("../web/shell/frame.mjs", import.meta.url), "utf8");
   assert.match(frame, /account: info\?\.account\?\.href \? String\(info\.account\.href\) : ""/);
-  assert.match(frame, /const item = \(href, words, extra = ""\) => \(href \? `<a role="menuitem" href="\$\{esc\(href\)\}"/);
+  assert.match(frame, /const item = \(href, words, extra = "", attrs = ""\) => \(href \? `<a role="menuitem" href="\$\{esc\(href\)\}"\$\{attrs\}>/);
   assert.match(frame, /item\(links\.account, WORDS\.account\)/);
 });
 
