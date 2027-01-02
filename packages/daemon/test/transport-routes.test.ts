@@ -311,6 +311,32 @@ describe("transport routes", () => {
     } finally { setSelfHostId(prior); }
   });
 
+  // A broadcast's named seats are read as a send reads its seat, and as that seat's status reads it (a relay's typing_off check
+  // asks the status). Red before: the four-part form found no seat, and the three-part form reached the other seat below,
+  // whose attached tmux session keeps that name.
+  it("#19 — a broadcast naming a seat at THIS daemon's own location reaches it here, even when another seat's tmux session keeps that name", async () => {
+    const { rig } = seedRig();
+    const other = rigRepo.addNode(rig.id, "aux.worker", { role: "worker", runtime: "terminal" });
+    sessionRegistry.registerClaimedSession(other.id, "dev-impl@my-rig@host-self-19");
+    sessionRegistry.updateBinding(other.id, { attachmentType: "tmux", tmuxSession: "dev-impl@my-rig@host-self-19", tmuxPane: "%9" });
+    const prior = getSelfHostId();
+    setSelfHostId("host-self-19");
+    try {
+      const app = sendApp(true);
+      onNetwork("net-19");
+      const broadcast = (sessions: string[]) => app.request("/api/transport/broadcast", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+        body: JSON.stringify({ sessions, text: "named at this location" }) });
+      expect((await broadcast(["dev-impl@my-rig@host-self-19"])).status).toBe(200);
+      expect((await broadcast(["dev-qa@my-rig@host-self-19@net-19"])).status).toBe(200);
+      expect(outboxRows().map((r) => [r["destination_session"], r["delivery_state"]]))
+        .toEqual([["dev-impl@my-rig", "delivered"], ["dev-qa@my-rig", "delivered"]]);
+      // Another location keeps today's outcome: no seat is found and nothing is sent.
+      expect(await (await broadcast(["dev-impl@my-rig@host-other"])).json()).toMatchObject({ sent: 0 });
+      expect(outboxRows()).toHaveLength(2);
+    } finally { setSelfHostId(prior); }
+  });
+
   // Was: "a REFUSED send writes NO outbox row". The refusal class is RULED DELETED
   // (PM (A), 2026-08-11) — a disagreeing body claim is superseded, not refused — so
   // the send now DELIVERS and the row records the wire identity. What this pin is

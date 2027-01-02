@@ -28,7 +28,8 @@ import { resolveAuthoredRecapPointer, resolveSeatRecapDirectory, retireRebuildRe
 import { buildRebuildPrimingChain } from "../domain/rebuild-priming-chain.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
-import { localSeatAddress, transportSenderSession } from "./require-sender-identity.js";
+import { transportSenderSession } from "./require-sender-identity.js";
+import { requestedSeat } from "./requested-seat.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
@@ -37,6 +38,13 @@ import { renameSeat } from "./seat-rename.js";
 import { readSeatRigCliReport } from "../domain/seat-rig-cli-report.js";
 
 export const seatRoutes = new Hono();
+
+/** The seat a route's :seatRef names. Every seat verb reads it as status, send and capture do (requestedSeat), so a status read and
+ *  the command or switch after it reach the same seat. */
+function seatRefOf(c: Context): string {
+  const ref = c.req.param("seatRef");
+  return ref === undefined ? "" : requestedSeat(c, ref);
+}
 
 // Slice 16: a runtime switch's retired predecessor, or its staged successor before commit, doesn't act as the seat here
 // either (the queue and send's narrow check). Reads, other callers and requests without a generation go on as before;
@@ -59,7 +67,7 @@ seatRoutes.post("/set-input-route/:seatRef", async c => {
   const repo = c.get("rigRepo" as never) as RigRepository;
   if (!guard) return c.json({ error: "Delivery guard unavailable." }, 503);
   try {
-    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
+    const target = guard.target(seatCommandRef(guard, seatRefOf(c)));
     await guard.custody([target.nodeId], async () => {
       const node = repo.db.prepare("SELECT rig_id,input_route FROM nodes WHERE id=?").get(target.nodeId) as { rig_id: string; input_route: "typed" | "native" };
       if (node.input_route === body.route) return;
@@ -89,7 +97,7 @@ seatRoutes.post("/command/:seatRef", async c => {
     const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
     if (!channel || !guard) return c.json({ error: "Native cancellation unavailable." }, 503);
     try {
-      const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
+      const target = guard.target(seatCommandRef(guard, seatRefOf(c)));
       const receipt = await guard.custody([target.nodeId], async () => {
         if (c.req.raw.signal.aborted && !channel.outbox.runnerReceipt(body.requestId as string))
           throw Object.assign(new Error("Caller cancelled before native admission."), { code: "caller_cancelled" });
@@ -106,7 +114,7 @@ seatRoutes.post("/command/:seatRef", async c => {
   const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
   if (!transport?.deliveryGuard) return c.json({ error: "Native transport unavailable." }, 503);
   try {
-    const target = transport.deliveryGuard.target(seatCommandRef(transport.deliveryGuard, c.req.param("seatRef")));
+    const target = transport.deliveryGuard.target(seatCommandRef(transport.deliveryGuard, seatRefOf(c)));
     const result = await transport.sendNativeWake(target.session, body.question, body.requestId, transportSenderSession(c) ?? "unknown");
     return c.json(result, result.ok ? result.runnerReceipt?.stage === "completed" ? 200 : 202 : 409);
   } catch (error) { return c.json({ error: (error as Error).message, code: (error as { code?: string }).code }, 409); }
@@ -116,7 +124,7 @@ seatRoutes.get("/command/:seatRef", c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable." }, 503);
   try {
-    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
+    const target = guard.target(seatCommandRef(guard, seatRefOf(c)));
     const id = c.req.query("requestId");
     if (!id) return c.json({ error: "requestId required." }, 400);
     const receipt = new OutboxHandler(guard.db).runnerReceipt(id);
@@ -140,7 +148,7 @@ seatRoutes.post("/set-typing-guard/:seatRef", async c => {
   // the guard records it as unattributed. The body never names the actor.
   const actor = transportSenderSession(c) ?? null;
   try {
-    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
+    const target = guard.target(seatCommandRef(guard, seatRefOf(c)));
     const preference = await guard.set(target.nodeId, { mode: body.mode ?? (body.enabled ? "hold" : "off") }, actor, body.reason,
       undefined, () => {
         // Leaving hold: one notice follows the effective transition. Nothing held is typed.
@@ -161,7 +169,7 @@ seatRoutes.get("/wake-window/:seatRef", c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
   try {
-    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
+    const target = guard.target(seatCommandRef(guard, seatRefOf(c)));
     return c.json({ ok: true, session: target.session, ...readWakeWindow(guard.db, target.nodeId) });
   } catch (error) {
     return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
@@ -178,7 +186,7 @@ seatRoutes.post("/wake-window/:seatRef", async c => {
   }
   const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
   let target: ReturnType<typeof guard.target>;
-  try { target = guard.target(seatCommandRef(guard, c.req.param("seatRef"))); } catch (error) {
+  try { target = guard.target(seatCommandRef(guard, seatRefOf(c))); } catch (error) {
     return c.json({ ok: false, code: (error as { code?: string }).code ?? "guard_target_unknown", error: (error as Error).message }, 404);
   }
   try {
@@ -193,7 +201,7 @@ seatRoutes.get("/held-messages/:seatRef", c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
   try {
-    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
+    const target = guard.target(seatCommandRef(guard, seatRefOf(c)));
     const outbox = new OutboxHandler(guard.db);
     const guarded = (c.get("sessionTransport" as never) as SessionTransport | undefined)?.guardedDelivery;
     const id = c.req.query("id");
@@ -222,7 +230,7 @@ seatRoutes.post("/retire-held-message/:seatRef/:id", async c => {
   const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
   if (typeof body.reason !== "string" || !body.reason.trim()) return c.json({ error: "Reason required" }, 400);
   try {
-    const target = guard.target(seatCommandRef(guard, c.req.param("seatRef")));
+    const target = guard.target(seatCommandRef(guard, seatRefOf(c)));
     const outbox = new OutboxHandler(guard.db); const id = c.req.param("id");
     if (outbox.getById(id)?.guardBinding?.nodeId !== target.nodeId) return c.json({ error: "No held message for this node and ID" }, 404);
     const entry = outbox.retire(id, actor, body.reason);
@@ -249,9 +257,10 @@ seatRoutes.get("/status/:seatRef", async (c) => {
     compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined,
     // Why an awake on_demand seat isn't sleeping now: the reaper's latest decision, when the reaper runs here.
     reaperDecision: (nodeId) => (c.get("seatReaper" as never) as import("../domain/seat-reaper-service.js").SeatReaperService | undefined)?.decisionFor(nodeId) ?? null });
-  // A seat at this machine's own location is this machine's, as send, capture and transcript read it. Another machine's relay
-  // asks here which seat a name reaches (typing-off.ts seatOn), so its typing_off choice follows the seat in that form too.
-  const seatRef = localSeatAddress(c.req.param("seatRef")!, rigRepo.db);
+  // A seat at this machine's own location is this machine's, as send, capture, transcript and every other seat verb read it.
+  // Another machine's relay asks here which seat a name reaches (typing-off.ts seatOn), so its typing_off choice follows the
+  // seat in that form too.
+  const seatRef = seatRefOf(c);
   const result = service.getStatus(seatRef);
 
   if (result.ok) {
@@ -311,7 +320,7 @@ seatRoutes.get("/status/:seatRef", async (c) => {
 /** #5208: where each tool hook a Codex seat declares stands. It starts one short-lived Codex to ask, when a hook is written. */
 seatRoutes.get("/codex-tool-hooks/:seatRef", async (c) => {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
-  const result = new SeatStatusService({ rigRepo }).getStatus(localSeatAddress(c.req.param("seatRef")!, rigRepo.db));
+  const result = new SeatStatusService({ rigRepo }).getStatus(seatRefOf(c));
   if (!result.ok) return c.json(result, result.code === "seat_ambiguous" ? 409 : result.code === "seat_ref_required" ? 400 : 404);
   const { status } = result;
   const node = rigRepo.db.prepare(`
@@ -503,7 +512,7 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
   const waitingOnPerson = new Promise<RuntimeSwitchWaiting>((resolve) => { announce = resolve; });
   const run = runtimeSwitchService(c).setRuntime({
     onWaitingForPerson: (waiting) => announce(waiting),
-    seatRef: c.req.param("seatRef")!, runtime: fields.runtime ?? "", reason: fields.reason ?? "",
+    seatRef: seatRefOf(c), runtime: fields.runtime ?? "", reason: fields.reason ?? "",
     requestedBy: transportSenderSession(c) ?? null, dryRun: body["dryRun"] === true,
     ...(fields.model ? { model: fields.model } : {}), ...(fields.effort ? { effort: fields.effort } : {}),
     ...(fields.codexConfigProfile ? { codexConfigProfile: fields.codexConfigProfile } : {}),
@@ -536,7 +545,7 @@ seatRoutes.post("/set-runtime/:seatRef", async (c) => {
 seatRoutes.post("/set-runtime/:seatRef/confirm", async (c) => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
   const result = runtimeSwitchService(c).confirm({
-    seatRef: c.req.param("seatRef")!, switchId: typeof body["switchId"] === "string" ? body["switchId"] : "",
+    seatRef: seatRefOf(c), switchId: typeof body["switchId"] === "string" ? body["switchId"] : "",
     note: typeof body["note"] === "string" ? body["note"] : "", actorSession: transportSenderSession(c) ?? null,
     generation: c.req.header(OCCUPANT_GENERATION_HEADER) ?? null,
   });
@@ -545,10 +554,10 @@ seatRoutes.post("/set-runtime/:seatRef/confirm", async (c) => {
 
 seatRoutes.post("/set-runtime/:seatRef/recover", async (c) => {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
-  const status = new SeatStatusService({ rigRepo }).getStatus(c.req.param("seatRef")!);
+  const status = new SeatStatusService({ rigRepo }).getStatus(seatRefOf(c));
   if (!status.ok) return c.json(status, status.code === "seat_ambiguous" ? 409 : status.code === "seat_ref_required" ? 400 : 404);
   const nodeId = rigRepo.getRig(status.status.rig_id)?.nodes.find((node) => node.logicalId === status.status.logical_id)?.id;
-  if (!nodeId) return c.json({ ok: false, code: "seat_not_found", message: `No seat ${c.req.param("seatRef")}.` }, 404);
+  if (!nodeId) return c.json({ ok: false, code: "seat_not_found", message: `No seat ${seatRefOf(c)}.` }, 404);
   const result = await runtimeSwitchService(c).recover(nodeId);
   return result.ok ? c.json(result) : c.json(result, 409);
 });
@@ -564,7 +573,7 @@ const handoverHandler = (checked: boolean) => async (c: Context) => {
     message: "Use the checked handover route to enforce expectOccupant." }, 409);
   const service = new SeatHandoverService(handoverDeps(c));
   const result = await service.handover({
-    seatRef: c.req.param("seatRef")!,
+    seatRef: seatRefOf(c),
     reason: typeof body["reason"] === "string" ? body["reason"] : null,
     source: typeof body["source"] === "string" ? body["source"] : null,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
@@ -626,7 +635,7 @@ const handoverRecoverHandler = (checked: boolean) => async (c: Context) => {
     message: "Use the checked recovery route to enforce expectOccupant." }, 409);
   const result = await service.recover({
     ...(checked && typeof body["expectOccupant"] === "string" ? { expectOccupant: body["expectOccupant"] } : {}),
-    seatRef: c.req.param("seatRef")!,
+    seatRef: seatRefOf(c),
     reason: typeof body["reason"] === "string" ? body["reason"] : null,
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
   });
@@ -696,7 +705,7 @@ seatRoutes.post("/set-terminal-policy/:seatRef", async c => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
   const actor = transportSenderSession(c) ?? (typeof body.operator === "string" ? body.operator : "");
   if (body.rigDefault !== undefined && typeof body.rigDefault !== "boolean") return c.json({ error: "rigDefault must be boolean" }, 400);
-  const result = seatLifecycleService(c).setTerminalPolicy({ seatRef: c.req.param("seatRef"),
+  const result = seatLifecycleService(c).setTerminalPolicy({ seatRef: seatRefOf(c),
     preset: body.preset, helpers: body.helpers, exceptions: body.exceptions, ownTeamOnly: body.ownTeamOnly,
     reason: typeof body.reason === "string" ? body.reason : "", actor, rigDefault: body.rigDefault === true });
   return c.json(result, result.ok ? 200 : result.code === "invalid_terminal_policy" || result.code === "actor_required" ? 400 : seatLifecycleStatus(result.code));
@@ -704,7 +713,7 @@ seatRoutes.post("/set-terminal-policy/:seatRef", async c => {
 
 function settingTarget(c: Context) {
   const nodeId = c.req.param("nodeId");
-  return nodeId !== undefined ? { nodeId } : { seatRef: c.req.param("seatRef")! };
+  return nodeId !== undefined ? { nodeId } : { seatRef: seatRefOf(c) };
 }
 
 const setPermissionsHandler = async (c: Context) => {
@@ -757,7 +766,10 @@ seatRoutes.post("/move-work", async (c) => {
   const lifecycle = seatLifecycleService(c);
   const { SeatMoveWorkService } = await import("../domain/seat-move-work.js");
   const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
-  const service = new SeatMoveWorkService({ db: queueRepo.db, queueRepo, resolveSeat: (ref) => lifecycle.resolveSeatForMove(ref),
+  // Each side is read as seat status reads it (requestedSeat), so a move reaches the seats status names. The move keeps the
+  // names as given, so a retry of a finished move, which names its seats as the move did, is still recognized once a seat
+  // is gone and that reading gives another name.
+  const service = new SeatMoveWorkService({ db: queueRepo.db, queueRepo, resolveSeat: (ref) => lifecycle.resolveSeatForMove(requestedSeat(c, ref)),
     ...(registry ? { admitAddress: (nodeId: string, sessionName: string) => registry.assertAddressAvailable(nodeId, sessionName, true) } : {}) });
   const result = service.run({
     source: body.source, destination: body.destination, actor,
@@ -809,7 +821,7 @@ seatRoutes.post("/set-model/node/:nodeId", setModelHandler);
 seatRoutes.post("/set-startup-text/:seatRef", async c => {
   const value: unknown = await c.req.json().catch(() => null);
   const body = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const result = await seatLifecycleService(c).setStartupText({ seatRef: c.req.param("seatRef"), inspect: body.inspect === true, clearOverride: body.clearOverride === true, overrideIndex: body.overrideIndex, layer: body.layer,
+  const result = await seatLifecycleService(c).setStartupText({ seatRef: seatRefOf(c), inspect: body.inspect === true, clearOverride: body.clearOverride === true, overrideIndex: body.overrideIndex, layer: body.layer,
     recipeIndex: body.recipeIndex, contextIndex: body.contextIndex, value: body.value, expectedRevision: body.expectedRevision });
   return c.json(result, result.ok ? 200 : result.code === "invalid_startup_text" ? 400 : result.code === "seat_not_found" ? 404 : 409);
 });
@@ -825,7 +837,7 @@ seatRoutes.post("/set-cwd/:seatRef", async (c) => {
   const value: unknown = await c.req.json().catch(() => null);
   const body = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const result = await seatLifecycleService(c).setCwd({
-    seatRef: c.req.param("seatRef"),
+    seatRef: seatRefOf(c),
     cwd: typeof body.cwd === "string" ? body.cwd : "",
     reason: typeof body.reason === "string" ? body.reason : "",
     operator: transportSenderSession(c) ?? (typeof body.operator === "string" ? body.operator : null),
@@ -851,7 +863,7 @@ seatRoutes.post("/set-launch-wrapper/node/:nodeId", setLaunchWrapperHandler);
 
 // A seat's runtime home and what a recording is made against; read only.
 seatRoutes.get("/runtime-home/:seatRef", (c) => {
-  const result = seatLifecycleService(c).runtimeHome(c.req.param("seatRef"));
+  const result = seatLifecycleService(c).runtimeHome(seatRefOf(c));
   return c.json(result, result.ok ? 200 : seatLifecycleStatus(result.code));
 });
 
@@ -861,7 +873,7 @@ seatRoutes.post("/record-runtime-home/:seatRef", async (c) => {
   const value: unknown = await c.req.json().catch(() => null);
   const body = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const result = seatLifecycleService(c).recordRuntimeHome({
-    seatRef: c.req.param("seatRef"),
+    seatRef: seatRefOf(c),
     home: body.home,
     expectedOccupant: body.expectedOccupant,
     expectedOriginal: body.expectedOriginal,
@@ -960,7 +972,7 @@ seatRoutes.post("/set-permissions-to/:seatRef", async (c) => {
     return c.json({ ok: false, code: "missing_permissions_to", message: "Pass one of a person, clear or deny." }, 400);
   }
   const result = seatLifecycleService(c).setPermissionsTo({
-    seatRef: c.req.param("seatRef"),
+    seatRef: seatRefOf(c),
     to: deny ? PERMISSIONS_DENY : clear ? null : typeof body["to"] === "string" ? body["to"] : "",
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: actor,
@@ -971,7 +983,7 @@ seatRoutes.post("/set-permissions-to/:seatRef", async (c) => {
 
 // OPR.0.7.0.7 — read one seat's effort four ways: requested, saved, emitted at launch, observed natively.
 seatRoutes.get("/effort/:seatRef", async (c) => {
-  const result = await seatLifecycleService(c).effortReport(c.req.param("seatRef")!);
+  const result = await seatLifecycleService(c).effortReport(seatRefOf(c));
   if (result.ok) return c.json(result);
   return c.json(result, seatLifecycleStatus(result.code));
 });
@@ -980,7 +992,7 @@ seatRoutes.get("/effort/:seatRef", async (c) => {
 seatRoutes.post("/launch-plan/:seatRef", async (c) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const result = await seatLifecycleService(c).planFresh({
-    seatRef: c.req.param("seatRef")!, fresh: body["fresh"] === true, stop: body["stop"] === true,
+    seatRef: seatRefOf(c), fresh: body["fresh"] === true, stop: body["stop"] === true,
   });
   return result.ok ? c.json(result) : c.json(result, seatLifecycleStatus(result.code));
 });
@@ -988,7 +1000,7 @@ seatRoutes.post("/launch-plan/:seatRef", async (c) => {
 seatRoutes.post("/launch/:seatRef", async (c) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const result = await seatLifecycleService(c).launchFresh({
-    seatRef: c.req.param("seatRef")!,
+    seatRef: seatRefOf(c),
     fresh: body["fresh"] === true,
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     stop: body["stop"] === true,
@@ -1003,14 +1015,14 @@ seatRoutes.post("/launch/:seatRef", async (c) => {
 // the reply is 200 and its `outcome` says what happened, so a not-started/incomplete/unknown result is
 // reported, never retried by the transport.
 seatRoutes.post("/restart-plan/:seatRef", async (c) => {
-  const result = await seatLifecycleService(c).restartInPlace({ seatRef: c.req.param("seatRef")!, plan: true });
+  const result = await seatLifecycleService(c).restartInPlace({ seatRef: seatRefOf(c), plan: true });
   return result.ok ? c.json(result) : c.json(result, seatLifecycleStatus(result.code));
 });
 
 seatRoutes.post("/restart/:seatRef", async (c) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const result = await seatLifecycleService(c).restartInPlace({
-    seatRef: c.req.param("seatRef")!,
+    seatRef: seatRefOf(c),
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
     // #3766, a Claude seat: the fingerprint of the plan the caller showed, and --restart-anyway. Codex seats ignore both.
@@ -1023,7 +1035,7 @@ seatRoutes.post("/restart/:seatRef", async (c) => {
 seatRoutes.post("/restart-verify/:seatRef", async (c) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const result = await seatLifecycleService(c).verifyRestartInPlace({
-    seatRef: c.req.param("seatRef")!,
+    seatRef: seatRefOf(c),
     expectAccount: typeof body["expectAccount"] === "string" ? body["expectAccount"] : null,
   });
   return result.ok ? c.json(result) : c.json(result, seatLifecycleStatus(result.code));
@@ -1126,12 +1138,12 @@ seatRoutes.post("/restart-fleet-cancel", async (c) => {
 });
 
 seatRoutes.post("/continue/:seatRef", async (c) => {
-  const result = await seatLifecycleService(c).continueStartup(c.req.param("seatRef"));
+  const result = await seatLifecycleService(c).continueStartup(seatRefOf(c));
   return c.json(result, result.ok ? 200 : 409);
 });
 
 seatRoutes.get("/stop-precondition/:seatRef", c => {
-  const result = seatLifecycleService(c).stopPrecondition(c.req.param("seatRef")!);
+  const result = seatLifecycleService(c).stopPrecondition(seatRefOf(c));
   return "contract" in result ? c.json(result) : c.json(result, seatLifecycleStatus(result.code));
 });
 
@@ -1143,7 +1155,7 @@ seatRoutes.post("/stop/:seatRef", async (c) => {
   const claimed = sender ?? (typeof body["operator"] === "string" ? body["operator"] : null);
   const operator = claimed?.startsWith("daemon:") ? null : claimed;
   const result = await seatLifecycleService(c).stopSeat({
-    seatRef: c.req.param("seatRef")!,
+    seatRef: seatRefOf(c),
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator,
     ...(body["stopScopes"] === true ? { stopScopes: true } : {}),
@@ -1156,7 +1168,7 @@ seatRoutes.post("/stop/:seatRef", async (c) => {
 seatRoutes.post("/clean/:seatRef", async (c) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const result = await seatLifecycleService(c).cleanSeat({
-    seatRef: c.req.param("seatRef")!,
+    seatRef: seatRefOf(c),
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
     operator: typeof body["operator"] === "string" ? body["operator"] : null,
   });
@@ -1182,7 +1194,7 @@ seatRoutes.post("/switch-client/:seatRef", async (c) => {
   const toWindow = typeof rawWindow === "number" && Number.isInteger(rawWindow) ? rawWindow : null;
 
   const result = await service.switchClient({
-    seatRef: c.req.param("seatRef")!,
+    seatRef: seatRefOf(c),
     client: typeof body["client"] === "string" && body["client"] !== "" ? body["client"] : null,
     toWindow,
   });

@@ -28,6 +28,7 @@ import type { PlanCheck } from "../domain/provider/assignment-plan.js";
 import { checkMoveReport, credentialRefusal, findCredential, MOVE_REPORT_TAG, readMoveReport, renderMoveReport, type MoveReport } from "../domain/provider/subscription-move-report.js";
 import { QueueRepositoryError, type QueueRepository } from "../domain/queue-repository.js";
 import { requireSenderIdentity, transportSenderSession } from "./require-sender-identity.js";
+import { requestedSeat } from "./requested-seat.js";
 import { resolveQueueWriterProvenance } from "./queue-writer-runtime.js";
 import { seatLifecycleService, runtimeSwitchService } from "./seat.js";
 import {
@@ -83,31 +84,42 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
   return {
     seat: (seat) => {
       if (!rigRepo) return null;
-      type SessionSeatRow = { id: string; rig_id: string; logical_id: string; runtime: string | null; name: string; status: string; tmux_pane: string | null };
-      const toSessionSeat = (row: SessionSeatRow) => (row.runtime === "claude-code"
-        ? { nodeId: row.id, rigId: row.rig_id, rigName: row.name, logicalId: row.logical_id, running: row.status === "running", pane: row.tmux_pane ?? null } : null);
-      const sessionSeatSql = (archivedFilter: string) => `SELECT n.id, n.rig_id, n.logical_id, n.runtime, r.name, s.status, b.tmux_pane FROM sessions s
-        JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id LEFT JOIN bindings b ON b.node_id = n.id
-        WHERE s.session_name = ? AND ${archivedFilter} ORDER BY s.id DESC LIMIT 1`;
-      const activeRow = rigRepo.db.prepare(sessionSeatSql("r.archived_at IS NULL")).get(seat) as SessionSeatRow | undefined;
-      if (activeRow) return toSessionSeat(activeRow);
-      // A seat that has never launched has no session row: the seat-ref resolver finds its node by its canonical name
-      // (active rigs only; a name more than one seat has resolves to none).
-      const resolved = new SeatStatusService({ rigRepo }).getStatus(seat);
-      if (resolved.ok) {
-        const node = rigRepo.db.prepare("SELECT n.id, n.rig_id, n.logical_id, r.name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.rig_id = ? AND n.logical_id = ?")
-          .get(resolved.status.rig_id, resolved.status.logical_id) as { id: string; rig_id: string; logical_id: string; name: string } | undefined;
-        if (!node) return null;
-        if (!hasOtherSeatHistory(rigRepo.db, seat, node.id)) {
-          if (resolved.status.runtime !== "claude-code") return null;
-          if (rigRepo.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? LIMIT 1").get(node.id)) return null;
-          return { nodeId: node.id, rigId: node.rig_id, rigName: node.name, logicalId: node.logical_id, running: false, pane: null, pristine: true };
+      // The seat a name reaches: the one whose session in an active rig has that exact name; else the seat status reads it as
+      // (active rigs only; a name more than one seat has resolves to none), such as a seat's address when its own tmux session
+      // keeps another name (requestedSeat shortens a name at this machine's location to it), unless another seat's saved session
+      // still holds that name (hasOtherSeatHistory, as SessionRegistry reads it); else, when no active rig has the seat, or the
+      // name is still that other seat's, the one whose session in an archived rig has it. An archived rig's session never
+      // shadows an active rig's seat.
+      type Node = { id: string; rig_id: string; logical_id: string; runtime: string | null; name: string };
+      const nodeBy = (where: string, ...args: string[]) => rigRepo.db.prepare(`SELECT n.id, n.rig_id, n.logical_id, n.runtime, r.name FROM nodes n
+        JOIN rigs r ON r.id = n.rig_id WHERE ${where}`).get(...args) as Node | undefined;
+      const namedNode = (archivedFilter: string) => {
+        const named = rigRepo.db.prepare(`SELECT s.node_id FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
+          WHERE s.session_name = ? AND ${archivedFilter} ORDER BY s.id DESC LIMIT 1`).get(seat) as { node_id: string } | undefined;
+        return named ? nodeBy("n.id = ?", named.node_id) : undefined;
+      };
+      let node = namedNode("r.archived_at IS NULL");
+      if (!node) {
+        const resolved = new SeatStatusService({ rigRepo }).getStatus(seat);
+        if (resolved.ok) {
+          const found = nodeBy("n.rig_id = ? AND n.logical_id = ?", resolved.status.rig_id, resolved.status.logical_id);
+          if (!found) return null;
+          if (!hasOtherSeatHistory(rigRepo.db, seat, found.id)) {
+            if (resolved.status.runtime !== "claude-code") return null;
+            node = found;
+          }
+        } else if (resolved.code !== "seat_not_found") {
+          return null;
         }
-      } else if (resolved.code !== "seat_not_found") {
-        return null;
+        if (!node) node = namedNode("r.archived_at IS NOT NULL");
       }
-      const archivedRow = rigRepo.db.prepare(sessionSeatSql("r.archived_at IS NOT NULL")).get(seat) as SessionSeatRow | undefined;
-      return archivedRow ? toSessionSeat(archivedRow) : null;
+      if (!node || node.runtime !== "claude-code") return null;
+      // Whether it runs, and its pane, are its latest session's: an earlier session under that name may have ended since.
+      const latest = rigRepo.db.prepare(`SELECT s.status, b.tmux_pane FROM sessions s LEFT JOIN bindings b ON b.node_id = s.node_id
+        WHERE s.node_id = ? ORDER BY s.id DESC LIMIT 1`).get(node.id) as { status: string; tmux_pane: string | null } | undefined;
+      const seatOf = { nodeId: node.id, rigId: node.rig_id, rigName: node.name, logicalId: node.logical_id };
+      // A seat that has never launched has no session row.
+      return latest ? { ...seatOf, running: latest.status === "running", pane: latest.tmux_pane ?? null } : { ...seatOf, running: false, pane: null, pristine: true };
     },
     tokenRef: (nodeId) => readClaudeSeatTokenRef(rigRepo.db, nodeId),
     setTokenRef: (nodeId, ref) => { rigRepo.setNodeClaudeTokenRef(nodeId, ref); },
@@ -585,7 +597,7 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     // A Claude seat's own token file, or `storedLogin=1` for its config dir's stored login.
     const tokenFile = c.req.query("storedLogin") === "1" ? null : c.req.query("tokenFile");
     // An unsafe verdict is a valid 200 response, not an error.
-    return c.json(await svc.precheck({ seat, toAccount, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(c.req.query("apiKeyFile") !== undefined ? { apiKeyFile: c.req.query("apiKeyFile") } : {}) }, seatRestartOf(c), claudeSeatOf(c)), 200);
+    return c.json(await svc.precheck({ seat: requestedSeat(c, seat), toAccount, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(c.req.query("apiKeyFile") !== undefined ? { apiKeyFile: c.req.query("apiKeyFile") } : {}) }, seatRestartOf(c), claudeSeatOf(c)), 200);
   });
 
   router.post("/switch", async (c) => {
@@ -614,6 +626,8 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     if (typeof seat !== "string" || seat.trim() === "" || typeof toAccount !== "string" || toAccount.trim() === "") {
       return c.json({ error: "seat and toAccount are required" }, 400);
     }
+    // The seat as seat status and set-runtime read it (requestedSeat), so this switch reaches the seat its preflight read.
+    const seatRef = requestedSeat(c, seat);
     if (typeof forceUnsafe !== "boolean") {
       return c.json({ error: "forceUnsafe must be a boolean" }, 400);
     }
@@ -627,9 +641,9 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
       const rigRepo = c.get("rigRepo" as never) as RigRepository;
       const custody = runtimeSwitchCustodyRefusal(rigRepo.db, transportSenderSession(c), c.req.header(OCCUPANT_GENERATION_HEADER));
       if (custody) return c.json(custody.body, custody.status);
-      const resolved = new SeatStatusService({ rigRepo }).getStatus(seat);
+      const resolved = new SeatStatusService({ rigRepo }).getStatus(seatRef);
       if (!resolved.ok) return c.json(resolved, 404);
-      const result = await runtimeSwitchService(c).setRuntime({ seatRef: seat, runtime: resolved.status.runtime ?? "",
+      const result = await runtimeSwitchService(c).setRuntime({ seatRef, runtime: resolved.status.runtime ?? "",
         ...(clearAccountHome ? { clearAccountHome: true } : { accountHome: body["accountHome"] as string }), reason: body["reason"], dryRun: body["dryRun"] === true,
         ...(typeof body["tokenFile"] === "string" ? { accountToken: { label: toAccount, tokenFile: body["tokenFile"] } } : {}),
         requestedBy: transportSenderSession(c) ?? null,
@@ -650,7 +664,7 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
       return c.json({ error: "apiKeyFile must be a path and cannot be combined with tokenFile" }, 400);
     }
     // Business outcome (incl. failed_safely / rebind_in_progress) is an explicit 200 payload.
-    return c.json(await svc.switchAccount({ seat, toAccount, forceUnsafe, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(typeof apiKeyFile === "string" ? { apiKeyFile } : {}),
+    return c.json(await svc.switchAccount({ seat: seatRef, toAccount, forceUnsafe, ...(tokenFile !== undefined ? { tokenFile } : {}), ...(typeof apiKeyFile === "string" ? { apiKeyFile } : {}),
       requestedBy: transportSenderSession(c) ?? null }, seatRestartOf(c), claudeSeatOf(c)), 200);
   });
 
