@@ -4010,9 +4010,12 @@ function keptInActivityBlock(inner: string, current?: string): string {
 }
 
 /** OpenRig's activity-hook marker pair in `content` (the first document-level BEGIN and the first END after it), by
- *  the same rule as the config-fragment markers. */
+ *  the same rule as the config-fragment markers. OpenRig writes no other comment among its hooks, so `isOtherComment`
+ *  (a document-level comment that isn't one of these markers) is a line of the person's or of Codex's. */
 function activityHookMarkers(content: string) {
-  return managedMarkerPair(content, OPENRIG_ACTIVITY_HOOKS_BEGIN, OPENRIG_ACTIVITY_HOOKS_END);
+  const markers = managedMarkerPair(content, OPENRIG_ACTIVITY_HOOKS_BEGIN, OPENRIG_ACTIVITY_HOOKS_END);
+  const isOtherComment = (at: number) => markers.topLevel[at] === true && !markers.isMarker(at) && /^\s*#/.test(markers.lines[at]!);
+  return { ...markers, isOtherComment };
 }
 
 /**
@@ -4020,12 +4023,14 @@ function activityHookMarkers(content: string) {
  * file position and are printed after the last table before them, which can be above OpenRig's block. The END comment
  * is the comment just above OpenRig's first trust table, so it goes up with them: END then sits above BEGIN, or is
  * gone. Put END back after OpenRig's groups that follow BEGIN, and drop any other marker line, so the block reads as one
- * again and stays where it is. Left as it is when the pair is in order, or no OpenRig group follows BEGIN, or those
- * groups hold two for one event: the block holds one per event, so the next upsert would drop one and move a person's
- * later group away from the choices Codex keeps by position. Removal still finds them all by their relay.
+ * again and stays where it is; a comment after the last of them, at the end of the file, stays after END. Left as it is
+ * when the pair is in order, or no OpenRig group follows BEGIN, or those groups hold two for one event (the block holds
+ * one per event, so the next upsert would drop one and move a person's later group away from the choices Codex keeps by
+ * position), or another comment sits among them (the upsert writes the block again from OpenRig's groups alone, so it
+ * would go). Removal still finds them all by their relay.
  */
 function repairActivityHookMarkers(content: string, current?: string): string {
-  const { lines, isMarker, begin, close } = activityHookMarkers(content);
+  const { lines, topLevel, isMarker, isOtherComment, begin, close } = activityHookMarkers(content);
   if (begin < 0 || close >= 0) return content;
   const sections = tomlSections(content, current);
   const first = sections.findIndex((section) => section.header > begin);
@@ -4034,8 +4039,8 @@ function repairActivityHookMarkers(content: string, current?: string): string {
   while (last + 1 < sections.length && sections[last + 1]!.openRig) last++;
   const events = sections.slice(first, last + 1).flatMap(({ path }) => path.length === 2 ? [path[1]] : []);
   if (new Set(events).size < events.length) return content;
-  let end = sections[last]!.end;
-  while (end > sections[last]!.header + 1 && !/\S/.test(lines[end - 1]!)) end--;
+  const end = sectionTextEnd(lines, topLevel, sections[last]!);
+  if (lines.some((_, at) => at > begin && at < end && isOtherComment(at))) return content;
   const out = lines.map((line, at) => at === begin || !isMarker(at) ? [line] : []);
   out.splice(end, 0, [OPENRIG_ACTIVITY_HOOKS_END]);
   return out.flat().join("\n");
@@ -4044,19 +4049,20 @@ function repairActivityHookMarkers(content: string, current?: string): string {
 /**
  * Removal for a block whose END Codex moved away (see repairActivityHookMarkers): OpenRig's groups are found by the
  * relay they run, wherever they are, and removed with the blank lines and markers just above them; every other marker
- * line goes too. A person's group, one that also runs something else, and every other line, comments included, stay
- * exactly as they are. Without any marker the text is returned as it is.
+ * line goes too. Everything else stays exactly as it is: a person's group, one that also runs something else, every
+ * other line, and every other comment, even one inside OpenRig's group or after its last group at the end of the file
+ * (the last table runs to the end of the file). Without any marker the text is returned as it is.
  */
 function stripUnpairedActivityHooks(content: string, current?: string): string {
-  const { lines, isMarker } = activityHookMarkers(content);
+  const { lines, topLevel, isMarker, isOtherComment } = activityHookMarkers(content);
   if (!lines.some((_, at) => isMarker(at))) return content;
   const drop = new Set<number>();
-  for (const { start, header, end, openRig } of tomlSections(content, current)) {
-    if (!openRig) continue;
-    for (let at = start; at < end; at++) if (at >= header || isMarker(at) || !/\S/.test(lines[at]!)) drop.add(at);
+  for (const section of tomlSections(content, current)) {
+    if (!section.openRig) continue;
+    const end = sectionTextEnd(lines, topLevel, section);
+    for (let at = section.start; at < end; at++) if (!isOtherComment(at)) drop.add(at);
   }
   lines.forEach((_, at) => { if (isMarker(at)) drop.add(at); });
-  if (lines.at(-1) === "") drop.delete(lines.length - 1); // the file's last newline
   return lines.filter((_, at) => !drop.has(at)).join("\n");
 }
 
@@ -4127,6 +4133,13 @@ function tomlSections(text: string, current?: string): TomlSection[] {
     first = last;
   }
   return sections;
+}
+
+/** Where `section`'s own lines end: before the document-level comments and blank lines after its last line. Only the
+ *  file's last section can have any, since the ones above a table are that table's. */
+function sectionTextEnd(lines: string[], topLevel: boolean[], { header, end }: TomlSection): number {
+  while (end - 1 > header && topLevel[end - 1] && /^\s*(?:#.*)?$/.test(lines[end - 1]!)) end--;
+  return end;
 }
 
 // New trust is written under one key per hook: the file's resolved path, or its plain path when it isn't on the real
@@ -4701,11 +4714,11 @@ function managedMarkerPair(content: string, start: string, end: string) {
   const isMarker = (at: number) => topLevel[at] === true && (lines[at]!.trim() === start || lines[at]!.trim() === end);
   const begin = lines.findIndex((line, at) => isMarker(at) && line.trim() === start);
   const close = begin < 0 ? -1 : lines.findIndex((line, at) => at > begin && isMarker(at) && line.trim() === end);
-  return { start, end, lines, isMarker, begin, close };
+  return { start, end, lines, topLevel, isMarker, begin, close };
 }
 
 function upsertManagedCodexConfigFragment(content: string, id: string, fragment: string): string {
-  const { start, end, lines, isMarker, begin, close } = fragmentMarkerPair(content, id);
+  const { start, end, lines, topLevel, isMarker, begin, close } = fragmentMarkerPair(content, id);
   const inBlock = (at: number) => close >= 0 && at > begin && at < close;
 
   // Codex 0.164.0 prints every table it rewrites (all of `[mcp_servers]` on `codex mcp add`) after the others, and the
@@ -4716,8 +4729,7 @@ function upsertManagedCodexConfigFragment(content: string, id: string, fragment:
   for (const section of tomlSections(content)) {
     const value = ours.get(JSON.stringify(section.path));
     if (inBlock(section.header) || value === undefined) continue;
-    let stop = section.end;
-    while (stop - 1 > section.header && /^\s*(?:#.*)?$/.test(lines[stop - 1]!)) stop--;
+    const stop = sectionTextEnd(lines, topLevel, section);
     if (!isDeepStrictEqual(tomlTableValue(lines.slice(section.header, stop).join("\n"), section.path), value)) continue;
     for (let at = section.start; at < stop; at++) if (at >= section.header || !/\S/.test(lines[at]!)) drop.add(at);
   }
