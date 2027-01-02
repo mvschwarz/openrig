@@ -123,3 +123,13 @@ test("after an action the rest of the page follows too: the head's chat link, th
   assert.match(mod, /carryNote\(pick, said\); ctx\.go\?\.\(/, "take over keeps its words for the page it opens");
   assert.match(mod, /said = takeNote\(String\(a\?\.id \?\? ""\)\)/, "and that page shows them");
 });
+
+test("About's re-read after an action waits out a roster read already in flight before it drops the cache, as Reconnect's does", () => {
+  // A read begun before the action would otherwise be rejoined, cached again for its age and pushed into the sidebar (noteNetworkRead) as
+  // if it were after the action.
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const reread = src.slice(src.indexOf("reread: async () => {"), src.indexOf("return rowFromList(l, id);"));
+  assert.ok(reread.length > 0, "About's re-read is there");
+  assert.match(reread, /if \(shared\?\.flight\) await shared\.flight\.catch\(\(\) => \{\}\);[\s\S]{0,80}if \(shared\) shared\.at = 0;/, "the wait comes before the drop");
+  assert.ok(reread.indexOf("shared.flight") < reread.indexOf("shared.at = 0"), "never the drop first");
+});
