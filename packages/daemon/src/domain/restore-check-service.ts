@@ -464,7 +464,7 @@ export class RestoreCheckService {
           ? { ...startupContextCheck.check, status: "yellow", evidence: `${startupContextCheck.check.evidence}. Restore doesn't launch this seat (${leaves}), so this doesn't block a restore.` }
           : startupContextCheck.check;
         rigChecks.push(contextCheck);
-        if (omitReadyDetail && contextCheck.status === "green") {
+        if (omitReadyDetail) {
           // Not emitted (AC-4 token-safe), but counts toward the top-level
           // verdict/readiness/counts (rev1-r2 no-false-ready).
           deferredAssessmentChecks.push(contextCheck);

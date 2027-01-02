@@ -732,15 +732,17 @@ export class StartupOrchestrator {
     // RestoreOrchestrator already reconciled Claude's saved activity selection before
     // native resume. OMP keeps its selected plugin manifest. Fresh launches still
     // project empty plans to support removal.
-    const repositoryGuidance = seatGuidanceFile(input.adapter.runtime, input.binding.cwd, input.binding.claudeManagedBlockFile);
-    if (input.deselectedGuidance?.length && !input.adapter.environment && repositoryGuidance) {
+    if (input.deselectedGuidance?.length && !input.adapter.environment) {
+      const repositoryGuidance = seatGuidanceFile(input.adapter.runtime, input.binding.cwd ?? input.plan.cwd, input.binding.claudeManagedBlockFile);
       const recorded = input.adapter.runtime !== "claude-code" ? input.binding.guidanceFile : undefined;
-      const target = recorded ?? repositoryGuidance;
-      const info = lstatLinkInfo(target);
-      const shared = recorded ? guidanceFileSharedByLink(target, lstatLinkInfo) : info?.link || (info?.nlink ?? 1) > 1;
-      if (shared) warnings.push(`guidance_blocks_deselected_kept: ${target} is shared by a link; deselected blocks were left in place`);
-      else removeDeselectedGuidance({ exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8"),
-        writeFile: (p, text) => fs.writeFileSync(p, text) }, target, input.deselectedGuidance, managedBlockRecords(this.db), warnings);
+      const target = repositoryGuidance ? (recorded ?? repositoryGuidance) : null;
+      if (target) {
+        const info = lstatLinkInfo(target);
+        const shared = recorded ? guidanceFileSharedByLink(target, lstatLinkInfo) : info?.link || (info?.nlink ?? 1) > 1;
+        if (shared) warnings.push(`guidance_blocks_deselected_kept: ${target} is shared by a link; deselected blocks were left in place`);
+        else removeDeselectedGuidance({ exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8"),
+          writeFile: (p, text) => fs.writeFileSync(p, text) }, target, input.deselectedGuidance, managedBlockRecords(this.db), warnings);
+      }
     }
     let projectionPlan = input.plan;
     if (input.continueFreshStartup && input.adapter.runtime === "claude-code") {
