@@ -27,8 +27,15 @@ describe("Claude's settings panel reads as a dialog on its pane", () => {
     expect(classifyPaneActivity(pane("config-closed.txt"), { runtime: "claude-code" }).state).not.toBe("attention");
   });
   it("a reply quoting the panel's footer, with Claude's input box below it, isn't the panel", () => {
-    const quoted = [pane("config-open.txt"), "", "● That was the settings panel.", "", pane("config-closed.txt").split("\n").slice(-3).join("\n")].join("\n");
-    expect(classifyPaneActivity(quoted, { runtime: "claude-code" }).state).not.toBe("attention");
+    // Claude's input box as the closed capture draws it: its last four rows past the capture's trailing blank rows (seat rule, prompt,
+    // rule, mode bar).
+    const inputBox = pane("config-closed.txt").replace(/\s+$/, "").split("\n").slice(-4);
+    expect(inputBox[1]).toMatch(/^❯/);
+    expect(inputBox[3]).toContain("auto mode on");
+    // The panel's text directly above the input box, and with a reply line between them: neither is the panel open now.
+    for (const quoted of [[pane("config-open.txt"), ...inputBox], [pane("config-open.txt"), "", "● That was the settings panel.", "", ...inputBox]]) {
+      expect(classifyPaneActivity(quoted.join("\n"), { runtime: "claude-code" }).state).not.toBe("attention");
+    }
   });
   it("on a Codex seat the same text is its output, not a Claude dialog", () => {
     expect(classifyPaneActivity(pane("config-open.txt"), { runtime: "codex" }).reason).not.toBe("selection_prompt");
