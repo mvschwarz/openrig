@@ -662,7 +662,7 @@ describe("StartupOrchestrator", () => {
         binding: { ...makeBinding(), cwd: root },
         resolvedStartupFiles: [{ path: "role.md", absolutePath: file, ownerRoot: root,
           deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] }] }));
-      expect(result).toMatchObject({ ok: true, warnings: [expect.stringContaining('takes no startup files; 1 not delivered: role.md')] });
+      expect(result).toMatchObject({ ok: true, warnings: ['Community harness "synth": startup files not delivered separately (1): role.md'] });
       expect(delivery.mock.results.length).toBeGreaterThan(0);
       expect(await delivery.mock.results[0]!.value).toMatchObject({ delivered: 0, failed: [] });
       expect(nodeFs.readdirSync(root)).toEqual(before);

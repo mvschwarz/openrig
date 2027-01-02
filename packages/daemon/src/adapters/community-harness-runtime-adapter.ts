@@ -93,7 +93,7 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
     if (contained) return { delivered: files.length, failed: [] };
     return {
       delivered: 0, failed: [],
-      ...(files.length ? { warnings: [`Community harness "${this.runtime}" takes no startup files; ${files.length} not delivered: ${files.map(file => file.path).join(", ")}`] } : {}),
+      ...(files.length ? { warnings: [`Community harness "${this.runtime}": startup files not delivered separately (${files.length}): ${files.map(file => file.path).join(", ")}`] } : {}),
     };
   }
 
