@@ -71,9 +71,10 @@ describe("optional local user guard at actual CLI consumers", () => {
     const deps = { lifecycleDeps: lifecycle(), clientFactory: () => instance };
     await new Command().addCommand(queueCommand(deps)).parseAsync(["node", "rig", "queue", "list", "--json"]);
     await new Command().addCommand(sendCommand(deps)).parseAsync(["node", "rig", "send", "seat@fixture", "harmless"]);
-    expect(business).toHaveLength(2);
+    // A plain-shell send first asks the daemon it sends to for its default person (its return route), on the same endpoint.
+    expect(business).toHaveLength(3);
     expect(business[0]).toMatch(/^GET \/api\/queue\/list\?/);
-    expect(business[1]).toBe("POST /api/transport/send");
+    expect(business.slice(1)).toEqual(["GET /api/gateway/participants", "POST /api/transport/send"]);
     expect(process.exitCode).toBeUndefined();
   });
   it("real send retains its custom endpoint after health timeout and unknown ownership", async () => {
@@ -86,7 +87,8 @@ describe("optional local user guard at actual CLI consumers", () => {
       selected.push(url); return new DaemonClient(url, options);
     } })).parseAsync(["node", "rig", "send", "seat@fixture", "harmless"]);
     expect(selected).toEqual([base]);
-    expect(business).toEqual(["POST /api/transport/send"]);
+    // A plain-shell send first asks the daemon it sends to for its default person (its return route), on the same endpoint.
+    expect(business).toEqual(["GET /api/gateway/participants", "POST /api/transport/send"]);
   });
   it.each([[], ["--host", "host-local"]])("routes a self-qualified send locally with remote selection and flags %j", async (...flags) => {
     vi.stubEnv("OPENRIG_HOST_SELECTED", "remote-fixture");
@@ -98,7 +100,8 @@ describe("optional local user guard at actual CLI consumers", () => {
     const post = vi.spyOn(instance, "post");
     await new Command().addCommand(sendCommand({ lifecycleDeps: deps, clientFactory: () => instance }))
       .parseAsync(["node", "rig", "send", ...flags, "seat@fixture@host-local", "hello"]);
-    expect(business).toEqual(["POST /api/transport/send"]);
+    // A plain-shell send first asks the daemon it sends to for its default person (its return route), on the same endpoint.
+    expect(business).toEqual(["GET /api/gateway/participants", "POST /api/transport/send"]);
     expect(post).toHaveBeenCalledWith("/api/transport/send", expect.objectContaining({ session: "seat@fixture" }), expect.anything());
     expect(process.exitCode).toBeUndefined();
   });
@@ -111,7 +114,8 @@ describe("optional local user guard at actual CLI consumers", () => {
     const instance = new DaemonClient(base, { ownerProbe: async () => ({ state: "same-user", pid: 42, uid: 501, callerUid: 501 }) });
     await new Command().addCommand(sendCommand({ lifecycleDeps: deps, clientFactory: () => instance }))
       .parseAsync(["node", "rig", "send", "seat@fixture@host-local", "hello", "--context", "example"]);
-    expect(business).toEqual(["GET /api/context-packs/library/by-ref/pieces?ref=example", "POST /api/transport/send"]);
+    // A plain-shell send first asks the daemon it sends to for its default person (its return route), on the same endpoint.
+    expect(business).toEqual(["GET /api/context-packs/library/by-ref/pieces?ref=example", "GET /api/gateway/participants", "POST /api/transport/send"]);
     expect(process.exitCode).toBeUndefined();
   });
   it("defaults off and performs no owner observation", async () => {

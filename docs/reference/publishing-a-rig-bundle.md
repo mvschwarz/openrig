@@ -102,8 +102,8 @@ Installing writes the bundle's files into the install target (`--target`, the cu
 out) and launches the team from there, with the seats working in `--cwd`. If the target already
 has a different file at the same path, install refuses and writes nothing, so use an empty or dedicated directory.
 Installing again over a stopped team of the same name replaces it, and in its own install folder the changed files are
-backed up first under `~/.openrig/bundle-backups/`. A running team of the same name is refused, so stop it with
-`rig down` first. The reference's "Install a bundle" section has the details.
+backed up first under `bundle-backups/` in your OpenRig home (`~/.openrig` by default). A running team of the same
+name is refused, so stop it with `rig down` first. The reference's "Install a bundle" section has the details.
 
 ## 5. Choose your harnesses (when a bundle offers configurations)
 

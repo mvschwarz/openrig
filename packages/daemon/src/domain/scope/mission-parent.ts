@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
+import { findFrontmatterBlock } from "../frontmatter.js";
 import { resolveNodeFile } from "./node-file.js";
 
 /** One authored node in a single project's missions tree. IDs are read, never invented. */
@@ -17,14 +18,17 @@ export interface ParentScopeNode {
 
 class InvalidScopeDocument extends Error {}
 
-function frontmatter(file: string): Record<string, unknown> {
-  const text = fs.readFileSync(file, "utf8");
-  const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
-  if (!match) return {};
-  const value: unknown = YAML.parse(match[1]!);
+export function parseScopeFrontmatter(text: string, label = "frontmatter"): Record<string, unknown> {
+  const block = findFrontmatterBlock(text, { openingWhitespace: true });
+  if (!block) return {};
+  const value: unknown = YAML.parse(block.yaml);
   if (value === null) return {};
-  if (typeof value !== "object" || Array.isArray(value)) throw new InvalidScopeDocument(`${file}: frontmatter must be a mapping`);
+  if (typeof value !== "object" || Array.isArray(value)) throw new InvalidScopeDocument(`${label}: frontmatter must be a mapping`);
   return value as Record<string, unknown>;
+}
+
+function frontmatter(file: string): Record<string, unknown> {
+  return parseScopeFrontmatter(fs.readFileSync(file, "utf8"), file);
 }
 
 function stringValue(value: unknown): string | null {

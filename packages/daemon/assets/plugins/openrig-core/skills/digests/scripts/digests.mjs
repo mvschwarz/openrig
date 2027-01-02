@@ -21,20 +21,56 @@
 // the Studio UI host running on this machine (node <folder>/server/host.mjs --config <file>). --folder <editions folder> overrides the
 // folder Studio's config names. Studio's own validator and folder rule are used, never a copy of them.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, figuresOf, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, unpostedSince, recordDaily, dailyPosts, dailyRecordsOf } from "./press-pieces.mjs";
+import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, renderPost, postGaps, fileNext, filePage, draftJournal, draftFrontPage, frontWaitMs, figuresOf, netWords, readNeeds, waitingLines, postsInWindow, brief, QUIET_WORDS, band, frontPageDay, unpostedSince, postAuthor, recordDaily, dailyPosts, dailyRecordsOf, readDay, keepDraft, keptDraft } from "./press-pieces.mjs";
 
 const RIG = process.env.RIG_BIN || "rig";
 export const SCHEMA = "openrig.studio-briefing.v1";
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const rigRun = (args, env = process.env) => JSON.parse(execFileSync(RIG, args, { env, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] }));
+/** A `rig` read that failed, with its cause in one line: the command, its exit and the first line of what it wrote to stderr, or that
+ *  its output wasn't JSON. Nothing else is kept: no environment, and one stderr line at most, so no token travels with it. */
+export class RigReadError extends Error {
+  constructor(/** @type {string[]} */ args, /** @type {string} */ why) { super(`rig ${args.join(" ")} ${why}`); this.name = "RigReadError"; }
+}
+const oneLine = (/** @type {unknown} */ t) => String(t ?? "").split(/\r\n|\r|\n/).map((l) => l.trim()).find(Boolean)?.slice(0, 160) ?? "";
+/** Runs `bin` with args and parses its JSON, or throws a RigReadError that says why. */
+export const rigRunWith = (/** @type {string} */ bin) => (/** @type {string[]} */ args, env = process.env) => {
+  let out;
+  try { out = execFileSync(bin, args, { env, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] }); }
+  catch (e) {
+    const err = /** @type {any} */ (e), said = oneLine(err?.stderr);
+    throw new RigReadError(args, `${err?.status != null ? `exited ${err.status}` : err?.signal ? `stopped by ${err.signal}` : `couldn't run (${err?.code ?? "unknown"})`}${said ? `: ${said}` : ""}`);
+  }
+  try { return JSON.parse(out); } catch { throw new RigReadError(args, `printed output that wasn't JSON: ${JSON.stringify(firstBytes(String(out), 80))}`); }
+};
+const rigRun = rigRunWith(RIG);
+/** At most `max` bytes of a text's UTF-8, cut at a character's edge, never through one. */
+const firstBytes = (/** @type {string} */ text, /** @type {number} */ max) => {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= max) return text;
+  let end = max;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--; // a continuation byte: back to the character's first byte
+  return bytes.subarray(0, end).toString("utf8");
+};
+/** A failed read's cause in one short line: a RigReadError's own words, else the error's first line. */
+export const causeOf = (/** @type {unknown} */ e) => (e instanceof RigReadError ? e.message : oneLine(/** @type {any} */ (e)?.message) || "no reason given");
 const list = (v, ...keys) => (Array.isArray(v) ? v : keys.map((k) => v?.[k]).find(Array.isArray) ?? []);
 const LIST_LIMIT = 200;   // rows read per seat per draft: closed history included, newest first
 /** The most rows one read of a window across every rig takes (a full page falls back to the reads per seat). */
 export const BATCH_LIMIT = 5000;
+/** The words a network machine's front-page reminder gets instead of a draft. */
+export const NETWORK_FRONT_PAGE = "This machine's Advisor is its network's default Advisor, so today's front page is the network's: it's written from the network's daily check, which your Advisor closes with the page. Nothing to write here: no local front page.";
+/** Whether one of this machine's seats is its network's default Advisor (an active binding whose hub team read says you.defaultAdvisor):
+ *  that network's front page is written from its daily check, so this machine writes no competing front page of its own. Bound but not the Advisor, or anything unreadable: no (the local page, as before). */
+export const networkBound = (status = () => rigRun(["network", "status", "--json"]), peers = (id) => rigRun(["network", "peers", id, "--json"])) => {
+  let bindings = [];
+  try { const d = status(); bindings = Array.isArray(d?.bindings) ? d.bindings.filter((b) => b?.state === "active" && typeof b.id === "string") : []; } catch { return false; }
+  return bindings.some((b) => { try { return peers(b.id)?.team?.you?.defaultAdvisor === true; } catch { return false; } });
+};
 
 // The words a person reads. The agent writes every sentence; the draft only gathers what the records say.
 export const RULES = [
@@ -61,8 +97,23 @@ function cwdOf(pid) {
  * shared machine another user's Studio is never picked. Relative paths are resolved against that process's working folder. When this
  * user runs more than one Studio, it doesn't guess: it says so, and --studio/--config (or the env) choose.
  */
+/** A Studio UI host in `ps -o pid=,args=`, whatever its flags: its pid, what comes before server/host.mjs (node's options, then its folder)
+ *  and its --config, or none (npm start's `node server/host.mjs` reads studio-ui.json in its working folder). ps joins the arguments with
+ *  spaces, so a space inside a path looks like a separator: the config runs to the next ` --flag` or the line's end (host.mjs reads the one
+ *  argument after --config and ignores the rest, and Core passes --config last); the folder is read in findStudio. */
+const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+((?:.*\s)?\S*?)server\/host\.mjs(?:\s(?:.*?\s)?--config\s+(.*?\S)(?=\s+--[A-Za-z]|\s*$))?(?:\s.*)?$/;
+/** Node options whose value is the next argument, so that argument is never the script's path. */
+const VALUE_OPTION = /(?:^|\s)(?:--import|--require|-r|--loader|--experimental-loader)\s+$/;
+/** How many Studio hosts this user runs, every one whatever its flags (counted even when flags or the environment name the Studio). Exactly
+ *  one means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
+export function studioHostsRunning({ uid = process.getuid?.(), ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
+  let out = ""; try { out = uid === undefined ? "" : ps(); } catch { return 0; }
+  return out.split("\n").filter((l) => STUDIO_HOST_LINE.test(l)).length;
+}
 export function findStudio({ flags = {}, env = process.env, uid = process.getuid?.(), cwdOf: cwd = cwdOf, exists = fs.existsSync,
-  ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
+  // The list is this user's every process with its whole command line: over 1 MiB on a busy machine, past execFileSync's default buffer,
+  // which then throws ENOBUFS and the Studio reads as not found. Room to spare, and a failure is said.
+  ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }) } = {}) {
   // A setting from the environment that names a folder or file that's gone is stale, not a choice: a seat started before an update keeps
   // the old Studio's path after the update removes it. It's ignored, and the running Studio is found as if nothing were set. A --studio/--config flag is the caller's explicit choice and is kept as given.
   const live = (/** @type {string | undefined} */ p) => (p && exists(p) ? p : null);
@@ -74,24 +125,86 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   let dir = flags.studio || (!flags.config || !envConfig || same(flags.config, envConfig) ? envDir : null) || null;
   let config = flags.config || (!flags.studio || !envDir || same(flags.studio, envDir) ? envConfig : null) || null;
   if (dir && config) return { dir, config };
-  let out = ""; try { out = uid === undefined ? "" : ps(); } catch { /* no process list: flags or env only */ }
-  const found = [];
+  let out = "", listWhy = "";
+  try { out = uid === undefined ? "" : ps(); } catch (e) { listWhy = `this user's running processes couldn't be read (${(/** @type {any} */ (e))?.code ?? (/** @type {any} */ (e))?.message ?? "unknown"})`; }
+  const found = [], readings = new Map();   // readings: each host's possible folders, which a chosen folder is matched against
   let seen = 0;   // Studio hosts running at all, including one whose folder can't be read
   for (const line of out.split("\n")) {
-    const m = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s.*?)?\s--config\s+(\S+)/.exec(line);
+    const m = STUDIO_HOST_LINE.exec(line);
     if (!m) continue;
     seen++;
-    const rel = !m[2].startsWith("/") || !m[3].startsWith("/"), base = rel ? cwd(m[1]) : "/";
-    if (!base) continue;   // relative paths and no way to read where it runs: not this one
-    const d = path.resolve(base, m[2] || "."), c = path.resolve(base, m[3]);
-    if (!found.some((f) => f.dir === d && f.config === c)) found.push({ dir: d, config: c });
+    const conf = m[3] ?? "studio-ui.json";   // no --config: host.mjs's own default, in its working folder
+    // The folder is the last word before server/host.mjs, unless that word is relative and an argument starting with "/" comes before it:
+    // then it may be a folder with a space in it (/opt/Team Space/ui), and each reading is kept. The host's own folder is the one reading
+    // that holds server/host.mjs; with none or several it's unknown (null), never a guess. A chosen folder is matched against every reading.
+    const before = m[2], word = before.slice(before.search(/\S*$/));
+    // A longer reading starts only where the script path could: not at the value of a node option that takes one (--import <file>), and
+    // never one that needs "." or ".." to be a folder, which resolving would fold into another real folder.
+    const longer = [...before.matchAll(/(^|\s)(?=\/)/g)].map((x) => x.index + x[1].length).filter((i) => !VALUE_OPTION.test(before.slice(0, i)))
+      .map((i) => before.slice(i)).filter((r) => !r.split("/").some((s) => s === "." || s === ".."));
+    const spaced = word !== "" && !word.startsWith("/") && longer.length > 0;
+    const base = !word.startsWith("/") || !conf.startsWith("/") ? cwd(m[1]) : "/";
+    if (!conf.startsWith("/") && !base) continue;   // a relative config and no way to read where it runs: not this one
+    const all = [...(spaced ? longer : []), ...(base ? [path.resolve(base, word || ".")] : [])].map((r) => path.resolve(r));
+    if (!all.length) continue;   // a relative folder and no way to read where it runs: not this one
+    const held = spaced ? all.filter((r) => exists(path.join(r, "server", "host.mjs"))) : all;
+    const d = held.length === 1 ? held[0] : null, c = path.resolve(base || "/", conf);
+    // pid: the host's, so its working folder can be read when its config names a relative folder (hostCwd).
+    if (!found.some((f) => f.dir === d && f.config === c)) { const f = { dir: d, config: c, pid: m[1] }; found.push(f); readings.set(f, all); }
   }
-  if (found.length > 1 && !(dir || config)) return { dir: null, config: null, why: `This user runs ${found.length} Studios (${found.map((f) => f.dir).join(", ")}); choose one with --studio and --config.` };
-  const pick = found.find((f) => (!dir || f.dir === dir) && (!config || f.config === config)) ?? (found.length === 1 ? found[0] : null);
+  // Several Studios and none named: the one OpenRig itself runs (its config is in OpenRig's own Studio folder, the one Core names to its
+  // seats) is this machine's Studio; another (a test copy, an older UI) is chosen only by name.
+  if (found.length > 1 && !(dir || config)) {
+    const mine = found.filter((f) => f.config === coreStudioConfig(env));
+    if (mine.length === 1) return mine[0];
+    return { dir: null, config: null, why: `This user runs ${found.length} Studios (${found.map((f) => f.dir ?? "a folder whose name couldn't be told").join(", ")}); choose one with --studio and --config.` };
+  }
+  // The one running Studio is taken only when nothing chose one: a chosen config (or folder) takes only the host running THAT one, never
+  // another instance's code with this config.
+  // A host's own folder is matched first; its other readings (a folder with a space that the files couldn't confirm) only after that.
+  const fits = (f, loose) => (!dir || (loose ? readings.get(f) ?? [] : [f.dir]).some((r) => same(dir, r))) && (!config || same(config, f.config));
+  const pick = found.find((f) => fits(f, false)) ?? found.find((f) => fits(f, true)) ?? (found.length === 1 && !dir && !config ? found[0] : null);
+  // A choice that found no running host to complete it says what was looked for, never "the validator is missing".
+  const miss = !pick && (dir ? !config : !!config) ? `no Studio running here uses ${config ?? dir}${listWhy ? ` (${listWhy})` : ""}; pass both --studio <its code folder> and --config <its studio-ui.json>.`
+    : !pick && !dir && !config && listWhy ? `${listWhy}, so the running Studio wasn't found; pass --studio and --config.` : "";
+  // No Studio host running at all (the list was read): it's restarting after an update, said as the wait, even with half a choice set.
+  if (miss && !seen && out && !listWhy) return { dir: dir ?? null, config: config ?? null, notRunning: true };
+  if (miss) return { dir: dir ?? null, config: config ?? null, why: miss };
   // No Studio running and none named: it's most often restarting after an update. That's said as "try again
   // shortly", never as a setup gap to ask the person about.
-  return { dir: dir ?? pick?.dir ?? null, config: config ?? pick?.config ?? null, ...(!dir && !config && !seen && out ? { notRunning: true } : {}) };
+  return { dir: dir ?? pick?.dir ?? null, config: config ?? pick?.config ?? null, ...(pick ? { pid: pick.pid } : {}), ...(!dir && !config && !seen && out ? { notRunning: true } : {}) };
 }
+
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
+
+/** Where setup keeps the reminder specs it registers: --spec-dir, else digests in OpenRig's home. */
+export function digestSpecDir(flags = {}, env = process.env) {
+  return flags["spec-dir"] || path.join(openrigHomeOf(env), "digests");
+}
+
+/** The config of the Studio OpenRig itself runs: <OpenRig's Studio folder>/.runtime/core/studio-ui.json, as Core gives its seats
+ *  (OPENRIG_STUDIO_DIR, else <OPENRIG_HOME, else ~/.openrig>/studio). */
+export const coreStudioConfig = (env = process.env, home = userHomeOf(env)) =>
+  path.resolve(env.OPENRIG_STUDIO_DIR || path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(home, ".openrig"), "studio"), ".runtime", "core", "studio-ui.json");
+
+/** A lookup that found no Studio code, in what was looked for (never "the validator is missing"). @param {{ dir: string | null }} where */
+export const notFoundWhy = (where) => (where.dir
+  ? `${where.dir} doesn't hold Studio's code (no server/places/lib/briefing.mjs); pass the running Studio's code folder with --studio, and its --config.`
+  : "No Studio was found here; pass --studio <its code folder> and --config <its studio-ui.json>.");
 
 /** What a seat reads when no Studio is running here and none was named: a wait, not a question for the person. */
 export const STUDIO_NOT_RUNNING = "Studio isn't running on this machine right now: it's most likely restarting after an update. Wait two minutes, then run this same command again, up to three times. Only if it still isn't running, say so in one line to whoever sent your reminder. Don't ask the person, and don't write a page by hand instead.";
@@ -103,8 +216,11 @@ export async function loadStudio(dir) {
   return import(pathToFileURL(file).href);
 }
 
+/** Now, in ms. OPENRIG_DIGESTS_NOW (an ISO time) stands in for the clock in tests and replays; anything else is the real clock. */
+export const nowOf = (env = process.env) => { const t = Date.parse(env.OPENRIG_DIGESTS_NOW ?? ""); return Number.isFinite(t) ? t : Date.now(); };
 const validZone = (z) => { try { new Intl.DateTimeFormat("en-US", { timeZone: z }); return true; } catch { return false; } };
-/** The owner's time zone, in this order: --tz, Studio's owner.timeZone, OPENRIG_OWNER_TZ, the machine's. */
+/** The owner's time zone, in this order: --tz, Studio's (its config's owner.timeZone, else the zone a browser recorded: configOf),
+ *  OPENRIG_OWNER_TZ, the machine's. */
 export function zoneOf(flags, cfg, env = process.env) {
   for (const z of [flags.tz, cfg?.timeZone, env.OPENRIG_OWNER_TZ]) if (typeof z === "string" && z && validZone(z)) return z;
   return Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -112,27 +228,71 @@ export function zoneOf(flags, cfg, env = process.env) {
 /** Today's date in a time zone (the day folder a piece written now belongs in). */
 export const dayIn = (timeZone, now = new Date()) => new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
 
+/** The running host's working folder, which it resolves its config's relative folders (dataDir, studioDir, roots) against; null when
+ *  findStudio found no running host for this Studio (flags or the environment named it) or the folder can't be read. */
+export const hostCwd = (/** @type {any} */ where, cwd = cwdOf) => (where?.pid ? cwd(where.pid) || null : null);
+
+/** Studio's data folder from its config, as Studio's host reads it: dataDir, else <studioDir>/data/studio-ui, else null. A relative one is
+ *  the host's (resolved against the host's working folder, cwd); with that folder unknown it's unknown too (null), never this script's
+ *  own folder, which would read another Studio's owner record (CodeRabbit on #5166). */
+const dataDirOf = (c, home, cwd = null) => {
+  const own = (/** @type {string} */ p) => { const x = tildeOf(home)(p); return path.isAbsolute(x) ? path.resolve(x) : cwd ? path.resolve(cwd, x) : null; };
+  return c.dataDir ? own(c.dataDir) : c.studioDir ? ((d) => (d ? path.join(d, "data", "studio-ui") : null))(own(c.studioDir)) : null;
+};
+/** "~" is home, as the host reads a path. */
+const tildeOf = (/** @type {string} */ home) => (/** @type {any} */ p) => (String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
+/** The host's path rule for its other folders: "~" is home, a relative path is resolved against the host's working folder when known. */
+const absOf = (/** @type {string} */ home, /** @type {string | null} */ cwd) => (/** @type {any} */ p) => path.resolve(cwd ?? process.cwd(), tildeOf(home)(p));
+
+/** The owner record in Studio's data folder (Studio's store.mjs FILES.owner): the owner's zone as a person's browser reported it, which
+ *  Studio keeps when its config names none (server/places/lib/owner-zone.mjs). Studio writes it; this script only reads it. */
+export const OWNER_RECORD = "owner.json";
+const OWNER_SCHEMA = "openrig.studio-owner.v1";
+/** The zone a browser recorded for this Studio, or null: no data folder, no record, or one that can't be read or names no zone here. */
+export function recordedZoneOf(dataDir) {
+  if (!dataDir) return null;
+  let j; try { j = JSON.parse(fs.readFileSync(path.join(dataDir, OWNER_RECORD), "utf8")); } catch { return null; }
+  if (!j || typeof j !== "object" || (j.schema !== undefined && j.schema !== OWNER_SCHEMA)) return null;
+  const z = j.timeZone;
+  return typeof z === "string" && z && z.length <= 64 && validZone(z) ? z : null;
+}
+
 /** Studio's config as Studio reads its folders: { home, roots } with roots made absolute. */
-export function configOf(configFile, home = os.homedir()) {
+export function configOf(configFile, home = os.homedir(), cwd = null) {
   let c = {};
   if (configFile) { try { c = JSON.parse(fs.readFileSync(configFile, "utf8")); } catch { c = {}; } }
-  const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
-  // owner.timeZone (an IANA name): the owner's day, which Studio's Today and day folders follow too; none set: machine time.
-  const tz = typeof c.owner?.timeZone === "string" && validZone(c.owner.timeZone) ? c.owner.timeZone : null;
-  // localSocket: the Studio's own local socket when its config names one; else the default (~/.studio-ui/local.sock), then the port.
+  const abs = absOf(home, cwd);
+  // owner.timeZone (an IANA name): the owner's day, which Studio's Today and day folders follow too; else the zone a browser recorded
+  // in Studio's data folder (Studio's own order); neither: machine time.
+  const tz = (typeof c.owner?.timeZone === "string" && validZone(c.owner.timeZone) ? c.owner.timeZone : null) ?? recordedZoneOf(dataDirOf(c, home, cwd));
+  // localSocket: the Studio's own local socket when its config names one; else its port (press-pieces.mjs reach).
   return { home: c.home, port: Number(c.port) || null, timeZone: tz, roots: Object.fromEntries(Object.entries(c.roots ?? {}).map(([k, p]) => [k, abs(p)])),
-    ...(typeof c.localSocket === "string" && c.localSocket ? { localSocket: abs(c.localSocket) } : {}) };
+    ...(typeof c.localSocket === "string" && c.localSocket ? { localSocket: abs(c.localSocket) } : {}),
+    // pressDuties false (press.enabled false): draft post registers no reminder of its own.
+    ...(c.pressDuties === false ? { pressDuties: false } : {}) };
 }
 
 /** The editions folder and Studio's data folder, the way Studio reads them from its config. */
-export function foldersOf(studio, configFile, flags = {}, home = os.homedir()) {
+/** Studio's own editions-folder rule (server/places/lib/briefing.mjs editionsDir), for when Studio's code isn't found: the same config
+ *  gives the same folder, so a post is still saved where Studio will read it. A test compares the two. */
+export function editionsDirOf(cfg) {
+  const e = cfg?.home?.editions ?? null;
+  const roots = cfg?.roots ?? {};
+  const root = e?.root || Object.keys(roots)[0];
+  const rel = e?.path ?? "project/briefings";
+  if (!root || !roots[root]) return { why: "This machine has no folder for briefings set up." };
+  if (!String(rel).split("/").filter(Boolean).every((s) => /^[\w. -]+$/.test(s) && s !== "." && s !== "..")) return { why: "The briefings folder setting isn't a plain path." };
+  return { dir: path.join(roots[root], ...String(rel).split("/").filter(Boolean)), root, path: rel };
+}
+export function foldersOf(studio, configFile, flags = {}, home = os.homedir(), cwd = null) {
   let c = {};
   if (configFile) { try { c = JSON.parse(fs.readFileSync(configFile, "utf8")); } catch { c = {}; } }
-  const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
+  const abs = absOf(home, cwd);
   const roots = Object.fromEntries(Object.entries(c.roots ?? {}).map(([k, p]) => [k, abs(p)]));
-  const picked = studio?.editionsDir ? studio.editionsDir({ home: c.home, roots }) : { why: "Studio's folder rule isn't available here." };
+  const picked = studio?.editionsDir ? studio.editionsDir({ home: c.home, roots })
+    : configFile ? editionsDirOf({ home: c.home, roots }) : { why: "Studio's code wasn't found, so its folder rule isn't here: pass --folder, or --studio and --config." };
   const editions = flags.folder ? path.resolve(flags.folder) : picked.dir ?? null;
-  const data = c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : null;
+  const data = dataDirOf(c, home, cwd);
   return { editions, data, why: editions ? null : picked.why ?? "No editions folder: pass --folder or --config." };
 }
 
@@ -185,6 +345,33 @@ export function podSeats(run, pod, rig = null) {
   return { pod: want, seats: got.seats, me: me?.identity?.sessionName ?? null, rigId: got.rigId, ...(me?.identity?.rigName ? { myRig: me.identity.rigName } : {}) };
 }
 
+/** The longest wait Node's setTimeout honours (2^31 - 1 ms); a longer one runs after 1 ms. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** The team's seats, read again after a short, jittered wait when a read fails: at the 05:00 reminder every team drafts at once, and a
+ *  seat read that times out then works a minute or two later. The last failure is thrown as before, so the caller still says it
+ *  couldn't read. `delaysMs` is the wait before each retry (3 tries in all by default, about 90 s at most); `sleep` and `random` are
+ *  the test's. */
+export async function podSeatsWithRetries(read, { delaysMs = [20_000, 45_000], sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  random = Math.random } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try { return read(); }
+    catch (e) {
+      if (attempt >= delaysMs.length) throw e;
+      // Jitter: each team waits its own share of the delay (75-125%), so a busy morning's retries don't all land together.
+      // Capped at Node's longest timer: past it, setTimeout waits 1 ms, and the retries would all go at once.
+      await sleep(Math.min(MAX_TIMER_MS, Math.round(delaysMs[attempt] * (0.75 + random() * 0.5))));
+    }
+  }
+}
+
+/** DIGESTS_SEAT_RETRY_DELAYS_MS as waits: comma-separated whole milliseconds, blanks and anything else dropped. Nothing left
+ *  (unset, empty, only spaces or commas) is the default backoff (undefined). */
+export function seatRetryDelaysFrom(value) {
+  const delays = String(value ?? "").split(",").map((t) => t.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n) && n >= 0);
+  return delays.length ? delays : undefined;
+}
+
 /** Every pod of a rig with its seats (in `rig ps` order) and its rig id: Map pod -> { seats, rigId }. The rig: `rig` by name (another rig
  *  on this machine, or one on another machine when run carries --host), else the writer's own. */
 export function podsOf(run, rig = null) {
@@ -233,13 +420,14 @@ export function urlLink(u) {
 }
 
 /** A code result as a change link: <repo>@<base>..<revision>. A hosted repo is written host/owner/name (Studio links it on GitHub and
- *  GitLab); a local one by its folder name. */
-export function changeLink(cr) {
+ *  GitLab); a local one by its folder name. `remote`: the change was made on another machine, so it isn't in any folder this Studio
+ *  reads: the link says so (`elsewhere`), and the page links the forge's compare page for a hosted repo, or nothing (SKILL.md). */
+export function changeLink(cr, { remote = false } = {}) {
   const r = String(cr.repo ?? "");
   // an https, ssh or scp-style remote (host, owner and name); never a local path.
   const m = /^[a-z][\w+.-]*:\/\/(?:[^@/]+@)?([\w.-]+)(?::\d+)?\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(r) || /^[\w.-]+@([\w.-]+):([\w.-]+)\/([\w.-]+?)(?:\.git)?$/.exec(r);
-  const repo = m ? `${m[1].toLowerCase()}/${m[2]}/${m[3]}` : path.basename(r || "repo").replace(/\.git$/, "");
-  return { kind: "change", target: `${repo}@${cr.base}..${cr.revision}`, text: "The change" };
+  const repo = m ? `${m[1].toLowerCase()}/${m[2]}/${m[3]}` : (path.basename(r || "repo").replace(/\.git$/, "").replace(/[^\w.-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 80) || "repo");
+  return { kind: "change", target: `${repo}@${cr.base}..${cr.revision}`, text: "The change", ...(remote ? { elsewhere: true } : {}) };
 }
 
 /**
@@ -267,13 +455,16 @@ const firstLine = (v, max) => { const t = String(v ?? "").split("\n").map((x) =>
 // the team's work. A request that reached a seat through the network is relayed by its rig's daemon too (daemon@<rig>), but it's real
 // work, asked by a person or another agent: it carries the network's tags, and is kept.
 const viaNetwork = (r) => (r.tags ?? []).some((t) => /^network-(hub-item|binding):/.test(String(t)));
-const systemRow = (r) => String(r.qitemId ?? "").startsWith("qitem-recovery-") || (r.tags ?? []).some((t) => /^stuck-sweep/.test(String(t)))
-  || (/^daemon@/.test(String(r.sourceSession ?? "")) && !viaNetwork(r));
+// Setup and housekeeping notices are OpenRig's too, whatever network tag they carry: the network's standing instructions
+// (openrig-notice:*), a seat's compaction and restore notices, and the watchdog's reminders (this skill's own included). Counted, they made
+// "things finished" a number no one could check.
+const noticeRow = (r) => (r.tags ?? []).some((t) => /^openrig-notice:/.test(String(t)) || t === "compaction" || t === "restore-delivery")
+  || String(r.sourceSession ?? "") === "watchdog@system";
+export const systemRow = (r) => String(r.qitemId ?? "").startsWith("qitem-recovery-") || (r.tags ?? []).some((t) => /^stuck-sweep/.test(String(t)))
+  || noticeRow(r) || (/^daemon@/.test(String(r.sourceSession ?? "")) && !viaNetwork(r));
 // A network row's summary names its far end ("From <who> via network hub: <ask>", "To <who> via network hub: <words>"): the far end is
 // kept apart (from, to), so the summary is the ask or the words. A reply goes back to "requester of <its row>": that's the asker, and a
 // row id never goes on a page.
-const netWords = (/** @type {unknown} */ s) => { const m = /^(?:Answered: )?(From|To) (.+?) via network hub(?:: ([\s\S]*))?$/.exec(String(s ?? ""));
-  return m ? { [m[1] === "From" ? "from" : "to"]: m[2].replace(/^requester of \S+$/, "the asker"), summary: m[3]?.trim() || null } : null; };
 // A check the network schedules (an hourly look at a piece of work, say), not a person's or an agent's ask.
 const checkRow = (r) => (r.tags ?? []).some((t) => /^network-hub-item:qitem-check-/.test(String(t)));
 
@@ -284,7 +475,7 @@ const checkRow = (r) => (r.tags ?? []).some((t) => /^network-hub-item:qitem-chec
  * Reads, per run: one list per seat (at most LIST_LIMIT rows each), one full show per closed row (for its closing note), one history
  * read per open row (its latest progress), one artifact read per evidenceRef, and one stream read per named decision id.
  */
-export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, until = null, seats, author, previous = null, registry = null, places = null, brief = 0 , prefetched = null}) {
+export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, until = null, seats, author, previous = null, registry = null, places = null, brief = 0 , prefetched = null, remote = false}) {
   // places ({ roots }): Studio has the Press, so a line may link Studio's own places; the old team digest keeps the links it had.
   const reg = registry ?? { place: null, why: "Studio's workstreams weren't read, so no line has a workstream." };
   const rows = new Map();
@@ -352,7 +543,7 @@ export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, unti
     const links = [], seen = new Set(), add = (l) => { if (l && !seen.has(l.target) && links.length < 12) { seen.add(l.target); links.push(l); } };
     if (full.evidenceRef) {
       if (/^https:\/\//.test(full.evidenceRef)) add(urlLink(full.evidenceRef));
-      else { let a = null; try { a = run(["queue", "artifact", r.qitemId, "--json"]); } catch { /* unreadable evidence: no link */ } if (a?.codeResult) add(changeLink(a.codeResult)); else if (places) add(studioLink.file(full.evidenceRef, places.roots)); }
+      else { let a = null; try { a = run(["queue", "artifact", r.qitemId, "--json"]); } catch { /* unreadable evidence: no link */ } if (a?.codeResult) add(changeLink(a.codeResult, { remote })); else if (places) add(studioLink.file(full.evidenceRef, places.roots)); }
     }
     const said = [full.resolution, full.summary].filter(Boolean).join("\n");
     for (const u of said.match(URLS) ?? []) add(urlLink(u));
@@ -504,9 +695,38 @@ export function teamOfSpec(spec) {
 }
 /** The same team: pod, rig and machine alike (a team of the writer's own rig names neither). */
 export const sameTeam = (a, b) => !!a && !!b && a.pod === b.pod && (a.rig ?? null) === (b.rig ?? null) && (a.host ?? null) === (b.host ?? null);
-/** A team's post id, which keys its posts and its daily window: its pod, else <host>-<rig>-<pod> for another rig's team, and
- * <host>-rig-<rig> for a whole rig ("rig-" keeps it apart from a pod named like the rig). */
-export const teamIdOf = (t) => slugOf(t.pod === WHOLE_RIG ? [t.host, "rig", t.rig].filter(Boolean).join("-") : t.rig ? [t.host, t.rig, t.pod].filter(Boolean).join("-") : t.pod) ?? "team";
+/** A team's post id, which keys its posts, its versions and its daily window, and names its reminder's spec file. Every team is named
+ * by its rig and pod (and its machine when it's on another), so two rigs with a pod of the same name never share a post, a window or a
+ * reminder: <rig>--<pod>, <host>--<rig>--<pod>, a whole rig <rig>---rig (or <host>--<rig>---rig). A part that isn't already in a post
+ * id's letters (lower case, digits, single dashes), or an id over 64 characters, is written as its readable slug, "----" and a hash of
+ * the whole name, so no two teams share an id. A team whose rig isn't known keeps its pod alone (the id from before rigs were named). */
+export function teamIdOf(t) {
+  const clean = (/** @type {unknown} */ x) => typeof x === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x);
+  if (!t?.rig) return slugOf(t?.pod) ?? "team";
+  const whole = t.pod === WHOLE_RIG, parts = [...(t.host ? [t.host] : []), t.rig, ...(whole ? [] : [t.pod])];
+  const plain = parts.join("--") + (whole ? "---rig" : "");
+  if (parts.every(clean) && plain.length <= 64) return plain;
+  const hash = createHash("sha256").update(JSON.stringify([t.host ?? null, t.rig, t.pod])).digest("hex").slice(0, 8);
+  return `${(slugOf(parts.join("-")) ?? "team").slice(0, 52).replace(/-+$/, "")}----${hash}`;
+}
+/** The ids a team's posts had before every team was named by its rig: its pod alone for a team of the writer's own rig (`own`: the rig
+ * is the reader's or its lead's), and <host>-<rig>-<pod> or <host>-rig-<rig> for another rig's. A post under one still counts as the
+ * team's (its window, its versions) where it's really the team's: a bare pod's only when its writer is in the team's rig. */
+export function legacyIdsOf(t, { own = false } = {}) {
+  const out = [];
+  if (t?.rig && !own) out.push(slugOf(t.pod === WHOLE_RIG ? [t.host, "rig", t.rig].filter(Boolean).join("-") : [t.host, t.rig, t.pod].filter(Boolean).join("-")));
+  if (own && t?.pod !== WHOLE_RIG) out.push(slugOf(t?.pod));
+  return out.filter((x) => typeof x === "string" && x && x !== teamIdOf(t));
+}
+/** legacyIdsOf as unpostedSince takes them: each old id with the rig its writer must be in (a bare pod's), or null (one that names it). */
+export const legacyOf = (/** @type {any} */ t, own = false) => legacyIdsOf(t, { own }).map((id) => ({ id, rig: own ? t?.rig ?? null : null }));
+/** Whether a post is this team's: its id, or an old id of the team's (a bare pod's only when its writer is in the team's rig). */
+export const isTeams = (/** @type {any} */ x, /** @type {string} */ id, /** @type {{ id: string, rig: string | null }[]} */ legacy = []) =>
+  x?.slug === id || legacy.some((l) => l.id === x?.slug && (l.rig == null || rigOfSession(x?.author) === l.rig));
+/** Whether another rig on this machine has a team (a daily post reminder) of this team's pod name. `teams`: postingTeams' answer;
+ *  `rigOf`: a team's rig as the caller reads it. */
+export const sharedPod = (/** @type {any[] | null} */ teams, /** @type {any} */ t, /** @type {(x: any) => string | null} */ rigOf) =>
+  (teams ?? []).some((x) => !x.host && x.pod === t.pod && x.pod !== WHOLE_RIG && rigOf(x) && rigOf(x) !== rigOf(t));
 /** A team's name on a page when its rig's graph isn't on this machine: its pod and rig. */
 export const teamWords = (t) => (t.pod === WHOLE_RIG ? String(t.rig ?? "this rig") : t.rig ? `${t.pod} (${t.rig})` : t.pod);
 /** A whole rig as one team (`--rig <rig> --pod @rig`): every pod of that rig, one daily post for the rig. "@" is never in a pod's name. */
@@ -539,7 +759,10 @@ export function reminder({ kind, name, lead, me, folder, specDir, interval = 864
     : kind === "front-page" ? `Write today's front page in the Press (digests skill). Run ${cmd}, then write the page in your own words from the draft: the 24 hours since yesterday morning, ${hhmm(FRONT_AT)} to ${hhmm(FRONT_AT)} ${zoneWords(name)}, up to when you run it. If the draft says nothing happened, write the short quiet-day page (the skill says how): a morning with no page reads as broken. Then ${S} write front-page <your page>${g}.`
     : `Write today's ${name} edition from its teams' digests (digests skill): ${cmd}, write the stories, then ${S} write edition <your draft>${g}.`;
   // One file in specDir whatever the name holds: a time zone is Area/City, and its "/" made a folder that --register couldn't write.
-  const spec = path.join(specDir, `${kind}-${String(t ? teamIdOf(t) : name || "location").replace(/[^\w.-]+/g, "-")}.yaml`);
+  // A post's file is named by its team's id, rig and pod (its lead's rig for the writer's own team), so two rigs' same-named pods
+  // never write one file.
+  const own = kind === "post" && !t ? rigOfSession(lead) : null;
+  const spec = path.join(specDir, `${kind}-${String(t ? teamIdOf(t) : own ? teamIdOf({ pod: name, rig: own }) : name || "location").replace(/[^\w.-]+/g, "-")}.yaml`);
   const yaml = `policy: periodic-reminder\ntarget:\n  session: ${lead}\nmessage: ${JSON.stringify(message)}\n`;
   const args = ["watchdog", "register", "--spec", spec, "--policy", "periodic-reminder", "--target-session", lead, "--interval-seconds", String(interval), "--registered-by", me || lead, "--json"];
   return { spec, yaml, args, command: `rig ${args.join(" ")}` };
@@ -638,34 +861,42 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
   const rigOf = (t) => t.rig ?? t.readRig ?? myRig ?? null;
   // A rig's seats are read again once when the first read gets no answer (a busy machine's daemon can miss one call), so a passing
   // timeout never costs the page a whole rig.
+  // Why a rig's seats couldn't be read, kept with it, so the page's "couldn't read" line says why.
+  const causes = new Map();
   const podsFor = (t) => { const r = rigOf(t), k = `${t.host ?? ""}\0${r ?? ""}`; if (!rigs.has(k)) { let v = null;
-    for (let i = 0; i < 2 && !v; i++) { try { v = podsOf(runOn(run, t.host), r); } catch { v = null; } } rigs.set(k, v); } return rigs.get(k); };
+    for (let i = 0; i < 2 && !v; i++) { try { v = podsOf(runOn(run, t.host), r); } catch (e) { v = null; causes.set(k, causeOf(e)); } } rigs.set(k, v); } return rigs.get(k); };
+  const causeFor = (t) => { const c = causes.get(`${t.host ?? ""}\0${rigOf(t) ?? ""}`); return c ? ` (${c})` : ""; };
   // This machine's work since the band's start, read once for every team here (each team's own window is within it): one read for the
   // page, never one per team. A full page or no answer leaves each team to its own reads.
   let shared;
+  let wholePage = false;   // the read answered a whole page: there's more than one read holds
   const local = () => { if (shared === undefined) { shared = null;
-    try { const all = list(run(["queue", "list", "-a", "-A", "--updated-since", new Date(from).toISOString(), "--limit", String(BATCH_LIMIT), "--json"]), "items", "rows"); if (all.length < BATCH_LIMIT) shared = all; } catch { shared = null; } }
+    try { const all = list(run(["queue", "list", "-a", "-A", "--updated-since", new Date(from).toISOString(), "--limit", String(BATCH_LIMIT), "--json"]), "items", "rows"); if (all.length < BATCH_LIMIT) shared = all; else wholePage = true; } catch { shared = null; } }
     return shared; };
   const sinceLastPost = [], couldnt = [];
   // A team's name in a line: with its rig when that isn't the reader's own.
   const nameOf = (t) => (t.rig ? teamWords(t) : myRig && rigOf(t) && rigOf(t) !== myRig ? `${t.pod} (${rigOf(t)})` : t.pod);
   // The writer's own rig unread: its teams are named once together; another rig's teams are still read where they are.
   const own = teams.filter((t) => !t.rig && rigOf(t) === (myRig ?? null)), ownUnread = own.length > 0 && !podsFor({});
-  if (ownUnread) couldnt.push(`the work of ${own.map(nameOf).join(", ")} since their last post`);
+  if (ownUnread) couldnt.push(`the work of ${own.map(nameOf).join(", ")} since their last post${causeFor({})}`);
   for (const t of teams) {
     if (ownUnread && own.includes(t)) continue;
     const all = podsFor(t);
-    if (!all) { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }
+    if (!all) { couldnt.push(`the work of ${nameOf(t)} since its last post${causeFor(t)}`); continue; }
     const seats = t.pod === WHOLE_RIG ? [...all.values()].flatMap((x) => x.seats) : all.get(t.pod)?.seats ?? [];
     if (!seats.length) { couldnt.push(`the work of ${nameOf(t)} (no seats found)`); continue; }
-    const id = teamIdOf(t);
-    const since = Math.max(unpostedSince(pressDir, { team: id, now: until, timeZone, records }, press).since, from);
+    const tq = { ...t, rig: rigOf(t) }, id = teamIdOf(tq);
+    // No previous post: the band's start (a 25-hour day's band starts an hour before the last 24 hours do).
+    const u = unpostedSince(pressDir, { team: id, now: until, timeZone, records, legacy: legacyOf(tq, !t.rig) }, press), since = u.from === "day" ? from : Math.max(u.since, from);
     if (since >= until) continue;
-    let d; try { d = draftTeam(runOn(run, t.host), { pod: t.pod === WHOLE_RIG ? String(t.rig) : t.pod, ...(t.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), since, until, seats, registry, ...(t.host ? {} : { places, prefetched: local() }) }); }
+    let d; try { d = draftTeam(runOn(run, t.host), { pod: t.pod === WHOLE_RIG ? String(t.rig) : t.pod, ...(t.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), since, until, seats, registry, ...(t.host ? { remote: true } : { places, prefetched: local() }) }); }
     catch { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }
     if (d.unread?.length === seats.length) { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }
     if (d.unread?.length) couldnt.push(`part of the work of ${nameOf(t)} since its last post (${d.unread.join(", ")})`);
-    if (d.lines.length) sinceLastPost.push({ team: t.rig ? id : t.pod, label: t.host || t.pod === WHOLE_RIG ? teamWords(t) : await label(all.get(t.pod)?.rigId ?? null, t.pod), since: new Date(since).toISOString(), lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
+    // Another rig here has a team of this pod name: this one's label says which ("dev (starter)"), so the two read apart on the page.
+    const sameName = !t.host && t.pod !== WHOLE_RIG && sharedPod(teams, t, rigOf);
+    const said = async () => { const l = await label(all.get(t.pod)?.rigId ?? null, t.pod); return sameName ? `${l ?? t.pod} (${rigOf(t)})` : l; };
+    if (d.lines.length) sinceLastPost.push({ team: id, label: t.host || t.pod === WHOLE_RIG ? teamWords(t) : await said(), since: new Date(since).toISOString(), lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
   }
   // Every other team in the writer's own rig: a team with no daily post still did work the page should tell (an Operator's or a
   // queue worker's work otherwise never reached the page). Its lines are its work in the band, under its own name.
@@ -677,12 +908,44 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
     let d; try { d = draftTeam(run, { pod, since: from, until, seats: p.seats, registry, places, prefetched: local() }); } catch { couldnt.push(`the work of ${pod}`); continue; }
     if (d.unread?.length === p.seats.length) { couldnt.push(`the work of ${pod}`); continue; }
     if (d.unread?.length) couldnt.push(`part of the work of ${pod} (${d.unread.join(", ")})`);
-    if (d.lines.length) sinceLastPost.push({ team: pod, label: await label(p.rigId ?? null, pod), since: new Date(from).toISOString(), noPost: true, lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
+    if (d.lines.length) sinceLastPost.push({ team: teamIdOf({ pod, rig: myRig }), label: await label(p.rigId ?? null, pod), since: new Date(from).toISOString(), noPost: true, lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
   }
-  const posting = new Set(teams.map((t) => teamIdOf(t)));
-  const stopped = new Set(dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).map((r) => r.team).filter((x) => !posting.has(x)));
-  for (const [pod, p] of podsFor({}) ?? []) if (p.seats.length && stopped.has(slugOf(pod))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
-  return { sinceLastPost, couldnt };
+  // Every other rig on this machine whose seats finished or moved work in the band (the one read above shows which): a rig with no daily
+  // post (another rig beside the kernel) did work the band's figures count, so its teams are told too, each under its pod and rig. A
+  // rig some team already posts for, whole or by pod, keeps its posts; only its other pods are read. Without that read, none is guessed.
+  const rows = local();
+  // More of this machine's work changed than one read holds: the band's figures can count rigs this page can't find, so it says so. (A
+  // Core that can't answer the read at all is the per-seat way: there the band has no figures either, so the two agree, and nothing's said.)
+  if (rows === null && wholePage) couldnt.push("the work in other rigs on this machine");
+  const otherRigs = [...new Set((rows ?? []).filter((r) => typeof r?.destinationSession === "string" && !systemRow(r) && inWindow(r.tsUpdated, from, until))
+    .map((r) => rigOfSession(r.destinationSession)).filter((r) => r && NAMED.test(r) && r !== myRig && r !== "external"))].sort();
+  for (const rig of otherRigs) {
+    const posted = teams.filter((t) => !t.host && rigOf(t) === rig);
+    if (posted.some((t) => t.pod === WHOLE_RIG)) continue;
+    const pods = podsFor({ rig });
+    if (!pods) { couldnt.push(`the work in ${rig}`); continue; }
+    for (const [pod, p] of pods) {
+      if (posted.some((t) => t.pod === pod) || !p.seats.length) continue;
+      const name = teamWords({ pod, rig });
+      let d; try { d = draftTeam(run, { pod, since: from, until, seats: p.seats, registry, places, prefetched: rows }); } catch { couldnt.push(`the work of ${name}`); continue; }
+      if (d.unread?.length === p.seats.length) { couldnt.push(`the work of ${name}`); continue; }
+      if (d.unread?.length) couldnt.push(`part of the work of ${name} (${d.unread.join(", ")})`);
+      if (d.lines.length) sinceLastPost.push({ team: teamIdOf({ pod, rig }), label: (await label(p.rigId ?? null, pod)) ?? name, since: new Date(from).toISOString(), noPost: true, lines: d.lines, ...(d.notes ? { notes: d.notes } : {}) });
+    }
+  }
+  // A record is a posting team's by the same rule as its window (isTeams): its id, or an old id (from before every id named its rig) whose
+  // post was written in the team's rig. So another rig's running reminder never stands in for this rig's stopped one, and another rig's
+  // old post under the bare pod name is never read as this rig's.
+  const writers = new Map();
+  const asPost = (/** @type {any} */ r) => { if (!writers.has(r.post)) writers.set(r.post, postAuthor(pressDir, r.post, press)); return { slug: r.team, author: writers.get(r.post) }; };
+  const posting = teams.map((t) => { const tq = { ...t, rig: rigOf(t) }; return { id: teamIdOf(tq), legacy: legacyOf(tq, !t.rig) }; });
+  const stopped = dailyPosts(pressDir, { since: until - 7 * DAY * 1000, until, records }).filter((r) => !posting.some((x) => isTeams(asPost(r), x.id, x.legacy)));
+  for (const [pod, p] of podsFor({}) ?? []) {
+    const here = { pod, rig: myRig }, id = teamIdOf(here), legacy = legacyOf(here, true);
+    if (p.seats.length && stopped.some((r) => isTeams(asPost(r), id, legacy))) couldnt.push(`${pod}'s next daily post (its reminder isn't running)`);
+  }
+  // sharedUnread: that read failed (not a whole page): the front page names it when the band's own figures were read, so the two agree.
+  return { sinceLastPost, couldnt, ...(rows === null && !wholePage ? { sharedUnread: true } : {}) };
 }
 // A team on another machine is in this Studio's workstreams by the same rule (a workstream is the reader's theme, across machines): its
 // rig, its team, its rows' tags. Its links still stay words (they'd open nothing here).
@@ -803,7 +1066,7 @@ export function postFrontPage({ press, pod, run, register, registerAs = null, up
   if (!press || !pod?.me || pod.me !== leadOf(pod)) return null;
   try {
     const owner = registerAs ? standingRegistrar(run, { pod: pod.pod, lead: pod.me }) : null;
-    // A reminder moves only to a SAVED zone (`saved`: --tz or Studio's owner.timeZone), never to this machine's own.
+    // A reminder moves only to a SAVED zone (`saved`: --tz or Studio's owner zone), never to this machine's own.
     const got = ensureFrontPage({ run, register: owner ? (args) => registerAs(owner, args) : register, update: saved ? update : null, lead: pod.me, me: owner ?? pod.me, tz: saved ?? tz, specDir, now, config });
     return got.words ?? null;
   } catch { return null; }
@@ -827,19 +1090,29 @@ export function settleFrontPage({ run, update, lead, tz = Intl.DateTimeFormat().
 /** Seconds to the next journal time (06:00) in the owner's zone: a journal reminder's first due (Studio's Press duties look for this
  *  skill's journalDue). */
 export const journalDue = (/** @type {string} */ tz, now = Date.now()) => secondsToLocal(tz, now, JOURNAL_AT.hh, JOURNAL_AT.mm);
+/** The next daily time, measured from this job's base. */
+function dailyDue(tz, now, base, { hh, mm }) {
+  let due = now + secondsToLocal(tz, now, hh, mm) * 1000;
+  // After a zone change, today's draft may run just before the new time: a same-day due would then repeat through the day,
+  // so it goes to the following local day. A late-evening settle keeps tomorrow's time, however soon it is.
+  if (dayIn(tz, new Date(due)) === dayIn(tz, new Date(base))) due += secondsToLocal(tz, due, hh, mm) * 1000;
+  return due;
+}
 /**
  * Keep this workstream's journal reminder for this lead at the next journal time (06:00) in the owner's zone, measured as rig watchdog update measures
- * (from its last evaluation, else its registration), as settlePost does for a post. update(jobId, intervalSeconds) runs rig.
+ * (from its last evaluation, else its registration), as settlePost does for a post. If that falls on the same local day as the base, use the following
+ * local day's journal time instead, so a zone change doesn't leave a reminder repeating through the day. update(jobId, intervalSeconds) runs rig.
  */
 export function settleJournal({ run, update, workstream, lead, tz, now = Date.now() }) {
   let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
   if (!Array.isArray(jobs)) return [];
   const re = journalSpec(workstream);
-  const due = now + journalDue(tz, now) * 1000, changed = [];
+  const changed = [];
   for (const j of jobs) {
     if (j?.policy !== "periodic-reminder" || j?.state !== "active" || j?.targetSession !== lead || !re.test(String(j.specYaml ?? ""))) continue;
     const base = Date.parse(j.lastEvaluationAt ?? j.registeredAt ?? "");
     if (!Number.isFinite(base)) continue;
+    const due = dailyDue(tz, now, base, JOURNAL_AT);
     const interval = Math.max(60, Math.round((due - base) / 1000));
     if (Math.abs(interval - Number(j.intervalSeconds)) < 60) continue;
     update(j.jobId, interval); changed.push(j.jobId);
@@ -850,17 +1123,19 @@ export function settleJournal({ run, update, workstream, lead, tz, now = Date.no
 /**
  * Keep this pod's daily post reminder at the next post time (05:00) in the owner's zone: the interval measured from the job's last evaluation
  * (else its registration), as rig watchdog update measures, so a reminder registered at another time (14:00, say) moves there on its next post.
+ * If that falls on the same local day as the base, use the following local day's post time instead, so a zone change doesn't leave a reminder repeating through the day.
  * Only this pod's post reminders for this lead; a change under a minute is none. update(jobId, intervalSeconds) runs rig.
  */
 export function settlePost({ run, update, pod, lead, tz, now = Date.now(), rig = null, host = null }) {
   let jobs; try { const d = run(["watchdog", "list", "--json", "--full"]); jobs = Array.isArray(d) ? d : (d?.jobs ?? d?.items ?? null); } catch { return []; }
   if (!Array.isArray(jobs)) return [];
   const re = { test: (/** @type {string} */ spec) => { const t = teamOfSpec(spec); return !!t && t.kind === "post" && sameTeam(t, { pod, rig, host }); } };
-  const due = now + secondsToLocal(tz, now, POST_AT.hh, POST_AT.mm) * 1000, changed = [];
+  const changed = [];
   for (const j of jobs) {
     if (j?.policy !== "periodic-reminder" || j?.state !== "active" || j?.targetSession !== lead || !re.test(String(j.specYaml ?? ""))) continue;
     const base = Date.parse(j.lastEvaluationAt ?? j.registeredAt ?? "");
     if (!Number.isFinite(base)) continue;
+    const due = dailyDue(tz, now, base, POST_AT);
     const interval = Math.max(60, Math.round((due - base) / 1000));
     if (Math.abs(interval - Number(j.intervalSeconds)) < 60) continue;
     update(j.jobId, interval); changed.push(j.jobId);
@@ -894,7 +1169,7 @@ export function workstreamBody(id, flags, by = null) {
 }
 export async function workstreamVerb(what, id, { flags, cfg, say, post = studioPost, get = studioGet, me = () => rigRun(["whoami", "--json"])?.identity?.sessionName ?? null }) {
   if (!cfg?.port) { console.error("digests: Studio's port isn't known (pass --config <studio-ui.json>)."); process.exit(1); }
-  const at = { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}) };
+  const at = { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}), alone: studioHostsRunning() === 1 };
   // Studio's list: { streams, retiredCodes } (retired codes are never reused, so a code made from a name skips them too).
   const read = async () => { try { return (await get("/api/places/needs/workstreams", at)) ?? {}; } catch (e) { console.error(`digests: Studio couldn't be reached (${String(e.message).slice(0, 80)}).`); process.exit(75); } };
   if (what === "list") {
@@ -929,8 +1204,12 @@ async function main(argv) {
   const [verb, what, arg] = rest;
   const where = findStudio({ flags });
   const studio = await loadStudio(where.dir), rule = await loadRule(where.dir);
-  const folders = foldersOf(studio, where.config, flags);
-  const date = flags.date || dayIn(zoneOf(flags, configOf(where.config)));
+  // The running host's working folder: its config's relative folders are resolved against it, as the host resolves them.
+  const at = hostCwd(where);
+  const folders = foldersOf(studio, where.config, flags, os.homedir(), at);
+  // One read of Studio's config for the whole run: a zone recorded while this runs can't give the draft one day and its content another.
+  const cfg0 = configOf(where.config, os.homedir(), at);
+  const date = flags.date || dayIn(zoneOf(flags, cfg0), new Date(nowOf()));
   // --out <file>: a draft goes to that file and one line says where, so the writer runs ONE plain command, absolute paths, no `cd` and no
   // shell redirect. Claude Code stops for "cd with output redirection" every time, so a team without auto mode would stall its nightly
   // post there.
@@ -943,21 +1222,36 @@ async function main(argv) {
     if (!folders.editions) { console.error(`digests: ${folders.why}`); process.exit(1); } };
   if (where.why) console.error(`digests: ${where.why}`);
   else if (where.notRunning) console.error(`digests: ${STUDIO_NOT_RUNNING}`);
-  else if (!studio) console.error("digests: Studio's validator isn't on this machine (no Studio UI folder found; pass --studio). Files are written unchecked, and Studio shows a wrong one as unreadable, with every reason.");
+  else if (!studio) console.error(`digests: ${notFoundWhy(where)}${folders.editions ? " Files are written unchecked, and Studio shows a wrong one as unreadable, with every reason." : ""}`);
 
   // ---- the Press ----
   if (["post", "journal", "front-page"].includes(what) && (verb === "draft" || verb === "write")) {
     const press = await loadPress(where.dir);
-    const cfg = configOf(where.config), pf = pressFolderOf(press, cfg, flags);
+    // No Studio found is a lookup miss, not an old Studio: a post is still saved as today's team digest where its folder is known, and said
+    // as unchecked and not on the Press, with what was looked for and the remedy. Never "from before the Press" for a lookup miss.
+    const missed = !press && !studio ? `${where.why || notFoundWhy(where)}` : "";
+    const cfg = cfg0, pf = pressFolderOf(press, cfg, flags);
     // The daily posts' records: in Studio's data folder, never in a Files root. Unknown data folder: none (windows start at the last post).
     const records = dailyRecordsOf(folders.data);
     // Open Needs you items from the running Studio; an unreadable Studio is a note, never a stop.
     const openNeeds = async () => { if (!press || !cfg.port) return { needs: [], why: "Studio's port isn't known, so what's waiting on people wasn't read." };
-      try { return await readNeeds(press, { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}) }); } catch (e) { return { needs: [], why: `What's waiting on people couldn't be read from Studio (${String(e.message).slice(0, 80)}).` }; } };
+      try { return await readNeeds(press, { port: cfg.port, ...(cfg.localSocket ? { socket: cfg.localSocket } : {}), alone: studioHostsRunning() === 1 }); } catch (e) { return { needs: [], why: `What's waiting on people couldn't be read from Studio (${String(e.message).slice(0, 80)}).` }; } };
     const me = () => rigRun(["whoami", "--json"])?.identity?.sessionName ?? null;
     const say1 = (got) => { if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); } say(`Written: ${got.file} (checked with Studio's Press rules). Its link: ${got.link}`);
       if (got.cards?.unchecked) say("This Studio can't read story marks yet, so they weren't checked; the page shows as written.");
       else if (got.cards) say(got.cards.stories ? `Cards: ${got.cards.stories} stor${got.cards.stories === 1 ? "y" : "ies"}${got.cards.lead ? ", one the lead" : ""}, ${got.cards.briefs} in brief.` : "No story is marked, so this page opens as Page only (no Cards)."); };
+    // A machine whose Advisor is its network's default Advisor writes no front page of its own: the network's one Press has it, written
+    // from the network's daily check (the Advisor closes that check with the page). Connecting a machine creates no competing local Press.
+    // Other seats' posts and journals stay here, as the edition's sources. Anything unreadable: the page is written here, as before.
+    // The network's daily check carries its project, changed work, notes and answers, not this machine's band: so the stand-down answer
+    // carries this machine's draft (its figures, Needs you, the work since each team's last post, its journals and posts) for the Advisor
+    // to write the network's page from. With no Press here to draft from, the stand-down alone.
+    const standDown = what === "front-page" && verb === "draft" && networkBound() ? NETWORK_FRONT_PAGE : null;
+    if (standDown && !(press && pf.dir)) {
+      if (flags.out) fs.writeFileSync(String(flags.out), `${JSON.stringify({ schema: SCHEMA, kind: "front-page", standDown: true, why: standDown }, null, 2)}\n`);
+      say(standDown);
+      return;
+    }
     if (what === "post" && verb === "draft") {
       need();
       // Another rig's team (--rig <name>), on this machine or another (--host <id>, a machine `rig ps --host` reaches): one writer posts for
@@ -973,57 +1267,91 @@ async function main(argv) {
       const run = runOn(rigRun, host);
       // The team's seats out of reach (its machine, or Core, slow to answer): said plainly, and a temporary failure, so its reminder's
       // writer runs it again shortly, never a stack trace.
-      let p; try { p = podSeats(run, flags.pod, rig); }
-      catch { console.error(`digests: couldn't read the seats of ${flags.pod ?? "this team"}${rig ? ` in ${rig}` : ""}${host ? ` on ${host}` : ""} just now. Run it again in a minute.`); process.exit(75); }
+      // DIGESTS_SEAT_RETRY_DELAYS_MS (comma-separated waits) replaces the default backoff: 0,0 in tests, longer on a slow machine.
+      // After the last retry, the last failure's cause is said on the second line.
+      const delaysMs = seatRetryDelaysFrom(process.env.DIGESTS_SEAT_RETRY_DELAYS_MS);
+      let p; try { p = await podSeatsWithRetries(() => podSeats(run, flags.pod, rig), delaysMs ? { delaysMs } : {}); }
+      catch (e) {
+        console.error(`digests: couldn't read the seats of ${flags.pod ?? "this team"}${rig ? ` in ${rig}` : ""}${host ? ` on ${host}` : ""} just now. Run it again in a minute.`);
+        console.error(`digests: why: ${causeOf(e)}`);
+        process.exit(75);
+      }
       if (!p.seats.length) { console.error(`digests: no seats found in pod ${p.pod}${rig ? ` of rig ${rig}` : ""}${host ? ` on ${host}` : ""}`); process.exit(1); }
       // Another rig's team; --rig naming the writer's own rig on this machine is its own team, with its one id and window.
       // A whole rig is always named as one (its own id and label), even the writer's own rig.
       const other = !!rig && (!!host || rig !== p.myRig || p.pod === WHOLE_RIG);
       // The post's window: the work since the end of this team's previous daily post (else the last 24 hours), so the 05:00 post
       // leaves nothing between two posts; another post written in the day doesn't cut it short. An explicit --date keeps that owner day.
-      const tz = zoneOf(flags, cfg), nowMs = Date.now(), teamId = teamIdOf(other ? { pod: p.pod, rig, host } : { pod: p.pod });
+      // The team's id names its rig, the writer's own too (its rig from whoami), so a same-named pod in another rig here never shares it.
+      const tm = other ? { pod: p.pod, rig, host } : { pod: p.pod, rig: p.myRig ?? null, host: null };
+      const tz = zoneOf(flags, cfg), nowMs = nowOf(), filedId = teamIdOf(tm);
+      const legacy = legacyOf(tm, !other);
+      // The post's day from the same clock its window ends at, read after the seat read (whose retries can cross midnight).
+      // An explicit --date keeps its day.
+      const postDate = flags.date || dayIn(tz, new Date(nowMs));
+      // A correction on the day of the switch: while this team's post under its old id is the one that day shows, correct that one,
+      // never a second copy beside it. Only the version the day shows: one hidden behind another rig's newer version under that old id
+      // gets the team's own id instead.
+      const shown = legacy.length && press && pf.dir ? readDay(pf.dir, postDate, "posts", press).pieces.filter((x) => isTeams(x, filedId, legacy)) : [];
+      const teamId = shown.length && shown.every((x) => x.slug !== filedId) ? shown.at(-1).slug : filedId;
       let since = null, others = null;
       if (!flags.date && press && pf.dir) {
-        since = unpostedSince(pf.dir, { team: teamId, now: nowMs, timeZone: tz, records, date }, press).since;
+        since = unpostedSince(pf.dir, { team: filedId, now: nowMs, timeZone: tz, records, date: postDate, legacy }, press).since;
         // Other agents' posts in the same window: this post links the ones that matter, so the team's day reads as one.
         const w = postsInWindow(pf.dir, { since, until: nowMs, timeZone: tz }, press);
-        others = { posts: w.pieces.filter((x) => x.slug !== teamId).map((x) => brief(x, press)), broken: w.broken };
+        others = { posts: w.pieces.filter((x) => !isTeams(x, filedId, legacy)).map((x) => brief(x, press)), broken: w.broken };
       }
       // A team on another machine: its Work items, files and workstreams aren't this Studio's, so its lines link only what's outside any
       // Studio (a pull request, a preview); everything else stays words, never a link that opens nothing here or the wrong file.
-      const draft = draftTeam(run, { pod: p.pod === WHOLE_RIG ? String(rig) : p.pod, ...(p.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), date, timeZone: tz, ...(since != null ? { since, until: nowMs } : {}), seats: p.seats, author: p.me, registry: registryOf(folders.data, rule), ...(press && !host ? { places: { roots: cfg.roots } } : {}) });
+      const draft = draftTeam(run, { pod: p.pod === WHOLE_RIG ? String(rig) : p.pod, ...(p.pod === WHOLE_RIG ? { brief: WHOLE_RIG_LINES } : {}), date: postDate, timeZone: tz, ...(since != null ? { since, until: nowMs } : {}), seats: p.seats, author: p.me, registry: registryOf(folders.data, rule), ...(press && !host ? { places: { roots: cfg.roots } } : {}), ...(host ? { remote: true } : {}) });
       // The pod's label is read from this machine's Core: another machine's rig isn't there, so its team goes by its pod and rig.
-      const label = host || p.pod === WHOLE_RIG ? teamWords({ pod: p.pod, rig }) : await podLabel(daemonGet, p.rigId, p.pod);
+      const named = host || p.pod === WHOLE_RIG ? teamWords({ pod: p.pod, rig }) : await podLabel(daemonGet, p.rigId, p.pod);
+      // The writer's own team, when another rig here has a pod of its name: its label names its rig too.
+      const label = !other && tm.rig && sharedPod(postingTeams(rigRun), { pod: p.pod, rig: tm.rig }, (x) => x.rig ?? x.readRig ?? null) ? `${named ?? p.pod} (${tm.rig})` : named;
       const waiting = await openNeeds();
       const wl = waitingLines(waiting.needs, p.seats);
       const { schema, kind, empty, ...rest } = { ...draft, lines: [...draft.lines, ...wl], ...(waiting.why ? { notes: [...(draft.notes ?? []), waiting.why] } : {}) };
       // The front page is a default duty: every team gets its front page with no extra setup step, as the daily post reminder makes sure
       // the location has its one front-page reminder. Only the pod's lead, only on a Studio with the Press, and
       // never a stop: anything that can't be read or registered leaves the post as it was.
-      // A front-page reminder moves only to a SAVED zone (--tz or Studio's owner.timeZone), never to this machine's own.
+      // A front-page reminder moves only to a SAVED zone (--tz or Studio's owner zone: its config's, else the one a browser recorded),
+      // never to this machine's own.
       const saved = [flags.tz, cfg?.timeZone].find((z) => typeof z === "string" && z && validZone(z)) ?? null;
       // The reminders (the location's front page, this pod's 05:00 post) are the writer's own team's matter, never another rig's.
-      const frontPage = other ? null : postFrontPage({ press: !!press, pod: p, run: rigRun, register: (args) => rigRun(args), registerAs: (who, args) => rigRun(args, registrarEnv(who)), update: (id, secs, spec) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--spec", spec, "--json"]), tz, saved, specDir: flags["spec-dir"] || path.join(os.homedir(), ".openrig", "digests"), config: flags.config ?? null });
+      const frontPage = other ? null : postFrontPage({ press: !!press && cfg.pressDuties !== false, pod: p, run: rigRun, register: (args) => rigRun(args), registerAs: (who, args) => rigRun(args, registrarEnv(who)), update: (id, secs, spec) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--spec", spec, "--json"]), tz, saved, specDir: digestSpecDir(flags), config: flags.config ?? null });
       // This pod's post reminder stays at 05:00 in the owner's zone (a reminder registered at another time moves there on its next post).
       // Another rig's team: its reminder (naming it whole) reminds the writer, so the writer's own reminder for it is the one settled.
       try { if (p.me && (other || p.me === leadOf(p))) settlePost({ run: rigRun, update: (id, secs) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--json"]), pod: p.pod, lead: p.me, tz, now: nowMs, ...(other ? { rig, host } : {}) }); } catch { /* next time */ }
+      if (since != null) { try { keepDraft(records, { team: teamId, pod: p.pod === WHOLE_RIG ? WHOLE_RIG : slugOf(p.pod), rig: tm.rig ?? null, date: postDate, author: p.me, since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() }); } catch { /* the draft's own `daily` still records it */ } }
       return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", ...rest, rules: POST_RULES, ...(label ? { label } : {}),
         ...(other ? { rig } : {}), ...(host ? { host } : {}),
         // daily: this is the team's daily post and the window it covers; write post records it in Studio's data folder, so the next window starts there.
-        ...(since != null ? { since: new Date(since).toISOString(), daily: { since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() } } : {}),
+        // A --date draft gathers that owner day, not a window: `daily: false` says so, and write post never gives it another draft's window.
+        ...(since != null ? { since: new Date(since).toISOString(), daily: { since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() } } : flags.date ? { daily: false } : {}),
         ...(others?.posts.length ? { otherPosts: others.posts, otherPostsNote: "Other agents posted these since your team's last post. Link each one that matters in a line of this post." } : {}),
         // A quiet day still gets its post: the quiet-day lines, with every decision waiting on the person linked (not only this team's:
         // the waiting decisions may belong to another pod than the lead's, and a "nothing waits" that only counted this pod skipped the post).
         ...(empty && !wl.length ? { quiet: waiting.why ? `Nothing your team finished or moved today. Whether anything waits on a person isn't known (see notes): write the quiet-day post and say "Needs you wasn't checked for this post: open Needs you to see what's waiting on you." in place of the waiting line. ${QUIET_WORDS.howTo}`
           : `Nothing your team finished or moved today. Write the quiet-day post: ${QUIET_WORDS.howTo}`,
-          waitingOnYou: (waiting.needs ?? []).map((n) => ({ ref: n.ref, title: n.title ?? n.ref, link: `/needs?ref=${n.ref}` })) } : {}),
-        ...(press ? {} : { notes: [...(draft.notes ?? []), "This Studio is from before the Press: write post will file it as today's team digest."] }) });
+          waitingOnYou: (waiting.needs ?? []).map((n) => ({ ...(n.ref ? { ref: n.ref } : {}), title: n.title ?? n.ref ?? n.kind ?? "A question", link: n.link })) } : {}),
+        ...(press ? {} : { notes: [...(rest.notes ?? []), missed ? `Studio wasn't found here (${missed}), so write post will save it as today's team digest, unchecked, and it won't be on the Press.` : "This Studio is from before the Press: write post will file it as today's team digest."] }) });
     }
     if (verb === "write" && !arg) { console.error(`write ${what} <file>`); process.exit(2); }
     if (what === "post") {
       const draft = JSON.parse(fs.readFileSync(arg, "utf8"));
       // Any other post (no draft post behind it) gives its words only. Its day is today in the owner's zone, its author is the seat writing
       // it, and its id comes from its title, so a second post the same day is a post of its own, never a new version of the first.
+      // A daily draft rewritten without its `daily` block: the window draft post kept is its window, under its team's id and day.
+      // A --date draft (`daily: false`) told its owner day, so it has no window to find.
+      if (!draft.daily && draft.daily !== false) {
+        // `team` is a pod's name, not a post's id: another rig can have a pod of that name.
+        const id = press && press.SLUG.test(draft.id ?? "") ? draft.id : slugOf(draft.id);
+        const kept = keptDraft(records, { id, pod: id ? null : slugOf(draft.team), rig: draft.rig ?? null, date: String(draft.date ?? "").trim() || null, author: String(draft.author ?? "").trim() || me(), now: nowOf() });
+        if (kept) {
+          Object.assign(draft, { daily: { since: kept.since, until: kept.until }, id: kept.team, date: kept.date, author: kept.author });
+          console.error(`digests: this draft had no "daily" block; using the window its draft gathered, ${kept.since} to ${kept.until}.`);
+        }
+      }
       if (!draft.daily) {
         if (!String(draft.date ?? "").trim()) draft.date = date;
         if (!String(draft.author ?? "").trim()) draft.author = me();
@@ -1031,20 +1359,27 @@ async function main(argv) {
       }
       const why = [...postGaps(draft), ...unmarked(draft)]; if (why.length) { console.error(`digests: not written:\n- ${why.join("\n- ")}`); process.exit(1); }
       if (!press) {   // an older Studio version without the Press: the same day, as its team digest
-        need(); console.error("digests: this Studio is from before the Press, so the post is filed as today's team digest.");
-        const team = { schema: SCHEMA, kind: "team", date: draft.date, team: draft.team, author: draft.author, lines: draft.lines, ...(draft.label ? { label: draft.label } : {}) };
-        const got = writeNext(path.join(folders.editions, "teams", draft.team), team, { studio });
+        need(); console.error(missed ? `digests: ${missed} The post is saved as today's team digest instead, unchecked; it isn't on the Press.` : "digests: this Studio is from before the Press, so the post is filed as today's team digest.");
+        // A manual post needn't name a team: it's filed under the id it would have on the Press (from its title; Studio's team ids are at
+        // most 40), else "team", and the line says so.
+        const named = typeof draft.team === "string" && draft.team.trim() !== "";
+        const home = named ? draft.team : slugOf(draft.id)?.slice(0, 40).replace(/-+$/, "") ?? "team";
+        const team = { schema: SCHEMA, kind: "team", date: draft.date, team: home, author: draft.author, lines: draft.lines, ...(draft.label ? { label: draft.label } : {}) };
+        const got = writeNext(path.join(folders.editions, "teams", home), team, { studio });
         if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); }
-        return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}`);
+        return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}${missed ? ". It's a team digest, not a Press post: Studio wasn't found, so the Press wasn't reached." : ""}${named ? "" : `${missed ? " " : ". "}The post names no team, so it's filed as team "${home}".`}`);
       }
       if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
-      const id = slugOf(draft.id) ?? slugOf(draft.team) ?? "team";
+      // An id that's already a valid name stays as it is: slugOf would fold a rig-named team's "--", with or without the draft's `daily`.
+      const id = (press.SLUG.test(draft.id ?? "") ? draft.id : slugOf(draft.id)) ?? slugOf(draft.team) ?? "team";
       const got = fileNext(pf.dir, { kind: "post", date: draft.date, slug: id }, renderPost(draft, { press, streams: registryOf(folders.data, rule).streams }), press);
       // A daily post's window is recorded in Studio's data folder, so the next window starts where this one ends. Never a stop.
       if (got.file && draft.daily) { try { recordDaily(records, got.rel, { team: id, ...draft.daily }); } catch { /* the next window starts at the edge recorded before */ } }
       return say1(got);
     }
-    if (!press) { console.error("digests: this Studio is from before the Press, so it has no journals or front page. Nothing was written."); process.exit(1); }
+    // No Studio chosen (several run and none was named) isn't an old Studio: that's said above, and nothing is claimed about the Press.
+    if (!press && where.why) { console.error("digests: nothing was read or written."); process.exit(1); }
+    if (!press) { console.error(missed ? `digests: ${missed} Nothing was written.` : "digests: this Studio is from before the Press, so it has no journals or front page. Nothing was written."); process.exit(1); }
     if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
     if (verb === "write") return say1(filePage(pf.dir, fs.readFileSync(arg, "utf8"), what, press));
     if (what === "journal") {
@@ -1055,25 +1390,44 @@ async function main(argv) {
       return say(draftJournal(pf.dir, { workstream: arg, date, author, timeZone: tz, streams: registryOf(folders.data, rule).streams }, press));
     }
     const tz = zoneOf(flags, cfg);
-    const waiting = await openNeeds();
     const author = me();
+    // Which page this run writes (frontPageDay): always one whose 24 hours have ended. Before this morning's front-page time (a reminder
+    // that came late, after a restart) that's the previous page, never this morning's for a window with hours still to run. From the time
+    // on, today's, up to now (a late run, or one written by hand later in the day, misses nothing); an earlier day's (a backfill, --date)
+    // ends at that day's front-page time. --through-now is a hand run's "up to now".
+    // The daily reminder can fire a moment before 07:00: it waits for the time (at most FRONT_WAIT_MS) and writes the morning's whole page.
+    // A pinned clock (OPENRIG_DIGESTS_NOW, for tests and walks) moves on by the wait instead of sleeping through it; with it,
+    // OPENRIG_DIGESTS_WAIT_REAL_MS (at most 5000) is how long it really sleeps in the wait's place, so a test can change things meanwhile.
+    let nowMs = nowOf();
+    const choice = { date: flags.date ?? null, throughNow: !!flags["through-now"] };
+    const wait = frontWaitMs(tz, nowMs, choice);
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    if (wait > 0) {
+      if (process.env.OPENRIG_DIGESTS_NOW) { const real = Math.min(5000, Math.max(0, Number(process.env.OPENRIG_DIGESTS_WAIT_REAL_MS) || 0)); if (real) await sleep(real); nowMs += wait; }
+      else { await sleep(wait); nowMs = nowOf(); }
+    }
+    // What's waiting on people, read once the wait is over: a question asked or answered during it is on the page as it stands at 07:00.
+    const waiting = await openNeeds();
+    const day = frontPageDay(tz, nowMs, choice);
+    const b = band(day.date, tz, day.until);
     // The work teams finished after their last daily post, to this page's cutoff: no piece tells it yet.
-    // The page's window ends at its own run: today's covers up to now (a late run, or one written by hand later in the day, misses
-    // nothing); an earlier day's (a backfill) ends at that day's front-page time. --through-now is the same, kept for hand runs.
-    const until = flags["through-now"] || date === dayIn(tz) ? Date.now() : null;
-    const b = band(date, tz, until);
-    const unposted = await unpostedWork(rigRun, { pressDir: pf.dir, press, from: Date.parse(b.from), until: Math.min(Date.now(), Date.parse(b.to)), timeZone: tz, records,
+    const unposted = await unpostedWork(rigRun, { pressDir: pf.dir, press, from: Date.parse(b.from), until: Math.min(nowMs, Date.parse(b.to)), timeZone: tz, records,
       registry: registryOf(folders.data, rule), places: { roots: cfg.roots }, label: (rigId, pod) => podLabel(daemonGet, rigId, pod) });
     // The band's figures: this machine's finished work in the 24 hours, from its own records, read once (figuresOf). A read that fails
     // gives no figures, never made-up ones.
     const figures = (() => { try {
-      const from = Date.parse(b.from), to = Math.min(Date.now(), Date.parse(b.to));
+      const from = Date.parse(b.from), to = Math.min(nowMs, Date.parse(b.to));
       const rows = list(rigRun(["queue", "list", "-a", "-A", "--updated-since", new Date(from).toISOString(), "--limit", String(BATCH_LIMIT), "--json"]), "items", "rows");
-      return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT });
+      // A network answer's closing note (who answered it) isn't on a list row: the list's own shown answers are read one by one.
+      return figuresOf(rows, { from, until: to, place: registryOf(folders.data, rule).place, partial: rows.length >= BATCH_LIMIT, skip: systemRow,
+        closingOf: (r) => rigRun(["queue", "show", r.qitemId, "--full", "--json"])?.closingTransition ?? null });
     } catch { return null; } })();
-    const fp = draftFrontPage(pf.dir, { date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: unposted.couldnt, until, figures }, press);
-    // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop.
+    const fp = draftFrontPage(pf.dir, { date: day.date, author, timeZone: tz, open: waiting.needs, needsUnread: waiting.why ?? null, sinceLastPost: unposted.sinceLastPost, teamsUnread: [...unposted.couldnt, ...(figures && unposted.sharedUnread ? ["the work in other rigs on this machine"] : [])], until: day.until, figures, now: nowMs, early: day.early }, press);
+    // After a firing, keep the next local front-page time (07:00), including clock changes. Never a stop. A network's Advisor keeps it
+    // too: each morning it brings this machine's draft for the network's page.
     try { if (author) settleFrontPage({ run: rigRun, update: (id, interval) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(interval), "--json"]), lead: author, tz }); } catch { /* next time */ }
+    // The network's page: this machine's draft, for the Advisor; nothing is written here.
+    if (standDown) return say({ ...fp, standDown: true, why: standDown, ...(waiting.why ? { notes: [waiting.why] } : {}) });
     return say(waiting.why ? { ...fp, notes: [waiting.why] } : fp);
   }
   if (verb === "draft" && what === "team") {
@@ -1081,7 +1435,7 @@ async function main(argv) {
     const p = podSeats(rigRun, flags.pod);
     if (!p.seats.length) { console.error(`digests: no seats found in pod ${p.pod}`); process.exit(1); }
     const dir = path.join(folders.editions, "teams", p.pod);
-    const draft = draftTeam(rigRun, { pod: p.pod, date, timeZone: zoneOf(flags, configOf(where.config)), seats: p.seats, author: p.me, previous: previousOf(dir, date, studio), registry: registryOf(folders.data, rule) });
+    const draft = draftTeam(rigRun, { pod: p.pod, date, timeZone: zoneOf(flags, cfg0), seats: p.seats, author: p.me, previous: previousOf(dir, date, studio), registry: registryOf(folders.data, rule) });
     const label = await podLabel(daemonGet, p.rigId, p.pod);
     return say(label ? { ...draft, label } : draft);
   }
@@ -1099,7 +1453,7 @@ async function main(argv) {
     if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); }
     return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}`);
   }
-  if (verb === "workstream") return workstreamVerb(what, arg, { flags, cfg: configOf(where.config), say });
+  if (verb === "workstream") return workstreamVerb(what, arg, { flags, cfg: cfg0, say });
   if (verb === "setup") {
     const me = rigRun(["whoami", "--json"])?.identity?.sessionName ?? null;
     // An installer owns a standing team duty, not the lead's current occupant. Core stops a retiring occupant's own reminders;
@@ -1108,7 +1462,7 @@ async function main(argv) {
     // Core records its CLI caller ahead of --registered-by. Only the registration child runs as the explicit registrar;
     // discovery, writer selection, kept-job updates and an ordinary setup keep the calling seat's identity.
     const registrationEnv = flags["registered-by"] ? registrarEnv(registeredBy) : { ...process.env };
-    const specDir = flags["spec-dir"] || path.join(os.homedir(), ".openrig", "digests");
+    const specDir = digestSpecDir(flags);
     let r;
     // Another rig's team (--rig, --host): its reminder names it whole, and its posts are written by the seat named here.
     const host = flags.host == null ? null : String(flags.host), rig = flags.rig == null ? null : String(flags.rig);
@@ -1126,21 +1480,21 @@ async function main(argv) {
       // inside the named rig posts for its own team (--pod only); a writer elsewhere posts for another rig's team (named whole).
       team = rig && (host || rig !== rigOfSession(lead) || p.pod === WHOLE_RIG) ? { pod: p.pod, rig, host } : { pod: p.pod, rig: null, host: null };
       // First due at the next post time (05:00) in the owner's zone (POST_AT); draft post keeps it there after each firing.
-      r = reminder({ kind: "post", name: p.pod, team, lead, me: registeredBy, folder: flags.folder, specDir, config: flags.config ?? null, interval: secondsToLocal(zoneOf(flags, configOf(where.config)), Date.now(), POST_AT.hh, POST_AT.mm) });
+      r = reminder({ kind: "post", name: p.pod, team, lead, me: registeredBy, folder: flags.folder, specDir, config: flags.config ?? null, interval: secondsToLocal(zoneOf(flags, cfg0), Date.now(), POST_AT.hh, POST_AT.mm) });
       say(`Team ${teamWords(team)}: ${lead} writes its daily post (${flags.lead ? "named here" : "its lead seat, else the pod's first; name another with --lead"}), covering ${p.seats.join(", ")}.`);
     } else if (flags.workstream) {
       let lead = flags.lead;
       if (!lead) lead = registryOf(folders.data).streams?.find((s) => s.id === flags.workstream)?.coordinator;
       if (!lead) { console.error(`digests: no lead for ${flags.workstream} in Studio's workstreams; name the workstream's lead with --lead`); process.exit(1); }
       // First due at the next journal time (06:00) in the owner's zone (JOURNAL_AT); draft journal keeps it there after each firing.
-      const tz = zoneOf(flags, configOf(where.config));
+      const tz = zoneOf(flags, cfg0);
       journalLead = lead;
       r = reminder({ kind: "journal", name: flags.workstream, lead, me: registeredBy, specDir, config: flags.config ?? null, interval: journalDue(tz) });
       say(`Workstream ${flags.workstream}: ${lead} writes its journal every morning at ${hhmm(JOURNAL_AT)} ${zoneWords(tz)}, from the posts since its last journal, before the ${hhmm(FRONT_AT)} front page.`);
     } else if (flags["front-page"]) {
       const lead = flags.lead || me;
       if (!lead) { console.error("digests: name the location's top lead with --lead"); process.exit(1); }
-      const tz = zoneOf(flags, configOf(where.config));
+      const tz = zoneOf(flags, cfg0);
       r = reminder({ kind: "front-page", name: tz, lead, me: registeredBy, specDir, interval: secondsToFront(tz), config: flags.config ?? null });
       say(`The front page: ${lead} writes it every morning at ${hhmm(FRONT_AT)} ${zoneWords(tz)} (${tz}). It's registered due at the next ${hhmm(FRONT_AT)} and settles to a day once it has fired; an existing front-page reminder is kept, never doubled.`);
       if (flags.register) {
@@ -1162,7 +1516,8 @@ async function main(argv) {
       for (const id of have.team) { execFileSync(RIG, ["watchdog", "stop", String(id)], { encoding: "utf8" }); say(`Stopped the reminder from before the Press: ${id}.`); }
     } else if (flags.register && journalLead) {
       // One journal reminder per workstream and lead: one Studio (or an earlier setup) registered is kept; another Studio's isn't this one's.
-      const have = journalReminders(rigRun, { workstream: flags.workstream, lead: journalLead, config: flags.config ?? null });
+      // The effective Studio, named or found (`where`), so another Studio's reminder on this machine isn't taken for this one's.
+      const have = journalReminders(rigRun, { workstream: flags.workstream, lead: journalLead, config: flags.config ?? where.config ?? null });
       if (!have) { console.error("digests: the watchdog list couldn't be read, so nothing was registered (a second reminder would ask for two journals a day)."); process.exit(1); }
       if (have.length) say(`A journal reminder for ${flags.workstream} already exists (${have.join(", ")}); nothing registered.`);
       else { fs.mkdirSync(specDir, { recursive: true }); fs.writeFileSync(r.spec, r.yaml); say(execFileSync(RIG, r.args, { encoding: "utf8", env: registrationEnv })); }

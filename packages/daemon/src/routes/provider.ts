@@ -12,8 +12,8 @@ import { carriesDownSeatResumeSources, type SnapshotRepository } from "../domain
 import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { periodicCarryIsCurrent, snapshotLaunchOutcome } from "../domain/restore-orchestrator.js";
-import type { SessionRegistry } from "../domain/session-registry.js";
-import { resolveActiveSnapshotSession } from "../domain/active-occupant.js";
+import { hasOtherSeatHistory, type SessionRegistry } from "../domain/session-registry.js";
+import { freshSeatLaunchCommand, resolveActiveSnapshotSession } from "../domain/active-occupant.js";
 import { followCurrentSeatSession } from "../domain/rehydrate-eligibility.js";
 import { readClaudeSeatTokenRef } from "../domain/claude-seat-token.js";
 import { claudeTokenStepSessionProblem } from "../domain/seat-launch-environment.js";
@@ -22,7 +22,7 @@ import type { NodeBinding } from "../domain/runtime-adapter.js";
 import type { EventBus } from "../domain/event-bus.js";
 import { processArgv, verifyClaudePaneRuntime, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { emittedEffortFromArgv, readSeatEffort, type LaunchEffortSelection } from "../domain/seat-effort.js";
-import type { ProviderKind } from "../domain/provider/provider-types.js";
+import type { FourBlockReadModel, ProviderKind } from "../domain/provider/provider-types.js";
 import { accountRefUses, ProviderAccountRefsRepository, readAccountRefInput, type AccountRefProvider } from "../domain/provider/provider-account-refs.js";
 import type { PlanCheck } from "../domain/provider/assignment-plan.js";
 import { checkMoveReport, credentialRefusal, findCredential, MOVE_REPORT_TAG, readMoveReport, renderMoveReport, type MoveReport } from "../domain/provider/subscription-move-report.js";
@@ -83,20 +83,31 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
   return {
     seat: (seat) => {
       if (!rigRepo) return null;
-      const row = rigRepo.db.prepare(`SELECT n.id, n.rig_id, n.logical_id, n.runtime, r.name, s.status, b.tmux_pane FROM sessions s
+      type SessionSeatRow = { id: string; rig_id: string; logical_id: string; runtime: string | null; name: string; status: string; tmux_pane: string | null };
+      const toSessionSeat = (row: SessionSeatRow) => (row.runtime === "claude-code"
+        ? { nodeId: row.id, rigId: row.rig_id, rigName: row.name, logicalId: row.logical_id, running: row.status === "running", pane: row.tmux_pane ?? null } : null);
+      const sessionSeatSql = (archivedFilter: string) => `SELECT n.id, n.rig_id, n.logical_id, n.runtime, r.name, s.status, b.tmux_pane FROM sessions s
         JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id LEFT JOIN bindings b ON b.node_id = n.id
-        WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`)
-        .get(seat) as { id: string; rig_id: string; logical_id: string; runtime: string | null; name: string; status: string; tmux_pane: string | null } | undefined;
-      if (row) return row.runtime === "claude-code"
-        ? { nodeId: row.id, rigId: row.rig_id, rigName: row.name, logicalId: row.logical_id, running: row.status === "running", pane: row.tmux_pane ?? null } : null;
+        WHERE s.session_name = ? AND ${archivedFilter} ORDER BY s.id DESC LIMIT 1`;
+      const activeRow = rigRepo.db.prepare(sessionSeatSql("r.archived_at IS NULL")).get(seat) as SessionSeatRow | undefined;
+      if (activeRow) return toSessionSeat(activeRow);
       // A seat that has never launched has no session row: the seat-ref resolver finds its node by its canonical name
       // (active rigs only; a name more than one seat has resolves to none).
       const resolved = new SeatStatusService({ rigRepo }).getStatus(seat);
-      if (!resolved.ok || resolved.status.runtime !== "claude-code") return null;
-      const node = rigRepo.db.prepare("SELECT n.id, n.rig_id, n.logical_id, r.name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.rig_id = ? AND n.logical_id = ?")
-        .get(resolved.status.rig_id, resolved.status.logical_id) as { id: string; rig_id: string; logical_id: string; name: string } | undefined;
-      if (!node || rigRepo.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? LIMIT 1").get(node.id)) return null;
-      return { nodeId: node.id, rigId: node.rig_id, rigName: node.name, logicalId: node.logical_id, running: false, pane: null, pristine: true };
+      if (resolved.ok) {
+        const node = rigRepo.db.prepare("SELECT n.id, n.rig_id, n.logical_id, r.name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.rig_id = ? AND n.logical_id = ?")
+          .get(resolved.status.rig_id, resolved.status.logical_id) as { id: string; rig_id: string; logical_id: string; name: string } | undefined;
+        if (!node) return null;
+        if (!hasOtherSeatHistory(rigRepo.db, seat, node.id)) {
+          if (resolved.status.runtime !== "claude-code") return null;
+          if (rigRepo.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? LIMIT 1").get(node.id)) return null;
+          return { nodeId: node.id, rigId: node.rig_id, rigName: node.name, logicalId: node.logical_id, running: false, pane: null, pristine: true };
+        }
+      } else if (resolved.code !== "seat_not_found") {
+        return null;
+      }
+      const archivedRow = rigRepo.db.prepare(sessionSeatSql("r.archived_at IS NOT NULL")).get(seat) as SessionSeatRow | undefined;
+      return archivedRow ? toSessionSeat(archivedRow) : null;
     },
     tokenRef: (nodeId) => readClaudeSeatTokenRef(rigRepo.db, nodeId),
     setTokenRef: (nodeId, ref) => { rigRepo.setNodeClaudeTokenRef(nodeId, ref); },
@@ -172,7 +183,7 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
           const follow = followCurrentSeatSession(rigRepo.db, sessionRegistry.getSessionsForRig(rigId), rigId, nodeId,
             source?.id ?? null, "claude-code", source?.resumeToken);
           if (follow.kind === "resume") return { snapshotId: snapshot.id, resumes: true, via: "current-conversation", conversation: follow.session.resumeToken ?? null };
-          if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, "rig seat launch --fresh")}` };
+          if (follow.kind === "decide") return { snapshotId: snapshot.id, resumes: false, why: `stops for a decision: ${follow.error(node?.logicalId ?? nodeId, freshSeatLaunchCommand(node?.logicalId ?? nodeId, rigRepo.getRig(rigId)?.rig.name ?? rigId))}` };
         }
       }
       const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", carry, node?.restorePolicy);
@@ -267,10 +278,22 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     return null;
   };
 
+  /** The whole read model, or with ?rig= that rig's view of it; a refusal is answered, never widened to the host. */
+  const viewOf = async (c: Context, svc: ProviderService): Promise<{ model: FourBlockReadModel } | { refusal: Response }> => {
+    const rig = c.req.query("rig");
+    if (rig === undefined) return { model: await svc.getReadModel() };
+    if (!rig.trim()) return { refusal: c.json({ error: "rig must be a rig name or id" }, 400) };
+    if (!svc.getRigReadModel) return { refusal: c.json({ error: "provider_service_unavailable" }, unavailable) };
+    const result = await svc.getRigReadModel(rig);
+    if (result.ok) return { model: result.model };
+    return { refusal: c.json({ error: result.code, message: result.message }, result.code === "rig_ambiguous" ? 409 : 404) };
+  };
+
   router.get("/status", async (c) => {
     const svc = svcOf(c);
     if (!svc) return c.json({ error: "provider_service_unavailable" }, unavailable);
-    return c.json(await svc.getReadModel(), 200);
+    const view = await viewOf(c, svc);
+    return "refusal" in view ? view.refusal : c.json(view.model, 200);
   });
 
   // S-B (OPR.0.5.0.4-B) — the external status site's ENTIRE contract: GET /api/provider/usage
@@ -542,11 +565,12 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
     const account = c.req.query("account");
     const filterErr = filterError(provider, account);
     if (filterErr) return c.json({ error: filterErr }, 400);
-    const model = await svc.getReadModel();
-    const signals = model.signals.filter(
+    const view = await viewOf(c, svc);
+    if ("refusal" in view) return view.refusal;
+    const signals = view.model.signals.filter(
       (s) => (provider === undefined || s.provider === provider) && (account === undefined || s.accountRef === account),
     );
-    return c.json({ signals }, 200);
+    return c.json({ signals, ...(view.model.scope ? { scope: view.model.scope } : {}) }, 200);
   });
 
   router.get("/precheck", async (c) => {

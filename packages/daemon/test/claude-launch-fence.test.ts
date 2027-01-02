@@ -287,6 +287,21 @@ describe("the bridge's waiters on a seat restarted in place (#3766)", () => {
     expect(f.sessions.launchFence(f.node.id)).toBeNull();
     expect(await f.waiter("arm", null)).toMatchObject({ status: 200, body: { ok: true } });
   });
+
+  // A no-launch adoption registers the same occupant again: the fence is that occupant's, so it stays, with its process. An
+  // earlier generation's waiter that the adoption admits still meets the process check.
+  it("a no-launch adoption keeps the fence: an earlier generation's waiter naming no pid is still refused, the replacement's arms", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    const before = f.sessions.currentOccupantTenure(f.node.id)!.generationUuid;
+    expect(await f.waiter("arm", null, { generation: before })).toMatchObject({ status: 409, body: { code: "hook_bridge_unproven_process" } });
+    const adopted = f.sessions.registerSession(f.node.id, SEAT, "adopt");
+    f.sessions.updateStatus(adopted.id, "running");
+    expect(f.sessions.currentOccupantTenure(f.node.id)!.generationUuid).not.toBe(before);
+    expect(f.sessions.launchFence(f.node.id)).toMatchObject({ state: "required", process: { pid: 300, startedAt: NEW_START } });
+    expect(await f.waiter("arm", null, { generation: before })).toMatchObject({ status: 409, body: { code: "hook_bridge_unproven_process", stop: true } });
+    expect(await f.waiter("arm", 310, { generation: before })).toMatchObject({ status: 200, body: { ok: true } });
+  });
 });
 
 describe("the identity recorder on a seat restarted in place (#3766)", () => {

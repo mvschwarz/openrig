@@ -6,6 +6,7 @@ import { createWindowsPrivateDirectoryAsync } from "../private-text-file.js";
 import { assessWindowsFilePermissions } from "../windows-owned-text.js";
 import { resolveClaudeExecutable, runClaudeCommand } from "./claude-auth-status-reader.js";
 import { readPlatformEnv } from "../platform-env.js";
+import { resetFromEpochSeconds } from "./usage-reading.js";
 import { UsageWindows, type UsageReadOutcome, type UsageReadingStore } from "./usage-windows.js";
 import type { ClaudeTokenIdentity, ClaudeTokenProbe, ProviderUsageAllowance } from "./provider-types.js";
 
@@ -13,7 +14,15 @@ export interface ClaudeTokenSelection { label: string; tokenFile: string }
 export interface ClaudeTokenAnswer { windows: import("./usage-windows.js").UsageReadWindow[]; probe: ClaudeTokenProbe }
 const object = (v: unknown): Record<string, unknown> | null => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : null;
 const status = (v: unknown): string | null => typeof v === "string" && ["allowed", "allowed_warning", "rejected"].includes(v) ? v : null;
-const reset = (v: unknown): string | null => typeof v === "number" && Number.isFinite(v) && v >= 0 && v < 8640000000000 ? new Date(v * 1000).toISOString() : null;
+
+/** #5537: a fraction outside 0 to 1 keeps its value, unrounded so it can't become a 0% or 100% reading. Anything reported that
+ *  isn't a finite number is marked, and its text isn't kept. */
+function percentFromFraction(v: unknown): { usedPercent: number | null; percentUnreadable?: true } {
+  if (v === null || v === undefined) return { usedPercent: null };
+  const percent = typeof v === "number" ? v * 100 : NaN;
+  if (!Number.isFinite(percent)) return { usedPercent: null, percentUnreadable: true };
+  return { usedPercent: percent >= 0 && percent <= 100 ? Math.round(percent * 100) / 100 : percent };
+}
 
 /** Select only usage fields. Neither model text, raw errors nor auth/session payloads are retained. */
 export function parseClaudeTokenUsage(stdout: string): ClaudeTokenAnswer | null {
@@ -35,10 +44,11 @@ export function parseClaudeTokenUsage(stdout: string): ClaudeTokenAnswer | null 
     for (const [name, raw] of Object.entries(entries)) {
       if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) continue;
       const w = object(raw); if (!w) continue;
-      const fraction = typeof w.utilization === "number" && Number.isFinite(w.utilization) && w.utilization >= 0 && w.utilization <= 1 ? w.utilization : null;
-      if (fraction === null && reset(w.resetsAt) === null && status(w.status) === null) continue;
+      const used = percentFromFraction(w.utilization);
+      const reset = resetFromEpochSeconds(w.resetsAt);
+      if (used.usedPercent === null && !used.percentUnreadable && reset.resetsAt === null && status(w.status) === null) continue;
       windows.set(name, { window: name, durationMins: name === "five_hour" ? 300 : name === "seven_day" ? 10080 : null,
-        usedPercent: fraction === null ? null : Math.round(fraction * 10000) / 100, resetsAt: reset(w.resetsAt),
+        ...used, ...reset,
         ...(status(w.status) ? { status: status(w.status)! } : {}) });
     }
   }

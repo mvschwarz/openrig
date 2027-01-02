@@ -1,11 +1,12 @@
 // One agent's Terminal tab as a person meets it, against a fake ctx and a fake terminal socket. The agent's pane size comes
 // from the host's terminal info (or is unknown), the bytes are scripted, and the box size is set per scenario. run() is the gate's check
 // list (e2e/specs/harnesses.spec.mjs); open() draws one scenario for the screenshot spec (e2e/specs/terminal.spec.mjs).
-import place from "/web/places/agents/index.mjs";
+import place, { frameFor } from "/web/places/agents/index.mjs";
 import { FONT_MIN, FONT_READABLE } from "/web/places/agents/term-fit.mjs";
+import "/web/kit/or-icon.mjs"; import "/web/kit/menu.mjs";   // as the app loads them (shell/app.mjs)
 
 const ID = "builder@team";
-const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [] };
+const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [], bodies: [] };
 const store = new Map();
 // A fresh ctx per scenario: herdrWhere (agent-page.mjs) keeps its Herdr read per ctx for a minute, and each opening must see
 // the scenario's own answer, not the opening before it.
@@ -17,8 +18,8 @@ const makeCtx = () => {
     go: (to) => ctx.went.push(to), refreshSidebar: async () => {}, live: () => {},
     store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
     api: async (path, o = {}) => {
-      if (path === "/api/studio/terminal/open-all" && o.method === "POST") { H.posts.push(path); return H.openAll; }
-      if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr };   // the button's data source, its own endpoint
+      if (path === "/api/studio/terminal/open-all" && o.method === "POST") { H.posts.push(path); H.bodies.push(o.body); return H.openAll; }
+      if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr, ...(H.herdr ? { installed: true, running: true, app: true } : {}) };   // the real Herdr installed and running, its app here   // the button's data source, its own endpoint
       if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: [{ id: ID, name: "builder", rig: "team", app: "claude-code", state: "running", pod: "dev",
         capabilities: { conversation: true, terminal: true, work: true } }] };
       if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal`) return { watch: true, type: true, ws: "/fake-terminal-ws", session: ID, text: "", geometry: H.geometry };
@@ -149,28 +150,79 @@ window.harness.run = async () => {
     if (!(pr && rowText(4).startsWith("❯") && pr.top >= tb.top - 1 && pr.bottom <= seen + 1)) lost.push(`${w}x${h}: prompt at ${Math.round(pr?.top)}-${Math.round(pr?.bottom)}, visible ${Math.round(tb.top)}-${Math.round(seen)}`);
   }
   check("an inline app's prompt near the top of a tall pane (Claude Code after a resize) stays in view in a short box", lost.length === 0, lost.join("; "));
-  // 8. Open all terminals: only where Herdr can be carried and the apps runtime has it.
-  // 8. Open all terminals: only where Herdr can be carried and the apps runtime has it. The agent page's header draws its own
-  // rig-in-Herdr link from the same read, so the tab's link is told apart by its place in the terminal bar.
-  const barLink = () => main().querySelector('.v2a-termbar a[href="/team/"]');
-  await open({ herdr: "forwarded", team: "/team/" }); await until(barLink, 2000);
-  const a = barLink();
-  check("'Open all terminals' opens /team/ in a new tab", a && a.textContent.includes("Open all terminals") && a.target === "_blank" && a.rel.includes("noopener"), a?.outerHTML ?? "none");
+  // 8. Open in Herdr: only where the real Herdr runs here, its app is here, and Herdr opens from this browser. Through /team/ the
+  // Terminal tab offers nothing: a link can't open this rig on this agent's pane (the machine's Location offers that link).
+  await open({ herdr: "forwarded", team: "/team/" }); await sleep(300);
+  check("through /team/: the Terminal tab offers no Herdr link (it couldn't land on this agent)", !main().querySelector('.v2a-termbar a[href="/team/"]') && !main().querySelector(".herdr button"));
   // The offer follows /api/studio/terminal/herdr (the Agents page's own read), never the terminal info route (#5241): a later
   // opening whose read says no Herdr offers nothing.
   await open({ herdr: null, team: "/team/" }); await sleep(200);
   check("an opening whose own read says no Herdr offers nothing", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
   await open({ herdr: "forwarded", team: null }); await sleep(200);
   check("no Herdr on the machine: nothing offered", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
-  // 9. The owner's own computer a button that asks Core to open Herdr here, and its result lines.
-  const herdrButton = () => [...main().querySelectorAll(".herdr button")].find((b) => b.textContent.includes("Open all terminals"));
-  const clickAndRead = async () => { herdrButton().click(); await until(() => main().querySelector('.herdr [role="status"]'), 2000); return main().querySelector('.herdr [role="status"]')?.textContent ?? ""; };
+  // 8b. "…" beside Live: unseen until the keyboard reaches it. Its Screen reader mode is off by default, switched on the open terminal, and
+  // kept in this browser.
+  const more = () => main().querySelector("#tmore"), dots = () => more().querySelector("summary"), srItem = () => more().querySelector("[data-sr-mode]");
+  const seen = () => dots().getBoundingClientRect().width > 20 && getComputedStyle(more()).clipPath === "none";
+  const srRows = () => [...main().querySelectorAll('.xterm [role="list"] > [role="listitem"]')].map((x) => x.textContent.trimEnd());
+  const forget = () => { localStorage.removeItem("studio:harness:agents:screenReader"); store.delete("screenReader"); };
+  const choose = async () => { dots().focus(); dots().click(); await until(() => document.activeElement === srItem(), 2000); srItem().click(); await sleep(50); };
+  const srStream = { geometry: { cols: 132, rows: 40 }, stream: ["$ npm test\r\n", "x".repeat(132) + "\r\n", "14 passed\r\n"] };
+  forget(); await open(srStream);
+  check("screen reader mode is off until it's chosen", srItem().textContent.startsWith("Turn on screen reader mode") && srRows().length === 0, `${srRows().length} rows`);
+  const unseen = !seen(); dots().focus();
+  check("the terminal's options button is unseen until it has the keyboard's focus", unseen && seen() && dots().getAttribute("aria-label") === "Terminal options");
+  const socket = FakeSocket.last, tv = main().querySelector("#tv"), wideBefore = tv.scrollWidth;
+  await choose(); await until(() => srRows().includes("14 passed"), 2000);
+  check("turning it on gives a screen reader the output already on screen", srRows().length === 40 && srRows()[0] === "$ npm test" && srRows()[2] === "14 passed", srRows().slice(0, 3).join(" | ").slice(0, 200));
+  check("and says it's on", more().querySelector('[role="status"]').textContent === "Screen reader mode is on.");
+  check("the menu closes and focus returns to its button", !more().querySelector("details").open && document.activeElement === dots());
+  check("on the same connection, with nothing sent to the agent", FakeSocket.last === socket && socket.readyState === 1 && H.sent.length === 0);
+  check("and the terminal doesn't start to scroll sideways", tv.scrollWidth === wideBefore, `${wideBefore} -> ${tv.scrollWidth}`);
+  store.clear(); await open(srStream); await until(() => srRows().includes("14 passed"), 2000);   // a new tab: only what the browser kept
+  check("the next terminal opens with it on, its button in view", srRows()[2] === "14 passed" && srItem().textContent.startsWith("Turn off screen reader mode") && !more().contains(document.activeElement) && seen());
+  // xterm drops what's past 20 lines, and in Watch no key ever let it announce again. So a prompt after a long output, or at its end, went unheard.
+  const announced = () => main().querySelector(".xterm .live-region").textContent, agentSays = (d) => FakeSocket.last.onmessage({ data: d });
+  agentSays(Array.from({ length: 60 }, (_, i) => `line ${i + 1}\r\n`).join("") + "─────\r\nRun npm publish?\r\n❯ 1. Yes\r\n  2. No\r\n");
+  await until(() => announced().includes("npm publish"), 4000);
+  check("in Watch, a prompt at the end of a long output is announced with the lines just before it", announced().endsWith("line 60\nRun npm publish?\n❯ 1. Yes\n2. No") && !announced().includes("line 40\n"), announced().slice(-200));
+  await until(() => !announced(), 3000); agentSays("Approve? y or n\r\n"); await until(announced, 3000);
+  check("and the next prompt is announced on its own", announced().trim() === "Approve? y or n", announced().slice(0, 200));
+  // Output with xterm's own words for dropped lines in it was taken for dropped lines, and read again every second.
+  await until(() => !announced(), 3000); agentSays("Too much output to announce, navigate to rows manually to read\r\n");
+  const quoted = await until(() => announced().includes("Too much output"), 3000) && await until(() => !announced(), 3000);
+  check("output that quotes xterm's words for dropped lines is announced once", quoted && !(await until(announced, 2500)), `${quoted ? "again" : "never, or never cleared"}: ${announced().slice(0, 200)}`);
+  main().querySelector("#tlive").append(" · ~/code/site/a-long-worktree-name/packages/studio/web/places/agents/and/a/few/more/folders · started 26 Nov, 4:20 PM");
+  dots().focus(); dots().click(); await until(() => document.activeElement === srItem(), 2000);
+  const panel = more().querySelector(".or-menu-panel").getBoundingClientRect(), termBar = main().querySelector(".v2a-termbar").getBoundingClientRect();
+  check("its menu stays inside the bar beside a long LIVE line", panel.left >= termBar.left && panel.right <= termBar.right, `${panel.left}-${panel.right} in ${termBar.left}-${termBar.right}`);
+  dots().click();
+  await choose(); dots().blur();
+  check("turning it off says so", more().querySelector('[role="status"]').textContent === "Screen reader mode is off.");
+  check("turning it off takes the rows away, and the button goes unseen again", srRows().length === 0 && !seen());
+  store.clear(); await open(srStream);
+  check("and the next terminal opens with it off", srRows().length === 0 && !seen());
+  forget();
+  // 9. The owner's own computer: the page's one Open in menu, in its header on every tab (Herdr on <computer> asks Core for this agent
+  // alone), and its result lines. The Terminal tab has no second one.
+  const herdrButton = () => main().querySelector("[data-open-in] [data-open-herdr]");
+  const said = () => main().querySelector('#aact [role="status"]');
+  const clickAndRead = async () => { herdrButton().click(); await until(() => said(), 2000); return said()?.textContent ?? ""; };
+  const menu = () => main().querySelector("[data-open-in]");
   await open({ herdr: "desktop" }); await until(herdrButton, 2000);
-  check("on this computer: a button (no new tab), tooltip names the machine and Herdr's size", herdrButton() && !main().querySelector('a[href="/team/"]') && herdrButton().title === "Every agent's terminal side by side, in Herdr on harness. While Herdr is open, your agents' terminals take its size.");
-  H.posts = []; H.openAll = { ok: true, opened: 2, absent: 0 };
-  check("it opens and says where: 'Opened in Herdr on harness.'", (await clickAndRead()) === "Opened in Herdr on harness." && H.posts.length === 1);
-  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: true, opened: 1, absent: 1 };
-  check("some agents not running: said", (await clickAndRead()) === "Opened in Herdr on harness. Some agents weren't running, so they're not in it.");
+  check("on this computer: one Open in menu on the page, Terminal and Herdr on the machine, each with its hint (no new tab)", !!herdrButton() && !main().querySelector('a[href="/team/"]')
+    && !!menu()?.querySelector("summary")?.textContent.startsWith("Open in") && menu()?.querySelector("[data-open-terminal]")?.getAttribute("aria-current") === "page" && main().querySelectorAll("[data-open-in]").length === 1
+    && herdrButton().textContent.startsWith("Herdr on harness") && herdrButton().textContent.includes("in its own space"), menu()?.textContent);
+  H.posts = []; H.bodies = []; H.openAll = { ok: true, opened: 1, absent: 0 };
+  const said1 = await clickAndRead();
+  check("it opens this agent alone and says where", /^Opened .+ in Herdr on harness, in its own space\.$/.test(said1) && H.posts.length === 1, said1);
+  check("it asks for this agent in its rig, not the whole rig", JSON.stringify(H.bodies[0]) === JSON.stringify({ rig: "team", seat: ID }), JSON.stringify(H.bodies));
+  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: true, opened: 1, absent: 0, focused: true };
+  const said2 = await clickAndRead();
+  check("already open in Herdr: its pane is in front, and said", /^.+ was already open in Herdr on harness\. It's in front now\.$/.test(said2), said2);
+  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: true, opened: 0, absent: 1 };
+  const said3 = await clickAndRead();
+  check("not running: said, with what to do", /^.+ isn't running, so Herdr has nothing to show\. Start it, then open it again\.$/.test(said3), said3);
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, why: "herdr exited with code 1" };
   check("a technical reason becomes the plain line", (await clickAndRead()) === "Herdr didn't open. Try again, or open Herdr yourself.");
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, kind: "herdr_down", why: "Herdr isn't running on this computer." };
@@ -178,6 +230,42 @@ window.harness.run = async () => {
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, why: "Herdr has no window open yet" };
   check("a plain reason is said as it is", (await clickAndRead()) === "Herdr didn't open: Herdr has no window open yet.");
   H.openAll = { ok: true, opened: 2, absent: 0 };
+  // 10. Type: F6 is the keyboard's way out, and the footer names it. The keys agents use still reach the agent and keep the focus.
+  const LEAVE = "F6 leaves the terminal.", footer = () => main().querySelector(".bigterm .in").innerText;
+  const press = (key, keyCode, more = {}) => main().querySelector(".xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key, keyCode, bubbles: true, cancelable: true, ...more }));
+  const inTerminal = () => !!document.activeElement?.closest(".xterm");
+  await open(); check("Watch: the footer doesn't offer F6", !footer().includes(LEAVE), footer());
+  store.set("termMode", "type"); await open();
+  check("Type: the footer says F6 leaves the terminal", footer().includes(LEAVE), footer());
+  await until(inTerminal, 2000); H.sent = [];
+  press("Tab", 9); press("Tab", 9, { shiftKey: true }); press("Escape", 27); press("]", 221, { ctrlKey: true });
+  check("Type: Tab, Shift+Tab, Esc and Ctrl+] go to the agent, and the focus stays", inTerminal() &&
+    H.sent.join() === ["\t", "\x1b[Z", "\x1b", "\x1d"].map((d) => JSON.stringify(frameFor(d))).join(), H.sent.join());
+  H.sent = []; press("F6", 117);
+  check("Type: F6 moves the focus to the Type button, and nothing goes to the agent", document.activeElement === main().querySelector('[data-wm="type"]') && H.sent.length === 0,
+    `${document.activeElement?.outerHTML.slice(0, 80)} sent ${H.sent.join()}`);
+  // Text that comes without a key press (dictation, an emoji picker): with screen reader mode on, xterm drops it (#5709). Sent once, and what
+  // a key or an IME enters isn't sent again.
+  const input = () => main().querySelector(".xterm-helper-textarea"), fire = (/** @type {Event} */ e) => input().dispatchEvent(e);
+  const inserted = (data) => { input().value += data; fire(new InputEvent("input", { data, inputType: "insertText", bubbles: true, composed: true })); };
+  const lift = (key, keyCode) => fire(new KeyboardEvent("keyup", { key, keyCode, bubbles: true }));
+  const sentText = async () => { await sleep(30); return H.sent.splice(0).map((f) => { const m = JSON.parse(f); return m.text ?? `<${m.keys}>`; }).join(); };
+  for (const on of [false, true]) {
+    forget(); if (on) localStorage.setItem("studio:harness:agents:screenReader", "true");
+    const mode = `screen reader mode ${on ? "on" : "off"}`;
+    await open(); await until(inTerminal, 2000); H.sent = [];
+    inserted("👍"); const alone = await sentText();
+    check(`Type, ${mode}: text entered without a key press goes to the agent once`, alone === "👍", alone);
+    press("y", 89); if (on) inserted("y"); lift("y", 89); inserted("es"); const typed = await sentText();   // with it off, xterm cancels the key, so no input event follows
+    check(`Type, ${mode}: a typed key goes once, and so does what's dictated after it`, typed === "y,es", typed);
+  }
+  press("Control", 17, { ctrlKey: true }); press("Meta", 91, { ctrlKey: true, metaKey: true }); press(" ", 32, { ctrlKey: true, metaKey: true }); inserted("🎉");
+  const picked = await sentText(); check("Type, screen reader mode on: a picker opened by a shortcut still held enters its choice", picked === "🎉", picked);
+  lift("Meta", 91); fire(new CompositionEvent("compositionstart")); input().value += "に"; fire(new CompositionEvent("compositionend", { data: "に" })); inserted("x");
+  const composed = await sentText(); check("Type, screen reader mode on: an IME's text, and what follows it at once, go once", composed === "にx", composed);
+  press("F6", 117); input().focus(); inserted("back"); const back = await sentText();
+  check("Type, screen reader mode on: text entered after F6 and back goes to the agent", back === "back", back);
+  forget(); store.delete("termMode");
   ctrl?.abort(); main().replaceChildren();
   return out;
 };

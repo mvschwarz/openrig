@@ -90,6 +90,57 @@ describe("installStudioApp", () => {
     expect(seen).toEqual([[source, "--enable"], [source, "--enable", "--force"]]);
   });
 
+  // The SDK's words when the app is one Studio already ships: they name --keep-local, an option this command doesn't have.
+  const shippedRefusal = "\ninstall failed, previous state restored: An extension replaces a shipped app/provider of the same name. Use --keep-local to keep the workspace's version; the shipped one stays in the current generation.\n";
+
+  // Red before: the refusal said to add the id to studio.json by hand and restart the daemon, and never named rig ui enable-app.
+  it("an app that ships with Studio: the refusal names rig ui enable-app with its id, never an option the command doesn't have", async () => {
+    const workspace = studio();
+    for (const platform of ["darwin", "linux"] as const) {
+      for (const [id, name] of [["files", "Files"], ["observatory", "Observatory"], ["herdr", "Herdr"]]) {
+        const source = appFolder({ id, name });
+        const run: RunInstaller = async () => ({ code: 1, stdout: "", stderr: shippedRefusal });
+        const error = await installStudioApp({ workspace, source, run, sleep: noSleep, platform }).catch(e => e);
+        expect(error).toBeInstanceOf(StudioAppRefused);
+        expect(error.message).toBe(`${name} ships with Studio: turn it on with rig ui enable-app ${id}.`);
+        expect(error.message).not.toMatch(/--keep-local|--replace|--force|unknown option|studio\.json/);
+      }
+    }
+  });
+
+  it("an app that ships with Studio, with --replace: the same advice, since replacing gives the same refusal", async () => {
+    const workspace = studio(), source = appFolder({ id: "observatory", name: "Observatory" });
+    const seen: string[][] = [];
+    const run: RunInstaller = async (_i, args) => { seen.push(args); return { code: 1, stdout: "", stderr: shippedRefusal }; };
+    const error = await installStudioApp({ workspace, source, replace: true, run, sleep: noSleep, platform: "linux" }).catch(e => e);
+    expect(seen).toEqual([[source, "--enable", "--force"]]);
+    expect(error).toBeInstanceOf(StudioAppRefused);
+    expect(error.message).toBe("Observatory ships with Studio: turn it on with rig ui enable-app observatory.");
+    expect(error.message).not.toMatch(/--keep-local|--replace|--force|unknown option/);
+  });
+
+  // On Windows, rig ui enable-app refuses (it can't restart Studio safely there: studio-enable-app.ts restartRefusal), so the
+  // refusal keeps the way that works there: the id in studio.json, then a daemon restart.
+  it("an app that ships with Studio, on Windows: the refusal says how to turn it on in studio.json, since enable-app can't there", async () => {
+    const workspace = studio(), source = appFolder({ id: "observatory", name: "Observatory" });
+    const run: RunInstaller = async () => ({ code: 1, stdout: "", stderr: shippedRefusal });
+    const error = await installStudioApp({ workspace, source, run, sleep: noSleep, platform: "win32" }).catch(e => e);
+    expect(error).toBeInstanceOf(StudioAppRefused);
+    expect(error.message).toBe(`Observatory ships with Studio: add its id, "observatory", to "apps" and "profileKeep" in ${path.join(workspace, "studio.json")} and restart the daemon (rig daemon stop, then rig daemon start).`);
+    expect(error.message).not.toMatch(/enable-app|--keep-local|--replace|--force|unknown option/);
+  });
+
+  it("an app that doesn't ship with Studio keeps the installer's other refusals as they were", async () => {
+    const workspace = studio(), source = appFolder({ id: "releases", name: "Releases" });
+    const staged = "install failed, previous state restored: A release is staged. Activate it or roll it back before relinking extensions.";
+    const run: RunInstaller = async () => ({ code: 1, stdout: "", stderr: `\n${staged}\n` });
+    for (const replace of [false, true]) {
+      const error = await installStudioApp({ workspace, source, replace, run, sleep: noSleep }).catch(e => e);
+      expect(error).toBeInstanceOf(StudioAppRefused);
+      expect(error.message).toBe(staged);
+    }
+  });
+
   it("an active report whose missing list left this app out is a failed start, with the runtime's own words; a provider conflict isn't", async () => {
     const workspace = studio(), source = appFolder({ id: "releases", name: "Releases" });
     const report = (missing: string[]) => async () => {

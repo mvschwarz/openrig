@@ -27,6 +27,10 @@ export const daemonStopping: Promise<void> = new Promise((resolve) => { markDaem
 // `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line, so a supervisor can tell a failed bind, which needs a
 // look before another start, from a crash. It skips the shutdown: no shutdown receipt and no recorded stop.
 export const DAEMON_LISTEN_FAILED_EXIT_CODE = 69;
+/** The supervisor that runs the daemon entry, set in that supervisor's own job definition. `launchd`, the only value read:
+ *  a launchd agent's KeepAlive can't leave one exit status unrestarted (systemd has RestartPreventExitStatus=69 for it), so
+ *  under launchd a failed bind ends with 0, which KeepAlive's SuccessfulExit false doesn't restart. */
+export const DAEMON_SUPERVISOR_ENV = "OPENRIG_DAEMON_SUPERVISOR";
 /** Set by `rig daemon start` in its child's environment: that launcher publishes daemon.json once it has verified the
  *  child ready. A daemon run as the entry without it (a supervisor's foreground daemon) publishes its own (#4101). */
 export const DAEMON_STATE_BY_LAUNCHER_ENV = "OPENRIG_DAEMON_STATE_BY_LAUNCHER";
@@ -268,11 +272,17 @@ export function closeWebSocketServer(server: WebSocketServerShutdownHandle, grac
   });
 }
 
+/** What a phase can read about the shutdown it runs in. */
+export interface ShutdownPhaseContext {
+  /** The time left in the whole-shutdown budget now, in ms: 0 once it's spent. */
+  remainingMs(): number;
+}
+
 /** One budget for the existing sequential cleanup, including its first await.
  * ponytail: this bounds asynchronous shutdown only; a synchronous event-loop
  * wedge still needs identity-checked operator recovery, not another supervisor. */
 export function createDaemonShutdown(options: {
-  phases: Array<[string, () => unknown]>;
+  phases: Array<[string, (shutdown: ShutdownPhaseContext) => unknown]>;
   markClean: () => void;
   receiptPath: string;
   timeoutMs?: number;
@@ -329,6 +339,7 @@ export function createDaemonShutdown(options: {
     }, timeoutMs);
     // startedAt is when this callback ran, not when the kernel delivered the signal.
     log(`OpenRig daemon received ${signal}; shutting down (budget ${timeoutMs}ms); pid=${process.pid}; callback started ${startedAt}`);
+    const context: ShutdownPhaseContext = { remainingMs: () => Math.max(0, timeoutMs - (performance.now() - startedMs)) };
     void (async () => {
       for (const [name, run] of options.phases) {
         if (finished) return;
@@ -336,7 +347,7 @@ export function createDaemonShutdown(options: {
         const timing: ShutdownPhaseTiming = { name, startMs: elapsed(startedMs), elapsedMs: null, result: "pending" };
         phases.push(timing);
         const phaseStartMs = performance.now();
-        try { await run(); if (!finished) timing.result = "ok"; } catch (error) { if (!finished) { fail(error); timing.result = "failed"; } }
+        try { await run(context); if (!finished) timing.result = "ok"; } catch (error) { if (!finished) { fail(error); timing.result = "failed"; } }
         if (!finished) timing.elapsedMs = elapsed(phaseStartMs);
       }
       if (finished) return;

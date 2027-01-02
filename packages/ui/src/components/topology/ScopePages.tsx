@@ -32,6 +32,7 @@ import { RigStatusControl } from "../RigStatusControl.js";
 import { useRigSummary } from "../../hooks/useRigSummary.js";
 import { useHosts, useSelectHost, useHostSelection } from "../../hooks/useHosts.js";
 import { LOCAL_HOST_ID } from "../../lib/host-param.js";
+import { safeDecodeURIComponent } from "../../lib/utils.js";
 import { useRigSpecExport } from "../../hooks/useRigSpecExport.js";
 import { useRigSpecReview } from "../../hooks/useSpecReview.js";
 import { WorkflowCodePreview } from "../WorkflowScaffold.js";
@@ -451,7 +452,7 @@ export function SeatScopePage() {
   // (Identity / Agent Spec / Startup / Transcript / Terminal). The
   // ScopeShell wrapper is dropped too — LiveNodeDetails is the page.
   const { rigId, logicalId } = useParams({ from: "/topology/seat/$rigId/$logicalId" });
-  const decodedLogicalId = decodeURIComponent(logicalId);
+  const decodedLogicalId = safeDecodeURIComponent(logicalId);
   return (
     <div data-testid="seat-scope-page" className="flex flex-col h-full">
       <LiveNodeDetails rigId={rigId} logicalId={decodedLogicalId} />

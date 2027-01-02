@@ -22,7 +22,7 @@ public static class OpenRigOwnedText {
       if(args[0]=="read" || args[0]=="read-owned")Console.Write(Read(args[1],int.Parse(args[2]),args[0]=="read-owned"));
       else if(args[0]=="auth-mode") { using(var file=Open(args[1],false)) { Private(file); Console.Write("600"); } }
       else if(args[0]=="auth-read")Console.Write(ReadAuth(args[1]));
-      else if(args[0]=="auth-copy")CopyAuth(args[1],args[2],args[3],args[4]);
+      else if(args[0]=="auth-copy" || args[0]=="auth-copy-login")CopyAuth(args[1],args[2],args[3],args[4],args[0]=="auth-copy-login");
       else if(args[0]=="auth-directory")AuthDirectory(args[1]);
       else if(args[0]=="append-private")AppendPrivate(args[1],Convert.FromBase64String(Console.In.ReadToEnd()));
       else if(args[0]=="seal-private") { using(var file=Open(args[1],true,false,true))SealPrivate(file); }
@@ -41,7 +41,7 @@ public static class OpenRigOwnedText {
       else Write(args[1],Convert.FromBase64String(Console.In.ReadToEnd()));
       return 0;
     } catch(Exception error) {
-      Console.Error.Write((error is FileNotFoundException?"ENOENT":"EACCES")+"\n"+Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(error.Message)));
+      Console.Error.Write((error is FileNotFoundException?"ENOENT":error is LoginNotOwned?"EOWNER":"EACCES")+"\n"+Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(error.Message)));
       return 1;
     }
   }
@@ -61,6 +61,7 @@ public static class OpenRigOwnedText {
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool FlushFileBuffers(SafeFileHandle file);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe,out uint pid);
   [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,out uint info,uint size,out uint used);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
   [DllImport("kernel32.dll")] static extern uint GetFileType(SafeFileHandle file);
   [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int id);
@@ -216,6 +217,31 @@ public static class OpenRigOwnedText {
     }
     return info;
   }
+  // The message is the owner's name, this account's, and whether the owner is the Administrators group (told by its SID,
+  // since Windows translates its name), one per line.
+  sealed class LoginNotOwned : Exception { public LoginNotOwned(string owner,string user,bool administrators) : base(owner+"\n"+user+"\n"+(administrators?"administrators":"other")) {} }
+  static string AccountName(SecurityIdentifier sid) {
+    try { return sid.Translate(typeof(NTAccount)).Value; } catch { return sid.Value; }
+  }
+  // A login to save belongs to this account. In an elevated shell Windows gives new files to the Administrators group
+  // instead: that owner counts too, but only while this process is itself elevated and has that group enabled.
+  static void OwnLogin(SafeFileHandle file) {
+    IntPtr owner,group,dacl,sacl,descriptor;
+    uint error=GetSecurityInfo(file,1,1,out owner,out group,out dacl,out sacl,out descriptor);
+    if(error!=0)throw new Win32Exception((int)error);
+    try {
+      using(var identity=WindowsIdentity.GetCurrent()) {
+        var sid=new SecurityIdentifier(owner);
+        if(sid.Value==identity.User.Value)return;
+        uint elevated,used;bool administrators=sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+        // TOKEN_INFORMATION_CLASS.TokenElevation = 20.
+        if(administrators
+          && GetTokenInformation(identity.Token,20,out elevated,4,out used) && elevated!=0
+          && new WindowsPrincipal(identity).IsInRole(sid))return;
+        throw new LoginNotOwned(AccountName(sid),AccountName(identity.User),administrators);
+      }
+    } finally { LocalFree(descriptor); }
+  }
   public static string Read(string path,int limit,bool owned) {
     using(var file=Open(path,false)) {
       var info=Regular(file,false,owned);
@@ -313,11 +339,12 @@ public static class OpenRigOwnedText {
       } finally { Array.Clear(bytes,0,bytes.Length); }
     }
   }
-  static void CopyAuth(string source,string dest,string expectedDevice,string expectedInode) {
+  static void CopyAuth(string source,string dest,string expectedDevice,string expectedInode,bool login) {
     string temporary=dest+".tmp-"+Guid.NewGuid().ToString("N");
     try {
       using(var input=Open(source,false)) {
-        var info=Regular(input,false,true);
+        var info=Regular(input,false,!login);
+        if(login)OwnLogin(input);
         if(info.links!=1)throw new InvalidOperationException("auth source must have one link");
         ulong inode=((ulong)info.indexHigh<<32)|info.indexLow;
         if(expectedDevice!="" && ((ulong)info.volume!=ulong.Parse(expectedDevice,System.Globalization.CultureInfo.InvariantCulture) || inode!=ulong.Parse(expectedInode,System.Globalization.CultureInfo.InvariantCulture)))
@@ -612,10 +639,21 @@ export function readWindowsOwnedText(file: string, limit: number): string {
 }
 
 /** Auth operations keep source identity, reparse checks, ACLs and byte copying
- * on native handles. Auth copy never returns secret bytes to this process. */
-export function windowsAuthFile(operation: "auth-mode" | "auth-read" | "auth-copy" | "auth-directory", file: string, dest = "", expected?: { dev: number | bigint; ino: number | bigint }): string {
+ * on native handles. Auth copy never returns secret bytes to this process. auth-copy-login also takes a source that the
+ * Administrators group owns, from an elevated process of a member (#5798); windowsLoginOwner reads its refusal. */
+export function windowsAuthFile(operation: "auth-mode" | "auth-read" | "auth-copy" | "auth-copy-login" | "auth-directory", file: string, dest = "", expected?: { dev: number | bigint; ino: number | bigint }): string {
   return execFileSync(nativeHelper(), [operation, toNamespacedPath(file), dest ? toNamespacedPath(dest) : "", expected ? String(expected.dev) : "", expected ? String(expected.ino) : ""],
     { encoding: "utf8", windowsHide: true, timeout: 10_000, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+/** auth-copy-login refused the source for its owner: that owner's name, this account's, and whether the
+ * owner is the Administrators group. Null for any other error. */
+export function windowsLoginOwner(error: unknown): { owner: string; user: string; administrators: boolean } | null {
+  const result = error as { status?: number; stderr?: string | Buffer } | null;
+  const [code, message] = String(result?.stderr ?? "").split("\n");
+  if (result?.status !== 1 || code !== "EOWNER" || !message) return null;
+  const [owner, user, kind] = Buffer.from(message, "base64").toString("utf8").split("\n");
+  return owner && user ? { owner, user, administrators: kind === "administrators" } : null;
 }
 
 /** Existing files keep their ACL; ownership and one-link checks precede

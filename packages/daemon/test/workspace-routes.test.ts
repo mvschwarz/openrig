@@ -321,3 +321,116 @@ describe("workspace doctor HTTP route (slice-21 FR-5)", () => {
     }
   });
 });
+
+describe("POST /register auth and validation", () => {
+  let registerDir: string;
+  let catalogPath: string;
+  let workspaceRoot: string;
+
+  function stubStore() {
+    return {
+      resolveOne(key: string) {
+        if (key === "workspace.catalog_path") return { value: catalogPath, source: "default", defaultValue: catalogPath };
+        if (key === "workspace.root") return { value: workspaceRoot, source: "default", defaultValue: workspaceRoot };
+        return { value: "", source: "default", defaultValue: "" };
+      },
+    };
+  }
+
+  function appWithToken(token: string | null) {
+    const a = new Hono();
+    a.use("*", async (c, next) => {
+      c.set("settingsStore" as never, stubStore() as never);
+      await next();
+    });
+    a.route("/api/workspace", workspaceRoutes({ bearerToken: token }));
+    return a;
+  }
+
+  beforeEach(() => {
+    workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pl007-register-ws-"));
+    registerDir = fs.mkdtempSync(path.join(os.tmpdir(), "pl007-register-dir-"));
+    fs.writeFileSync(path.join(registerDir, "project.yaml"), "id: proj-a\n", "utf-8");
+    catalogPath = path.join(workspaceRoot, "catalog.yaml");
+  });
+
+  afterEach(() => {
+    try { fs.rmSync(workspaceRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { fs.rmSync(registerDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  it("a configured token refuses a missing bearer with 401 and writes nothing", async () => {
+    const a = appWithToken("secret-token");
+    const res = await a.request("/api/workspace/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dir: registerDir }),
+    });
+    expect(res.status).toBe(401);
+    expect(fs.existsSync(catalogPath)).toBe(false);
+  });
+
+  it("a configured token refuses a wrong bearer with 401 and writes nothing, in plan mode too", async () => {
+    const a = appWithToken("secret-token");
+    const res = await a.request("/api/workspace/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer wrong" },
+      body: JSON.stringify({ dir: registerDir, plan: true }),
+    });
+    expect(res.status).toBe(401);
+    expect(fs.existsSync(catalogPath)).toBe(false);
+  });
+
+  it("the right bearer passes and registers", async () => {
+    const a = appWithToken("secret-token");
+    const res = await a.request("/api/workspace/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer secret-token" },
+      body: JSON.stringify({ dir: registerDir }),
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it("a null token (loopback-only daemon) passes through unchanged", async () => {
+    const a = appWithToken(null);
+    const res = await a.request("/api/workspace/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dir: registerDir }),
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it("rejects a non-string rigName with 400 before writing", async () => {
+    const a = appWithToken(null);
+    const res = await a.request("/api/workspace/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dir: registerDir, rigName: 42 }),
+    });
+    expect(res.status).toBe(400);
+    expect(fs.existsSync(catalogPath)).toBe(false);
+  });
+
+  it("rejects an empty rigName with 400 before writing", async () => {
+    const a = appWithToken(null);
+    const res = await a.request("/api/workspace/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dir: registerDir, rigName: "" }),
+    });
+    expect(res.status).toBe(400);
+    expect(fs.existsSync(catalogPath)).toBe(false);
+  });
+
+  it("rejects a non-boolean plan with 400 before writing", async () => {
+    const a = appWithToken(null);
+    const res = await a.request("/api/workspace/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dir: registerDir, plan: "yes" }),
+    });
+    expect(res.status).toBe(400);
+    expect(fs.existsSync(catalogPath)).toBe(false);
+  });
+});

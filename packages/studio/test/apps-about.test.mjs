@@ -59,7 +59,7 @@ test("the card has a quiet About link only when the app ships a README; the open
   assert.match(h, /<a class="or-link ap-about" href="\/apps\?peek=app-about:writing" data-app-about="writing"[^>]*>About<\/a>/);
   assert.equal((h.match(/data-app-about=/g) ?? []).length, 1, "only the app that has one");
   assert.ok(!/data-app-about/.test(toHtml(placeTpl({ apps, href: (k) => `/apps/${k}` }))), "no link without a place to open it");
-  assert.deepEqual(place.peekKinds, ["app-about"]);
+  assert.deepEqual(place.peekKinds, ["app-about", "app-agent"], "About, and an agent's conversation beside the app");
   assert.equal(AWORDS.about, "About");
 });
 

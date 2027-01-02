@@ -86,6 +86,9 @@ test("a machine that can't be read is said, and home's list still shows; a Core 
   assert.equal(MACHINES_WORDS.down([], 1), "One of your machines couldn't be checked just now, so its questions for you may be missing. Check again in a moment.");
   assert.match(MACHINES_WORDS.down(["Research team"], 1), /^Research team and 1 other machine couldn't be checked just now, so their/);
   assert.match(MACHINES_WORDS.down(["A", "B"], 2), /^A, B and 2 other machines couldn't/);
+  // Named machines alone read as a list, never "A, B couldn't" (as the not-connected line names them).
+  assert.match(MACHINES_WORDS.down(["Barn Mac", "Office"]), /^Barn Mac and Office couldn't be checked just now, so their/);
+  assert.match(MACHINES_WORDS.down(["A", "B", "C"]), /^A, B and C couldn't/);
   const old = fake({ aggregate: false });
   const o = await call(old.d, cfgOf(), { p: "items" });
   assert.deepEqual(o.body.items.map((i) => i.id), [HOME]); assert.equal(o.body.partial, null);
@@ -400,7 +403,7 @@ test("another machine reads by its noted name on cards, the 'may be missing' lin
   const r = await call(d, cfg, { p: "items" });
   const it = r.body.items.find((i) => i.id === REMOTE);
   assert.equal(it.machine, "laptop"); assert.equal(it.machineName, "Maya's laptop");
-  assert.match(r.body.partial ?? "", /^One of your machines couldn't be checked/, "no name noted: counted, never the id");
+  assert.match(r.body.partial ?? "", /^Computer 1 couldn't be checked/, "no name noted: the list's default, never the id");
   const sent = await call(d, cfg, { method: "POST", p: "reply", body: { viewKey: "maya", id: REMOTE, machine: "laptop", text: "Which one?", operationId: OP(77), revision: it.revision } });
   assert.equal(sent.body.outcome, "sent", JSON.stringify(sent.body));
   const mine = (await call(d, cfg, { p: "sent" })).body.items.find((x) => x.id === REMOTE);
@@ -422,8 +425,9 @@ test("home's own ask: Withdraw answers with Core's revision, the asker is told, 
   await call(f.d, cfg, { p: "items" });
   const r = await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "withdrawn", reason: "Plan changed" } });
   assert.equal(r.code, 200, JSON.stringify(r.body));
-  const wd = f.posts.at(-1);
+  const wd = f.posts.filter((x) => x.verb !== "feedback").at(-1);
   assert.deepEqual([wd.verb, wd.hostId, wd.decision, wd.expectedRevision], ["answer", undefined, "Declined by maya: Plan changed", "r1"]);
+  assert.equal(f.posts.at(-1).signal, "declined", "Maya's own Decline of her own card teaches her notes");
   assert.deepEqual(r.body.tell, { told: true, name: "lead" });
   assert.equal(f.home.get(HOME).state, "done", "Core closed the ask");
   assert.equal((await call(f.d, cfg, { p: "items" })).body.counts.withdrawn, 1, "the sidebar still counts the person's closed decline");
@@ -484,4 +488,50 @@ test("a code forwarded from the other machine is never the words: answer_not_rec
   // A sentence from Core still passes through as it was said.
   assert.equal((await answer(failed("remote-error", 400, "Not yours to answer."), 64)).why, "Not yours to answer.");
   assert.equal(MACHINES_WORDS.notRecorded("Maya's laptop").startsWith("Maya's laptop didn't record your answer."), true);
+});
+
+test("Undo of a save names that save: once the card was brought back and saved again, or declined, it's refused as changed; Bring back still needs nothing", async () => {
+  const f = fake(), cfg = cfgOf();
+  const later = async () => (await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "later" } })).body;
+  const back = (extra = {}) => call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "current", ...extra } });
+  const first = await later();
+  assert.equal(first.ok, true, JSON.stringify(first)); assert.equal(typeof first.record?.at, "string", "the save says when it was made");
+  let r = await back({ ifSavedAt: first.record.at });
+  assert.equal(r.code, 200, "the save it names is the record: brought back " + JSON.stringify(r.body));
+  const second = await later(); await new Promise((ok) => setTimeout(ok, 5));
+  r = await back(); assert.equal(r.code, 200, "Bring back from Saved for later names no save");
+  const third = await later();
+  assert.notEqual(third.record.at, second.record.at);
+  r = await back({ ifSavedAt: second.record.at });
+  assert.equal(r.code, 409, "an Undo of an earlier save never undoes a newer one: " + JSON.stringify(r.body)); assert.equal(r.body.outcome, "changed");
+  assert.equal((await call(f.d, cfg, { p: "items?layer=later" })).body.items.some((i) => i.id === HOME), true, "the newer save stands");
+});
+
+test("an Undo checks the save it names in the store's own turn: a card saved again while the Undo read Core keeps its newer save", async () => {
+  const f = fake(), cfg = cfgOf();
+  const later = async () => (await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "later" } })).body;
+  const first = await later(); await new Promise((ok) => setTimeout(ok, 5));
+  // The Undo's read of the card waits until another tab has brought it back and saved it again.
+  let release = () => {}, waiting = () => {};
+  const held = new Promise((ok) => { release = ok; }), reached = new Promise((ok) => { waiting = ok; });
+  const slow = async (p) => { if (new URL(p, "http://d").pathname === `/api/queue/${encodeURIComponent(HOME)}`) { waiting(); await held; } return f.d(p); };
+  slow.post = f.d.post;
+  const undo = call(slow, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "current", ifSavedAt: first.record.at } });
+  await reached;
+  assert.equal((await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "current" } })).code, 200, "brought back elsewhere");
+  const again = await later(); assert.notEqual(again.record.at, first.record.at);
+  release();
+  const r = await undo;
+  assert.equal(r.code, 409, "the Undo names the first save, which is gone: " + JSON.stringify(r.body)); assert.equal(r.body.outcome, "changed");
+  assert.equal((await call(f.d, cfg, { p: "items?layer=later" })).body.items.some((i) => i.id === HOME), true, "the newer save stands");
+});
+
+test("an Undo whose save isn't named as a time is refused as malformed, never run without its check", async () => {
+  const f = fake(), cfg = cfgOf();
+  await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "later" } });
+  for (const bad of [null, 0, { at: "x" }, ["x"]]) {
+    const r = await call(f.d, cfg, { method: "POST", p: "layer", body: { viewKey: "maya", id: HOME, layer: "current", ifSavedAt: bad } });
+    assert.equal(r.code, 400, JSON.stringify(bad) + " " + JSON.stringify(r.body));
+  }
+  assert.equal((await call(f.d, cfg, { p: "items?layer=later" })).body.items.some((i) => i.id === HOME), true, "still saved for later");
 });

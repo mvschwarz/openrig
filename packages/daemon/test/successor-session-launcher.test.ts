@@ -11,7 +11,10 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxOptionDefaultsApplier } from "../src/domain/tmux-option-defaults.js";
 import type { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { claudePane, codexPane, type Pane } from "./fixtures/runtime-exit-pane.js";
+import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { windowsScopedLaunch } from "../src/adapters/windows-scoped-launch.js";
 import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
+import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 
 describe("SuccessorSessionLauncher", () => {
   let db: Database.Database;
@@ -638,6 +641,43 @@ describe("SuccessorSessionLauncher", () => {
     expect(discoveryRepo.listDiscovered()).toHaveLength(0);
   });
 
+  it("#5222: respawns the default shell as a login shell, as a fresh pane starts it, so it reads the same startup files", async () => {
+    const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+    expect(res.ok).toBe(true);
+    expect(respawnPane).toHaveBeenCalledTimes(1);
+    // The command stays the explicit default shell (KI-14); the option starts it with -l.
+    expect(respawnPane).toHaveBeenCalledWith("%7", "/bin/zsh", expect.objectContaining({ loginShell: true, processLimitsMode: "recovery" }));
+  });
+
+  it("#5222: a successor whose runner never reports ready fails with what its pane printed, not only the timeout", async () => {
+    // The real OMP adapter: it types the runner's launch into the pane, then waits for the runner's state for this launch.
+    // The pane's shell can't find `node`, so the runner never starts and never writes it.
+    const files: Record<string, string> = {};
+    const fsOps = {
+      readFile: (p: string) => { if (!(p in files)) throw new Error(`ENOENT: ${p}`); return files[p]!; },
+      writeFile: (p: string, c: string) => { files[p] = c; },
+      exists: (p: string) => p in files,
+      mkdirp: () => {},
+      listFiles: () => [],
+    };
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const capturePaneContent = vi.fn(async () => "$ /bin/sh '/tmp/launch'\nenv: 'node': No such file or directory\n$ \n");
+    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand,
+      getSessionEnv, setSessionEnv, unsetSessionEnv, sendShellCommand, capturePaneContent } as unknown as TmuxAdapter;
+    const omp = new OmpRuntimeAdapter({ tmux, fsOps, stateRoot: "/state/omp", runnerEntryPath: "/dist/pi-runner.js", sleep: async () => {} });
+    const subject = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { omp }, sleep: async () => {}, exitPollMs: 1, exitTimeoutMs: 5 });
+
+    const res = await subject.createSuccessor({ node: { id: "n", runtime: "omp", cwd: "/w" }, departingSessionName: "a@r" });
+
+    expect(sendShellCommand).toHaveBeenCalledTimes(1);
+    expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_launch_failed", replacementStarted: true });
+    expect((res as { message: string }).message).toBe("Successor harness launch failed: omp launch: timed out waiting for the runner to report ready. "
+      + `The pane's last lines: "$ /bin/sh '/tmp/launch'" / "env: 'node': No such file or directory" / "$".`);
+    // The pane read is the successor's own.
+    expect(capturePaneContent).toHaveBeenCalledWith("%7", 40, { joinWrappedLines: true });
+    expect(killSession).not.toHaveBeenCalled();
+  });
+
   it("readiness timeout → structured start_agent failure, preserved seat NOT killed, no candidate", async () => {
     checkReady.mockResolvedValue({ ready: false, reason: "harness not interactive" });
     const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
@@ -768,6 +808,26 @@ describe("SuccessorSessionLauncher", () => {
       expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_attention_required", message: "Successor did not become a ready agent: trust prompt" });
       expect(discoveryRepo.listDiscovered()).toHaveLength(0);
       expect(killSession).not.toHaveBeenCalled();
+    });
+
+    // #5222: the successor's pane is a login shell, which runs its profile before the launch line is typed. A profile that
+    // reads the terminal can take that line as its answer, and nothing the check reads before typing tells those apart, so
+    // an inline launch (no launch script left to say more) that never became ready names that, beside what the pane showed.
+    it("an inline launch that never became ready names a login profile reading the terminal as a possible cause", async () => {
+      const capturePaneContent = vi.fn(async () => "Continue? \nready$ \n");
+      const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand,
+        getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}), stagedLaunchUnread: vi.fn(() => false), capturePaneContent } as unknown as TmuxAdapter;
+      const launcher = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { codex: fakeAdapter("codex") }, readinessTimeoutMs: 30_000,
+        sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); } });
+      checkReady.mockImplementation(async () => ({ ready: false, reason: "the runner did not start" }));
+
+      const res = await launcher.createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+
+      expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_not_ready" });
+      const message = (res as { message: string }).message;
+      expect(message).toContain("The successor's shell is a login shell, which runs its profile before OpenRig types the launch line: "
+        + "a profile that reads the terminal (a prompt, or a read) can take that line as its input.");
+      expect(message).toContain(`The pane's last lines: "Continue?" / "ready$".`);
     });
 
     it("#4347: a successor whose launch script is still present says its run is unconfirmed, with the pane's last lines", async () => {
@@ -959,6 +1019,41 @@ describe("SuccessorSessionLauncher", () => {
       expect(discoveryRepo.listDiscovered()).toHaveLength(0);
     });
 
+    // #5222: the login shell runs its profile first, which can put an initializer in the foreground for a while. That is the selected shell
+    // still starting, so the check waits for it (bounded by the readiness timeout); a pane that never becomes a shell still refuses.
+    it("a login profile still running its initializer is waited for, then the successor starts", async () => {
+      let reads = 0;
+      getPaneCommand.mockImplementation(async () => (++reads <= 10 ? "nix-shell" : "zsh"));
+      const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-guard@rig" });
+      expect(res.ok).toBe(true);
+      expect(reads).toBeGreaterThan(10);
+      expect(launchHarness).toHaveBeenCalledTimes(1);
+    });
+
+    // The profile wait is bounded by elapsed time (the readiness timeout, 50 ms here), reads included: a pane whose every read is slow and
+    // never shows the shell is refused within that budget, not after a count of polls each paying its own read.
+    it("the profile wait ends at the readiness timeout even when each pane read is slow", async () => {
+      getPaneCommand.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve("nix-shell"), 20)));
+      const started = Date.now();
+      const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-guard@rig" });
+      const elapsed = Date.now() - started;
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      expect(elapsed).toBeLessThan(400);
+      expect(launchHarness).not.toHaveBeenCalled();
+    });
+
+    // The budget bounds the first reads too: with 40 ms reads and a 50 ms budget, a shell that only shows on the second read (about 80 ms in)
+    // comes after the budget, so it isn't taken as the blank shell; the refusal comes within the budget's reach.
+    it("the first pane reads are bounded by the profile budget too, and a shell seen after it isn't accepted", async () => {
+      let reads = 0;
+      getPaneCommand.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(++reads === 1 ? "nix-shell" : "zsh"), 40)));
+      const started = Date.now();
+      const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-guard@rig" });
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      expect(Date.now() - started).toBeLessThan(200);
+      expect(launchHarness).not.toHaveBeenCalled();
+    });
+
     it("r2 B1 regression: a configured NON-listed default shell (tcsh) is a VALID blank — never a false successor_pane_not_blank after the retiree is gone", async () => {
       // r2's behavioral proof (tmux 3.6a): default-shell /bin/tcsh → pane_current_command "tcsh".
       // The verifier must accept the basename of the shell the launcher ITSELF selected — a
@@ -1011,10 +1106,185 @@ describe("SuccessorSessionLauncher", () => {
     });
   });
 
+  describe("native Windows: a fresh pane's blank shell is read from its processes", () => {
+    // psmux names a pane's command without ".exe" ("pwsh"), a pane started with a private environment first shows
+    // its PowerShell loader ("powershell"), and default-shell is the full path to pwsh.exe: the names never match.
+    const shellPath = String.raw`C:\Program Files\PowerShell\7\pwsh.exe`;
+    const at = (second: number) => `2026-12-21T10:00:0${second}.000Z`;
+    const row = (pid: number, ppid: number, exe: string, second: number, args = ""): NativeProcessRow => ({ platform: "win32", pid, ppid,
+      command: `"${exe}"${args}`, executablePath: exe, executableName: exe.split("\\").pop()!, startedAt: at(second) });
+    const pwsh = row(500, 4, shellPath, 1);
+    // The pane's root when psmux starts it with a private environment: OpenRig's own loader, as psmux.ts makes it.
+    // The quoted path keeps it from depending on whether that file exists on the machine running the test.
+    vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
+    const launch = windowsScopedLaunch(`"${shellPath}"`, "", {}, String.raw`C:\Users\a\AppData\Local\Temp\openrig-tmux-send-12-0123abcd-0123-4567-89ab-0123456789ab.txt`,
+      true, `OPENRIG_LAUNCH_RECOVERY_${"a".repeat(32)}`);
+    vi.unstubAllEnvs();
+    const loader = row(400, 4, launch.argv[0]!, 0, " " + launch.argv.slice(1).join(" "));
+    const loadedShell = row(500, 400, shellPath, 1);
+    let tables: NativeProcessRow[][];
+    let consoleProcesses: ReturnType<typeof vi.fn>;
+    let getPanePid: ReturnType<typeof vi.fn>;
+    let sleep: ReturnType<typeof vi.fn>;
+
+    beforeEach(() => {
+      getDefaultShell.mockResolvedValue(shellPath);
+      getPaneCommand.mockResolvedValue("powershell");
+      tables = [[pwsh]];
+      consoleProcesses = vi.fn(async () => [500]);
+      getPanePid = vi.fn(async () => 500);
+      sleep = vi.fn(async () => {});
+    });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    function windowsLauncher(): SuccessorSessionLauncher {
+      const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead,
+        getDefaultShell, getPaneCommand, getSessionEnv, setSessionEnv, unsetSessionEnv, getPanePid, isNativeWindows: true } as unknown as TmuxAdapter;
+      let read = 0;
+      return new SuccessorSessionLauncher(tmux, discoveryRepo, {
+        newId: () => "01ABCDEFG",
+        runtimeAdapters: { codex: fakeAdapter("codex"), "claude-code": fakeAdapter("claude-code") },
+        readinessTimeoutMs: 50, sleep, exitPollMs: 1, exitTimeoutMs: 5,
+        listProcesses: async () => tables[Math.min(read++, tables.length - 1)]!,
+        consoleProcesses,
+      });
+    }
+
+    const stage = () => windowsLauncher().stageSuccessor({ node: { id: "n", runtime: "claude-code", cwd: String.raw`C:\w` },
+      canonicalSession: "operator-agent@kernel", stagingSession: "openrig-switch-1", occupantGeneration: "gen-1",
+      onPaneCreated: () => {}, staged: { prepare: async () => [] } });
+
+    it("an idle pwsh is blank, so a runtime switch's successor starts", async () => {
+      // The pane reads as the loader's name, so only the process read can say it's blank.
+      const res = await stage();
+      expect(res.ok).toBe(true);
+      expect(launchHarness).toHaveBeenCalledTimes(1);
+      expect(getPanePid).toHaveBeenCalledWith("%7");
+      expect(consoleProcesses).toHaveBeenCalledWith(500);
+    });
+
+    it("OpenRig's loader with its idle pwsh under it is blank", async () => {
+      tables = [[loader, loadedShell]];
+      getPanePid.mockResolvedValue(400);
+      consoleProcesses.mockResolvedValue([400, 500]);
+      const res = await stage();
+      expect(res.ok).toBe(true);
+      expect(launchHarness).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits, between reads, while the loader is still starting the shell", async () => {
+      tables = [[loader], [loader], [loader, loadedShell]];
+      getPanePid.mockResolvedValue(400);
+      consoleProcesses.mockResolvedValue([400, 500]);
+      const res = await stage();
+      expect(res.ok).toBe(true);
+      expect(sleep).toHaveBeenCalledWith(500);
+      expect(launchHarness).toHaveBeenCalledTimes(1);
+    });
+
+    it("a process under the shell isn't blank, even outside its console: refused, and nothing is started there", async () => {
+      tables = [[pwsh, row(600, 500, String.raw`C:\tools\node.exe`, 2, " x.js")]];
+      const res = await stage();
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      expect((res as { message: string }).message).toContain("running powershell, not a blank shell");
+      expect(launchHarness).not.toHaveBeenCalled();
+    });
+
+    it("another program sharing the pane's console isn't blank either", async () => {
+      consoleProcesses.mockResolvedValue([500, 700]);
+      const res = await stage();
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      expect(launchHarness).not.toHaveBeenCalled();
+    });
+
+    describe("default-shell powershell, as psmux's own documentation sets it", () => {
+      const windowsPowerShellPath = String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`;
+      vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
+      const ownLaunch = windowsScopedLaunch("powershell", "", {}, String.raw`C:\Users\a\AppData\Local\Temp\openrig-tmux-send-13-0123abcd-0123-4567-89ab-0123456789ab.txt`,
+        true, `OPENRIG_LAUNCH_RECOVERY_${"b".repeat(32)}`);
+      vi.unstubAllEnvs();
+      const ownLoader = row(400, 4, ownLaunch.argv[0]!, 0, " " + ownLaunch.argv.slice(1).join(" "));
+      // The loader starts the shell by the name default-shell gives, and Windows resolves it on PATH.
+      const started = (pid: number, name: string) => ({ ...row(pid, 400, windowsPowerShellPath, 1), command: `"${name}"` });
+
+      beforeEach(() => {
+        getDefaultShell.mockResolvedValue("powershell");
+        getPanePid.mockResolvedValue(400);
+        consoleProcesses.mockResolvedValue([400, 500]);
+      });
+
+      it("a pane named powershell may be the loader itself: the successor waits for the shell the loader starts", async () => {
+        tables = [[ownLoader], [ownLoader], [ownLoader, started(500, "powershell")]];
+        const res = await stage();
+        expect(res.ok).toBe(true);
+        expect(sleep).toHaveBeenCalledWith(500);
+        expect(launchHarness).toHaveBeenCalledTimes(1);
+      });
+
+      it("a child the loader started under another program's name isn't its shell: refused", async () => {
+        tables = [[ownLoader, started(500, "pwsh")]];
+        const res = await stage();
+        expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+        expect(launchHarness).not.toHaveBeenCalled();
+      });
+
+      it("an in-place handover's respawned pane passes by its name, as before: its shell runs under -Command, which no process read accepts", async () => {
+        // The respawn names the shell as its command, so the loader runs `powershell -Command powershell` (windows-scoped-launch.ts).
+        tables = [[ownLoader, { ...started(500, "powershell"), command: `"powershell" -Command powershell` }, { ...started(600, "powershell"), ppid: 500 }]];
+        const res = await windowsLauncher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: String.raw`C:\w` },
+          departingSessionName: "queue-worker@kernel" });
+        expect(res.ok).toBe(true);
+        expect(respawnPane.mock.calls[0]![1]).toBe("powershell");
+        expect(launchHarness).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it("a pane whose name matches a bare default-shell is still accepted by name, on either read, as before", async () => {
+      getDefaultShell.mockResolvedValue("pwsh");
+      getPaneCommand.mockResolvedValueOnce(null).mockResolvedValue("pwsh");
+      tables = [[]];
+      const res = await stage();
+      expect(res.ok).toBe(true);
+      expect(getPanePid).not.toHaveBeenCalled();
+    });
+
+    it("after the two name reads, only the processes decide: a later shell name doesn't pass a pane with a process under it", async () => {
+      getDefaultShell.mockResolvedValue("pwsh");
+      getPaneCommand.mockResolvedValueOnce("powershell").mockResolvedValueOnce("powershell").mockResolvedValue("pwsh");
+      tables = [[pwsh, row(600, 500, String.raw`C:\tools\node.exe`, 2, " x.js")]];
+      const res = await stage();
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      expect(launchHarness).not.toHaveBeenCalled();
+    });
+
+    it("starts no try after ten seconds, even when reads are slow and a sleep runs long", async () => {
+      tables = [[]];
+      let now = 1_000_000;
+      const starts: number[] = [];
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      sleep.mockImplementation(async (ms: number) => { now += ms + 200; });
+      const cost = [4_000, 4_700];
+      getPanePid.mockImplementation(async () => { starts.push(now); now += cost.shift() ?? 4_000; return 500; });
+      const res = await stage();
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      // Counted from the first try: the second ends at 9.4 s, and its 700 ms sleep ends past ten seconds.
+      expect(starts.map(start => start - starts[0]!)).toEqual([0, 4_700]);
+    });
+  });
+
   // After an account-home switch, a Claude seat whose plan said "no flag (Claude chooses)" came back with
   // --permission-mode acceptEdits. The switch (and a handover) pass the seat's own-mode default to the launcher; the
   // successor's launch binding has to carry it, or the adapter applies the floor's acceptEdits.
   describe("a Claude seat's own-mode default", () => {
+    it("carries denied MCP names into a successor launch", async () => {
+      const names = ["claude.ai Gmail", "github"];
+      const created = await launcher().createSuccessor({
+        node: { id: "node-1", runtime: "claude-code", cwd: "/w", claudeDeniedMcpServers: names },
+        departingSessionName: "dev-impl@rig",
+      });
+      expect(created.ok).toBe(true);
+      expect(launchHarness.mock.calls[0]?.[0]).toMatchObject({ claudeDeniedMcpServers: names });
+    });
     it("carries it on the binding for createSuccessor and stageSuccessor, so the successor launches with no permission flag", async () => {
       const created = await launcher().createSuccessor({
         node: { id: "node-1", runtime: "claude-code", cwd: "/w", launchPosture: "floor", teamPermissionDefault: true, claudeNativeDefault: true },

@@ -189,9 +189,12 @@ export function deriveViewMembers(
     const tmuxSession = row.tmuxSession ?? row.canonicalSessionName;
     const agent = row.logicalId ?? seat;
     const label = opts.labelSuffix ? `${agent} · ${opts.labelSuffix}` : agent;
+    // A logical id is `<pod>.<member>`: its pod groups it when a provider keeps pods together.
+    const pod = row.logicalId && row.logicalId.includes(".") ? row.logicalId.slice(0, row.logicalId.indexOf(".")) : null;
     members.push({
       seat,
       label,
+      ...(pod ? { pod } : {}),
       ...(row.runtime ? { runtime: row.runtime } : {}),
       tmuxSession,
       host: opts.host ?? null,

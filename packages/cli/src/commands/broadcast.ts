@@ -9,7 +9,7 @@ import { emitCrossHostError, emitRemoteHttpFailure } from "../cross-host-cli-hel
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
 import { resolveContextRef, walkSizedWarning } from "../context-resolve.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
-import { heldSuffix, refuseEmptyMessage } from "./send.js";
+import { anyHeld, heldSuffix, refuseEmptyMessage } from "./send.js";
 import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
 
 /**
@@ -44,7 +44,7 @@ export function broadcastCommand(depsOverride?: BroadcastDeps): Command {
     .option("--text-file <path>", TEXT_FILE_HELP)
     .option("--rig <name>", "Broadcast to all sessions in a rig")
     .option("--pod <name>", "Broadcast to matching pod names across all rigs unless --rig is set")
-    .option("--force", "Send even if targets appear mid-task")
+    .option("--force", "Back-compat no-op: a mid-task/busy pane already sends-with-advisory by default; --force never bypasses the interactive-prompt/permission guard")
     .option("--host <id>", "Broadcast on a remote host declared in ~/.openrig/hosts.yaml (http hosts only — CLI-direct to the remote daemon's fan-out)")
     .option("--context <ref>", "Broadcast a context pack by its path-like ref (e.g. packs/fleet-update). Resolved content is fanned out; an oversized ref is flagged 'walk-sized'.")
     .option("--timeout <seconds>", `How long to wait for the per-recipient results (default: ${BROADCAST_LOCAL_TIMEOUT_MS / 1000} s locally, ${BROADCAST_REMOTE_TIMEOUT_MS / 1000} s with --host)`)
@@ -68,6 +68,13 @@ topology and its per-target results print verbatim — a partial fan-out exits
 non-zero exactly as a local one does. The positional is message text (never
 parsed as a target), so broadcast takes --host or the persisted host
 selection, not the agent@rig@host sugar.
+
+A held recipient ("retained, not delivered"; rig seat held-messages lists it)
+makes the broadcast exit 1, as a failed one does. The summary counts it as
+held, not delivered ("1/3 delivered, 1 held"), and the other recipients'
+sends stand. A nonzero exit is not blanket permission to resend: a lost
+response may have delivered, and a retained draft-only attempt may still have
+recovery pending. Inspect the recorded outcome before deciding what to do.
 
 The daemon answers once it has tried every recipient. If this command stops
 waiting first, the daemon keeps going through the recipients (an older daemon
@@ -175,8 +182,8 @@ broadcast can duplicate the message.`)
 
       if (opts.json) {
         console.log(JSON.stringify(res.data));
-        const results = ((res.data as Record<string, unknown>)["results"] as Array<{ ok: boolean }> | undefined) ?? [];
-        if (res.status >= 400 || (res.data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok)) process.exitCode = 1;
+        const results = ((res.data as Record<string, unknown>)["results"] as Array<{ ok: boolean; outcome?: string }> | undefined) ?? [];
+        if (res.status >= 400 || (res.data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok) || anyHeld(results)) process.exitCode = 1;
         return;
       }
 
@@ -252,8 +259,8 @@ async function runCrossHostBroadcast(
       result,
       ...(hint ? { hint } : {}),
     }));
-    const results = ((result.data as Record<string, unknown> | undefined)?.["results"] as Array<{ ok: boolean }> | undefined) ?? [];
-    if (!result.ok || ((result.data as Record<string, unknown> | undefined)?.["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok)) process.exitCode = 1;
+    const results = ((result.data as Record<string, unknown> | undefined)?.["results"] as Array<{ ok: boolean; outcome?: string }> | undefined) ?? [];
+    if (!result.ok || ((result.data as Record<string, unknown> | undefined)?.["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok) || anyHeld(results)) process.exitCode = 1;
     return;
   }
 
@@ -308,7 +315,7 @@ function renderLocalBroadcastTimeout(err: Error, seatSender: string | undefined,
  *  local route does, so per-target honesty prints identically. A partial
  *  fan-out sets a non-zero exit either way. */
 function renderBroadcastResults(data: Record<string, unknown>): void {
-  const results = (data["results"] as Array<{ sessionName: string; ok: boolean; error?: string; inputPhase?: string; sent?: boolean; outcome?: string; runnerReceipt?: { requestId: string; stage: string; reconciliation?: string; erasedAt?: string; result?: { submissionUnknown?: boolean } }; managedCompaction?: { notice?: unknown }; usageLimit?: { notice?: unknown }; inputRequest?: { notice?: unknown } }>) ?? [];
+  const results = (data["results"] as Array<{ sessionName: string; ok: boolean; error?: string; warning?: string; inputPhase?: string; sent?: boolean; outcome?: string; runnerReceipt?: { requestId: string; stage: string; reconciliation?: string; erasedAt?: string; result?: { submissionUnknown?: boolean } }; managedCompaction?: { notice?: unknown }; usageLimit?: { notice?: unknown }; inputRequest?: { notice?: unknown } }>) ?? [];
   for (const r of results) {
     if (r.runnerReceipt) {
       const receipt = r.runnerReceipt;
@@ -325,6 +332,8 @@ function renderBroadcastResults(data: Record<string, unknown>): void {
       // A target that resolved to no sessions has no name to report.
       console.log(`${r.sessionName ? `${r.sessionName}: ` : ""}FAILED — ${r.error ?? "unknown error"}`);
     }
+    // The recipient's own advisory (a busy pane sent to with an advisory, say), under its line, as rig send prints one.
+    if (r.warning) console.log(`${r.sessionName}: Advisory: ${r.warning}`);
     if (typeof r.managedCompaction?.notice === "string") console.log(`Notice: ${r.managedCompaction.notice}`);
     if (typeof r.usageLimit?.notice === "string") console.log(`Notice: ${r.usageLimit.notice}`);
     if (typeof r.inputRequest?.notice === "string") console.log(`Notice: ${r.inputRequest.notice}`);
@@ -337,7 +346,8 @@ function renderBroadcastResults(data: Record<string, unknown>): void {
     console.log(`Advisory: ${advisory}`);
   }
 
-  if ((data["failed"] as number) > 0 || (data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok)) {
+  // A held recipient wasn't delivered either: it exits 1 too, counted as held, not as failed.
+  if ((data["failed"] as number) > 0 || (data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok) || anyHeld(results)) {
     process.exitCode = 1;
   }
 }

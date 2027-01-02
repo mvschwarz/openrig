@@ -14,7 +14,7 @@ rig host add --id laptop --queue-delivery pull
 
 Use `--host-id <hostId>` on `rig host add` or `rig host edit laptop` to set the receiving daemon's own host id in this entry. Use `rig host edit laptop --host-id ""` to clear it. `GET /api/hosts` returns address-less receivers in `pullReceivers`. The TUI labels them as pull receivers without probing them.
 
-An existing `ssh` or `http` entry for the laptop can take `queue_delivery: pull` instead (`rig host edit laptop --queue-delivery pull`). Its address stays for the other verbs; queue creates for it are staged instead of pushed. Only `rig queue create` is staged. A handoff to a pull-delivered host is refused before anything is written, never pushed to its address. Verbs that name an existing row with `--host` (`show`, `update`, `block`) still use the entry's address, as before. `rig queue claim` has no `--host`: the destination claims on the host that holds the row. In `hosts.yaml`:
+An existing `ssh` or `http` entry for the laptop can take `queue_delivery: pull` instead (`rig host edit laptop --queue-delivery pull`). Its address stays for the other verbs; queue creates for it are staged instead of pushed. Only `rig queue create` is staged. A handoff to a pull-delivered host is refused before anything is written, never pushed to its address. Verbs that name an existing row with `--host` (`show`, `update`, `block`, `transitions`) still use an `http` entry's address, as before; they refuse an `ssh` entry (`host_not_http`), and an address-less pull receiver is not a `--host` target for them (`unknown_host`). `rig queue claim` has no `--host`: the destination claims on the host that holds the row. In `hosts.yaml`:
 
 ```yaml
 hosts:
@@ -47,7 +47,7 @@ The answer is `202` with `staged: true` and `state: awaiting-pull`, and the CLI 
 On the laptop:
 
 ```sh
-rig queue pull            # every ssh entry with queue_pull: true
+rig queue pull            # every ssh or http entry with queue_pull: true
 rig queue pull --host team-a --json
 ```
 
@@ -110,7 +110,7 @@ The CLI reports a create whose answer was lost as there only on positive proof f
 - A daemon from before the read-back route has no such route. Its plain-text 404 is the only answer read as that, and the CLI then reads the row by its id only to name a matching row for a person to check: the outcome stays unknown. A daemon that has the route but is from before this version (0.7.30, for one) ignores `side`: under its own ID it answers with the single item it holds for that sender (the row under the ID or a moved item's receipt), or `sender_item_ambiguous` (409, leaving the outcome unknown) when both a row under the ID and a moved item exist. Every answer from this version to a read that names a side says which side it applied (`sideApplied`, or `null` when the sender isn't the receiving host's own ID, so no side applies). The CLI confirms a create, or reports one that arrived and is gone, only from an answer that names this create's side or `null`; any other answer, including every answer from a daemon from before this version, leaves the outcome unknown, with the same-ID retry. Telling a seat's create from a relay's in the read-back needs the receiving daemon on this version.
 - A by-id write from another host names its sender (`?sender=`), or says it has none (`?senderUnknown=1`, sent when this host's daemon reports no host id or its host id can't be read, or the CLI marks its origin unknown or names no seat). A named sender's write goes to its own item: the row under the id when that is its own, or the item it was moved to, and then the answer is that row and says which id was used (`qitem_id_reassigned`). Its own item recorded there but gone is not found (404, naming it); the row under the id is someone else's and isn't written. Two items of that sender under the id are refused (`sender_item_ambiguous`), naming both. Any other write goes to the row under the id, as before. A write to the row under the id names the other items that arrived under that id (`other_items_under_id`), so the agent can see a possible mix-up; nothing is refused because of another sender's items. `transitions --host` names the sender the same way, so it reads the item `update --host` would write. A person acts on one of the items by its id on that host, with that host's own CLI.
 
-`rig queue pull` exits 1 when any entry or item needs attention: an entry that failed, an item not accepted or not acknowledged (a local accept with no answer is reported as unknown), or a possible duplicate. A configuration finding or a home-check finding alone doesn't change the exit status.
+`rig queue pull` exits 1 when any entry or item needs attention: an entry that failed, an item not accepted or not acknowledged (a local accept with no answer is reported as unknown), or a possible duplicate. A configuration finding or a home-check finding alone doesn't change the exit status. Neither does a cursor note: the saved point couldn't be read or written, the sender didn't know it or it belonged to another sender, or the pull stopped at the page limit. A completed entry reports the note in its `cursorNote`. A failed entry keeps the note in its `error`, and the failure still exits 1.
 
 ## The received row
 

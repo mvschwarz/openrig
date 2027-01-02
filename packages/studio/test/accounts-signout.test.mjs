@@ -14,7 +14,7 @@ test("Sign out sits on the agents' account of both cards, asks first, and calls 
   assert.equal((page.match(/\$\{can \? signOutAsk\("(claude|codex)", active \?\? OTHER_ROW\) : nothing\}/g) || []).length, 2, "each with its confirm, for the owner only");
   assert.match(page, /st\.signingOut\[p\] = x\.accountId; paint\(\);/, "the first click only asks");
   assert.match(page, /act\(p, "\/api\/signin\/signout", \{ provider: p, accountId: x\.accountId \}/, "the confirm sends exactly {provider, accountId}");
-  assert.match(page, /linkBtn\(W\.cancel, \(\) => \{ delete st\.signingOut\[p\]; paint\(\); \}/, "Cancel changes nothing");
+  assert.match(page, /btn\(W\.cancel, \(\) => \{ delete st\.signingOut\[p\]; paint\(\); \}/, "Cancel changes nothing");
 });
 
 test("the words by provider, and no advice that doesn't work", () => {
@@ -51,7 +51,7 @@ test("signed out with saved copies still here: said plainly, each with Sign out 
   assert.match(page, /`Sign out of \$\{who\}\? Its saved sign-in is removed from this machine\.`/, "as written");
   assert.match(rows, /signOutBtn\(p, x\)/);
   assert.match(rows, /ours \? btn\(W\.use,/, "Use only after this page's own Sign out; a login ended elsewhere gets Sign out only");
-  assert.match(rows, /\$\{ours \? nothing : html`<p class="or-hint acct-say bad" role="status">\$\{W\.loginGone/, "the 'ended elsewhere' line only when no sign-out was recorded here");
+  assert.match(rows, /\$\{ours \|\| placing \? nothing : html`<p class="or-hint acct-say bad" role="status">\$\{W\.loginGone/, "the 'ended elsewhere' line only when no sign-out was recorded here, and never while a placement waits");
   assert.match(page, /x\.active \? W\.signOutAsk\[p\]\(who, ends\) : ends \? W\.signOutAskSavedEnds\[p\]\(who\) : W\.signOutAskSaved\(who\)/, "the saved-copy confirm doesn't claim the agents stop");
 });
 

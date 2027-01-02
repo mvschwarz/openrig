@@ -1,3 +1,4 @@
+import { pendingSeatRenameError, SeatRenamePendingError } from "./seat-rename-paths.js";
 import { contextSampleOwnership } from "./context-sample-ownership.js";
 import { z } from "zod";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
@@ -16,7 +17,7 @@ import type { DiscoveryRepository } from "./discovery-repository.js";
 import type { EventBus } from "./event-bus.js";
 import { ActivityGrantStore } from "./activity-grants.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { shellQuote, shellWord } from "../adapters/shell-quote.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
 import { SeatStatusService, type SeatStatus, type SeatStatusResult } from "./seat-status-service.js";
 import { declaredCapabilities } from "./connection-contract.js";
@@ -45,12 +46,12 @@ import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
 import { findOtherSessionOwner } from "./session-owner.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
-import { seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./claude-core-plugin-env.js";
-import { deferredCoreSkillCopyNoteForNode, retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./seat-skill-storage.js";
+import { claudeSideloadEnabled, claudeSideloadOffNotes, persistedActivityHooksSelected, seatCodexCorePluginDir, seatCorePluginDir, seatCorePluginSelection, seatPluginEnv } from "./claude-core-plugin-env.js";
+import { deferredCoreSkillCopyNoteForNode, retireSeatCoreSkillCopiesForNode, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { inspectStartupStagedText, startupNoInputLine, startupOwnCollapsedPaste, STARTUP_UNCONFIRMED_REASON } from "./startup-submission-evidence.js";
 import { abandonOpenHandoverAttempt, closeHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
-import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyAgentExitedToShell, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
@@ -138,7 +139,7 @@ class RecoveryAttemptSuperseded extends Error {}
 /** #2861 item 2: finalization refusals after the successor is ready that can change (an owner or a session going away, a
  *  transient tmux probe or commit failure), so the attempt is recorded for `--recover`; the others would refuse it again.
  *  Not successor_tmux_absent: the seat's session is gone, so there is no successor left to adopt. */
-const RECOVERABLE_FINALIZE_CODES = new Set(["discovered_not_active", "successor_already_managed", "address_conflict",
+const RECOVERABLE_FINALIZE_CODES = new Set(["rename_committed_moves_pending", "discovered_not_active", "successor_already_managed", "address_conflict",
   "tmux_probe_failed", "handover_commit_failed"]);
 
 /** A bounded labeled-from-record recap of the predecessor's last exchanges + the record path,
@@ -242,6 +243,8 @@ const occupantGeneration = z.uuid();
 
 export type SeatHandoverResult =
   | OccupantCheckFailure
+  | { ok: false; code: "rename_committed_moves_pending"; message: string; guidance?: string; warnings?: string[] }
+  | { ok: false; code: "host_hold"; message: string; retryable: true; guidance?: string }
   | { ok: true; plan: SeatHandoverPlan }
   | { ok: true; result: SeatHandoverMutationResult }
   | { ok: false; code: "missing_reason" | "invalid_source" | "successor_creation_not_implemented" | "source_not_supported" | "resume_token_unavailable" | "fork_source_not_found"; message: string; guidance: string }
@@ -276,7 +279,8 @@ type ClaudeRestorePacketObservation =
 type RestorePacketDelivery =
   | { ok: true; confirmation: "confirmed" }
   | { ok: true; confirmation: "unconfirmed" | "accepted"; reason: string }
-  | { ok: false; message: string; kind?: "staged" };
+  /** `not_sent`: nothing was typed, so a failed handover records its packet as not sent, not as unconfirmed. */
+  | { ok: false; message: string; kind?: "staged" | "not_sent" };
 
 interface NodeRow {
   id: string;
@@ -316,6 +320,9 @@ interface BindingOwnerRow {
 }
 
 interface SeatHandoverServiceDeps {
+  /** The machine's hold (host-hold.ts, through NodeLauncher.hostHoldRefusal): a handover that starts a successor is
+   *  refused before anything is captured or replaced. Absent: nothing holds. */
+  hostHoldRefusal?: (rigName: string) => { ok: false; code: "host_hold"; message: string; retryable: true } | null;
   db: Database.Database;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
@@ -422,6 +429,7 @@ export class SeatHandoverService {
   private captureDeps: ResumeTokenCaptureDeps;
   private occupantInvalidator: OccupantInvalidator | null;
   private predecessorRecapResolver: PredecessorRecapResolver | null;
+  private hostHoldRefusal: (rigName: string) => { ok: false; code: "host_hold"; message: string; retryable: true } | null;
   private authoredRecapResolver: SeatHandoverServiceDeps["authoredRecapResolver"] | null;
   private activityOracle: SeatHandoverServiceDeps["activityOracle"] | null;
   private rebuildPrimingResolver: SeatHandoverServiceDeps["rebuildPrimingResolver"] | null;
@@ -452,6 +460,7 @@ export class SeatHandoverService {
     this.occupantInvalidator = deps.occupantInvalidator ?? null;
     this.activityOracle = deps.activityOracle ?? null;
     this.predecessorRecapResolver = deps.predecessorRecapResolver ?? null;
+    this.hostHoldRefusal = deps.hostHoldRefusal ?? (() => null);
     this.authoredRecapResolver = deps.authoredRecapResolver ?? null;
     this.rebuildPrimingResolver = deps.rebuildPrimingResolver ?? null;
     this.retireRebuildHistory = deps.retireRebuildHistory;
@@ -629,6 +638,8 @@ export class SeatHandoverService {
     if (guard && !guard.ownsLifecycle(node.id)) {
       return guard.lifecycle([node.id], () => this.handover(input));
     }
+    const pending = pendingSeatRenameError(this.db, node.id);
+    if (pending) return { ok: false, code: pending.code, message: pending.message };
     const latestSession = this.lookupLatestSession(node.id);
     if (!latestSession) {
       return {
@@ -647,8 +658,9 @@ export class SeatHandoverService {
         guidance: "Use an unclaimed discovered successor session." };
       try { this.sessionRegistry.assertAddressAvailable(node.id, latestSession.session_name); }
       catch (error) {
+        if (error instanceof SeatRenamePendingError) return { ok: false, code: error.code, message: error.message };
         if (!(error instanceof SessionAddressConflict)) throw error;
-        return { ok: false, code: "address_conflict", message: error.message, guidance: "Choose another member name; no successor was started." };
+        return { ok: false, code: error.code, message: error.message, guidance: "Choose another member name; no successor was started." };
       }
     }
 
@@ -691,6 +703,12 @@ export class SeatHandoverService {
     // untouched until the commit inside finalizeWithDiscovered (the SOLE, LAST rebind), but the retiree
     // PROCESS is force-replaced at the in-place respawn (it exits in place; its provider session file is
     // the durable wake target). (fork/rebuild were rejected above; discovered was finalized above.)
+
+    // The machine's hold: every source left here starts a successor (fresh and rebuild in the seat's pane, fork in a staging
+    // session beside the running one). Refused before anything is captured or replaced, as a fresh launch is; the seat keeps
+    // the agent it has. A discovered successor (finalized above) already runs, so it isn't held.
+    const held = this.hostHoldRefusal(statusResult.status.rig_name);
+    if (held) return { ...held, message: `Nothing was handed over: ${held.message}` };
 
     // Resolve identity while the departing registration and telemetry still belong to the predecessor.
     const rebuildPredecessor = parsed.source.mode === "rebuild"
@@ -778,12 +796,14 @@ export class SeatHandoverService {
       } else permissionContinuity = { state: "unverified", detail: `${observed.reason} Existing launch behaviour was used; permissions were not verified or carried.` };
     }
     const occupantGeneration = this.sessionRegistry.reserveOccupantGeneration();
-    const corePluginDir = seatCorePluginDir(node, this.db, undefined, this.pluginsDir);
+    // #3245: launch.claude_sideload, read once for this handover's successor.
+    const sideload = claudeSideloadEnabled();
+    const corePluginDir = seatCorePluginDir(node, this.db, sideload, undefined, this.pluginsDir);
     // OPR.0.7.0.13 — the successor is the same seat, so it gets the same skill storage.
     const seatSkillDir = seatSkillPluginDirForNode(this.db, node.id);
     // OPR.0.7.0.9: the seat's own launch additions reach the successor as they do any launch; a missing or refused
     // copy is named on the result.
-    const seatAdditions = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.db, node.id) : { missing: [] as string[], refused: [] as string[] };
+    const seatAdditions = node.runtime === "claude-code" ? seatLaunchAdditionsForLaunch(this.db, node.id, sideload) : { missing: [] as string[], refused: [] as string[] };
     const additionPluginDirs = seatAdditions.additions?.pluginDirs ?? [];
     // #875, #2456: a successor's launch carries no guidance of its own, whatever the runtime, so the seat's missing blocks
     // go back first, as an exact resume puts them back: a Codex seat whose launch sent them as developer instructions,
@@ -797,13 +817,20 @@ export class SeatHandoverService {
     const guidanceNote = keptGuidanceSeatLine(guidancePutBack.notes);
     // #2456: a fresh or rebuild successor is a new conversation no start delivered to, so its first turn points to the seat's
     // send_text startup files, role first. A fork carries its parent's conversation; a discovered successor was prepared.
-    const startupFiles = parsed.source.mode === "fresh" || parsed.source.mode === "rebuild" ? this.startupTextFiles(node.id) : [];
+    const startupFiles = parsed.source.mode === "fresh" || parsed.source.mode === "rebuild"
+      ? [...this.startupTextFiles(node.id), ...this.claudeSkillCatalogFile(node, sideload)] : [];
     const startedWithoutRequired = [...guidancePutBack.startedWithoutRequired,
       ...startupFiles.filter((file) => file.required && !file.present).map((file) => file.absolutePath)];
     const launchAdditionNotes = [
       ...seatAdditions.missing.map((file) => `seat_launch_addition_missing: ${file} is not in this seat's storage; the successor launched without it`),
       ...seatAdditions.refused.map((reason) => `seat_launch_addition_refused: ${reason}; the successor launched without it`),
       ...guidancePutBack.notes.map((note) => `guidance_put_back: ${note}`),
+      // #3245: what a Claude seat asked for that its successor doesn't get with launch.claude_sideload off.
+      ...claudeSideloadOffNotes({ runtime: node.runtime, sideload,
+        coreSelected: seatCorePluginSelection(node, this.db, undefined, this.pluginsDir) !== undefined,
+        seatEnv: this.rigRepo.getEffectiveSeatEnv(node.id),
+        // A successor projects nothing: it keeps the settings.local.json the seat was last launched with.
+        activityHooksSelected: persistedActivityHooksSelected(this.db, node.id) }),
     ];
     const codexCorePluginDir = seatCodexCorePluginDir(node, this.db, undefined, this.pluginsDir);
     // #2426: in-place replacement drops OpenRig's earlier copies once the predecessor has exited and before respawn.
@@ -849,7 +876,7 @@ export class SeatHandoverService {
       // spec (else the running topology drifts from the founder-designed one at every handover).
       // A4-profile: likewise carry the codex config profile (adapter emits -p) — the restore path
       // already threads it; handover must too, or a profile-pinned codex seat reverts at handover.
-      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, ...(permissionOverride.claudeNativeDefault ? { claudeNativeDefault: true } : {}), automaticPermissionFallback: permissionOverride.automaticPermissionFallback, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, permissionPolicy: node.permission_policy ?? undefined, logicalId: statusResult.status.logical_id, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
+      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, claudeSideload: sideload, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeDeniedMcpServers: permissionOverride.claudeDeniedMcpServers, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, ...(permissionOverride.claudeNativeDefault ? { claudeNativeDefault: true } : {}), automaticPermissionFallback: permissionOverride.automaticPermissionFallback, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, permissionPolicy: node.permission_policy ?? undefined, logicalId: statusResult.status.logical_id, seatEnv: seatPluginEnv(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs], node.runtime, sideload), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
       departingSessionName: latestSession.session_name,
       occupantGeneration,
       // OPR.0.5.5.5: a fork-sourced successor launches as a NATIVE FORK of the
@@ -906,7 +933,7 @@ export class SeatHandoverService {
         // The conversation start a committed handover records before its commit, recorded for the successor that may run.
         if (recorded && failedToken) recordPrompt(failedToken.token);
         // With the attempt recorded, the guidance gains the --recover line in front.
-        const unadoptedNote = `${firstInput ? "The restore packet was passed at launch, but submission and consumption are unconfirmed. " : ""}The handover was not committed: the seat's registry binding is unchanged and OpenRig has not registered the successor as the seat's occupant. The previous occupant was already ended, and a successor was launched in pane "${pane}" of ${session}; it may still be starting there or already working. Look at the pane before acting: rig capture ${quoted}. Another handover, or rig seat launch ${quoted} --fresh --stop --reason "<why>", ends that successor if it goes ahead. Shell-looking output alone does not confirm that the successor has stopped; check the launch and process state before another handover.`;
+        const unadoptedNote = `${firstInput ? "The restore packet was passed at launch, but submission and consumption are unconfirmed. " : ""}The handover was not committed: the seat's registry binding is unchanged and OpenRig has not registered the successor as the seat's occupant. The previous agent has stopped, and a successor was launched in pane "${pane}" of ${session}; it may still be starting there or already working. Look at the pane before acting: rig capture ${quoted}. If its start failed and the pane is back at its shell, start the seat with rig launch ${shellWord(statusResult.status.rig_name)} ${shellWord(statusResult.status.logical_id)}. Another handover, or rig seat launch ${quoted} --fresh --stop --reason "<why>", ends that successor if it goes ahead. Shell-looking output alone does not confirm that the successor has stopped; check the launch and process state before another handover.`;
         return {
           ok: false,
           code: "successor_create_failed",
@@ -956,7 +983,7 @@ export class SeatHandoverService {
         const failedToken = this.successorLaunchToken(forkSource, launch.resumeToken, launch.resumeType, latestSession.id);
         const recorded = this.recordUnadoptedSuccessor({ node, latestSession, occupantGeneration, predecessorGeneration,
           sourceRaw: parsed.source.raw, reason, operator, pane: launch.tmuxPane, launchToken: failedToken,
-          contextDelivery: "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
+          contextDelivery: delivered.kind === "not_sent" ? "not_sent" : "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
           launchedExecutable: launch.launchedExecutable ?? null, failedStep: "deliver-restore-packet", failureCode: "context_delivery_failed" });
         if (recorded && failedToken) recordPrompt(failedToken.token);
@@ -1042,9 +1069,13 @@ export class SeatHandoverService {
         await this.successorLauncher.cleanup(launch.tmuxSession, launch.discoveredId, launch.activityGrantId);
         const recorded = this.recordUnadoptedSuccessor({ node, latestSession, occupantGeneration, predecessorGeneration,
           sourceRaw: parsed.source.raw, reason, operator, pane: launch.tmuxPane, launchToken,
-          contextDelivery: "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
+          contextDelivery: delivered.kind === "not_sent" ? "not_sent" : "unconfirmed", departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
           launchAdditionNotes, startedWithoutRequired, appliedLaunch: launch.appliedLaunch ?? null,
           launchedExecutable: launch.launchedExecutable ?? null, sourceOutcome, failedStep: "deliver-rebuild-priming", failureCode: "context_delivery_failed" });
+        // A packet known not to have been typed can't still be processed; only an unconfirmed one can.
+        const packetLine = delivered.kind === "not_sent"
+          ? "No priming packet was typed into the successor."
+          : "The successor may still process the priming packet.";
         return {
           ok: false,
           code: "context_delivery_failed",
@@ -1052,8 +1083,8 @@ export class SeatHandoverService {
           ...(launch.processLimits ? { processLimits: launch.processLimits } : {}),
           ...(raisedWarnings.length ? { warnings: raisedWarnings } : {}),
           guidance: recorded
-            ? `${this.recoverLine(shellQuote(latestSession.session_name))} The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; ${NO_RETRY}`
-            : "The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; retry only after tmux delivery is healthy.",
+            ? `${this.recoverLine(shellQuote(latestSession.session_name))} The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. ${packetLine} Inspect the successor's screen and resolve its state before another attempt; ${NO_RETRY}`
+            : `The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. ${packetLine} Inspect the successor's screen and resolve its state before another attempt; retry only after tmux delivery is healthy.`,
         };
       }
       if (delivered.confirmation === "unconfirmed") {
@@ -1832,6 +1863,24 @@ export class SeatHandoverService {
     return `If the successor is running there, adopt it and keep its conversation, typing nothing into the pane: rig seat handover ${quotedSeat} --recover --reason "<why>".`;
   }
 
+  /** #3245: a Claude seat with launch.claude_sideload off loads no seat plugin, so a fresh or rebuild successor's first turn
+   *  also points to the seat's skill catalog, as a start sends it; none when the seat keeps no skills. */
+  private claudeSkillCatalogFile(node: { id: string; runtime: string | null }, sideload: boolean): SeatStartupTextFile[] {
+    if (node.runtime !== "claude-code" || sideload) return [];
+    const paths = seatSkillPathsForNode(this.db, node.id);
+    if (!paths) return [];
+    try {
+      const coreDir = seatCorePluginSelection(node, this.db, undefined, this.pluginsDir);
+      const extraSkillsRoots = coreDir ? [nodePath.join(coreDir, "skills")] : [];
+      // The router the successor reads as a file lists the same skills, as a start writes it (an edited one is kept).
+      try { writeSeatSkillRouter(paths, { claudeWithoutPlugin: true, extraSkillsRoots }); } catch { /* the catalog still goes */ }
+      const catalog = writeSeatSkillCatalog(paths, { claudeWithoutPlugin: true, extraSkillsRoots, coreNotLoaded: !!coreDir });
+      // A linked catalog isn't read through its link, so it isn't sent.
+      return catalog.reason !== "linked" && (catalog.count > 0 || catalog.reason === "edited")
+        ? [{ absolutePath: catalog.path, required: false, present: true, role: false }] : [];
+    } catch { return []; }
+  }
+
   /** #2456: the seat's send_text startup files a fresh start delivers, role first; none when the saved context can't be read. */
   private startupTextFiles(nodeId: string): SeatStartupTextFile[] {
     try { return seatStartupTextFiles(readNodeStartupSnapshot(this.db, nodeId), existsSync, (file) => readFileSync(file, "utf-8")); }
@@ -1980,8 +2029,9 @@ export class SeatHandoverService {
 
     try { this.sessionRegistry.assertAddressAvailable(input.node.id, discovered.tmuxSession); }
     catch (error) {
+      if (error instanceof SeatRenamePendingError) return fail({ ok: false, code: error.code, message: error.message });
       if (!(error instanceof SessionAddressConflict)) throw error;
-      return fail({ ok: false, code: "address_conflict", message: error.message, guidance: "Choose another member name; this discovered session was not bound." });
+      return fail({ ok: false, code: error.code, message: error.message, guidance: "Choose another member name; this discovered session was not bound." });
     }
 
     let tmuxPresent: boolean;
@@ -2084,7 +2134,7 @@ export class SeatHandoverService {
     // #4551: a launcher that names its conversation at its first prompt may have written its record after the launch wait.
     // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
     if ("result" in committed && input.launchedHarness) {
-      try { this.sessionRegistry.fillLateLaunchRecord(committed.result.newSessionId, input.launchedHarness.app); } catch { /* the periodic refresh reads it later */ }
+      try { await this.sessionRegistry.fillLateLaunchRecord(committed.result.newSessionId, input.launchedHarness.app); } catch { /* the periodic refresh reads it later */ }
     }
     // The newest default restore describes the committed successor, as a runtime switch's commit does: an older automatic
     // snapshot would resume the predecessor's conversation. Best-effort: the handover has committed.
@@ -2295,6 +2345,10 @@ export class SeatHandoverService {
   /** All handover input uses the runtime's receipt when available, including the post-commit notice. */
   private async sendInteractiveText(successorSession: string, packet: string, runtime: string | null): Promise<RestorePacketDelivery> {
     let received: ReturnType<NonNullable<RuntimeAdapter["prepareInput"]>> | undefined;
+    // A successor agent that has exited to its shell would get this text as shell commands. When that's seen, nothing is typed.
+    if (runtime !== "terminal" && await verifyAgentExitedToShell({ target: successorSession, tmux: this.tmuxAdapter, listProcesses: this.listProcesses })) {
+      return { ok: false, kind: "not_sent", message: `The ${runtime ?? "seat's"} agent in ${successorSession} has exited to its shell, so nothing was typed (the shell would run it as commands).` };
+    }
     if (runtime === "omp-tui") {
       try {
         const adapter = this.runtimeAdapters["omp-tui"];
@@ -2715,6 +2769,7 @@ export class SeatHandoverService {
       }
       committed = outcome;
     } catch (err) {
+      if (err instanceof SeatRenamePendingError) return { ok: false, code: err.code, message: err.message };
       if (err instanceof RecoveryAttemptSuperseded && input.recovered) {
         closeHandoverAttempt(this.db, input.recovered.attempt.id, "abandoned", "another occupant took the seat during the recovery");
         return { ok: false, code: "handover_attempt_superseded",

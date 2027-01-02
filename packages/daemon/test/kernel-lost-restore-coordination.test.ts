@@ -120,7 +120,9 @@ describe("rig up kernel --existing just after the automatic restore finished", (
       const response = await h.up();
       const body = await response.json();
       expect(JSON.stringify(body)).not.toContain("no second restore");
-      expect(response.status).toBe(409);
+      // Its own restore of the rig as it is now: the other occupant's live session is left as it is and named.
+      expect(response.status, JSON.stringify(body)).toBe(200);
+      expect(body.leftInPlace).toEqual([expect.objectContaining({ nodeId: h.node.id, sessionName: name })]);
       expect(h.tmux.createSession).toHaveBeenCalledTimes(1);
     } finally { h.close(); }
   });
@@ -186,8 +188,10 @@ describe("a join counts only the automatic attempt's own sessions", () => {
       const other = h.sessionRegistry.registerSession(h.node.id, name);
       expect(newest(h).id).toBe(other.id);
       const answer = await h.upWhileHeld();
-      expect(answer.status, JSON.stringify(answer.body)).toBeGreaterThanOrEqual(400);
+      // Not joined: the request answers for the rig as it is, with the seat's live session left as it is and named.
       expect(JSON.stringify(answer.body)).not.toContain("no second restore");
+      expect(answer.body.leftInPlace ?? [], JSON.stringify(answer.body)).toContainEqual(expect.objectContaining({ nodeId: h.node.id }));
+      expect(h.tmux.createSession).toHaveBeenCalledTimes(1);
     } finally { h.close(); }
   });
 

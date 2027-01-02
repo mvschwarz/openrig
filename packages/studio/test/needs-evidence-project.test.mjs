@@ -50,3 +50,19 @@ test('with ?path=, a base only when that file is in the project; otherwise the r
   assert.equal((await call(x, 'northwind', undefined, '../team-rig/missions/m/PROOF.md')).ok, false, 'leaving the project: no base');
   assert.equal((await call(x, 'northwind', undefined, 'missions/none.md')).ok, false, 'missing in the project: no base');
 });
+
+test('with ?path=, valid ..-prefixed files and folders inside the project resolve while outside escapes stay rejected', async () => {
+  const { x, proj } = world();
+  fs.writeFileSync(path.join(proj, '..notes.md'), '# Dotdot note\n');
+  fs.mkdirSync(path.join(proj, '..docs'), { recursive: true });
+  fs.writeFileSync(path.join(proj, '..docs', 'proposal.md'), '# Dotdot folder proposal\n');
+  fs.writeFileSync(path.join(x, '..outside.md'), '# Outside project\n');
+  fs.mkdirSync(path.join(x, 'northwind-other'), { recursive: true });
+  fs.writeFileSync(path.join(x, 'northwind-other', 'secret.md'), '# Sibling project\n');
+
+  assert.deepEqual(await call(x, 'northwind', undefined, '..notes.md'), { ok: true, file: { root: 'work', path: 'northwind/project.yaml' } });
+  assert.deepEqual(await call(x, 'northwind', undefined, '..docs/proposal.md'), { ok: true, file: { root: 'work', path: 'northwind/project.yaml' } });
+  assert.deepEqual(resolveFileReference({ work: x }, '..notes.md', { root: 'work', path: 'northwind/project.yaml' }), { root: 'work', path: 'northwind/..notes.md' });
+  assert.equal((await call(x, 'northwind', undefined, '../..outside.md')).ok, false, 'parent ..outside file stays rejected');
+  assert.equal((await call(x, 'northwind', undefined, '../northwind-other/secret.md')).ok, false, 'sibling prefix project stays rejected');
+});

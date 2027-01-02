@@ -51,11 +51,19 @@ test("Core's answer: a refusal says nothing was sent; a timeout or 5xx is never 
 test("host.mjs lets a queue create through only in exactly the Ask row's shape", async () => {
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   const def = src.slice(src.indexOf("const ASK_FIELDS"), src.indexOf("const daemonPost"));
-  const studioAsk = new Function(`${def}; return studioAsk;`)();
+  const identity = src.slice(src.indexOf("export const isPrincipal"), src.indexOf("const DOOR_WORDS")).replaceAll("export const ", "const ");
+  const studioAsk = new Function(`${identity}\n${def}; return studioAsk;`)();
   const row = askRow({ hostId: "box2", seat: "lead@team", actor: "maya@external", text: "Is it green?\nDetails" });
   assert.equal(row.summary, "Is it green?");
   assert.equal(studioAsk("/api/queue/create", row), true);
   assert.equal(studioAsk("/api/queue/create", askRow({ hostId: "box2", seat: "lead@team", actor: "maya@external", text: "Hi", actedBy: "visitor@example.com" })), true, "the one acted-by tag naming who typed it");
+  // Someone a door admits with no person and no email: the Ask goes, named exactly so; any other acted-by with a space is still refused.
+  const longEmail = `${"p".repeat(64)}@${Array(3).fill("a".repeat(60)).join(".")}.test`;
+  assert.equal(studioAsk("/api/queue/create", askRow({ hostId: "box2", seat: "lead@team", actor: "human@host", text: "Hi", actedBy: longEmail })), true, "an admitted long email uses the same metadata shape");
+  const nobody = askRow({ hostId: "box2", seat: "lead@team", actor: "human@host", text: "Hi", actedBy: "Someone signed in to this Studio" });
+  assert.deepEqual(nobody.tags, [ASK_TAG, "acted-by:Someone signed in to this Studio"]);
+  assert.equal(studioAsk("/api/queue/create", nobody), true, "the door's no-person name goes through the gate");
+  assert.equal(studioAsk("/api/queue/create", { ...nobody, tags: [ASK_TAG, "acted-by:Someone signed in to this Studio too"] }), false);
   for (const [name, b] of [
     ["another tag", { ...row, tags: ["decision-notice"] }], ["two tags", { ...row, tags: [ASK_TAG, "x"] }], ["three tags", { ...row, tags: [ASK_TAG, "acted-by:a@b", "acted-by:c@d"] }],
     ["an acted-by with a space", { ...row, tags: [ASK_TAG, "acted-by:a b"] }], ["no nudge", { ...row, nudge: false }],
@@ -65,7 +73,7 @@ test("host.mjs lets a queue create through only in exactly the Ask row's shape",
   ]) assert.equal(studioAsk("/api/queue/create", b), false, name);
   assert.equal(studioAsk("/api/queue/update", row), false);
   // The guard refuses everything else (studioTalk, the paired machines' one other narrow shape, sits beside it).
-  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
+  assert.match(src, /!decisionNotice\(p, body\) && !studioAsk\(p, body\) && !wakeAsk\(p, body\) && !studioCorrection\(p, body\) && !talk && !linkStart\(p, body\) && !linkAttempt\(p, body\) && !decide && !linkForget\(p, body\) && !linkFeed\(p, body\) && !linkAccept\(p, body\) && !networkRequest\(p, body\) && !relayedAnswer\(p, body\)\) return \{ status: 403/);   // + the link's two writes and Forget's; + a library's correction row (library-correction.test.mjs)
 });
 
 // An Ask's answer stayed in the agent's terminal and the request stayed pending (it tried a reply row a one-way
@@ -74,7 +82,9 @@ test("an Ask row says where the answer goes, and the words plus that line fit Co
   const row = askRow({ hostId: "box2", seat: "lead@team", actor: "maya@external", text: "What time zone is this machine in?" });
   assert.equal(row.body, `What time zone is this machine in?\n\n${ANSWER_ON_ROW}`);
   assert.equal(row.summary, "What time zone is this machine in?", "the summary is still the person's first line");
-  assert.match(ANSWER_ON_ROW, /rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution "<your answer>"/);
+  assert.match(ANSWER_ON_ROW, /write it to a file \(not through a shell\), then run rig queue update <this request's id> --state done --closure-reason no-follow-on --resolution-file <that file>\./);
+  assert.doesNotMatch(ANSWER_ON_ROW, /--resolution "/, "the answer never goes in double quotes, where backticks or $( ) would run");
+  assert.match(ANSWER_ON_ROW, /If that rig has no --resolution-file, put the answer in single quotes after --resolution, writing each ' in it as '\\''\./, "an older rig still has a safe form");
   assert.match(ANSWER_ON_ROW, /No reply row is needed\./);
   assert.equal(MAX_ASK, 4000 - askBody("").length);
   assert.equal(askRow({ hostId: "b", seat: "l@t", actor: "m@external", text: "x".repeat(MAX_ASK) }).body.length, 4000, "the longest Ask the server takes is exactly Core's limit");
@@ -102,4 +112,20 @@ test("someone admitted with no person of their own asks too: as the viewed perso
   // A verified person sends as themselves, with nothing extra.
   await run({ entityId: "maya", actorEntityId: "sam" }); assert.deepEqual([sent.at(-1).sourceSession, sent.at(-1).tags], ["sam@external", [ASK_TAG]]);
   assert.equal("who" in AWORDS, false);
+});
+
+// A sleeping agent's queue request (the Conversation's "Send as a queue request"): one row to this computer's own seat, in exactly its shape.
+test("host.mjs lets a sleeping agent's queue request through only in its own shape: qitem-wake id, studio-ask and at most one valid acted-by, no hostId", () => {
+  const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  const def = src.slice(src.indexOf("const WAKE_ASK_FIELDS"), src.indexOf("const studioAsk"));
+  const identity = src.slice(src.indexOf("export const isPrincipal"), src.indexOf("const DOOR_WORDS")).replaceAll("export const ", "const ");
+  const wakeAsk = new Function(`const ASK_TAG = "studio-ask";\n${identity}\n${def}; return wakeAsk;`)();
+  const ok = { body: "Are you there?", destinationSession: "lead@team", nudge: true, qitemId: "qitem-wake-0123456789abcdef01234567", sourceSession: "maya@external", summary: "Are you there?", tags: ["studio-ask"] };
+  assert.equal(wakeAsk("/api/queue/create", ok), true);
+  // Who acted, beside the terminal's person, for someone admitted with no person of their own (CodeRabbit on #5747), as a held conversion.
+  assert.equal(wakeAsk("/api/queue/create", { ...ok, sourceSession: "human@host", tags: ["studio-ask", "acted-by:guest@example.test"] }), true);
+  for (const bad of [{ ...ok, hostId: "box2" }, { ...ok, qitemId: "qitem-held-0123456789abcdef" }, { ...ok, tags: ["studio-ask", "acted-by:two words"] },
+    { ...ok, tags: ["studio-ask", "acted-by:a@b.test", "extra"] }, { ...ok, tags: ["other"] }, { ...ok, nudge: false }, { ...ok, body: "" }])
+    assert.equal(wakeAsk("/api/queue/create", bad), false, JSON.stringify(bad).slice(0, 80));
+  assert.equal(wakeAsk("/api/queue/update", ok), false);
 });

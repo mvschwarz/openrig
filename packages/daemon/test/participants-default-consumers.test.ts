@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -42,6 +42,16 @@ describe("the default person, for escalations and Mission Control's my-queue", (
   };
   const myQueueDefault = () =>
     new MissionControlReadLayer({ queueRepo: repo, viewProjector: {}, fleetCliCapability: {} } as never).getDefaultOperatorSession();
+
+  it("an escalation that can't go out over a Slack config that isn't valid JSON names the file", async () => {
+    person(home, "mike");
+    const file = join(home, "slack-connector.json");
+    writeFileSync(file, "{ broken");
+    const engine = makeOperatorDeliveryEngine({ home, queueRepo: repo, dispatch: () => { throw new Error("nothing to dispatch"); } });
+    const row = await repo.create({ sourceSession: "sender@fixture", destinationSession: "worker@fixture", body: "stuck work", summary: "stuck", nudge: false });
+    expect(await engine.dispatchEscalation(row as never, "blocked")).toMatchObject({ dispatched: false,
+      decision: expect.stringContaining(`unavailable:human-delivery:Slack config file at ${file} is malformed: `) });
+  });
 
   it("one person: the escalation and my-queue go to them, with nothing chosen", async () => {
     person(home, "mike");

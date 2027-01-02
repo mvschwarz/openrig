@@ -18,7 +18,7 @@ import { WorkingLivenessGate, isWorkingLivenessBeat, workingLivenessSeconds, typ
 import type { EventBus } from "../domain/event-bus.js";
 import type { StreamStore } from "../domain/stream-store.js";
 import { verifyStartupProof } from "../domain/startup-proof.js";
-import { ActivityGrantStore, grantGeneration, type ActivityGrant } from "../domain/activity-grants.js";
+import { ActivityGrantStore, grantGeneration, type ActivityGrant, type ActivityGrantScope } from "../domain/activity-grants.js";
 import { RunnerPermissions, parseRunnerPermissionRequest, stagedSuccessorGeneration, type RunnerPermissionSeat } from "../domain/runner-permissions.js";
 import { RUNNER_PERMISSION_POLICY_ENV } from "../domain/runner-permission-policy.js";
 import { daemonStopping } from "../daemon-shutdown.js";
@@ -31,7 +31,7 @@ import { nodeExecutorConfirmedStopped } from "../domain/node-inventory.js";
 import { runtimeRungInventory } from "../domain/activity-taxonomy.js";
 import { validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
-import { claudeHookFromLaunchedProcess, codexHookFromResumedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { claudeHookFromLaunchedProcess, codexHookFromResumedProcess, hookOutsidePane, listNativeProcesses, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { hookPidOf, launchFenceVerdict, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
 import type { ClaudeLaunchFence } from "../domain/session-registry.js";
 import { transportSenderSession } from "./require-sender-identity.js";
@@ -82,7 +82,7 @@ export function evidenceFromHookActivity(input: {
       ...(hookAgentId !== undefined ? { hookAgentId } : {}),
     }, needsInput: { count: 1, reason: "permission_prompt" } };
   }
-  // A runner's exit report clears what its last turn said: the seat is no longer at a prompt or mid-turn.
+  // An exit report clears what the last turn said: the seat is no longer at a prompt or mid-turn.
   if (input.activity.rawEvent === "Stop" && isRunnerExit(input.activity.rawSubtype, input.runtime, input.activity.communityRunner === true)) {
     return { ...base, activity: "unknown", needsInput: { count: 0, reason: null } };
   }
@@ -363,6 +363,14 @@ function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: Acti
   return null;
 }
 
+/** Tries the bearer token first, falling through to the header token only when the bearer token names
+ *  no grant at all (matching the prior `??` precedence): a scope-refused bearer token is not retried
+ *  against the header. */
+function authenticateBearerOrHeader(grants: ActivityGrantStore, bearerToken: string | null, headerToken: string | null,
+  accept: readonly ActivityGrantScope[]): ReturnType<ActivityGrantStore["authenticate"]> {
+  return grants.authenticate(bearerToken, accept) ?? grants.authenticate(headerToken, accept);
+}
+
 /** The shared front of the Pi usage routes: configuration, the local hook token, a JSON object body, and the
  *  managed Pi seat it names. Returns the response to send on any failure. */
 async function piUsageRequest(c: Context, what: string, needs: (db: SessionRegistry["db"]) => boolean):
@@ -377,7 +385,11 @@ async function piUsageRequest(c: Context, what: string, needs: (db: SessionRegis
   const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice("Bearer ".length).trim() : null;
   const headerToken = c.req.header("x-openrig-activity-token") ?? null;
   const grantStore = new ActivityGrantStore(sessionRegistry.db);
-  const grant = grantStore.authenticate(bearerToken) ?? grantStore.authenticate(headerToken);
+  const result = authenticateBearerOrHeader(grantStore, bearerToken, headerToken, ["runner"]);
+  if (result && "scopeRefused" in result) {
+    return { error: c.json({ ok: false, code: "grant_scope_insufficient", error: `${what} require a runner credential.` }, 403) };
+  }
+  const grant = result && "grant" in result ? result.grant : null;
   if (!constantTimeEqual(bearerToken ?? "", expectedToken) && !constantTimeEqual(headerToken ?? "", expectedToken) && !grant?.runId) {
     return { error: c.json({ ok: false, code: "activity_hook_unauthorized", error: `${what} require the configured local hook token.` }, 401) };
   }
@@ -465,23 +477,33 @@ activityRoutes.post("/pi-usage-charges", async (c) => {
 /** Who is posting, before anything the request claims is read. The install-wide token speaks for every seat (`grant`
  *  null); a seat activity grant speaks only for its own seat and launch generation, which bindToGrant checks once the
  *  body has arrived. Without `expectedToken` (the guest router), only a grant is accepted. */
-export function activityPrincipal(c: Context, store: AgentActivityStore, expectedToken: string | undefined, permissionRoute = false): { grant: ActivityGrant | null } | { refused: Response } {
+export function activityPrincipal(c: Context, store: AgentActivityStore, expectedToken: string | undefined,
+  opts: { permissionRoute?: boolean; acceptContextReport?: boolean } = {}): { grant: ActivityGrant | null } | { refused: Response } {
   const authHeader = c.req.header("authorization");
   const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice("Bearer ".length).trim() : null;
   const headerToken = c.req.header("x-openrig-activity-token") ?? null;
   if (expectedToken && (constantTimeEqual(bearerToken ?? "", expectedToken) || constantTimeEqual(headerToken ?? "", expectedToken))) return { grant: null };
   const grants = new ActivityGrantStore(store.db);
-  const grant = grants.authenticate(bearerToken) ?? grants.authenticate(headerToken);
-  if (!grant) {
+  const accept: ActivityGrantScope[] = opts.acceptContextReport ? ["runner", "context_report"] : ["runner"];
+  const result = authenticateBearerOrHeader(grants, bearerToken, headerToken, accept);
+  if (!result) {
     return { refused: c.json({
       ok: false,
       code: "activity_hook_unauthorized",
       error: "Agent activity hook ingestion requires the configured local hook token.",
     }, 401) };
   }
-  // The permission routes ask a revoked grant's generation first (grantStandingRefusal): a new launch's grant revokes
-  // the last one, so a replaced occupant's grant must read stale, not revoked.
-  if (grant.revokedAt && !permissionRoute) {
+  if ("scopeRefused" in result) {
+    // The permission routes ask a revoked grant's generation first (grantStandingRefusal): a new launch's
+    // grant revokes the last one, so a replaced occupant's grant must read stale, not revoked. A scope
+    // refusal must not move ahead of that ordering on a non-permission route.
+    if (result.scopeRefused.revokedAt && !opts.permissionRoute) {
+      return { refused: c.json({ ok: false, code: "activity_grant_revoked", error: "This activity grant was revoked; nothing was recorded." }, 401) };
+    }
+    return { refused: c.json({ ok: false, code: "grant_scope_insufficient", error: "This credential can only file context observations." }, 403) };
+  }
+  const grant = result.grant;
+  if (grant.revokedAt && !opts.permissionRoute) {
     return { refused: c.json({ ok: false, code: "activity_grant_revoked", error: "This activity grant was revoked; nothing was recorded." }, 401) };
   }
   return { grant };
@@ -501,7 +523,7 @@ async function postHook(c: Context, installTokenAccepted: boolean): Promise<Resp
     }, 503);
   }
 
-  const principal = activityPrincipal(c, store, expectedToken);
+  const principal = activityPrincipal(c, store, expectedToken, { acceptContextReport: true });
   if ("refused" in principal) return principal.refused;
   const grant = principal.grant;
 
@@ -523,6 +545,17 @@ async function postHook(c: Context, installTokenAccepted: boolean): Promise<Resp
     const bound = bindToGrant(c, store, grant, body);
     if ("refused" in bound) return bound.refused;
     body = bound.body;
+  }
+
+  if (grant?.scope === "context_report") {
+    const allowed = new Set(["runId", "sequence", "occurredAt", "observations", "runtime", "nodeId", "generation", "sessionName"]);
+    const observations = body.observations;
+    if (Object.keys(body).some(key => !allowed.has(key))
+      || !observations || typeof observations !== "object" || Array.isArray(observations)
+      || Object.keys(observations).some(key => key !== "context")) {
+      return c.json({ ok: false, code: "grant_scope_insufficient",
+        error: "This credential can only file a context observation." }, 403);
+    }
   }
 
   if (Object.hasOwn(body, "observations")) {
@@ -776,6 +809,10 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       && body.resumeLaunchFirst === true ? sessionRegistry.armedResumeLaunch(resolved.sessionId) : null;
     const hookPid = hookPidOf(body);
     const tmux = c.get("tmuxAdapter" as never) as { getPanePid(target: string): Promise<number | null> } | undefined;
+    // One read of the process table per report, shared by every check below that needs it.
+    const lister = (c.get("listProcesses" as never) as NativeProcessLister | undefined) ?? listNativeProcesses;
+    let processTable: ReturnType<NativeProcessLister> | null = null;
+    const listProcesses: NativeProcessLister = () => (processTable ??= lister());
     // After that first hook: a hook that moves the conversation (`/clear`, an in-process `/resume`) may come from the
     // process the launch recorded, whose argv still names the launch's token. Read only when the conversation changes.
     const later = !armed && runtime === "claude-code" && currentGeneration && validation.ok
@@ -787,9 +824,26 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
       const target = binding?.tmuxPane ?? binding?.tmuxSession;
       if (target) {
-        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken, hookPid,
-          listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
+        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken, hookPid, listProcesses });
       }
+    }
+    // A Claude report that would move an established resume target is read against the seat's terminal: one whose own
+    // process runs outside the seat's pane (another Claude that carries the seat's settings, such as one started elsewhere
+    // from an environment that inherited them) doesn't move it. Only a positive read decides: an unreadable process table,
+    // a seat with no pane, or native Windows (whose console processes don't follow the pane) keep today's write.
+    let outsideSeat = false;
+    if (runtime === "claude-code" && hookPid && tmux && validation.ok
+      && !(tmux as { isNativeWindows?: boolean }).isNativeWindows
+      && sessionRegistry.hasResumeTarget(resolved.sessionId)
+      && !sessionRegistry.resumeTokenMatches(resolved.sessionId, validation.resumeType, validation.token)) {
+      try {
+        const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
+        const target = binding?.tmuxPane ?? binding?.tmuxSession;
+        const panePid = target ? await tmux.getPanePid(target) : null;
+        if (panePid) {
+          outsideSeat = hookOutsidePane(await listProcesses(), hookPid, panePid) === true;
+        }
+      } catch { /* unreadable: today's write */ }
     }
     // #3484: a Codex hook of the current occupant that reports a different conversation than the stored one is read against
     // the process table, which the daemon reads itself. A rotation is recorded only when its own process is the one the
@@ -889,6 +943,13 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
         return c.json({
           ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "identity_superseded",
           detail: "A newer report of this seat's Claude conversation was recorded while this one waited, so this older one was not.",
+        });
+      }
+      // A report from outside the seat's terminal doesn't move its resume target: hook_outside_seat.
+      if (outsideSeat) {
+        return c.json({
+          ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "hook_outside_seat",
+          detail: "This report came from a Claude running outside the seat's terminal, so the seat keeps its resume target.",
         });
       }
       const persistHook = (type: string, token: string): boolean => {
@@ -1276,7 +1337,7 @@ function permissionContext(c: Context, installTokenAccepted: boolean): Permissio
   if (!store || !queueRepo || !eventBus || (installTokenAccepted && !expectedToken)) {
     return { refused: c.json({ ok: false, code: "permission_requests_unconfigured", error: "This daemon doesn't take runner permission requests." }, 503) };
   }
-  const principal = activityPrincipal(c, store, expectedToken, true);
+  const principal = activityPrincipal(c, store, expectedToken, { permissionRoute: true });
   if ("refused" in principal) return principal;
   const registry = (c.get("sessionRegistry" as never) as SessionRegistry | undefined) ?? new SessionRegistry(store.db);
   const rigRepo = (c.get("rigRepo" as never) as RigRepository | undefined) ?? new RigRepository(store.db);
@@ -1356,7 +1417,8 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
   // Claimed tags remain deny-only withdrawal hints, never positive native-turn authority.
   const correlation = correlationUnverified ? { correlation: "unverified", warning: "Native turn correlation is unavailable; this ask is uncorrelated." } : {};
   const result = await ctx.permissions.submit(seat, parsed.request);
-  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message,
+  const diagnostic = result.policyReadFailed ? { policyReadFailed: true } : {};
+  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message, ...diagnostic,
     ...("refusalSource" in result ? { refusalSource: result.refusalSource } : {}) }, PERMISSION_REFUSAL_STATUS[result.code] ?? 409);
   // No one to ask: permitted at once with the agent's own allow. Nothing waits on a person, so nothing reads needs input.
   if ("state" in result) return c.json({ ...result, ...correlation });
@@ -1372,7 +1434,7 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
       sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation, hookEvent: "Notification",
       subtype: "permission_prompt", turnId: parsed.request.turnId, occurredAt: stringOrNull(body.occurredAt) ?? new Date().toISOString() });
   }
-  return c.json({ ok: true, askId: result.askId, created: result.created, ...correlation });
+  return c.json({ ok: true, askId: result.askId, created: result.created, ...correlation, ...diagnostic });
 }
 
 /** Read the one answer for this seat's own request, waiting up to 25 seconds for it to change. A grant reads only its

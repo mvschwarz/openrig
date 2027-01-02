@@ -1,12 +1,12 @@
-// No sign-in door in this release. The managed Studio is the local owner's: its composition never carries door settings, and a
-// sign-in the person set up (studio.environment_file, or a studio.json naming server hooks) keeps Studio off with the reason and
-// what to change, rather than running without it. The Apps version a start launched is read from that start's Apps.
+// Without an environment file the managed Studio is the local owner's: its composition carries no door settings, and a studio.json
+// naming server hooks the environment file didn't name keeps Studio off with the reason and what to change, rather than running
+// without it (studio-environment.test.ts has the door itself). The Apps version a start launched is read from that start's Apps.
 import { describe, expect, it } from "vitest";
 import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { localStudioComposition, localStudioInitialConfig, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
-import { environmentFileRefusal, launchedApps, serverHooksRefusal, studioAddress, studioReadyEntry, StudioSignInNotIncluded } from "../src/domain/studio-startup.js";
+import { launchedApps, serverHooksRefusal, studioAddress, studioReadyEntry, StudioStaysOff } from "../src/domain/studio-startup.js";
 
 const options = (): LocalStudioCompositionOptions => ({
   uiEntry: "/payload/ui/server/host.mjs", uiConfigFile: "/studio/ui.json", uiPort: 9440, sdkPort: 9450,
@@ -34,25 +34,15 @@ describe("the composition", () => {
   });
 });
 
-describe("a sign-in the person set up keeps Studio off, with the reason and what to change", () => {
-  it("a configured studio.environment_file", () => {
-    expect(environmentFileRefusal("")).toBeUndefined();
-    expect(environmentFileRefusal("   ")).toBeUndefined();
-    const refusal = environmentFileRefusal("/home/owner/.openrig/door.json")!;
-    expect(refusal).toBeInstanceOf(StudioSignInNotIncluded);
-    expect(refusal.message).toContain("/home/owner/.openrig/door.json");
-    expect(refusal.message).toContain("this OpenRig release has no sign-in door, so Studio stays off rather than run without it");
-    expect(refusal.command).toBe('rig config set studio.environment_file ""');
-  });
-
-  it("a studio.json that names a server hooks module", () => {
-    expect(serverHooksRefusal("/studio/studio.json", undefined)).toBeUndefined();
-    expect(serverHooksRefusal("/studio/studio.json", "")).toBeUndefined();
-    const refusal = serverHooksRefusal("/studio/studio.json", ".studio-release/current/studioSdk/hooks.mjs")!;
-    expect(refusal).toBeInstanceOf(StudioSignInNotIncluded);
+describe("a server hooks module the environment file didn't name keeps Studio off, with the reason and what to change", () => {
+  it("a studio.json that names a server hooks module", async () => {
+    expect(await serverHooksRefusal("/studio/studio.json", undefined)).toBeUndefined();
+    expect(await serverHooksRefusal("/studio/studio.json", "")).toBeUndefined();
+    const refusal = (await serverHooksRefusal("/studio/studio.json", ".studio-release/current/studioSdk/hooks.mjs"))!;
+    expect(refusal).toBeInstanceOf(StudioStaysOff);
     expect(refusal.message).toContain("/studio/studio.json");
     expect(refusal.message).toContain("serverHooks: .studio-release/current/studioSdk/hooks.mjs");
-    expect(refusal.message).toContain("Studio stays off rather than run without it");
+    expect(refusal.message).toContain("Studio stays off rather than run an admission Core hasn't checked");
   });
 });
 

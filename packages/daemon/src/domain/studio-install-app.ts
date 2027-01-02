@@ -8,6 +8,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { restartRefusal } from "./studio-enable-app.js";
 
 export type StudioAppInstall = {
   id: string;
@@ -67,8 +68,9 @@ export function studioInstallerPath(workspace: string): string {
  */
 export async function installStudioApp(opts: {
   workspace: string; source: string; provider?: string; replace?: boolean; run?: RunInstaller; waitMs?: number; pollMs?: number; sleep?: (ms: number) => Promise<unknown>;
+  platform?: NodeJS.Platform;
 }): Promise<StudioAppInstall> {
-  const { workspace, run = runNode, waitMs = 8_000, pollMs = 250, sleep = sleepFor } = opts;
+  const { workspace, run = runNode, waitMs = 8_000, pollMs = 250, sleep = sleepFor, platform = process.platform } = opts;
   const source = path.resolve(opts.source);
   const provider = opts.provider ? path.resolve(opts.provider) : undefined;
   if (!fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()) throw new StudioAppRefused(`There's no app folder at ${source}.`, "");
@@ -85,31 +87,47 @@ export async function installStudioApp(opts: {
   const output = `${r.stdout}${r.stderr}`.trim();
   const why = { timeout: `after ${INSTALLER_LIMIT_MS / 1000} seconds`, signal: "by a signal", output: `because its output passed ${INSTALLER_OUTPUT_MAX / 1024 / 1024} MB` } as const;
   if (r.stopped) throw new StudioAppStopped(`The installer was stopped ${why[r.stopped]} before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.`, output);
+  const id = manifest.id, name = typeof manifest.name === "string" && manifest.name ? manifest.name : manifest.id;
   if (r.code !== 0) {
+    const raw = (r.stderr || r.stdout).trim();
+    // An app Studio already ships: the SDK refuses to shadow it and names --keep-local, which this command doesn't have (and --replace
+    // gets the same refusal). A shipped app is turned on with rig ui enable-app, so say that; where enable-app can't restart Studio
+    // (restartRefusal: Windows), the way that works there: its id in studio.json, then a daemon restart.
+    if (/replaces a shipped app\/provider|--keep-local/.test(raw))
+      throw new StudioAppRefused(restartRefusal(platform, name)
+        ? `${name} ships with Studio: add its id, "${id}", to "apps" and "profileKeep" in ${path.join(workspace, "studio.json")} and restart the daemon (rig daemon stop, then rig daemon start).`
+        : `${name} ships with Studio: turn it on with rig ui enable-app ${id}.`, output);
     // The installer's words, except its own flag: here, replacing an app already in the Studio is --replace (replace: true).
-    const words = ((r.stderr || r.stdout).trim() || `The installer stopped (exit ${r.code}).`)
+    const words = (raw || `The installer stopped (exit ${r.code}).`)
       .replace("Use --force to replace it.", "Add it again with --replace to replace it.")
       .replace("retry the same command with --force --enable.", "add it again with --replace.");
     // Copied, then not enabled (the SDK's own words for it): the files are in the Studio, so it's a partial add, never a refusal.
     if (/was installed but could not be enabled/.test(words)) throw new StudioAppPartial(words, output);
     throw new StudioAppRefused(words, output);
   }
-  // The installer's last write is the registration record with a fresh marker; the runtime reports on that marker.
-  const record = readJson(path.join(workspace, ".studio-release", "extensions.json"));
+  return { id, name, ...(await runtimeReport({ workspace, id, waitMs, pollMs, sleep })), output };
+}
+
+/** The runtime's report on the registration record's current marker, for app `id`: active, failed (with its reason), or pending when it
+ *  hasn't reported within `waitMs`. An install's last write is that record, with a fresh marker. After a Studio restart (an enable) the
+ *  marker can be the same, so `since` takes only a report the runtime wrote from then on: an older one is never read as this start's. */
+export async function runtimeReport(o: { workspace: string; id: string; waitMs: number; pollMs: number; sleep: (ms: number) => Promise<unknown>; since?: number }):
+  Promise<{ state: "active" | "failed" | "pending"; error?: string; missing?: string[] }> {
+  const record = readJson(path.join(o.workspace, ".studio-release", "extensions.json"));
   const marker = typeof record?.marker === "string" ? record.marker : null;
-  const id = manifest.id, name = typeof manifest.name === "string" && manifest.name ? manifest.name : manifest.id;
-  for (let waited = 0; marker && waited <= waitMs; waited += pollMs) {
-    const status = readJson(path.join(workspace, ".runtime", "extensions-status.json"));
-    if (status?.marker === marker && (status.state === "active" || status.state === "failed")) {
+  for (let waited = 0; marker && waited <= o.waitMs; waited += o.pollMs) {
+    const status = readJson(path.join(o.workspace, ".runtime", "extensions-status.json"));
+    const fresh = o.since === undefined || (typeof status?.at === "string" && Date.parse(status.at) >= o.since);
+    if (fresh && status?.marker === marker && (status.state === "active" || status.state === "failed")) {
       const missing: string[] = Array.isArray(status.missing) ? status.missing.map(String) : [];
       // The runtime can be active while it left this app out: its own entries say "<id>: no app.json at …" or "<id>: surface entry missing
       // (…)". Then the app isn't running, and that entry is the reason. Another "<id>: …" entry (a provider conflict) leaves it running.
-      const left = status.state === "active" ? missing.find((m) => m.startsWith(`${id}: no app.json at`) || m.startsWith(`${id}: surface entry missing`)) : undefined;
-      return { id, name, state: left ? "failed" : status.state,
+      const left = status.state === "active" ? missing.find((m) => m.startsWith(`${o.id}: no app.json at`) || m.startsWith(`${o.id}: surface entry missing`)) : undefined;
+      return { state: left ? "failed" : status.state,
         ...(status.error ? { error: String(status.error) } : left ? { error: left } : {}),
-        ...(missing.length ? { missing } : {}), output };
+        ...(missing.length ? { missing } : {}) };
     }
-    await sleep(pollMs);
+    await o.sleep(o.pollMs);
   }
-  return { id, name, state: "pending", output };
+  return { state: "pending" };
 }

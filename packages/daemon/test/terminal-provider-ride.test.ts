@@ -300,7 +300,8 @@ describe("terminal-views store — round-trip byte-stable + atomic write + A3", 
     ];
     const derived = deriveViewMembers(rows, { labelSuffix: "s02", readOnly: true, host: "vm1" });
     expect(derived).toEqual([
-      { seat: "a@r", label: "pod.a · s02", tmuxSession: "a@r", host: "vm1", readOnly: true, alive: true },
+      // pod: the logical id's first part, so a provider that keeps pods together can page by it.
+      { seat: "a@r", label: "pod.a · s02", pod: "pod", tmuxSession: "a@r", host: "vm1", readOnly: true, alive: true },
     ]);
     // No save path was invoked → the store file must not exist.
     expect(fs.existsSync(file)).toBe(false);

@@ -178,8 +178,8 @@ export function startLifecycleHeartbeat(
       stopping ??= (async () => {
         stopped = true;
         offMain();
-        // A worker still starting is terminated rather than waited for (sqlite-worker.ts), so this stays within the
-        // stop's own bound whatever state the worker is in.
+        // A worker still starting is waited for, then stopped, all within the stop's one bound (sqlite-worker.ts), so
+        // this stays within that bound whatever state the worker is in.
         await worker?.stop();
       })();
       return stopping;

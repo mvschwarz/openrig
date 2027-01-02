@@ -1,5 +1,5 @@
 import { FRESHNESS_THRESHOLD_MS } from "./context-usage-store.js";
-import { recordClaudeCompactionReading } from "./compaction-observations.js";
+import { recordClaudeCompactionReading, SUBAGENT_REPORT_EXCLUDED } from "./compaction-observations.js";
 import { ActivityGrantStore, type ActivityGrant } from "./activity-grants.js";
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
@@ -122,6 +122,45 @@ const SESSION_WINDOW_SQL = `
       WHERE json_extract(payload, '$.sessionName') = ?
       ORDER BY json_extract(payload, '$.activity.eventAt') DESC,
         COALESCE(json_extract(payload, '$.activity.sourceSequence'), 0) DESC, seq DESC`;
+
+/** The latest supplied component in the current authenticated run, read by both the activity store and the
+ *  context-usage watchdog. A bad newest sample never selects an older one. */
+export function readRunnerObservation(db: Database.Database, now: Date, nodeId: string, component: keyof RunnerObservations,
+  policy: { freshnessMs: number; runtime?: string }): RunnerObservationRead {
+  const unknown = (reason: RunnerObservationRead["reason"]): RunnerObservationRead => ({ report: null, reason });
+  try {
+    const grants = new ActivityGrantStore(db), active = grants.activeForNode(nodeId);
+    if (!active?.runId) return unknown("no_data");
+    if (policy.runtime !== undefined && active.binding?.runtime !== policy.runtime) return unknown("binding_changed");
+    const standing = grants.standing(active.grantId);
+    if (standing === "unverified") return unknown("binding_unverified");
+    if (standing !== "current") return unknown("binding_changed");
+    const latest = (key: keyof RunnerObservations): RunnerObservation | null => {
+      const row = db.prepare(`SELECT payload FROM events WHERE node_id=? AND type='agent.runner_observation'
+        AND json_extract(payload,'$.runId')=? AND json_extract(payload,'$.family')='observation'
+        AND json_type(payload,?) IS NOT NULL ORDER BY json_extract(payload,'$.sequence') DESC, seq DESC LIMIT 1`)
+        .get(nodeId, active.runId, `$.observations.${key}`) as { payload: string } | undefined;
+      return row ? JSON.parse(row.payload) as RunnerObservation : null;
+    };
+    const report = latest(component);
+    if (!report) return unknown("no_data");
+    const source = grants.get(report.grantId);
+    if (!source || source.nodeId !== nodeId || source.runId !== active.runId || report.generation !== active.generation
+      || (["runtime", "runner", "pane", "panePid"] as const).some(key => source.binding?.[key] !== active.binding?.[key])) return unknown("binding_changed");
+    const tenure = db.prepare("SELECT boot_at FROM occupant_tenures WHERE node_id=? AND generation_uuid=?")
+      .get(nodeId, source.generation) as { boot_at: string } | undefined;
+    const sample = Date.parse(report.occurredAt), received = Date.parse(report.receivedAt), nowMs = now.getTime();
+    const boot = tenure ? parseSqliteUtcMs(tenure.boot_at) : NaN;
+    if (!Number.isFinite(sample) || !Number.isFinite(boot) || sample < boot || sample < Date.parse(source.issuedAt)
+      || sample > received || sample > nowMs) return unknown("sample_time_invalid");
+    if (nowMs - sample >= policy.freshnessMs) return unknown("stale");
+    const session = db.prepare("SELECT resume_token FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { resume_token: string | null } | undefined;
+    const nativeRefs = [report.observations.session?.nativeRef, latest("session")?.observations.session?.nativeRef];
+    if (session?.resume_token && nativeRefs.some(ref => ref && session.resume_token !== ref)) return unknown("session_mismatch");
+    return { report, reason: null };
+  } catch { return unknown("binding_unverified"); }
+}
 
 export class AgentActivityStore {
   private readonly permissionStops: PermissionStopObservations;
@@ -300,8 +339,12 @@ export class AgentActivityStore {
     if (input.sourceSequence) activity.sourceSequence = input.sourceSequence;
     if (input.livenessSeconds) activity.livenessSeconds = input.livenessSeconds;
     // #4219: a Claude SessionStart(compact) keeps the session it came from and whether that was the seat's own when it was
-    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later.
-    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact";
+    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later. A sub-agent's
+    // compaction runs the seat's hooks with the seat's own session id and names its agent (hookAgentId): it isn't the seat's,
+    // so it makes no reading, and the count and the enforcer's read skip it (SUBAGENT_REPORT_EXCLUDED). With no agent named
+    // (null, or a relay that doesn't send it), it's read as the seat's, as before.
+    const subAgent = typeof input.hookAgentId === "string" && input.hookAgentId.trim() !== "";
+    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact" && !subAgent;
     const ownership = compactReport ? this.compactReportOwnership(session.node_id, input.sessionId) : null;
     if (compactReport && ownership) {
       activity.hookSessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim() : null;
@@ -388,39 +431,7 @@ export class AgentActivityStore {
   /** Latest supplied component in the current authenticated run. A bad newest sample never selects an older one.
    * The reader supplies its existing freshness policy; rotation/adoption can retain facts, a new run cannot. */
   getRunnerObservation(nodeId: string, component: keyof RunnerObservations, policy: { freshnessMs: number; runtime?: string }): RunnerObservationRead {
-    const unknown = (reason: RunnerObservationRead["reason"]): RunnerObservationRead => ({ report: null, reason });
-    try {
-      const grants = new ActivityGrantStore(this.db), active = grants.activeForNode(nodeId);
-      if (!active?.runId) return unknown("no_data");
-      if (policy.runtime !== undefined && active.binding?.runtime !== policy.runtime) return unknown("binding_changed");
-      const standing = grants.standing(active.grantId);
-      if (standing === "unverified") return unknown("binding_unverified");
-      if (standing !== "current") return unknown("binding_changed");
-      const latest = (key: keyof RunnerObservations): RunnerObservation | null => {
-        const row = this.db.prepare(`SELECT payload FROM events WHERE node_id=? AND type='agent.runner_observation'
-          AND json_extract(payload,'$.runId')=? AND json_extract(payload,'$.family')='observation'
-          AND json_type(payload,?) IS NOT NULL ORDER BY json_extract(payload,'$.sequence') DESC, seq DESC LIMIT 1`)
-          .get(nodeId, active.runId, `$.observations.${key}`) as { payload: string } | undefined;
-        return row ? JSON.parse(row.payload) as RunnerObservation : null;
-      };
-      const report = latest(component);
-      if (!report) return unknown("no_data");
-      const source = grants.get(report.grantId);
-      if (!source || source.nodeId !== nodeId || source.runId !== active.runId || report.generation !== active.generation
-        || (["runtime", "runner", "pane", "panePid"] as const).some(key => source.binding?.[key] !== active.binding?.[key])) return unknown("binding_changed");
-      const tenure = this.db.prepare("SELECT boot_at FROM occupant_tenures WHERE node_id=? AND generation_uuid=?")
-        .get(nodeId, source.generation) as { boot_at: string } | undefined;
-      const sample = Date.parse(report.occurredAt), received = Date.parse(report.receivedAt), now = this.now().getTime();
-      const boot = tenure ? parseSqliteUtcMs(tenure.boot_at) : NaN;
-      if (!Number.isFinite(sample) || !Number.isFinite(boot) || sample < boot || sample < Date.parse(source.issuedAt)
-        || sample > received || sample > now) return unknown("sample_time_invalid");
-      if (now - sample >= policy.freshnessMs) return unknown("stale");
-      const session = this.db.prepare("SELECT resume_token FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1")
-        .get(nodeId) as { resume_token: string | null } | undefined;
-      const nativeRefs = [report.observations.session?.nativeRef, latest("session")?.observations.session?.nativeRef];
-      if (session?.resume_token && nativeRefs.some(ref => ref && session.resume_token !== ref)) return unknown("session_mismatch");
-      return { report, reason: null };
-    } catch { return unknown("binding_unverified"); }
+    return readRunnerObservation(this.db, this.now(), nodeId, component, policy);
   }
 
   /** #3389: the seat's own report of a compaction: the earliest SessionStart hook with source `compact` recorded for it
@@ -447,6 +458,7 @@ export class AgentActivityStore {
                             ORDER BY seq DESC LIMIT 1), 0)
         AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart'
         AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
+        AND ${SUBAGENT_REPORT_EXCLUDED}
         AND json_extract(payload, '$.activity.generation') IS NOT NULL
         AND json_extract(payload, '$.activity.eventAt') >= ?
       ORDER BY seq DESC LIMIT 200`).all(nodeId, nodeId, recordedBefore, new Date(input.sinceMs).toISOString()) as EventPayloadRow[];
@@ -602,7 +614,14 @@ export class AgentActivityStore {
     const nodeId = input.nodeId ?? (input.sessionName ? this._resolveSession({ sessionName: input.sessionName })?.node_id : null);
     if (!nodeId) return null;
 
-    const record = input.order === "source" ? this.latestBySourceOrder(nodeId, input.sessionName ?? null) : (() => {
+    const record = input.order === "source" ? (() => {
+      const newest = this.latestBySourceOrder(nodeId, input.sessionName ?? null);
+      let occupant: string | null | undefined;
+      try { occupant = this.resolveOccupantGeneration?.(nodeId); } catch { occupant = null; }
+      return occupant && newest?.payload?.activity?.generation !== occupant
+        ? this.latestBySourceOrder(nodeId, input.sessionName ?? null, payload => payload?.activity?.generation === occupant) ?? newest
+        : newest;
+    })() : (() => {
       const row = this.db.prepare(
         "SELECT payload, seq FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 1"
       ).get(nodeId) as (EventPayloadRow & { seq: number }) | undefined;
@@ -662,6 +681,13 @@ export class AgentActivityStore {
     };
   }
 
+  /** #5208: the newest recent record of a session that `accept` takes, by the emitter's order, or null. A later record of
+   *  another kind (a prompt seen in the pane) doesn't hide it. As recorded: whose it is and how old, the caller judges. */
+  latestRecorded(input: { nodeId: string; sessionName: string | null }, accept: (activity: AgentActivity) => boolean): AgentActivity | null {
+    return this.latestBySourceOrder(input.nodeId, input.sessionName && physicalSessionName(this.db, input.sessionName),
+      (payload) => payload?.activity != null && accept(payload.activity))?.payload?.activity ?? null;
+  }
+
   /** Compare accepted event identities for the occupant already verified by the conditional send. */
   compareExpectedActivity(identity: ExpectedConversation, generation: string, expected: ExpectedActivity,
     now = this.now()): ActivityCondition | "occupant_changed" {
@@ -710,7 +736,7 @@ export class AgentActivityStore {
     for (const row of rows) {
       const activity = parseActivityPayload(row.payload)?.activity;
       if (!activity) continue;
-      const clears = activity.state === "running" || (activity.rawEvent === "Notification" && activity.rawSubtype === "usage_limit_cleared");
+      const clears = providerRecovery(activity) !== null;
       const typed = input.runtime === "codex" ? activity.rawEvent === "at_limit"
         : isClaudeRateLimitHook(input.runtime, activity.rawEvent, activity.rawSubtype);
       if (!clears && !typed) continue;
@@ -864,8 +890,7 @@ export class AgentActivityStore {
     for (const row of rows) {
       const activity = parseActivityPayload(row.payload)?.activity;
       if (!activity) continue;
-      if (activity.state === "running" || activity.state === "needs_input"
-        || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") return null;
+      if (providerRecovery(activity) === "any") return null;
       if (activity.rawEvent !== "StopFailure") continue;
       const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
       if ((reason !== "provider_auth_error" && reason !== "provider_billing_error") || activity.reason !== reason) return null;
@@ -973,11 +998,8 @@ export class AgentActivityStore {
   resolveSession(input: { sessionName?: string | null; nodeId?: string | null; runtime?: string | null }): { sessionId: string; rigId: string; nodeId: string; sessionName: string; runtime: string | null } | null {
     const row = this._resolveSession(input);
     if (!row) return null;
-    // OMP identity is node-scoped so a reused session name on another node can
-    // never receive this seat's resume token. Other runtimes keep main's lookup.
-    const sessionRow = ((row.runtime === "omp" || row.runtime === "omp-tui")
-      ? this.db.prepare("SELECT id FROM sessions WHERE session_name = ? AND node_id = ? ORDER BY id DESC LIMIT 1").get(row.session_name, row.node_id)
-      : this.db.prepare("SELECT id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1").get(row.session_name)) as { id: string } | undefined;
+    const sessionRow = this.db.prepare("SELECT id FROM sessions WHERE session_name = ? AND node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(row.session_name, row.node_id) as { id: string } | undefined;
     if (!sessionRow) return null;
     return { sessionId: sessionRow.id, rigId: row.rig_id, nodeId: row.node_id, sessionName: row.session_name, runtime: row.runtime };
   }
@@ -1070,6 +1092,19 @@ export function permissionPromptHook(hook: { rawEvent?: string | null; rawSubtyp
   return null;
 }
 
+/** What a hook record says about a seat's provider, the one rule every reader of a provider stop uses (the usage-limit
+ *  and sign-in reads here, and the provider holds a wake waits on): a record of a turn that went on (a tool call, a
+ *  question asked inside a turn, a finished turn) is recovery from any stop, and Codex's "limit cleared" ends a usage
+ *  limit. A submitted prompt only starts a turn: the turn a wake starts is the one that meets the stop again, so its
+ *  start ends nothing, or a provider error's backoff would never grow. */
+export function providerRecovery(activity: Pick<AgentActivity, "state" | "rawEvent" | "rawSubtype">): "any" | "usage_limit" | null {
+  if (activity.rawEvent === "Notification" && activity.rawSubtype === "usage_limit_cleared") return "usage_limit";
+  if (activity.rawEvent === "UserPromptSubmit") return null;
+  if (activity.state === "running" || activity.state === "needs_input"
+    || activity.rawEvent === "Stop" || activity.rawEvent === "PostToolBatch") return "any";
+  return null;
+}
+
 /** The activity a runtime hook event means, before freshness or generation checks. The one mapping behind
  *  ingest, the send gate and the wake ladder. `seatRuntime` is the managed seat's runtime: runtime_error is
  *  an OMP runner signal, and a hook claiming OMP on another runtime's seat must not escalate it. OpenRig's hosted
@@ -1086,7 +1121,7 @@ export function hookEventState(rawEvent: string | null | undefined, rawSubtype: 
     if (rawSubtype === "permission_prompt" || rawSubtype === "elicitation_dialog" || ((seatRuntime === "omp" || seatRuntime === "omp-tui" || piRpc) && rawSubtype === "runtime_error")) return "needs_input";
     return rawSubtype === "idle_prompt" ? "idle" : "unknown";
   }
-  // The runner posts Stop when its child process exits: nothing is at a prompt, so it isn't idle.
+  // An exit Stop means the process ended, including for a plain community preset's own hooks.
   if (rawEvent === "Stop" && isRunnerExit(rawSubtype, seatRuntime, communityRunner)) return "unknown";
   if (rawEvent === "Stop" || rawEvent === "SessionEnd" || rawEvent === "stop" || rawEvent === "idle") return "idle";
   return "unknown";
@@ -1102,11 +1137,11 @@ export function hookPrecedes(a: { eventAt?: string | null; sourceSequence?: numb
   return !!a.sourceSequence && !!b.sourceSequence && a.sourceSequence < b.sourceSequence;
 }
 
-/** The runner's Stop for its child's process exit (`pi_exited`, `omp_exited`), on that runtime's seat. A community app's
- *  `<runtime>_exited` means the same only on a session recorded as launched for a runner; any other seat keeps its
- *  existing reading. */
+/** An exact exit Stop for this seat's runtime. Community presets can post one from their own hooks even without a
+ *  runner; a normal end-of-turn Stop remains idle. */
 export function isRunnerExit(rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false): boolean {
-  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui" || (communityRunner && !!seatRuntime))
+  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui"
+    || isCommunityHarnessRuntime(seatRuntime) || (communityRunner && !!seatRuntime))
     && rawSubtype === `${seatRuntime}_exited`;
 }
 

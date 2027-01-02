@@ -44,7 +44,7 @@ in the case named:
 | `selfHostId`, `selfHostIdSource` | After the boot reconcile has set this host's id. |
 | `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs`, `healthy` and `recent`. `lagMeanMs`, `lagP99Ms` (event-loop delay, in ms) and `utilization` accumulate over the monitor's run, from when the daemon started it; `recent` is the last few minutes (below). `utilization` is event-loop utilization, the share of time the loop was busy, not CPU use. If the monitor is stopped and started again, the utilization baseline resets at the start but the delay histogram isn't reset. `lastTickAgeMs` is the time since the monitor's last tick (it ticks every 250 ms) at the moment of the read, so it grows while the loop is blocked. `healthy` means `lagMeanMs` is under 250 and `lastTickAgeMs` is under 1,000; it doesn't read `recent`. So `healthy` combines the delay average over the monitor's run with the age of its latest tick, and doesn't summarize the recent window. A completed stall can coexist with `healthy: true`, while a high average can keep it `false` after ticks resume. To see recent completed gaps, read `recent.maxGapMs`, with `observedMs` and `warmingUp` for how much of the window was seen. `recent` describes the last 600 seconds from the monitor's own 250 ms ticks, and reading it resets nothing and doesn't change what another poller sees. `windowMs` is 600000; `ageMs` is how long the monitor has run, up to `windowMs`; `warmingUp` is `true` until it has run that long; `observedMs` is how much of the window was seen, from the tick intervals that lie wholly inside it, so it is below `windowMs` after a start or restart. `maxGapMs` is the longest finished interval between ticks that ended inside the window, at its full length (it can exceed `windowMs`), and `recent.utilization` is the busy share over the observed part. Both are `null`, not 0, when there is nothing to report. A block that hasn't ended yet is in neither (`lastTickAgeMs` shows it); it becomes a gap when the loop ticks again. While the loop is blocked `/healthz` can't answer, so `recent` helps only the next poll that gets through. |
 | `routeTimings` | With `eventLoop`, for the routes the recorder names only: `GET /api/ps`, `GET /api/rigs`, `GET /api/rigs/summary`, `GET /api/rigs/:id/graph` and `GET /api/rigs/:id/nodes`. For each, `lastMs` is the duration of the last observed request, and `maxMs` and `count` accumulate since the daemon started. A route with no request yet has no entry. |
-| `slowOperations` | When the slow-operation recorder runs. |
+| `slowOperations` | When the slow-operation recorder runs: `healthy` (with `reason` and `site` once degraded), and `maxBytes` and `backups`, the log size and rotated-file count this recorder applied when the daemon started (see [the log's size](inventory-request-diagnostics.md#how-much-the-log-keeps)). |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
 | `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
 | `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one, with no failed create, no finding left without a route and no task left for a later pass (otherwise it's `failed` or `partial`, as below). A complete pass with none of those actions is `clean`. Since 0.7.31 a pass with no failed create is `partial` when it left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the tasks a pass routes findings for: the pass still reads every task and records the overdue ones, except a task whose seat's delivery is held by an active [delivery drain](#per-rig-delivery-drain), which it skips. |
@@ -535,11 +535,14 @@ resolved first, so when the registry can't be read, any address it could resolve
 `member@rig`, since a person's id can be spelled that way) comes back unknown, even if a seat or hosted member has that name. That
 answer, and an address none of them has, comes back with `route: null`, every capability `unknown`, and the reason.
 
-Each typed send also records what happened to it, in the daemon's `transport.delivery_evidence` event, as
+A typed send's result is kept in the daemon's `transport.delivery_evidence` event, as
 `outcome: { fact, reporter, route }`. `fact` is `accepted` (typed and submitted, with `renderVerified: true` when
 the screen showed it), `held`, `not-delivered`, `failed-effect-unknown` or `unknown`. A prompt answer typed without Enter on a send that
 succeeded is `unknown`: whether the prompt took it isn't known; if the send failed after typing, it's
-`failed-effect-unknown`. `reporter` says who established it.
+`failed-effect-unknown`. `reporter` says who established it. For a message whose last undelivered result is still
+remembered, an unchanged retry reuses that delivery-evidence record. Changed results and sends that reach the input are
+recorded as before. The daemon remembers at most 5,000 messages; a restart or removal from this memory makes the next
+retry write a new record.
 None of them means the member read the work: picking it up is a claim on the row.
 
 What reads these declarations:
@@ -610,6 +613,33 @@ Detail reads remain separate; clients need not fetch every body just to label co
   earlier session's record identity and size, under the terminal bearer token. Add `&sinceBytes=<n>` (`0` from the
   start) for up to 8 MiB of its bytes from that offset; while the answer says `truncated`, ask again 8 MiB further on.
   Each page is decoded on its own, so a character split by a page boundary reads as a replacement character.
+- **A bounded page of a record:** add `&untilBytes=<m>` beside `sinceBytes` on `generation-record`,
+  `generation-record-expected` or `generation-record-session` to read only the bytes from `sinceBytes` up to (not
+  including) `untilBytes`, or to the record's end if it's shorter, still at most 8 MiB. Use it to read one page back
+  from a known offset without carrying the rest of the record. The answer then has `untilBytes`: the offset just past
+  the bytes served, so `truncated: true` means the 8 MiB cap stopped short of your bound and the next page starts there.
+  An `untilBytes` that isn't a whole number greater than `sinceBytes`, or comes without `sinceBytes`, returns 400
+  `invalid_until_bytes`. A daemon from before this option ignores the parameter and answers to the end of the record,
+  without `untilBytes`, so check for the field instead of probing the version.
+- **Leaving bulky lines out of a record read:** add `&omit=<type>[,<type>...]` beside `sinceBytes` (up to 8 types,
+  each a record line's top-level `type`, such as `file-history-snapshot` or `attachment` in a Claude Code record) to have
+  each whole line of those types served as one short marker line:
+  `{"type":"openrig.omitted","omittedType":"<type>","bytes":<n>}`, where `<n>` is the left-out line's length in bytes
+  without its newline, which is kept. Count a marker line as `<n>` bytes (or pad it back to `<n>`) and every record
+  offset stays exact. The window, the 8 MiB cap and `untilBytes` still count record bytes; only what crosses the wire
+  shrinks. The first segment of a read that starts mid-record and a last line with no newline yet are served as they are.
+  The answer then has `omit`, the types left out. A malformed value, or one without `sinceBytes`, returns 400
+  `invalid_omit`. A daemon from before this option ignores the parameter and serves every line, without `omit`.
+- **Finding a literal in a record:** add `&find=<text>` beside `sinceBytes` (and optionally `untilBytes`) on the same three
+  routes to scan the record's raw bytes from its end (or `untilBytes`) back toward `sinceBytes` for lines holding the literal,
+  ASCII letters matched either case, newest first. Each scan is bounded: at most 60 lines, about 2 s, and 4 MiB of lines in one
+  answer. The answer echoes `find` (so a caller can tell a daemon that scans from one that served a suffix) and carries `hits`,
+  `scannedFrom` and `done`, plus `scannedAt`, the time of the line where the scan stopped, when one is dated. Each hit is
+  `{ offset, bytes, line }`; a line longer than 256 KiB comes back as `{ offset, bytes, head, long: true }`, with its first
+  4 KiB. While `done` is false, ask again with `untilBytes=<scannedFrom>` to scan on. `find` must be 1-256 characters with no
+  line break, needs `sinceBytes`, and can't be combined with `omit` (400 `invalid_find`). At most two scans run at once; a
+  third that finds no slot within about 10 s returns 503 `find_busy`. A daemon from before this option ignores `find` and
+  serves bytes instead, without echoing it.
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
   the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
   returns `invalid_wait_seconds`, and a `since` that isn't empty or a whole number returns `invalid_since` (an empty one counts as none).
@@ -660,6 +690,19 @@ Detail reads remain separate; clients need not fetch every body just to label co
   An unknown state returns 400 `state_invalid` and a bad `limit` 400 `limit_invalid`, each with the reason in
   `message`, and an `after` that names no job returns 404 `job_not_found`. `rig watchdog list` asks for active jobs this
   way, and `--state` and `--target` pass through.
+- **Pausing a watchdog job:** `POST /api/watchdog/:job_id/pause` takes `{ until?, timezone?, forSeconds?, reason? }`:
+  `until` is an ISO time with an offset, or `HH:MM` resolved in `timezone` (default UTC); `forSeconds` is a duration from
+  now; give at most one, and none pauses with no end. Any other key, or a non-empty body that isn't valid JSON, is 400 `field_unknown` (an empty body is `{}`), a bad time 400
+  `until_invalid`, a past one 400 `until_passed`; a stopped or terminal job is 409 `job_stopped` / `job_terminal`. The
+  job stays `active` with `pausedAt`, `pausedUntil` and `pauseReason` set, and the answer is `{ job, alreadyPaused,
+  pausedUntil, nextDueAt, role, effect }`. `POST /api/watchdog/:job_id/resume` (body `{}`) answers `{ job, resumed, nextDueAt,
+  dueNow, effect }`; the schedule restarts from the resume, so the job next fires one interval later and the runs it
+  missed are not replayed, except that a wake already marked on it wakes its owner once at the next pass. `POST /api/watchdog/pause` and `/resume` take `{ rig }` or `{ session }` (exactly one, else
+  400 `selector_invalid`) instead of a job id: pause answers `{ selector, matched, pausedUntil, paused, skipped }`
+  (each skipped job names why it was left running), resume answers `{ selector, matched, resumed, stillPaused }` (paused jobs the selector wouldn't have paused, left paused). A paused job's
+  `GET /api/watchdog/:job_id/status` carries `pause`. `watchdog.job_paused` and `watchdog.job_resumed` (`trigger`
+  `operator` or `until`) arrive on `/api/watchdog/sse`. A per-rig delivery drain differs: it holds every job for the
+  rig and they fire when it ends, while a pause skips the missed runs.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
 - **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take
@@ -712,6 +755,9 @@ Detail reads remain separate; clients need not fetch every body just to label co
   `null`), and optionally `evidence`, `expectedEvidence`, `subject`, `operationId`, `replace`, `project` and
   `projectRoot`. The judge is the request's sender identity. The response is `judgment`, the slice's `readiness`,
   `replayed` and `notification`: 201 for a new judgment, 200 when an `operationId` replays an earlier one.
+  Artifact judgments may include a writer-captured `subjectHash: { ref, sha256 }`.
+  Readiness items and their per-judge views include advisory `subjectCoverage`;
+  see [proof subject coverage](sdlc-conventions.md) for its states and file boundary.
 - **`POST /api/workflow/instantiate`** requires `specPath`, `rootObjective` and `createdBySession`, and takes
   `entryOwnerSession`, `targetRig` and `scope` (see [Project workspace](project-workspace.md) for `scope`).
   Success is 201 with `instance`, `spec`, `entryQitemId` and `entryOwnerSession`, any `advisories`, and
@@ -723,9 +769,19 @@ Detail reads remain separate; clients need not fetch every body just to label co
   and a `state`). A Claude row's `windows` are the seats' status-line readings, one entry per reading, each with
   its `window`, `usedPercent`, `resetsAt`, `asOf` and `seatSession`. A Codex row has `windows: []`. Treating the
   readings as one account rests on the deployment assumption the row's `provenance` names (one account per
-  host), not on a measured identity. Readings whose reset times disagree are reported as `anomalies`, and the
-  row's `state` can then be `explicit_unknown`. Show the row's `state`, `anomalies` and each reading's seat and
-  `asOf` as reported, rather than merging readings that happen to match.
+  host), not on a measured identity. Only current readings decide a Claude row's `state`: a percentage from 0 to
+  100, a reset that hasn't passed, and not yet past the reading's own freshness limit (15 minutes after `asOf` when it has none).
+  Two exceptions: an old 100% whose reset is still ahead keeps the row `limited`, unless a current reading of the
+  same `window` exists, and so does fresh limit evidence from the provider (a seat's usage-limit failure). A `limited`
+  Claude row has `resetsAt` only when the reset of every window that is, or may be, at its limit is known. Current
+  readings whose reset times disagree are reported as `anomalies`, and the row's `state` can then be
+  `explicit_unknown`. A current 100% whose reset time can't be read still makes the row `limited`, with no `resetsAt`.
+  When no reading can decide, fresh limit evidence from the provider keeps the row `limited`; without it, the row is
+  `explicit_unknown`. The row is also `explicit_unknown`, never `ok`, when one of its windows has no usable reading and
+  nothing else makes it `nearing` or `limited`. `unknownReason` says why; it starts with `stale_reading:` for an old
+  reading or a passed reset, and with `unreadable_reading:` for a value that can't be read, which it names. Readings
+  that don't decide stay in `windows`. The row says nothing about paid credits. Show the row's `state`, `anomalies` and
+  each reading's seat and `asOf` as reported, rather than merging readings that happen to match.
 - **Slack channels and people:** `GET /api/gateway/slack/channels` and `GET /api/gateway/slack/users` each return
   one page from Slack, read with the daemon's configured bot token, which never leaves the daemon. Channels are
   public and unarchived, as `{ id, name, isMember }`; people are `{ id, name, realName, displayName, isBot,
@@ -940,3 +996,61 @@ HTTP 503 rather than claiming absence. A missing/invalid rig or seat path segmen
 
 This read does not prove that a seat is active, summarize or excerpt its notes, enumerate
 other files, or write a recap. Existing daemon read-access conventions apply.
+
+
+## Read what a seat was told, and check it
+
+`GET /api/context/seat?seat=<session-name>` (or `?seat=<logical-id>&rig=<rig>`) returns the context a seat received, in
+the order it meets it; `GET /api/rigs/:rigId/nodes/:logicalId/context` is the same read by node. `rig context seat` prints it.
+Each piece has an `order`, a `channel` (`guidance`: files its runtime loads before the first turn; `skills`; `resources`;
+`first-input`: the generated identity block and startup text typed in; `pulled`: commands it is told to run for more
+context), a `kind`, a `title`, its `source` (`layer`, `path`, and `describe` in plain words), the file and lines it sits in,
+its `text` (bounded), `bytes`, `sha256` and `notes`. The seat's own guidance file is split into OpenRig's managed blocks,
+each named by the startup file it was written from, and the text written around them. The read is built from the seat's
+launch record and the files on disk now; a launch-record file that isn't in the guidance file now says so in `notes`. Each block
+carries its standing (`block`) as a start decides it from OpenRig's write records: OpenRig's own text is refreshed from its source
+(a source that changed since the launch says so in `notes`), and a block a person edited since OpenRig wrote it is kept, so the
+seat reads that text. A seat with no launch record shows only what is on disk.
+
+For a Claude Code seat, the files the runtime loads by itself follow its documented order (code.claude.com/docs/en/memory):
+this machine's managed `CLAUDE.md`, the user's `~/.claude/CLAUDE.md` and their `~/.claude/rules` files, then from the highest folder
+down (never the filesystem root) each folder's `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md`; after the seat's own file come
+its folder's `.claude/CLAUDE.md`, `.claude/rules` files and `CLAUDE.local.md`. A rule with a `paths` field loads only when the agent
+touches a matching file, so it isn't listed; a rule is shown without its frontmatter, as Claude Code loads it, and a linked rule
+outside the seat's folder is noted as waiting for the one-time approval of external imports. Each `@path` a file imports is read right after it, up to four hops, as a piece of
+its own; one that isn't there is noted on the importing piece (`imports`, `found: false`), and the check reports it. For a Codex
+seat, the user's `~/.codex/AGENTS.md` and each folder's `AGENTS.md` above the seat's. Codex 0.164 and later may get OpenRig's
+blocks with the launch (its developer instructions) rather than in `AGENTS.md`, and no launch record says which; when its `AGENTS.md`
+holds no blocks, they are shown from their sources and the check reports nothing missing.
+
+`POST /api/context/check` with `{"rig": "<rig id or name>"}` checks every seat of a rig, or `{"seat": "<session name>"}` one
+seat; `rig context check` prints it and exits 1 when it finds a gap. A finding is a `gap` or a `note` (a path from another
+machine's layout, worth a look but not broken here). It checks paths in the text (not in code fences, and not paths the text
+says to create), `rig context get|profile <ref>` refs against the context library as `rig context get` resolves them, skill
+names the text tells the seat to use, and routing evals: a seat's `ROUTING.yaml` in its topology folder lists sample tasks
+and the skill each should reach (`tasks: [{task, expect}]`); a case is a gap when the seat doesn't have the skill or the skill has
+no description, and a note when another skill's description only carries the task's words better (a word count, not the model). A
+managed block a start rewrites is checked as its source has it, since that is what the next start writes; a block a start keeps is
+checked as it stands. A `rig context profile <ref>` also needs the pack to declare atoms.
+
+Where exactly one answer is right, a finding carries a `repair`: one line of one file, at the text's source (the seat's own
+guidance text outside OpenRig's blocks or in a block a person edited, or a block's startup file), never a file built into OpenRig, and never a `CLAUDE.md` or
+`AGENTS.md` more than this agent reads (the user's own, or one in a folder above the seat's): those findings say what to decide. The daemon keeps each
+repair under `$OPENRIG_HOME/state/context-repairs/<id>.json`; the id stays the same for the same change.
+`GET /api/context/repairs/:id` reads one. `POST /api/context/repairs/:id/apply` (`rig context repair apply <id>`) applies it; the
+record names who asked (`by`: the seat in `X-OpenRig-Session`, which a seat's `rig` sends, or none from a person's own terminal).
+The header is how OpenRig names a caller, not authentication, so nothing is refused for it. Apply refuses a file outside the seat's
+context sources, a link, a line inside a block a start rewrites, or a file that
+changed since the check read it (HTTP 409 with `changed`), writes the line, and checks the seat again (`gone`). `takesEffect`
+(and `effectAt`, `next-start` or `rig-up`, on the repair) says when the change reaches the agent: a block's source when a launch or restore (`rig up --existing`) rewrites the block, not an in-place restart; its own guidance file for
+certain at its next start, though its running session may be shown the change sooner. `POST /api/context/repairs/:id/undo`
+(`rig context repair undo <id>`) puts an applied repair's line back, under the same rules (recording who asked, the same files), and
+checks again (`back`: the gap is found again). It finds the line where the repair wrote it, or, if other edits moved it, as the
+only line with that text; otherwise it refuses with HTTP 409 `line_moved` and names the line to put back by hand.
+
+To put a repair in front of a person, `POST /api/context/repairs/:id/propose` with `{ "person": "<their id>" }` files a Needs you
+decision for them: the diff in its body, the file it changes as its evidence, and Accept and Not now as its options; a `context-repair:<id>` tag. A seat that sends it is the asker, and the answer wakes it; otherwise OpenRig asks. While
+a repair's card is open, proposing it again returns that card. `rig context check --propose <person>` and
+`rig context repair propose <id> --to <person>` use it. When the person's answer is Accept, from any surface, the daemon applies
+the repair under the same checks, records it on the repair (`applied`: when, the queue's attribution of the answer, and
+whether the gap is gone) and notes the outcome on the row while it is live. Not now changes nothing.

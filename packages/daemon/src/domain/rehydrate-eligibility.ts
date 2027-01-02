@@ -137,6 +137,32 @@ export type CurrentSeatSessionFollow =
   | { kind: "resume"; session: Session }
   | { kind: "decide"; error: (logicalId: string, freshCommand: string) => string };
 
+/** How the snapshot's own session has moved on since the snapshot saved its resume token. One rule for every automatic
+ *  selection (whole-rig restore, a single-seat launch, keep-alive):
+ *  - `rotated`: Claude's resume rotated to a new id after the snapshot saved the old one, and the hook recorded the rotation
+ *    from exactly the saved id (resume_rotated_from);
+ *  - `repaired`: an operator set this session's resume token (`rig seat set-resume-token`, provenance operator) after the
+ *    snapshot was taken (its `session.resume_token_set` audit event is newer than the snapshot; whole seconds);
+ *  - `unread`: the repair evidence couldn't be read. The caller keeps the snapshot's token and says so;
+ *  - `none`: nothing newer; the snapshot's token stands.
+ *  `snapshotId` null checks the rotation only. */
+export function sameSessionMovedOn(db: Database.Database, current: Session, savedToken: string | null | undefined, snapshotId: string | null):
+  { kind: "rotated" | "repaired"; session: Session } | { kind: "none" } | { kind: "unread" } {
+  const saved = savedToken?.trim();
+  const live = current.resumeToken?.trim();
+  if (!saved || !live || live === saved) return { kind: "none" };
+  let rotatedFrom: string | null = null;
+  try { rotatedFrom = (db.prepare("SELECT resume_rotated_from FROM sessions WHERE id = ?").get(current.id) as { resume_rotated_from: string | null } | undefined)?.resume_rotated_from?.trim() || null; }
+  catch { /* a database without the rotation record: no rotation */ }
+  if (rotatedFrom === saved) return { kind: "rotated", session: current };
+  if (snapshotId === null || current.resumeProvenance !== "operator") return { kind: "none" };
+  try {
+    const newer = db.prepare(`SELECT 1 FROM events WHERE type = 'session.resume_token_set' AND json_extract(payload, '$.sessionId') = ?
+      AND created_at > (SELECT created_at FROM snapshots WHERE id = ?) LIMIT 1`).get(current.id, snapshotId);
+    return newer ? { kind: "repaired", session: current } : { kind: "none" };
+  } catch { return { kind: "unread" }; }
+}
+
 /**
  * The seat's current session, as its recorded replacements leave it: a fresh launch, handover, runtime switch and restore
  * each supersede the rows they replace, a current-generation fresh launch names its successor (`readFreshOccupantRelations`,
@@ -181,15 +207,7 @@ export function followCurrentSeatSession(
   }
   if (!current) return { kind: "snapshot" };
   if (current.id === snapshotSourceId) {
-    // The same session, whose Claude resume rotated to a new id after the snapshot saved the old one: the rotation the hook
-    // recorded from exactly the saved id (resume_rotated_from) names the session's current conversation.
-    const saved = snapshotSourceToken?.trim();
-    const live = current.resumeToken?.trim();
-    if (!saved || !live || live === saved) return { kind: "snapshot" };
-    let rotatedFrom: string | null = null;
-    try { rotatedFrom = (db.prepare("SELECT resume_rotated_from FROM sessions WHERE id = ?").get(current.id) as { resume_rotated_from: string | null } | undefined)?.resume_rotated_from?.trim() || null; }
-    catch { return { kind: "snapshot" }; } // a database without the rotation record
-    return rotatedFrom === saved ? { kind: "resume", session: current } : { kind: "snapshot" };
+    return sameSessionMovedOn(db, current, snapshotSourceToken, null).kind === "rotated" ? { kind: "resume", session: current } : { kind: "snapshot" };
   }
   if (snapshotSourceId !== null && current.id < snapshotSourceId) return { kind: "snapshot" };
   const kind = resumeTypeForRuntime(runtime ?? null);

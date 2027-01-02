@@ -164,23 +164,34 @@ export function parseQuestionAction(blockId: unknown, actionId: unknown): { ques
 export function recommendationLabel(label: string, recommended = false): string {
   return recommended && !/\(recommended\)/i.test(label) ? `${label} (recommended)` : label;
 }
+/** A question or option the asking agent marked irreversible says so beside it, once. */
+export const IRREVERSIBLE_WORDS = "can't be undone";
+export function irreversibleLabel(label: string, irreversible = false): string {
+  return irreversible && !label.includes(`(${IRREVERSIBLE_WORDS})`) ? `${label} (${IRREVERSIBLE_WORDS})` : label;
+}
 
 /** #193 — the questions as blocks (a section, then a button row, per question) plus the
  *  complete text they must also appear as in the accessible fallback. Without buttons (a shared channel, where a click
  *  records nothing), each question's options are a list and the reader is asked to reply in the thread. */
-function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true, resolved = false): { blocks: unknown[]; text: string } {
+function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true, resolved = false, withThen = true): { blocks: unknown[]; text: string } {
   const blocks: unknown[] = [];
   const lines: string[] = [];
   for (const q of questions) {
-    const question = bounded(`*${inert(q.question)}*`, SLACK_SECTION_CAP, "question");
-    const options = q.options.map((o) => `• ${recommendationLabel(inert(o.label), o.recommended)}`);
-    blocks.push({ type: "section", text: { type: "mrkdwn", text: question } });
+    const question = bounded(irreversibleLabel(`*${inert(q.question)}*`, q.irreversible), SLACK_SECTION_CAP, "question");
+    // An option's then (what happens next if it's picked) follows its label: "• <label> (recommended): <then>".
+    const options = q.options.map((o) => `• ${irreversibleLabel(recommendationLabel(inert(o.label), o.recommended), o.irreversible)}${withThen && o.then ? `: ${inert(o.then)}` : ""}`);
+    // With live buttons, a marked choice is said in the question's section, where the person clicks: never on the button itself
+    // (a label may already be at Slack's 75-character button limit).
+    const marked = buttons && !resolved ? q.options.filter((o) => o.irreversible).map((o) => `"${inert(o.label)}" ${IRREVERSIBLE_WORDS}.`) : [];
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: bounded([question, ...marked].join("\n"), SLACK_SECTION_CAP, "question") } });
     lines.push(question, ...options);
     // A resolved decision keeps its questions as history: options as text, no live buttons, no reply hint.
     if (!buttons || resolved) {
-      blocks.push({ type: "section", text: { type: "mrkdwn", text: bounded(options.join("\n"), SLACK_SECTION_CAP, "options") } });
+      blocks.push(...optionSections(options));
       continue;
     }
+    // A button carries only its label, so options with a then are also listed above the buttons, where the person reads them.
+    if (withThen && q.options.some((o) => o.then)) blocks.push(...optionSections(options));
     blocks.push({
       type: "actions",
       block_id: `${QUESTION_BLOCK_PREFIX}${q.id}`,
@@ -198,6 +209,18 @@ function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true
   blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: hint }] });
   lines.push(hint);
   return { blocks, text: lines.join("\n") };
+}
+
+/** A question's options as sections of whole lines, each within Slack's section limit: a list that outgrows one section
+ *  (long thens, or text that grows when escaped) continues in the next, and a line is never cut, so no escape is split. */
+function optionSections(lines: readonly string[]): unknown[] {
+  const texts: string[] = [];
+  for (const line of lines) {
+    const last = texts.length - 1;
+    if (last >= 0 && texts[last]!.length + 1 + line.length <= SLACK_SECTION_CAP) texts[last] += `\n${line}`;
+    else texts.push(line);
+  }
+  return texts.map((text) => ({ type: "section", text: { type: "mrkdwn", text: bounded(text, SLACK_SECTION_CAP, "options") } }));
 }
 
 // Secret-looking patterns we refuse to forward (item 7 defense-in-depth).
@@ -238,6 +261,26 @@ export function escapeSlackText(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
+/** Decode Slack's three text escapes once. A literal "&lt;" arrives as "&amp;lt;". */
+export function decodeSlackEscapes(text: string): string {
+  return text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+}
+
+/** Text from Slack as the person typed it. Slack sends its own links as `<url|label>` and a typed one as
+ *  `&lt;url|label&gt;`. Decoded they'd look the same, so a typed `<https://` outside code gets Markdown's backslash,
+ *  which keeps it text when the row is posted to Slack again (see inlineMarkdownToMrkdwn). */
+export function unescapeSlackText(text: string): string {
+  let fence = "";
+  return text.split("\n").map((line) => {
+    const before = fence;
+    fence = fenceAfterLine(line, fence);
+    if (before || fence) return decodeSlackEscapes(line);
+    return line.split(/(`[^`]+`)/)
+      .map((part, i) => decodeSlackEscapes(i % 2 ? part : part.replace(/&lt;(?=https:\/\/)/g, "\\&lt;")))
+      .join("");
+  }).join("\n");
+}
+
 /** The untrusted-field pipeline: secrets redacted, then Slack control syntax neutralized. */
 function inert(text: string): string {
   return escapeSlackText(redactSecrets(text));
@@ -263,19 +306,20 @@ function trimBareUrl(match: string): [url: string, rest: string] {
  *  escaped first, so it holds no raw `<` or `>`, and `<n>` can mark a code span or link set aside
  *  without colliding with input. A Markdown `[text](url)` or a Slack `<url|text>` / `<url>` becomes
  *  a live link only for a safe https URL without `<`, `>` or `|` and a label (code included)
- *  without `|`; otherwise it stays escaped text. */
+ *  without `|`; otherwise it stays escaped text. So does `\<https://…>`, without the backslash. */
 function inlineMarkdownToMrkdwn(line: string): string {
   const held: string[] = [];
   const hold = (rendered: string) => `<${held.push(rendered) - 1}>`;
   const restore = (s: string) => s.replace(/<(\d+)>/g, (_, i: string) => held[Number(i)] ?? "");
   const link = (original: string, url: string, label?: string) => {
     const text = label === undefined ? undefined : restore(label);
-    const raw = url.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+    const raw = decodeSlackEscapes(url);
     if (!isSafeHttpsUrl(raw) || /[<>|]/.test(raw) || text?.includes("|")) return original;
     return hold(text === undefined ? `<${url}>` : `<${url}|${text}>`);
   };
   return restore(escapeSlackText(line)
     .replace(/`[^`\n]+`/g, hold)
+    .replace(/\\&lt;(?=https:\/\/)/g, () => hold("&lt;"))
     .replace(/\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (m, label: string, url: string) => link(m, url, label))
     .replace(/&lt;(https:\/\/[^\s|]+?)(?:\|(.+?))?&gt;/g, (m, url: string, label?: string) => link(m, url, label))
     // A bare URL is held as written: Slack links it, and `__` or `**` inside it is not bold.
@@ -289,19 +333,21 @@ function inlineMarkdownToMrkdwn(line: string): string {
 
 const FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})/;
 
+/** The fence open after `line` ("" if none). The line is code if one is open before or after it. */
+function fenceAfterLine(line: string, fence: string): string {
+  const marker = FENCE_PATTERN.exec(line)?.[1];
+  if (!fence) return marker ?? "";
+  const closes = marker !== undefined && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker;
+  return closes ? "" : fence;
+}
+
 /** One pass over the lines: the converted text, and the fence still open at its end ("" if none). */
 function convertMarkdown(text: string, openFence: string): { text: string; openFence: string } {
   let fence = openFence;
   const lines = redactSecrets(text).split("\n").map((line) => {
-    const marker = FENCE_PATTERN.exec(line)?.[1];
-    if (fence) {
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = "";
-      return escapeSlackText(line);
-    }
-    if (marker) {
-      fence = marker;
-      return escapeSlackText(line);
-    }
+    const before = fence;
+    fence = fenceAfterLine(line, fence);
+    if (before || fence) return escapeSlackText(line);
     const heading = /^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
     if (heading) {
       if (!heading[1]) return "";
@@ -345,8 +391,8 @@ type RichInline =
   | { type: "text"; text: string; style?: { bold?: boolean; code?: boolean } }
   | { type: "link"; url: string; text?: string };
 
-// Code spans, Markdown links, Slack links, bare https URLs, then **bold**, __bold__ and *bold*.
-const RICH_INLINE = /`([^`\n]+)`|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|<(https:\/\/[^\s|>]+)(?:\|([^>\n]+))?>|(https:\/\/[^\s<>|`]+)|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__|\*(?=\S)([^*\n]+?)(?<=\S)\*/g;
+// Code spans, a `<` kept as text by a backslash, Markdown links, Slack links, bare https URLs, then **bold**, __bold__ and *bold*.
+const RICH_INLINE = /`([^`\n]+)`|\\(<)(?=https:\/\/)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|<(https:\/\/[^\s|>]+)(?:\|([^>\n]+))?>|(https:\/\/[^\s<>|`]+)|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__|\*(?=\S)([^*\n]+?)(?<=\S)\*/g;
 
 /** One already-redacted list item as rich text elements. Rich text is never parsed for
  *  mentions or links, so plain text needs no escaping; a link element is emitted only for a
@@ -362,12 +408,13 @@ function richInline(text: string): RichInline[] {
   let at = 0;
   for (let m = re.exec(text); m; m = re.exec(text)) {
     plain(text.slice(at, m.index));
-    const [all, code, mdLabel, mdUrl, slackUrl, slackLabel, bare, b1, b2, b3] = m;
+    const [all, code, literal, mdLabel, mdUrl, slackUrl, slackLabel, bare, b1, b2, b3] = m;
     const url = mdUrl ?? slackUrl;
     const label = mdLabel ?? slackLabel;
     const bold = b1 ?? b2 ?? b3;
     at = m.index + all.length;
     if (code !== undefined) out.push({ type: "text", text: code, style: { code: true } });
+    else if (literal !== undefined) plain(literal);
     else if (bare !== undefined) {
       const [target] = trimBareUrl(bare);
       if (isSafeHttpsUrl(target)) out.push({ type: "link", url: target });
@@ -638,67 +685,87 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   const attachmentText = imageBlocks.map((b) => `Image: ${(b as { alt_text: string }).alt_text}`).join("\n");
   const evidence = buildEvidenceLink(opts.evidenceLink);
   const resolvedDecision = q.ownerNotificationKind === "human-decision-resolved";
-  const questionParts = q.humanQuestions?.length ? buildQuestionBlocks(q.humanQuestions, !q.sharedChannel, resolvedDecision || !!closed) : null;
   if (opts.extraBlocks?.length) {
     throw new HumanMessageShapeError("Extra blocks have no complete accessible fallback. Use mediaRefs for images or author supplemental human detail.");
   }
-  const replyHint = q.ownerNotificationKind === "human-required" && !closed
-    ? HUMAN_REQUIRED_REPLY_HINT : null;
-  // The tail is computed per machine label: the sender line, the supplementary
-  // context/repeat decisions that depend on it, and the complete fallback. A
-  // configured display name must never refuse a delivery (reviewer on #3265):
-  // when the complete fallback overflows the text cap even though the sender
-  // line fits, the tail is recomputed once with the durable host ID, keeping
-  // the chosen label whenever it fits.
-  const computeTail = (machineValue: string | undefined) => {
-    let machine = machineSeg(machineValue);
-    if (sender.length + machine.length > 2000 && machine && opts.machineFallback) machine = machineSeg(opts.machineFallback);
-    const attrFor = bounded(`${sender}${machine}`, 2000, "sender");
-    const fallback = (context: string | null, repeat: string | null = null) => {
-      const render = (evidenceText?: string) =>
+  // compose also says what it left out or shortened to fit, so a render with thens can be checked against one without.
+  const compose = (questionParts: { blocks: unknown[]; text: string } | null): { message: SlackMessagePayload; fitted: string } => {
+    const replyHint = q.ownerNotificationKind === "human-required" && !closed
+      ? HUMAN_REQUIRED_REPLY_HINT : null;
+    // The tail is computed per machine label: the sender line, the supplementary
+    // context/repeat decisions that depend on it, and the complete fallback. A
+    // configured display name must never refuse a delivery (reviewer on #3265):
+    // when the complete fallback overflows the text cap even though the sender
+    // line fits, the tail is recomputed once with the durable host ID, keeping
+    // the chosen label whenever it fits.
+    const computeTail = (machineValue: string | undefined) => {
+      let machine = machineSeg(machineValue);
+      if (sender.length + machine.length > 2000 && machine && opts.machineFallback) machine = machineSeg(opts.machineFallback);
+      const attrFor = bounded(`${sender}${machine}`, 2000, "sender");
+      const render = (context: string | null, repeat: string | null, evidenceText?: string) =>
         [attrFor, headline, statusNote, repeat, context, body, questionParts?.text, replyHint, evidenceText, attachmentText, opts.reconcileMarker]
           .filter(Boolean).join("\n");
-      const text = render(evidence?.text);
-      return evidence && text.length > SLACK_TEXT_CAP ? render(evidence.compactText) : text;
+      const fallback = (context: string | null, repeat: string | null = null) => {
+        const text = render(context, repeat, evidence?.text);
+        return evidence && text.length > SLACK_TEXT_CAP ? render(context, repeat, evidence.compactText) : text;
+      };
+      // The gate context line is supplementary: when it alone would push the complete fallback over
+      // budget, the instance part alone is tried, and the line is left out only when even that
+      // doesn't fit, rather than refusing the gate.
+      let shownContext = gateContext;
+      if (gateContext && fallback(gateContext).length > SLACK_TEXT_CAP && fallback(null).length <= SLACK_TEXT_CAP) {
+        const instanceLine = buildGateContextLine(q.tags ?? [], true);
+        shownContext = fallback(instanceLine).length <= SLACK_TEXT_CAP ? instanceLine : null;
+      }
+      // The repeat, state, quiet-hours and evidence notes are supplementary too: left out rather than refusing a message they would push
+      // over a limit.
+      const notes = [opts.possibleRepeat ? POSSIBLE_REPEAT_NOTE : null, opts.stateUnconfirmed ? STATE_UNCONFIRMED_NOTE : null,
+        opts.quietUnreadable ? QUIET_UNREADABLE_NOTE : null, opts.evidenceNotAttached ? EVIDENCE_NOT_ATTACHED_NOTE : null].filter(Boolean).join(" ");
+      const shownRepeat = notes && fallback(shownContext, notes).length <= SLACK_TEXT_CAP ? notes : null;
+      const compactEvidence = !!evidence && render(shownContext, shownRepeat, evidence.text).length > SLACK_TEXT_CAP;
+      return { attr: attrFor, shownContext, shownRepeat, compactEvidence, text: fallback(shownContext, shownRepeat) };
     };
-    // The gate context line is supplementary: when it alone would push the complete fallback over
-    // budget, the instance part alone is tried, and the line is left out only when even that
-    // doesn't fit, rather than refusing the gate.
-    let shownContext = gateContext;
-    if (gateContext && fallback(gateContext).length > SLACK_TEXT_CAP && fallback(null).length <= SLACK_TEXT_CAP) {
-      const instanceLine = buildGateContextLine(q.tags ?? [], true);
-      shownContext = fallback(instanceLine).length <= SLACK_TEXT_CAP ? instanceLine : null;
-    }
-    // The repeat, state, quiet-hours and evidence notes are supplementary too: left out rather than refusing a message they would push
-    // over a limit.
-    const notes = [opts.possibleRepeat ? POSSIBLE_REPEAT_NOTE : null, opts.stateUnconfirmed ? STATE_UNCONFIRMED_NOTE : null,
-      opts.quietUnreadable ? QUIET_UNREADABLE_NOTE : null, opts.evidenceNotAttached ? EVIDENCE_NOT_ATTACHED_NOTE : null].filter(Boolean).join(" ");
-    const shownRepeat = notes && fallback(shownContext, notes).length <= SLACK_TEXT_CAP ? notes : null;
-    return { attr: attrFor, shownContext, shownRepeat, text: fallback(shownContext, shownRepeat) };
+    // A configured display name that fits the sender line can still push the
+    // COMPLETE fallback over the text cap: the durable host ID is tried before
+    // anything refuses, and the chosen label stays whenever it fits.
+    let tail = computeTail(opts.machine);
+    if (tail.text.length > SLACK_TEXT_CAP && opts.machineFallback) tail = computeTail(opts.machineFallback);
+    const { attr, shownContext, shownRepeat, compactEvidence } = tail;
+    const text = bounded(tail.text, SLACK_TEXT_CAP, "complete fallback");
+    const blocks: unknown[] = [{ type: "context", elements: [{ type: "mrkdwn", text: attr }] }, { type: "section", text: { type: "mrkdwn", text: headline } }];
+    if (statusNote) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: statusNote }] });
+    const repeatBlock = shownRepeat ? { type: "context", elements: [{ type: "mrkdwn", text: shownRepeat }] } : null;
+    if (repeatBlock) blocks.push(repeatBlock);
+    if (shownContext) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: shownContext }] });
+    const bodySection = { type: "section", text: { type: "mrkdwn", text: body } };
+    const bodyBlocks = !body.trim() ? [] : humanGate ? [bodySection] : buildBodyBlocks(String(q.body || ""), q.bodyOpenFence ?? "");
+    const bodyAt = blocks.length;
+    blocks.push(...bodyBlocks);
+    if (questionParts) blocks.push(...questionParts.blocks);
+    if (replyHint) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: replyHint }] });
+    blocks.push(...imageBlocks);
+    if (evidence) blocks.push(evidence.block);
+    // A body split into many list and text runs falls back to one mrkdwn section rather than refusing the message.
+    const bodyFolded = blocks.length > 50 && bodyBlocks.length > 1;
+    if (bodyFolded) blocks.splice(bodyAt, bodyBlocks.length, bodySection);
+    const repeatDropped = !!repeatBlock && blocks.length > 50;
+    if (repeatDropped) blocks.splice(blocks.indexOf(repeatBlock), 1);
+    if (blocks.length > 50) throw new HumanMessageShapeError("Message exceeds 50 Slack blocks. Reduce attachments before sending.");
+    return { message: { text, blocks }, fitted: JSON.stringify([attr, shownContext, shownRepeat, compactEvidence, bodyFolded, repeatDropped]) };
   };
-  // A configured display name that fits the sender line can still push the
-  // COMPLETE fallback over the text cap: the durable host ID is tried before
-  // anything refuses, and the chosen label stays whenever it fits.
-  let tail = computeTail(opts.machine);
-  if (tail.text.length > SLACK_TEXT_CAP && opts.machineFallback) tail = computeTail(opts.machineFallback);
-  const { attr, shownContext, shownRepeat } = tail;
-  const text = bounded(tail.text, SLACK_TEXT_CAP, "complete fallback");
-  const blocks: unknown[] = [{ type: "context", elements: [{ type: "mrkdwn", text: attr }] }, { type: "section", text: { type: "mrkdwn", text: headline } }];
-  if (statusNote) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: statusNote }] });
-  const repeatBlock = shownRepeat ? { type: "context", elements: [{ type: "mrkdwn", text: shownRepeat }] } : null;
-  if (repeatBlock) blocks.push(repeatBlock);
-  if (shownContext) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: shownContext }] });
-  const bodySection = { type: "section", text: { type: "mrkdwn", text: body } };
-  const bodyBlocks = !body.trim() ? [] : humanGate ? [bodySection] : buildBodyBlocks(String(q.body || ""), q.bodyOpenFence ?? "");
-  const bodyAt = blocks.length;
-  blocks.push(...bodyBlocks);
-  if (questionParts) blocks.push(...questionParts.blocks);
-  if (replyHint) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: replyHint }] });
-  blocks.push(...imageBlocks);
-  if (evidence) blocks.push(evidence.block);
-  // A body split into many list and text runs falls back to one mrkdwn section rather than refusing the message.
-  if (blocks.length > 50 && bodyBlocks.length > 1) blocks.splice(bodyAt, bodyBlocks.length, bodySection);
-  if (repeatBlock && blocks.length > 50) blocks.splice(blocks.indexOf(repeatBlock), 1);
-  if (blocks.length > 50) throw new HumanMessageShapeError("Message exceeds 50 Slack blocks. Reduce attachments before sending.");
-  return { text, blocks };
+  const questions = (withThen: boolean) => q.humanQuestions?.length
+    ? buildQuestionBlocks(q.humanQuestions, !q.sharedChannel, resolvedDecision || !!closed, withThen) : null;
+  // An option's then is supplementary, and it gives way to everything else: the message is sent with its thens only when
+  // it then fits Slack's limits with nothing left out or shortened that the labels-only message keeps (OpenRig's notes,
+  // the gate context, the display name, the full evidence link, the brief's own blocks). Otherwise it is sent as it would
+  // be without them, rather than refused.
+  if (!q.humanQuestions?.some((question) => question.options.some((o) => o.then))) return compose(questions(true)).message;
+  const labelsOnly = compose(questions(false));
+  try {
+    const withThens = compose(questions(true));
+    if (withThens.fitted === labelsOnly.fitted) return withThens.message;
+  } catch (e) {
+    if (!(e instanceof HumanMessageShapeError)) throw e;
+  }
+  return labelsOnly.message;
 }

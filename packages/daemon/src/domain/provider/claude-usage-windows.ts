@@ -20,6 +20,7 @@
 import type Database from "better-sqlite3";
 import type { ClaudeAuthAnswer, ClaudeAuthReader } from "./claude-auth-status-reader.js";
 import type { ClaudeUsageIdentity, ProviderUsageAllowance, SignInFact, UsageRefreshOutcome, UsageWindowRow } from "./provider-types.js";
+import { isReadablePercent } from "./usage-reading.js";
 import {
   UNRESOLVED_EARLIER_NOTE,
   UNRESOLVED_NOTE,
@@ -124,7 +125,7 @@ function windowRow(p: Pick, now: string, superseded: boolean): UsageWindowRow {
     window: p.window,
     durationMins: p.durationMins,
     usedPercent: p.usedPercent,
-    remainingPercent: Math.max(0, 100 - p.usedPercent),
+    remainingPercent: isReadablePercent(p.usedPercent) ? 100 - p.usedPercent : null,
     resetsAt: p.resetsAt,
     observedAt: p.observedAt,
     seatSession: p.seatSession,

@@ -19,6 +19,8 @@ import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { WhoamiService } from "../src/domain/whoami-service.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import {
+  resolveWorkflowRigId,
+  rigDeclaresRole,
   rigMemberExists,
   roleResolutionContext,
   tryResolveRoleByCapability,
@@ -124,6 +126,16 @@ describe("archived rig sharing a name with the active rig", () => {
     expect(tryResolveRoleByCapability(roleResolutionContext(db, RIG), "builder")).toBe(`dev-builder1@${RIG}`);
   });
 
+  it("rigDeclaresRole checks the active rig rather than an archived same-name rig with or without boundPod", () => {
+    seat(archivedId, "qa1", "exited", "qa");
+
+    expect(rigDeclaresRole(db, RIG, "qa")).toBe(false);
+    expect(rigDeclaresRole(db, RIG, "qa", "dev")).toBe(false);
+    expect(rigDeclaresRole(db, RIG, "builder")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "builder", "dev")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "builder", "other")).toBe(false);
+  });
+
   function whoami(): WhoamiService {
     return new WhoamiService({
       db,
@@ -169,10 +181,61 @@ describe("archived rig sharing a name with the active rig", () => {
   });
 
   it("an archived rig still answers when no active rig has the name", () => {
+    seat(archivedId, "qa1", "exited", "qa");
     db.prepare("DELETE FROM sessions WHERE node_id IN (SELECT id FROM nodes WHERE rig_id = ?)").run(activeId);
     rigRepo.deleteRig(activeId);
 
     expect(rigMemberExists(db, RIG, `dev-builder1@${RIG}`)).toBe(true);
     expect(rigMemberExists(db, RIG, `dev-builder2@${RIG}`)).toBe(false);
+    expect(rigDeclaresRole(db, RIG, "qa")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "qa", "dev")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "qa", "other")).toBe(false);
+  });
+
+  it("when multiple archived generations share a name, workflow probes resolve the newest generation (created_at DESC, rowid DESC)", () => {
+    seat(archivedId, "legacy1", "exited", "legacy-role");
+    db.prepare("UPDATE rigs SET created_at = '2026-01-01 00:00:00' WHERE id = ?").run(archivedId);
+    // Archive the second generation so both generations are archived.
+    seat(activeId, "modern1", "exited", "modern-role");
+    db.prepare("UPDATE rigs SET created_at = '2026-01-02 00:00:00' WHERE id = ?").run(activeId);
+    rigRepo.archiveRig(activeId);
+
+    expect(resolveWorkflowRigId(db, RIG)).toBe(activeId);
+    expect(rigMemberExists(db, RIG, `dev-modern1@${RIG}`)).toBe(true);
+    expect(rigMemberExists(db, RIG, `dev-legacy1@${RIG}`)).toBe(false);
+    expect(rigDeclaresRole(db, RIG, "modern-role")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "modern-role", "dev")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "legacy-role")).toBe(false);
+    expect(roleResolutionContext(db, RIG)?.candidatesForRig()?.map((c) => c.coordinate)).toContain(`dev-modern1@${RIG}`);
+    expect(roleResolutionContext(db, RIG)?.candidatesForRig()?.map((c) => c.coordinate)).not.toContain(`dev-legacy1@${RIG}`);
+
+    // Equal created_at tie-break: higher rowid (later generation) still wins.
+    db.prepare("UPDATE rigs SET created_at = '2026-01-01 00:00:00' WHERE id = ?").run(activeId);
+    expect(resolveWorkflowRigId(db, RIG)).toBe(activeId);
+    expect(rigMemberExists(db, RIG, `dev-modern1@${RIG}`)).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "modern-role")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "legacy-role")).toBe(false);
+  });
+
+  it("when two unarchived rigs share a name, keeps oldest-first order (created_at ASC)", () => {
+    seat(archivedId, "older1", "running", "older-role");
+    seat(activeId, "newer1", "exited", "newer-role");
+    db.prepare("UPDATE rigs SET archived_at = NULL, created_at = '2026-01-01 00:00:00' WHERE id = ?").run(archivedId);
+    db.prepare("UPDATE rigs SET archived_at = NULL, created_at = '2026-01-02 00:00:00' WHERE id = ?").run(activeId);
+
+    expect(resolveWorkflowRigId(db, RIG)).toBe(archivedId);
+    expect(rigMemberExists(db, RIG, `dev-older1@${RIG}`)).toBe(true);
+    expect(rigMemberExists(db, RIG, `dev-newer1@${RIG}`)).toBe(false);
+    expect(rigDeclaresRole(db, RIG, "older-role")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "newer-role")).toBe(false);
+    expect(roleResolutionContext(db, RIG)?.candidatesForRig()?.map((c) => c.coordinate)).toContain(`dev-older1@${RIG}`);
+    expect(roleResolutionContext(db, RIG)?.candidatesForRig()?.map((c) => c.coordinate)).not.toContain(`dev-newer1@${RIG}`);
+
+    // Equal created_at tie-break: earlier-created active rig still wins.
+    db.prepare("UPDATE rigs SET created_at = '2026-01-01 00:00:00' WHERE id = ?").run(activeId);
+    expect(resolveWorkflowRigId(db, RIG)).toBe(archivedId);
+    expect(rigMemberExists(db, RIG, `dev-older1@${RIG}`)).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "older-role")).toBe(true);
+    expect(rigDeclaresRole(db, RIG, "newer-role")).toBe(false);
   });
 });

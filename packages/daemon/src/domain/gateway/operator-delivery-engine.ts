@@ -13,7 +13,7 @@ import type { DispatchResult } from "./dispatcher.js";
 import type { HumanFragment, LoadResult } from "./human-registry.js";
 import { loadHumanRegistry } from "./human-registry.js";
 import { resolveDefaultPerson } from "./participants.js";
-import { loadConfig } from "./slack/config.js";
+import { readConfig } from "./slack/config.js";
 import { resolveSecret } from "./slack/secrets.js";
 import { resolveHumanDeliveryReadiness } from "./human-readiness.js";
 import { quietHoldFor } from "./human-quiet-windows.js";
@@ -29,6 +29,7 @@ import {
 } from "../return-route.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
+import { permissionPromptOccupants } from "../queue-wake-ladder.js";
 
 export interface OperatorDeliveryEngine {
   /** Read durable pre-marker custody without dispatching or rechecking readiness. */
@@ -47,20 +48,30 @@ export interface OperatorDeliveryEngine {
 
 /** The T+30 fire payload: the ADVERTISED op's shape, the EPISODE key carried
  *  through so the Slice 14 receipt lands current-episode-exact, and the
- *  consult bypass so the already-made decision can never re-defer (AM-F3). */
-export function buildDeferralFirePayload(row: QueueItem, notificationKey: string): Record<string, unknown> {
+ *  consult bypass so the already-made decision can never re-defer (AM-F3).
+ *  #5234: a person's permission-alert delay posts what the operator rung would have posted at once: to that person, under
+ *  the rung's title, marked so its loudness is the person's own decision at post time. */
+export function buildDeferralFirePayload(row: QueueItem, notificationKey: string,
+  opts?: { permissionAlertDelay?: { person: string } }): Record<string, unknown> {
+  const person = opts?.permissionAlertDelay?.person;
   return {
     qitemId: row.qitemId,
     notificationKey,
-    summary: row.summary ?? null,
+    summary: person && person !== row.destinationSession ? escalationSummary(row) : row.summary ?? null,
     body: row.body ?? null,
-    destinationSession: row.destinationSession ?? null,
+    destinationSession: person ?? row.destinationSession ?? null,
     sourceSession: row.sourceSession ?? null,
     ownerNotificationLevel: "ALERT",
     ownerNotificationKind: "human-required",
     tags: [...new Set([...(row.tags ?? []), "escalation"])],
     deliveryDeferralFire: true,
+    ...(person ? { permissionAlertDelay: true } : {}),
   };
+}
+
+/** The title an escalation posts under: the person sees which seat the work waits on. */
+function escalationSummary(row: QueueItem): string {
+  return `Waiting on ${row.destinationSession}: ${row.summary ?? `wake-ladder escalation: ${row.qitemId}`}`;
 }
 
 function describeDecision(d: DeliveryDecision): string {
@@ -77,14 +88,18 @@ function escalatedSeat(row: QueueItem): string {
 function relayBody(row: QueueItem, route: string, relayId: string, notificationKey: string, anchors: string[], reason: string): string {
   const seat = escalatedSeat(row);
   const work = anchors.length ? ` (${anchors.join(", ")})` : "";
-  // Every value is quoted for the shell, and the person's words go in single quotes, so nothing in a name or in their words
-  // is run or changed.
+  // Every value is quoted for the shell. The person's answer goes in a file, which no shell reads, and their words in a send's
+  // reason go in single quotes, so nothing in a name or in their words is run or changed. A seat kept across an upgrade can still
+  // run a rig from before --resolution-file, and this task's words don't change on a retry, so the record names the
+  // single-quoted form for that rig.
   const queue = `OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue`;
   const literal = `Keep their words in single quotes, writing each ' in them as '\\'', so the shell runs and changes nothing in them.`;
   const pickup = `Claim it when you pick it up (${queue} claim ${shellQuote(relayId)}). That tells OpenRig it reached you; it isn't the ` +
     `person's answer or approval, and closing or canceling this task doesn't clear anything at the seat.`;
-  const record = `Record only what they tell you: ${queue} update ${shellQuote(relayId)} --state done --closure-reason no-follow-on ` +
-    `--resolution '<their words>'. ${literal}`;
+  const record = `Record only what they tell you: write their words to a file exactly as they gave them (not through a shell), then run ` +
+    `${queue} update ${shellQuote(relayId)} --state done --closure-reason no-follow-on --resolution-file <that file>. ` +
+    `The file is read as written, so nothing in their words is run or changed. If that rig has no --resolution-file, use ` +
+    `--resolution with their words in single quotes instead, writing each ' in them as '\\''.`;
   const ref = `(OpenRig escalation ${row.qitemId}, notification ${notificationKey})`;
   if (row.tags?.includes("wake-prompt-refusal")) {
     return `${seat} is stopped at a prompt in the work you handed over${work}, and it can't go on until someone answers.\n\n` +
@@ -93,8 +108,8 @@ function relayBody(row: QueueItem, route: string, relayId: string, notificationK
       `Show them the seat, the exact action and the choices. ${record}\n\n` +
       `No other agent passes this answer on. Once you've recorded it, send their choice yourself, as the rigs skill says for a ` +
       `seat's prompt: capture the seat again first (a changed prompt needs a new answer), then ` +
-      `rig send ${shellQuote(seat)} "<key>" --dangerously-interact --reason 'task ${relayId}: <their words>', quoting their words the ` +
-      `same way. A no stays a no, never pick a ` +
+      `rig send ${shellQuote(seat)} "<key>" --dangerously-interact --reason 'task ${relayId}: <their words>'. ${literal} ` +
+      `A no stays a no, never pick a ` +
       `"don't ask again" choice they didn't pick, and never send again while the effect is unknown. If the prompt has gone when ` +
       `you look, tell them it isn't waiting any more and send nothing. OpenRig retires its alert when the seat's prompt reads ` +
       `clear.\n\n${ref}`;
@@ -247,13 +262,14 @@ export function makeOperatorDeliveryEngine(deps: {
       if (!human) {
         return { decision: reg.entities.length ? "undeliverable:no-default-person" : "undeliverable:no-registered-human", resolved: false, dispatched: false };
       }
-      const cfg = loadConfig(deps.home);
+      const { cfg, problem } = readConfig(deps.home);
       // A local carrier remains visible; no new gateway decision belongs to a channel that cannot post.
       // Already-accepted decisions returned above retain gateway custody, even if readiness later changes.
       try {
         const readiness = await (deps.readiness?.(human) ?? resolveHumanDeliveryReadiness({
           human,
           config: cfg,
+          configProblem: problem,
           gatewayState: deps.gatewayState?.() ?? "unavailable",
           botToken: resolveSecret("SLACK_BOT_TOKEN", { envFile: cfg.secretsEnvFile ?? undefined }),
           home: deps.home,
@@ -277,6 +293,10 @@ export function makeOperatorDeliveryEngine(deps: {
         // An escalation is never held, so quiet can't change this rung's decision: a failed quiet read is ignored here
         // rather than blocking the escalation.
         quiet: (() => { try { return quietHoldFor(deps.queueRepo.db, human.entityId, new Date()); } catch { return null; } })(),
+        // #5234: the person's delay for a permission-prompt alert, so the rung's marker says the post waits. The gateway
+        // makes the same decision when it delivers.
+        ...(human.prefs.permissionAlertDelayMinutes !== undefined && permissionPromptOccupants(row.tags).length > 0
+          ? { permissionAlertDelayMinutes: human.prefs.permissionAlertDelayMinutes } : {}),
       });
 
       const payload = {
@@ -284,7 +304,7 @@ export function makeOperatorDeliveryEngine(deps: {
         notificationKey,
         // The person sees which seat the work is waiting on. The sender stays the row's own, so a reply in the thread
         // still goes where the row's posts go.
-        summary: `Waiting on ${row.destinationSession}: ${row.summary ?? `wake-ladder escalation: ${row.qitemId}`}`,
+        summary: escalationSummary(row),
         body: row.body ?? null,
         destinationSession: human.address,
         sourceSession: row.sourceSession ?? null,
