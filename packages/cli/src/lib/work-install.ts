@@ -4,6 +4,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node
 import { parse as parseYaml } from "yaml";
 import { projectMissionsRoot, readFrontmatter, resolveNodeFile } from "./scope/scope-fs.js";
 import { readProjectSkillSelection } from "@openrig/daemon/skill-loadout";
+import { parseAddress, parseMarkdownSections, resolveAddress } from "@openrig/daemon/markdown-address";
 import {
   parseContextSelection,
   resolveSystemWorld,
@@ -30,6 +31,28 @@ export interface WorkInstallPiece {
   path: string;
   exists: boolean;
   source: WorkInstallSource;
+}
+
+/** Delivery reads sections locally; an unresolved section keeps the whole file with an explicit warning. */
+export function readWorkInstallPiece(piece: WorkInstallPiece): {
+  piece: WorkInstallPiece & { content?: string };
+  warnings: string[];
+} {
+  if (!piece.exists) return { piece, warnings: [] };
+  // Keep unreadable-file behavior separate from a section-resolution fallback.
+  const text = readFileSync(piece.path, "utf8");
+  if (!piece.address.includes("#")) return { piece: { ...piece, content: text }, warnings: [] };
+  try {
+    const { headerPath } = parseAddress(piece.address);
+    return { piece: { ...piece, content: resolveAddress(text, headerPath).text }, warnings: [] };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const sections = [...new Set(parseMarkdownSections(text).map((section) => `#${section.headerPath.join("/")}`))];
+    return {
+      piece: { ...piece, content: text },
+      warnings: [`Could not resolve requested section '${piece.address}': ${reason} Available sections: ${sections.join(", ") || "(none)"}. The whole file was delivered.`],
+    };
+  }
 }
 
 export interface WorkInstallPlan {

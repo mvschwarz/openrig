@@ -31,6 +31,8 @@ export function validatePreRestore(
     attachedLogicalIds?: string[];
     /** Whole-rig seats apply keeps down: their own blockers are caveats, not launch blockers. */
     keptDownLogicalIds?: string[];
+    /** Seats this restore leaves as they are (a live session): not restored, so their own restore-only blockers are caveats. */
+    leftInPlaceLogicalIds?: string[];
   },
 ): { blockers: RestoreValidationBlocker[]; warnings: string[] } {
   const blockers: RestoreValidationBlocker[] = [];
@@ -219,7 +221,7 @@ export function validatePreRestore(
   // A seat held for startup (a missing required startup file) is not launched, so it is not on the resumed side here
   // (the maintainer's 3rd review of #3250); restore compares it as a current partner.
   const shared = compareConversations(resumingConversationSeats(data, { ...opts,
-    attachedLogicalIds: [...(opts.attachedLogicalIds ?? []), ...(opts.keptDownLogicalIds ?? [])],
+    attachedLogicalIds: [...(opts.attachedLogicalIds ?? []), ...(opts.keptDownLogicalIds ?? []), ...(opts.leftInPlaceLogicalIds ?? [])],
     heldLogicalIds: heldForStartupLogicalIds(blockers, nodes) }));
   for (const group of shared.groups) {
     warnings.push(`Restore pre-validation: ${describeSharedConversation(group)}`);
@@ -252,14 +254,22 @@ export function validatePreRestore(
 
   // Apply and forecasts use the same drained-slot observation. A kept seat's own blocker is a caveat; rig-wide and
   // other seats' blockers remain unchanged. Match saved node ids through logical ids, as restore does after replacement.
+  // A seat left in place (a live session) isn't restored either: its own blocker is a caveat the same way.
   const kept = new Set(opts.keptDownLogicalIds ?? []);
-  const savedKept = new Set(nodes.filter(node => kept.has(node.logicalId)).map(node => node.id));
-  const keptBlocker = (blocker: RestoreValidationBlocker) =>
-    (!!blocker.nodeId && savedKept.has(blocker.nodeId)) || (!!blocker.logicalId && kept.has(blocker.logicalId));
+  const left = new Set(opts.leftInPlaceLogicalIds ?? []);
+  const seatOf = (blocker: RestoreValidationBlocker, among: ReadonlySet<string>) => {
+    const saved = nodes.filter(node => among.has(node.logicalId)).map(node => node.id);
+    return (!!blocker.nodeId && saved.includes(blocker.nodeId)) || (!!blocker.logicalId && among.has(blocker.logicalId));
+  };
+  const keptBlocker = (blocker: RestoreValidationBlocker) => seatOf(blocker, kept);
+  const leftBlocker = (blocker: RestoreValidationBlocker) => !keptBlocker(blocker) && seatOf(blocker, left);
+  const nameOf = (blocker: RestoreValidationBlocker) => blocker.logicalId ?? nodes.find(node => node.id === blocker.nodeId)?.logicalId ?? "this seat";
   return {
-    blockers: blockers.filter(blocker => !keptBlocker(blocker)),
+    blockers: blockers.filter(blocker => !keptBlocker(blocker) && !leftBlocker(blocker)),
     warnings: [...warnings, ...blockers.filter(keptBlocker).map(blocker =>
-      `${blocker.code}: ${blocker.message} (restore keeps ${blocker.logicalId ?? "this seat"} down, so this doesn't block a restore)`)],
+      `${blocker.code}: ${blocker.message} (restore keeps ${blocker.logicalId ?? "this seat"} down, so this doesn't block a restore)`),
+    ...blockers.filter(leftBlocker).map(blocker =>
+      `${blocker.code}: ${blocker.message} (restore leaves ${nameOf(blocker)} as it is, so this doesn't block a restore)`)],
   };
 }
 

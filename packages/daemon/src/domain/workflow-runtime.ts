@@ -63,6 +63,7 @@ import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 import { disarmAllWorkflowKeepalives, disarmWorkflowKeepalive, ensureWorkflowKeepaliveArmed } from "./workflow-keepalive-arming.js";
 import { evaluateStepDeadline, type WorkflowDeadlineVerdict } from "./workflow-deadline.js";
 import {
+  resolveWorkflowRigId,
   rigDeclaresRole,
   rigMemberExists,
   roleResolutionContext,
@@ -608,7 +609,10 @@ export class WorkflowRuntime {
       if (!boundRig || !boundPod.trim()) {
         throw new WorkflowProjectorError("bound_pod_invalid", "A valid --pod requires a bound rig.", { targetPod: boundPod, boundRig });
       }
-      const pod = this.db.prepare(`SELECT id FROM pods WHERE rig_id = (SELECT id FROM rigs WHERE name = ? ORDER BY archived_at IS NOT NULL, created_at LIMIT 1) AND namespace = ?`).get(boundRig, boundPod);
+      const boundRigId = resolveWorkflowRigId(this.db, boundRig);
+      const pod = boundRigId
+        ? this.db.prepare(`SELECT id FROM pods WHERE rig_id = ? AND namespace = ?`).get(boundRigId, boundPod)
+        : undefined;
       if (!pod) throw new WorkflowProjectorError("bound_pod_unknown", `Pod '${boundPod}' is not registered on rig '${boundRig}'.`, { targetPod: boundPod, boundRig });
     }
     specRow = bindRowToRig(specRow, boundRig, boundPod);

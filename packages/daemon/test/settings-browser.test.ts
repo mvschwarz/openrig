@@ -11,6 +11,7 @@ import { DEFAULT_CONFIG, configPathFor, saveConfig } from "../src/domain/gateway
 import { addHumanFragment, projectionPath } from "../src/domain/gateway/human-registry.js";
 import { DEFAULT_HEALTH_POLICY } from "../src/domain/health-policy.js";
 import { channelStateDigest } from "../src/domain/gateway/channel-operations.js";
+import { configValue } from "../../tui/src/config/config-model.js";
 
 let home: string, store: SettingsStore;
 const credential = "fixture-private-bot-value";
@@ -35,6 +36,21 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); rmSync(home, { recursive: true, force: true }); });
 
 describe("passive CONFIG read view", () => {
+  it("shows the restore audit mode and its actual default in passive settings, including the HTTP browser view", async () => {
+    const key = "policies.claude_compaction.post_restore_audit_mode";
+    expect(entry(key)).toMatchObject({ value: "separate", defaultValue: "separate", visibility: "shown",
+      type: "enum", choices: ["separate", "with_restore"], source: "default" });
+    expect(configValue(entry(key))).toBe("separate");
+    store.set(key, "with_restore");
+    expect(entry(key)).toMatchObject({ value: "with_restore", defaultValue: "separate", visibility: "shown", source: "file" });
+    expect(configValue(entry(key))).toBe("with_restore");
+    const http = new Hono();
+    http.use("*", async (c, next) => { c.set("settingsStore" as never, store as never); await next(); });
+    http.route("/api/config", configRoutes({ home }));
+    const response = await http.request("/api/config?view=browser");
+    const body = await response.json();
+    expect(body.entries.find((e: { key: string }) => e.key === key)).toMatchObject({ value: "with_restore", defaultValue: "separate", visibility: "shown" });
+  });
   it("enumerates actual registry and dynamic entries, while missing structured sources stay distinct", () => {
     const first = read();
     expect(first.entries.filter((e) => e.group === "general").map((e) => e.key)).toEqual([...SETTINGS_VALID_KEYS]);

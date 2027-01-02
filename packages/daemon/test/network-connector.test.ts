@@ -142,6 +142,9 @@ class FakeHub {
   readonly closeFiles = new Map<string, Array<{ name: string; data: string }> | undefined>();
   /** A file this hub refuses whatever it is, with this code and these words. */
   refuseFile: { code: string; message: string } | null = null;
+  refuseCreateFile: { code: string; message: string } | null = null;
+  /** A hub whose create answer names the request's file neither kept nor refused. */
+  silentCreateFile = false;
   /** A hub that hands out an item's files one by one (rig_queue_show offers fileId), as the network hub does since slice 04. */
   handsOutFiles = false;
   /** Each file read whole, by item and file id; and files whose bytes come back other than listed. */
@@ -350,6 +353,9 @@ class FakeHub {
         if (!input.attachments?.length) return { ...created };
         // A create keeps its file and says so as the hub's file outcome does: the kept one by its id (no sha256).
         this.createFiles.set(input.qitemId, input.attachments);
+        // refuseCreateFile: the hub takes the request and refuses its file, saying why (its create answer's attachmentsRefused).
+        if (this.silentCreateFile) return { ...created };
+        if (this.refuseCreateFile) return { ...created, attachments: [], attachmentsRefused: input.attachments.map((f) => ({ name: f.name, ...this.refuseCreateFile! })) };
         const kept = input.attachments.map((f) => this.attach(input.qitemId, f.name, Buffer.from(f.data, "base64"), "application/pdf", "request"));
         return { ...created, attachments: kept.map((k) => ({ ...k, sha256: "" })), attachmentsRefused: [] };
       },
@@ -1982,6 +1988,113 @@ describe("network connector", () => {
       await pass(b.id);
       expect(hub.closeFiles.get("hub-pdf")?.map((f) => f.name)).toEqual(["report.pdf"]);
       expect(Buffer.from(hub.closeFiles.get("hub-pdf")![0]!.data, "base64").equals(PDF)).toBe(true);
+    });
+
+    it("a sent request's file: went, not sent or unknown, from the hub's create answer, in the reply's one file field and kept on its record", async () => {
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      hub.refuseCreateFile = { code: "file_too_large", message: "plan.pdf is too big." };
+      const refused = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-file-refused", body: "Read the plan.", file: plan });
+      expect(refused.state).toBe("sent");
+      expect(refused.file).toEqual({ name: "plan.pdf", outcome: "not_sent", code: "file_too_large",
+        message: "plan.pdf didn't go with the request: plan.pdf is too big. The request went without it." });
+      expect(refused.message).toContain("plan.pdf didn't go with the request: plan.pdf is too big. The request went without it.");
+      expect(refused).not.toHaveProperty("attachmentsRefused");
+      hub.refuseCreateFile = null;
+      const kept = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-file-kept", body: "Read the plan.", file: plan });
+      expect(kept.file).toMatchObject({ name: "plan.pdf", outcome: "went" });
+      // The hub took the request and named its file neither kept nor refused: unknown, said as unknown.
+      hub.silentCreateFile = true;
+      const silent = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-file-silent", body: "Read the plan.", file: plan });
+      expect(silent.file).toEqual({ name: "plan.pdf", outcome: "unknown", message: "plan.pdf went to the hub with the request; the hub didn't say whether it kept it." });
+      hub.silentCreateFile = false;
+      const words = await originateNetworkRequest(deps, b, { peer: PEER, requestId: "qitem-no-file", body: "No file here." });
+      expect(words.file).toBeUndefined();
+      const rows = deps.db.prepare("SELECT local_qitem_id, file_outcome FROM network_requests WHERE local_qitem_id IN ('qitem-file-refused', 'qitem-file-kept', 'qitem-file-silent', 'qitem-no-file') ORDER BY local_qitem_id").all() as Array<{ local_qitem_id: string; file_outcome: string | null }>;
+      expect(rows.map((r) => [r.local_qitem_id, r.file_outcome ? JSON.parse(r.file_outcome).outcome : null])).toEqual([["qitem-file-kept", "went"], ["qitem-file-refused", "not_sent"], ["qitem-file-silent", "unknown"], ["qitem-no-file", null]]);
+    });
+
+    it("a same-id retry keeps its file's recorded outcome: a refusal stays not sent, a kept file stays went when the hub lists it no longer", async () => {
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      hub.refuseCreateFile = { code: "file_too_large", message: "plan.pdf is too big." };
+      const input = { peer: PEER, requestId: "qitem-file-retry-refused", body: "Read the plan.", file: plan };
+      expect((await originateNetworkRequest(deps, b, input)).file?.outcome).toBe("not_sent");
+      hub.refuseCreateFile = null;
+      const again = await originateNetworkRequest(deps, b, input);
+      expect(again.state).toBe("sent");
+      expect(again.message).toContain("was already sent to");
+      expect(again.file).toMatchObject({ name: "plan.pdf", outcome: "not_sent", code: "file_too_large" });
+      expect(hub.creates).toBe(1);
+      // Went, then the hub's listing no longer shows it: a later absence never erases the recorded outcome.
+      const keptInput = { peer: PEER, requestId: "qitem-file-retry-kept", body: "Read the plan.", file: plan };
+      expect((await originateNetworkRequest(deps, b, keptInput)).file?.outcome).toBe("went");
+      hub.files.delete(networkHubRequestId(b, keptInput.requestId));
+      expect((await originateNetworkRequest(deps, b, keptInput)).file?.outcome).toBe("went");
+    });
+
+    it("the connector's own read-back after a lost create keeps the file's outcome too, so a later retry says it went", async () => {
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      const input = { peer: PEER, requestId: "qitem-file-pass", body: "Read the plan.", file: plan };
+      const hubId = networkHubRequestId(b, input.requestId);
+      hub.loseCreateAnswer.add(hubId);
+      expect((await originateNetworkRequest(deps, b, input)).state).toBe("unknown");
+      hub.attach(hubId, "plan.pdf", PDF, "application/pdf", "request");
+      await runNetworkBindingPass(deps, b);   // the connector finds it on the hub and confirms it
+      hub.files.delete(hubId);
+      const again = await originateNetworkRequest(deps, b, input);
+      expect(again.message).toContain("was already sent to");
+      expect(again.file).toMatchObject({ name: "plan.pdf", outcome: "went" });
+      expect(hub.creates).toBe(1);
+    });
+
+    it("a read-back counts only a file the hub says is the request's: one it lists with no side stays not known", async () => {
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      const input = { peer: PEER, requestId: "qitem-file-sideless", body: "Read the plan.", file: plan };
+      const hubId = networkHubRequestId(b, input.requestId);
+      hub.loseCreateAnswer.add(hubId);
+      expect((await originateNetworkRequest(deps, b, input)).state).toBe("unknown");
+      hub.attach(hubId, "plan.pdf", PDF, "application/pdf");   // the same bytes, with no side said
+      expect((await originateNetworkRequest(deps, b, input)).file?.outcome).toBe("unknown");
+    });
+
+    it("a create whose answer was lost: its retry says went only when the hub lists this file on the request, else unknown, never not sent", async () => {
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      // Lost, and the hub lists no file of this request's: another file's sha256, and this one on the answer's side, aren't it.
+      const input = { peer: PEER, requestId: "qitem-file-lost", body: "Read the plan.", file: plan };
+      const hubId = networkHubRequestId(b, input.requestId);
+      hub.loseCreateAnswer.add(hubId);
+      const lost = await originateNetworkRequest(deps, b, input);
+      expect(lost.state).toBe("unknown");
+      expect(lost.file).toBeUndefined();
+      hub.attach(hubId, "plan.pdf", "other bytes", "application/pdf", "request");
+      hub.attach(hubId, "plan.pdf", PDF, "application/pdf", "answer");
+      const unknown = await originateNetworkRequest(deps, b, input);
+      expect(unknown.state).toBe("sent");
+      expect(unknown.file).toEqual({ name: "plan.pdf", outcome: "unknown", message: "Whether plan.pdf went with the request isn't known." });
+      // Confirmed since: a retry reads its record, never the hub again, and nothing kept says it went: still not known, never not sent.
+      const again = await originateNetworkRequest(deps, b, input);
+      expect(again.message).toContain("was already sent to");
+      expect(again.file?.outcome).toBe("unknown");
+      expect(hub.creates).toBe(1);
+      // Lost, and the hub lists this very file with the request: the retry that reads the hub says went, and it's kept.
+      const keptInput = { peer: PEER, requestId: "qitem-file-lost-kept", body: "Read the plan.", file: plan };
+      const keptHubId = networkHubRequestId(b, keptInput.requestId);
+      hub.loseCreateAnswer.add(keptHubId);
+      expect((await originateNetworkRequest(deps, b, keptInput)).state).toBe("unknown");
+      hub.attach(keptHubId, "plan.pdf", PDF, "application/pdf", "request");
+      expect((await originateNetworkRequest(deps, b, keptInput)).file).toMatchObject({ name: "plan.pdf", outcome: "went" });
+      hub.files.delete(keptHubId);
+      expect((await originateNetworkRequest(deps, b, keptInput)).file?.outcome).toBe("went");
+      expect(hub.creates).toBe(2);
     });
 
     it("rig network request --file sends the file with the request, and the answer's files come back saved and named in the resolution", async () => {
