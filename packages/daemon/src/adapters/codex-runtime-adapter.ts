@@ -4058,7 +4058,7 @@ function stripUnpairedActivityHooks(content: string, current?: string): string {
 
 /** OpenRig's events that a parsed config.toml's or hooks.json's `hooks` still runs OpenRig's activity relay for. */
 function eventsRunningOpenRigRelay(hooks: unknown, current?: string): string[] {
-  const runs = (command: unknown) => isOpenRigRelayCommand(command) || (current !== undefined && command === current);
+  const runs = (command: unknown) => callsOpenRigRelay(command, current);
   return OPENRIG_ACTIVITY_HOOK_EVENTS.filter((event) => {
     const groups = (hooks as Record<string, unknown> | null | undefined)?.[event];
     return Array.isArray(groups) && groups.some((group) => {
@@ -4172,10 +4172,18 @@ function openRigActivityGroup(command: string): { hooks: Array<Record<string, un
 /** Where OpenRig's activity relay ships, in this install or an earlier one (the absolute path moves on upgrade). */
 const OPENRIG_ACTIVITY_RELAY_SUFFIX = "/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs";
 
-/** A hook command that runs OpenRig's own shipped activity relay, not a person's script that shares its name. */
+/** A hook command that runs OpenRig's own shipped activity relay and nothing else: not a person's script that shares its
+ *  name, nor one command string that also runs something of theirs. */
 function isOpenRigRelayCommand(command: unknown): boolean {
-  const relay = typeof command === "string" ? /^node "(.*)"$/.exec(command)?.[1] : undefined;
+  const relay = typeof command === "string" ? /^node "([^"]*)"$/.exec(command)?.[1] : undefined;
   return relay !== undefined && relay.replaceAll("\\", "/").endsWith(OPENRIG_ACTIVITY_RELAY_SUFFIX);
+}
+
+/** A hook command that runs OpenRig's relay anywhere in it, alone or with other commands: what the hooks-off warning looks
+ *  for. Removal takes only a command that runs nothing else (isOpenRigRelayCommand). */
+function callsOpenRigRelay(command: unknown, current?: string): boolean {
+  return typeof command === "string" && ((current !== undefined && command.includes(current))
+    || [...command.matchAll(/node "[^"]*"/g)].some(([call]) => isOpenRigRelayCommand(call)));
 }
 
 /** OpenRig's own group, exactly as it authors it: no matcher, and one handler with only our fields, our status and
