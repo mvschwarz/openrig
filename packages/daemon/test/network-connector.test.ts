@@ -6798,6 +6798,8 @@ describe("network connector", () => {
       // The hub hands the asker each person's note once, as a direct message marked shown, and keeps every one on the request as a
       // note-only transition (with the latest as personNote). These wrap the fake hub's session with both, and its team with who's a person.
       const DANA = "conpersondanaaaaaaaaaaaaaaaaa", LEE = "conpersonleeaaaaaaaaaaaaaaaaa", AGENT = "conagentpeeraaaaaaaaaaaaaaaaa";
+      // Writers the team lists with no kind, or a kind this daemon doesn't know (a newer hub's): neither is read as an agent.
+      const NOKIND = "connokindwriteraaaaaaaaaaaaaa", NEWKIND = "connewkindwriteraaaaaaaaaaaaa";
       const notes = new Map<string, Array<{ id: string; at: string; by: string; byConnection: string | null; text: string }>>();
       // teamHangs: the hub-client module whose HubError the quiet hub throws (a fresh module after vi.resetModules has its own class).
       let carry: HubCarriedMessage[] = [], teamReads = 0, teamFails = 0, teamHangs: false | { HubError: typeof HubError } = false;
@@ -6834,7 +6836,7 @@ describe("network connector", () => {
               if (teamFails > 0) { teamFails--; throw new HubError("unavailable", "The hub didn't answer."); }
               const t = await session.team(rig) as Record<string, unknown>;
               return { ...t, seats: [...((t.seats as unknown[]) ?? []), { connection: DANA, kind: "person", label: "Dana" }, { connection: LEE, kind: "person", label: "Lee" },
-                { connection: AGENT, kind: "agent", label: "Reviewer" }] };
+                { connection: AGENT, kind: "agent", label: "Reviewer" }, { connection: NOKIND, label: "Sam" }, { connection: NEWKIND, kind: "guest", label: "Kai" }] };
             },
             carried: () => mine.splice(0) };
         };
@@ -7509,6 +7511,95 @@ describe("network connector", () => {
         expect(danaSaid()).toEqual(["Dana noted on your network request: One more thing."]);
         expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-owed-ended'").get()).toEqual({ settled: 1, outcome: "done" });
         expect(repo.getById("req-owed-ended")).toMatchObject({ state: "done", resolution: "Fine." });
+      });
+
+      // Red before: a note the pass's own read found but couldn't write left the receipt unmarked, so a local close before the next
+      // pass settled it without a read, and the note was spent.
+      it("a note a pass reads but can't write stays owed through a local close: a later pass delivers it, once", async () => {
+        const b = bind(), X = networkHubRequestId(b, "req-read-owed");
+        await send(b.id, "req-read-owed");
+        note(X, DANA, "Check the totals.");
+        const writes = failingWrites();
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await pass(b.id);
+        expect(writes.state.failed).toBeGreaterThanOrEqual(1);
+        close(b, "req-read-owed");
+        writes.state.failing = false;
+        await pass(b.id);
+        await pass(b.id);
+        writes.restore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Check the totals."]);
+        expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-read-owed'").get()).toEqual({ settled: 1, outcome: "local_closed" });
+      });
+
+      // Red before: the owed mark was written, so the message wasn't kept; but the request's read has no note in its words (no
+      // transition matches it), so nothing brought it again.
+      it("a message on a request that matches no note, whose first write fails, is delivered by a later pass, once", async () => {
+        const b = bind(), X = networkHubRequestId(b, "req-no-match");
+        await send(b.id, "req-no-match");
+        const writes = failingWrites();
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        carry = [copyOf(X, "Dana", new Date().toISOString(), "Call me when you can.")];
+        await pass(b.id);
+        expect(writes.state.failed).toBeGreaterThanOrEqual(1);
+        writes.state.failing = false;
+        await pass(b.id);
+        await pass(b.id);
+        writes.restore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Call me when you can."]);
+      });
+
+      // Red before: a team entry whose kind wasn't "person" was recorded as an agent, so its notes were left out while the pass said
+      // everything was delivered. Only the kinds the hub names as not a person's (agent, infrastructure) are left out.
+      it("a writer the team lists with no kind, or a kind not known here, is delivered (failing open); an agent's note still isn't", async () => {
+        const b = bind(), X = networkHubRequestId(b, "req-kinds");
+        await send(b.id, "req-kinds");
+        note(X, NOKIND, "From a seat with no kind.");
+        note(X, NEWKIND, "From a newer kind of seat.");
+        note(X, AGENT, "Progress: 40%.");
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await pass(b.id);
+        await pass(b.id);
+        warn.mockRestore();
+        expect(delivered().map((i) => i.summary.replace(/^.* noted on your network request: /, ""))).toEqual(["From a seat with no kind.", "From a newer kind of seat."]);
+      });
+
+      // Red before: the loop went on after a failed write, so the second note was delivered first and the first came after it.
+      it("when one note's write fails, the later ones wait for it: they arrive oldest first", async () => {
+        const b = bind(), X = networkHubRequestId(b, "req-order");
+        await send(b.id, "req-order");
+        note(X, DANA, "First: which branch?");
+        note(X, DANA, "Second: never mind, main.");
+        const create = repo.create.bind(repo);
+        let once = true;
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (once && input.summary?.includes("First: which branch?")) { once = false; throw new Error("disk full"); }
+          return create(input);
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await pass(b.id);
+        await pass(b.id);
+        spy.mockRestore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: First: which branch?", "Dana noted on your network request: Second: never mind, main."]);
+        expect(noteLines("req-order")).toEqual(["Dana, on the network: First: which branch?", "Dana, on the network: Second: never mind, main."]);
+      });
+
+      // Red before: the pass's finally delivered what the hub handed over with a new hub read after shutdown had aborted it, so a
+      // stalled hub could hold shutdown past its budget. Now, once aborted, each message is written here as it is.
+      it("messages handed over when shutdown aborts a pass are written here as they are, with no new hub call", async () => {
+        const b = bind(), Y = await closedHere(b, "req-stop-y"), X = networkHubRequestId(b, "req-stop-x");
+        await send(b.id, "req-stop-x");
+        note(Y, DANA, "Add the date.");
+        const stop = new AbortController();
+        handsOver.set(X, () => { stop.abort(); return [copyOf(Y, "Dana", lastAt(Y), "Add the date.")]; });
+        const connect = deps.connect!;
+        let afterStop = 0;
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await runNetworkBindingPass({ ...deps, connect: async (url, token, signal) => { if (stop.signal.aborted) afterStop++; return connect(url, token, signal); } },
+          bindings.get(b.id)!, { signal: stop.signal }).catch(() => undefined);
+        warn.mockRestore();
+        expect(afterStop).toBe(0);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Add the date."]);
       });
 
       const until = async (ready: () => boolean) => { for (let i = 0; i < 400 && !ready(); i++) await new Promise((r) => setTimeout(r, 5)); expect(ready()).toBe(true); };

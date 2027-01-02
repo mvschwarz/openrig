@@ -106,6 +106,24 @@ function owedOutcome(outcome: string | null): string | null | undefined {
   const colon = outcome.indexOf(":");
   return colon < 0 ? null : outcome.slice(colon + 1);
 }
+/** Marks a receipt's notes owed (a new mark each time; compare-and-set on the outcome read): an unsettled receipt is marked, and a settled
+ *  one whose local item is closed (closed here, or ended on the hub) is opened again, keeping its outcome to give back. A refused request
+ *  (never on the hub) or a mirror's isn't opened again. -> whether a mark was written. */
+function markNotesOwed(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, localQitemId: string): boolean {
+  const row = deps.db.prepare("SELECT settled_at, outcome, mirror_of FROM network_requests WHERE local_qitem_id = ?").get(localQitemId) as
+    Pick<RequestRow, "settled_at" | "outcome" | "mirror_of"> | undefined;
+  if (!row) return false;
+  if (!row.settled_at) {
+    if (row.outcome !== null && owedOutcome(row.outcome) === undefined) return false;
+    return deps.db.prepare("UPDATE network_requests SET outcome = ? WHERE local_qitem_id = ? AND settled_at IS NULL AND outcome IS ?")
+      .run(owedMark(owedOutcome(row.outcome)), localQitemId, row.outcome).changes > 0;
+  }
+  const local = deps.queueRepo.getById(localQitemId);
+  if (row.mirror_of || row.outcome === "refused" || !local || !LOCAL_CLOSED.has(local.state)) return false;
+  return deps.db.prepare("UPDATE network_requests SET settled_at = NULL, outcome = ? WHERE local_qitem_id = ? AND settled_at IS NOT NULL AND outcome IS ?")
+    .run(owedMark(row.outcome), localQitemId, row.outcome).changes > 0;
+}
+
 /** How many local handoffs a local item's chain is followed through, for its result and its turn to report. */
 export const FINAL_ITEM_HOPS = 20;
 
@@ -320,10 +338,11 @@ export function takeLeftCarried(bindingId: string): HubCarriedMessage[] {
  *  reads unavailable. The hub marks the messages it hands over with any answer as shown, so whatever the call was for, they're
  *  delivered before its connection ends (with the queue at hand; otherwise by the binding's next pass). */
 async function withHub<T>(deps: Pick<NetworkRequestDeps, "connect" | "hubTimeoutMs"> & Partial<Pick<NetworkRequestDeps, "db" | "queueRepo">>, binding: NetworkBinding, token: string,
-  use: (hub: HubSession) => Promise<T>): Promise<T> {
+  use: (hub: HubSession) => Promise<T>, signal?: AbortSignal): Promise<T> {
   const timeoutMs = deps.hubTimeoutMs ?? HUB_TIMEOUT_MS;
-  // Counted on the wall clock too, so a machine suspended under the call ends it on resume (hub-deadline.ts).
-  const deadline = hubDeadline(timeoutMs);
+  // Counted on the wall clock too, so a machine suspended under the call ends it on resume (hub-deadline.ts). The owner's signal (a
+  // shutdown) ends it too.
+  const deadline = hubDeadline(timeoutMs, signal ? { signal } : undefined);
   let hub: HubSession | null = null;
   try {
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
@@ -336,7 +355,7 @@ async function withHub<T>(deps: Pick<NetworkRequestDeps, "connect" | "hubTimeout
     const left = hub?.carried?.() ?? [];
     if (left.length) {
       if (deps.db && deps.queueRepo) {
-        await deliverCarriedMessages({ ...deps, db: deps.db, queueRepo: deps.queueRepo }, binding, left, token)
+        await deliverCarriedMessages({ ...deps, db: deps.db, queueRepo: deps.queueRepo }, binding, left, token, signal)
           .catch((error) => { console.warn(`[network] Messages the hub handed ${binding.id} weren't delivered now (${error instanceof Error ? error.message : String(error)}); the next pass delivers them.`); leaveCarried(binding.id, left); });
       } else leaveCarried(binding.id, left);
     }
@@ -1779,9 +1798,15 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
     // People's notes on it: the hub hands the asker each one once as a direct message, and keeps every one on the request as a
     // note-only transition. These are the durable copies, so a note whose message was handed over and lost still reaches the seat,
     // read here before the request's answer settles it.
-    // A note that couldn't be brought to the seat now keeps the request from settling in this pass, so the next pass reads it again
-    // rather than retiring a note still owed (the hub names no person's note on a closed request). Other requests go on.
-    if (shown.notes?.length && !(await deliverRequestNotes(deps, binding, hub, { receipt, local }, shown))) continue;
+    // A note that couldn't be brought to the seat now keeps the request from settling in this pass, and is marked owed, so the next pass
+    // reads it again rather than retiring it, a local close before then included (the hub names no person's note on a closed request).
+    // Other requests go on.
+    if (shown.notes?.length && !(await deliverRequestNotes(deps, binding, hub, { receipt, local }, shown))) {
+      try { markNotesOwed(deps, receipt.local_qitem_id); } catch (error) {
+        console.warn(`[network] Notes owed on ${receipt.local_qitem_id} couldn't be marked (${error instanceof Error ? error.message : String(error)}); the next pass reads it again while it's open.`);
+      }
+      continue;
+    }
     // Confirmed before this pass, or now: either way, a wait for its outside contact that's still recorded is over.
     if (!receipt.hub_created_at) confirmOnHub(deps, receipt, now);
     else endOutsideWait(deps, receipt, now);
@@ -2049,12 +2074,14 @@ async function deliverRequestNotes(deps: Pick<NetworkRequestDeps, "db" | "queueR
   const pending = candidates.filter((n) => known.get(n.byConnection!) !== false);
   if (!pending.length) { if (unmatched) tell(`read ${read.length} (own ${own}, agents ${agents}), none pending, but the hub's latest person's note matched no note read.`); return true; }
   const persons = pending.filter((n) => known.get(n.byConnection!) === true).length, unknown = pending.filter((n) => !known.has(n.byConnection!)).length;
+  // Oldest first: at the first that can't be written now, the rest wait for it, so the next pass brings them in order.
   let all = true, delivered = 0, failed = 0;
   for (const n of pending) {
-    const ok = await deliverNetworkNote(deps, binding, target, { by: writerName(n), text: n.text }, noteItemId(hubId, n.id));
-    if (ok) delivered++; else { failed++; all = false; }
+    if (await deliverNetworkNote(deps, binding, target, { by: writerName(n), text: n.text }, noteItemId(hubId, n.id))) { delivered++; continue; }
+    failed++; all = false; break;
   }
-  tell(`read ${read.length} (own ${own}, agents ${agents}); pending ${pending.length} (persons ${persons}, kind unknown ${unknown}); delivered ${delivered}, failed ${failed}${failed ? ", so it's read again next pass" : ""}${unmatched ? "; the hub's latest person's note matched no note read" : ""}.`);
+  const waited = pending.length - delivered - failed;
+  tell(`read ${read.length} (own ${own}, agents ${agents}); pending ${pending.length} (persons ${persons}, kind unknown ${unknown}); delivered ${delivered}, failed ${failed}${waited ? `, waiting ${waited}` : ""}${failed ? ", so it's read again next pass" : ""}${unmatched ? "; the hub's latest person's note matched no note read" : ""}.`);
   return all;
 }
 
@@ -2066,7 +2093,7 @@ async function learnTeam(binding: NetworkBinding, hub: HubSession, localId: stri
   personConnections.set(binding.id, known);
   try {
     for (const e of teamEntries(await hub.team())) {
-      known.set(e.connection, e.person);
+      if (e.person !== null) known.set(e.connection, e.person);
       if (e.person && e.name) personName.set(e.connection, e.name);
     }
     return true;
@@ -2080,11 +2107,14 @@ async function learnTeam(binding: NetworkBinding, hub: HubSession, localId: stri
 const noteWriterName = (n: { by: string; byConnection: string | null }): string =>
   (n.byConnection ? personName.get(n.byConnection) : undefined) ?? (n.by.split("@")[0] || "Someone on the network");
 
-/** rig_team's entries by connection: whether each is a person's (kind "person") and the name it shows. */
-function teamEntries(team: Record<string, unknown>): Array<{ connection: string; person: boolean; name: string }> {
+/** The kinds rig_team names that aren't a person's. Any other kind, or none, is left unclassified, so its notes are delivered. */
+const NOT_PERSON_KINDS = new Set(["agent", "infrastructure"]);
+/** rig_team's entries by connection: whether each is a person's (kind "person"; null when its kind isn't one the hub names) and the name
+ *  it shows. */
+function teamEntries(team: Record<string, unknown>): Array<{ connection: string; person: boolean | null; name: string }> {
   const list = (Array.isArray(team.seats) ? team.seats : Array.isArray(team.agents) ? team.agents : []) as Array<Record<string, unknown>>;
   return list.filter((e) => typeof e?.connection === "string" && e.connection)
-    .map((e) => ({ connection: e.connection as string, person: e.kind === "person",
+    .map((e) => ({ connection: e.connection as string, person: e.kind === "person" ? true : NOT_PERSON_KINDS.has(String(e.kind)) ? false : null,
       name: typeof e.label === "string" && e.label.trim() ? e.label.trim() : typeof e.name === "string" ? e.name.trim() : "" }));
 }
 
@@ -2166,32 +2196,17 @@ async function deliverNetworkNote(deps: Pick<NetworkRequestDeps, "db" | "queueRe
  *  request or no record of that, is kept for the binding's next pass while the daemon runs. Any other message goes to the binding's
  *  seat by its message id. */
 export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db" | "queueRepo" | "connect" | "hubTimeoutMs">, binding: NetworkBinding,
-  messages: readonly HubCarriedMessage[], token?: string | null): Promise<void> {
+  messages: readonly HubCarriedMessage[], token?: string | null, signal?: AbortSignal): Promise<void> {
   let total = 0, onRequest = 0, read = 0, copies = 0, other = 0, failed = 0;
-  // A note that couldn't be written here stays owed on its request's receipt, read again before it settles, whatever becomes of its local
-  // item meanwhile (reconcile):
-  //  - an unsettled receipt is marked owed, so a local close before the next pass still reads its notes;
-  //  - a settled one whose local item is closed (closed here, or ended on the hub) is opened again, keeping its outcome to give back.
-  //  A refused request (never on the hub) or a mirror's isn't opened again. Then, and when the mark can't be written, the message is
-  //  kept for the next pass while the daemon runs.
+  // A note that couldn't be written here stays owed on its request's receipt (markNotesOwed), read again before it settles, whatever
+  // becomes of its local item meanwhile. The message itself is kept for the next pass too, while the daemon runs: a message whose words
+  // match no note on the request (no transition brings it) is delivered only by that. Its note's transition, or its own message id,
+  // still stops a second copy.
   const owe = (receipt: RequestRow, message: HubCarriedMessage) => {
-    try {
-      const row = deps.db.prepare("SELECT settled_at, outcome, mirror_of FROM network_requests WHERE local_qitem_id = ?").get(receipt.local_qitem_id) as
-        Pick<RequestRow, "settled_at" | "outcome" | "mirror_of"> | undefined;
-      const local = row ? deps.queueRepo.getById(receipt.local_qitem_id) : null;
-      // A new mark each time, an unsettled one already owed included: a read already under way, which may not hold this note, can't settle it.
-      const changed = !row ? 0
-        : !row.settled_at ? (row.outcome === null || owedOutcome(row.outcome) !== undefined
-          ? deps.db.prepare("UPDATE network_requests SET outcome = ? WHERE local_qitem_id = ? AND settled_at IS NULL AND outcome IS ?").run(owedMark(owedOutcome(row.outcome)), receipt.local_qitem_id, row.outcome).changes : 0)
-        : !row.mirror_of && row.outcome !== "refused" && local && LOCAL_CLOSED.has(local.state)
-          ? deps.db.prepare("UPDATE network_requests SET settled_at = NULL, outcome = ? WHERE local_qitem_id = ? AND settled_at IS NOT NULL AND outcome IS ?")
-            .run(owedMark(row.outcome), receipt.local_qitem_id, row.outcome).changes
-          : 0;
-      if (!changed) leaveCarried(binding.id, [message]);
-    } catch (error) {
+    try { markNotesOwed(deps, receipt.local_qitem_id); } catch (error) {
       console.warn(`[network] A note owed on ${receipt.local_qitem_id} couldn't be recorded (${error instanceof Error ? error.message : String(error)}); it's kept for the next pass.`);
-      leaveCarried(binding.id, [message]);
     }
+    leaveCarried(binding.id, [message]);
   };
   // Each message with the number of the batch it came in; a read remembers the batch it began in.
   let batch = 0, quiet = false, teamLooked = false;
@@ -2202,9 +2217,10 @@ export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db"
   };
   /** `use` on a view of its own, bounded; what its answers hand over joins the queue. -> its result, or null when the hub can't be used. */
   const onHub = async <T>(use: (view: HubSession) => Promise<T>): Promise<T | null> => {
-    if (!token || quiet) return null;
+    // Once the owner has stopped (a shutdown), no new hub call: the message is written here as it is.
+    if (!token || quiet || signal?.aborted) return null;
     try {
-      return await withHub(deps, binding, token, async (view) => { try { return await use(view); } finally { more(view); } });
+      return await withHub(deps, binding, token, async (view) => { try { return await use(view); } finally { more(view); } }, signal);
     } catch (error) {
       if (error instanceof HubError && error.kind === "unavailable") quiet = true;
       console.warn(`[network] A request couldn't be read for a message the hub handed ${binding.id} (${error instanceof Error ? error.message : String(error)}); ${quiet ? "this round's messages are" : "the message is"} delivered as they are.`);
