@@ -60,7 +60,14 @@ export interface NetworkRequestResult {
   message: string;
   /** The hub's own answer to a refused call, as it came, for diagnosis; `message` is the explanation to show. */
   hubDetail?: string;
+  /** A sent request's file, as the hub answered for it: it went (the hub kept it with the request), wasn't sent (the hub refused it, with
+   *  its code), or unknown (the hub didn't say, or its answer was lost). Present only for a sent request that carries a file, so a caller
+   *  can say what became of it (Studio's "sent without the picture") without reading `message`. */
+  file?: NetworkRequestFile;
 }
+
+/** What became of a sent request's file. Only the hub's own answer makes it "went" or "not_sent"; anything else is "unknown". */
+export interface NetworkRequestFile { name: string; outcome: "went" | "not_sent" | "unknown"; code?: string; message: string }
 
 interface RequestRow {
   local_qitem_id: string; binding_id: string; node_id: string; hub_url: string; hub_seat: string; connection_id: string | null; peer: string;
@@ -485,21 +492,56 @@ function sendRoots(deps: Pick<NetworkRequestDeps, "filesAllowlist" | "home">, bi
 /** The tag that records a request's file by its sha256 (its path is the local item's evidenceRef). */
 const REQUEST_FILE_TAG = "network-request-file:";
 const requestFileTag = (local: Pick<QueueItem, "tags"> | null | undefined): string | null => local?.tags?.find((t) => t.startsWith(REQUEST_FILE_TAG)) ?? null;
-/** What became of a request's file at its create, from the hub's own answer: it went (the hub kept it), or why it didn't. */
-function requestFileWords(name: string, read: NetworkSendFile | null, sha: string, created: Partial<HubCloseResult>): string {
-  const said = name.replace(/\s+/g, " ");
-  if (!read || "skipped" in read) return `${said} didn't go with the request: ${read && "skipped" in read ? read.skipped : "it couldn't be read"} now. The request went without it.`;
-  if (read.sha256 !== sha) return `${said} didn't go with the request: it changed after the request was recorded. The request went without it.`;
-  const refused = created.attachmentsRefused?.find((r) => r.name === read.name) ?? created.attachmentsRefused?.[0];
-  if (refused) return `${said} didn't go with the request: ${refused.message.replace(/\.$/, "")}. The request went without it.`;
-  const kept = created.attachments?.find((f) => f.name === read.name) ?? created.attachments?.[0];
-  return kept ? `${said} went with the request (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).` : `${said} went to the hub with the request; the hub didn't say whether it kept it.`;
+/** What became of a request's file at its create, from the hub's own answer: it went (the hub kept it), the hub refused it, or the hub
+ *  didn't say. The create only runs with the file as it was recorded (a file that can't be read or changed stops the request before it). */
+function requestFileOutcome(said: string, sentName: string, created: Partial<HubCloseResult>): NetworkRequestFile {
+  const refused = created.attachmentsRefused?.find((r) => r.name === sentName) ?? created.attachmentsRefused?.[0];
+  if (refused) return { name: said, outcome: "not_sent", code: String(refused.code ?? ""), message: `${said} didn't go with the request: ${String(refused.message ?? "").replace(/\.$/, "")}. The request went without it.` };
+  const kept = created.attachments?.find((f) => f.name === sentName) ?? created.attachments?.[0];
+  return kept ? { name: said, outcome: "went", message: `${said} went with the request (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).` }
+    : { name: said, outcome: "unknown", message: `${said} went to the hub with the request; the hub didn't say whether it kept it.` };
+}
+const fileSaid = (ref: string): string => path.basename(ref).replace(/\s+/g, " ");
+/** The outcome kept on the request's record for this file (its sha256), or null: none kept, another file's, or unreadable. */
+function keptFileOutcome(deps: NetworkRequestDeps, requestId: string, sha: string): NetworkRequestFile | null {
+  const row = deps.db.prepare("SELECT file_outcome FROM network_requests WHERE local_qitem_id = ?").get(requestId) as { file_outcome: string | null } | undefined;
+  try {
+    const kept = row?.file_outcome ? JSON.parse(row.file_outcome) as Partial<NetworkRequestFile> & { sha256?: string } : null;
+    if (!kept || kept.sha256 !== sha || !["went", "not_sent", "unknown"].includes(String(kept.outcome)) || typeof kept.name !== "string" || typeof kept.message !== "string") return null;
+    return { name: kept.name, outcome: kept.outcome!, ...(typeof kept.code === "string" && kept.code ? { code: kept.code } : {}), message: kept.message };
+  } catch { return null; }
+}
+/** Keeps a file's outcome on the request's record: a known one (went, not sent) over nothing or an unknown; an unknown only over nothing.
+ *  A known outcome is never replaced, so a later read that doesn't list the file can't erase it. */
+function keepFileOutcome(deps: NetworkRequestDeps, requestId: string, sha: string, file: NetworkRequestFile): void {
+  const prior = keptFileOutcome(deps, requestId, sha);
+  if (prior && (prior.outcome !== "unknown" || file.outcome === "unknown")) return;
+  deps.db.prepare("UPDATE network_requests SET file_outcome = ? WHERE local_qitem_id = ?").run(JSON.stringify({ sha256: sha, ...file }), requestId);
+}
+/** A sent request's file for its reply: the outcome its record keeps; else, read back by the same id, went when the hub lists this file
+ *  (its sha256) on the request's side; else unknown. Never a refusal the hub didn't give, and nothing for a request without a file. */
+function sentFile(deps: NetworkRequestDeps, receipt: RequestRow, outcome?: CreateOutcome): NetworkRequestFile | undefined {
+  const local = deps.queueRepo.getById(receipt.local_qitem_id), tag = requestFileTag(local);
+  if (!tag || !local?.evidenceRef) return undefined;
+  const sha = tag.slice(REQUEST_FILE_TAG.length), said = fileSaid(local.evidenceRef);
+  const kept = keptFileOutcome(deps, receipt.local_qitem_id, sha);
+  if (kept && kept.outcome !== "unknown") return kept;
+  if (outcome?.kind === "found") {
+    // Only a file the hub says is the request's: one listed with no side could be the answer's, so it proves nothing.
+    const listed = outcome.item.attachments?.find((f) => f.sha256 === sha && f.side === "request");
+    if (listed) {
+      const went: NetworkRequestFile = { name: said, outcome: "went", message: `${said} went with the request (${listed.mimeType}, ${listed.size} bytes, ${listed.id}).` };
+      keepFileOutcome(deps, receipt.local_qitem_id, sha, went);
+      return went;
+    }
+  }
+  return kept ?? { name: said, outcome: "unknown", message: `Whether ${said} went with the request isn't known.` };
 }
 
 /** A hub item that was handed on there: handed off, or closed done by a handoff-and-complete. Its answer is its successor's. */
 const handedOn = (item: HubItem): boolean => item.state === "handed-off" || (item.state === "done" && item.closureReason === "handed_off_to");
 
-type CreateOutcome = { kind: "created"; item: HubItem & Partial<HubCloseResult>; fileWords?: string } | { kind: "found"; item: HubItem } | { kind: "refused"; error: HubError }
+type CreateOutcome = { kind: "created"; item: HubItem & Partial<HubCloseResult> } | { kind: "found"; item: HubItem } | { kind: "refused"; error: HubError }
   | { kind: "unknown"; error: HubError };
 
 /** A requester question is confirmed only with the hub's persisted relation, including on same-id readback. */
@@ -664,9 +706,11 @@ async function reachOnHub(deps: NetworkRequestDeps, hub: HubSession, bindingId: 
   // No await between the final local guard, this durable marker and starting create. A crash after the marker stays uncertain.
   deps.db.prepare("UPDATE network_requests SET create_attempted = 1 WHERE local_qitem_id = ?").run(receipt.local_qitem_id);
   const created = await createOnHub(hub, receipt, ready.payload, attachments);
-  if (file && created.kind === "created") {
-    const words = requestFileWords(path.basename(file.ref), read, file.sha256, created.item);
-    if (words) { created.fileWords = words; writeLocal(deps, receipt, deps.now ?? (() => new Date()), () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: words })); }
+  if (file && read && !("skipped" in read) && created.kind === "created") {
+    // What the hub said of the file, kept on the request's record for its retries (a same-id read-back can't see a refusal), and noted.
+    const fileOut = requestFileOutcome(fileSaid(file.ref), read.name, created.item);
+    keepFileOutcome(deps, receipt.local_qitem_id, file.sha256, fileOut);
+    writeLocal(deps, receipt, deps.now ?? (() => new Date()), () => deps.queueRepo.update({ qitemId: receipt.local_qitem_id, actorSession: OPENRIG_SENDER, transitionNote: fileOut.message }));
   }
   return created;
 }
@@ -861,7 +905,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       + `Safe to retry with the same id (--id ${requestId}), caller, connection, peer or requester work, and unchanged body after the local database can read and write. Do not use a new id.`, 503) : error;
   };
   let notificationWarning = "";
-  const reply = (receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult => {
+  const reply = (receipt: RequestRow, state: NetworkRequestState, message: string, extra: Partial<NetworkRequestResult> = {}): NetworkRequestResult => {
     releaseDeadContinuation(deps, receipt);
     const wait = continuation(deps, receipt);
     // A released wait a carry handed to the seat its binding moved to goes on there as its successor (network-connector.ts
@@ -876,7 +920,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         : ` Continuation ${wait.qitemId} was handed on to ${next.qitemId}, now ${next.state} for ${next.destinationSession}: resume from ${next.qitemId}.`)
       : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
       : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
-    return { ...result(receipt, state, message + relisted + carriedWords + notificationWarning + hint),
+    return { ...result(receipt, state, message + relisted + carriedWords + notificationWarning + hint), ...extra,
       localState: deps.queueRepo.getById(receipt.local_qitem_id)?.state ?? null,
       ...(wait ? { continuationQitemId: wait.qitemId } : {}), ...(next ? { continuationSuccessorQitemId: next.qitemId } : {}) };
   };
@@ -1115,9 +1159,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     if (existing.hub_created_at) {
       // Report the actual local disposition and the separately recorded continuation.
       const closed = LOCAL_CLOSED.has(deps.queueRepo.getById(requestId)?.state ?? "");
-      return reply(existing, "sent", `${requestId} was already sent to ${peer} as hub item ${hubId}. ${closed
+      // Its file, as its record keeps what the hub said of it (the hub isn't asked again here); none kept: not known.
+      const file = sentFile(deps, existing);
+      return reply(existing, "sent", `${requestId} was already sent to ${peer} as hub item ${hubId}. ${file ? `${file.message} ` : ""}${closed
         ? `It has closed; read its actual disposition with rig queue show ${requestId}.`
-        : `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`}`);
+        : `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`}`, file ? { file } : {});
     }
     if (existing.settled_at) {
       return reply(existing, "unknown", `${requestId} was settled (${existing.outcome}) before the hub confirmed hub item ${hubId}, so nothing more is read for it. ${existing.last_error ?? ""}`.trim());
@@ -1202,8 +1248,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   if (isLegacy(receipt) && outcome.item.destinationConnection) {
     deps.db.prepare("UPDATE network_requests SET peer_connection = ? WHERE local_qitem_id = ? AND peer_connection IS NULL").run(outcome.item.destinationConnection, requestId);
   }
+  // The request's file goes back as what the hub said of it (went, not sent, unknown), by its record on a same-id retry too.
+  const file = sentFile(deps, receipt, outcome);
   return reply(receipt, "sent", `${outcome.kind === "found" ? `${requestId} is already on the hub as hub item ${hubId}` : `Sent to ${peer} as hub item ${hubId}`}. `
-    + `${outcome.kind === "created" && outcome.fileWords ? `${outcome.fileWords} ` : ""}Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`);
+    + `${file ? `${file.message} ` : ""}Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`, file ? { file } : {});
 }
 
 /** Whether `from` is the item `to`, or one `to` came from through local handoffs (its handed_off_from, followed up to 20 hops). */
@@ -1664,6 +1712,9 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       continue;
     }
     const shown = reached.item;
+    // Its file's outcome, as the hub's read-back shows it, kept as the command's own retry keeps it (sentFile), so a later retry that
+    // answers from the record says it went.
+    sentFile(deps, receipt, reached);
     // Confirmed before this pass, or now: either way, a wait for its outside contact that's still recorded is over.
     if (!receipt.hub_created_at) confirmOnHub(deps, receipt, now);
     else endOutsideWait(deps, receipt, now);
