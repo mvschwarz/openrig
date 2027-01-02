@@ -164,9 +164,11 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
     // string) is dropped with a warning, and Studio starts: the page and the host leave a bad door link out too, so an optional link is
     // never a reason to keep a whole Studio off behind its door.
     if (!link) {
-      // The value as written, with any user name and password masked ("//user:pass@" and "https:user:pass@" become "***@"): logs get pasted.
+      // The value as written, but with nothing that may be a secret, since logs get pasted: everything from a "?" or "#" on (a query's
+      // token, key or signature) becomes "?…", and every run of characters right before an "@" (a user name and password, wherever the
+      // link puts them, a password holding "@" included) becomes "***".
       const shown = (() => { try { return JSON.stringify(raw[key]) ?? String(raw[key]); } catch { return String(raw[key]); } })()
-        .replace(/^("?[a-z][a-z0-9+.-]*:(?:\/\/)?)[^/?#"]*@/i, "$1***@");
+        .replace(/[?#][^"]*/g, "?…").replace(/[^\s"\/?#@]+@/g, "***@");
       log(`[studio] environment file ${file}: warning: the ${key} ${shown.length > 120 ? `${shown.slice(0, 117)}...` : shown} isn't a path on the Studio's own address ("/…") or an https URL ("https://…"), so it's dropped`);
       continue;
     }

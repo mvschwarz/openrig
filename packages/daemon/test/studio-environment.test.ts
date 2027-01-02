@@ -194,13 +194,24 @@ describe("reading the environment file", () => {
 
   it("a dropped link's warning never carries its user name or password: they're masked", async () => {
     const { doorFile, write } = setup();
-    for (const bad of ["https://user:pass@studio.example.test/out", "https:user:pass@studio.example.test/out", "http://ada:s3cret@people.example.test/i", "https://user:pa@ss@studio.example.test/out"]) {
+    for (const bad of ["https://user:pass@studio.example.test/out", "https:user:pass@studio.example.test/out", "http://ada:s3cret@people.example.test/i", "https://user:pa@ss@studio.example.test/out",
+      "//user:pass@studio.example.test/out", " https://user:pass@studio.example.test/out"]) {
       const lines: string[] = [];
       await readStudioEnvironment(write({ door: doorFile, signOut: bad }), { log: (line: string) => lines.push(line) });
       const said = lines.find((l) => l.includes("warning: the signOut")) ?? "";
       expect(said, bad).toContain("dropped");
       for (const secret of ["pass", "pa@ss", "s3cret", "user:", "ada:"]) expect(said, bad).not.toContain(secret);
       expect(said, bad).toContain("***@");
+    }
+    // A query or fragment can carry a secret too (a token, a key, a signature): it isn't shown.
+    // (Dropped ones: a valid https link with a query is kept, and nothing is logged for it.)
+    for (const bad of ["http://studio.example.test/out?token=abc123", "relative/out#sig=abc123"]) {
+      const lines: string[] = [];
+      await readStudioEnvironment(write({ door: doorFile, invite: bad }), { log: (line: string) => lines.push(line) });
+      const said = lines.find((l) => l.includes("warning: the invite")) ?? "";
+      expect(said, bad).toContain("dropped");
+      expect(said, bad).not.toContain("abc123");
+      expect(said, bad).not.toContain("token=");
     }
   });
 
