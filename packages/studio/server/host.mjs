@@ -4688,7 +4688,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|held|terminal|terminal-size|terminal-image|picture|typing|work|knows|told|check|propose|sessions|earlier|wake-request)$/)
         ?? p.match(/^\/api\/studio\/agents\/([^/]+)\/(picture)\/(pasted-\d{8}T\d{6}-[a-z0-9]{1,12}\.(?:png|jpg|gif|webp))$/);
       if (m) {
-        const id = decodeURIComponent(m[1]), what = m[2];
+        let id; try { id = decodeURIComponent(m[1]); } catch { return json(res, 400, { ok: false, why: "Not a valid address." }); }
+        const what = m[2];
         if (what === "work") {
           const q = await daemon(`/api/queue/list?${new URLSearchParams({ destinationSession: id, limit: "50", compact: "1", sort: "updated" })}`);
           const items = Array.isArray(q.body) ? q.body : q.body?.items ?? q.body?.rows;
