@@ -38,12 +38,14 @@ import { sessionRigOf } from "./session-name.js";
  * reported since, for at most MAX_PROBE_DELAY_MS (then its age counts as a change, so a fresh look is tried); with no watch
  * set (a gap in the watch voids it), a change not yet looked at, or no answered look, it's "can't tell", which holds.
  * A look's answer counts only for the changes reported before it: one that lands after a newer change was reported isn't
- * given as the answer (that change gets its own look, or it's "can't tell"). So a change made on this machine is looked at afresh at the
- * next pass after it's reported, even while the daemon's call, both timed children and earlier change looks are all stuck.
+ * given as the answer (that change gets its own look, or it's "can't tell"). So a change made on this machine can be looked at afresh
+ * once it's reported, even while the daemon's call, both timed children and earlier change looks are stuck, while a change
+ * slot is free.
  * No fresh look is made while the daemon's call is stuck, both timed children are alive, and either no change is reported
  * (a change from another machine on a network mount; a folder that can't be watched) and no standing answer has aged out,
- * or MAX_CHANGE_LOOKS change looks are alive, or one for the latest change is. Once the daemon's call settles, reads are made
- * in the daemon again.
+ * or MAX_CHANGE_LOOKS change looks are alive, or one for the latest change is. Then a removed file keeps holding, even if its
+ * path is readable again, until a look answers; the words say to remove the setting and restart the daemon if it doesn't lift.
+ * Once the daemon's call settles, reads are made in the daemon again.
  * The words are read from the open file, at most MAX_CONTENT_BYTES of it, so a file that grows or is replaced after
  * its stat is never read whole.
  */
