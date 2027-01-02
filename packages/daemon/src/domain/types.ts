@@ -220,6 +220,7 @@ export type RigEvent =
   | { type: "node.permission_rules_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.claude_prompt_handling_changed"; rigId: string; nodeId: string; from: unknown; to: boolean | null; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.claude_auto_mode_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
+  | { type: "node.claude_denied_mcp_servers_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.permissions_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; actor: string; reason: string; source: "seat_selection"; effect: "future_launches_only"; replaced?: unknown }
   | { type: "node.codex_permissions_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; replaced?: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.codex_profile_changed"; rigId: string; nodeId: string; from: string | null; to: string | null; observation?: unknown; actor: string; reason: string; effect: "future_launches_only" }
@@ -678,6 +679,29 @@ export interface RestoreResult {
   /** Seats this restore left stopped on purpose, outside `nodes` so they don't count in `rigResult`: a seat pool agent
    *  the pool drained (#3395) stays down until the pool brings it back. Present only when there is one. */
   keptDown?: RestoreKeptDownNode[];
+  /** Seats whose session was confirmed live, left as they are: not launched, detached or stopped, and outside `nodes` so they
+   *  don't count in `rigResult`. A live session isn't proof its agent runs, so they aren't counted as restored or running.
+   *  Present only when there is one. */
+  leftInPlace?: RestoreLeftInPlaceNode[];
+  /** Seats this restore left down without starting, because they changed under their lease through its last lease choice
+   *  (restore-orchestrator.ts, endedBeforeLease), outside `nodes`: each with why. Present only when there is one. */
+  notStarted?: RestoreNotStartedNode[];
+}
+
+export interface RestoreNotStartedNode {
+  nodeId: string;
+  logicalId: string;
+  /** `ended`: its session ended while the restore was starting. `probe_failed`: its liveness couldn't be checked.
+   *  `guard_refused`: its liveness couldn't be checked and its delivery guard wouldn't let restore write to it. */
+  reason: "ended" | "probe_failed" | "guard_refused";
+}
+
+export interface RestoreLeftInPlaceNode {
+  nodeId: string;
+  logicalId: string;
+  /** The live tmux session left in place. */
+  sessionName: string;
+  reason: "its session is live, so restore left it as it is";
 }
 
 export interface RestoreKeptDownNode {
@@ -1534,6 +1558,7 @@ export interface LegacyRigSpecNode {
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoMode;
   claudeDenyInsteadOfPrompting?: boolean;
+  claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServers;
   /** A Claude seat's own subscription token file, by reference (spec `claude_token`); read as Claude starts. */
   claudeTokenRef?: import("./claude-seat-token.js").ClaudeSeatTokenRef;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
@@ -1668,6 +1693,7 @@ export interface RigSpecPodMember {
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoMode;
   claudeDenyInsteadOfPrompting?: boolean;
+  claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServers;
   /** A Claude seat's own subscription token file, by reference (spec `claude_token`); read as Claude starts. */
   claudeTokenRef?: import("./claude-seat-token.js").ClaudeSeatTokenRef;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
@@ -2020,6 +2046,7 @@ export interface ExpansionPodFragment {
     claudePermissions?: unknown;
     claudeAutoMode?: unknown;
     claudeDenyInsteadOfPrompting?: unknown;
+    claudeDeniedMcpServers?: unknown;
     claudeToken?: unknown;
     claudeMcp?: unknown;
     codexPermissions?: unknown;

@@ -803,7 +803,8 @@ export function nextLines(/** @type {any} */ x) {
  *  server's own rule (decision-title.mjs). null for a non-decision.
  *  title: what the card sends (an edit, else the proposal's title, which the server completes when it's only a topic); shown: the line. */
 export function decisionOf(i, notes, ch = {}) {
-  if (kindOf(i) !== "Decide") return null;
+  // A held reply's approval is the send itself, never a Decision (the server records none): no Decision controls and none sent (CodeRabbit on #5747).
+  if (kindOf(i) !== "Decide" || i?.heldReply) return null;
   const p = i.ask?.proposal ?? {}, k = keyOf(i);
   const edited = notes?.get?.(`dtitle:${k}`);
   const own = notes?.get?.(`own:${k}`);
@@ -1221,6 +1222,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
       sp?.background ? html`<details class="nd-bg" .open=${bgOpen.has(keyOf(i))}><summary data-bg=${keyOf(i)}><span class="bgchev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span>Background <span class="sub" style="display:inline">· ${sp.folded.join(", ")}</span></summary><div class="why">${typeof sp.background === "string" ? trusted(sp.background) : sp.background}</div></details>` : nothing}` : nothing}${
     evidenceHtml ? html`<div class="why evidence">${typeof evidenceHtml === "string" ? trusted(evidenceHtml) : evidenceHtml}</div>` : nothing}${
     i.senderGone?.note && !decided && i.open !== false ? html`<p class="muted" data-sender-gone>${i.senderGone.note}</p>` : nothing}${
+    // A held reply whose asker couldn't be read: its words and actions stay, and the card says it couldn't check (review on #5747).
+    i.heldAskerUnknown && !decided && i.open !== false ? html`<p class="muted" data-held-asker-unknown>${NWORDS.heldAskerUnknown}</p>` : nothing}${
     pathLine(i.path, true, named)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
     decided ? html`${i.answeredIn ? conversationAnswerHtml(i, named) : recordedAnswerHtml(i, named)}${resumedHtml(i, ctx, named)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
       : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${onePress ? pressOpts : html`${opts}${ownBox}`}${
@@ -1232,7 +1235,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
       openQuestions(i).map((q) => html`<button class="btn sec sm" type="button" data-decide=${keyOf(i)} data-wq=${q.id}>${q.question}</button>`)}</div>` : nothing}${
     // UX10:17: a decision's answer and question are separate. Ask reveals its note editor; a kept draft stays visible after kind changes.
     // Core takes notes only on OPEN rows; closed cards have neither the editor nor a no-network Ask button.
-    !link && !decided && i.open !== false && !i.inTerminal && !promptPick && data.canAnswer === true && data.canWrite !== false
+    !link && !decided && i.open !== false && !i.inTerminal && !promptPick && !i.readOnly && data.canAnswer === true && data.canWrite !== false
       ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
         replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
@@ -1247,7 +1250,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
     // A context repair card: OpenRig asked it, so Ask would go to the lead, not the agent the repair is about.
     // Whoever asked has left: there's no one to ask.
-    link || i.contextRepair || i.senderGone ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${agentName(owner)}</button>`)
+    // A read-only card (a held reply's asker, who sees only the wait: CodeRabbit on #5747) has nothing to ask about.
+    link || i.contextRepair || i.senderGone || i.readOnly ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${agentName(owner)}</button>`)
     : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? agentName(from, named) : ctx.lead ? seatWords(ctx.lead) : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     !onePress ? declineBtn : html`<button class="or-link nd-ownwords" type="button" data-more-fold=${keyOf(i)} aria-expanded=${String(shownFold)}>${MORE_WORDS.fold}</button>`}</div>${

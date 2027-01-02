@@ -570,7 +570,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (!v.agent) { render(v.tpl, el); return head; }
       const agents = await import("../agents/index.mjs"); if (signal.aborted) return null;
       const box = el.ownerDocument.createElement("div"); box.className = "ap-chat"; box.dataset.appChat = v.agent.id; el.replaceChildren(box);
-      await agents.conversation(box, v.agent, {}, ctx, signal, { canSend: v.canSend });   // its first read; a failure is the drawer's to say
+      await agents.conversation(box, v.agent, {}, ctx, signal, { canSend: v.canSend, followState: true });   // its first read; a failure is the drawer's to say
       return signal.aborted ? null : head;
     }
     const v = await aboutOf(String(target?.ref ?? ""), ctx, signal); if (!v || signal.aborted) return null;

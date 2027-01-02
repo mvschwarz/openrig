@@ -135,3 +135,11 @@ export const jumpHistory = (frontier, page) => ({
   below: page.to < frontier ? [{ from: page.to, to: frontier, n: 0, open: true }] : /** @type {Window[]} */ ([]),
   from: page.from > 0 ? page.from : undefined,
 });
+
+/** The queue requests whose hand-off is in the record: the newest window's, and the loaded pages' above it while they're this record's for
+ *  sure (not an uncertain page, nor a read that can't say it's the same record). Matched by the request's own id only, so a hand-off that
+ *  left the newest window still retires its bubble (CodeRabbit on #5747). @param {any[]} messages @param {Page[]} pages @param {boolean} unsure */
+export function filedHandoffs(messages, pages, unsure) {
+  const sure = unsure ? [] : pages.filter((p) => !p.unconfirmed).flatMap((p) => p.messages);
+  return new Set([...messages, ...sure].filter((m) => m?.handoff === true && typeof m.qitemId === "string").map((m) => m.qitemId));
+}
