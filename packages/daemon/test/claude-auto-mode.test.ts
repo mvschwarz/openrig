@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
-import { claudeAutoModeAdvisories, validateClaudeAutoMode } from "../src/domain/claude-auto-mode.js";
+import { claudeAutoModeAdvisories, claudeAutoModeInspect, validateClaudeAutoMode } from "../src/domain/claude-auto-mode.js";
 
 const settings = (args: string[]) => {
   expect(args.filter(arg => arg === "--settings")).toHaveLength(1);
@@ -49,6 +49,26 @@ describe("claude_auto_mode advisories", () => {
   it("points tool-shaped entries at claude_permissions", () => {
     expect(claudeAutoModeAdvisories({ allow: ["$defaults", "Bash(git push *)"] }).join("\n"))
       .toMatch(/allow\[1\]: .*prose.*claude_permissions/);
+  });
+});
+
+describe("claude_auto_mode inspect command", () => {
+  const block = { allow: ["don't run migrations against prod"] };
+
+  it("quotes the settings for a POSIX shell with the '\\'' escape", () => {
+    expect(claudeAutoModeInspect(block, "linux")).toBe(`claude --settings '{"autoMode":{"allow":["don'\\''t run migrations against prod"]}}' auto-mode config`);
+  });
+
+  it("quotes the settings for PowerShell on Windows by doubling the apostrophe, not with a POSIX escape", () => {
+    const cmd = claudeAutoModeInspect(block, "win32");
+    expect(cmd).toBe(`claude --settings '{"autoMode":{"allow":["don''t run migrations against prod"]}}' auto-mode config`);
+    expect(cmd).not.toContain("'\\''");
+  });
+
+  it("leaves a block without apostrophes unchanged on both platforms", () => {
+    const plain = { allow: ["$defaults", "Never run migrations against prod"] };
+    expect(claudeAutoModeInspect(plain, "linux")).toBe(claudeAutoModeInspect(plain, "win32"));
+    expect(claudeAutoModeInspect(plain, "linux")).toBe(`claude --settings '{"autoMode":{"allow":["$defaults","Never run migrations against prod"]}}' auto-mode config`);
   });
 });
 
