@@ -261,6 +261,26 @@ export function escapeSlackText(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
+/** Decode Slack's three text escapes once. A literal "&lt;" arrives as "&amp;lt;". */
+export function decodeSlackEscapes(text: string): string {
+  return text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+}
+
+/** Text from Slack as the person typed it. Slack sends its own links as `<url|label>` and a typed one as
+ *  `&lt;url|label&gt;`. Decoded they'd look the same, so a typed `<https://` outside code gets Markdown's backslash,
+ *  which keeps it text when the row is posted to Slack again (see inlineMarkdownToMrkdwn). */
+export function unescapeSlackText(text: string): string {
+  let fence = "";
+  return text.split("\n").map((line) => {
+    const before = fence;
+    fence = fenceAfterLine(line, fence);
+    if (before || fence) return decodeSlackEscapes(line);
+    return line.split(/(`[^`]+`)/)
+      .map((part, i) => decodeSlackEscapes(i % 2 ? part : part.replace(/&lt;(?=https:\/\/)/g, "\\&lt;")))
+      .join("");
+  }).join("\n");
+}
+
 /** The untrusted-field pipeline: secrets redacted, then Slack control syntax neutralized. */
 function inert(text: string): string {
   return escapeSlackText(redactSecrets(text));
@@ -286,19 +306,20 @@ function trimBareUrl(match: string): [url: string, rest: string] {
  *  escaped first, so it holds no raw `<` or `>`, and `<n>` can mark a code span or link set aside
  *  without colliding with input. A Markdown `[text](url)` or a Slack `<url|text>` / `<url>` becomes
  *  a live link only for a safe https URL without `<`, `>` or `|` and a label (code included)
- *  without `|`; otherwise it stays escaped text. */
+ *  without `|`; otherwise it stays escaped text. So does `\<https://…>`, without the backslash. */
 function inlineMarkdownToMrkdwn(line: string): string {
   const held: string[] = [];
   const hold = (rendered: string) => `<${held.push(rendered) - 1}>`;
   const restore = (s: string) => s.replace(/<(\d+)>/g, (_, i: string) => held[Number(i)] ?? "");
   const link = (original: string, url: string, label?: string) => {
     const text = label === undefined ? undefined : restore(label);
-    const raw = url.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+    const raw = decodeSlackEscapes(url);
     if (!isSafeHttpsUrl(raw) || /[<>|]/.test(raw) || text?.includes("|")) return original;
     return hold(text === undefined ? `<${url}>` : `<${url}|${text}>`);
   };
   return restore(escapeSlackText(line)
     .replace(/`[^`\n]+`/g, hold)
+    .replace(/\\&lt;(?=https:\/\/)/g, () => hold("&lt;"))
     .replace(/\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (m, label: string, url: string) => link(m, url, label))
     .replace(/&lt;(https:\/\/[^\s|]+?)(?:\|(.+?))?&gt;/g, (m, url: string, label?: string) => link(m, url, label))
     // A bare URL is held as written: Slack links it, and `__` or `**` inside it is not bold.
@@ -312,19 +333,21 @@ function inlineMarkdownToMrkdwn(line: string): string {
 
 const FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})/;
 
+/** The fence open after `line` ("" if none). The line is code if one is open before or after it. */
+function fenceAfterLine(line: string, fence: string): string {
+  const marker = FENCE_PATTERN.exec(line)?.[1];
+  if (!fence) return marker ?? "";
+  const closes = marker !== undefined && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker;
+  return closes ? "" : fence;
+}
+
 /** One pass over the lines: the converted text, and the fence still open at its end ("" if none). */
 function convertMarkdown(text: string, openFence: string): { text: string; openFence: string } {
   let fence = openFence;
   const lines = redactSecrets(text).split("\n").map((line) => {
-    const marker = FENCE_PATTERN.exec(line)?.[1];
-    if (fence) {
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = "";
-      return escapeSlackText(line);
-    }
-    if (marker) {
-      fence = marker;
-      return escapeSlackText(line);
-    }
+    const before = fence;
+    fence = fenceAfterLine(line, fence);
+    if (before || fence) return escapeSlackText(line);
     const heading = /^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
     if (heading) {
       if (!heading[1]) return "";
@@ -368,8 +391,8 @@ type RichInline =
   | { type: "text"; text: string; style?: { bold?: boolean; code?: boolean } }
   | { type: "link"; url: string; text?: string };
 
-// Code spans, Markdown links, Slack links, bare https URLs, then **bold**, __bold__ and *bold*.
-const RICH_INLINE = /`([^`\n]+)`|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|<(https:\/\/[^\s|>]+)(?:\|([^>\n]+))?>|(https:\/\/[^\s<>|`]+)|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__|\*(?=\S)([^*\n]+?)(?<=\S)\*/g;
+// Code spans, a `<` kept as text by a backslash, Markdown links, Slack links, bare https URLs, then **bold**, __bold__ and *bold*.
+const RICH_INLINE = /`([^`\n]+)`|\\(<)(?=https:\/\/)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|<(https:\/\/[^\s|>]+)(?:\|([^>\n]+))?>|(https:\/\/[^\s<>|`]+)|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__|\*(?=\S)([^*\n]+?)(?<=\S)\*/g;
 
 /** One already-redacted list item as rich text elements. Rich text is never parsed for
  *  mentions or links, so plain text needs no escaping; a link element is emitted only for a
@@ -385,12 +408,13 @@ function richInline(text: string): RichInline[] {
   let at = 0;
   for (let m = re.exec(text); m; m = re.exec(text)) {
     plain(text.slice(at, m.index));
-    const [all, code, mdLabel, mdUrl, slackUrl, slackLabel, bare, b1, b2, b3] = m;
+    const [all, code, literal, mdLabel, mdUrl, slackUrl, slackLabel, bare, b1, b2, b3] = m;
     const url = mdUrl ?? slackUrl;
     const label = mdLabel ?? slackLabel;
     const bold = b1 ?? b2 ?? b3;
     at = m.index + all.length;
     if (code !== undefined) out.push({ type: "text", text: code, style: { code: true } });
+    else if (literal !== undefined) plain(literal);
     else if (bare !== undefined) {
       const [target] = trimBareUrl(bare);
       if (isSafeHttpsUrl(target)) out.push({ type: "link", url: target });

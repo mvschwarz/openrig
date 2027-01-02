@@ -13,6 +13,9 @@ const ctx = {
   href: (r) => `#${new URLSearchParams(Object.entries(r).filter(([, v]) => typeof v === "string")).toString()}`,
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
+    // wakeHold: the queue request hasn't answered yet (the person may leave meanwhile).
+    if (path.endsWith("/wake-request")) { (H.wakeRequests ??= []).push(opts.body); const hold = H.wakeHold; H.wakeHold = null; if (hold) await hold;
+      return H.wakeAnswer ?? { ok: true, request: `qitem-wake-${opts.body.id}` }; }
     // A picture saved for the conversation (the host's /picture): its path on the agent's machine; pictureFail: refused, with why.
     if (path.endsWith("/picture")) { (H.pictures ??= []).push(opts.body?.data ?? ""); const ph = H.pictureHold; if (ph) await ph; return H.pictureFail ? { ok: false, why: "That picture is too big. The limit is 10 MB." } : { ok: true, path: `/home/ana/.openrig/uploads/lead@team/pasted-20260101T12000${H.pictures.length}-abc12${H.pictures.length}.png`, name: `pasted-20260101T12000${H.pictures.length}-abc12${H.pictures.length}.png` }; }
     if (path.endsWith("/held")) {
@@ -27,6 +30,8 @@ const ctx = {
       if (H.sendFail) return { ok: false, why: "It's busy" };
       // sendHeld: the agent's typing guard holds it for the agent's own unsent text; Core types it by itself once that clears.
       (H.sentAbout ??= []).push(opts.body.about ?? null);
+      // sendAsleep: a sleeping agent this computer can't wake from a message yet (the host's 409 asleep).
+      if (H.sendAsleep) return { ok: false, status: 409, asleep: true, cantWake: true, update: true, ...(H.asleepAbout ? { about: H.asleepAbout } : {}), why: "The agent isn't running." };
       if (H.sendHeld) return { ok: false, status: 409, held: true, waits: true, heldId: "guard-send-0b1c2d3e-aaaa", code: H.heldCode ?? "draft_input_busy", why: "OpenRig is holding it.", ...(H.heldAbout ? { about: H.heldAbout } : {}) };
       H.sent.push(opts.body.text);
       if (!H.noEcho) H.messages = [...H.messages, { from: "me", by: "you", text: opts.body.text, at: new Date().toISOString() }];
@@ -357,24 +362,24 @@ window.harness.run = async () => {
   const req = () => document.querySelector("#send [data-as-request]"), sendBtn = () => document.querySelector("#send button[type=submit]");
   H.messages = [msg(1)]; H.canSend = false; h.leave(); _forgetConversations(); await h.open({ request });
   check("typing off: the box and Send are usable", !h.ta().disabled && !sendBtn().disabled, `${h.ta().disabled} ${sendBtn().disabled}`);
-  check("typing off: 'Send as a queue request' is ticked and locked, and the hint says why", req()?.checked && req()?.disabled && document.querySelector("#send .v2a-chint")?.textContent === "Answers show in Work", document.querySelector("#send .v2a-chint")?.textContent);
+  check("typing off: 'Send as a queue request' is ticked and locked, and the hint says why", req()?.checked && req()?.getAttribute("aria-disabled") === "true" && document.querySelector("#send .v2a-chint")?.textContent === "Answers show in Work", document.querySelector("#send .v2a-chint")?.textContent);
   const sentBeforeReq = H.sent.length; h.ta().value = "Please look at the label"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
   check("typing off: Send goes as a request, never into the conversation", H.requests.at(-1) === "Please look at the label" && H.sent.length === sentBeforeReq && h.ta().value === "", `${JSON.stringify(H.requests)} ${H.sent.length - sentBeforeReq}`);
-  check("typing off: still ticked and locked after a send", req()?.checked && req()?.disabled);
+  check("typing off: still ticked and locked after a send", req()?.checked && req()?.getAttribute("aria-disabled") === "true");
   // Send fails open. A caller that doesn't know yet (another machine's page passes no canSend): while the first read is out the box is never
   // request-only, and Send works, as a plain message; only a successful read saying the agent can't take one makes it request-only. A read
   // that fails never turns Send off or drops a submit.
   { let release = () => {}; H.canSend = true; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
     const readsB = H.reads, opening = h.open({ request, canSend: undefined }); await h.wait(60);
     const sentB = H.sent.length, reqB = H.requests.length; h.ta().value = "quick words"; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60);
-    check("while it's read: unticked, and Send sends the words as a message, never a request", H.reads > readsB && !!req() && !req().checked && !req().disabled && H.sent.at(-1) === "quick words" && H.sent.length === sentB + 1 && H.requests.length === reqB && h.ta().value === "", `reads ${H.reads - readsB} ${req()?.checked} ${H.sent.length - sentB} ${H.requests.length - reqB} ${h.ta().value}`);
+    check("while it's read: unticked, and Send sends the words as a message, never a request", H.reads > readsB && !!req() && !req().checked && req().getAttribute("aria-disabled") !== "true" && H.sent.at(-1) === "quick words" && H.sent.length === sentB + 1 && H.requests.length === reqB && h.ta().value === "", `reads ${H.reads - readsB} ${req()?.checked} ${H.sent.length - sentB} ${H.requests.length - reqB} ${h.ta().value}`);
     H.holdAll = null; release(); await opening; await h.wait(60);
     check("once read (it takes messages): still unticked, and Send is free", !req().checked && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
   { let release = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
     const opening = h.open({ request, canSend: undefined }); await h.wait(60);
     check("a caller that doesn't know: unticked and Send on while it reads", !!req() && !req().checked && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`);
     H.holdAll = null; release(); await opening; await h.wait(60);
-    check("only a read saying it can't take a message makes the box request-only", req()?.checked && req()?.disabled && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
+    check("only a read saying it can't take a message makes the box request-only", req()?.checked && req()?.getAttribute("aria-disabled") === "true" && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
   // A send before the first read (CodeRabbit J228S on #5767): its bubble shows Sending… under the loading line with the box cleared, and the
   // first read still applies when it lands (here: the agent takes only requests), with no poll needed.
   { let release = () => {}, answer = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
@@ -383,7 +388,7 @@ window.harness.run = async () => {
     const bubble = [...h.cv().querySelectorAll("[data-pending]")].find((n) => n.textContent.includes("early words 5767"));
     check("sent before the first read: its bubble shows Sending…, and the box is cleared", !!bubble && bubble.textContent.includes("Sending…") && h.ta().value === "", `${bubble?.textContent} | ${h.ta().value}`);
     const readsB = H.reads; H.holdAll = null; release(); await h.wait(80);
-    check("the first read still applies: request-only, with no further read", req()?.checked && req()?.disabled && H.reads === readsB, `${req()?.checked} ${req()?.disabled} reads +${H.reads - readsB}`);
+    check("the first read still applies: request-only, with no further read", req()?.checked && req()?.getAttribute("aria-disabled") === "true" && H.reads === readsB, `${req()?.checked} ${req()?.getAttribute("aria-disabled")} reads +${H.reads - readsB}`);
     answer(); await opening; await h.wait(60); H.messages = H.messages.filter((m) => m.text !== "early words 5767"); }
   // A message refused before the read said request-only: its button sends exactly those words as one request, never natively again, and
   // never over what was typed since.
@@ -421,7 +426,7 @@ window.harness.run = async () => {
     check("a read that fails: the words go as a message, never dropped", H.sent.at(-1) === "still goes" && H.sent.length === sentB + 1 && H.requests.length === reqB, `${H.sent.length - sentB} ${H.requests.length - reqB}`);
     H.fail = false; }
   H.canSend = true; h.leave(); _forgetConversations(); await h.open({ request });
-  check("typing on: 'Send as a queue request' is there, unticked and free", !!req() && !req().checked && !req().disabled);
+  check("typing on: 'Send as a queue request' is there, unticked and free", !!req() && !req().checked && req().getAttribute("aria-disabled") !== "true");
   const reqBefore = H.requests.length; h.ta().value = "plain hello"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
   check("typing on: a plain Send goes to the conversation", H.sent.at(-1) === "plain hello" && H.requests.length === reqBefore, `${H.sent.at(-1)} ${H.requests.length - reqBefore}`);
   // An unknown outcome: the words stay and Send stays off until they're edited (no double send).
@@ -492,6 +497,52 @@ window.harness.run = async () => {
   for (const n of hidden) n.style.display = "none";
   check("an earlier session's hidden names don't stretch the page", hidden.length === 30 && withNames === pageHeight(), `${hidden.length} names: ${withNames} -> ${pageHeight()}`);
   h.leave();
+  // An agent asleep, on a computer whose OpenRig can't wake it from a message yet: Not sent, the way forward first, the update line, and one
+  // queue request with what it was about; its words stay, in its queue, across a reload, and go only on its own hand-off in the record.
+  H.messages = [msg(1)]; H.canSend = true; H.noEcho = true; _forgetConversations();
+  agent.about = { sleep: { state: "asleep", reason: null, lastWokeAt: null, wakeStartedAt: null } }; H.sendAsleep = true; H.asleepAbout = "About (qitem-20261227000000-abcd): The plan\n\n";
+  await h.open();
+  const pend = () => document.querySelector("#cv [data-pending]");
+  h.ta().value = "Are you there?"; h.ta().dispatchEvent(new Event("input")); document.querySelector("#send").requestSubmit(); await h.wait(300);
+  check("asleep: Not sent, the way forward first, the update line, and one queue request",
+    !!pend()?.matches("[data-no-wake]") && /lead is asleep, and a message can't wake it on this machine yet\. A queue request does\./.test(pend()?.textContent ?? "") && /Updating OpenRig on .+ lets messages wake it too\./.test(pend()?.textContent ?? "") && !!pend()?.querySelector("[data-wake-request]"), pend()?.textContent);
+  await h.reload();
+  pend()?.querySelector("[data-wake-request]")?.click(); await h.wait(300);
+  check("asleep: the queue request files the words once, with what they were about and the bubble's own id; the words stay, in its queue",
+    H.wakeRequests?.length === 1 && H.wakeRequests[0].text === "About (qitem-20261227000000-abcd): The plan\n\nAre you there?" && /^[a-f0-9]{24}$/.test(H.wakeRequests[0].id) && !!pend()?.matches("[data-queued]") && /In lead's queue/.test(pend()?.textContent ?? ""), `${JSON.stringify(H.wakeRequests)} ${pend()?.textContent}`);
+  await h.reload();
+  check("asleep: after a reload, still in its queue", !!pend()?.matches("[data-queued]"), pend()?.textContent);
+  H.messages = [...H.messages, { from: "agent", text: "Something else.", at: new Date(Date.now() + 1000).toISOString(), id: "m-wake-3" }]; await h.wait(2400);
+  check("asleep: an unrelated line never takes the queued words away", !!pend()?.matches("[data-queued]"), pend()?.textContent ?? "");
+  // The same words from someone else in the record aren't its hand-off: the queued words stay (CodeRabbit on #5747).
+  H.messages = [...H.messages, { from: "me", by: "sam@external", text: "Are you there?", at: new Date(Date.now() + 1500).toISOString(), id: "m-wake-3b" }]; await h.wait(2400);
+  check("asleep: the same words sent by someone else never take the queued words away", !!pend()?.matches("[data-queued]"), pend()?.textContent ?? "");
+  H.messages = [...H.messages, { from: "other", sender: "you", handoff: true, qitemId: `qitem-wake-${H.wakeRequests[0].id}`, text: "Are you there?", at: new Date(Date.now() + 2000).toISOString(), id: "m-wake-4" }]; await h.wait(2400);
+  check("asleep: once its request is in the record, the queued words go", !pend(), pend()?.textContent ?? "");
+  // A queue request whose answer is unknown stays a queue request across a reload: Send again files the same request (its id, its words and
+  // what they were about), never a chat send that could deliver them twice (CodeRabbit on #5747).
+  H.messages = [msg(1)]; H.wakeRequests = []; H.sent = []; _forgetConversations(); store.clear();
+  await h.open();
+  h.ta().value = "Still there?"; h.ta().dispatchEvent(new Event("input")); document.querySelector("#send").requestSubmit(); await h.wait(300);
+  H.wakeAnswer = { ok: false, status: 502, unknown: true, why: "We couldn't confirm it went in the queue." };
+  pend()?.querySelector("[data-wake-request]")?.click(); await h.wait(300);
+  H.wakeAnswer = null;
+  h.leave(); _forgetConversations(); await h.open({ echoLateMs: 0 }); await h.wait(300);   // a reload, with Send again showing at once
+  document.querySelector("#cv [data-pending] [data-resend]")?.click(); await h.wait(300);
+  check("asleep: an unknown queue request's Send again, after a reload, files the same request and sends no chat message",
+    H.wakeRequests.length === 2 && H.wakeRequests[1].id === H.wakeRequests[0].id && H.wakeRequests[1].text === H.wakeRequests[0].text
+      && /^About \(qitem-20261227000000-abcd\): The plan\n\nStill there\?$/.test(H.wakeRequests[1].text) && H.sent.length === 0 && !!pend()?.matches("[data-queued]"),
+    `${JSON.stringify(H.wakeRequests)} sent=${JSON.stringify(H.sent)} ${pend()?.textContent ?? ""}`);
+  // A person who leaves while the queue request is on its way finds it filed when they come back, never failed with the queue action again.
+  H.messages = [msg(1)]; H.wakeRequests = []; _forgetConversations(); store.clear();
+  await h.open();
+  h.ta().value = "Are you awake?"; h.ta().dispatchEvent(new Event("input")); document.querySelector("#send").requestSubmit(); await h.wait(300);
+  let letGo = () => {}; H.wakeHold = new Promise((r) => { letGo = r; });
+  pend()?.querySelector("[data-wake-request]")?.click(); await h.wait(100);
+  h.leave(); letGo(); await h.wait(100);
+  await h.open(); await h.wait(300);
+  check("asleep: a queue request that lands after the person left is kept as filed", !!pend()?.matches("[data-queued]") && !pend()?.querySelector("[data-wake-request]"), pend()?.textContent ?? "(none)");
+  H.sendAsleep = false; H.noEcho = false; agent.about = undefined;
   // Pictures with a message: pasted into the box, shown small above it (removable), saved on the agent's machine as Send is pressed, and
   // sent as their paths after the words; the thread then draws them as pictures. One that can't be saved keeps everything, with why.
   {

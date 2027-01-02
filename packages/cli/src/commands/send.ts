@@ -287,7 +287,8 @@ export async function resolveLocalDaemonUrl(deps: Pick<StatusDeps, "lifecycleDep
   const envUrl = readOpenRigUrl();
   if (envUrl) return envUrl;
   const status = await getDaemonStatus(deps.lifecycleDeps);
-  if (status.state === "running" && status.port !== undefined) return getDaemonUrl(status);
+  // Another home's daemon at this home's address is used too, through getDaemonUrl, which says whose it is.
+  if ((status.state === "running" || status.otherHome) && status.port !== undefined) return getDaemonUrl(status);
   // Configured-target resolution reused verbatim from the arg-less
   // DaemonClient (env alias > ConfigStore file > default) — never a
   // hardcoded literal, so a config-file custom daemon.host/port is honored.

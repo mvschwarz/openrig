@@ -140,6 +140,16 @@ test("that one person's sends read 'You' in every page of a conversation: the ne
   for (const q of ["", `?before=9000&generation=${GEN}`, `?forward=10&generation=${GEN}`]) assert.deepEqual(await who(many, q), ["jdoe", null], q || "newest");
 });
 
+// The page tells its own queue request's arrival by the hand-off's queue id, so that id reaches it (CodeRabbit on #5747).
+test("a hand-off in the Conversation carries its queue id", async (t) => {
+  const id = "qitem-wake-0123456789abcdef01234567";
+  const MSGS = [{ from: "user", text: `From: maya@external\nTo: lead@team\nSent: 01-05 10:00Z · gen 0a1b2c3d\n---\nQueue handoff: ${id} - check your queue. Summary: Are you there?\n---\n↩ Reply: rig send maya@external "..."`, at: "t1" }];
+  const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { messages: MSGS.map((m) => ({ ...m })) }] };
+  const get = await serve(t, CFG, { boxChat: chat, fetchImpl: async () => new Response("{}", { status: 404 }) });
+  const m = (await (await get("/api/studio/agents/lead%40team/conversation")).json()).messages[0];
+  assert.equal(m.handoff, true); assert.equal(m.qitemId, id);
+});
+
 test("box-chat's own-send marks: 'You' only from this viewer's own human binding; names for people; the customer seat is nobody's 'You'", async (t) => {
   // The send log marks turns by the address the send was made as. Maya is human-bound; 'cus@ws' is the customer seat that the local page
   // sends as.
