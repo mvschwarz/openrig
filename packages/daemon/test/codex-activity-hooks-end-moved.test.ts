@@ -150,7 +150,7 @@ describe("hooks off after Codex moved OpenRig's END marker", () => {
       .toEqual(['node "/home/test/tools/activity-relay.cjs"']);
   });
 
-  const warning = (events: string) => `[openrig] codex activity hooks are off, but ${CONFIG} still has hooks that run OpenRig's activity relay (${events}): OpenRig left them because they're outside its marked block or also run another command; delete them from that file to turn them off`;
+  const warning = (events: string) => `[openrig] codex activity hooks are off, but ${CONFIG} still has hooks that run OpenRig's activity relay (${events}): OpenRig left them because they're outside its marked block or also run another command; delete those relay commands from that file to turn them off`;
 
   it("leaves OpenRig's group that a person added their own command to, and says so", () => {
     const theirs = `[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "/home/test/bin/notify-done"\n`;

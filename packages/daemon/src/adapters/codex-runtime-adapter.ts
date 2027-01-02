@@ -1471,7 +1471,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       try { events = this.fs.exists(file) ? eventsRunningOpenRigRelay(read(this.fs.readFile(file)).hooks, current) : []; }
       catch { continue; } // A file that can't be read was already reported by the removal.
       if (events.length > 0) {
-        console.error(`[openrig] codex activity hooks are off, but ${file} still has hooks that run OpenRig's activity relay (${events.join(", ")}): OpenRig left them because they're outside its marked block or also run another command; delete them from that file to turn them off`);
+        console.error(`[openrig] codex activity hooks are off, but ${file} still has hooks that run OpenRig's activity relay (${events.join(", ")}): OpenRig left them because they're outside its marked block or also run another command; delete those relay commands from that file to turn them off`);
       }
     }
   }
