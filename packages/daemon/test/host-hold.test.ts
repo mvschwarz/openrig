@@ -22,7 +22,7 @@ beforeEach(() => {
 afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
 describe("the machine's own hold file", () => {
-  const LIFT = () => `(Held by OPENRIG_HOST_HOLD_FILE at ${file}; removing that file lifts it.)`;
+  const LIFT = () => `(Held by OPENRIG_HOST_HOLD_FILE at ${file}. Removing that file lifts it once the daemon sees it's gone; if it doesn't, remove the setting and restart the daemon.)`;
 
   it("holds only while the file exists, says where it comes from and how to lift it, and never when no file is named", async () => {
     expect(hostHoldFromEnv({}).current()).toBeNull();
@@ -103,7 +103,7 @@ describe("the machine's own hold file", () => {
     const hung = () => { inDaemon++; return new Promise<HostHold | null>(() => {}); };
     const hold = new HostHoldFile(file, () => Date.now(), 60_000, 1_500, hung);   // the real child probe
     expect(await hold.refresh()).toMatchObject({ reason: "unknown" });
-    expect(await hold.refresh()).toMatchObject({ reason: "disk", message: `Full. (Held by OPENRIG_HOST_HOLD_FILE at ${file}; removing that file lifts it.)` });
+    expect(await hold.refresh()).toMatchObject({ reason: "disk", message: `Full. (Held by OPENRIG_HOST_HOLD_FILE at ${file}. Removing that file lifts it once the daemon sees it's gone; if it doesn't, remove the setting and restart the daemon.)` });
     fs.rmSync(file);
     expect(await hold.refresh()).toBeNull();
     expect(await hold.refresh()).toBeNull();
@@ -262,6 +262,49 @@ describe("the machine's own hold file", () => {
       expect(await hold.refresh()).toMatchObject({ reason: "unknown" });
       lookFor2 = true;
       expect(await hold.refresh()).toMatchObject({ reason: "disk" });
+    } finally { hold.stop(); }
+  });
+
+  it("a look's answer that arrives after a newer change was reported isn't published as clear: the newer change gets its own look", async () => {
+    const f = fakes();
+    let answerLook1: (r: { hold: HostHold | null; timedOut: boolean }) => void = () => {};
+    const probe: HoldProbe = (p, t, slot = "timer") =>
+      slot === "change:1" ? new Promise((resolve) => { answerLook1 = resolve; }) : f.probe(p, t, slot);
+    const hold = new HostHoldFile(file, () => f.state.now, 40, 20, f.hung, probe, f.watch);
+    hold.start();
+    try {
+      await hold.refresh();
+      f.state.file = false; f.ready(f.state.watchers[0]!);      // change 1: its look is out, and sees no file
+      const pass = hold.refresh();
+      await new Promise((r) => setTimeout(r, 5));
+      f.state.file = true; f.state.watchers[0]!.change();        // the file appears and change 2 is reported, before that answer lands
+      answerLook1({ hold: null, timedOut: false });
+      expect(await pass).toMatchObject({ reason: "disk" });       // not the stale clear: change 2 was looked at too
+      expect(hold.current()).toMatchObject({ reason: "disk" });
+      expect(f.state.looks).toContain("change:2");
+    } finally { hold.stop(); }
+  });
+
+  it("a timed look's answer that arrives after a newer change was reported isn't published as clear either", async () => {
+    const f = fakes({ timer: "answer" });
+    let answerTimer: ((r: { hold: HostHold | null; timedOut: boolean }) => void) | null = null;
+    let deferTimer = false;
+    const probe: HoldProbe = (p, t, slot = "timer") =>
+      slot === "timer" && deferTimer ? new Promise((resolve) => { answerTimer = resolve; }) : f.probe(p, t, slot);
+    const hold = new HostHoldFile(file, () => f.state.now, 40, 20, f.hung, probe, f.watch);
+    hold.start();
+    try {
+      await hold.refresh();
+      f.state.file = false; f.ready(f.state.watchers[0]!);
+      expect(await hold.refresh()).toBeNull();                    // change 1 looked at: clear, and nothing owed
+      deferTimer = true;
+      const pass = hold.refresh();                                // a timed look, out, seeing no file
+      await vi.waitFor(() => expect(answerTimer).not.toBeNull());
+      f.state.file = true; f.state.watchers[0]!.change();         // the file appears and change 2 is reported
+      answerTimer!({ hold: null, timedOut: false });
+      expect(await pass).not.toBeNull();                          // can't tell (or held), never the stale clear
+      deferTimer = false;
+      expect(await hold.refresh()).toMatchObject({ reason: "disk" });   // change 2's own look
     } finally { hold.stop(); }
   });
 
@@ -457,7 +500,7 @@ describe("launching while the machine holds", () => {
     const createSession = vi.fn(async () => ({ ok: true as const }));
     const result = await (await launcher(createSession)).launchNode(rig.id, "dev1-impl");
     expect(result).toEqual({ ok: false, code: "host_hold", retryable: true,
-      message: `The disk is nearly full. (Held by OPENRIG_HOST_HOLD_FILE at ${file}; removing that file lifts it.)` });
+      message: `The disk is nearly full. (Held by OPENRIG_HOST_HOLD_FILE at ${file}. Removing that file lifts it once the daemon sees it's gone; if it doesn't, remove the setting and restart the daemon.)` });
     expect(createSession).not.toHaveBeenCalled();
   });
 

@@ -36,7 +36,9 @@ import { sessionRigOf } from "./session-name.js";
  *   as a change: the folder answered.
  * A pass that makes no look changes nothing: the last look's answer stands while the watch is set and no change has been
  * reported since, for at most MAX_PROBE_DELAY_MS (then its age counts as a change, so a fresh look is tried); with no watch
- * set (a gap in the watch voids it), a change not yet looked at, or no answered look, it's "can't tell", which holds. So a change made on this machine is looked at afresh at the
+ * set (a gap in the watch voids it), a change not yet looked at, or no answered look, it's "can't tell", which holds.
+ * A look's answer counts only for the changes reported before it: one that lands after a newer change was reported isn't
+ * given as the answer (that change gets its own look, or it's "can't tell"). So a change made on this machine is looked at afresh at the
  * next pass after it's reported, even while the daemon's call, both timed children and earlier change looks are all stuck.
  * No fresh look is made while the daemon's call is stuck, both timed children are alive, and either no change is reported
  * (a change from another machine on a network mount; a folder that can't be watched) and no standing answer has aged out,
@@ -78,8 +80,9 @@ export type HoldWatch = (path: string, onChange: () => void, readyWithinMs: numb
 export interface Watcher { alive(): boolean; watching(): boolean; stop(): void }
 export const MAX_CONTENT_BYTES = 4096;
 
-/** Where the hold comes from and how to lift it, said after every hold's words. */
-export const liftWords = (path: string) => `(Held by ${HOST_HOLD_FILE_ENV} at ${path}; removing that file lifts it.)`;
+/** Where the hold comes from and how to lift it, said after every hold's words. The removal is seen by a bounded read; when no
+ *  read can be made (every one still stuck), the way out is the setting itself. */
+export const liftWords = (path: string) => `(Held by ${HOST_HOLD_FILE_ENV} at ${path}. Removing that file lifts it once the daemon sees it's gone; if it doesn't, remove the setting and restart the daemon.)`;
 
 export class HostHoldFile {
   private cached: { at: number; hold: HostHold | null } | null = null;
@@ -190,18 +193,20 @@ export class HostHoldFile {
     // A standing answer lasts at most MAX_PROBE_DELAY_MS: then it's can't tell, and its age counts as a change, so a fresh look
     // is tried in this same pass.
     if (this.stalled && this.seen !== undefined && this.now() - this.seenAt >= MAX_PROBE_DELAY_MS) { this.seen = undefined; this.changeGen++; }
-    if (this.stalled && this.changeGen > this.answeredGen) {
-      // A reported change no look has answered for yet: a look for the LATEST change, whatever the timed children are doing. A
-      // look still out for an earlier change doesn't block it (it looks at what was there before), only one for this same
-      // change does, or MAX_CHANGE_LOOKS of them alive at once. Unanswered, it's tried again on the next pass.
+    // A reported change no look has answered for yet: a look for the LATEST change, whatever the timed children are doing. A
+    // look still out for an earlier change doesn't block it (it looks at what was there before), only one for this same
+    // change does, or MAX_CHANGE_LOOKS of them alive at once. Unanswered, it's tried again on the next pass. An answer is
+    // published only when it covers the latest change reported: one that lands after a newer change was reported gets that
+    // change its own look, once in this pass (then it's owed to the next).
+    for (let tries = 0; this.stalled && this.changeGen > this.answeredGen && tries < 2; tries++) {
       const gen = this.changeGen;
       const r = await this.probe(path, this.readTimeoutMs, `change:${gen}`)
         .catch(() => ({ hold: cannotTell(path, "unknown"), timedOut: false, refused: false }));
       if (r.timedOut && !r.refused) this.seen = undefined;   // a look made after the last answer didn't answer: can't tell
-      if (!r.refused && !r.timedOut) {
-        this.answeredGen = Math.max(this.answeredGen, gen);
-        this.probeDelay = this.readEveryMs; this.nextProbeAt = 0; this.seen = r.hold; this.seenAt = this.now(); this.seenGen = gen; return r.hold;
-      }
+      if (r.refused || r.timedOut) break;
+      this.answeredGen = Math.max(this.answeredGen, gen);
+      this.probeDelay = this.readEveryMs; this.nextProbeAt = 0; this.seen = r.hold; this.seenAt = this.now(); this.seenGen = gen;
+      if (gen >= this.changeGen) return r.hold;
     }
     if (this.stalled) {
       // A pass that makes no look (spaced out, or the timer's children all still alive) changes nothing: the last look's answer
@@ -216,7 +221,8 @@ export class HostHoldFile {
       this.nextProbeAt = r.timedOut ? this.now() + this.probeDelay : 0;
       if (r.refused) return standing();
       this.seen = r.timedOut ? undefined : r.hold; this.seenAt = this.now(); this.seenGen = before;
-      return r.hold;
+      // A change reported while this look was out: its answer doesn't cover it, so can't tell until that change is looked at.
+      return before >= this.changeGen ? r.hold : cannotTell(path, "timeout");
     }
     this.answeredGen = this.changeGen; this.seen = undefined;   // a read in the daemon is fresh anyway
     const io = this.readFile(path).catch((): HostHold => cannotTell(path, "unknown"));

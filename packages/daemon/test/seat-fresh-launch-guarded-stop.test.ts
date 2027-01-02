@@ -159,13 +159,13 @@ describe("a fresh launch without --stop, through the guarded tmux adapter", () =
 
   it("a held machine refuses a fresh replacement before stopping or cleaning the seat it has, and the preview says so", async () => {
     const seat = failedStartSeat();
-    hold = { reason: "disk", message: "The disk is nearly full. (Held by OPENRIG_HOST_HOLD_FILE at /run/hold.json; removing that file lifts it.)", since: null };
+    hold = { reason: "disk", message: "The disk is nearly full. (Held by OPENRIG_HOST_HOLD_FILE at /run/hold.json. Removing that file lifts it once the daemon sees it's gone; if it doesn't, remove the setting and restart the daemon.)", since: null };
     expect(await service.planFresh({ seatRef: seat.name, fresh: true, stop: true })).toMatchObject({ launchable: false,
       blockers: expect.arrayContaining([expect.objectContaining({ code: "host_hold" })]) });
     for (const stop of [true, false]) {
       const result = await service.launchFresh({ seatRef: seat.name, fresh: true, stop, reason: "replace" });
       expect(result).toEqual({ ok: false, code: "host_hold", retryable: true,
-        message: "Nothing was stopped or cleaned: The disk is nearly full. (Held by OPENRIG_HOST_HOLD_FILE at /run/hold.json; removing that file lifts it.)" });
+        message: "Nothing was stopped or cleaned: The disk is nearly full. (Held by OPENRIG_HOST_HOLD_FILE at /run/hold.json. Removing that file lifts it once the daemon sees it's gone; if it doesn't, remove the setting and restart the daemon.)" });
     }
     expect(killIssued()).toBe(false);
     expect(detachIssued()).toBe(false);
