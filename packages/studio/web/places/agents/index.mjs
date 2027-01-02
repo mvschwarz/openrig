@@ -3085,6 +3085,14 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   // Each successful press moves it on: a roster read begun before the press never shows or hides the buttons after it (its row predates
   // the lifted hold, so it would offer Reconnect again and a second press could post twice).
   let reconnectGen = 0;
+  // After a successful press the words say how it comes back, from the roster's latest row: a rename after the press redraws them at the
+  // new address, as the page's head follows it (CodeRabbit 12-29).
+  let backSaid = false;
+  const sayBack = (/** @type {any} */ row) => {
+    const owner = row.owner?.role === "member" && typeof row.owner?.label === "string" ? row.owner.label : "";
+    const seat = rigSeatOf(row.address), shown = netName(row);
+    for (const said of el.querySelectorAll("[data-net-reconnect-said]")) { said.hidden = false; render(seat ? html`<span>${NWORDS.bringBack(shown, owner)}</span> <code class="mono" data-net-bring-back>${NWORDS.bringBackPaste(shown, seat)}</code>` : html`${NWORDS.comesBack(shown)}`, /** @type {HTMLElement} */ (said)); }
+  };
   // The page's shared roster read in flight when a press succeeded: a follow begun after the press that joins it (another reader, such as the
   // sidebar, started it before the press) gets that read's pre-press row, so it never shows or hides the buttons either (CodeRabbit 12-29).
   let preFlight = /** @type {Promise<any> | null} */ (null);
@@ -3104,13 +3112,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       preFlight = netShared.get(ctx.api)?.flight ?? null;
       // As the roster has the agent once the press is answered (renamed or re-owned while it was pending, or since the page opened), never
       // the row the page opened with. Another member's agent comes back from their computer: the words say who runs the command.
-      const row = current ?? pressed;
-      const owner = row.owner?.role === "member" && typeof row.owner?.label === "string" ? row.owner.label : "";
-      const seat = rigSeatOf(row.address);
-      const shown = netName(row);
       // Ready again, and hidden until the roster offers Reconnect (a second hold in the same visit brings them back).
       for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; b.hidden = true; }
-      for (const said of saids) { said.hidden = false; render(seat ? html`<span>${NWORDS.bringBack(shown, owner)}</span> <code class="mono" data-net-bring-back>${NWORDS.bringBackPaste(shown, seat)}</code>` : html`${NWORDS.comesBack(shown)}`, said); }
+      backSaid = true; sayBack(current ?? pressed);
       // A read already in flight began before the press: wait it out, then drop the cache, so the re-read starts after the hold lifted.
       const shared = netShared.get(ctx.api); if (shared?.flight) await shared.flight.catch(() => {}); if (signal.aborted) return;
       if (shared) shared.at = 0;
@@ -3119,6 +3123,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       // Ready to retry where the roster still offers it: a read while the press was pending may have stopped offering it, and the disabled
       // buttons skipped that read (CodeRabbit 12-29), so the latest row decides now.
       for (const b of btns) { b.disabled = false; b.textContent = NWORDS.reconnect; b.hidden = !(current && canReconnect(current)); }
+      backSaid = false;
       for (const said of saids) { said.hidden = false; render(html`${NWORDS.reconnectFailed(String(r?.why ?? ""))}`, said); }
     }
   };
@@ -3147,6 +3152,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     if (fresh) {
       current = now;
       for (const b of el.querySelectorAll("[data-net-reconnect]")) if (!b.disabled) b.hidden = !canReconnect(now);
+      if (backSaid) sayBack(now);
     }
     // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
     followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),

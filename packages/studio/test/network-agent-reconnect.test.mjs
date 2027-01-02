@@ -50,10 +50,12 @@ test("another member's agent: the words say who runs the command; no address: no
   assert.equal(NWORDS.comesBack("fern-builder"), "fern-builder comes back with its history the next time its computer connects to the network.");
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   const press = src.slice(src.indexOf("const pressReconnect"), src.indexOf("const reconnectTpl"));
-  assert.match(press, /row\.owner\?\.role === "member"/, "the owner's name only for another member's agent");
-  assert.match(press, /seat \? html`<span>\$\{NWORDS\.bringBack\(shown, owner\)\}/, "the paste only with an address to name");
-  assert.match(press, /: html`\$\{NWORDS\.comesBack\(shown\)\}`/);
-  assert.match(press, /for \(const said of saids\)/, "the answer beside each button");
+  const say = src.slice(src.indexOf("const sayBack"), src.indexOf("const pressReconnect"));
+  assert.match(say, /row\.owner\?\.role === "member"/, "the owner's name only for another member's agent");
+  assert.match(say, /seat \? html`<span>\$\{NWORDS\.bringBack\(shown, owner\)\}/, "the paste only with an address to name");
+  assert.match(say, /: html`\$\{NWORDS\.comesBack\(shown\)\}`/);
+  assert.match(say, /for \(const said of el\.querySelectorAll\("\[data-net-reconnect-said\]"\)\)/, "the answer beside each button");
+  assert.match(press, /for \(const said of saids\)/, "a failed press's answer beside each button too");
   const page = src.slice(src.indexOf("async function networkAgent("));
   assert.equal((page.match(/ data-net-reconnect-said hidden>/g) ?? []).length, 2, "two slots: the head's and the box's");
 });
@@ -69,9 +71,14 @@ test("Reconnect: the buttons are always there, the answer uses the roster's late
   // while the press was pending: CodeRabbit 12-28 20:59Z): read after the POST's await, never before it.
   assert.match(follow, /current = now;/, "the latest row is kept");
   const afterPost = press.slice(press.indexOf("await ctx.api("));
-  assert.match(afterPost, /const row = current \?\? pressed;/, "the row after the POST settles");
-  assert.match(afterPost, /rigSeatOf\(row\.address\)/); assert.match(afterPost, /row\.owner\?\.role === "member"/);
-  assert.match(afterPost, /const shown = netName\(row\);/, "and its name: the paste's label follows a rename, like the command");
+  assert.match(afterPost, /backSaid = true; sayBack\(current \?\? pressed\);/, "the row after the POST settles");
+  const say = src.slice(src.indexOf("const sayBack"), src.indexOf("const pressReconnect"));
+  assert.match(say, /rigSeatOf\(row\.address\)/); assert.match(say, /row\.owner\?\.role === "member"/);
+  assert.match(say, /shown = netName\(row\)/, "and its name: the paste's label follows a rename, like the command");
+  // CodeRabbit 12-29 19:26Z (KKnPZ): a rename AFTER a successful press redraws the words at the new address, from the roster's latest row;
+  // a failed press leaves no such words to redraw.
+  assert.match(follow, /current = now;[\s\S]{0,200}if \(backSaid\) sayBack\(now\);/, "a later roster read redraws the words it said");
+  assert.match(press, /backSaid = false;\s*for \(const said of saids\)[^\n]*reconnectFailed/, "a failed press's words aren't redrawn as the way back");
   assert.doesNotMatch(press.slice(0, press.indexOf("await ctx.api(")), /rigSeatOf\(|netName\(/, "nothing named from the row before the POST");
   assert.doesNotMatch(press, /NWORDS\.(bringBack|bringBackPaste|comesBack)\(name\b/, "never the name the page opened with");
   assert.doesNotMatch(press, /rigSeatOf\(a\.address\)|a\.owner\?\.role/, "never the row the page opened with");
