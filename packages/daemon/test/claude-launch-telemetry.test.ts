@@ -3,18 +3,24 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { shellWords } from "../src/adapters/shell-quote.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
+import { prepareCodexSeatFolder } from "../src/domain/codex-team-workspace.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
-import { ownClaudeSettings, transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
-import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
+import { ownClaudeSettings, transportClaudeSettings, sentClaudeDenyInsteadOfPrompting, lastClaudeSettingsEntry } from "../src/adapters/claude-settings-transport.js";
+import { sentClaudeAutoMode } from "../src/domain/claude-continuation-launch.js";
+import { operationalLaunchArgs, withHookBridge } from "../src/adapters/kernel-authority.js";
+import { composeClaudeRestartArguments } from "../src/domain/claude-restart-compose.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { removeOwnedClaudeSettings } from "../src/domain/claude-owned-settings.js";
 import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
+import { readClaudeDenyInsteadOfPromptingForLaunch } from "../src/domain/claude-permission-rules.js";
 
 const CUSTOM_STATUS_LINE_NOTICE = "OpenRig kept your configured Claude status line and did not add its context collector. If your status line does not already collect OpenRig samples, see the wrapper: https://github.com/mvschwarz/openrig/blob/main/docs/reference/claude-status-line.md#feed-both-commands-the-same-input";
 
@@ -41,6 +47,27 @@ function fixture() {
 }
 
 describe("Claude seat launch telemetry", () => {
+  it.each(["--bare", "--safe-mode"])("A16.2 leaves out a list that does not fit on a %s launch, which takes no telemetry", flag => {
+    const f = fixture(), name = "x".repeat(2_097_152);
+    const args = [flag, "--settings", JSON.stringify({ deniedMcpServers: [{ serverName: name }] })];
+    expect(withClaudeLaunchTelemetry(args, { ...f.material, denied: { saved: [name] } }, f.warnings)).toEqual([flag, "--settings", "{}"]);
+    expect(f.warnings).toEqual([expect.stringContaining("was not applied")]);
+    const small = [flag, "--settings", JSON.stringify({ deniedMcpServers: [{ serverName: "github" }] })];
+    expect(withClaudeLaunchTelemetry(small, { ...f.material, denied: { saved: ["github"] } }, f.warnings)).toEqual(small);
+  });
+
+  it("A16.4 keeps the hooks and the status line, and leaves out the list they push over 2 MiB", () => {
+    const f = fixture(), onNotApplied = vi.fn();
+    const name = "x".repeat(2_097_152 - Buffer.byteLength(JSON.stringify({ deniedMcpServers: [{ serverName: "" }] })));
+    const args = ["--settings", JSON.stringify({ deniedMcpServers: [{ serverName: name }] })];
+    const sent = f.read(withClaudeLaunchTelemetry(args, { ...f.material, denied: { saved: [name], onNotApplied } }, f.warnings));
+    expect(sent).not.toHaveProperty("deniedMcpServers");
+    expect(sent.hooks.SessionStart).toHaveLength(1);
+    expect(sent.statusLine.command).toContain("context");
+    expect(f.warnings).toEqual([expect.stringContaining("was not applied")]);
+    expect(onNotApplied).toHaveBeenCalledOnce();
+  });
+
   it("adds telemetry to one launch combining permissions, the hook bridge and managed compaction", () => {
     const f = fixture();
     const args = operationalLaunchArgs("claude-code", { teamPermissionDefault: true, managedCompaction: true, hookBridge: true });
@@ -404,14 +431,14 @@ describe("Claude seat launch telemetry", () => {
     expect(fs.readFileSync(source, "utf8")).toBe(edited);
   });
 
-  it.each(["fresh", "fork", "restore"] as const)("carries the kept-line decision through the %s launch result", async kind => {
+  it.each(["fresh", "fork", "restore"] as const)("carries the kept-line decision and sent prompt choice through the %s launch result", async kind => {
     const f = fixture();
     fs.writeFileSync(path.join(f.configDir, "settings.json"), JSON.stringify({ statusLine: { type: "command", command: "echo custom" } }));
     const tmux = { sendText: async () => ({ ok: true as const }), sendKeys: async () => ({ ok: true as const }),
       getPaneCommand: async () => "claude", getPanePid: async () => null,
       capturePaneContent: async () => `Claude Code v2.1.310\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)` } as unknown as TmuxAdapter;
     const launchTelemetry: import("../src/adapters/claude-launch-telemetry.js").ClaudeLaunchTelemetry = async input =>
-      withClaudeLaunchTelemetry(input.args, { ...f.material, onStatusLineDecision: input.onStatusLineDecision }, input.warnings);
+      withClaudeLaunchTelemetry(input.args, { ...f.material, denyInsteadOfPrompting: true, onStatusLineDecision: input.onStatusLineDecision }, input.warnings);
     const result = kind === "restore"
       ? await new ClaudeResumeAdapter(tmux, { openrigHome: f.openrigHome, launchTelemetry, maxWaitMs: 1, sleep: async () => {} })
         .resume(f.session, "claude_id", "previous", f.cwd, undefined, undefined, undefined, "node")
@@ -420,9 +447,34 @@ describe("Claude seat launch telemetry", () => {
           exists: fs.existsSync, mkdirp: dir => { fs.mkdirSync(dir, { recursive: true }); } } })
         .launchHarness({ id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session }, { name: f.session,
           ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) });
-    expect(result).toMatchObject({ ok: true, appliedLaunch: { statusLineDecision: {
+    expect(result).toMatchObject({ ok: true, appliedLaunch: { claudeDenyInsteadOfPrompting: true, statusLineDecision: {
       decision: "kept_custom", layer: "user", collectorAdded: false,
     } }, warnings: [CUSTOM_STATUS_LINE_NOTICE] });
+  });
+
+  it.each(["fresh", "fork", "restore"] as const)("returns an unreadable saved prompt choice as a warning on the %s launch result", async kind => {
+    const f = fixture(), db = new Database(":memory:");
+    try {
+      db.exec("CREATE TABLE nodes(id TEXT, claude_deny_instead_of_prompting INTEGER); INSERT INTO nodes VALUES ('node', 2)");
+      const tmux = { sendText: vi.fn(async () => ({ ok: true as const })), sendKeys: async () => ({ ok: true as const }),
+        getPaneCommand: async () => "claude", getPanePid: async () => null,
+        capturePaneContent: async () => `Claude Code v2.1.310\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)` } as unknown as TmuxAdapter;
+      const launchTelemetry: import("../src/adapters/claude-launch-telemetry.js").ClaudeLaunchTelemetry = async input =>
+        withClaudeLaunchTelemetry(input.args, { ...f.material,
+          denyInsteadOfPrompting: readClaudeDenyInsteadOfPromptingForLaunch(db, input.nodeId, input.warnings) }, input.warnings);
+      const result = kind === "restore"
+        ? await new ClaudeResumeAdapter(tmux, { openrigHome: f.openrigHome, launchTelemetry, maxWaitMs: 1, sleep: async () => {} })
+          .resume(f.session, "claude_id", "previous", f.cwd, undefined, undefined, undefined, "node")
+        : await new ClaudeCodeAdapter({ tmux, stateDir: f.openrigHome, launchTelemetry,
+          fsOps: { readFile: file => fs.readFileSync(file, "utf8"), writeFile: fs.writeFileSync, copyFile: fs.copyFileSync,
+            exists: fs.existsSync, mkdirp: dir => { fs.mkdirSync(dir, { recursive: true }); } } })
+          .launchHarness({ id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session }, { name: f.session,
+            ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) });
+      expect(result).toMatchObject({ ok: true, appliedLaunch: { claudeDenyInsteadOfPrompting: null },
+        warnings: [expect.stringMatching(/denyInsteadOfPrompting.*inherit/)] });
+      expect(tmux.sendText).toHaveBeenCalled();
+      expect((db.prepare("SELECT claude_deny_instead_of_prompting v FROM nodes").get() as { v: number }).v).toBe(2);
+    } finally { db.close(); }
   });
 
   it.each(["fresh", "fork"] as const)("sends managed telemetry through the %s launch entry point without project settings writes", async kind => {
@@ -444,4 +496,243 @@ describe("Claude seat launch telemetry", () => {
     expect(fs.readFileSync(f.local, "utf8")).toBe(original);
     expect(fs.existsSync(path.join(f.cwd, ".openrig", "context-collector.cjs"))).toBe(false);
   });
+});
+
+
+describe("per-seat prompt handling in the shared settings composer", () => {
+  it("replaces an owned overlay on restart and removes it on inherit without changing the authored settings", () => {
+    const f = fixture();
+    const source = path.join(f.cwd, "authored.json");
+    const original = JSON.stringify({ permissions: { ask: ["Bash(example)"], deny: ["Write"] }, custom: "keep" });
+    fs.writeFileSync(source, original);
+    const compose = (args: string[], choice?: boolean) => withClaudeLaunchTelemetry(args, { ...f.material, denyInsteadOfPrompting: choice }, f.warnings);
+    const first = compose(["--settings", source], true);
+    expect(sentClaudeDenyInsteadOfPrompting(first, f.material)).toBe(true);
+    expect(f.read(first).permissions).toEqual({ ask: ["Bash(example)"], deny: ["Write"], denyInsteadOfPrompting: true });
+    expect(first.join(" ")).not.toContain("denyInsteadOfPrompting");
+    const next = compose(first, false);
+    expect(sentClaudeDenyInsteadOfPrompting(next, f.material)).toBe(false);
+    const inherited = compose(next);
+    expect(sentClaudeDenyInsteadOfPrompting(inherited, f.material)).toBeNull();
+    expect(f.read(inherited).permissions).toEqual({ ask: ["Bash(example)"], deny: ["Write"] });
+    expect(fs.readFileSync(source, "utf8")).toBe(original);
+    expect(f.warnings).toEqual([]);
+  });
+
+  it.each([undefined, false])("keeps the inline source of a large plain stage when true is later cleared to %s", choice => {
+    const f = fixture(), block = { environment: ["keep"] };
+    const original = JSON.stringify({ autoMode: block, padding: "x".repeat(70 * 1024) });
+    const staged = transportClaudeSettings(["--settings", original], f.material, f.warnings);
+    expect(path.basename(staged[1]!)).toMatch(/^[a-f0-9]{64}\.json$/);
+    expect(ownClaudeSettings(staged[1]!, f.material)).toBe(original);
+    const enabled = withClaudeLaunchTelemetry(staged, { ...f.material, denyInsteadOfPrompting: true }, f.warnings);
+    expect(sentClaudeDenyInsteadOfPrompting(enabled, f.material)).toBe(true);
+    expect(ownClaudeSettings(enabled[1]!, f.material)).toBe(original);
+    expect(sentClaudeAutoMode(enabled, f.material)).toEqual(block);
+    const cleared = withClaudeLaunchTelemetry(enabled, { ...f.material, denyInsteadOfPrompting: choice }, f.warnings);
+    expect(sentClaudeDenyInsteadOfPrompting(cleared, f.material)).toBe(choice === undefined ? null : false);
+    expect(ownClaudeSettings(cleared[1]!, f.material)).toBe(original);
+    expect(sentClaudeAutoMode(cleared, f.material)).toEqual(block);
+    expect(f.warnings).toEqual([]);
+  });
+
+  it.each([false, undefined])("preserves an authored --settings true beside saved %s", choice => {
+    const f = fixture();
+    const args = withClaudeLaunchTelemetry(["--settings", JSON.stringify({ permissions: { denyInsteadOfPrompting: true }, custom: "keep" })],
+      { ...f.material, denyInsteadOfPrompting: choice }, f.warnings);
+    expect(sentClaudeDenyInsteadOfPrompting(args, f.material)).toBe(true);
+    expect(f.read(args).custom).toBe("keep");
+  });
+
+  it("leaves native user/managed precedence to Claude and records only the sent value", () => {
+    const f = fixture(), user = path.join(f.configDir, "settings.json");
+    const original = JSON.stringify({ permissions: { denyInsteadOfPrompting: true } }); fs.writeFileSync(user, original);
+    const args = withClaudeLaunchTelemetry([], { ...f.material, denyInsteadOfPrompting: false }, f.warnings);
+    expect(sentClaudeDenyInsteadOfPrompting(args, f.material)).toBe(false);
+    expect(fs.readFileSync(user, "utf8")).toBe(original);
+  });
+
+  it.each([null, [], "invalid"])("keeps malformed authored permissions %j visible instead of repairing them while adding a choice", permissions => {
+    const f = fixture();
+    const args = withClaudeLaunchTelemetry(["--settings", JSON.stringify({ permissions })], { ...f.material, denyInsteadOfPrompting: true }, f.warnings);
+    expect(f.read(args).permissions).toEqual(permissions);
+    expect(sentClaudeDenyInsteadOfPrompting(args, f.material)).toEqual({ unknown: "settings_file" });
+    expect(f.warnings.join(" ")).toContain("saved denyInsteadOfPrompting choice was not applied");
+  });
+
+  it("keeps unreadable authored settings and records unknown instead of claiming the saved choice was passed", () => {
+    const f = fixture(), args = ["--settings", path.join(f.cwd, "missing.json")];
+    const out = withClaudeLaunchTelemetry(args, { ...f.material, denyInsteadOfPrompting: true }, f.warnings);
+    expect(out).toEqual(args);
+    expect(sentClaudeDenyInsteadOfPrompting(out, f.material)).toEqual({ unknown: "settings_file" });
+    expect(f.warnings.join(" ")).toContain("could not read a settings object");
+  });
+});
+
+it.each(["fresh", "fork", "resume", "legacy"] as const)("keeps the own folder and telemetry together through %s composition", async kind => {
+  const f = fixture(), folder = path.join(f.openrigHome, "own notes");
+  fs.writeFileSync(path.join(f.configDir, "settings.json"), JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } }));
+  const source = path.join(f.cwd, "operator.json");
+  const original = JSON.stringify({ permissions: { additionalDirectories: ["/authored"], deny: ["Write(/blocked/**)"] }, privateMarker: "file-only" });
+  fs.writeFileSync(source, original);
+  const sendText = vi.fn(async (_session: string, _command: string) => ({ ok: true as const }));
+  const tmux = { sendText, sendKeys: async () => ({ ok: true as const }), getPaneCommand: async () => "claude", getPanePid: async () => null,
+    capturePaneContent: async () => `Claude Code v2.1.357\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)` } as unknown as TmuxAdapter;
+  const launchTelemetry: import("../src/adapters/claude-launch-telemetry.js").ClaudeLaunchTelemetry = async input =>
+    withClaudeLaunchTelemetry(input.args, { ...f.material, seatFolder: input.seatFolder, onSeatFolderAdded: input.onSeatFolderAdded }, input.warnings);
+  const continuation = { args: ["--settings", "operator.json"], warnings: [] };
+  let launched: any;
+  if (kind === "legacy") {
+    const args: Parameters<ClaudeResumeAdapter["resume"]> = [f.session, "claude_id", "same", f.cwd];
+    args[7] = "node"; args[16] = "/native/claude"; args[19] = continuation;
+    launched = await new ClaudeResumeAdapter(tmux, { openrigHome: f.openrigHome, launchTelemetry, prepareSeatFolder: () => folder,
+      maxWaitMs: 1, sleep: async () => {} }).resume(...args);
+  } else {
+    const adapter = new ClaudeCodeAdapter({ tmux, stateDir: f.openrigHome, launchTelemetry, prepareSeatFolder: () => folder,
+      fsOps: { readFile: file => fs.readFileSync(file, "utf8"), writeFile: fs.writeFileSync, copyFile: fs.copyFileSync,
+        exists: fs.existsSync, mkdirp: dir => { fs.mkdirSync(dir, { recursive: true }); } } });
+    launched = await adapter.launchHarness({ id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session,
+      ...(kind === "resume" ? { claudeExecutable: "/native/claude", claudeLaunch: continuation } : {}) },
+    { name: f.session, ...(kind === "resume" ? { resumeToken: "same" } : {}),
+      ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent" } } : {}) });
+  }
+  expect(launched).toMatchObject({ ok: true, appliedLaunch: { claudeNotesFolder: folder },
+    warnings: expect.arrayContaining([`OpenRig added its notes folder for file access: ${folder}.`]) });
+  const args = shellWords(sendText.mock.calls[0]![1]);
+  const raw = lastClaudeSettingsEntry(args)!.value;
+  const settings = JSON.parse(raw.startsWith("{") ? raw : fs.readFileSync(raw, "utf8"));
+  expect(settings.permissions.additionalDirectories).toEqual([...(kind === "resume" || kind === "legacy" ? ["/authored"] : []), folder]);
+  expect(settings).toMatchObject({ statusLine: { command: expect.stringContaining(f.collector) }, hooks: { SessionStart: expect.any(Array) } });
+  if (kind === "resume" || kind === "legacy") {
+    expect(settings).toMatchObject({ privateMarker: "file-only", permissions: { deny: ["Write(/blocked/**)"] } });
+    expect(sendText.mock.calls[0]![1]).not.toContain("file-only");
+  }
+  expect(fs.readFileSync(source, "utf8")).toBe(original);
+});
+
+it.each([
+  { kind: "inline", bridge: "kept" }, { kind: "file", bridge: "kept" }, { kind: "private-inline", bridge: "kept" },
+  { kind: "private-inline", bridge: "added" }, { kind: "private-inline", bridge: "cleared" },
+])("in-place restart prepares the folder after real composition: $kind, bridge $bridge", async ({ kind, bridge }) => {
+  const f = fixture(), folder = path.join(f.openrigHome, "recorded own notes");
+  const source = path.join(f.cwd, "operator.json");
+  const local = '{"env":{"PROJECT_SETTING":"untouched"}}'; fs.writeFileSync(f.local, local);
+  const cleanup = vi.fn(() => ({ file: f.local, apply: () => fs.writeFileSync(f.local, "{}") }));
+  const customLine = { type: "command", command: "echo custom" };
+  if (kind === "private-inline") fs.writeFileSync(path.join(f.configDir, "settings.json"), JSON.stringify({ statusLine: customLine }));
+  const original = JSON.stringify({ privateMarker: "restart-only fixture", permissions: {
+    additionalDirectories: ["/authored"], deny: ["Write(/blocked/**)"], blockWritesOutsideWorkingDirectories: true },
+    ...(kind === "private-inline" ? { statusLine: { type: "command", command: managedClaudeNodeCommand(durableNodeExecutable(), f.collector,
+      contextUsageDirectory(f.openrigHome), providerUsageDirectory(f.openrigHome)) } } : {}) });
+  fs.writeFileSync(source, original);
+  let args = ["--settings", kind === "file" ? source : original];
+  const script = path.join(f.cwd, "claude-hook-bridge.cjs"); fs.writeFileSync(script, "");
+  if (bridge === "cleared") args = withHookBridge(args, true, script);
+  const captured = withClaudeLaunchTelemetry(args, { ...f.material, seatFolder: folder }, []);
+  expect(f.read(captured).permissions.additionalDirectories).toEqual(["/authored", folder]);
+  if (kind !== "inline") expect(lastClaudeSettingsEntry(captured)!.value).toMatch(/\/private-(?:inline-)?[a-f0-9]{64}\.json$/);
+  const edited = JSON.stringify({ ...JSON.parse(original), env: { EDITOR: "new authored value" },
+    permissions: { ...JSON.parse(original).permissions, additionalDirectories: ["/edited"] } });
+  if (kind === "file") fs.writeFileSync(source, edited);
+  const composed = composeClaudeRestartArguments(captured, { hookBridge: { on: bridge === "added" } }, f.material, script);
+  if (bridge !== "kept") {
+    expect(composed.settings[0]?.result).toBe(bridge === "added" ? "set" : "cleared");
+    expect(lastClaudeSettingsEntry(composed.args)!.value).toMatch(/^\{/);
+  }
+  const prepareSeatFolder = vi.fn(() => folder);
+  const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, stateDir: f.openrigHome, prepareSeatFolder,
+    launchTelemetry: async input => withClaudeLaunchTelemetry(input.args, { ...f.material,
+      ...input, configDir: input.configDir ?? f.configDir,
+      prepareLocalCleanup: input.keepProjectSettings ? undefined : cleanup }, input.warnings) });
+  const result = await adapter.buildRestartCommand({ id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session }, {
+    resumeToken: "same", executable: "claude", configDir: f.configDir,
+    args: [...composed.args, "--permission-mode", "plan", "--model", "same-model"], liveArgs: captured,
+  });
+  expect(result.ok).toBe(true);
+  if (!result.ok) throw new Error(result.error);
+  const restarted = shellWords(result.command)!, settings = f.read(restarted);
+  expect(settings).toMatchObject({ permissions: { additionalDirectories: [kind === "file" ? "/edited" : "/authored", folder],
+    deny: ["Write(/blocked/**)"], blockWritesOutsideWorkingDirectories: true }, privateMarker: "restart-only fixture",
+    hooks: { SessionStart: expect.any(Array) } });
+  expect(settings.statusLine).toEqual(kind === "private-inline" ? customLine : expect.objectContaining({ command: expect.stringContaining(f.collector) }));
+  expect(restarted[restarted.indexOf("--permission-mode") + 1]).toBe("plan");
+  expect(restarted[restarted.indexOf("--model") + 1]).toBe("same-model");
+  expect(prepareSeatFolder).toHaveBeenCalledExactlyOnceWith(f.session, true);
+  expect(restarted.filter(arg => arg === "--settings" || arg.startsWith("--settings="))).toHaveLength(1);
+  expect(restarted).not.toContain("--add-dir");
+  if (kind !== "inline") {
+    expect(result.command).not.toContain("restart-only fixture");
+    expect(fs.statSync(lastClaudeSettingsEntry(restarted)!.value).mode & 0o777).toBe(0o600);
+  }
+  expect(fs.readFileSync(source, "utf8")).toBe(kind === "file" ? edited : original);
+  expect(fs.readFileSync(f.local, "utf8")).toBe(local);
+  expect(cleanup).not.toHaveBeenCalled();
+  // The former stage is still available to the running Claude until stopping is actually authorized.
+  if (kind !== "inline") expect(fs.existsSync(lastClaudeSettingsEntry(captured)!.value)).toBe(true);
+});
+
+it.each(["resume", "legacy", "restart"].flatMap(kind => ["moved", "linked"].map(change => ({ kind, change }))))(
+  "$kind recomputes the owned grant after the topology is $change", async ({ kind, change }) => {
+    const f = fixture();
+    let root = path.join(f.openrigHome, "old-topology");
+    const prepare = (name: string, reportUnavailable?: boolean) => prepareCodexSeatFolder(name, root, reportUnavailable);
+    const oldFolder = prepare(f.session)!;
+    const original = { permissions: { blockWritesOutsideWorkingDirectories: true,
+      additionalDirectories: ["/authored"], deny: [`Edit(/${oldFolder}/**)`] } };
+    const captured = withClaudeLaunchTelemetry(["--settings", JSON.stringify(original)], { ...f.material, seatFolder: () => prepare(f.session, true) }, []);
+    const oldFile = lastClaudeSettingsEntry(captured)!.value;
+    const target = path.join(f.openrigHome, "link-target"); fs.mkdirSync(target);
+    if (change === "moved") root = path.join(f.openrigHome, "new-topology");
+    else { fs.rmdirSync(oldFolder); fs.symlinkSync(target, oldFolder); }
+    const sendText = vi.fn(async (_session: string, _command: string) => ({ ok: true as const }));
+    const tmux = { sendText, sendKeys: async () => ({ ok: true as const }), getPaneCommand: async () => "claude", getPanePid: async () => null,
+      capturePaneContent: async () => `Claude Code v2.1.357\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)` } as unknown as TmuxAdapter;
+    const launchTelemetry: import("../src/adapters/claude-launch-telemetry.js").ClaudeLaunchTelemetry = async input =>
+      withClaudeLaunchTelemetry(input.args, { ...f.material, ...input, configDir: input.configDir ?? f.configDir }, input.warnings);
+    const adapter = new ClaudeCodeAdapter({ tmux, stateDir: f.openrigHome, launchTelemetry, prepareSeatFolder: prepare });
+    const binding = { id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session };
+    let result: any, command: string;
+    if (kind === "restart") {
+      result = await adapter.buildRestartCommand(binding, { resumeToken: "same", executable: "claude", configDir: f.configDir,
+        args: captured, liveArgs: captured });
+      command = result.command;
+    } else if (kind === "legacy") {
+      const args: Parameters<ClaudeResumeAdapter["resume"]> = [f.session, "claude_id", "same", f.cwd];
+      args[7] = "node"; args[16] = "/native/claude"; args[19] = { args: captured, warnings: [], configDir: f.configDir };
+      result = await new ClaudeResumeAdapter(tmux, { openrigHome: f.openrigHome, launchTelemetry, prepareSeatFolder: prepare,
+        maxWaitMs: 1, sleep: async () => {} }).resume(...args);
+      command = sendText.mock.calls[0]![1];
+    } else {
+      result = await adapter.launchHarness({ ...binding, claudeExecutable: "/native/claude", claudeLaunch: { args: captured, warnings: [], configDir: f.configDir } },
+        { name: f.session, resumeToken: "same" });
+      command = sendText.mock.calls[0]![1];
+    }
+    expect(result.ok).toBe(true);
+    const value = lastClaudeSettingsEntry(shellWords(command)!)!.value;
+    const settings = JSON.parse(value.startsWith("{") ? value : fs.readFileSync(value, "utf8"));
+    const current = change === "moved" ? path.join(root, "rigs/rig/seats/test") : null;
+    expect(settings.permissions).toEqual({ ...original.permissions,
+      additionalDirectories: ["/authored", ...(current ? [current] : [])] });
+    expect(settings.permissions.allow).toBeUndefined();
+    expect(kind === "restart" ? result.claudeNotesFolder : result.appliedLaunch.claudeNotesFolder).toBe(kind === "restart" ? current : current ?? undefined);
+    expect(result.warnings?.filter((line: string) => line.startsWith("OpenRig added its notes folder")) ?? [])
+      .toEqual(current ? [`OpenRig added its notes folder for file access: ${current}.`] : []);
+    expect(fs.existsSync(oldFile)).toBe(true);
+    expect(fs.readdirSync(target)).toEqual([]);
+  });
+
+it.each(["fresh", "resume", "restart"])("%s leaves the resolver and notices alone without a known block", async kind => {
+  const f = fixture(), prepareSeatFolder = vi.fn(() => "/must-not-be-resolved");
+  const sendText = vi.fn(async () => ({ ok: true as const }));
+  const tmux = { sendText, sendKeys: async () => ({ ok: true as const }), getPaneCommand: async () => "claude", getPanePid: async () => null,
+    capturePaneContent: async () => `Claude Code v2.1.357\n${"─".repeat(60)}\n❯ \n${"─".repeat(60)}\n  ⏵⏵ accept edits on (shift+tab to cycle)` } as unknown as TmuxAdapter;
+  const adapter = new ClaudeCodeAdapter({ tmux, stateDir: f.openrigHome, prepareSeatFolder,
+    launchTelemetry: async input => withClaudeLaunchTelemetry(input.args, { ...f.material, ...input, configDir: input.configDir ?? f.configDir }, input.warnings) });
+  const binding = { id: "bind", nodeId: "node", cwd: f.cwd, tmuxSession: f.session };
+  const result = kind === "restart" ? await adapter.buildRestartCommand(binding,
+    { resumeToken: "same", executable: "claude", args: [], configDir: f.configDir }) : await adapter.launchHarness(binding,
+      { name: f.session, ...(kind === "resume" ? { resumeToken: "same" } : {}) });
+  expect(result.ok).toBe(true);
+  expect(prepareSeatFolder).not.toHaveBeenCalled();
+  expect(result.warnings?.some(line => line.includes("notes folder")) ?? false).toBe(false);
 });

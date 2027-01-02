@@ -978,6 +978,8 @@ export function reconcileSkillLoadout(input: {
   }
   const retainedTopology = new Set(Object.values(topologySelections).flat());
   const effectiveEntries = [...loadoutEntries];
+  // Copies carried forward as another owner recorded them (not selected by this reconcile itself).
+  const carriedIds = new Set<string>();
   // Skills the catalog skipped for uncommitted content: named once by the resolver, never an error here.
   const skippedIds = new Set((input.loadout.skipped ?? []).map((skip) => skip.id));
   for (const id of [...retainedTopology].sort(compareBytes)) {
@@ -999,6 +1001,7 @@ export function reconcileSkillLoadout(input: {
     }
     if (skippedIds.has(id) && !pathEntryExists(prior.target)) continue;
     const pluginId = pluginIdOf(prior.revision);
+    carriedIds.add(prior.id);
     effectiveEntries.push({
       id: prior.id,
       sourceDir: prior.sourceDir,
@@ -1069,6 +1072,13 @@ export function reconcileSkillLoadout(input: {
       keptOwned.add(skill.id);
       status = "shadowed";
       detail = `${KEPT_DETAIL}this copy was changed after OpenRig projected it; plugin ${skill.pluginId}'s copy was not projected`;
+    }
+    // An app's copy that another reconcile carries forward (an app's own owner refreshes it; this one only keeps it) and that was changed
+    // by hand stays as it is under its record: the app's refresh says why, and this reconcile isn't failed for it.
+    if (status === "conflicting" && carriedIds.has(skill.id) && prior && String(prior.revision).startsWith("app:")) {
+      keptOwned.add(skill.id);
+      status = "shadowed";
+      detail = `${KEPT_DETAIL}this copy of an app's skill was changed after OpenRig projected it; it is kept as it is`;
     }
     receipts.push({
       id: skill.id,

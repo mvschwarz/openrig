@@ -14,6 +14,7 @@
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
+import { installConfirm } from "../../kit/confirm.mjs";
 import { logoParts } from "../../kit/logos.mjs";
 import { esc } from "../../shell/html.mjs";
 import { sinceWords } from "../../shell/times.mjs";
@@ -47,6 +48,8 @@ const W = Object.freeze({
   notYet: "Not finished yet. Finish signing in on OpenAI's page, then check again.",
   // After a sign-in, the agents that were waiting for it are started again.
   startedWaiting: (n) => `Started ${n === 1 ? "the agent that was" : `the ${n} agents that were`} waiting for this sign-in.`,
+  // Started though Core couldn't check everything a fresh start needs (#5247's unknown): named, with Core's own warnings.
+  startedUnchecked: (/** @type {string} */ who, /** @type {string[]} */ w) => `For ${who}, some of what it needs couldn't be checked first: ${w.join(" ")}`,
   // An agent that had worked and then sat at 'Not logged in' gets one message from Studio to carry on.
   toldWaiting: (n) => `Told ${n === 1 ? "the agent that was" : `the ${n} agents that were`} waiting for this sign-in to carry on.`,
   // Core says this provider refused the sign-in some agents had, even if this page reads
@@ -218,8 +221,8 @@ const W = Object.freeze({
     approve: "Approve this machine in Tailscale to finish.", admin: "Waiting for your Tailscale admin to approve this machine.",
     connected: (net, machine, ip, n) => `On ${net} as ${machine}${ip ? ` (${ip})` : ""}. ${n} device${n === 1 ? "" : "s"} online.`,
     off: "Tailscale is turned off on this machine.",
-    // A machine the person runs, where Tailscale exists but its owner hasn't switched it on (the provider's off: true).
-    offHere: "Tailscale is turned off on this machine. Ask your operator agent to turn it on, then connect it here.", operator: "Run this once on the machine, then come back:",
+    // Joining from Studio isn't switched on here (the provider's off: true). It didn't run Tailscale, so it can't say whether it's running.
+    offHere: "Joining a Tailscale network from Studio isn't switched on for this machine, so Studio hasn't checked whether Tailscale is running. To join from here, ask your operator agent to switch it on.", operator: "Run this once on the machine, then come back:",
     askAdmin: "Tailscale changes need permission on this machine first. Ask your operator agent to allow them, then connect it here.",
     warn: (port) => `Every device on your Tailscale network can use this machine's agents. To limit that, edit your Tailscale access rules: remove or narrow the default rule that allows everything, then add this rule so only your devices can reach this machine on port ${port}.`,
     // One link beside the access-rule notice, to openrig.ai's own Tailscale help.
@@ -263,6 +266,23 @@ const RUNTIME = Object.freeze({ claude: "claude-code", codex: "codex" });
  *  finished starting (Core's startupCompletedAt) and isn't waiting for a sign-in (Core's startup or provider-auth facts, about.signinNeeded).
  *  @param {any} roster /api/studio/agents @param {"claude" | "codex"} p */
 /** How often an open Accounts page reads its accounts again while it's in view (a change made elsewhere shows without a reload). */
+/**
+ * Accounts' note after a sign-in started the agents waiting for it: who started, each started agent's unchecked warnings (a fresh start
+ * whose preview read unknown, #5247), who couldn't start, and who was told to carry on. A failed start never drops another agent's
+ * warnings: both are said.
+ * @param {any[]} list the host's relaunched answers @param {number} told how many were told to carry on
+ * @param {(seat: string) => string} seatNm a seat's name as the page shows it
+ * @returns {{ text: string, bad?: true, asIs?: boolean }}
+ */
+export function afterSignInNote(list, told, seatNm) {
+  const started = list.filter((x) => x.launched).length;
+  const missed = list.filter((x) => !x.launched).map((x) => (x.seat ? seatNm(String(x.seat)) : "")).filter(Boolean);
+  const unchecked = list.filter((x) => x.launched && Array.isArray(x.warnings) && x.warnings.length)
+    .map((x) => W.startedUnchecked(x.seat ? seatNm(String(x.seat)) : "this agent", x.warnings.filter((/** @type {unknown} */ w) => typeof w === "string")));
+  const toldLine = told ? W.toldWaiting(told) : "";
+  if (!missed.length) return { text: [started ? W.startedWaiting(started) : "", ...unchecked, toldLine].filter(Boolean).join(" ") };
+  return { text: [W.someNotStarted(missed), ...unchecked, toldLine].filter(Boolean).join(" "), bad: true, asIs: missed.length <= 3 };
+}
 export { W as SIGNIN_WORDS };   // the cards' words, for their tests
 export const ACCOUNTS_REFRESH_MS = 30_000;
 export function seatSignedIn(roster, p) {
@@ -548,6 +568,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       asking: /** @type {string | null} */ (null) };   // the red action whose in-place confirm is open ("codex:remove:<accountId>", "op:disconnect", "ts:leave")
     const head = () => html`<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${W.title}</h1><p class="v2-sub">${typeof ctx?.workspace === "string" && ctx.workspace.trim() ? W.ledeAt(hereName(ctx)) : W.lede}</p></div></header>`;
     draw(el, html`<div class="v2-page acct">${head()}${trusted(waiting("Reading your accounts…"))}</div>`);
+    // Every confirm here: focus goes to its Keep or Cancel, and back to the button that opened it.
+    signal.addEventListener("abort", installConfirm(el, "[data-act$='-keep'], [data-act$='-cancel']"), { once: true });
 
     const load = async () => {
       const seq = ++st.seq, fresh = { signal, fresh: true };
@@ -588,15 +610,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Every open Studio tab hears it: a lead page opened before this sign-in re-reads its roster now, while the host waits
       // behind this answer for the relaunched seats' tokens.
       announceSignIn(p);
-      const list = Array.isArray(r.relaunched) ? r.relaunched : [], started = list.filter((x) => x.launched).length;
+      const list = Array.isArray(r.relaunched) ? r.relaunched : [];
       const told = (Array.isArray(r.woke) ? r.woke : []).filter((x) => x.sent).length;
       if (!list.length && !told) return;   // a wake that didn't go says nothing: the agent's line still says what to do (sayOf)
       // The roster this page drew was read BEFORE this ask, so its line still said "stopped working" while the agent's own card (read after
       // the host acted) said "Checking Claude's sign-in…". Read again now: the host's checking state shows here too.
       if (!signal.aborted) load();
-      const seatNm = namesOf(list.map((x) => String(x.seat ?? "")).filter(Boolean)), missed = list.filter((x) => !x.launched).map((x) => (x.seat ? seatNm(String(x.seat)) : "")).filter(Boolean);
-      const both = [started ? W.startedWaiting(started) : "", told ? W.toldWaiting(told) : ""].filter(Boolean).join(" ");
-      st.notes[p] = !missed.length ? { text: both } : { text: [W.someNotStarted(missed), told ? W.toldWaiting(told) : ""].filter(Boolean).join(" "), bad: true, asIs: missed.length <= 3 };
+      st.notes[p] = afterSignInNote(list, told, namesOf(list.map((x) => String(x.seat ?? "")).filter(Boolean)));
       paint();
     };
     // Either signal aborts (AbortSignal.any where the browser has it).
@@ -738,7 +758,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const anywayOffer = (p) => {
       const o = st.anyway[p]; if (!o) return nothing;
       if (!st.anywayAsk[p]) return html`<div class="or-acts">${linkBtn(W.removeAnyway, () => { st.anywayAsk[p] = true; paint(); }, "remove-anyway", true)}</div>`;
-      return html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${W.removeAnywayAsk[p](o.who)}</p><div class="or-actions">${linkBtn(W.cancel, () => { delete st.anywayAsk[p]; paint(); }, "remove-anyway-cancel")}${btn(W.removeAnyway, () => {
+      return html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${W.removeAnywayAsk[p](o.who)}</p><div class="or-actions">${btn(W.cancel, () => { delete st.anywayAsk[p]; paint(); }, { attr: "remove-anyway-cancel" })}${btn(W.removeAnyway, () => {
         delete st.anywayAsk[p];
         act(p, "/api/signin/signout", { provider: p, accountId: o.accountId, anyway: true }, { ok: (r) => doneNote(p, r?.signedOut, o.who, o.accountId) });
       }, { danger: true, busy: st.busy.has(p), attr: "remove-anyway-confirm" })}</div></div>`;
@@ -762,7 +782,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       return html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${ask}</p><div class="or-actions">${btn(W.signOut, () => {
         delete st.signingOut[p];
         act(p, "/api/signin/signout", { provider: p, accountId: x.accountId }, { ok: (r) => doneNote(p, r?.signedOut, who, x.accountId) });
-      }, { busy: st.busy.has(p), attr: "signout-confirm" })}${linkBtn(W.cancel, () => { delete st.signingOut[p]; paint(); }, "signout-cancel")}</div></div>`;
+      }, { busy: st.busy.has(p), attr: "signout-confirm" })}${btn(W.cancel, () => { delete st.signingOut[p]; paint(); }, { attr: "signout-cancel" })}</div></div>`;
     };
     // Signed out, with saved copies still here: said plainly, each with Sign out only (a login ended elsewhere is never put back by Use).
     // After THIS page's own Sign out, the others are ordinary saved accounts (Use and Sign out), and the "ended elsewhere"
@@ -789,7 +809,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A live attempt belonging to someone else has its link redacted. That does not make it an expired or failed attempt.
     const lastTry = (a, otherOpen = false) => (!otherOpen && a && (a.status === "failed" || (a.status === "waiting" && !openNow(a))) ? html`<p class="or-hint acct-say bad">${a.ambiguous === true ? W.ambiguous(a.account || W.codex.name) : REASON[a.reason] || REASON.failed}</p>` : nothing);
     // A provider signed in with a token from the environment: one state of its own, no Sign in, Sign out or account list.
-    const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>`);
+    // Its note too (what a sign-in started, or what couldn't be checked for an agent that started): a token-backed card still runs the
+    // after-sign-in start, so it says what that did, as the other cards do.
+    const tokenCard = (p, P) => card(p, P.name, status("ok", W.token.chip), html`<p>${W.token.line(P.name)}</p><p class="or-hint">${W.token.hint}</p>${say(st.notes[p])}`);
     // The card's state word, by the same branch its body takes: an open sign-in waits for you, one being finished is signing in. A sign-in
     // waiting to be placed (placingOf) is the card's one state whether Claude's own reads false or unknown: its line leads, with no chip,
     // never "Couldn't check" beside it (CodeRabbit on #5331); the unknown chip stays where there's no placement evidence.
@@ -893,7 +915,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const who = (typeof g?.account === "string" && g.account) || P.name;
       const signOutBtn = can ? btn(W.signOut, () => { st.asking = "github:signout"; paint(); }, { busy, attr: "github-signout" }) : nothing;
       const signOutAsk = st.asking !== "github:signout" ? nothing : html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${P.signOutAsk(who)}</p><div class="or-actions">${
-        btn(W.signOut, () => { st.asking = null; signOut(who); }, { busy, attr: "github-signout-confirm" })}${linkBtn(W.cancel, () => { st.asking = null; paint(); }, "github-signout-cancel")}</div></div>`;
+        btn(W.signOut, () => { st.asking = null; signOut(who); }, { busy, attr: "github-signout-confirm" })}${btn(W.cancel, () => { st.asking = null; paint(); }, { attr: "github-signout-cancel" })}</div></div>`;
       const couldnt = () => card("github", P.name, status("wait", "Couldn't check"), html`<p>${W.couldnt}</p>${say(st.notes.github)}`, { acts: btn(W.tryAgain, load) });
       // An older Sign in app without these routes answers 404: the same as not set up here.
       if (g?.ok === false && g.status === 404) return card("github", P.name, status("off", "Not set up"), html`<p>${P.notHere}</p>`);
@@ -986,8 +1008,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         r?.state === "needs_operator" ? ((st.tsOperator = r.command || ""), null) : (st.tsOperator = null, r?.state === "bad_key") ? { text: "That doesn't look like a Tailscale auth key.", bad: true } : r?.state === "key_refused" ? { text: "Tailscale didn't accept that key. Check that it hasn't expired, or make a new one.", bad: true } : null });
       let chip = status("off", "Not connected"), body, acts = /** @type {any} */ (nothing);
       switch (t.ok === false ? "error" : t.state) {
-        // 'Coming soon' only where this machine's version really doesn't offer it; switched off on a self-hosted machine reads 'Off'.
-        case "not_set_up": if (t.off === true) { chip = status("off", "Off"); body = html`<p>${P.offHere}</p>`; } else { chip = status("off", "Coming soon"); body = html`<p>Coming soon.</p>`; } break;
+        // 'Coming soon' only where this machine's version really doesn't offer it; not switched on on a self-hosted machine reads 'Not set up'.
+        case "not_set_up": if (t.off === true) { chip = status("off", "Not set up"); body = html`<p>${P.offHere}</p>`; } else { chip = status("off", "Coming soon"); body = html`<p>Coming soon.</p>`; } break;
         case "not_installed": body = html`<p>${P.notInstalled}</p>`; break;
         case "not_running": body = html`<p>${P.notRunning}</p>`; break;
         case "off": body = html`<p>${P.off}</p>`; break;

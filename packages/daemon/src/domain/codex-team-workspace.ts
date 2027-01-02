@@ -15,7 +15,7 @@ export function codexQueueStateRoot(sessionName: string, sharedDocsRoot: string)
 }
 
 /** The seat's own topology folder (`<topology root>/rigs/<rig>/seats/<seat>`), where its LEARNED.md and recap live, made
- *  ready as a Codex writable root: created when missing, since Codex can't create a folder outside its writable roots.
+ *  ready as an additional directory for Codex or Claude: created when missing before the harness starts.
  *  Only that folder. A malformed name, an unsafe segment, or a symlinked rigs/seats segment gives none, with a warning. */
 export function prepareCodexSeatFolder(sessionName: string, topologyRoot: string, reportUnavailable = false): string | undefined {
   const parsed = parseSessionName(sessionName.trim());
@@ -38,7 +38,7 @@ export function prepareCodexSeatFolder(sessionName: string, topologyRoot: string
     fs.mkdirSync(folder, { recursive: true });
     return folder;
   } catch (error) {
-    console.warn(`[openrig] Codex seat folder not added (${folder}): ${(error as Error).message}`);
+    console.warn(`[openrig] Seat folder not added (${folder}): ${(error as Error).message}`);
     if (reportUnavailable) throw new CodexDiscoveryUnavailable(`seat folder ${folder} couldn't be prepared: ${(error as Error).message}`);
     return undefined;
   }

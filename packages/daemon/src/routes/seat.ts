@@ -33,6 +33,7 @@ import type { SessionTransport } from "../domain/session-transport.js";
 import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { WakeWindowError, readWakeWindow, setWakeWindow } from "../domain/seat-wake-window.js";
 import { PERMISSIONS_DENY } from "../domain/runner-permissions.js";
+import { renameSeat } from "./seat-rename.js";
 import { readSeatRigCliReport } from "../domain/seat-rig-cli-report.js";
 
 export const seatRoutes = new Hono();
@@ -47,6 +48,8 @@ seatRoutes.use("*", async (c, next) => {
   if (refusal) return c.json(refusal.body, refusal.status);
   return next();
 });
+
+seatRoutes.post("/rename", c => renameSeat(c, ref => seatLifecycleService(c).resolveSeatForMove(ref)));
 
 seatRoutes.post("/set-input-route/:seatRef", async c => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => null);
@@ -143,7 +146,8 @@ seatRoutes.post("/set-typing-guard/:seatRef", async c => {
         // Leaving hold: one notice follows the effective transition. Nothing held is typed.
         const notice = heldMessagesNotice(guard.db, target.nodeId, target.session);
         const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
-        if (notice && transport) void transport.send(target.session, `Automatic input is no longer held. ${notice}`, { openrigNotice: true }).catch(() => undefined);
+        if (notice && transport) void transport.send(target.session, `Automatic input is no longer held. ${notice}`, { openrigNotice: true,
+          wake: { decider: "hold-released-notice", kind: "notice", subject: target.nodeId, evidenceKey: new Date().toISOString() } }).catch(() => undefined);
       });
     return c.json({ ...preference, tradeoff: "Hold retains all automatic input. Each draft-aware request attempts input or immediately holds with the exact refusal reason; retrying is a new attempt. Off permits new sends. Changing mode flushes no held message; a message held only for a draft is typed once draft-aware delivery sees a clear input." }, preference.pending ? 202 : 200);
   } catch (error) {
@@ -242,7 +246,9 @@ seatRoutes.get("/status/:seatRef", async (c) => {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
   const service = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
     seatActivity: c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined,
-    compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined });
+    compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined,
+    // Why an awake on_demand seat isn't sleeping now: the reaper's latest decision, when the reaper runs here.
+    reaperDecision: (nodeId) => (c.get("seatReaper" as never) as import("../domain/seat-reaper-service.js").SeatReaperService | undefined)?.decisionFor(nodeId) ?? null });
   // A seat at this machine's own location is this machine's, as send, capture and transcript read it. Another machine's relay
   // asks here which seat a name reaches (typing-off.ts seatOn), so its typing_off choice follows the seat in that form too.
   const seatRef = localSeatAddress(c.req.param("seatRef")!, rigRepo.db);
@@ -583,7 +589,7 @@ const handoverHandler = (checked: boolean) => async (c: Context) => {
   if (result.code === "tmux_probe_failed") {
     return c.json(result, 502);
   }
-  if (result.code === "address_conflict" || result.code === "current_occupant_required" ||
+  if (result.code === "rename_committed_moves_pending" || result.code === "address_conflict" || result.code === "current_occupant_required" ||
     result.code === "discovered_not_active" ||
     result.code === "successor_tmux_absent" ||
     result.code === "successor_already_managed" ||
@@ -689,7 +695,7 @@ seatRoutes.post("/set-terminal-policy/:seatRef", async c => {
   const actor = transportSenderSession(c) ?? (typeof body.operator === "string" ? body.operator : "");
   if (body.rigDefault !== undefined && typeof body.rigDefault !== "boolean") return c.json({ error: "rigDefault must be boolean" }, 400);
   const result = seatLifecycleService(c).setTerminalPolicy({ seatRef: c.req.param("seatRef"),
-    preset: body.preset, helpers: body.helpers, exceptions: body.exceptions,
+    preset: body.preset, helpers: body.helpers, exceptions: body.exceptions, ownTeamOnly: body.ownTeamOnly,
     reason: typeof body.reason === "string" ? body.reason : "", actor, rigDefault: body.rigDefault === true });
   return c.json(result, result.ok ? 200 : result.code === "invalid_terminal_policy" || result.code === "actor_required" ? 400 : seatLifecycleStatus(result.code));
 });
@@ -705,14 +711,17 @@ const setPermissionsHandler = async (c: Context) => {
   if (!actor) return c.json({ error: "Sender identity is required; pass --operator <address> when running outside a managed seat." }, 400);
   if (!body || Array.isArray(body)) return c.json({ error: "mode is required" }, 400);
   // autoMode: null clears the seat's block.
-  const given = [body.mode, body.rules, body.autoMode, body.codexPermissions, body.codexProfile].filter(value => value !== undefined).length;
+  const given = [body.mode, body.rules, body.autoMode, body.denyInsteadOfPrompting, body.deniedMcpServers, body.codexPermissions, body.codexProfile].filter(value => value !== undefined).length;
   if (given === 0) return c.json({ error: "mode is required" }, 400);
-  if (given > 1) return c.json({ error: "Choose exactly one of mode, rules, autoMode, codexPermissions or codexProfile" }, 400);
+  if (given > 1) return c.json({ error: "Choose exactly one of mode, rules, autoMode, denyInsteadOfPrompting, deniedMcpServers, codexPermissions or codexProfile" }, 400);
   if (body.mode !== undefined && typeof body.mode !== "string") return c.json({ error: "mode must be a string" }, 400);
+  if (body.denyInsteadOfPrompting !== undefined && body.denyInsteadOfPrompting !== null && typeof body.denyInsteadOfPrompting !== "boolean") return c.json({ error: "denyInsteadOfPrompting must be true, false or null (inherit)" }, 400);
   if (body.codexProfile !== undefined && typeof body.codexProfile !== "string") return c.json({ error: "codexProfile must be a string" }, 400);
   if (typeof body.reason !== "string") return c.json({ error: "reason is required" }, 400);
   const choice = typeof body.mode === "string" ? { mode: body.mode } : body.rules !== undefined ? { rules: body.rules }
     : body.autoMode !== undefined ? { autoMode: body.autoMode }
+    : body.denyInsteadOfPrompting !== undefined ? { denyInsteadOfPrompting: body.denyInsteadOfPrompting }
+    : body.deniedMcpServers !== undefined ? { deniedMcpServers: body.deniedMcpServers }
     : body.codexPermissions !== undefined ? { codexPermissions: body.codexPermissions } : { codexProfile: body.codexProfile as string };
   const result = await seatLifecycleService(c).setPermissions({
     ...settingTarget(c), ...choice, reason: body.reason, actor,
@@ -759,7 +768,7 @@ seatRoutes.post("/move-work", async (c) => {
   if (result.ok) return c.json(result, 200);
   const status = result.code === "seat_not_found" ? 404
     : result.code === "move_id_reused" || result.code === "plan_changed" || result.code === "plan_seats_mismatch"
-      || result.code === "seat_address_conflict" ? 409 : 400;
+      || result.code === "seat_address_conflict" || result.code === "rename_committed_moves_pending" ? 409 : 400;
   return c.json(result, status);
 });
 seatRoutes.post("/set-permissions/node/:nodeId", setPermissionsHandler);

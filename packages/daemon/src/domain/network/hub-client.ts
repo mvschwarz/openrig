@@ -8,6 +8,7 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { HumanQuestion } from "@openrig/work-rules/human-questions";
 import { stripVTControlCharacters } from "node:util";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { displayLine } from "../text-cut.js";
 
 export interface HubItem {
@@ -27,14 +28,39 @@ export interface HubItem {
   closureReason?: string | null;
   /** Only exposed by the hub when this participant can read the referenced item. */
   blockedOn?: string | null;
+  /** A person's request a coding agent carried for them: that agent (its address, and its name when the hub gives one), so the
+   *  holder reads "From <person>, through <agent>". Absent on a hub that doesn't say, and on every other request. */
+  through?: { session: string; name: string | null; forName?: string | null } | null;
+  /** A request from another network (its source an outside:lnk… address): our own label for that contact, as the hub keeps it (null
+   *  when we've given none). Never the other side's own name: that never goes inside a sentence this side's agent reads. */
+  outsideLabel?: string | null;
   requesterOf?: string | null;
   /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
   successor?: string | null;
   /** The files the hub keeps with this item's answer, as rig_queue_show lists them (no bytes). Empty when it names none. */
   attachments?: HubAttachment[];
+  /** How its holder is doing with a pending request, as the hub's show names it to the asker: woken for it and not taken, or not
+   *  heard from since it was sent. Data only, since when; no text. Absent when the hub names none. */
+  holderPickup?: HubHolderPickup;
   /** How many files a read of it brings, as a list row says (the hub's `files`): a row with any is read whole for them. */
   fileCount?: number;
+  /** A question to a person: each question's chosen option (questionId -> optionId), as the hub recorded the answer. */
+  humanAnswers?: Record<string, unknown> | null;
+  /** When the hub last changed the item (its answer, for a closed one). */
+  updatedAt?: string | null;
+  /** rig_queue_show's: the person who answered, by the id this machine registered them under (only to the machine that did). */
+  answeredByPersonId?: string | null;
+  /** rig_queue_show's: who answered, by the name they chose (left out when they chose none). */
+  answeredBy?: string | null;
 }
+
+/** A pending request's holder, as the hub observed it. */
+export interface HubHolderPickup { state: "woken-not-taken" | "quiet"; since: string }
+
+const holderPickupOf = (value: unknown): HubHolderPickup | null => {
+  const row = (value ?? {}) as Record<string, unknown>;
+  return (row.state === "woken-not-taken" || row.state === "quiet") && typeof row.since === "string" && row.since ? { state: row.state, since: row.since } : null;
+};
 
 /** A file a hub keeps with an item's answer: its id (the same bytes on the same item are the same file), name, type as
  *  the hub read it from the bytes, size and sha256. */
@@ -95,14 +121,31 @@ export class HubError extends Error {
   /** `detail`: the hub's own answer to a refused call, as it came, for diagnosis. `message` is the explanation to show. */
   /** `answered`: the hub's URL answered, with this HTTP status or with an MCP error, before the failure was sorted. A first
    *  contact reads it to tell an endpoint that answered but isn't a hub from one that couldn't be reached (hubFirstContact). */
+  /** `notSent`: the request never reached the hub (its connection was refused, or the hub's name didn't resolve), so the hub can't have
+   *  acted on it. */
   constructor(readonly kind: HubErrorKind, message: string, readonly code?: string, readonly detail?: string,
-    readonly answered?: { status?: number; mcpError?: boolean }) {
+    readonly answered?: { status?: number; mcpError?: boolean }, readonly notSent = false) {
     super(message);
   }
 }
 
+/** The fetch failures that happen before a request is sent: nothing reached the hub. A reset or a timeout can come after the hub acted. */
+const NOT_SENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
+function notSentError(error: unknown): boolean {
+  for (let e: unknown = error, depth = 0; e && depth < 4; e = (e as { cause?: unknown }).cause, depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (typeof code === "string" && NOT_SENT_CODES.has(code)) return true;
+  }
+  return false;
+}
+
 /** The hub's 503 body for a grant authority that can't answer (`packages/cli/src/mcp-http.ts`), as the SDK quotes it. */
 const GRANT_UNAVAILABLE_BODY = /"error"\s*:\s*"grant_authority_unavailable"/;
+
+/** The two holds a hub knows besides a question: a wait on the holder's own person, and one held on the connected OpenRig. */
+export type HubHoldKind = "person" | "held";
+/** blockedOn for a hub item held on the connected OpenRig (a local dependency, a timer: anything but its own question or person). */
+export const HUB_HELD: HubHoldKind = "held";
 
 export interface HubSession {
   listOwned(state: "pending" | "in-progress" | "blocked", limit: number): Promise<HubItem[]>;
@@ -120,6 +163,9 @@ export interface HubSession {
    *  declares it; the answer says what became of each file. */
   close(qitemId: string, input: { state: "done" | "failed"; closureReason: string | null; resolution: string; note?: string;
     attachments?: HubAttachmentInput[] }): Promise<HubCloseResult | void>;
+  /** Its source closing its own question to a person as answered elsewhere (the hub's rig_queue_update path for it: done,
+   *  superseded, the answer line, and who answered by the team's name): -> whether it was already closed. */
+  answeredElsewhere?(qitemId: string, input: { resolution: string; answeredBy?: string | null; note?: string }): Promise<{ already: boolean }>;
   /** The team this participant may address, and the participant itself (`you`, see teamYou). Asked without a rig, the
    *  hub answers its sole granted one. */
   team(rigId?: string): Promise<HubTeam>;
@@ -133,6 +179,11 @@ export interface HubSession {
       | { askPerson: true; destination?: never; requesterOf?: never })): Promise<HubItem & { createWarning?: string } & Partial<HubCloseResult>>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
+  /** Hold the item for this seat's own person (the hub's blockedOn "person"), with a reason its asker reads, so the asker reads
+   *  "Claimed · waiting on <person>", never a bare "Claimed"; or on the connected OpenRig for a reason that stays here ("held", no
+   *  note). A hub that doesn't know "held" refuses it (out_of_scope, reading it as an item id, or bad_request). resume takes it back up. */
+  hold?(qitemId: string, note: string, blockedOn?: HubHoldKind): Promise<void>;
+  resume?(qitemId: string, note: string): Promise<void>;
   /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
    *  object/action pairs name; one it doesn't name isn't served at all. */
   offers(tool: string, inputProperty?: string): Promise<boolean>;
@@ -299,7 +350,7 @@ function contactFailure(error: unknown, token = "", hubUrl = ""): { result: "une
   return { result: "unreachable", why: message.replace(/^The hub couldn't be reached: /, "").slice(0, 200) };
 }
 
-/** `signal` closes the connection when it aborts, which ends any call still waiting on the hub. */
+/** `signal` ends any call still waiting on the hub when it aborts: a plain connection is closed, and a kept session's calls end. */
 export type HubConnect = (hubUrl: string, token: string, signal?: AbortSignal) => Promise<HubSession>;
 
 /** A failure, sorted. The hub's own MCP endpoint answers 401 for an unknown or revoked credential and 503 when its grant
@@ -312,7 +363,7 @@ export function hubFailure(error: unknown, token = "", hubUrl = ""): HubError {
   // daemon's caller (hubRefusal): they're cleaned the same way (the detail keeps its own lines, a raw body's shape).
   if (error instanceof HubError) {
     const message = scrubbed(error.message), detail = error.detail === undefined ? undefined : cleanHubText(error.detail, token, hubUrl, { line: false });
-    return message === error.message && detail === error.detail ? error : new HubError(error.kind, message, error.code, detail, error.answered);
+    return message === error.message && detail === error.detail ? error : new HubError(error.kind, message, error.code, detail, error.answered, error.notSent);
   }
   const said = scrubbed(error instanceof Error ? error.message : String(error));
   if (error instanceof StreamableHTTPError && error.code === 401) {
@@ -333,12 +384,14 @@ export function hubFailure(error: unknown, token = "", hubUrl = ""): HubError {
   if (unreadableAnswer(error)) return new HubError("unavailable", `The hub couldn't be reached: ${UNREADABLE_ANSWER}`, undefined, undefined, { status: -1 });
   const grantUnavailable = error instanceof StreamableHTTPError && error.code === 503 && GRANT_UNAVAILABLE_BODY.test(error.message);
   return new HubError("unavailable", `The hub couldn't be reached: ${message.slice(0, 300)}`, grantUnavailable ? "grant_authority_unavailable" : undefined, undefined,
-    error instanceof StreamableHTTPError && typeof error.code === "number" ? { status: error.code } : undefined);
+    error instanceof StreamableHTTPError && typeof error.code === "number" ? { status: error.code } : undefined, notSentError(error));
 }
 
-/** The hub's codes for a request it couldn't make to its own daemon (unreachable, timed out, or failed in flight): try
- *  again later, as for a connection that failed here. */
-const HUB_TRANSIENT_CODES = new Set(["daemon_unreachable", "daemon_timeout", "request_failed"]);
+/** The hub's codes for a request it couldn't make to its own daemon (unreachable, timed out, or failed in flight), and for an
+ *  outside contact it can't reach just now (outside_unavailable: paused for recovery, the link not active yet, or the network
+ *  catching up; nothing was sent): try again later with the same id, as for a connection that failed here. An ended connection
+ *  (outside_ended) or a seat that isn't the contact's agent (outside_designated_agent) stays a refusal. */
+const HUB_TRANSIENT_CODES = new Set(["daemon_unreachable", "daemon_timeout", "request_failed", "outside_unavailable"]);
 
 /** The explanation in a refused call's text: a sentence as it is, or a JSON body's `message` (and its `error` as the code,
  *  when the call carried none). Anything else that looks like JSON gets a plain sentence; its raw text stays on the
@@ -370,9 +423,29 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
       ? "unavailable" : "refused";
     throw new HubError(kind, shown.message, code, text ? text.slice(0, 2000) : undefined);
   }
+  // A result's own answer is its first text part. A hub may add parts after it (messages it carries to the caller, in their own part and
+  // in structuredContent), which are never part of the answer's JSON.
+  const own = content.find((part) => part.type === "text")?.text ?? "";
+  try { return JSON.parse(own); } catch { /* an answer split over parts reads whole, as before */ }
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
 
+/** The agent that carried a person's request, as the hub names it: an address with no spaces, and a short plain name (or null). */
+const throughOf = (value: unknown): { session: string; name: string | null; forName?: string | null } | null => {
+  const t = (value ?? null) as { session?: unknown; name?: unknown; forName?: unknown } | null;
+  if (!t || typeof t.session !== "string" || !t.session || t.session.length > 300 || /\s/.test(t.session)) return null;
+  const clean = (x: unknown) => (typeof x === "string" ? x.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "");
+  const name = clean(t.name), forName = clean(t.forName);
+  // forName: the person it was carried for, by name, as the hub has it; without it the person's address stands.
+  return { session: t.session, name: name || null, ...(forName ? { forName } : {}) };
+};
+/** Our label for an outside contact (the hub's outside.label), cleaned and short; nothing else of its outside record (its name, its
+ *  agent's own name) is read. */
+const outsideLabelOf = (value: unknown): string | null => {
+  const l = (value as { label?: unknown } | null)?.label;
+  const clean = typeof l === "string" ? l.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "";
+  return clean || null;
+};
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
@@ -389,8 +462,12 @@ const item = (value: unknown): HubItem => {
     resolution: typeof row.resolution === "string" ? row.resolution : null,
     closureReason: typeof row.closureReason === "string" ? row.closureReason : null,
     blockedOn: typeof row.blockedOn === "string" ? row.blockedOn : null,
+    ...(throughOf(row.through) ? { through: throughOf(row.through) } : {}),
+    ...((l) => (l ? { outsideLabel: l } : {}))(outsideLabelOf(row.outside)),
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
+    ...(row.humanAnswers && typeof row.humanAnswers === "object" && !Array.isArray(row.humanAnswers) ? { humanAnswers: row.humanAnswers as Record<string, unknown> } : {}),
+    ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
   };
 };
 
@@ -404,13 +481,32 @@ const successorId = (value: unknown): string | null => {
 /** Connect to a hub as one participant. The bearer goes only in this transport's Authorization header. The SDK's
  *  same-origin policy, set explicitly, follows a redirect only within the hub's origin, or to its https form on the same
  *  host with default ports, so the bearer follows only those; any other redirect fails with its target named. */
-export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
+export const connectMcpHub: HubConnect = (hubUrl, token, signal) => openMcpHub(hubUrl, token, signal);
+
+/** A session a pool keeps (keptHubConnect): views that each carry their own signal, and the one close. */
+interface KeptHubSession { lease(signal?: AbortSignal): HubSession; close(): Promise<void> }
+
+/** Open one MCP session with a hub. Plain (connectMcpHub): `signal` ends the whole connection, and end() closes it. Kept: `signal`
+ *  bounds the connect alone, each view's calls carry that view's own signal (an abort cancels that call, never the session), and only
+ *  close() ends it. */
+async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal): Promise<HubSession>;
+async function openMcpHub(hubUrl: string, token: string, signal: AbortSignal | undefined, kept: true): Promise<KeptHubSession>;
+async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, kept = false): Promise<HubSession | KeptHubSession> {
+  // A kept session's call ends its own HTTP request when its signal aborts. The SDK's own cancel only stops waiting for the answer
+  // (its fetches carry the transport's signal alone), so the call's signal reaches the fetch through this scope.
+  const callScope = new AsyncLocalStorage<AbortSignal>();
+  const scopedFetch = (url: string | URL, init?: RequestInit) => {
+    const own = callScope.getStore();
+    return fetch(url, own ? { ...init, signal: init?.signal ? AbortSignal.any([init.signal, own]) : own } : init);
+  };
   const transport = new StreamableHTTPClientTransport(new URL(hubUrl), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
     redirectPolicy: "same-origin",
+    ...(kept ? { fetch: scopedFetch } : {}),
   });
   // Reuse one advertised catalog in this session; MCP's list-changed notification invalidates it.
-  let catalog: Array<Promise<{ tools: Tool[]; nextCursor?: string }>> | null = null;
+  // Each page: one read for every caller waiting on it, ended when the last of them stops waiting (SharedRead).
+  let catalog: Array<SharedRead<{ tools: Tool[]; nextCursor?: string }>> | null = null;
   // Version 2 is the connector that matches its work by connection and sends agent addresses; a hub that has moved to
   // those refuses version 1 in words.
   const client = new Client({ name: "openrig-network-connector", version: "2" }, {
@@ -426,9 +522,13 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     await client.close().catch(() => {});
     throw hubFailure(error, token, hubUrl);
   }
+  // A kept session outlives the pass that opened it: its connect signal no longer ends it.
+  if (kept) signal?.removeEventListener("abort", close);
+  const view = (callSignal?: AbortSignal): HubSession => {
   const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     try {
-      return parseHubToolResult(await client.callTool({ name, arguments: args }) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
+      const params = { name, arguments: args };
+      return parseHubToolResult(await (callSignal ? callScope.run(callSignal, () => client.callTool(params, undefined, { signal: callSignal })) : client.callTool(params)) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
     } catch (error) {
       throw hubFailure(error, token, hubUrl);
     }
@@ -447,8 +547,11 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     claim: async (qitemId) => { await call("rig_queue_claim", { qitemId }); },
     show: async (qitemId) => {
       const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
-      const files = hubAttachments(shown?.attachments);
-      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}) };
+      const files = hubAttachments(shown?.attachments), holder = holderPickupOf(shown?.holderPickup);
+      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}),
+        ...(holder ? { holderPickup: holder } : {}),
+        ...(typeof shown?.answeredByPersonId === "string" && shown.answeredByPersonId ? { answeredByPersonId: shown.answeredByPersonId } : {}),
+        ...(typeof shown?.answeredBy === "string" && shown.answeredBy.trim() ? { answeredBy: shown.answeredBy.trim() } : {}) };
     },
     file: async (qitemId, fileId) => {
       const read = await call("rig_queue_show", { qitemId, fileId }) as Record<string, unknown> | null;
@@ -461,6 +564,13 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     release: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "pending", note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
+    answeredElsewhere: async (qitemId, input) => {
+      const closed = await call("rig_queue_update", { qitemId, state: "done", closureReason: "superseded", resolution: input.resolution,
+        ...(input.answeredBy ? { closureTarget: input.answeredBy } : {}), ...(input.note ? { note: input.note } : {}) }) as Record<string, unknown> | null;
+      return { already: closed?.already === true };
+    },
+    hold: async (qitemId, note, blockedOn = "person") => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn, ...(note ? { note } : {}) }); },
+    resume: async (qitemId, note) => { await call("rig_queue_update", { qitemId, state: "in-progress", note }); },
     close: async (qitemId, input) => {
       const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
         ...(input.note ? { note: input.note } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) }) as Record<string, unknown> | null;
@@ -495,8 +605,15 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       try {
         let cursor: string | undefined;
         for (let index = 0; ; index++) {
-          pages[index] ??= client.listTools(cursor === undefined ? undefined : { cursor });
-          const page = await pages[index]!;
+          // One read of each page for every caller: its own signal, not a caller's, so one caller's abort never fails it for another.
+          // Each caller waits for it only as long as its own signal lets it; when the last waiting caller stops, the read itself ends.
+          if (!pages[index] || pages[index]!.ended) {
+            const at = cursor;
+            const params = at === undefined ? undefined : { cursor: at };
+            // A plain session reads as before; a kept one gives the read its own signal, down to its HTTP request.
+            pages[index] = sharedRead((readSignal) => kept ? callScope.run(readSignal, () => client.listTools(params, { signal: readSignal })) : client.listTools(params));
+          }
+          const page = await pages[index]!.wait(callSignal);
           // A list-changed notification during the read withdraws this catalog, including positive matches.
           if (catalog !== pages) return false;
           const listed = page.tools.find(entry => entry.name === tool);
@@ -505,10 +622,140 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
           cursor = page.nextCursor;
         }
       } catch (error) {
-        if (catalog === pages) catalog = null;
+        // This caller's own end leaves the catalog as it was; a page that failed is read again next time.
+        if (!callSignal?.aborted && catalog === pages) catalog = null;
         throw hubFailure(error, token, hubUrl);
       }
     },
-    end: async () => { signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },
+    // A kept session's view ends nothing: its pool closes the session.
+    end: async () => { if (kept) return; signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },
   };
-};
+  };
+  // A plain session's calls carry no signal of their own: its signal closes the whole connection, as before.
+  return kept ? { lease: view, close: async () => { await client.close().catch(() => {}); } } : view(undefined);
+}
+
+/** One read shared by every caller that waits on it. Each caller waits as long as its own signal lets it; when the last waiting
+ *  caller stops before the answer, the read is ended (its request with it) and marked ended, so the next caller starts a new one. */
+interface SharedRead<T> { wait(signal?: AbortSignal): Promise<T>; readonly ended: boolean }
+function sharedRead<T>(start: (signal: AbortSignal) => Promise<T>): SharedRead<T> {
+  const controller = new AbortController();
+  const work = start(controller.signal);
+  let waiting = 0, settled = false;
+  work.then(() => { settled = true; }, () => { settled = true; });
+  const read: SharedRead<T> = {
+    get ended() { return controller.signal.aborted; },
+    wait(signal) {
+      if (signal?.aborted) return Promise.reject(new HubError("unavailable", "The pass ended before the hub answered."));
+      waiting++;
+      return new Promise<T>((resolve, reject) => {
+        let done = false;
+        const leave = () => { if (done) return false; done = true; waiting--; signal?.removeEventListener("abort", stop); return true; };
+        const stop = () => {
+          if (!leave()) return;
+          if (waiting === 0 && !settled) controller.abort();
+          reject(new HubError("unavailable", "The pass ended before the hub answered."));
+        };
+        signal?.addEventListener("abort", stop, { once: true });
+        work.then((v) => { if (leave()) resolve(v); }, (e) => { if (leave()) reject(e); });
+      });
+    },
+  };
+  return read;
+}
+
+/** How long a kept hub session is reused before a new one is opened: the hub's tool list is read again then (its list-changed
+ *  notification needs a stream the hub doesn't offer), and a session nobody has used for this long is closed. */
+export const KEPT_HUB_SESSION_MS = 10 * 60_000;
+
+/** A HubConnect that keeps one MCP session per hub address and credential, instead of opening one for every pass and look: each
+ *  connect gets a view of the kept session whose calls carry that connect's own signal, and whose end() leaves the session open.
+ *  A new credential is a new session; the session is dropped (and closed) after any call that finds the hub unreachable or the
+ *  credential refused, and once it's older than maxAgeMs, so the next connect opens a fresh one. A hub refusing one call (a
+ *  "refused" HubError) keeps it. closeAll() closes every kept session (the connector's stop). */
+export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; open?: (hubUrl: string, token: string, signal?: AbortSignal) => Promise<KeptHubSession> } = {})
+  : HubConnect & { closeAll(): Promise<void>; size(): number } {
+  const maxAgeMs = opts.maxAgeMs ?? KEPT_HUB_SESSION_MS, now = opts.now ?? Date.now;
+  const open = opts.open ?? ((hubUrl: string, token: string, signal?: AbortSignal) => openMcpHub(hubUrl, token, signal, true));
+  // users: the views not yet ended. A dropped session is closed once its last view ends, so a look still reading it isn't cut off.
+  // openedWith: the signal of the connect that opened it. A connect that came while it opened waits for that open.
+  type Entry = { session: Promise<KeptHubSession>; openedAt: number; users: number; dropped: boolean; openedWith: AbortSignal | undefined };
+  const kept = new Map<string, Entry>();
+  const keyOf = (hubUrl: string, token: string) => `${hubUrl}\n${token}`;
+  const closeOf = (entry: Entry) => { void entry.session.then((s) => s.close()).catch(() => {}); };
+  const drop = (key: string, entry: Entry) => {
+    if (entry.dropped) return;
+    entry.dropped = true;
+    if (kept.get(key) === entry) kept.delete(key);
+    if (entry.users === 0) closeOf(entry);
+  };
+  const release = (entry: Entry) => { entry.users--; if (entry.dropped && entry.users === 0) closeOf(entry); };
+  /** A kept session for this hub and token, opened if there's none: -> the entry, and whether this connect opened it. */
+  const acquire = async (key: string, hubUrl: string, token: string, signal: AbortSignal | undefined, again: boolean): Promise<{ entry: Entry; session: KeptHubSession; opened: boolean }> => {
+    const at = now();
+    for (const [k, e] of kept) if (at - e.openedAt >= maxAgeMs) drop(k, e);
+    let entry = kept.get(key), opened = false;
+    if (!entry) {
+      entry = { session: open(hubUrl, token, signal), openedAt: at, users: 0, dropped: false, openedWith: signal };
+      kept.set(key, entry);
+      opened = true;
+    }
+    const mine = entry;
+    try { return { entry: mine, session: await mine.session, opened }; } catch (error) {
+      drop(key, mine);
+      // An open the connect that made it cut short (its pass ended) isn't this connect's failure: it opens one of its own, once.
+      if (again && mine.openedWith !== signal && mine.openedWith?.aborted && !signal?.aborted) return acquire(key, hubUrl, token, signal, false);
+      throw error;
+    }
+  };
+  /** Whether a call that failed on a reused session is made once more on a fresh one. Only when the hub can't have acted on it: it
+   *  answered 404 (it had let the session go), or the request never reached it. A read is also made again after a connection-level
+   *  failure with no answer; a write isn't, since the hub may have acted and lost only its answer: that stays an unknown outcome,
+   *  for the caller's own read-back or retry to settle. */
+  const READS = new Set(["listOwned", "show", "file", "team", "offers", "policy", "reports"]);
+  const againOnFresh = (name: string, error: unknown) => error instanceof HubError && error.kind === "unavailable" && !error.answered?.mcpError
+    && error.code === undefined && (error.answered?.status === 404 || error.notSent || (READS.has(name) && error.answered?.status === undefined));
+  const connect = (async (hubUrl: string, token: string, signal?: AbortSignal): Promise<HubSession> => {
+    const key = keyOf(hubUrl, token);
+    let got = await acquire(key, hubUrl, token, signal, true);
+    let view = got.session.lease(signal), current = got.entry, reused = !got.opened;
+    current.users++;
+    let ended = false;
+    const guard = (name: string) => async (...args: unknown[]): Promise<unknown> => {
+      const run = () => (view as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[name]!(...args);
+      /** After a failure: true when the session is kept (the caller's own end, or the hub refusing the call); otherwise it's dropped. */
+      const keeps = (error: unknown) => {
+        // A call its own caller ended (its pass's deadline, or a look a pass cut short) leaves the session as it was.
+        if (signal?.aborted || ended) return true;
+        // A call the hub refused keeps the session; anything else drops it, so the next connect opens anew.
+        if (error instanceof HubError && error.kind === "refused") return true;
+        drop(key, current);
+        return false;
+      };
+      try { return await run(); } catch (error) {
+        if (keeps(error) || !reused || !againOnFresh(name, error)) throw error;
+        // The hub had let the reused session go (most often after a quiet spell), or never got the call: once more on a fresh one.
+        got = await acquire(key, hubUrl, token, signal, true);
+        release(current);
+        current = got.entry; current.users++; reused = false;
+        view = got.session.lease(signal);
+        try { return await run(); } catch (again) { keeps(again); throw again; }
+      }
+    };
+    const guarded = Object.fromEntries(Object.entries(view).map(([name, fn]) =>
+      [name, typeof fn === "function" && name !== "end" ? guard(name) : fn])) as unknown as HubSession;
+    guarded.end = async () => {
+      if (ended) return;
+      ended = true;
+      release(current);
+    };
+    return guarded;
+  }) as HubConnect & { closeAll(): Promise<void>; size(): number };
+  connect.closeAll = async () => {
+    const all = [...kept.values()];
+    kept.clear();
+    await Promise.all(all.map((e) => { e.dropped = true; return e.session.then((s) => s.close()).catch(() => {}); }));
+  };
+  connect.size = () => kept.size;
+  return connect;
+}

@@ -13,7 +13,7 @@ const AGENTS = [{ key: "agent-aaa", seat: "lead@team", runtime: "claude-code", l
 const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [200, { messages: [] }] };
 const node = (seat, logicalId) => ({ rigName: "team", logicalId, canonicalSessionName: seat, nodeKind: "agent", runtime: "claude-code", sessionStatus: "running" });
 
-function core({ stop = [200, { ok: true }], removeWork = 0, launch = [200, { status: "running" }], intended = "resume-original", recapCore = false, tokens = null, seatLaunchable = true, seatBlockers = [], seatLaunch = [200, { ok: true }] } = {}) {
+function core({ stop = [200, { ok: true }], removeWork = 0, launch = [200, { status: "running" }], intended = "resume-original", recapCore = false, tokens = null, seatLaunchable = true, seatBlockers = [], seatWarnings = [], seatLaunch = [200, { ok: true }] } = {}) {
   const writes = [];
   let stopped = false;   // tokens: [before the stop, after the relaunch] for build.qa's resume token (Core's native conversation)
   const fetchImpl = async (u, init = {}) => {
@@ -24,7 +24,7 @@ function core({ stop = [200, { ok: true }], removeWork = 0, launch = [200, { sta
     if (path === "/api/rigs/rig-1/nodes" && method === "GET") return new Response(JSON.stringify([node("lead@team", "lead.orch"), { ...node("dev-qa@team", "build.qa"), ...(tokens ? { resumeToken: tokens[stopped ? 1 : 0] } : {}) }]), { status: 200 });
     if (path.startsWith("/api/seat/stop/")) { stopped = true; return new Response(JSON.stringify(stop[1]), { status: stop[0] }); }
     if (path === "/api/rigs/rig-1/launch-plan") return new Response(JSON.stringify({ nodes: [{ logicalId: "build.qa", intendedAction: intended }, { logicalId: "lead.orch", intendedAction: "leave-attached" }] }), { status: 200 });
-    if (path.startsWith("/api/seat/launch-plan/")) return new Response(JSON.stringify({ ok: true, launchable: seatLaunchable, blockers: seatBlockers, ...(recapCore ? { recap: { available: true, runtime: "codex" } } : {}) }), { status: 200 });
+    if (path.startsWith("/api/seat/launch-plan/")) return new Response(JSON.stringify({ ok: true, launchable: seatLaunchable, blockers: seatBlockers, ...(seatWarnings.length ? { warnings: seatWarnings } : {}), ...(recapCore ? { recap: { available: true, runtime: "codex" } } : {}) }), { status: 200 });
     if (path.startsWith("/api/seat/launch/")) { if (seatLaunch === "hang") throw new Error("timed out"); return new Response(JSON.stringify(seatLaunch[1]), { status: seatLaunch[0] }); }
     if (path.endsWith("/launch")) return new Response(JSON.stringify(launch[1]), { status: launch[0] });
     if (method === "DELETE") return removeWork && !p.includes("fallback=") ? new Response(JSON.stringify({ error: "active_qitems", qitems: Array.from({ length: removeWork }, (_, i) => `q${i}`) }), { status: 409 }) : new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -181,6 +181,21 @@ test("a launch Core calls 'resumed' that came back in a different conversation (
   const r = (await p2("dev-qa@team", "restart")).body;
   assert.deepEqual([r.ok, r.state, r.resumed, r.resumedOther], [true, "resumed", undefined, true], JSON.stringify(r));
   assert.equal(JSON.stringify(r).includes("native-"), false, "the tokens are compared on the server and never sent on");
+});
+
+test("Start a new session whose preview reads unknown (launchable null) goes ahead with Core's warnings; an unreadable preview still refuses", async (t) => {
+  const warn = 'Required startup file "/dev/null" could not be verified; its availability is unknown.';
+  const unknown = core({ seatLaunchable: null, seatWarnings: [warn] }), p1 = await serve(t, unknown);
+  const r1 = (await p1("dev-qa@team", "restart", { fresh: true })).body;
+  assert.deepEqual([r1.ok, r1.state, r1.warnings], [true, "fresh", [warn]], JSON.stringify(r1));
+  assert.ok(unknown.writes.some((w) => w.p === "/api/seat/launch/dev-qa%40team"), "launched");
+  const { restartSaid } = await import("../web/places/agents/agent-page.mjs");
+  assert.equal(restartSaid("dev-qa", r1), `dev-qa started a new session. Some of what it needs couldn't be checked first: ${warn}`);
+  const { previewAllows } = await import("../server/host.mjs");
+  assert.deepEqual(previewAllows({ status: 200, body: { launchable: null } }), { go: true, warnings: [] }, "null with no warnings: still goes ahead");
+  assert.deepEqual(previewAllows({ status: 503, body: null }), { go: false, warnings: [] }, "an unreadable preview never proves it's safe");
+  assert.deepEqual(previewAllows({ status: 200, body: {} }), { go: false, warnings: [] }, "no answer on launchable: refused");
+  assert.deepEqual(previewAllows({ status: 200, body: { launchable: false, blockers: [{ message: "x" }] } }).go, false, "an explicit false refuses, as #5247 made it");
 });
 
 test("Start a new session: refused by Core's preview, nothing is launched; failed after the stop, it says it stopped; no answer is no answer", async (t) => {

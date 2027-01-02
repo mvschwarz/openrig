@@ -22,12 +22,13 @@ const AGENT_MAX = 257;
  */
 export function networkAgentHref(networkUrl, agentName, section = "") {
   const name = String(agentName ?? "").trim();
-  if (!name || name.length > AGENT_MAX) return "";
+  if (!name || name.length > AGENT_MAX || !String(networkUrl ?? "").trim()) return "";   // no network link: none (an empty one is the root)
   let u;
   try { u = new URL(String(networkUrl ?? ""), "https://site.invalid"); } catch { return ""; }
   const relative = u.origin === "https://site.invalid";
   if (!relative && u.protocol !== "https:") return "";
-  if (!/^\/account\/?$/.test(u.pathname)) return "";
+  // The network's page, or (1.39.1) its root, which opens the network's Studio: an agent's page stays the network page's agent view.
+  if (!/^\/(?:account\/?)?$/.test(u.pathname)) return "";
   const n = u.searchParams.get("n");
   const q = new URLSearchParams();
   if (n) q.set("n", n);

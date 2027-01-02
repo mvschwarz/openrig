@@ -88,6 +88,18 @@ describe("advisory bundle check", () => {
   });
 
 
+  it("reports a launch dependency cycle and a credential filename together", async () => {
+    const member = (id: string) => `{ id: ${id}, runtime: terminal, agent_ref: "builtin:terminal", profile: none, cwd: "." }`;
+    fs.writeFileSync(path.join(root, "rig.yaml"), SPEC.replace(member("observer"), `${member("observer")}\n      - ${member("worker")}`)
+      .replace("    edges: []", "    edges: [{ kind: delegates_to, from: observer, to: worker }, { kind: delegates_to, from: worker, to: observer }]"));
+    fs.writeFileSync(path.join(root, ".env"), "");
+    const { checks } = await checkBundleFolder(root);
+    expect(checks.filter(c => c.status === "finding")).toEqual([
+      expect.objectContaining({ ruleId: "pod_aware_rig", reason: "Dependency cycle detected among nodes: infra.observer, infra.worker" }),
+      expect.objectContaining({ ruleId: "credential_paths", path: ".env" }),
+    ]);
+  });
+
   it("reports a README directory instead of treating it as a readable document", async () => {
     fs.rmSync(path.join(root, "README.md")); fs.mkdirSync(path.join(root, "README.md"));
     const result = await checkBundleFolder(root);

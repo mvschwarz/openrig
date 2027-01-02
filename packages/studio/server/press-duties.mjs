@@ -207,6 +207,26 @@ function validZone(/** @type {unknown} */ z) {
 // owner's zone, whoever wrote and however, and across a clock change.
 /** Each settled kind's time in the owner's zone, as the digests skill sets them (POST_AT, JOURNAL_AT, FRONT_AT): [hour, minute]. */
 export const PRESS_SLOTS = Object.freeze({ post: [5, 0], journal: [6, 0], "front-page": [7, 0] });
+const messageOf = (/** @type {string} */ spec) => {
+  const m = /^message: (.*)$/m.exec(spec);
+  if (m) { try { const v = JSON.parse(m[1]); if (typeof v === "string") return v; } catch { /* not JSON: the spec as written */ } }
+  return spec;
+};
+const shellWord = (/** @type {string} */ p) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, "'\\''")}'`);
+/** Whether a reminder is this Studio's own by the skill's own reminder text: its --config word, as the skill writes it into the message (a JSON
+ *  string in the spec), followed by what the skill's templates write after it (", write", ", then", " gives" or the last "."). With no
+ *  configFile (one Studio), every reminder is this host's. retire, the journals, the app-seat stops and retimes share it. */
+export function configMine(/** @type {unknown} */ spec, /** @type {string | null | undefined} */ configFile) {
+  if (!configFile) return true;
+  const msg = messageOf(String(spec ?? "")), words = [shellWord(configFile), `'${configFile}'`];
+  // The arguments start after the command's "digests.mjs draft ": the skill's own path before it is written unquoted, so it is never read.
+  // Each search resumes after the shell word just named, so a "--config " written inside another Studio's quoted path is never read.
+  for (let i = msg.indexOf("--config ", Math.max(0, msg.indexOf("digests.mjs draft "))), rest = ""; i >= 0; i = msg.indexOf("--config ", i + 9 + (/^(?:'[^']*'|\\.|[^\s'\\])*/.exec(rest)?.[0].length ?? 0))) {
+    rest = msg.slice(i + 9);
+    if (words.some((w) => rest.startsWith(w) && /^(?:$|\.$|, (?:write|then) | gives )/.test(rest.slice(w.length)))) return true;
+  }
+  return false;
+}
 /** Whether a reminder's spec runs with this Studio's --config (configFile), as a whole argument (bare or single-quoted, then a space, a
  *  quote or the end), never a longer path that starts the same; with no configFile (one Studio), every spec is this host's. */
 export function configHere(/** @type {unknown} */ spec, /** @type {string | null | undefined} */ configFile) {
@@ -252,7 +272,8 @@ export function nextSlot(/** @type {string} */ tz, /** @type {number} */ after, 
  */
 export function retimes(jobs, { tz, now = Date.now(), configFile = null, seats = null }) {
   if (!validZone(tz)) return [];
-  const here = (/** @type {any} */ j) => configHere(j.specYaml, configFile);
+  // The skill's own reminder text (configMine), or a spec written with --config as a plain argument (configHere).
+  const here = (/** @type {any} */ j) => configHere(j.specYaml, configFile) || configMine(j.specYaml, configFile);
   const list = Array.isArray(jobs) ? jobs : [];
   const out = [];
   for (const j of list) {
@@ -566,23 +587,7 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   // what each template there writes after it: " gives" (journal), ", write" / ", then", or the sentence's last "." (digests.mjs reminder()), so
   // a "." or "," that follows any other way is part of another Studio's path. The path is compared whole: /srv/studio.json is not /srv/studio.json.other, and a path with an
   // apostrophe, a backslash or spaces is found the way the skill quoted it.
-  const messageOf = (/** @type {string} */ spec) => {
-    const m = /^message: (.*)$/m.exec(spec);
-    if (m) { try { const v = JSON.parse(m[1]); if (typeof v === "string") return v; } catch { /* not JSON: the spec as written */ } }
-    return spec;
-  };
-  const shellWord = (/** @type {string} */ p) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, "'\\''")}'`);
-  const mineHere = (/** @type {any} */ x) => {
-    if (!configFile) return true;
-    const msg = messageOf(String(x.specYaml ?? "")), words = [shellWord(configFile), `'${configFile}'`];
-    // The arguments start after the command's "digests.mjs draft ": the skill's own path before it is written unquoted, so it is never read.
-    // Each search resumes after the shell word just named, so a "--config " written inside another Studio's quoted path is never read.
-    for (let i = msg.indexOf("--config ", Math.max(0, msg.indexOf("digests.mjs draft "))), rest = ""; i >= 0; i = msg.indexOf("--config ", i + 9 + (/^(?:'[^']*'|\\.|[^\s'\\])*/.exec(rest)?.[0].length ?? 0))) {
-      rest = msg.slice(i + 9);
-      if (words.some((w) => rest.startsWith(w) && /^(?:$|\.$|, (?:write|then) | gives )/.test(rest.slice(w.length)))) return true;
-    }
-    return false;
-  };
+  const mineHere = (/** @type {any} */ x) => configMine(x.specYaml, configFile);
   /** The Press is off: stop openrig-studio's active reminders (one naming no --config is taken as this host's). The checks end once all
    *  are stopped; an unread watchdog or a refused stop is tried again at the next one. */
   async function retire() {

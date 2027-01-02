@@ -1469,14 +1469,14 @@ describe("RestoreCheckService", () => {
 
   it("forecasts a tokenless Pi seat whose own launch named a written session file as restore resumes it (#5224)", () => {
     const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null });
-    const written = vi.fn(() => true);
+    const written = vi.fn(() => ({ written: true, record: null }));
     const resumed = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat], writtenPiConversation: written }))
       .check({ noQueue: true, noHooks: true }) as any;
     expect(resumed.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness"))
       .toMatchObject({ status: "yellow", evidence: expect.stringContaining("restore resumes the session file Pi wrote") });
     expect(written).toHaveBeenCalledWith(expect.objectContaining({ runtime: "pi" }));
     // No such evidence: restore's own stop, red as before.
-    const stopped = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat], writtenPiConversation: () => false }))
+    const stopped = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat], writtenPiConversation: () => ({ written: false, record: null }) }))
       .check({ noQueue: true, noHooks: true }) as any;
     expect(stopped.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness"))
       .toMatchObject({ status: "red", evidence: expect.not.stringContaining("brings it back") });
@@ -1486,7 +1486,7 @@ describe("RestoreCheckService", () => {
     const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null });
     const startupCheck = (written: boolean) => (new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat],
       getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
-      writtenPiConversation: () => written })).check({ noQueue: true, noHooks: true }) as any)
+      writtenPiConversation: () => ({ written, record: null }) })).check({ noQueue: true, noHooks: true }) as any)
       .checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.startup-context");
     expect(startupCheck(true)).toMatchObject({ status: "yellow",
       evidence: expect.stringContaining("Restore resumes the session file Pi wrote for dev-impl@test-rig, though no resume token was recorded, without replaying a saved startup plan") });
@@ -1496,7 +1496,7 @@ describe("RestoreCheckService", () => {
 
   it.each(["relaunch_fresh", "checkpoint_only"])("doesn't read a %s seat's missing startup context as resuming its written file: restore resumes it only under the resume policy (#5224)", policy => {
     const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null, restorePolicy: policy });
-    const written = vi.fn(() => true);
+    const written = vi.fn(() => ({ written: true, record: null }));
     const check = (new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat],
       getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
       writtenPiConversation: written })).check({ noQueue: true, noHooks: true }) as any)
@@ -1504,6 +1504,41 @@ describe("RestoreCheckService", () => {
     expect(check.evidence).not.toContain("resumes the session file Pi wrote");
     expect(check.status).toBe("red");
     expect(written).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["known-unused", null, "Seat not running/ready: sessionStatus=detached startupStatus=ready. Conversation record: unused."],
+    ["used", null, "Seat not running/ready: sessionStatus=detached startupStatus=ready. Conversation record: used."],
+    ["unknown", "boom", "Seat not running/ready: sessionStatus=detached startupStatus=ready latestError=boom. Conversation record: unknown."],
+    [null, null, "Seat not running/ready: sessionStatus=detached startupStatus=ready"],
+  ] as const)("states a stopped tokenless Pi seat's %s conversation record, and keeps its verdict (#5224)", (record, latestError, evidence) => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null,
+      resumeToken: null, latestError });
+    const result = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat],
+      writtenPiConversation: () => ({ written: false, record }) })).check({ noQueue: true, noHooks: true }) as any;
+    expect(result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness"))
+      .toMatchObject({ status: "red", evidence, remediation: "Restore or relaunch the seat, then rerun rig restore-check" });
+  });
+
+  it.each([
+    ["a seat with a token", { resumeToken: "/tmp/kept.jsonl" }, undefined],
+    ["a rig whose restore inputs couldn't be read", { resumeToken: null }, () => ({ unavailable: "snapshot selection failed" })],
+  ] as const)("states no record for %s (#5224)", (_name, over, getRestoreInputs) => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null, ...over });
+    const result = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat], ...(getRestoreInputs ? { getRestoreInputs } : {}),
+      writtenPiConversation: () => ({ written: false, record: "known-unused" }) })).check({ noQueue: true, noHooks: true }) as any;
+    const evidence = result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness").evidence;
+    expect(evidence).toContain("Seat not running/ready");
+    expect(evidence).not.toContain("Conversation record");
+  });
+
+  it("states no record for a running seat that isn't ready (#5224)", () => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "running", startupStatus: "failed", resumeToken: null });
+    const forecast = vi.fn(() => ({ written: false, record: "known-unused" as const }));
+    const result = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat], writtenPiConversation: forecast }))
+      .check({ noQueue: true, noHooks: true }) as any;
+    expect(result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness").evidence)
+      .not.toContain("Conversation record");
   });
 
   it("preserves independent red and unknown causes alongside a stale selection", () => {

@@ -47,6 +47,10 @@ const NOTICE_TAGS = Object.freeze(["openrig-notice:guidance-changed", "openrig-n
 const NOTICE_LINES = Object.freeze(["OpenRig: your guidance has just changed.", "OpenRig: Studio has moved."]);
 const HUB_ITEM = /^network-hub-item:qitem-netout-[0-9a-z]{8,64}$/;
 const NETWORK_INSTRUCTIONS = /^qitem-network-instructions-[0-9a-f]{16}-[0-9a-f]{8}$/;
+/** Core's continuation of a seat's own network request (network-requests.ts continuationId): the seat's reminder to resume once its request
+ *  ends, from daemon@kernel, id qitem-netwait-<20 hex>, tagged network-request:<id> and network-request-hub:<hub>. It's the seat's own
+ *  bookkeeping ("Resume network request qitem-…"), never the person's work, so it folds like the relay it continues. */
+const NETWORK_WAIT = /^qitem-netwait-[0-9a-f]{20}$/;
 /** The organize-work kit's notices to a seat (its update, install and remove tells), sent through Core's notice path: a row from daemon@kernel
  *  with one of these tags (exact keys, never a prefix) and a summary in OpenRig's notice words. */
 const KIT_TAGS = Object.freeze(["openrig-notice:kit-updated", "openrig-notice:kit-installed", "openrig-notice:kit-removed"]);
@@ -61,7 +65,7 @@ export function conversationNotice(row) {
   return CONVERSATION_NOTICE[kind ?? ""] ?? null;
 }
 /** The kind of Core bookkeeping a row is, for Work's fold, or null for work. @param {any} row @param {Parameters<typeof classify>[1]} [who]
- *  @returns {"team-notice" | "stream" | "permission" | "answer" | "operator-notice" | "network-instructions" | "kit-notice" | "relay" | "correction" | null} */
+ *  @returns {"team-notice" | "stream" | "permission" | "answer" | "operator-notice" | "network-instructions" | "kit-notice" | "network-wait" | "relay" | "correction" | null} */
 export function workBookkeeping(row, who = {}) {
   if (!row || typeof row !== "object" || typeof row.qitemId !== "string") return null;
   const id = row.qitemId, tags = Array.isArray(row.tags) ? row.tags.filter((t) => typeof t === "string") : [], kernel = row.sourceSession === "daemon@kernel";
@@ -73,6 +77,7 @@ export function workBookkeeping(row, who = {}) {
   if (kernel && (tags.some((t) => NOTICE_TAGS.includes(t))
     || (row.destinationSession === "operator-agent@kernel" && NOTICE_LINES.includes(String(row.summary ?? ""))))) return "operator-notice";
   if (kernel && NETWORK_INSTRUCTIONS.test(id) && tags.includes("openrig-notice:network-instructions")) return "network-instructions";
+  if (kernel && NETWORK_WAIT.test(id) && tags.some((t) => t.startsWith("network-request:")) && tags.some((t) => t.startsWith("network-request-hub:"))) return "network-wait";
   // The kit's tell: its tag AND a summary in OpenRig's own notice words ("OpenRig: Organize my work was updated."). A row's summary is fixed
   // when it's created and its tags can be added later, so a tag added to an ordinary row never makes it bookkeeping (it stays work in
   // Latest, the queue counts and a stopped agent's restart card).
