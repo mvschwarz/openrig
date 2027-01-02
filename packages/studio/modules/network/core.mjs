@@ -33,6 +33,16 @@ const SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}@[A-Za-z0-9_-]{1,128}@[A-Za-z0-9]
 export const ADDRESS = NETWORK_ADDRESS;
 const NETWORK_ID = /^[a-z0-9][a-z0-9-]{1,62}$/;
 const QITEM = /^qitem-[0-9]{14}-[0-9a-f]{16}$/;
+/** A queue item on this machine (a box card a request copies: askOwnPerson's mirrorOf), as Needs you reads ids. */
+const CARD = /^qitem-[A-Za-z0-9-]{8,80}$/;
+/** Core's refusals of a question to the person itself (its questions, or the card it copies), never "this Core can't". */
+const ASK_REFUSALS = new Set(["invalid_human_questions", "invalid_mirror", "mirror_not_found", "mirror_not_person_ask", "mirror_closed", "mirror_taken", "invalid_request_route",
+  "mirror_words_differ"]);
+/** The live copy Core's mirror_taken names ("<card> is already copied to the network by request <qitem id>. …"): that id, strictly, or null. */
+const takenBy = (/** @type {unknown} */ message, /** @type {string} */ card) => {
+  const m = /\bby request (qitem-\d{14}-[0-9a-f]{16})(?![0-9A-Za-z-])/.exec(String(message ?? "").slice(0, 1000));
+  return m && m[1] !== card ? m[1] : null;
+};
 const AGENTS_MAX = 200, REQUESTS_MAX = 100, TEXT_MAX = 4000, ANSWER_MAX = 65_536, ANSWERS_MAX = 262_144;
 const ROSTER_TTL = 15_000, RESOLVE_TTL = 60_000, NAMES_TTL = 10 * 60_000;
 // A failed hub read is kept this long (a network outage): Core opens a fresh hub connection per /peers call with a 30 s deadline
@@ -57,6 +67,20 @@ export const WHY = Object.freeze({
 });
 
 const text = (v, max) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
+// A refused request's words. Core answers a hub refusal (network-requests.ts) as "The hub refused it: <words> (<code>)[; id mappings]. <id>
+// is closed failed with that reason." or, for a resend, "The hub refused this request earlier: <words>. <id> is closed failed."; any other
+// sentence is this machine's own stop, kept as Core wrote it, without item ids.
+const QID_WORD = /\s*\bqitem-[A-Za-z0-9-]{8,80}\b/g;
+export const hubReason = (/** @type {unknown} */ message) => {
+  const t = String(message ?? "").trim();
+  const m = /^The hub refused it: ([\s\S]{1,700}?)\. qitem-[A-Za-z0-9-]{8,80} is closed failed with that reason\.?$/.exec(t)
+    ?? /^The hub refused this request earlier: ([\s\S]{1,700}?)\. qitem-[A-Za-z0-9-]{8,80} is closed failed\.?$/.exec(t);
+  if (!m) return { why: "", code: "", hub: false, core: text(t.replace(QID_WORD, "").replace(/\s+([.,;:])/g, "$1"), 300) };
+  // "<words> (<code>)" then anything (mappings, a restore note); with no code, the words end at the first "; " (a mapping names ids).
+  const c = /^([\s\S]*?) \(([a-z][a-z_]{0,59})\)(?:[;.][\s\S]*)?$/.exec(m[1]);
+  const words = text(c ? c[1] : m[1].split("; ")[0], 300).replace(/[.\s]+$/, "");
+  return { why: words ? `${words}.` : "", code: c ? c[2] : "", hub: true, core: "" };
+};
 const iso = (v) => (typeof v === "string" && v.length <= 40 && !Number.isNaN(Date.parse(v)) ? v : null);
 const answerText = (v) => (typeof v === "string" ? v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ").trim() : "");
 const shorten = (value, limit) => {
@@ -340,7 +364,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
   }
   // Core's summary is `To <peer> via network hub: <summary>` (network-requests.ts summaryLead): the page gets the summary, never the address.
   // Core 0.7.58 prefixes a closed request's summary with its outcome ("Answered: ", "Failed: ", "Canceled: ", "Refused: "; network-requests.ts).
-  const summaryOfRow = (row) => text(String(row?.summary ?? "").replace(/^(?:(?:Answered|Failed|Canceled|Refused): )?To \S+ via network hub(?::\s*)?/, ""), 200);
+  // A question to the bound seat's own person (askPerson) reads "To your person via network hub: …".
+  const summaryOfRow = (row) => text(String(row?.summary ?? "").replace(/^(?:(?:Answered|Failed|Canceled|Refused|Withdrawn): )?To (?:your person|\S+) via network hub(?::\s*)?/, ""), 200);
   const peerOf = (row) => (Array.isArray(row?.tags) ? row.tags.find((x) => typeof x === "string" && x.startsWith("network-peer:"))?.slice(13) : null) ?? null;
   // The request text: Core's row body is a header line, the request, then a footer; the summary is the request's first line.
   const requestText = (row) => {
@@ -606,6 +631,77 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (r?.status === 409 && r.body?.error === "binding_not_active") return { ok: false, why: WHY.notActive };
       if (r?.status >= 400 && r?.status < 500) return { ok: false, refused: true, why: `Core refused it (${r.status} ${text(r.body?.error, 60)}).` };
       return { unknown: true, id: requestId };
+    },
+    /** A box card's copy on the network, as a question to this machine's own person (Core's askPerson with mirrorOf): the card's id and
+     *  nothing else. Core builds the copy from the card itself (its summary, its questions as the network's buttons, who asks) and refuses a
+     *  card that isn't an open ordinary ask to a person. The same requestId again is Core's "already sent". mirror_taken: another
+     *  live copy of the card, named (taken) when Core's message names it. { unsupported: true } when this machine's Core or its hub can't
+     *  (an older one: the caller uses askPerson instead). */
+    async askOwnPerson({ requestId, mirrorOf } = {}) {
+      if (!QITEM.test(String(requestId ?? ""))) return { ok: false, why: "That request id isn't one Core takes." };
+      if (!CARD.test(String(mirrorOf ?? ""))) return { ok: false, why: "That isn't a card on this machine." };
+      const b = await binding(); if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
+      const r = await post(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/requests`, { askPerson: true, requestId, mirrorOf });
+      // The binding that filed it, said back so the copy is closed through it later (the preferred one may change meanwhile).
+      if (r?.status === 201 && r.body?.state === "sent") return { ok: true, id: requestId, binding: b.binding.id };
+      if (r?.status === 201 && r.body?.state === "refused") {
+        const h = hubReason(r.body?.message);
+        return { ok: false, refused: true, why: (h.hub ? h.why : h.core) || "The network didn't accept it.", ...(h.code ? { code: h.code } : {}) };
+      }
+      if (r?.status === 409 && r.body?.error === "binding_not_active") return { ok: false, why: WHY.notActive };
+      const code = typeof r?.body?.error === "string" && /^[a-z_]{1,60}$/.test(r.body.error) ? r.body.error : "";
+      if (r?.status >= 400 && r?.status < 500) {
+        // The contract's own refusals of this ask (the card it copies), said with their code; mirror_taken with the live copy it names.
+        if (code === "mirror_taken") return { ok: false, refused: true, why: `Core refused it (${r.status} ${code}).`, code, taken: takenBy(r.body?.message, String(mirrorOf)) };
+        if (ASK_REFUSALS.has(code)) return { ok: false, refused: true, why: `Core refused it (${r.status} ${code}).`, code };
+        // This hub can't (ask_person_unsupported), or an older Core that reads no askPerson: it wants a peer ("invalid_peer": "Name the
+        // peer …"), or names the field it doesn't take. Nothing was recorded either way.
+        if (code === "ask_person_unsupported" || code === "invalid_peer" || /askPerson|ask[- ]person|peer (?:is )?required|name the peer/i.test(String(r.body?.message ?? "")))
+          return { unsupported: true, why: `Core can't ask the person on the network (${r.status}${code ? ` ${code}` : ""}).` };
+        return { ok: false, refused: true, why: `Core refused it (${r.status} ${text(code, 60)}).`, ...(code ? { code } : {}) };
+      }
+      return { unknown: true, id: requestId, binding: b.binding.id };   // written and delivered later under this id (Core's unknown), or no answer: the next pass reads
+    },
+    /** A box card a request copies (askOwnPerson's mirrorOf) closed on this machine: Core closes its network copy from its own record
+     *  (answered here, by whom, or withdrawn), with an empty body: it takes no words from here. { ok, outcome, already } once done;
+     *  { ok: false, code: "mirror_still_open" } while the card is still open; { unsupported } on a Core without the route. */
+    async answeredElsewhere(requestId, filedOn = null) {
+      if (!QITEM.test(String(requestId ?? ""))) return { ok: false, why: "That request id isn't one Core takes." };
+      // Through the binding that filed the copy first, when it's known; Core looks the request up on the binding named, so one it doesn't
+      // find there (request_not_found: its receipt was carried to a successor; binding_not_found: that binding is gone) is looked for on
+      // the preferred binding, then on each other one listed, before it's called refused. A copy with no binding recorded (filed
+      // uncertain before this, or adopted from another copy) starts at the preferred one, and with none preferred (several networks,
+      // none this Studio's lead) it's still looked for on every listed one: the request id is enough, no network is chosen for new work.
+      // Not found anywhere is a refusal only when the whole list was read; with the list unread it may live on a binding not tried, so
+      // it's asked again. An ended binding answers binding_not_active, asked again like an unreachable hub.
+      const b = await binding();
+      const named = typeof filedOn === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(filedOn) ? filedOn : null;
+      const listed = await Promise.resolve(get("/api/network/bindings")).catch(() => null);
+      const list = listed?.status === 200 ? (Array.isArray(listed.body) ? listed.body : listed.body?.bindings) : null;
+      const others = (Array.isArray(list) ? list : []).map((x) => x?.id).filter((id) => typeof id === "string");
+      const tries = [...new Set([named, b.binding?.id, ...others].filter((id) => typeof id === "string" && id))];
+      if (!tries.length) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
+      let r = null, code = "";
+      for (const id of tries) {
+        r = await post(`/api/network/bindings/${encodeURIComponent(id)}/requests/${encodeURIComponent(requestId)}/answered-elsewhere`, {});
+        code = typeof r?.body?.error === "string" && /^[a-z_]{1,60}$/.test(r.body.error) ? r.body.error : "";
+        if (!(r?.status === 404 && (code === "request_not_found" || code === "binding_not_found"))) break;
+      }
+      if (r?.status === 404 && (code === "request_not_found" || code === "binding_not_found") && !Array.isArray(list)) return { unknown: true, id: requestId };
+      if (r?.status === 200) {
+        // Not finished: the copy is still open on the network, or its close isn't confirmed. Core keeps the card's answer as it is, and
+        // the next pass asks again (network-open: until it closes; unconfirmed: as a hub that didn't answer).
+        if (r.body?.outcome === "network-open") return { ok: false, pending: "network-open", why: "The question is still open on the network." };
+        if (r.body?.outcome === "network-unconfirmed") return { unknown: true, pending: "network-unconfirmed", id: requestId };
+        const outcome = ["answered-here", "withdrawn-here", "closed-on-network", "not-on-network"].includes(r.body?.outcome) ? r.body.outcome : "closed";
+        return { ok: true, id: requestId, outcome, already: r.body?.already === true };
+      }
+      if (r?.status === 409 && code === "mirror_still_open") return { ok: false, why: "The card is still open here.", code };
+      if (r?.status === 409 && code === "binding_not_active") return { ok: false, why: WHY.notActive };
+      // An older Core has no such route (404 with no code of its own, or 405); a newer one's 404 names what it didn't find.
+      if (r?.status === 405 || (r?.status === 404 && !code)) return { unsupported: true, why: `Core can't close the network copy (${r.status}).` };
+      if (r?.status >= 400 && r?.status < 500) return { ok: false, refused: true, why: `Core refused it (${r.status} ${code}).`, ...(code ? { code } : {}) };
+      return { unknown: true, id: requestId };   // 503 hub_unavailable, or no answer: the next pass asks again
     },
     // The one send: to the agent an opaque id names (its page's composer).
     async send(agentId, { text: body, about, picture } = {}) {

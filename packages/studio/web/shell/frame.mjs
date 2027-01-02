@@ -117,7 +117,18 @@ export function mergeNetworkInfo(old, next) {
     changed = true;
     if (next?.[k] === undefined) delete info[k]; else info[k] = next[k];
   }
+  // This Studio's own name (the header's "OpenRig Studio · <name>") moves with the same read: a computer that joins a network takes the
+  // name the network gives it, and an open page says it without a reload. Only a name a read gives replaces it; a read without one keeps it.
+  if (typeof next?.workspace === "string" && next.workspace.trim() && next.workspace !== info.workspace) { info.workspace = next.workspace; changed = true; }
   return { info, changed };
+}
+
+/** The key for what this browser keeps per workspace (pins, drafts, open rows): the page's first workspace name, kept in `kept` once a
+ *  read names one. A rename in an open page (mergeNetworkInfo) changes the name shown, never this key, so what's kept stays where it's
+ *  read and written; a new page (a reload) keys on the name it reads. @param {{ key?: string }} kept @param {any} info */
+export function workspaceKeyOf(kept, info) {
+  if (!kept.key && typeof info?.workspace === "string" && info.workspace) kept.key = info.workspace;
+  return kept.key ?? "";
 }
 
 /** What the chooser button says: a network's name, or "Not on a network yet", never the machine's name. This Studio's enrollments

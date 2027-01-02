@@ -1027,6 +1027,62 @@ it("says a request's file may be up to 2 MiB, in --file and in the help's own wo
 });
 
 
+it("a questions file holding null says no buttons were read, and the question still goes, without them", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {}), err = vi.spyOn(console, "error").mockImplementation(() => {});
+  hubRequests();
+  const ask = join(home, "ask.md"); writeFileSync(ask, "Which audience?");
+  const file = join(home, "questions.json"); writeFileSync(file, "null");
+  vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
+  await cli().parseAsync(["node", "rig", "network", "request", "--requester-of", "work-1", "--human-questions-file", file, "--id", "q-2", "--body-file", ask, "--json"]);
+  const value = JSON.parse(String(out.mock.calls.at(-1)?.[0]));
+  expect(value).toMatchObject({ requesterOf: "work-1", requestId: "q-2", body: "Which audience?" });
+  expect(value).not.toHaveProperty("humanQuestions");
+  expect(err.mock.calls.map((c) => String(c[0])).join("\n")).toMatch(/holds null, so no buttons were read/);
+  expect(process.exitCode).toBeUndefined();
+});
+
+it("sends a questions file with --requester-of, for a check's person", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  hubRequests();
+  const ask = join(home, "ask.md"); writeFileSync(ask, "Which audience?");
+  const questions = [{ id: "audience", question: "Which audience?", options: [{ id: "team", label: "The team" }, { id: "all", label: "Everyone" }] }];
+  const file = join(home, "questions.json"); writeFileSync(file, JSON.stringify(questions));
+  vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
+  // Red before: refused before contacting the daemon, as with a peer.
+  await cli().parseAsync(["node", "rig", "network", "request", "--requester-of", "work-1", "--human-questions-file", file, "--id", "q-1", "--body-file", ask, "--json"]);
+  const value = JSON.parse(String(out.mock.calls.at(-1)?.[0]));
+  expect(value).toMatchObject({ requesterOf: "work-1", humanQuestions: questions, requestId: "q-1", body: "Which audience?" });
+  expect(value).not.toHaveProperty("askPerson");
+  expect(process.exitCode).toBeUndefined();
+});
+
+it.each([
+  ["--human-questions-file with a peer", ["lead@team", "--human-questions-file", "QUESTIONS"]],
+])("refuses %s before contacting the daemon", async (_name, args) => {
+  hubRequests();
+  const ask = join(home, "ask.md"); writeFileSync(ask, "Ship?");
+  const file = join(home, "questions.json"); writeFileSync(file, "[]");
+  vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  const before = posts.length;
+  await expect(cli().parseAsync(["node", "rig", "network", "request", ...args.map((a) => a === "QUESTIONS" ? file : a), "--id", "ask-x", "--body-file", ask])).rejects.toThrow();
+  expect(posts).toHaveLength(before);
+});
+
+it("refuses a questions file that isn't JSON, sending nothing", async () => {
+  hubRequests();
+  const ask = join(home, "ask.md"); writeFileSync(ask, "Ship?");
+  const file = join(home, "questions.json"); writeFileSync(file, "not json");
+  vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const before = posts.length;
+  await cli().parseAsync(["node", "rig", "network", "request", "--requester-of", "work-1", "--human-questions-file", file, "--id", "ask-y", "--body-file", ask]);
+  expect(posts).toHaveLength(before);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toMatch(/^Can't read the questions file as JSON/);
+});
+
 it.each(["", "   "])("CR rejects supplied blank requesterOf %j without sending a peer request", async (value) => {
   hubRequests();
   const ask = join(home, "ask.md"); writeFileSync(ask, "Which audience?");

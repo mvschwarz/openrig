@@ -649,7 +649,9 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
       const created = await call("rig_queue_create", { qitemId: input.qitemId,
         ...(input.askPerson ? {} : input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }),
         body: input.body, ...(input.summary ? { summary: input.summary } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}),
-        ...(input.askPerson && input.humanQuestions?.length ? { humanQuestions: input.humanQuestions } : {}),
+        // Options go with a question to the asker's person (askPerson) and with a question to a requester (requesterOf), which the
+        // daemon has checked the hub offers; tags stay the person's request's own.
+        ...((input.askPerson || input.requesterOf !== undefined) && input.humanQuestions?.length ? { humanQuestions: input.humanQuestions } : {}),
         ...(input.askPerson && input.tags?.length ? { tags: input.tags } : {}) }) as Record<string, unknown>;
       const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
       if (!input.attachments?.length) return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };

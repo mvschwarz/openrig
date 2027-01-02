@@ -511,6 +511,13 @@ This mode excludes a peer argument. It is available only when the hub advertises
 receipt or wait; it never falls back to a copied requester name. A supporting hub pins the question to the original
 source connection before writing it. An unreachable original requester is reported as `requester_unreachable`.
 
+**A question about a check's work can carry buttons.** Add `--human-questions-file <questions.json>`: a JSON array of 1-4
+questions, each `{id, question, options: [{id, label, recommended?}]}` with 2-4 options. When the work is a machine check's,
+the hub sends the question to the asking seat's own person, with the options as buttons on their Needs you, and the choice
+comes back on the question. On any other work the hub refuses options in its own words, and the question isn't asked. A hub
+that doesn't take options (`humanQuestions` in `rig_queue_create`'s input schema) is reported as `invalid_human_questions`,
+and nothing is recorded. The options are recorded with the question, so a retry under the same id must ask the same ones.
+
 If the hub stops advertising support before a deferred create, the question stays open and the work stays blocked;
 cancel the question to release the work. Recovering an existing question never replaces a later dependency selected by the owner.
 

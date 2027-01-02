@@ -10,7 +10,8 @@ const read = (f) => fs.readFileSync(new URL(`../web/${f}`, import.meta.url), "ut
 test("the shell gives places the configured workspace as a key beside the shown name", () => {
   const app = read("shell/app.mjs");
   assert.ok(app.includes("get workspace() { return workspaceName(); },"), "the shown name");
-  assert.ok(app.includes('get workspaceKey() { return String(S.info.workspace || ""); },'), "the key, as configured");
+  // The page's first configured name, kept through a rename in the open page (frame.mjs workspaceKeyOf).
+  assert.ok(app.includes("get workspaceKey() { return workspaceKeyOf(S.keptWorkspace, S.info); },"), "the key, as configured");
 });
 
 test("Agents, Files and Work key what they keep by the configured workspace", () => {

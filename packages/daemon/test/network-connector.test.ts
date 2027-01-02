@@ -63,6 +63,8 @@ class FakeHub {
   readonly personAsks: Array<{ qitemId: string; humanQuestions?: unknown; tags?: unknown }> = [];
   /** Each close as answered elsewhere, as it was sent (the source's own question to a person). */
   readonly elsewhere: Array<{ qitemId: string; resolution: string; answeredBy?: string | null; note?: string }> = [];
+  /** Each create's arguments, in order. */
+  readonly createInputs: Array<Parameters<HubSession["create"]>[0]> = [];
   readonly beforeBlocks = new Map<string, string>();
   /** The next claim or close of these ids takes effect, then its answer is lost. */
   readonly loseClaimAnswer = new Set<string>();
@@ -93,7 +95,7 @@ class FakeHub {
   /** Runs right after a create stores a new item, before it answers. */
   afterCreate: ((id: string) => void) | null = null;
   /** A create the hub refuses before writing anything (a requester question while one is open, say). */
-  refuseCreate: ((input: { qitemId: string; requesterOf?: string }) => HubError | null) | null = null;
+  refuseCreate: ((input: { qitemId: string; requesterOf?: string; humanQuestions?: unknown }) => HubError | null) | null = null;
   /** Runs while a connection is being set up, before it's ready. */
   duringConnect: (() => void) | null = null;
   /** Someone else closes these items just as ours arrives: the hub keeps theirs and answers ours as done. */
@@ -330,6 +332,7 @@ class FakeHub {
           : pinned ? destination : this.seats.get(destination) ?? null;
         this.creates++;
         this.createDestinations.push(input.destination);
+        this.createInputs.push(structuredClone(input));
         const refusal = this.refuseCreate?.(input);
         if (refusal) throw refusal;
         const existing = this.items.get(input.qitemId);
@@ -4179,6 +4182,64 @@ describe("network connector", () => {
       await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "commit-question", body: "Which audience?" });
       expect(observed.length).toBeGreaterThan(0);
       expect(observed).not.toContain(true);
+    });
+
+    const OPTIONS = [{ id: "audience", question: "Which audience?", options: [{ id: "team", label: "The team" }, { id: "all", label: "Everyone" }] }];
+
+    it("a question to the requester carries its options to a hub that takes them, and the person's choice comes back on it", async () => {
+      hub.requesterQuestions = true;
+      hub.askPersonOffered = true;
+      const { binding, work } = await incoming();
+      // Red before: refused as invalid_human_questions, the way a request to an agent is.
+      const sent = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "options-question", body: "Which audience?", humanQuestions: OPTIONS });
+      expect(sent.state).toBe("sent");
+      expect(hub.createInputs.at(-1)).toMatchObject({ requesterOf: "hub-work", humanQuestions: OPTIONS });
+      // Recorded with the question's receipt, so a retry asks the same ones.
+      expect(JSON.parse(String((db.prepare("SELECT human_questions FROM network_requests WHERE local_qitem_id = ?").get("options-question") as { human_questions: string | null }).human_questions))).toEqual(OPTIONS);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "options-question" });
+      // A retry with other options is another request under this id.
+      await expect(originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "options-question", body: "Which audience?",
+        humanQuestions: [{ ...OPTIONS[0]!, question: "Which readers?" }] })).rejects.toMatchObject({ code: "request_id_reused" });
+      // A retry with the same options is the same question: answered as already sent, and nothing new goes to the hub.
+      const creates = hub.creates;
+      const again = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "options-question", body: "Which audience?", humanQuestions: OPTIONS });
+      expect(again).toMatchObject({ state: "sent", hubQitemId: sent.hubQitemId });
+      expect(hub.creates).toBe(creates);
+      Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Which audience?: The team", humanAnswers: { audience: "team" } });
+      await runNetworkBindingPass(deps, bindings.get(binding.id)!);
+      // The person's choice comes back on the question, in the hub's answer.
+      expect(repo.getById("options-question")).toMatchObject({ state: "done" });
+      expect(repo.getById("options-question")!.resolution).toContain("The team");
+      expect(repo.getById(work.qitemId)!.state).not.toBe("blocked");
+    });
+
+    it("asks nothing when the hub doesn't take a question's options", async () => {
+      hub.requesterQuestions = true;
+      const { binding, work } = await incoming();
+      const before = hub.creates;
+      await expect(originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "old-hub-options", body: "Which audience?", humanQuestions: OPTIONS }))
+        .rejects.toMatchObject({ code: "invalid_human_questions", message: expect.stringContaining("doesn't take questions with options") });
+      expect(hub.creates).toBe(before);
+      expect(repo.getById("old-hub-options")).toBeNull();
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "in-progress", blockedOn: null });
+    });
+
+    it("on work that isn't a check, the hub's refusal of the options is the question's outcome, and the work carries on", async () => {
+      hub.requesterQuestions = true;
+      hub.askPersonOffered = true;
+      hub.refuseCreate = (input) => input.humanQuestions ? new HubError("refused", "humanQuestions go with personOf: ask a person about one of your requests. Nothing was sent.", "bad_request") : null;
+      const { binding, work } = await incoming();
+      const result = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "not-a-check", body: "Which audience?", humanQuestions: OPTIONS });
+      expect(result.state).toBe("refused");
+      expect(result.message).toContain("humanQuestions go with personOf");
+      expect(repo.getById("not-a-check")!.state).toBe("failed");
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "in-progress", blockedOn: null });
+      // The same question again gets the saved refusal, never a reused id, and isn't sent again.
+      const creates = hub.creates;
+      const again = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "not-a-check", body: "Which audience?", humanQuestions: OPTIONS });
+      expect(again.state).toBe("refused");
+      expect(again.message).toContain("humanQuestions go with personOf");
+      expect(hub.creates).toBe(creates);
     });
 
     it.each([
