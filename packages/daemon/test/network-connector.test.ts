@@ -6687,13 +6687,15 @@ describe("network connector", () => {
       const DANA = "conpersondanaaaaaaaaaaaaaaaaa", LEE = "conpersonleeaaaaaaaaaaaaaaaaa", AGENT = "conagentpeeraaaaaaaaaaaaaaaaa";
       const notes = new Map<string, Array<{ id: string; at: string; by: string; byConnection: string | null; text: string }>>();
       let carry: HubCarriedMessage[] = [], teamReads = 0, teamFails = 0;
+      const unreadable = new Set<string>();
       beforeEach(() => {
-        notes.clear(); carry = []; teamReads = 0; teamFails = 0;
+        notes.clear(); carry = []; teamReads = 0; teamFails = 0; unreadable.clear();
         deps.connect = async (url, token, signal) => {
           const session = await hub.connect(url, token, signal);
           const mine = carry; carry = [];
           return { ...session,
             show: async (id: string) => {
+              if (unreadable.has(id)) throw new HubError("unavailable", "The hub didn't answer.");
               const it = await session.show(id); const ns = notes.get(id) ?? [];
               const people = ns.filter((n) => n.byConnection === DANA || n.byConnection === LEE);
               const last = people.at(-1);
@@ -6964,23 +6966,46 @@ describe("network connector", () => {
         expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
       });
 
-      it("one writer's A delivered from the request with its copy lost, then B and A again only as copies after the request was closed here: three deliveries, across a restart", async () => {
-        const b = bind(), hubId = networkHubRequestId(b, "req-aba-lost");
-        await send(b.id, "req-aba-lost");
-        const three = aba(hubId);
-        writeNote(hubId, three[0]!);
+      it("a copy whose request can't be read now is delivered as it is, once, so the note isn't lost", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-unread");
+        await send(b.id, "req-unread");
         await pass(b.id);
-        expect(danaSaid()).toHaveLength(1);
-        repo.update({ qitemId: "req-aba-lost", actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+        repo.update({ qitemId: "req-unread", actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
         await pass(b.id);
-        carry = three.slice(1).map((n) => copyOf(hubId, "Dana", n.at, n.text, n.msg));
+        note(hubId, DANA, "Ship it.");
+        unreadable.add(hubId);
+        carry = [copyOf(hubId, "Dana", lastAt(hubId), "Ship it.", "msg-unread")];
+        const warn = vi.spyOn(console, "warn");
         await pass(b.id);
-        vi.resetModules();
-        const fresh = await import("../src/domain/network/network-connector.js");
-        carry = three.slice(1).map((n) => copyOf(hubId, "Dana", n.at, n.text, n.msg));
-        await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
-        expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+        carry = [copyOf(hubId, "Dana", lastAt(hubId), "Ship it.", "msg-unread")];
+        await pass(b.id);
+        expect(delivered().map((i) => [i.qitemId.slice(0, 13), i.summary])).toEqual([["qitem-netmsg-", "Dana noted on your network request: Ship it."]]);
+        expect(warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("Messages the hub handed"))[0]).toContain("brought by reading the request 0, delivered as they are 1");
+        warn.mockRestore();
       });
+
+      // The hub writes each note's transition and its carried copy together; here the first note's copy is lost on the way.
+      for (const [label, gap] of [["half a second apart", 500], ["in the same hub millisecond", 0]] as const) {
+        it(`one writer's A delivered from the request with its copy lost, then B and A again (${label}), their copies after the request was closed here: three deliveries, across a restart`, async () => {
+          const b = bind(), local = `req-aba-lost-${gap}`, hubId = networkHubRequestId(b, local);
+          await send(b.id, local);
+          const t0 = Date.parse(new Date().toISOString());
+          const three = (["Approved.", "Wait.", "Approved."] as const).map((text, i) => ({ text, at: new Date(t0 + i * gap).toISOString(), tr: `tr-lost${i}-${hubId}`, msg: `msg-lost${i}-${hubId}` }));
+          writeNote(hubId, three[0]!);
+          await pass(b.id);
+          expect(danaSaid()).toHaveLength(1);
+          repo.update({ qitemId: local, actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+          await pass(b.id);
+          writeNote(hubId, three[1]!); writeNote(hubId, three[2]!);
+          carry = three.slice(1).map((n) => copyOf(hubId, "Dana", n.at, n.text, n.msg));
+          await pass(b.id);
+          vi.resetModules();
+          const fresh = await import("../src/domain/network/network-connector.js");
+          carry = three.slice(1).map((n) => copyOf(hubId, "Dana", n.at, n.text, n.msg));
+          await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
+          expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+        });
+      }
 
       it("two networks' requests with the same hub transition id: one paired with its copy doesn't hide the other's note, across a restart", async () => {
         const rigs = new RigRepository(db), node2 = rigs.addNode(rigs.createRig("lab2").id, "impl", { runtime: "claude-code" });
@@ -6989,9 +7014,9 @@ describe("network connector", () => {
         await send(one.id, "req-net-one");
         await send(two.id, "req-net-two");
         const at = new Date().toISOString();
+        (notes.get(r) ?? notes.set(r, []).get(r)!).push({ id: "41", at, by: "person@n-net", byConnection: DANA, text: "Ship it." });
         carry = [copyOf(r, "Dana", at, "Ship it.", "msg-net-one")];
         await pass(one.id);
-        (notes.get(r) ?? notes.set(r, []).get(r)!).push({ id: "41", at, by: "person@n-net", byConnection: DANA, text: "Ship it." });
         await pass(one.id);
         (notes.get(q) ?? notes.set(q, []).get(q)!).push({ id: "41", at: new Date(Date.parse(at) + 3_000).toISOString(), by: "person@n-net", byConnection: DANA, text: "Hold it." });
         await pass(two.id);
@@ -7006,10 +7031,11 @@ describe("network connector", () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-aba-both");
         await send(b.id, "req-aba-both");
         const three = aba(hubId);
+        writeNote(hubId, three[0]!);
         carry = [copyOf(hubId, "Dana", three[0]!.at, three[0]!.text, three[0]!.msg)];
         await pass(b.id);
         note(hubId, LEE, "Starting.");
-        for (const n of three) writeNote(hubId, n);
+        for (const n of three.slice(1)) writeNote(hubId, n);
         await pass(b.id);
         vi.resetModules();
         const fresh = await import("../src/domain/network/network-connector.js");
