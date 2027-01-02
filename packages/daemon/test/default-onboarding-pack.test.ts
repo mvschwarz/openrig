@@ -128,13 +128,26 @@ describe("default onboarding pack", () => {
     expect(stepTwo.length, "the section is a pointer, not the procedure").toBeLessThan(5_000);
   });
 
-  it("keeps operator contact open without teaching a router hop", () => {
+  it("keeps direct operator contact open alongside the factory team choice", () => {
     const pack = packText();
 
     expect(pack).toContain("Any agent may contact them directly for");
     expect(pack).toContain("use a durable surface");
     expect(pack).toContain("orchestrators and PMs may also send updates");
     expect(pack).not.toMatch(/other seats route through them|role-gated/i);
+
+    const policy = paragraphs(pack).find(paragraph => paragraph.includes("For a factory team"));
+    expect(policy).toContain("shows your outgoing `escalates_to` edge");
+    expect(policy).toContain("the single incoming `delegates_to` parent, otherwise the shown target");
+    expect(policy).toContain("Without that edge or a resolved lead, tell the person as below");
+    expect(policy).toContain("keep the work's owner and return route");
+    expect(policy).toContain("docs/reference/edge-types.md#ordinary-blocker-reports");
+
+    const reference = paragraphs(readFileSync(resolve(REPO_ROOT, "docs/reference/edge-types.md"), "utf8"))
+      .find(paragraph => paragraph.includes("A team using the factory culture"));
+    expect(reference).toContain("same-rig member ID (a local-node edge)");
+    expect(reference).toContain("Deferred address targets, including cross-rig targets, are not projected there");
+    expect(reference).toContain("a parent alone does not opt a seat in");
   });
 
   it("ships a no-shared-vocabulary selection probe that is red on blank and green on packed context", () => {

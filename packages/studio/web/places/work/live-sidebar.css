@@ -1,0 +1,28 @@
+/* Live's readings in the one drawer (live-sidebar.mjs), on the kit's tokens: a slice's and an agent's. */
+.ls{font-size:var(--or-label-size);line-height:var(--or-label-lh);overflow-wrap:anywhere}
+.ls .lab{display:block;margin:20px 0 8px}
+.ls-in{margin:0 0 8px}
+.ls-now{margin:0 0 12px;font-size:var(--or-body-size);line-height:var(--or-body-lh)}.ls-now .sub{display:block;margin:2px 0 0}
+.ls-a{font-weight:500}
+/* a request's chain: a dot for its state, a line down to the next */
+.ls-chain{margin:0;padding:0;list-style:none}
+.ls-chain li{position:relative;padding:0 0 16px 22px}
+.ls-chain li::before{content:"";position:absolute;left:3px;top:6px;width:9px;height:9px;border-radius:50%;background:var(--or-faint)}
+.ls-chain li::after{content:"";position:absolute;left:7px;top:19px;bottom:-4px;width:1px;background:var(--or-line)}
+.ls-chain li:last-child::after{display:none}
+.ls-chain li.claim::before{background:var(--or-ok)}
+.ls-chain li.wait::before,.ls-chain li.hold::before{background:none;box-shadow:inset 0 0 0 2px var(--or-muted)}.ls-chain li.hold::before{opacity:.5}
+.ls-chain li.late::before{background:var(--or-wait);box-shadow:none}
+.ls-t{display:block;font-weight:400;color:var(--or-text-2)}b.ls-t{font-weight:500;color:var(--or-text)}
+.ls-chain .sub{display:block}.ls-chain .sub .lnk{display:inline;font-weight:400;color:inherit}
+/* finished work is a list to scan: two lines of each request, one of where it was */
+.ls-done .ls-t{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.ls-done .sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ls-s{display:block;font-size:var(--or-meta-size);line-height:var(--or-meta-lh);color:var(--or-muted)}.ls-chain li.late .ls-s{color:var(--or-wait)}
+/* how long each agent has had it: waiting outlined, working filled */
+.ls-held{display:grid;grid-template-columns:fit-content(46%) minmax(32px,1fr) auto;gap:8px 10px;align-items:center;margin:0;padding:0;list-style:none}
+.ls-held li{display:contents}
+.ls-held .ls-a,.ls-held b{min-width:0;overflow-wrap:anywhere}.ls-held .sub{margin:0;white-space:nowrap}
+.ls-bar{display:flex;height:8px;border-radius:2px;overflow:hidden}.ls-bar i{flex:none;background:var(--or-text-2)}.ls-bar i.w{background:none;box-shadow:inset 0 0 0 1px var(--or-muted)}
+/* when an agent was working: overlapping work reads brighter */
+.ls-when{position:relative;height:14px;border-radius:4px;overflow:hidden;background:var(--or-meter-track)}.ls-when i{position:absolute;top:0;bottom:0;background:var(--or-ok);opacity:.5}
+.ls-ends{display:flex;justify-content:space-between;margin:4px 0 0}

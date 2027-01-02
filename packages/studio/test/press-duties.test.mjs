@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pressDuties, teamsOf, frontLeadOf, findSkill, coreRoster, envAs, REGISTRAR } from "../server/press-duties.mjs";
+import { reminder as skillReminder, shellWord, WHOLE_RIG } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { pressDuties, teamsOf, frontLeadOf, frontWriterOf, findSkill, coreRoster, envAs, REGISTRAR, APP_AGENT_ROLE } from "../server/press-duties.mjs";
 
 const SKILL = "/core/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 const SRC = 'const x = flags["registered-by"]; export function ensureFrontPage() {}';
@@ -55,10 +56,10 @@ function world({ jobs = [], listFails = 0, fullLacks = false } = {}) {
   w.active = () => w.jobs.filter((j) => j.state === "active");
   return w;
 }
-const make = (w, { roster = [...KERNEL, ...SHOP], cfg = {}, src = SRC, skillAt = SKILL, env = { PATH: "/bin", OPENRIG_NODE_ID: "n1", RIGGED_NODE_ID: "n2" }, streams = null } = {}) => {
+const make = (w, { configFile = "/studio-ui.json", roster = [...KERNEL, ...SHOP], cfg = {}, src = SRC, skillAt = SKILL, env = { PATH: "/bin", OPENRIG_NODE_ID: "n1", RIGGED_NODE_ID: "n2" }, streams = null } = {}) => {
   const r = { nodes: roster, streams };
   const logs = [];
-  const d = pressDuties({ readRoster: async () => r.nodes, rig: w.rig, skill: w.skill, cfg, studioDir: "/studio-ui", configFile: "/studio-ui.json", env,
+  const d = pressDuties({ readRoster: async () => r.nodes, rig: w.rig, skill: w.skill, cfg, studioDir: "/studio-ui", configFile, env,
     log: (l) => logs.push(l), now: () => T0, readFile: () => src, findSkill: () => skillAt, tmpdir: () => os.tmpdir(),
     ...(streams ? { readStreams: () => (r.unread ? { ok: false } : { ok: true, data: { streams: r.streams } }) } : {}) });
   return { d, r, logs };
@@ -332,7 +333,8 @@ test("no skill, or one without --registered-by: nothing registered, and a later 
 test("pressDuties: false in the config turns it off", async () => {
   const w = world(), { d } = make(w, { cfg: { pressDuties: false } });
   await d.check(); d.start(); d.stop();
-  assert.equal(w.calls.length, 0);
+  assert.ok(w.calls.every((c) => c.args[1] === "list"), "nothing registered or stopped: there was nothing of Studio's");
+  assert.equal(w.skillCalls.length, 0);
 });
 
 test("the front page's lead: the config's lead when it leads a team here, else the oldest rig's first pod lead", () => {
@@ -567,4 +569,246 @@ test("a location with only its kernel still gets the journal duty of a workstrea
   await d.check();
   assert.deepEqual(journals(w).map((j) => j.targetSession), ["advisor-lead@kernel"]);
   assert.equal(w.active().filter((j) => /draft (post|front-page)/.test(j.specYaml ?? "")).length, 0, "no team: no post or front page");
+});
+
+// press.enabled false reaches this host as pressDuties: false. A new pressDuties() over the same watchdog is a daemon restart.
+const reminder = (jobId, registeredBySession, extra = {}) => ({ jobId, targetSession: "booking-lead@shop",
+  specYaml: `message: "node ${SKILL} draft post --pod booking"`, registeredBySession, registeredAt: new Date(T0 - 1000).toISOString(), ...extra });
+const OFF = { pressDuties: false };
+
+test("off after a restart stops only Studio's own active reminders, with a reason, and keeps their history", async () => {
+  const w = world(), on = make(w);
+  await on.d.check();
+  w.jobs.push({ policy: "periodic-reminder", state: "active", registeredByGeneration: null, intervalSeconds: 3600, ...reminder("wd-person", "human@external") },
+    { policy: "periodic-reminder", state: "active", registeredByGeneration: "g1", intervalSeconds: 3600, ...reminder("wd-seat", "booking-lead@shop") },
+    { policy: "periodic-reminder", state: "active", registeredByGeneration: null, intervalSeconds: 3600, ...reminder("wd-other-studio", REGISTRAR,
+      { specYaml: `message: "node ${SKILL} draft post --pod booking --config /elsewhere/studio-ui.json"` }) });
+  const before = w.jobs.length;
+  await make(w, { cfg: OFF }).d.check();
+  assert.deepEqual(w.active().map((j) => j.jobId).sort(), ["wd-other-studio", "wd-person", "wd-seat"]);
+  const stoppedNow = w.jobs.filter((j) => j.state === "stopped");
+  assert.equal(stoppedNow.length, 2);
+  assert.ok(stoppedNow.every((j) => /press\.enabled/.test(j.terminalReason)));
+  assert.equal(w.jobs.length, before, "nothing removed, nothing registered");
+  assert.equal(w.skillCalls.length, 2);
+});
+
+test("on again after a restart sets the duties up once, without duplicates", async () => {
+  const w = world();
+  await make(w).d.check();
+  await make(w, { cfg: OFF }).d.check();
+  assert.equal(w.active().length, 0);
+  await make(w).d.check();
+  await make(w).d.check();
+  assert.equal(w.active().length, 2);
+  assert.equal(w.skillCalls.length, 4);
+});
+
+test("a reminder a person stopped stays off through off, on and restarts", async () => {
+  const w = world();
+  await make(w).d.check();
+  const post = w.active().find((j) => /draft post/.test(j.specYaml));
+  await w.rig(["watchdog", "stop", post.jobId]);
+  await make(w, { cfg: OFF }).d.check();
+  await make(w).d.check();
+  assert.deepEqual(w.active().map((j) => /draft front-page/.test(j.specYaml)), [true]);
+});
+
+test("off: a stop the watchdog refuses is tried again at the next check", async () => {
+  const w = world({ jobs: [reminder("wd-1", REGISTRAR)] });
+  w.stopFails.add("wd-1");
+  const { d, logs } = make(w, { cfg: OFF });
+  await d.check();
+  assert.equal(w.active().length, 1);
+  assert.match(logs.join("\n"), /couldn't be stopped/);
+  w.stopFails.clear();
+  await d.check();
+  assert.equal(w.active().length, 0);
+});
+
+// The reminder's stored message names the Studio it belongs to the way the digests skill writes it: --config <shellWord(path)>, then "," or ".".
+const forConfig = (jobId, path, registeredBySession = REGISTRAR) => ({ policy: "periodic-reminder", state: "active", registeredByGeneration: null, intervalSeconds: 3600,
+  jobId, targetSession: "booking-lead@shop", registeredBySession, registeredAt: new Date(T0 - 1000).toISOString(),
+  specYaml: `policy: periodic-reminder\nmessage: ${JSON.stringify(`Write today's post (digests skill): node ${SKILL} draft post --pod booking --config ${shellWord(path)}, then node ${SKILL} write post <draft> --config ${shellWord(path)}.`)}\n` });
+
+for (const [name, mine, other] of [
+  ["a path that is only a prefix of another Studio's", "/srv/studio.json", "/srv/studio.json.other"],
+  ["a path with an apostrophe", "/srv/o'brien/studio.json", "/srv/o'brien/studio.json2"],
+  ["a path with a backslash", "C:\\srv\\studio.json", "C:\\srv\\studio.json.bak"],
+  ["a path with spaces", "/srv/my studio/studio.json", "/srv/my studio/studio.json x"],
+  ["a plain path", "/srv/studio-ui.json", "/srv/other.json"],
+  ["a path quoting this one's --config inside it", "/srv/s.json", "/x --config /srv/s.json gives "],
+  ["a path quoting it with an apostrophe", "/srv/s.json", "/o'x --config /srv/s.json, then "],
+]) {
+  test(`off stops this Studio's reminder and not another's: ${name}`, async () => {
+    const w = world({ jobs: [forConfig("wd-mine", mine), forConfig("wd-other", other)] });
+    await make(w, { cfg: OFF, configFile: mine }).d.check();
+    assert.deepEqual(w.active().map((j) => j.jobId), ["wd-other"]);
+  });
+}
+
+test("off: a reminder naming no --config is this Studio's, one naming this Studio's own is stopped", async () => {
+  const w = world({ jobs: [reminder("wd-bare", REGISTRAR), forConfig("wd-mine", "/srv/my studio/s.json")] });
+  await make(w, { cfg: OFF, configFile: "/srv/my studio/s.json" }).d.check();
+  assert.equal(w.active().length, 0);
+});
+
+test("off: after a refused stop and a good retry, status() no longer says the reminder was kept", async () => {
+  const w = world({ jobs: [reminder("wd-1", REGISTRAR)] });
+  w.stopFails.add("wd-1");
+  const { d } = make(w, { cfg: OFF });
+  await d.check();
+  assert.equal(d.status().off?.state, "kept");
+  w.stopFails.clear();
+  await d.check();
+  assert.equal(w.active().length, 0);
+  assert.equal("off" in d.status(), false);
+});
+
+// The journal's sentence is "<cmd> --config <path> gives your notes; ..., then <S> write journal <page> --config <path>." (digests.mjs reminder()):
+// a "." or "," right after the path belongs to another Studio's path, never to the sentence, except the final "." and ", write" / ", then".
+const journalFor = (jobId, path) => ({ ...forConfig(jobId, path),
+  specYaml: `policy: periodic-reminder\nmessage: ${JSON.stringify(`Write today's ops journal in the Press (digests skill): node ${SKILL} draft journal ops --config ${shellWord(path)} gives your notes; write the page, then node ${SKILL} write journal <your page> --config ${shellWord(path)}.`)}\n` });
+for (const [name, other] of [["ending in a period", "/srv/studio.json."], ["ending in a comma", "/srv/studio.json,"]]) {
+  for (const [kind, make_] of [["journal", journalFor], ["post", forConfig]]) {
+    test(`off keeps another Studio's ${kind} reminder whose config path is ${name}`, async () => {
+      const w = world({ jobs: [make_("wd-mine", "/srv/studio.json"), make_("wd-other", other)] });
+      await make(w, { cfg: OFF, configFile: "/srv/studio.json" }).d.check();
+      assert.deepEqual(w.active().map((j) => j.jobId), ["wd-other"]);
+    });
+  }
+}
+
+test("off: after an unreadable watchdog list and a good retry, status() no longer says the watchdog is unread", async () => {
+  const w = world({ jobs: [reminder("wd-1", REGISTRAR)], listFails: 1 });
+  const { d } = make(w, { cfg: OFF });
+  await d.check();
+  assert.equal(d.status().watchdog?.state, "unread");
+  assert.equal(w.active().length, 1);
+  await d.check();
+  assert.equal(w.active().length, 0);
+  assert.notEqual(d.status().watchdog?.state, "unread");
+});
+
+// Every Press reminder as the skill itself words it (digests.mjs reminder()): a wording change there that "off" can't read fails here.
+for (const [name, template] of [
+  ["post", { kind: "post", name: "booking" }],
+  ["post with --folder", { kind: "post", name: "booking", folder: "/srv/editions" }],
+  ["another rig's post", { kind: "post", name: "crew", team: { pod: "crew", rig: "far", host: "vm1" } }],
+  ["whole rig's post", { kind: "post", name: WHOLE_RIG, team: { pod: WHOLE_RIG, rig: "yard", host: null } }],
+  ["team digest", { kind: "team", name: "booking" }],
+  ["journal", { kind: "journal", name: "ops" }],
+  ["front page", { kind: "front-page", name: "UTC" }],
+]) {
+  test(`off reads the skill's own ${name} reminder`, async () => {
+    const mine = "/srv/my studio/o'brien.json";
+    const job = (jobId, config) => ({ ...forConfig(jobId, config), specYaml: skillReminder({ ...template, lead: "booking-lead@shop", me: REGISTRAR, specDir: os.tmpdir(), config }).yaml });
+    const w = world({ jobs: [job("wd-mine", mine), job("wd-other", `${mine}.other`)] });
+    await make(w, { cfg: OFF, configFile: mine }).d.check();
+    assert.deepEqual(w.active().map((j) => j.jobId), ["wd-other"]);
+  });
+}
+
+test("off: \"--config\" written in the skill's own path doesn't hide this Studio's reminder", async () => {
+  const job = forConfig("wd-mine", "/srv/my studio/s.json");
+  job.specYaml = job.specYaml.replaceAll(SKILL, "/tmp/--config 'bogus/digests/scripts/digests.mjs");
+  const w = world({ jobs: [job] });
+  await make(w, { cfg: OFF, configFile: "/srv/my studio/s.json" }).d.check();
+  assert.equal(w.active().length, 0);
+});
+
+// A Studio app's own rig (Rig Architect's architect: pod architect, member lead, declared role studio-app in its spec) is none of the
+// person's teams, like the kernel: no post duty, and never the front page's writer, even though its seat is a <pod>-lead.
+test("a rig that declares itself a Studio app's own gets no post and never takes the front page", async () => {
+  const ARCH = [node("01AAARCH", "rig-architect", "architect.lead", { role: APP_AGENT_ROLE })];
+  // The starter shape: no <pod>-lead seat, so without the marker the architect's lead seat would win the front page.
+  const STARTER = [node("01STARTER", "starter", "dev.build"), node("01STARTER", "starter", "dev.review")];
+  assert.deepEqual(teamsOf([...KERNEL, ...ARCH, ...STARTER]).map((t) => t.pod), ["dev"]);
+  const w = world(), { d } = make(w, { roster: [...KERNEL, ...ARCH, ...STARTER] });
+  await d.check();
+  const front = w.skillCalls.find((c) => c.args.includes("--front-page"));
+  assert.equal(front?.args[front.args.indexOf("--lead") + 1], "dev-review@starter");
+  assert.ok(!w.skillCalls.some((c) => c.env?.OPENRIG_SESSION_NAME === "architect-lead@rig-architect"), "nothing set up for the architect");
+  assert.ok(!w.active().some((j) => j.targetSession === "architect-lead@rig-architect"));
+  // The role is read from the spec, never from the name: the same rig without it is a team as before.
+  assert.deepEqual(teamsOf([node("01AAARCH", "rig-architect", "architect.lead")]).map((t) => t.lead), ["architect-lead@rig-architect"]);
+});
+
+// The marker is per seat: a person's own team rig that also runs one app seat keeps its pods; only the app seat is left out.
+test("a team rig with one app seat stays a team; only the app seat is no team's", () => {
+  const MIXED = [node("01MIXED", "shop", "booking.lead"), node("01MIXED", "shop", "booking.dev"), node("01MIXED", "shop", "helper.lead", { role: APP_AGENT_ROLE })];
+  assert.deepEqual(teamsOf(MIXED).map((t) => [t.pod, t.lead]), [["booking", "booking-lead@shop"]]);
+});
+
+test("Studio's own post and front-page duties for an app's own seat, registered before the Press left it out, are stopped; a person's own reminder for it stays", async () => {
+  const MIXED = [node("01MIXED", "shop", "booking.lead"), node("01MIXED", "shop", "booking.dev"), node("01MIXED", "shop", "helper.lead", { role: APP_AGENT_ROLE })];
+  const w = world({ jobs: [
+    { jobId: "wd-old-post", specYaml: `message: "node ${SKILL} draft post --pod helper"`, targetSession: "helper-lead@shop", registeredBySession: REGISTRAR },
+    { jobId: "wd-old-front", specYaml: `message: "node ${SKILL} draft front-page --tz UTC"`, targetSession: "helper-lead@shop", registeredBySession: REGISTRAR },
+    { jobId: "wd-person", specYaml: `message: "node ${SKILL} draft post --pod helper"`, targetSession: "helper-lead@shop", registeredBySession: "human-ada@kernel" },
+  ] });
+  w.stopFails.add("wd-old-front");
+  const { d } = make(w, { roster: [...KERNEL, ...MIXED] });
+  await d.check();
+  const active = () => w.active().map((j) => j.jobId);
+  assert.ok(!active().includes("wd-old-post"), "Studio's old post duty for the app seat is stopped");
+  assert.ok(active().includes("wd-old-front"), "a refused stop stays for now");
+  assert.ok(active().includes("wd-person"), "a person's own reminder is never Studio's to stop");
+  assert.match(w.jobs.find((j) => j.jobId === "wd-old-post").terminalReason, /helper-lead@shop is a Studio app's own agent/);
+  w.stopFails.delete("wd-old-front");
+  await d.check();   // not settled, so the next check tries again
+  assert.ok(!active().includes("wd-old-front"));
+  assert.ok(active().includes("wd-person"));
+  assert.ok(w.active().some((j) => j.registeredBySession === REGISTRAR && /draft post --pod booking/.test(j.specYaml)), "the rest of the rig is still a team with its post");
+  assert.ok(!w.active().some((j) => j.registeredBySession === REGISTRAR && j.targetSession === "helper-lead@shop"), "and nothing new for the app seat");
+});
+
+// The post, the front page and the stopping of old duties agree on app seats, so no duty is stopped and registered again on every check.
+const APP = { role: APP_AGENT_ROLE };
+test("the front page never goes to an app's own seat: a marked reviewer is passed over for the pod's own seat", () => {
+  const TEAM = [node("01TEAM", "team", "dev.build"), node("01TEAM", "team", "dev.review", APP)];
+  assert.equal(frontWriterOf(TEAM), "dev-build@team");
+  assert.equal(frontWriterOf([...KERNEL, ...TEAM]), "operator-agent@kernel", "with a kernel, its operator, as for any team with no reviewer");
+});
+
+test("a pod whose lead seat is an app's own agent has no post duty: the digests skill would register it for that seat, not another", async () => {
+  const TEAM = [node("01TEAM", "team", "dev.lead", APP), node("01TEAM", "team", "dev.build"), node("01TEAM", "team", "dev.review")];
+  assert.deepEqual(teamsOf(TEAM), [], "no team picks dev-build while the skill would pick dev-lead");
+  const FIRST = [node("01TEAM", "team", "dev.helper", APP), node("01TEAM", "team", "dev.build")];
+  assert.deepEqual(teamsOf(FIRST), [], "no lead seat: the skill's first seat is the app's, so no post either");
+  const w = world(), { d, logs } = make(w, { roster: [...KERNEL, ...SHOP, ...TEAM] });
+  w.skillLeadOf = (pod) => (pod === "dev" ? "dev-lead@team" : undefined);
+  await d.check();
+  assert.ok(!w.skillCalls.some((c) => c.args.includes("--pod") && c.args[c.args.indexOf("--pod") + 1] === "dev"), "setup never runs for that pod");
+  assert.ok(!w.active().some((j) => /draft post --pod dev(?![\w.-])/.test(j.specYaml)), "and no post duty exists for it");
+  assert.equal(d.status()["post:01TEAM\ndev"].state, "no-lead");
+  assert.ok(logs.some((l) => /dev: the seat that would write its post, dev-lead@team, is a Studio app's own agent, so no post duty/.test(l)));
+  assert.ok(w.active().some((j) => /draft post --pod booking/.test(j.specYaml)), "another team's post is untouched");
+});
+
+test("two checks in a row stop nothing and register nothing again, with app seats as a pod's lead and as their own rig", async () => {
+  const TEAM = [node("01TEAM", "team", "dev.lead", APP), node("01TEAM", "team", "dev.build"), node("01TEAM", "team", "dev.review")];
+  const ARCH = [node("01AAARCH", "rig-architect", "architect.lead", APP)];
+  const w = world(), { d } = make(w, { roster: [...KERNEL, ...SHOP, ...TEAM, ...ARCH] });
+  w.skillLeadOf = (pod) => (pod === "dev" ? "dev-lead@team" : undefined);   // the real skill's leadOf: the pod's dev-lead seat, role unread
+  await d.check();
+  const stops = () => w.calls.filter((c) => c.args[1] === "stop").length, regs = () => w.skillCalls.length + w.calls.filter((c) => c.args[1] === "register").length;
+  const [s1, r1] = [stops(), regs()];
+  await d.check(); await d.check();
+  assert.equal(stops(), s1, "no stop on a later check");
+  assert.equal(regs(), r1, "no registration on a later check");
+  assert.ok(!w.active().some((j) => ["dev-lead@team", "architect-lead@rig-architect"].includes(j.targetSession)), "no duty for any app seat");
+});
+
+test("a seat that stops being an app's own agent gets its team's post and front page back at the next check, with no restart", async () => {
+  const w = world(), { d, r } = make(w);
+  await d.check();
+  const forLead = () => w.active().filter((j) => j.registeredBySession === REGISTRAR && j.targetSession === "booking-lead@shop").map((j) => (/front-page/.test(j.specYaml) ? "front" : "post")).sort();
+  assert.deepEqual(forLead(), ["front", "post"]);
+  r.nodes = [...KERNEL, node("01SHOP", "shop", "booking.lead", APP), node("01SHOP", "shop", "booking.dev")];
+  await d.check();
+  assert.deepEqual(forLead(), [], "marked: both stop");
+  r.nodes = [...KERNEL, ...SHOP];
+  await d.check();
+  assert.deepEqual(forLead(), ["front", "post"], "unmarked: both come back");
 });

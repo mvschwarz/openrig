@@ -82,33 +82,51 @@ function readWindowHints(adapter: TmuxAdapter): Promise<Map<string, WindowHint> 
   return adapter.readAllSessionWindowActivity().then((m) => m && new Map([...m].map(([s, activity]) => [s, { activity }])));
 }
 
-/** The window listing every reader of this adapter shares: one list-windows in flight at a time, reused while under a
- *  cadence old. `fresh` asks for a listing that starts now; while an older one is still running it gets null instead.
+/** `hints`, or null once a hint read's deadline has passed. */
+function withinHintDeadline(hints: Promise<Map<string, WindowHint> | null>): Promise<Map<string, WindowHint> | null> {
+  return new Promise((resolve) => {
+    const deadline = setTimeout(() => resolve(null), ACTIVITY_HINT_DEADLINE_MS);
+    deadline.unref?.();
+    void hints.then((result) => { clearTimeout(deadline); resolve(result); });
+  });
+}
+
+/** The window listing every reader of this adapter shares: one list-windows in flight at a time, reused while under half
+ *  a cadence old, so ticks a full cadence apart never share one even when a timer reads a little early. `fresh` asks for a
+ *  listing that starts now; while an older one is still running it gets null instead.
  *  A reader past the 1 s deadline gets null and captures; the pending listing stays owned until its child exits. */
 export function windowSnapshot(adapter: TmuxAdapter, cadence: number, fresh = false): Promise<Map<string, WindowHint> | null> {
   let snapshot = activitySnapshots.get(adapter);
   if (snapshot?.pending && fresh) return Promise.resolve(null);
-  if (!snapshot || (!snapshot.pending && (fresh || Date.now() - snapshot.at >= Math.min(cadence, 1000)))) {
+  if (!snapshot || (!snapshot.pending && (fresh || Date.now() - snapshot.at >= Math.min(cadence, 1000) / 2))) {
     const next = { at: Date.now(), pending: true, result: Promise.resolve<Map<string, WindowHint> | null>(null) };
     // Hints are advisory. A stalled tmux metadata call must not block otherwise
     // functioning pane captures. Keep pending tied to the actual child, rather
     // than the deadline, so timeout fallback never starts an accumulating probe.
     const request = Promise.resolve().then(() => readWindowHints(adapter))
       .catch(() => null).finally(() => { next.pending = false; });
-    next.result = new Promise((resolve) => {
-      const deadline = setTimeout(() => resolve(null), ACTIVITY_HINT_DEADLINE_MS);
-      deadline.unref?.();
-      void request.then((result) => { clearTimeout(deadline); resolve(result); });
-    });
+    next.result = withinHintDeadline(request);
     snapshot = next;
     activitySnapshots.set(adapter, snapshot);
   }
   return snapshot.result;
 }
 
-async function activityHint(adapter: TmuxAdapter, session: string, cadence: number): Promise<WindowHint | undefined> {
+/** The shared listing, but one that started at `since` or later: an older one can miss output written after it. One still
+ *  running from before is waited for, never overlapped; the first reader past it starts the new one, which the rest share.
+ *  Both waits together keep to one hint deadline, the time a tick reserves for its hint. */
+function windowSnapshotSince(adapter: TmuxAdapter, cadence: number, since: number): Promise<Map<string, WindowHint> | null> {
+  const shared = windowSnapshot(adapter, cadence);
+  if (activitySnapshots.get(adapter)!.at >= since) return shared;
+  return withinHintDeadline(shared.then(() => {
+    const latest = activitySnapshots.get(adapter)!;
+    return latest.at >= since ? latest.result : windowSnapshot(adapter, cadence, true);
+  }));
+}
+
+async function activityHint(adapter: TmuxAdapter, session: string, cadence: number, since?: number): Promise<WindowHint | undefined> {
   if (typeof adapter.readAllSessionWindowActivity !== "function") return undefined;
-  return (await windowSnapshot(adapter, cadence))?.get(session);
+  return (await (since === undefined ? windowSnapshot(adapter, cadence) : windowSnapshotSince(adapter, cadence, since)))?.get(session);
 }
 
 /** Process-local capture observations, never provider readiness or per-process CPU. */
@@ -130,7 +148,7 @@ export function getTranscriptCaptureStats() {
 }
 
 // Sessions on one timer step tick together, so the captures due in a tick can share one batched call (#161).
-const tickers = new Map<number, { timer: NodeJS.Timeout; ticks: Map<string, () => void> }>();
+const tickers = new Map<number, { timer: NodeJS.Timeout; ticks: Map<string, (roundAt: number) => void> }>();
 const activeSteps = new Map<string, number>();
 
 interface CaptureRequest { sessionName: string; isCurrent: () => boolean; resolve: (content: string | null) => void }
@@ -271,7 +289,8 @@ export function startTranscriptRotation(
   let persistedStamp = ""; // the transcript's size and mtime after the last healthy capture
   let lastFullCaptureAt = 0;
 
-  const tick = async (): Promise<void> => {
+  /** `roundAt`: when this timer round began. Every session in the round passes the same one, so they share a listing. */
+  const tick = async (roundAt: number): Promise<void> => {
     if (!isCurrent() || capturingSessions.has(sessionName)) return;
     const tickStartedAt = Date.now();
     capturingSessions.add(sessionName);
@@ -291,8 +310,13 @@ export function startTranscriptRotation(
       stats.intervalMs = opts.pollIntervalMs;
       stats.lines = opts.lines;
       stats.idleCeilingMs = idleCeiling();
+      // Due at the nearest shared tick: a session started between ticks keeps its cadence instead of slipping a step.
+      const due = () => Date.now() + timerStepMs / 2 >= nextCaptureAt;
+      // Only a tick already due, with an earlier capture to compare, may skip its capture on the hint, so only it needs a
+      // listing no older than the round. One that comes due while it waits for its hint captures.
+      const maySkip = capturedHint !== undefined && due();
       const window = typeof tmuxAdapter.readAllSessionWindowActivity === "function"
-        ? await activityHint(tmuxAdapter, sessionName, opts.pollIntervalMs) : undefined;
+        ? await activityHint(tmuxAdapter, sessionName, opts.pollIntervalMs, maySkip ? roundAt : undefined) : undefined;
       const hint = window?.activity;
       if (!isCurrent()) return;
       // A pane change that is not output (respawn, pane switch, zoom, clear-history) moves the window key instead.
@@ -313,11 +337,10 @@ export function startTranscriptRotation(
         idleIntervalMs = opts.pollIntervalMs;
         nextCaptureAt = Math.min(nextCaptureAt, lastCaptureStartedAt + opts.pollIntervalMs);
       }
-      // Due at the nearest shared tick: a session started between ticks keeps its cadence instead of slipping a step.
-      if (Date.now() + timerStepMs / 2 < nextCaptureAt) return;
+      if (!due()) return;
       // tmux bumps window_activity on every pane write. A hint older than the last capture's start second, and unchanged
       // since, means the transcript already holds the pane's bytes: the tick skips the capture and records no capture time.
-      if (hint !== undefined && hint === capturedHint && window?.size === capturedSize && hint < capturedStartSec
+      if (maySkip && hint !== undefined && hint === capturedHint && window?.size === capturedSize && hint < capturedStartSec
         && tickStartedAt - lastFullCaptureAt < IDLE_FULL_CAPTURE_MS && persistedStamp !== "" && filePersisted) {
         lastCaptureStartedAt = tickStartedAt;
         lastCheckedAtBySession.set(sessionName, Date.now());
@@ -440,16 +463,16 @@ export function startTranscriptRotation(
     }
   };
 
-  void tick();
+  void tick(Date.now());
   let ticker = tickers.get(timerStepMs);
   if (!ticker) {
-    const ticks = new Map<string, () => void>();
-    const timer = setInterval(() => { for (const t of ticks.values()) t(); }, timerStepMs);
+    const ticks = new Map<string, (roundAt: number) => void>();
+    const timer = setInterval(() => { const roundAt = Date.now(); for (const t of ticks.values()) t(roundAt); }, timerStepMs);
     // Don't keep the daemon process alive solely on transcript timers.
     if (typeof timer.unref === "function") timer.unref();
     tickers.set(timerStepMs, ticker = { timer, ticks });
   }
-  ticker.ticks.set(sessionName, () => void tick());
+  ticker.ticks.set(sessionName, (roundAt) => void tick(roundAt));
   activeSteps.set(sessionName, timerStepMs);
 }
 

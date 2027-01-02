@@ -64,7 +64,8 @@ const STARTS_WAKE: ReadonlySet<WriteVerb> = new Set(["create", "handoff", "hando
 const ALWAYS = ["qitemId", "state", "destinationSession", "sourceSession", "tsCreated", "tsUpdated", "priority", "summary",
   "tags", "pickup", "lastNudgeResult", "lastNudgeAttempt"] as const;
 const WHEN_SET = ["tier", "blockedOn", "closureReason", "closureTarget", "closureRequiredAt", "claimedAt", "handedOffTo",
-  "handedOffFrom", "targetRepo", "expiresAt", "advisories", "handoffAdvisory", "createWarning", "parkWarning", "persisted", "delivery", "senderQitemId"] as const;
+  "handedOffFrom", "targetRepo", "expiresAt", "advisories", "handoffAdvisory", "createWarning", "parkWarning", "backstopArmed", "persisted", "delivery",
+  "senderQitemId"] as const;
 const SHOWN_WAITING = ["blocker", "nextBackstop"] as const;
 const ROW_KEYS_CONSUMED_ELSEWHERE = new Set<string>(["body", "waiting"]);
 
@@ -79,13 +80,23 @@ function showCommand(id: string, remoteHost?: string): string {
 
 /** A note written with `--host` gets its `note_without_wake` advice from that host's daemon, whose commands reach the
  *  owner from there. The writer runs its next command here, so both commands carry the same `--host`, and the advisory
- *  names the host. Wording this CLI doesn't recognize keeps its text and gains one sentence saying so. Every other
- *  advisory, and a write with no `--host`, is returned unchanged. */
+ *  names the host. Wording this CLI doesn't recognize keeps its text and gains one sentence saying so. A
+ *  closed receipt names this history's host and a plain closer's contact route, without assigning a foreign successor
+ *  or an explicitly located closer to that host. Every other advisory, and a write with no `--host`, is unchanged. */
 export function noteAdvisoriesForHost<T>(data: T, remoteHost: string | undefined): T {
   if (!remoteHost || !isRow(data) || !Array.isArray(data.advisories)) return data;
   const host = shellWord(remoteHost);
   const advisories = data.advisories.map((a) => {
-    if (!isRow(a) || a.code !== "note_without_wake" || typeof a.owner !== "string" || typeof a.message !== "string") return a;
+    if (!isRow(a) || a.code !== "note_without_wake" || typeof a.message !== "string") return a;
+    if (typeof a.closedState === "string") {
+      const closer = typeof a.closedBy === "string" && a.closedBy.split("@").length === 2 && a.closedBy.split("@").every(Boolean)
+        ? shellWord(a.closedBy) : null;
+      const contact = closer
+        ? ` To contact the recorded closer on that host, use rig send ${closer} "<message>" --host ${host}, or rig queue create --destination ${closer} --host ${host} --summary "<what they need>" --body-file <file>, after checking their current address.`
+        : " The closer's host was not inferred; keep any recorded location when resolving their address.";
+      return { ...a, host: remoteHost, message: `${a.message} This closed history is on host ${host}.${contact} A recorded successor is not assumed to be on this host.` };
+    }
+    if (typeof a.owner !== "string") return a;
     const send = `rig send ${a.owner} "<message>"`, create = `rig queue create --destination ${a.owner}`;
     const message = a.message.includes(send) && a.message.includes(create)
       ? a.message.replace(send, () => `${send} --host ${host}`).replace(create, () => `${create} --host ${host}`)
@@ -190,14 +201,26 @@ export interface WriteReceipt {
 export const QUEUE_BLOCK_REMINDER_COMMAND =
   "rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>";
 
-function backstopLine(b: unknown): string | null {
+function backstopLine(b: unknown, armed: unknown): string | null {
   if (!isRow(b)) return null;
   const parts = [`backstop: ${str(b.mechanism) ?? "unknown"}`];
   if (str(b.dueAt)) parts.push(`due ${b.dueAt}`);
   if (str(b.owner)) parts.push(`owner ${b.owner}`);
   if (isRow(b.recovery)) parts.push(`recovery ${String(b.recovery.qitemId)} (${String(b.recovery.state)})`);
   if (str(b.note)) parts.push(String(b.note));
+  // A park on another host's item says whether the timer or watchdog it asked for is armed; other writes don't, and say nothing.
+  if (typeof armed === "boolean") parts.push(armed ? "armed" : "NOT armed");
   return parts.join(" · ");
+}
+
+/** What the daemon last read of a blocker on another host's item. An unknown state is never shown as a state: the line
+ *  says why it is unknown and what was last seen, if anything. */
+function remoteBlockerLine(r: unknown): string | null {
+  if (!isRow(r)) return null;
+  const where = `remote: ${String(r.hostId)}/${String(r.qitemId)}`;
+  if (r.status === "observed") return `${where} · state ${String(r.state)}${str(r.observedAt) ? ` (observed ${String(r.observedAt)})` : ""}`;
+  const lastSeen = str(r.lastObservedState) ? `; last seen ${String(r.lastObservedState)}${str(r.observedAt) ? ` at ${String(r.observedAt)}` : ""}` : "";
+  return `${where} · state unknown (${str(r.reason) ?? "no reason given"}${lastSeen})`;
 }
 
 function rowLines(heading: string, r: Row, parked = false, parkConfirmed = false): string[] {
@@ -219,10 +242,12 @@ function rowLines(heading: string, r: Row, parked = false, parkConfirmed = false
   if (waiting && isRow(waiting.blocker)) {
     const b = waiting.blocker;
     lines.push(`  blocked on ${String(b.ref)}${b.owner || b.state ? ` (${[b.owner && `owner ${String(b.owner)}`, b.state && `state ${String(b.state)}`].filter(Boolean).join(", ")})` : ""}`);
+    const remote = remoteBlockerLine(b.remote);
+    if (remote) lines.push(`  ${remote}`);
   } else if (r.blockedOn) {
     lines.push(`  blocked on ${String(r.blockedOn)}`);
   }
-  const backstop = waiting ? backstopLine(waiting.nextBackstop) : null;
+  const backstop = waiting ? backstopLine(waiting.nextBackstop, r.backstopArmed) : null;
   if (backstop) lines.push(`  ${backstop}`);
   if (r.closureReason || r.closureTarget) lines.push(`  closure: ${String(r.closureReason ?? "none")}${r.closureTarget ? ` → ${String(r.closureTarget)}` : ""}`);
   if (r.handedOffTo) lines.push(`  handed off to ${String(r.handedOffTo)}`);

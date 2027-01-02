@@ -178,6 +178,12 @@ describe("Claude provider interruptions (#99)", () => {
       ["2025-03-09T06:00:00.000Z", "resets 2:30am (America/New_York)", null], // 2:30 never happens that night
       ["2025-03-09T06:00:00.000Z", "resets 3:30am (America/New_York)", "2025-03-09T07:30:00.000Z"],
       ["2025-11-02T05:00:00.000Z", "resets 3am (America/New_York)", "2025-11-02T08:00:00.000Z"],
+      // Claude names the year too (#99, seen natively on 30 Dec 2026): the stated year is the one read, never another.
+      ["2026-12-31T00:23:47.000Z", "You've hit your weekly limit · resets Jan 4, 2027, 9am (UTC)", "2027-01-04T09:00:00.000Z"],
+      ["2026-12-30T12:00:00.000Z", "resets Dec 31, 2026, 4pm (UTC)", "2026-12-31T16:00:00.000Z"],
+      ["2026-12-31T00:23:47.000Z", "resets Jan 4, 2026, 9am (UTC)", null], // a stated year already past: no reset
+      ["2026-12-31T00:23:47.000Z", "resets Jan 4, 2029, 9am (UTC)", null], // more than a week away
+      ["2027-02-27T12:00:00.000Z", "resets Feb 29, 2027, 4pm (UTC)", null], // 2027 has no Feb 29
     ])("at %s reads %j as %j", (now, text, expected) => {
       expect(relay.claudeLimitResetAt(text, new Date(now))).toBe(expected);
     });
@@ -481,6 +487,55 @@ describe("Claude provider interruptions (#99)", () => {
       expect(await events()).toEqual([]);
     });
 
+    // A sign-in or billing failure after an earlier usage limit, with no turn between, is the seat's current state: the
+    // oracle still holds the limit (its reset is beside it), but waiting for that reset won't fix a sign-in or a bill. The
+    // row keeps the failure's typed reason and its attention, live and when a restarted daemon reads the same records.
+    it.each([
+      ["authentication_failed", "provider_auth_error"],
+      ["billing_error", "provider_billing_error"],
+    ])("a %s after a usage limit keeps %s and its attention under the held limit, before and after a restart", async (error, reason) => {
+      reportLimit();
+      const limitAt = new Date().toISOString();
+      vi.setSystemTime(Date.parse(T0) + 60_000);
+      report({ hook_event_name: "StopFailure", error });
+      vi.setSystemTime(Date.parse(T0) + 61_000);
+      const held = { rung: "lifecycle-hooks", observedAt: limitAt, resetsAt: "2025-01-02T08:00:00.000Z" };
+      const oracle = { getSeatActivity: () => null, getSeatStateBySession: () => ({ activity: "unknown", needsInput: { count: 0, reason: null },
+        decidedBy: "lifecycle-hooks", seq: 2, lastSwap: null, usageLimit: held }) };
+      const read = async (activityStore: AgentActivityStore) => {
+        const [withActivity] = await attachAgentActivity([{ ...seat }] as Parameters<typeof attachAgentActivity>[0],
+          { tmuxAdapter: { capturePaneContent: async () => null } as never, activityStore, now: new Date() });
+        const [entry] = attachTerminalActivityAndWork([withActivity!], { db, seatActivity: oracle as never, agentActivity: activityStore, now: new Date() });
+        return entry!;
+      };
+      for (const activityStore of [store, new AgentActivityStore({ db, eventBus: new EventBus(db),
+        resolveOccupantGeneration: () => liveGeneration, isRegisteredOccupantGeneration: (_n, g) => g === GENERATION })]) {
+        const entry = await read(activityStore);
+        expect(entry.agentActivity).toMatchObject({ state: "unknown", reason, rawSubtype: error });
+        expect(entry.needsAttention).toBe(true);
+        expect(entry.activityState!.usageLimit).toMatchObject({ observedAt: limitAt, resetsAt: held.resetsAt });
+      }
+    });
+
+    // The same failure, then Claude's limit menu captured after it: the row's served reading is the menu (a selection prompt
+    // read from the pane), and the oracle counts no question. The failure is still the seat's state: the row and the rig
+    // total read it from the store, never from the menu reading. A question the oracle counts keeps the pane's reading.
+    it.each([[false], [true]])("a sign-in failure after the limit, with the limit's menu captured after it (oracle counts a question: %s)", async (questionCounted) => {
+      reportLimit();
+      const limitAt = new Date().toISOString();
+      vi.setSystemTime(Date.parse(T0) + 60_000);
+      report({ hook_event_name: "StopFailure", error: "authentication_failed" });
+      vi.setSystemTime(Date.parse(T0) + 61_000);
+      const held = { rung: "lifecycle-hooks", observedAt: limitAt, resetsAt: "2025-01-02T08:00:00.000Z" };
+      const oracle = { getSeatActivity: () => null, getSeatStateBySession: () => ({ activity: "unknown",
+        needsInput: { count: questionCounted ? 1 : 0, reason: questionCounted ? "permission_prompt" : null },
+        decidedBy: "lifecycle-hooks", seq: 2, lastSwap: null, usageLimit: held }) };
+      const menu = { state: "needs_input", reason: "selection_prompt", evidenceSource: "pane_heuristic", sampledAt: new Date().toISOString(), evidence: "❯ 1. Stop and wait for limit to reset" };
+      const [entry] = attachTerminalActivityAndWork([{ ...seat, agentActivity: menu } as never], { db, seatActivity: oracle as never, agentActivity: store, now: new Date() });
+      expect(entry!.agentActivity).toMatchObject(questionCounted ? { state: "needs_input", reason: "selection_prompt" } : { reason: "provider_auth_error" });
+      expect(entry!.needsAttention).toBe(true);
+    });
+
     it("keeps rate_limit the usage limit, and another runtime's claim on the seat unmapped", () => {
       reportLimit();
       expect(latest()).toMatchObject({ reason: "usage_limit" });
@@ -637,6 +692,67 @@ describe("Claude provider interruptions (#99)", () => {
       await structural.pollSeat(SESSION, null, "claude-code");
       expect(hookOrPaneActivity(latest(), structural.getStructuralActivity(SESSION), false, "claude-code"))
         .toMatchObject({ source: "pane", activity: { state: "idle" } });
+    });
+  });
+
+  // #5275: a finished Claude turn is evidence the seat's sign-in works (Claude sends StopFailure instead of Stop when a turn ends
+  // on an API error). The nodes route serves it as finishedTurnAt, so it holds once the Stop ages out and the row serves the pane.
+  describe("a finished turn stays sign-in evidence while the seat idles (#5275)", () => {
+    async function attached(runtime = "claude-code") {
+      const capturePaneContent = vi.fn(async () => "output\n❯ ");
+      const structuralActivity = new SeatStructuralActivityService({ capturePaneContent }, () => new Date(T0));
+      await structuralActivity.pollSeat(SESSION, null, "claude-code");
+      const [entry] = await attachAgentActivity([{ canonicalSessionName: SESSION, runtime, attachmentType: "tmux", logicalId: "dev.worker" }] as
+        Parameters<typeof attachAgentActivity>[0], { tmuxAdapter: { capturePaneContent } as never, activityStore: store, structuralActivity, now: new Date(T0) });
+      return entry!;
+    }
+    const turnAt = new Date(Date.parse(T0) - AGENT_ACTIVITY_FRESHNESS_MS - 60_000).toISOString();
+
+    it("serves the seat's last finished turn past the freshness window, while its activity reads the pane's idle", async () => {
+      report({ hook_event_name: "UserPromptSubmit" }, identity, new Date(Date.parse(turnAt) - 5_000).toISOString());
+      report({ hook_event_name: "Stop" }, identity, turnAt);
+      report({ hook_event_name: "Notification", notification_type: "idle_prompt" }, identity, new Date(Date.parse(turnAt) + 60_000).toISOString());
+      const entry = await attached();
+      expect(entry.agentActivity).not.toMatchObject({ rawEvent: "Stop" });
+      expect(entry.finishedTurnAt).toBe(turnAt);
+    });
+
+    it.each([
+      { name: "an authentication failure", error: "authentication_failed" },
+      { name: "a billing failure", error: "billing_error" },
+    ])("ends at a later turn that failed on $name", async ({ error }) => {
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:50:00.000Z");
+      report({ hook_event_name: "StopFailure", error }, identity, "2025-01-01T11:55:00.000Z");
+      expect((await attached()).finishedTurnAt).toBeNull();
+    });
+
+    it("comes back with a newer finished turn after a failed one", async () => {
+      report({ hook_event_name: "StopFailure", error: "authentication_failed" }, identity, "2025-01-01T11:50:00.000Z");
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:55:00.000Z");
+      expect((await attached()).finishedTurnAt).toBe("2025-01-01T11:55:00.000Z");
+    });
+
+    it("isn't ended by a usage limit or a generic error, which say nothing against the sign-in", async () => {
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:50:00.000Z");
+      report({ hook_event_name: "StopFailure", error: "rate_limit" }, identity, "2025-01-01T11:52:00.000Z");
+      report({ hook_event_name: "StopFailure", error: "server_error" }, identity, "2025-01-01T11:54:00.000Z");
+      expect((await attached()).finishedTurnAt).toBe("2025-01-01T11:50:00.000Z");
+    });
+
+    it("is null with no finished turn, and for a replaced or unknown occupant", async () => {
+      report({ hook_event_name: "SessionStart" }, identity, "2025-01-01T11:49:00.000Z");
+      report({ hook_event_name: "UserPromptSubmit" }, identity, "2025-01-01T11:50:00.000Z");
+      expect((await attached()).finishedTurnAt).toBeNull();
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:51:00.000Z");
+      liveGeneration = "generation-replacement";
+      expect((await attached()).finishedTurnAt).toBeNull();
+      liveGeneration = null;
+      expect((await attached()).finishedTurnAt).toBeNull();
+    });
+
+    it("isn't served for another runtime", async () => {
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:50:00.000Z");
+      expect((await attached("codex")).finishedTurnAt).toBeUndefined();
     });
   });
 });

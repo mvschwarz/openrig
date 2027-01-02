@@ -5,6 +5,7 @@
 // here (an older home Core); while the read is on the way, the kit's waiting mark says so. Grouped by machine, then mission, by
 // name (the one tree's order); each item opens its seat's own page on that machine, on its Work tab, where it's answered and continued.
 import { html, nothing } from "../../shell/tpl.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two seats with one short name read apart
 
 export const FWORDS = Object.freeze({
   title: "Your machines' work",
@@ -52,6 +53,8 @@ export function fleetWorkSection(d) {
   const kept = ms.filter((m) => m.state === "stale").map((m) => ({ name: m.name, at: m.readAt ? hm(m.readAt) : "" }));
   const shown = ms.filter((m) => m.state === "fresh" || m.state === "stale");
   const rows = shown.flatMap((m) => m.items.map((/** @type {any} */ it) => ({ m, it }))).sort(byAttention);
+  // The Seat column's names over the rows it shows; the same address on two machines is one name, told apart by the Machine column.
+  const seatName = namesOf(rows.map(({ it }) => it.to).filter((a) => typeof a === "string" && a));
   const notes = shown.flatMap((m) => [m.truncated ? `${m.name}: ${FWORDS.more}` : "", m.bookkeeping ? `${m.name}: ${FWORDS.bookkeeping(m.bookkeeping)}` : ""]).filter(Boolean);
   return html`<section class="wk-fleet" data-fleet-work-list>
     <h2 class="wk-h2">${FWORDS.title}</h2>
@@ -61,7 +64,7 @@ export function fleetWorkSection(d) {
       rows.map(({ m, it }) => html`<tr data-fleet-item=${it.id} data-fleet-machine=${m.id}>
         <td>${isSeat(it.to) ? html`<a class="or-row-link wk-title" href=${seatWorkHref(m.id, it.to, it.id)}>${it.title}</a>` : html`<span class="wk-title">${it.title}</span>`}</td>
         <td class="hide-p muted">${it.mission ? html`${it.mission}${it.slice ? html` · ${it.slice}` : nothing}` : FWORDS.noMission}</td>
-        <td class="wk-nw">${it.state ?? ""}</td><td class="hide-p wk-nw">${it.to ? String(it.to).split("@")[0] : ""}</td>
+        <td class="wk-nw">${it.state ?? ""}</td><td class="hide-p wk-nw">${it.to ? seatName(String(it.to)) : ""}</td>
         <td class="hide-p muted wk-nw">${m.name}${m.state === "stale" && m.readAt ? html` · ${FWORDS.asOf(hm(m.readAt))}` : nothing}</td></tr>`)}</tbody></table></div>` : nothing}
     ${notes.map((n) => html`<p class="muted" data-fleet-bookkeeping>${n}</p>`)}
   </section>`;

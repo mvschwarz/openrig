@@ -14,6 +14,7 @@ const API_KEY_READER = `const fs=require('node:fs'); let fd; const data=Buffer.a
   const n=fs.readSync(fd,data,0,data.length,null); const key=data.subarray(0,n).toString('utf8').trim();
   if(n>8192 || !/^[!-~]+$/.test(key)) process.exit(1); process.stdout.write(key);
 } catch { process.exitCode=1; } finally { data.fill(0); if(fd!==undefined)fs.closeSync(fd); }`;
+const TOKEN_READER = "process.stdout.write(require('node:fs').readFileSync(process.argv[1]))";
 
 /** A Claude seat's own subscription or API credential: an operator label and an absolute token-file path. A reference only: the
  *  launch script reads the file when Claude starts, so the value never passes through OpenRig. The label is the
@@ -204,7 +205,7 @@ export function claudeSeatTokenStep(ref: ClaudeSeatTokenRef, quote: (value: stri
     ? `{ printf '%s\\n' ${quote(JSON.stringify({ format: LAUNCH_RESULT_FORMAT, attempt: opts.record.attempt, claudeToken: outcome }))} >${quote(opts.record.file)}; } 2>/dev/null || :; `
     : "";
   return `{ case $- in *x*) __openrig_x=1; set +x;; *) __openrig_x=;; esac; `
-    + `__openrig_token=$(/bin/cat -- ${quote(ref.tokenFile)} 2>/dev/null); if [ -n "$__openrig_token" ]; `
+    + `__openrig_token=$(/usr/bin/env -i ${quote(execPath)} -e ${quote(TOKEN_READER)} ${quote(ref.tokenFile)} 2>/dev/null); if [ -n "$__openrig_token" ]; `
     + `then unset ${OUTRANKING_TOKEN_ENV.join(" ")}; CLAUDE_CODE_OAUTH_TOKEN=$__openrig_token; export CLAUDE_CODE_OAUTH_TOKEN; unset __openrig_token; ${record("applied")}${restore}`
     + `else ${opts.removeOnFailure || opts.required ? "unset CLAUDE_CODE_OAUTH_TOKEN; " : ""}printf '%s\\n' ${quote(notice)} >&2; unset __openrig_token; ${record(opts.required ? "aborted" : "fallback")}${restore}${opts.required ? "false;" : ""} fi; }`;
 

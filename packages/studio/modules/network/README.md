@@ -27,7 +27,8 @@ MCP directly, server-side. This module is separable: base Studio works without i
 The hub lists each member by its address, `pod-seat@rig@location`, and the module lists only members in that form (one rule with
 the Core-backed module and the host's send check). Each member also carries its `connection`, the join-issued id that stays the
 same when the address changes. The module treats it as an opaque token (the hub mints `con` followed by 26 base32 characters):
-- the member's `id` comes from its connection, so a renamed agent keeps its id (and its page's state); its `address` is what a page shows,
+- the member's `id` is the hub's own `agentId` when the hub gives one (22 letters and digits, stable across a rename, the id the hub's
+  other Studios key the same agent by), else it comes from its connection, so a renamed agent keeps its id (and its page's state); its `address` is what a page shows,
   byte-exact, and what the page's links carry (the page finds the agent at that address in this listing, and says it isn't available when
   none has it now);
 - a conversation and Sent match the other side by connection, so rows before and after a rename stay together, and a later holder
@@ -40,7 +41,8 @@ A row with no connection (recorded before connections were kept) is matched by i
 | Field | Source | When absent |
 |---|---|---|
 | network.name | `rig_team` → `rig.displayName` | null |
-| id | HMAC-SHA256(key, the member's connection), 22 chars base64url | its address instead. Never a seat, `cus_` id or handle |
+| id | the hub's `agentId` when it gives one (22 letters and digits), else HMAC-SHA256(key, the member's connection), 22 chars base64url | its address instead. Never a seat, `cus_` id or handle |
+| legacyId | the previous local opaque id, when `id` now uses the hub's id; recovers this browser's saved drafts and unresolved messages | left out when unchanged. Storage recovery only, never a send or route alias |
 | address | the member's address (`session`), byte-exact; never the flat `<slug>@n-<id>` | left out (not a member) |
 | name | the seat's roster `label` | the seat's own name (the slug) |
 | app | the roster entry's `participant.app`, as the service that gave it access recorded it (Core 0.7.19), passed through | null |

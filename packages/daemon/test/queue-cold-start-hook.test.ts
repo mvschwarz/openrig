@@ -9,6 +9,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 
 const SEED = `INSERT INTO rigs(id,name) VALUES ('r0','home');
   INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('n0','r0','dev.peer','pi');
@@ -44,6 +45,43 @@ describe("queue → cold-start notifier wiring (#2829 slice 1)", () => {
     f.db.prepare("UPDATE sessions SET status='exited' WHERE session_name='dev-peer@home'").run();
     await f.repo.maybeNudge("q-1", "dev-peer@home");
     expect(f.notified).toEqual(["dev-peer@home"]);
+    f.db.close();
+  });
+
+  // A crash the daemon never recorded: the row still reads running, bound to a pane that's gone, and the transport's own
+  // current verdict says the session is missing. That's the same evidence as a recorded stop, so the cold start is asked for
+  // without a `rig seat clean` first. A running seat with no such verdict isn't.
+  it("a crashed seat still recorded running, with the transport's session-missing verdict, requests the cold start", async () => {
+    const f = repo(() => {});
+    new SeatIdentityStore(f.db).upsert({
+      nodeId: "n0", sessionName: "dev-peer@home", verdict: "pane_missing", reason: "session_missing", evidenceSource: "tmux_session",
+      evidence: { registeredPane: "%0", observedPid: null, observedCommand: null, matchedLayer: null },
+      observedAt: new Date(Date.now() + 1000).toISOString(),
+    } as never);
+    await f.repo.maybeNudge("q-crash", "dev-peer@home");
+    expect(f.notified).toEqual(["dev-peer@home"]);
+    f.db.close();
+  });
+
+  // Another sender of wakes (a watchdog reminder) uses the same check, and asks the same cold start.
+  it("wakeReceiverFor answers stopped for that crashed seat and asks its cold start, as the queue's own wake does", async () => {
+    const f = repo(() => {});
+    new SeatIdentityStore(f.db).upsert({
+      nodeId: "n0", sessionName: "dev-peer@home", verdict: "pane_missing", reason: "session_missing", evidenceSource: "tmux_session",
+      evidence: { registeredPane: "%0", observedPid: null, observedCommand: null, matchedLayer: null },
+      observedAt: new Date(Date.now() + 1000).toISOString(),
+    } as never);
+    expect(f.repo.wakeReceiverFor("dev-peer@home")).toBe("stopped");
+    expect(f.notified).toEqual(["dev-peer@home"]);
+    expect(f.repo.wakeReceiverFor("dev.impl@no-such-rig")).toBe("unroutable");
+    f.db.close();
+  });
+
+  it("a running seat with no such verdict doesn't request a cold start", async () => {
+    const f = repo(() => {});
+    f.repo.attachTransport({ send: async () => ({ ok: true, sent: true }) } as never);
+    await f.repo.maybeNudge("q-live", "dev-peer@home");
+    expect(f.notified).toEqual([]);
     f.db.close();
   });
 

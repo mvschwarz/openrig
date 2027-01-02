@@ -4,7 +4,8 @@
 // same-session redraw.
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import needs, { answerTiming, holdsAnswer } from "../web/places/needs/index.mjs";
+import needs, { answerTiming, holdsAnswer, answerWords, ANSWER_WORDS, readDraft, decisionOf } from "../web/places/needs/index.mjs";
+import * as needsPage from "../web/places/needs/index.mjs";
 import { fakeEl } from './browser/tpl-string.mjs';   // Needs draws with lit-html; this keeps its HTML as text
 
 let saved;
@@ -210,6 +211,18 @@ test("an ask canceled after the page loaded: the card says so and keeps the pers
   }
 });
 
+test("part of an answer recorded, then another tab answered the rest and closed the ask: the card keeps the unsent part to copy", async () => {
+  const it = itemOf("ask-partly-closed", { ask: { intent: "decision", questions: [q1], answers: null } });
+  const closedElsewhere = { ...it, open: false, ask: { ...it.ask, answers: { q1: "no" } } };
+  for (const html of await answered("v-partly", [it], { ok: false, status: 409, outcome: "refused", partlySent: true,
+    why: "Part of your answer was recorded; Approve? has an answer already, so the rest wasn't sent. Your words are still here.", item: closedElsewhere }, [])) {
+    assert.match(html, /data-not-sent/, "kept as a receipt after the list drops the closed card");
+    assert.match(html, /Part of your answer was recorded/);
+    assert.match(html, /<blockquote class="nd-unsent">Yes\.<\/blockquote>/, "what wasn't sent, to copy");
+    assert.match(html, /data-copy="Yes\.">Copy your answer/);
+  }
+});
+
 // An answer whose reply was lost, then an automatic check that couldn't read its machine: the card leaves the list (the ask closed with
 // this answer there) and only Check is left. Check sends the same answer again, so it's found closed with this answer and shown Decided;
 // a plain re-read would only see the card gone.
@@ -296,9 +309,10 @@ test("an answer: Sending… on Decide, then Answered · just now in place, with 
   assert.equal(gone, 0, "the view isn't entered again");
 });
 
-// An answer takes its card out of Current at once: one line says what was decided and who it went to, and the next
-// card opens. Later does the same, with Undo; an answer has none (it has already gone to the agent).
-test("click through: an answer leaves Current at once, its line says what and to whom, and the next card opens", async () => {
+// An answer takes its card out of Current at once: one line says what was decided and who it went to. A click leaves that line where the
+// card was and opens nothing, so the page doesn't jump; the triage keys still move on. Later does the same, with Undo; an answer has none
+// (it has already gone to the agent).
+test("an answer by click leaves Current at once, its line where the card was says what and to whom, and no other card opens", async () => {
   const a = itemOf("qitem-ct-a", { ask: { intent: "decision", questions: [q1] } }), b = itemOf("qitem-ct-b", { ask: { intent: "decision", questions: [q1] } });
   const closed = { ...a, open: false, ask: { ...a.ask, recorded: { text: "Yes", by: { kind: "you" } } } };
   const went = [];
@@ -308,13 +322,10 @@ test("click through: an answer leaves Current at once, its line says what and to
   await needs.main(e, { layer: "current", stream: "all", open: a.id }, ctx, signal);
   await decideYes(e, a.id);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(went.length, 1, "one move: to the next card");
-  assert.match(went[0], /open=qitem-ct-b/);
-  const next = el();
-  await needs.main(next, { layer: "current", stream: "all", open: b.id }, ctx, signal);
-  assert.doesNotMatch(next.innerHTML, /data-open="qitem-ct-a"/, "the answered card isn't in the list");
-  assert.match(next.innerHTML, /data-answered-line[\s\S]*Plan qitem-ct-a[\s\S]*Yes\.[\s\S]*Sent to harbor-lead\.[\s\S]*In History ›/, "what was decided, and who it went to");
-  assert.match(next.innerHTML, /data-open="qitem-ct-b"[^>]*aria-expanded="true"/, "the next card is open");
+  assert.equal(went.length, 0, "no move: the page stays where it is");
+  assert.doesNotMatch(e.innerHTML, /data-open="qitem-ct-a"/, "the answered card isn't in the list");
+  assert.match(e.innerHTML, /<article class="ask-card nd-doneat" data-line-for="qitem-ct-a">[\s\S]*data-answered-line[\s\S]*Plan qitem-ct-a[\s\S]*Yes\.[\s\S]*Sent to harbor-lead\.[\s\S]*In History ›[\s\S]*data-open="qitem-ct-b"/, "what was decided, and who it went to, where the card was");
+  assert.doesNotMatch(e.innerHTML, /aria-expanded="true"/, "no card is open");
 });
 
 test("Later takes the card out with one line and Undo; Undo puts it back in Current", async () => {
@@ -346,9 +357,27 @@ test("Decline takes the card out with its own line: Declined, the title, and who
   assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dc-a<\/b>\. [^<]+ is told you won't answer it\./);
 });
 
-// The Decline line stays on screen from the click to its last words: while the asker is told, and while the page reads its list again
-// for the next card (it used to blank there, between the answer from the server and the newly read page).
-test("Decline's line never blanks: 'Telling the asker…' at once, then its last words through the next card's read", async () => {
+// A gone asker: Decline tells nobody, so its line never says the agent is being told, or was.
+test("Decline on a gone asker's card says it wasn't told, at once and after", async () => {
+  const a = { ...itemOf("qitem-dg-a"), senderGone: { note: "It left." } }, b = itemOf("qitem-dg-b");
+  let release; const held = new Promise((r) => { release = r; });
+  const ctx = { ...ctxOf("maya-dg", [a, b], null), go() {},
+    api: async (_u, o) => (o?.method === "POST" ? held : body("maya-dg", [a, b])) };
+  const e = el();
+  await needs.main(e, { layer: "current", stream: "all", open: "" }, ctx, signal);
+  const click = e.listeners.click({ target: { closest: () => ({ disabled: false, closest: () => ({}), dataset: { withdraw: a.id } }) } });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dg-a<\/b>\. [^<]+ isn(?:'|&#39;)t here now, so it wasn(?:'|&#39;)t told\./, "at once");
+  assert.doesNotMatch(e.innerHTML, /Telling the asker/);
+  release({ ok: true, id: a.id, record: { layer: "withdrawn" }, tell: { told: false, why: "It wasn't told. Tell it yourself in Talk." } });
+  await click; await new Promise((r) => setTimeout(r, 10));
+  assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dg-a<\/b>\. [^<]+ isn(?:'|&#39;)t here now, so it wasn(?:'|&#39;)t told\./, "and after");
+  assert.doesNotMatch(e.innerHTML, /is told you won|Tell it yourself in Talk/);
+});
+
+// The Decline line stays on screen from the click to its last words, while the asker is told (it used to blank between the answer from
+// the server and the next read).
+test("Decline's line never blanks: 'Telling the asker…' at once, then its last words where the card was", async () => {
   const a = itemOf("qitem-dk-a"), b = itemOf("qitem-dk-b");
   const defer = () => { let go; const p = new Promise((r) => { go = r; }); return { p, go }; };
   const post = defer(), went = [];
@@ -361,16 +390,10 @@ test("Decline's line never blanks: 'Telling the asker…' at once, then its last
   assert.match(e.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. Telling the asker…/, "at once, while the asker is told");
   post.go({ ok: true, id: a.id, record: { layer: "withdrawn" }, tell: { told: true } });
   await click; await new Promise((r) => setTimeout(r, 5));
-  assert.equal(went.length, 1); assert.match(went[0], /open=qitem-dk-b/, "the next card opens");
-  // The page enters itself again for the next card; its list is read again (slowly here). The line is there the whole time.
-  const read = defer(), next = el();
-  const entry = needs.main(next, { layer: "current", stream: "all", open: b.id }, { ...ctx, api: async (_u, o) => (o?.method === "POST" ? null : read.p) }, signal);
-  await new Promise((r) => setTimeout(r, 5));
-  assert.match(next.innerHTML, /or-wait-what">Reading what&#39;s waiting on you…/, "still reading");
-  assert.match(next.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. [^<]+ is told you won't answer it\./, "the line stays while the list is read");
-  read.go(body("maya-dk", [b])); await entry;
-  assert.match(next.innerHTML, /data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. [^<]+ is told you won't answer it\./, "and once it's read");
-  assert.match(next.innerHTML, /data-open="qitem-dk-b"[^>]*aria-expanded="true"/);
+  // By click: no other card opens and the page doesn't enter itself again, so the line stays where the card was, with its last words.
+  assert.equal(went.length, 0, "no move");
+  assert.match(e.innerHTML, /data-line-for="qitem-dk-a"><p class="nd-done" role="status" data-declined-line><span class="chip">Declined<\/span> <b>Plan qitem-dk-a<\/b>\. [^<]+ is told you won't answer it\./, "its last words, in its place");
+  assert.doesNotMatch(e.innerHTML, /aria-expanded="true"/, "no card is open");
 });
 
 // An update's Acknowledge and Hide say what they did in one plain line, as Later does (no Undo); the newest line shows.
@@ -427,4 +450,239 @@ test("a To-do gets a one-click Done, sent to the asker as the answer 'Done.'", a
   const o = el();
   await needs.main(o, { layer: "current", stream: "all", open: t2.id }, { ...ctxOf("maya-td2", [t2], null) }, signal);
   assert.match(o.innerHTML, /data-done="qitem-todo-open">Done</);
+});
+
+test("the receipt names each pick by its own question's option, when two questions share an option id", () => {
+  const qa = { id: "qa", question: "Ship it?", options: [{ id: "yes", label: "Ship it" }, { id: "no", label: "Not yet" }] };
+  const qb = { id: "qb", question: "Tell the beta list?", options: [{ id: "yes", label: "Tell them" }, { id: "no", label: "Keep quiet" }] };
+  const it = itemOf("ask-shared-ids", { ask: { intent: "decision", questions: [qa, qb], answers: {} } });
+  assert.equal(answerWords(it, { choices: { qb: "yes" } }), "Tell them.");
+  assert.equal(answerWords(it, { choices: { qa: "no", qb: "yes" } }), "Not yet, Tell them.");
+  assert.match(answerWords(it, { choices: { qb: "yes" }, text: "Only the beta list.", textFor: "qb" }), /^Tell them\. /);
+});
+
+// A pick with words on a card with more questions open: the reply is partial (the item stays open). What Core holds for the words'
+// question says whether the words landed (a current server keeps "Label: words"), and the box is cleared only for words that went.
+async function partialWithWords(viewKey, reply, { typedMeanwhile = null, thenAnswer = null, title = null, proposal = null, rename = null, reloadAs = null, leaves = false } = {}) {
+  const it = itemOf(viewKey, { ...(title ? { title } : {}), ask: { intent: "decision", questions: [q1, q2], answers: {}, ...(proposal ? { proposal } : {}) } });
+  const box = { value: "Only after the review.", focus() {} };
+  const e = fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; },
+    querySelector: (/** @type {string} */ s) => (s.startsWith("textarea[data-own=") ? box : null) });
+  const route = { layer: "current", stream: "all", open: it.id };
+  let land = (/** @type {any} */ _v) => {};
+  const posts = [];
+  // The box's text is a DOM property, so the test reads what the card keeps for it: its draft (what a redraw or a reload puts back).
+  const kept = new Map(), was = globalThis.localStorage;
+  globalThis.localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+  let listed = [it];
+  const ctx = { ...ctxOf(viewKey, [it], null), api: async (_u, o) => (o?.method === "POST" ? (posts.push(o.body), new Promise((r) => { land = r; }))
+    : { ...body(viewKey, listed), wordsWithPicks: true }) };
+  await needs.main(e, route, ctx, signal);
+  // The person renames what the decision saves as (the card's title field).
+  if (rename !== null) e.listeners.input({ target: { closest: (s) => (s === "input[data-dtitle]" ? { dataset: { dtitle: it.id }, value: rename } : null) } });
+  await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "yes" } }) } });
+  const sent = e.listeners.click({ target: { closest: () => ({ disabled: false, dataset: { decide: it.id, wq: "q1" } }) } });
+  for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r));
+  if (typedMeanwhile !== null) { box.value = typedMeanwhile; e.listeners.input({ target: { closest: (s) => (s === "textarea[data-own]" ? Object.assign(box, { dataset: { own: it.id } }) : null) } }); }
+  land(reply(it)); await sent;
+  // leaves: the next read no longer lists the card (answered or closed in another session).
+  if (leaves) listed = [];
+  await needs.main(e, route, ctx, signal);
+  const between = e.innerHTML;
+  let goneDismissed = "", goneKeptAfter = null;
+  if (leaves) {
+    // Dismiss, with the rendered button's own values, after the card has left the list: the words go from the page and from this browser.
+    const btn = /<button[^>]*data-kept-dismiss="([^"]*)" data-kept-text="([^"]*)"/.exec(between);
+    if (btn) await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { keptDismiss: btn[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"), keptText: btn[2].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&") } }) } });
+    await needs.main(e, route, ctx, signal); goneDismissed = e.innerHTML; goneKeptAfter = needsPage.readKept?.(it) ?? null;
+  }
+  // A reload: a new page (its own view state) over the same browser's storage, the item as Core holds it now.
+  let reloaded = "", dismissed = "", keptAfter = null;
+  if (reloadAs) { const r2 = el(), now = reply(it).item, c2 = { ...ctxOf(reloadAs, [now], null), api: async () => ({ ...body(reloadAs, [now]), wordsWithPicks: true }) };
+    await needs.main(r2, { ...route }, c2, signal); reloaded = r2.innerHTML;
+    // Dismiss: the person is done with them; they go from the card and from this browser. The click carries the rendered button's own
+    // attribute values (decoded as the browser's dataset would), never values the test makes up.
+    const btn = /<button[^>]*data-kept-dismiss="([^"]*)" data-kept-text="([^"]*)"/.exec(reloaded);
+    assert.ok(btn, "the reloaded card has its Dismiss button");
+    const raw = (/** @type {string} */ v) => v.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    await r2.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { keptDismiss: raw(btn[1]), keptText: raw(btn[2]) } }) } });
+    await needs.main(r2, { ...route }, c2, signal); dismissed = r2.innerHTML; keptAfter = typeof needsPage.readKept === "function" ? needsPage.readKept(it) : null; }
+  // Then the next question's answer, which may close the ask (thenAnswer: Core's reply to it).
+  if (thenAnswer) {
+    // The box shows what the card kept for it (the draft), as a redraw puts it back.
+    box.value = readDraft(it)?.text ?? "";
+    await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q2", o: "now" } }) } });
+    const next = e.listeners.click({ target: { closest: () => ({ disabled: false, dataset: { decide: it.id } }) } });
+    for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r));
+    const res = thenAnswer(it); if (res.item?.open === false) listed = [];
+    land(res); await next;
+    await needs.main(e, route, ctx, signal);
+  }
+  const draft = readDraft(it);
+  if (was === undefined) delete globalThis.localStorage; else globalThis.localStorage = was;
+  return { html: e.innerHTML, between, reloaded, dismissed, keptAfter, goneDismissed, goneKeptAfter, posts, it, box: draft?.text ?? "" };
+}
+const WORDS2 = "Only after the review.";
+
+test("a pick with words that an older server took alone, the ask still open: the words leave the box for the card, which says they didn't go, with Copy", async () => {
+  const r = await partialWithWords("ask-partial-dropped", (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } }));
+  assert.equal(r.posts[0].textFor, "q1");
+  assert.ok(r.html.includes(ANSWER_WORDS.wordsDropped), "said plainly");
+  assert.match(r.html, /data-copy="Only after the review\.">/, "with Copy");
+  assert.match(r.html, /<blockquote class="nd-unsent">Only after the review\.<\/blockquote>/, "kept on the card");
+  assert.equal(r.box, "", "out of the box, so the next Decide can't send them as another question's answer");
+});
+
+test("a partial reply that can't show the words' question (an older snapshot): the words are kept to copy, with no claim they were dropped", async () => {
+  const r = await partialWithWords("ask-partial-unknown", (it) => ({ ok: true, outcome: "recorded", item: { ...it } }));
+  assert.ok(!r.html.includes(ANSWER_WORDS.wordsDropped), "unknown isn't dropped");
+  assert.ok(r.html.includes(ANSWER_WORDS.wordsUnknown), "it says it can't tell");
+  assert.match(r.html, /data-copy="Only after the review\.">/, "the words, to copy");
+  assert.equal(r.box, "");
+});
+
+test("words that landed leave the box; words changed while the answer was on its way are kept apart, with Copy, not left in the box", async () => {
+  const landed = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: { kind: "typed-reply", text: `Yes: ${WORDS2}` } } } } });
+  const went = await partialWithWords("ask-partial-landed", landed);
+  assert.equal(went.box, "", "sent words leave the box");
+  assert.ok(!went.html.includes(ANSWER_WORDS.wordsDropped));
+  const newer = await partialWithWords("ask-partial-newer", landed, { typedMeanwhile: "And tell the team on Monday." });
+  assert.equal(newer.box, "", "words changed on their way were for the question that's answered now: not left in the box for another one");
+  assert.match(newer.html, /data-copy="And tell the team on Monday\.">/, "kept on the card, with Copy");
+});
+
+// Words edited while their answer was on its way were meant for that answer's question. When it lands, the next question's Decide never
+// sends them as its own answer, whatever the Saves as line shows: a renamed decision, a proposed title with a colon in it ("02:00"), or a
+// title long enough to be clipped can all leave the words out of that line.
+for (const [name, opts] of [
+  ["a renamed decision", { rename: "Backup window" }],
+  ["a proposed title with a colon and no space", { proposal: { title: "Nightly backup at 02:00" } }],
+  ["a long title that's clipped", { title: `Choose when the nightly backup runs ${"and which disks it covers ".repeat(6)}` }],
+]) test(`edited words stay with their question, never sent as the next question's answer: ${name}`, async () => {
+  const landed = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: { kind: "typed-reply", text: `Yes: ${WORDS2}` } } } } });
+  const r = await partialWithWords(`ask-edited-${name.length}`, landed, { ...opts, typedMeanwhile: "Only after the review, and tell ops.",
+    thenAnswer: (it) => ({ ok: true, outcome: "recorded", item: { ...it, open: false, ask: { ...it.ask, answers: { q1: { kind: "typed-reply", text: `Yes: ${WORDS2}` }, q2: "now" } } } }) });
+  assert.ok(!("text" in r.posts[1]) && !("textFor" in r.posts[1]), `the next question's answer carries none of them: ${JSON.stringify(r.posts[1])}`);
+  assert.equal(r.posts.length, 2);
+  assert.match(r.between, /data-copy="Only after the review, and tell ops\.">/, "before the next Decide, the card shows them apart, with Copy");
+  assert.match(r.html, /data-copy="Only after the review, and tell ops\.">/, "still there to copy after it");
+});
+
+test("words an older server didn't keep are still on the card, with Copy, after a reload", async () => {
+  const dropped = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
+  const r = await partialWithWords("ask-partial-reload", dropped, { reloadAs: "ask-partial-reload-2" });
+  assert.ok(r.reloaded.includes(ANSWER_WORDS.wordsDropped), "said after the reload");
+  assert.match(r.reloaded, /data-copy="Only after the review\.">/, "with Copy");
+  assert.equal(r.box, "", "and never back in the box");
+  assert.ok(!r.dismissed.includes(ANSWER_WORDS.wordsDropped) && !/data-copy="Only after the review\.">/.test(r.dismissed), "Dismiss takes them off the card");
+  assert.deepEqual(r.keptAfter, [], "and out of this browser");
+});
+
+test("words typed while an answer that closes the ask is on its way go on its receipt, with Copy, never lost with the draft", async () => {
+  const closes = (it) => ({ ok: true, outcome: "recorded", item: { ...it, open: false, ask: { ...it.ask, answers: { q1: { kind: "typed-reply", text: `Yes: ${WORDS2}` }, q2: "now" } } } });
+  const r = await partialWithWords("ask-closing-typed", closes, { typedMeanwhile: "Also tell ops before the release." });
+  assert.equal(r.posts.length, 1);
+  assert.match(r.html, /data-answered-line/, "answered");
+  assert.ok(r.html.includes(ANSWER_WORDS.wordsEdited), "the receipt says they changed on the way and weren't sent");
+  assert.match(r.html, /<blockquote class="nd-unsent">Also tell ops before the release\.<\/blockquote>/, "the words, on the receipt");
+  assert.match(r.html, /data-copy="Also tell ops before the release\.">/, "with Copy");
+  assert.equal(r.box, "", "the draft is retired with the answer");
+  // Words that went with the answer aren't repeated as unsent.
+  const same = await partialWithWords("ask-closing-same", closes);
+  assert.ok(!same.html.includes(ANSWER_WORDS.wordsEdited), "nothing typed meanwhile: no note");
+});
+
+test("words that didn't go stay shown, with Copy and Dismiss, when a later read no longer lists their card (answered in another session)", async () => {
+  const dropped = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
+  const r = await partialWithWords("ask-partial-gone", dropped, { leaves: true });
+  assert.ok(!/data-own=/.test(r.between), "the card itself has left the list");
+  assert.match(r.between, /data-kept-gone="ask-partial-gone"/, "its words are drawn on their own");
+  assert.match(r.between, /<b>Plan ask-partial-gone<\/b>/, "under the card's title");
+  assert.ok(r.between.includes(ANSWER_WORDS.wordsDropped), "saying they didn't go");
+  assert.match(r.between, /data-copy="Only after the review\.">/, "with Copy");
+  assert.match(r.between, /data-kept-dismiss="ask-partial-gone"/, "and Dismiss");
+  assert.ok(!/data-kept-gone=/.test(r.goneDismissed) && !/data-copy="Only after the review\.">/.test(r.goneDismissed), "Dismiss takes them off the page");
+  assert.deepEqual(r.goneKeptAfter, [], "and out of this browser");
+});
+
+const droppedQ1 = (it) => ({ ok: true, outcome: "recorded", item: { ...it, ask: { ...it.ask, answers: { q1: "yes" } } } });
+test("words that didn't go stay on the card, with Copy, after the next answer replaces its status", async () => {
+  const open = await partialWithWords("ask-partial-then", droppedQ1, { thenAnswer: () => ({ ok: false, outcome: "refused", why: "OpenRig didn't take that answer." }) });
+  assert.equal(open.posts.length, 2);
+  assert.ok(!("text" in open.posts[1]) && !("textFor" in open.posts[1]), "the next answer carries no words: the card kept them");
+  assert.ok(open.html.includes(ANSWER_WORDS.wordsDropped), "still said on the open card");
+  assert.match(open.html, /data-copy="Only after the review\.">/, "still with Copy");
+});
+
+test("words that didn't go move to the receipt, with Copy, when a later answer closes the ask", async () => {
+  const closed = await partialWithWords("ask-partial-closed", droppedQ1, { thenAnswer: (it) => ({ ok: true, outcome: "recorded", item: { ...it, open: false, ask: { ...it.ask, answers: { q1: "yes", q2: "now" } } } }) });
+  assert.equal(closed.posts.length, 2);
+  assert.ok(!("text" in closed.posts[1]) && !("textFor" in closed.posts[1]), "the closing answer carries no words: only the card kept them");
+  assert.match(closed.html, /data-answered-line/);
+  assert.ok(closed.html.includes(ANSWER_WORDS.wordsDropped), "on the receipt");
+  assert.match(closed.html, /data-copy="Only after the review\.">/, "with Copy");
+});
+
+test("the Saves as line shows words with a pick at their question, as the Decision saves them; with more open questions, the picks until Decide asks", () => {
+  const one = itemOf("ask-saves-words", { ask: { intent: "decision", questions: [q1], answers: {}, proposal: { title: "Release", topicOnly: true } } });
+  const notes = new Map([["own:ask-saves-words", "Only weekdays"]]);
+  assert.equal(decisionOf(one, notes, { q1: "yes" }).decision, "Yes: Only weekdays");
+  const two = itemOf("ask-saves-two", { ask: { intent: "decision", questions: [q1, q2], answers: {} } });
+  assert.equal(decisionOf(two, new Map([["own:ask-saves-two", "Only weekdays"]]), { q1: "yes" }).decision, "Yes");
+});
+
+// Two answers to one card in flight: an older one's reply that comes back last decides nothing unless it landed.
+async function lateAfterNewer(viewKey, late, newer) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const it = itemOf(viewKey, { ask: { intent: "decision", questions: [q1] } });
+  const e = el(), route = { layer: "current", stream: "all", open: it.id };
+  let n = 0;
+  const replies = [async () => ({ ok: false, status: 0, why: "This machine isn't answering." }), async () => { await sleep(150); return late(it); }, async () => newer(it)];
+  const ctx = { ...ctxOf(viewKey, [it], null), api: async (_u, o) => (o?.method === "POST" ? replies[Math.min(n++, replies.length - 1)]() : body(viewKey, [it])) };
+  await needs.main(e, route, ctx, signal);
+  await decideYes(e, it.id);   // Yes: not confirmed, so its own check goes out
+  await sleep(50);             // the check is still on its way when No is decided
+  await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "no" } }) } });
+  await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { decide: it.id } }) } });
+  await sleep(200);
+  await needs.main(e, route, ctx, signal);
+  return { html: e.innerHTML, posts: n };
+}
+const closedWith = (it, o, text) => ({ ...it, open: false, ask: { ...it.ask, answers: { q1: o }, recorded: { text, by: { kind: "you" }, provenance: null } } });
+
+test("an older answer's check that comes back unconfirmed after a newer answer was recorded leaves the newer answer's receipt", async () => {
+  const was = answerTiming.recheckMs; answerTiming.recheckMs = 20;
+  try {
+    const r = await lateAfterNewer("v-late-unknown", () => ({ ok: false, status: 0, why: "This machine isn't answering." }), (it) => ({ ok: true, outcome: "recorded", item: closedWith(it, "no", "No") }));
+    assert.equal(r.posts, 3);
+    assert.doesNotMatch(r.html, /Not confirmed/, "No was recorded; Yes's late check changes nothing");
+    assert.match(r.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), /No\. Answered as you/, "No's receipt stays, and the card stays answered");
+  } finally { answerTiming.recheckMs = was; }
+});
+
+test("an older answer's check that finds it landed still says so when a newer answer came back as not sent", async () => {
+  const was = answerTiming.recheckMs; answerTiming.recheckMs = 20;
+  try {
+    const r = await lateAfterNewer("v-late-landed", (it) => ({ ok: false, status: 409, outcome: "changed", why: "This is done now.", item: closedWith(it, "yes", "Yes") }),
+      (it) => ({ ok: false, status: 409, outcome: "changed", why: "This is closed now, so your answer wasn't sent.", item: closedWith(it, "yes", "Yes") }));
+    assert.equal(r.posts, 3);
+    assert.doesNotMatch(r.html, /wasn(?:&#39;|')t sent/, "Yes landed: never 'your answer wasn't sent'");
+    assert.match(r.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), /Yes\. Answered as you/, "Yes's own receipt");
+  } finally { answerTiming.recheckMs = was; }
+});
+
+test("'Still checking' comes back 30 minutes after the team check finished, however often the page is drawn in between", async () => {
+  const now0 = Date.now, T = Date.parse("2026-12-29T03:00:00Z");
+  try {
+    const it = itemOf("ask-check-window", { ask: { intent: "decision", questions: [q1] } });
+    const read = (over) => ({ ...ctxOf("v-check-window", [it], null), api: async () => ({ ...body("v-check-window", [it]), ...over }) });
+    const e = el(), route = { layer: "current", stream: "all", open: it.id };
+    Date.now = () => T;
+    await needs.main(e, route, read({}), signal);   // the team check is done
+    Date.now = () => T + 20 * 60_000;                 // a draw with no new read (a choice picked on the open card)
+    await e.listeners.click({ target: { closest: () => ({ disabled: false, textContent: "", setAttribute() {}, dataset: { opt: it.id, q: "q1", o: "yes" } }) } });
+    Date.now = () => T + 45 * 60_000;                 // the server checks again, and it's been 45 minutes since the check finished
+    await needs.main(e, route, read({ conditionsRefreshing: true }), signal);
+    assert.match(e.innerHTML, /Still checking whether any of your agents is stuck/);
+  } finally { Date.now = now0; }
 });

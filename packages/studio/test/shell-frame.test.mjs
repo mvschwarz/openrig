@@ -2,7 +2,7 @@
 // links, and the account menu, as the HTML app.mjs puts in <openrig-shell>'s slots.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { WORDS, agoWords, placesHtml, accountHtml, siteLinks, toolsHtml, helpHtml, peopleHtml, chooserOf } from "../web/shell/frame.mjs";
+import { WORDS, agoWords, placesHtml, accountHtml, siteLinks, toolsHtml, helpHtml, peopleHtml, chooserOf, deskCurrent, chooserHref } from "../web/shell/frame.mjs";
 import { readFileSync } from "node:fs";
 
 const T = Date.UTC(2026, 11, 3, 20, 0);
@@ -39,14 +39,34 @@ test("the chooser's list: this computer's enrollments with their state; a connec
   assert.match(desk, /<a slot="places" aria-disabled="true" data-place="network"><span class="or-dot hollow" aria-hidden="true"><\/span><span>A network on test\.openrig\.ai<\/span><small>Not connected<\/small><\/a>/);
   assert.ok(desk.indexOf("Rosa lab") < desk.indexOf("A network on"), "in the host's order: connected first");
   assert.equal(placesHtml({ desk: [] }), "", "no enrollments, no openrig.ai address: nothing");
-  assert.equal(placesHtml({ desk: [], networksHref: "https://app.invented.example/networks" }), '<a slot="places" href="https://app.invented.example/networks" data-all-networks>All networks →</a>');
+  assert.equal(placesHtml({ desk: [], networksHref: "https://app.invented.example/networks" }), '<a slot="places" href="https://app.invented.example/networks" data-all-networks>My networks →</a>');
   assert.match(placesHtml({ desk: [A], networksHref: "https://app.invented.example/networks" }), /<hr slot="places"><a slot="places" href="https:\/\/app\.invented\.example\/networks" data-all-networks>/);
-  assert.doesNotMatch(placesHtml({ desk: [A] }), /data-all-networks|<hr/, "no href: no All networks link");
+  assert.doesNotMatch(placesHtml({ desk: [A] }), /data-all-networks|<hr/, "no href: no My networks link");
   const at = new Date(2026, 11, 4, 16, 20), now = new Date(2026, 11, 4, 18, 0);
   assert.match(placesHtml({ desk: [A], stale: true, asOf: at.toISOString(), now }), /data-switcher-foot>Couldn(&#39;|')t reach openrig\.ai\. Showing your networks as of 4:20 PM\.<\/p>/);
   assert.match(placesHtml({ desk: [C], stale: true, asOf: null, now }), /data-switcher-foot>Couldn(&#39;|')t reach openrig\.ai\.<\/p>/, "never answered: no time to give");
   assert.doesNotMatch(placesHtml({ desk: [A], stale: false }), /data-switcher-foot/, "a fresh answer: no footer");
   assert.doesNotMatch(placesHtml({ desk: [A], stale: true, asOf: at.toISOString(), now }), /or-dot working/, "as last known: no green");
+});
+
+test("a network the host gives an address for is a link to it, and the host's current one is the current one", () => {
+  const P = { id: "p", name: "Harbor", site: "app.invented.example", connected: true, href: "/home?n=p" };
+  const Q = { id: "q", name: "Linden", site: "app.invented.example", connected: true, href: "/home?n=q", current: true };
+  const list = placesHtml({ desk: [P, Q], chosen: "p" });
+  assert.match(list, /<a slot="places" href="\/home\?n=p" data-place="network" data-network-link="p">/);
+  assert.match(list, /<a slot="places" href="\/home\?n=q" aria-current="page" data-place="network" data-network-link="q">/, "current: true wins over this browser's choice");
+  assert.doesNotMatch(list, /data-choose-network/, "a link, not a choice kept in place");
+  assert.equal(deskCurrent([P, Q], "p"), Q);
+  // Only a path on this origin or an https address; anything else is the choice kept in place, as before.
+  for (const bad of ["javascript:alert(1)", "//elsewhere.example/x", "/\\elsewhere", "http://elsewhere.example/", 7]) assert.equal(chooserHref(bad), "", String(bad));
+  // A browser drops tabs and line breaks from a URL, so a path carrying one could leave this origin ("/\t/elsewhere" reads as "//elsewhere").
+  for (const bad of ["/\u0009/elsewhere.example", "/\u000a/elsewhere.example", "/\u000d/elsewhere.example", "/home\u0000", "https://\u0009elsewhere.example/", "https://"])
+    assert.equal(chooserHref(bad), "", JSON.stringify(bad));
+  // The page's own in-place route never takes a network link: the browser opens that network's page.
+  const appSrc = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  assert.match(appSrc, /t\.tagName === "A" && !e\.defaultPrevented && t\.dataset\.networkLink === undefined\)/);
+  assert.equal(chooserHref("https://app.invented.example/home?n=p"), "https://app.invented.example/home?n=p");
+  assert.match(placesHtml({ desk: [{ ...P, href: "javascript:alert(1)" }] }), /href="#" aria-current="page" data-place="network" data-choose-network="p"/);
 });
 
 test("openrig.ai's links: from the Studio's account link, else its enrollments and Core's binding; Help is openrig.dev's docs before either", () => {
@@ -65,11 +85,11 @@ test("openrig.ai's links: from the Studio's account link, else its enrollments a
   assert.equal(siteLinks({}, { networks: [{ id: "e1", site: "not a host", connected: true }] }).site, "", "a site that isn't a host name is never linked");
 });
 
-test("the account menu: who, Account, Plan & billing, All networks; Viewing as; Your mode. Same tab, kit avatar", () => {
+test("the account menu: who, Account, Plan & billing, My networks; Viewing as; Your mode. Same tab, kit avatar", () => {
   const links = siteLinks({ account: { href: "https://app.invented.example/account?n=net1" } });
   const viewing = peopleHtml({ people: [{ id: "p1", name: "Maya" }, { id: "p2", name: "Sam" }], state: "ok", cur: "p1", source: "default" });
   const h = accountHtml({ email: "maya@example.com", links, choosable: true, viewing, mode: true });
-  const order = ["data-menu-email", ">Account<", ">Plan &amp; billing<", ">All networks<", ">Viewing as<", 'data-person="p1"', ">Your mode<", ">At my desk<"].map((k) => h.indexOf(k));
+  const order = ["data-menu-email", ">Account<", ">Plan &amp; billing<", ">My networks<", ">Viewing as<", 'data-person="p1"', ">Your mode<", ">At my desk<"].map((k) => h.indexOf(k));
   assert.ok(order.every((i, n) => i > 0 && (n === 0 || i > order[n - 1])), `in order: ${order}`);
   assert.match(h, /^<span slot="header-actions" class="ors-actions"><or-menu label="Your account"><details class="or-menu st-acct" data-account-menu><summary class="or-avatar" id="youbtn" aria-label="Your account" title="Signed in as maya@example\.com">M<\/summary>/);
   assert.doesNotMatch(h, /target=/, "openrig.ai's pages open in this same tab");
@@ -79,7 +99,7 @@ test("the account menu: who, Account, Plan & billing, All networks; Viewing as; 
   assert.equal(helpHtml(links.help), '<a slot="help" class="ors-help" href="https://app.invented.example/account?view=help&amp;n=net1">Help</a>', "Help is its own slot");
   assert.doesNotMatch(accountHtml({ email: "maya@example.com", links, choosable: false }), /Viewing as|Your mode/, "one person, no mode: neither row");
   const local = accountHtml({ name: "Maya", links: siteLinks({}) });
-  assert.match(local, /class="or-avatar" id="youbtn" aria-label="Your account">M</); assert.doesNotMatch(local, /Account<|All networks|Plan/, "no account link: no openrig.ai links");
+  assert.match(local, /class="or-avatar" id="youbtn" aria-label="Your account">M</); assert.doesNotMatch(local, /Account<|My networks|Plan/, "no account link: no openrig.ai links");
   assert.equal(helpHtml(""), "");
   assert.match(peopleHtml({ state: "loading" }), /Finding the people/); assert.match(peopleHtml({ state: "failed" }), /data-people-retry/);
 });
@@ -97,9 +117,12 @@ test("agoWords: '<2 hours ago>'", () => {
 
 test("the shell reads no per-viewer network list and keeps no copy of one: the chooser draws from the host's info alone", () => {
   const app = readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8"), frame = readFileSync(new URL("../web/shell/frame.mjs", import.meta.url), "utf8");
-  for (const gone of ["/.openrig/signin", "studio-switcher", "readSwitcher", "behindDoor", "openrig_retry", "studio:switcher:"]) {
+  for (const gone of ["/.openrig/signin", "studio-switcher", "readSwitcher", "openrig_retry", "studio:switcher:"]) {
     assert.ok(!app.includes(gone) && !frame.includes(gone), gone);
   }
+  // Whether a door stands in front (People invites in place there) is the host's info too, its Sign out, never a list the shell reads.
+  assert.match(app, /get behindDoor\(\) \{ return !!S\.info\.signOut; \}/);
+  assert.equal((app.match(/behindDoor/g) ?? []).length, 1, "only that getter");
   assert.match(app, /chooserOf\(\{ hasNetwork: S\.info\.network === true \|\| S\.info\.networkUnknown === true, read: true,/);
   assert.equal(WORDS.places, "Your networks");
 });

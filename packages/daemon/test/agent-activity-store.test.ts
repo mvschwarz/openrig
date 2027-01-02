@@ -4,6 +4,7 @@ import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { codexHookRanAt } from "../src/domain/codex-tool-hook-status.js";
 import { AgentActivityStore, hookEventState, hookMeansNeedsInput, latestHookMovedOn, latestHookPermissionPending, latestHookWaitsOnPerson } from "../src/domain/agent-activity-store.js";
 
 const NOW = new Date("2026-04-24T12:00:00.000Z");
@@ -62,6 +63,19 @@ describe("AgentActivityStore", () => {
     store.recordHookEvent({ runtime: "codex", sessionName, hookEvent: "PermissionRequest" });
     const latest = store.getLatestForNode({ sessionName, now: NOW })!;
     expect(latestHookPermissionPending({ ...latest, state: "unknown", reason, stale: true }, "codex")).toBe(false);
+  });
+
+  it("finds the last hook that ran behind a permission prompt recorded after it", () => {
+    const { node, sessionName } = seedSession("codex");
+    const store = new AgentActivityStore({ db, eventBus, now: () => NOW });
+    const at = (seconds: number) => new Date(NOW.getTime() + seconds * 1000).toISOString();
+    const ranAt = (session = sessionName) => codexHookRanAt(store.latestRecorded({ nodeId: node.id, sessionName: session }, (record) => codexHookRanAt(record) !== undefined));
+    expect(ranAt()).toBeUndefined();
+    for (const [seconds, hookEvent] of [[-30, "UserPromptSubmit"], [-20, "PermissionRequest"], [-10, "PermissionPromptConfirmed"], [-5, "PermissionPromptCleared"]] as const) {
+      store.recordHookEvent({ runtime: "codex", sessionName, hookEvent, occurredAt: at(seconds) });
+    }
+    expect(ranAt()).toBe(Date.parse(at(-20)));
+    expect(ranAt("other@test-rig")).toBeUndefined();
   });
 
   it("normalizes Claude prompt/tool hooks to running", () => {

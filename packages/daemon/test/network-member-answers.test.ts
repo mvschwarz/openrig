@@ -220,16 +220,25 @@ describe("a network member's agent answers a person's question as itself", () =>
     expect(repo.answersAsk(pairing, "pat@external")).toBe(true);
   });
 
-  it("an answer it recorded stays in the ask's answers after its binding is disconnected or revoked, while a new answer is refused", async () => {
+  it.each([false, true])("an answer stays recorded after its binding ends (released name: %s), while a new answer is refused", async released => {
     register("sam");
     for (const ended of ["disconnected", "revoked"] as const) {
       bind("active");
       const sams = await ask("sam@external");
       expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: AGENT, decision: "Ship it" })).status).toBe(200);
       bind(ended);
+      if (released) {
+        // The rename writer has moved every session row; the already-recorded answer keeps its source spelling.
+        db.prepare("UPDATE sessions SET session_name = 'helper-renamed@team' WHERE node_id = ?").run(agentNode);
+        db.prepare("INSERT OR REPLACE INTO seat_address_releases VALUES (?, ?, 'fixture-rename')").run(agentNode, AGENT);
+      }
       expect(repo.answersForAsk(sams.qitemId)).toEqual([expect.objectContaining({ by: AGENT })]);
       const next = await ask("sam@external");
       expect((await act({ verb: "answer", qitemId: next.qitemId, actorSession: AGENT, decision: "Ship it" })).status).toBe(400);
+      if (released) {
+        db.prepare("UPDATE sessions SET session_name = ? WHERE node_id = ?").run(AGENT, agentNode);
+        db.prepare("DELETE FROM seat_address_releases WHERE node_id = ?").run(agentNode);
+      }
     }
   });
 

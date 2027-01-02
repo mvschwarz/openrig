@@ -47,10 +47,13 @@ import { parseSessionName } from "../session-name.js";
 import { describeCheckIn, type MemberCheckIn } from "../connection-contract.js";
 import type { RosterWake } from "../rosters.js";
 import { resolveRegisteredHumanAddress, type HumanFragment } from "./human-registry.js";
+import type { PersonDiscovery } from "../../lib/pane-envelope.js";
 
 export type DestinationClass =
   | { class: "pane-bound" }
-  | { class: "gateway-routable"; resolvedHuman: string | null; via: "external-address" | "registry-alias" }
+  | { class: "gateway-routable"; resolvedHuman: string | null; via: "external-address" | "registry-alias";
+      /** The registered person's primary binding, which carries their delivery: Slack, or a relay to its bridge. */
+      primary?: { kind: string; connectorRef: string } }
   | { class: "hosted"; wake: RosterWake }
   | { class: "unroutable"; teaching: string; stopped?: true };
 
@@ -74,6 +77,28 @@ export interface ClassifyDeps {
   stoppedSeat?: (destination: string) => { reason: string | null; wakeOutcome: string | null } | null;
   /** Whether this address handed work over here naming itself as the return route (issued-conversation-address.ts). */
   isSelfRoutedConversation?: (destination: string) => boolean;
+  /** For the general unroutable teaching only: the default person's address, or "none-registered" when nobody is.
+   *  Undefined when unknown. It names who the registry offers; it never reroutes the work or registers anyone. */
+  personDiscovery?: () => PersonDiscovery | undefined;
+}
+
+/** The general unroutable teaching. A person-looking address may name nobody registered, so it first points to the
+ *  registry, names the default person only when there is one (a way to find the recipient, not proof the address means
+ *  them), and never suggests making up a person for this address. */
+export function unroutableTeaching(destination: string, discovery?: PersonDiscovery): string {
+  const checked = `unroutable: '${destination}' has no terminal transport on this daemon and names no registered human — ` +
+    `no transport can hold this address (checked: tmux bindings + the human registry). `;
+  if (discovery === "none-registered") {
+    return checked + "If it's meant for a person, `rig gateway human list --json` shows nobody registered here yet. Registering one is " +
+      "the operator's setup step (`rig gateway human add <id> --display-name \"<name>\" --delivery-class <A|B|C|D> --default`; " +
+      "Studio does it for the person who installs it), not a new name to make up for this address. Otherwise fix the address.";
+  }
+  if (discovery) {
+    return checked + "If it's meant for a person, `rig gateway human list --json` lists who's registered, with their addresses; the default person is " +
+      `${discovery.defaultAddress}, which finds a recipient but doesn't prove '${destination}' means them. Otherwise fix the address.`;
+  }
+  return checked + "If it's meant for a person, `rig gateway human list --json` lists who's registered, with their addresses; use the one you mean. " +
+    "Otherwise fix the address.";
 }
 
 /** Whether a recorded wake result says no transport could take the wake: an address nothing holds (`unroutable:`), or a
@@ -102,17 +127,22 @@ export function selfRoutedConversationTeaching(destination: string): string {
 }
 
 export function classifyDestination(destination: string, deps: ClassifyDeps): DestinationClass {
+  // The resolved person's primary binding, from the same registry read (it names what carries the delivery).
+  const primaryOf = (address: string | null) => {
+    const binding = address ? deps.entities?.find((e) => e.address === address)?.connectorBindings.find((b) => b.role === "primary") : undefined;
+    return binding ? { primary: { kind: binding.kind, connectorRef: binding.connectorRef } } : {};
+  };
   const parsed = parseSessionName(destination);
   if (parsed.kind === "external") {
     const resolved = deps.entities ? resolveRegisteredHumanAddress(destination, deps.entities) : null;
-    return { class: "gateway-routable", resolvedHuman: resolved, via: "external-address" };
+    return { class: "gateway-routable", resolvedHuman: resolved, via: "external-address", ...primaryOf(resolved) };
   }
   if (deps.hasTerminalTransport(destination)) {
     return { class: "pane-bound" };
   }
   const aliasResolved = deps.entities ? resolveRegisteredHumanAddress(destination, deps.entities) : null;
   if (aliasResolved) {
-    return { class: "gateway-routable", resolvedHuman: aliasResolved, via: "registry-alias" };
+    return { class: "gateway-routable", resolvedHuman: aliasResolved, via: "registry-alias", ...primaryOf(aliasResolved) };
   }
   const wake = deps.hostedWake?.(destination) ?? null;
   if (wake) return { class: "hosted", wake };
@@ -156,11 +186,5 @@ export function classifyDestination(destination: string, deps: ClassifyDeps): De
     // The seat that sent the work reads this: the address is right, so it's never told to fix it or register a person.
     return { class: "unroutable", teaching: selfRoutedConversationTeaching(destination) };
   }
-  return {
-    class: "unroutable",
-    teaching:
-      `unroutable: '${destination}' has no terminal transport on this daemon and names no registered human — ` +
-      `no transport can hold this address (checked: tmux bindings + the human registry). ` +
-      `Fix the address, or register the human with \`rig gateway human add\`.`,
-  };
+  return { class: "unroutable", teaching: unroutableTeaching(destination, deps.personDiscovery?.()) };
 }

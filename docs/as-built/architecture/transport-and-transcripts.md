@@ -161,7 +161,9 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    whose hooks aren't known to report gets one look, and keeps its earlier result unless its own text
    was still in the box. Text still in the box after that is kept in the transport's memory, and the next
    send to the same occupant submits it before its own paste, in either `transport.draft_delivery` mode
-   (`ownPasteSubmitted`). A send that preserves the input box (`preserveInput`) never does, and refuses
+   (`ownPasteSubmitted`). Only text drawn in full counts there: a collapsed label of its size gets no Enter from a
+   later send, keeps the record, and the send is refused under `refuse` or joins it under `deliver`, saying why.
+   A send that preserves the input box (`preserveInput`) never does, and refuses
    as before. The caller's cancellation is read in the tmux adapter's last step before that Enter, and before
    each retry of it. When the send returns `caller_cancelled` after that Enter, the result carries
    `ownPasteSubmitted` once the earlier message is confirmed (Claude's report, or a clear box), and its error
@@ -393,12 +395,19 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    re-sent: the ladder's unconfirmed path skips its retry rung
    (`queue-wake-ladder.ts`), and nothing in the send path retries or
    re-sends.
-6. CLI `--verify` goes further (`packages/cli/src/commands/send.ts:596`): it
+6. CLI `--verify` goes further (`packages/cli/src/commands/send.ts:640`): it
    looks for the text still unsubmitted at the prompt, makes one guarded
    Enter-only retry through the daemon's `submitOnly` path
-   (`session-transport.ts:1344`, which refuses with `staged_mismatch` unless the
+   (`session-transport.ts:4218`, which refuses with `staged_mismatch` unless the
    pane shows the expected staged text), and ends `staged-not-consumed` with
-   exit code 1 if it is still there.
+   exit code 1 if it is still there. When the send's result already says
+   `submission: "reported"` (the seat's own record that it took a prompt after
+   the watch was armed; on Claude Code that record isn't tied to this message's
+   text), it does neither and says so, unless the daemon's own check under
+   `transport.verify_input_box` still says `verified: false`: a report doesn't
+   overrule that, so the check and its one guarded Enter run as above. A retry the daemon refuses reads `unconfirmed`
+   (exit code 1): the message may have arrived, so the line says not to send it
+   again and to check with `rig capture`.
 7. Honest result with reason on failure. Reasons missing from the send
    route's status map (among them the runtime-identity refusals) are returned
    with HTTP 500 (`routes/transport.ts:118`–`140`).
@@ -511,7 +520,12 @@ remote daemon's ordinary local routes; the cross-host logic is in the CLI.
    routes check capture health first and can start capture lazily for a seat
    that has none.
 4. `rig transcript <session> --tail N / --grep "pattern"` provides
-   agent-facing access.
+   agent-facing access. With `--json`, a `--grep` read puts its hits in
+   `matches[]`, and a `--tail` read (the default without `--grep`) puts its
+   text in `content`. A read from another machine (by `--host`, an
+   `agent@rig@host` target, or the selected host) nests the same body under
+   `result.data`. A grep's JSON also echoes your pattern, so a scan of the
+   whole output will match it.
 5. On restore: a `--- SESSION BOUNDARY: … ---` marker is written before
    re-launch (`RestoreOrchestrator`); each rotation tick keeps each
    distinct boundary line once, as a header above the fresh capture
@@ -534,8 +548,11 @@ Claude or Codex session (`claude -p --resume` / `codex exec resume`,
 `rig walk` checks a delivered piece against the current conversation through
 `GET /api/sessions/:sessionName/generation-record` (`routes/sessions.ts`).
 Without `sinceBytes`, the route returns record identity and size; with it, the
-route also reads a bounded suffix from the same open file. This terminal-class
-endpoint uses the terminal bearer gate.
+route also reads a bounded suffix from the same open file (at most 8 MiB, and
+ending at `untilBytes` when given, which the answer then echoes as the served end).
+With `omit`, whole lines of the named types are served as same-offset markers
+that name each left-out line's length, so offsets stay exact while fewer bytes cross.
+This terminal-class endpoint uses the terminal bearer gate.
 
 For Codex, the current occupant must have a verified identity for its bound
 pane. The route compares tmux's current root PID with the identity's

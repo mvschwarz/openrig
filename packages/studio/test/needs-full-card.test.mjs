@@ -32,11 +32,12 @@ test("the page: a closed card's option answers in one click (that option, one-ti
 test("a bare id opens its card on another machine; a read that missed a machine says the card couldn't be read, never 'not waiting'", () => {
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   // One search across views (searchViews), shared by Go to a ref, ?ref= and a bare id; filters cleared.
-  assert.match(src, /const s = await searchViews\(ctx, r, d, byOpenId\(r\.open\), signal\); if \(!s\) return;\n\s+if \(s\.item\) \{ ctx\.go\(ctx\.href\(\{ needs: \{ layer: s\.layer, open: keyOf\(s\.item\) \} \}\), \{ replace: true \}\); return; \}/);
-  assert.match(src, /if \(s\.failed\) viewsUnread = true; else bareRef = r\.open;/, "a failed view: the unread note; in no view: find's fallback");
+  assert.match(src, /const s = await searchViews\(ctx, r, awayNow\?\.size \? \{ \.\.\.d, items: d\.items\.filter\(\(i\) => !awayNow\.has\(keyOf\(i\)\)\) \} : d, byOpenKey\(r\.open\), signal, byOpenId\(r\.open\)\); if \(!s\) return;\n\s+if \(s\.item\) \{ ctx\.go\(ctx\.href\(\{ needs: \{ layer: s\.layer, open: keyOf\(s\.item\) \} \}\), \{ replace: true \}\); return; \}/);
+  assert.match(src, /if \(!String\(r\.open\)\.includes\("\/"\)\) \{ bareRef = r\.open; bareViewsFailed = s\.failed; \} else if \(s\.failed\) viewsUnread = true;/, "in no view: find's fallback for a bare id, even when a view failed (its 'not here' then isn't definite); a machine's key that a failed view may hold: the unread note");
+  assert.match(src, /if \(r\.open && d\?\.known && !\(d\.items \?\? \[\]\)\.some\(\(i\) => keyOf\(i\) === r\.open && !awayNow\?\.has\(keyOf\(i\)\)\)\)/, "any key is searched in every view, another machine's <machine>/<id> included");
   assert.match(src, /\? \(viewsUnread \|\| incompleteRead\(d\)/, "a failed view is a read that may be missing it");
   assert.equal((src.match(/for \(const layer of \[r\.layer, \.\.\./g) ?? []).length, 1, "one copy of the view search");
-  assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);
+  assert.match(src, /\(viewsUnread \|\| incompleteRead\(d\) \|\| offMayHold\(d, r\.open\)\n(\s+\/\/[^\n]*\n)+\s+\? html`<p class="sub" role="note" data-open-unread>\$\{NEXT_WORDS\.openUnread\}<\/p>`/);
   assert.match(src, /export const incompleteRead = \(x\) => \(x\?\.machinesDown\?\.length \?\? 0\) > 0 \|\| !!x\?\.partial \|\| \(x\?\.unreadable \?\? 0\) > 0 \|\| !!x\?\.listBounded \|\| !!\(x\?\.servedFrom && x\?\.refresh === "failed"\);/);
 });
 
@@ -81,7 +82,7 @@ test("a secondary button is never styled as a section; an opened card is scrolle
   const home = fs.readFileSync(new URL("../web/places/home/home.css", import.meta.url), "utf8");
   assert.match(home, /\.ask-card \.qa \.btn \.rec\{/, "the closed card's Recommended is the open card's tag");
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(r\.open\) el\.querySelector\(`\[data-open="\$\{CSS\.escape\(r\.open\)\}"\]`\)\?\.closest\("\.ask-card"\)\?\.scrollIntoView\(\{ block: "nearest" \}\);/);
+  assert.match(src, /if \(r\.open && openSeen\.get\(d\.viewKey\) !== r\.open\) el\.querySelector\(`\[data-open="\$\{CSS\.escape\(r\.open\)\}"\]`\)\?\.closest\("\.ask-card"\)\?\.scrollIntoView\(\{ block: "nearest" \}\);/);
 });
 
 // With every option on the closed card (and Later), the options bar never shrank
@@ -152,8 +153,12 @@ test("a partly read view counts as unread; a bare id's find miss keeps 'isn't wa
   assert.deepEqual(await searchViews(ctx, { layer: "current" }, { known: true, items: [], machinesDown: ["m2"] }, byOpenId("qitem-x"), sig), { failed: true });
   assert.deepEqual(await searchViews(ctx, { layer: "current" }, { known: true, items: [] }, byOpenId("qitem-x"), sig), { failed: false });
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(incompleteRead\(x\)\) failed = true;/);
-  assert.match(src, /if \(bareRef\) \{ if \(definite\) \{ refMiss = definite; r = \{ \.\.\.r, open: "" \}; \} else if \(!f \|\| f\.ok === false\) viewsUnread = true; \}/, "a bare id: definite answers only; else the page's own line");
+  assert.match(src, /if \(incompleteRead\(x\) \|\| offMayHold\(x, r\.open\)\) failed = true;/);
+  // A machine that isn't connected wasn't read: a miss that may be there is "couldn't be checked", a miss elsewhere is a miss.
+  const off = { known: true, items: [], machinesOff: [{ id: "lab", name: "Lab", since: null }] };
+  assert.deepEqual(await searchViews(ctx, { layer: "current", open: "lab/qitem-x" }, off, byOpenId("lab/qitem-x"), sig), { failed: true });
+  assert.deepEqual(await searchViews(ctx, { layer: "current", open: "dock/qitem-x" }, off, byOpenId("dock/qitem-x"), sig), { failed: false });
+  assert.match(src, /const sure = definite && !\(bareViewsFailed && f\?\.found === false\);\n\s+if \(bareRef\) \{ if \(sure\) \{ refMiss = definite; r = \{ \.\.\.r, open: "" \}; \} else if \(!f \|\| f\.ok === false \|\| bareViewsFailed\) viewsUnread = true; \}/, "a bare id: definite answers only; else the page's own line, or the unread note when a view wasn't read whole");
   assert.match(src, /refMiss = NWORDS\.refNotYet\(shown\);   \/\/ r\.open stays/, "not yet: the card still opens on a later reread");
   // One search: the sidebar's Go to a ref box folded into the list's search; a ?ref= link still finds its card (find above).
   assert.doesNotMatch(src, /nd-goref/, "no second search box in the sidebar");
@@ -187,8 +192,41 @@ test("a card's asker and Apps' New app line name an agent, never its address", a
   assert.equal(seatWords("dev-build@starter"), "dev-build");
   assert.equal(seatWords("operator-agent@kernel"), "your Operator");
   assert.equal(seatWords("advisor-lead@kernel"), "your Advisor");
+  // The one kernel mapping (kernelNameOf): the Queue worker by its name, never "your Queue"; OpenRig's own sender is no member.
+  assert.equal(seatWords("queue-worker@kernel"), "your Queue worker");
+  assert.equal(seatWords("daemon@kernel"), "daemon");
+  // Another computer's kernel member (a three-part address) is never "your": it reads with its location, the one place the card names,
+  // even alone on the page (no namesake to read it apart).
+  const { fromWords } = await import("../web/places/needs/index.mjs");
+  assert.equal(seatWords("operator-agent@kernel@macmini"), "Operator · macmini");
+  assert.equal(seatWords("advisor-lead@kernel@cloud1"), "Advisor · cloud1");
+  assert.equal(seatWords("dev-build@starter@macmini"), "dev-build");
+  assert.equal(fromWords({ kind: "agent", address: "operator-agent@kernel@macmini" }, () => "Operator"), "Operator · macmini", "a lone remote Operator");
+  assert.equal(fromWords({ kind: "agent", address: "operator-agent@kernel" }), "your Operator", "this computer's own");
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.ok(src.includes('? seatWords(from.address) : whoWords(from));'), "the card's from line uses it");
+  assert.ok(src.includes('? seatWords(a) : whoWords(from); };'), "the card's from line uses it");
+  assert.ok(src.includes('const apart = named && partyAddress(from) ? named(partyAddress(from)) : "";'), "and reads a namesake on the page apart first");
   const apps = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
-  assert.ok(apps.includes('const lead = ctx.lead ? (/@kernel$/.test(ctx.lead) ? `your ${(([p]) => p[0].toUpperCase() + p.slice(1))(short(ctx.lead).split("-"))}` : short(ctx.lead)) : "";'));
+  assert.ok(apps.includes('const lead = ctx.lead ? leadName(ctx.lead) : "";'), "New app names the lead as the empty state does (leadName)");
+  const { leadName } = await import("../web/places/apps/index.mjs");
+  assert.equal(leadName("operator-agent@kernel"), "your Operator"); assert.equal(leadName("dev-build@starter"), "dev-build");
+  assert.equal(leadName("queue-worker@kernel"), "your Queue worker", "Apps reads the same mapping");
+});
+
+test("a link's exact key is looked for in every view before another machine's card with the same id: a home card's link never opens a remote one", async () => {
+  const { searchViews, byOpenKey, byOpenId } = await import("../web/places/needs/index.mjs");
+  const home = { id: "qitem-same", title: "Home's" }, remote = { id: "qitem-same", machine: "laptop", title: "The laptop's" };
+  const views = { current: [remote], later: [home] };
+  const ctx = { api: async (u) => ({ known: true, items: /layer=later/.test(u) ? views.later : /layer=/.test(u) ? [] : views.current }) };
+  const r = { layer: "current" }, signal = new AbortController().signal, d = { known: true, items: views.current };
+  const hit = await searchViews(ctx, r, d, byOpenKey("qitem-same"), signal, byOpenId("qitem-same"));
+  assert.equal(hit?.layer, "later"); assert.equal(hit?.item, home, "the home card, in Saved for later, not the laptop's in Current");
+  // No home card anywhere: the one remote card with that id is still found (a bare id's old link).
+  views.later = [];
+  const lone = await searchViews(ctx, r, d, byOpenKey("qitem-same"), signal, byOpenId("qitem-same"));
+  assert.equal(lone?.item, remote);
+  // A view that couldn't be read may hold the home card: never the remote one then.
+  const ctx2 = { api: async (u) => (/layer=later/.test(u) ? null : { known: true, items: /layer=/.test(u) ? [] : [remote] }) };
+  const unsure = await searchViews(ctx2, r, d, byOpenKey("qitem-same"), signal, byOpenId("qitem-same"));
+  assert.equal(unsure?.item, undefined); assert.equal(unsure?.failed, true);
 });

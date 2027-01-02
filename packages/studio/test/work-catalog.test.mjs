@@ -230,11 +230,12 @@ test("names that more than one entry claims stay apart: an id beats another proj
   assert.equal((await missions(cfg, daemon, "shared")).notFound, true, "two projects share the alias: nothing is claimed for either");
 });
 
-test("a Studio with no Files roots of its own (a fleet primary reading paired machines) never reads this catalog or says 'outside'", async () => {
+test("a Studio with no Files roots of its own (a fleet primary reading paired machines) never says 'outside' from this Core's catalog", async () => {
   const outside = path.join(tmp(), "acme-app");
   library(outside, "acme");
-  const { daemon, asked } = core([{ id: "acme", root: outside }]);
+  const { daemon } = core([{ id: "acme", root: outside }]);
   const plan = await missions({ daemon: "http://invented", dataDir: tmp(), daemonId: "catalog-fleet", roots: {} }, daemon, "acme");
   assert.equal(plan.outside, undefined); assert.equal(plan.noRoots, true);
-  assert.ok(!asked.includes("/api/scopes/projects"), "the local catalog isn't read for paired machines' folders");
+  // Work reads this Core's catalog for its project aliases on every Studio (handle, #5957), so the read itself isn't the test: no
+  // 'outside' comes of it for paired machines' folders.
 });

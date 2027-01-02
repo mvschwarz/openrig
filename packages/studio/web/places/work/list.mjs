@@ -10,8 +10,9 @@ import { icon } from "../../kit/icons.mjs";
 import { logoParts } from "../../kit/logos.mjs";
 import { blockerOf, blockerLabel, isOwnerHold, waitWords } from "./blocker.mjs";
 import { stepWords } from "./step.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
 import { stuckWords } from "./services.mjs";
-import { whoCell, titleHtml, tourChip, netFromHtml, whoWords, rowKeys, gi, WHERE_WORDS } from "./view.mjs";
+import { whoCell, listNames, titleHtml, tourChip, netFromHtml, whoWords, rowKeys, gi, WHERE_WORDS } from "./view.mjs";
 import { WWORDS } from "../agents/agent-work.mjs";
 import { updatedWords, dayClock, byNewest } from "../../shell/times.mjs";
 import { recoveryOf, PROVIDER } from "../agents/recovery.mjs";   // team recovery: the one reason an agent can't work
@@ -101,6 +102,8 @@ export function agentsOf(roster) {
     m.set(a.id, { name: String(a.name ?? a.id.split("@")[0]), app: String(a.app ?? ""), prompt: (a.about?.activity ?? a.activity) === "needs-input" && a.state !== "stopped", terminal: a.capabilities?.terminal === true, conversation: a.capabilities?.conversation === true,
       held: r?.reason === "stopped" || (r?.reason === "signin" && !r.checking) ? r : null });   // a sign-in being checked holds nothing
   }
+  // Two seats of this machine's rigs with one short name read apart (Live's one rule), in the notices and wherever the roster names them.
+  const nm = namesOf([...m.keys()]); for (const [id, a] of m) { const n = nm(id); if (n.includes(" · ")) a.name = n; }
   return m;
 }
 
@@ -113,7 +116,7 @@ export const stuckLine = (st) => stuckWords(st).replace(/^Stuck: /, "Stuck · ")
 /**
  * The PROGRESS cell's words, tone and bar: where the item is in its workflow (when Core numbers it), then what holds it. Only what's known.
  * @param {any} i the item @param {{ you?: boolean, paused?: boolean, stuck?: boolean, held?: any }} o
- * @returns {{ words: string, tone: "" | "warn" | "bad" | "done", bar: { k: number, n: number } | null }}
+ * @returns {{ words: string, tone: "" | "off" | "warn" | "bad" | "done", bar: { k: number, n: number } | null }}
  */
 export function progressOf(i, { you = false, paused = false, stuck = false, held = /** @type {any} */ (null) } = {}) {
   if (!i?.open) return { words: i?.stateWords ?? (i?.state ? `“${i.state}” (unknown state)` : WWORDS.state.done), tone: "done", bar: null };
@@ -123,7 +126,7 @@ export function progressOf(i, { you = false, paused = false, stuck = false, held
   // An update to a person is something to read (items.mjs fyi): "For you · FYI", never "Waiting to start" as if someone would.
   if (i.fyi) return { words: i.stateWords ?? "For you · FYI", tone: "", bar: null };
   if (you) return { words: then(WWORDS.onYou), tone: "warn", bar };
-  if (held) return { words: `${step || WWORDS.state[i.state === "pending" ? "pending" : "in-progress"]} · ${held.reason === "signin" ? WKWORDS.pausedSignin : WKWORDS.pausedStopped}`, tone: "warn", bar };
+  if (held) return { words: `${step || WWORDS.state[i.state === "pending" ? "pending" : "in-progress"]} · ${held.reason === "signin" ? WKWORDS.pausedSignin : WKWORDS.pausedStopped}`, tone: held.onPurpose ? "off" : "warn", bar };
   if (i.state === "in-progress") return paused ? { words: `${step || WWORDS.state["in-progress"]} · ${WWORDS.pausedAt}`, tone: "warn", bar } : { words: step || WWORDS.state["in-progress"], tone: "", bar };
   if (i.state === "blocked" && isOwnerHold(i.blockedOn)) return { words: then(WKWORDS.onHold), tone: "", bar };
   if (i.state === "blocked") {
@@ -173,7 +176,7 @@ export function listModel(items, { agents = new Map(), show = "all", find = "", 
   for (const r of paused) { const k = r.i.assignee.address, e = byAgent.get(k) ?? { id: k, a: r.a, rows: [] }; e.rows.push(r); byAgent.set(k, e); }
   const byHeld = new Map();
   for (const r of rows.filter((x) => x.held)) { const k = r.i.assignee.address, e = byHeld.get(k) ?? { id: k, a: r.a, rows: [] }; e.rows.push(r); byHeld.set(k, e); }
-  return { rows, shown, counts, streams: [...streams.values()].sort((x, y) => y.count - x.count || x.name.localeCompare(y.name)), prompts: [...byAgent.values()], helds: [...byHeld.values()], show, find: q };
+  return { rows, shown, counts, streams: [...streams.values()].sort((x, y) => y.count - x.count || x.name.localeCompare(y.name)), prompts: [...byAgent.values()], helds: [...byHeld.values()].filter((h) => !h.a?.held?.onPurpose), show, find: q };
 }
 
 /** The summary under the title: "11 items in 4 workstreams · 2 waiting on you · 1 agent waiting at a prompt · 1 stuck" (only what's > 0). */
@@ -214,7 +217,7 @@ export function noticeTpl(m, ctx, onShow) {
     m.show === "prompt" ? nothing : html`<button class="or-act main" type="button" @click=${() => onShow("prompt")}>${WKWORDS.showThem}</button>`}</div>`;
 }
 
-/** Team recovery: one line per agent that holds open items because it stopped or can't work until a sign-in, with its one action: Restart
+/** Team recovery: one line per agent that holds open items because it stopped (not on purpose: listModel leaves those out) or can't work until a sign-in, with its one action: Restart
  *  (its page, the confirm open) or Sign in. Same notice as the prompt's. @param {{ id: string, a: any, rows: any[] }[]} helds @param {any} ctx */
 export function heldTpl(helds, ctx) {
   if (!helds?.length) return nothing;
@@ -223,7 +226,7 @@ export function heldTpl(helds, ctx) {
     const h = a?.held, name = a?.name ?? id.split("@")[0];
     const words = h?.reason === "signin" && h.provider ? WKWORDS.heldSignin(PROVIDER[/** @type {"claude" | "codex"} */ (h.provider)], !!h.lost, what, many) : WKWORDS.heldStopped(what, many);
     const go = h?.reason === "signin" ? html`<a class="v2a-go" href="/accounts">${WKWORDS.signIn}</a>` : html`<a class="v2a-go" href=${ctx.href({ agent: id, restart: "1" })}>${WKWORDS.restartIt(name)}</a>`;
-    return html`<div class="or-notice warn band wk-notice" role="status" data-work-held=${h?.reason ?? ""}><p><span class="or-dot waiting" aria-hidden="true"></span><span><b>${name}</b>${words}</span></p>${go}</div>`;
+    return html`<div class=${`or-notice ${h?.onPurpose ? "" : "warn "}band wk-notice`} role="status" data-work-held=${h?.reason ?? ""}><p><span class=${`or-dot ${h?.onPurpose ? "offline" : "waiting"}`} aria-hidden="true"></span><span><b>${name}</b>${words}</span></p>${go}</div>`;
   });
 }
 
@@ -246,7 +249,7 @@ export function rowActTpl(r, ctx) {
 /** The table (the kit's .or-table, stacked on a phone): one row per item, the whole row a link to the item.
  *  @param {ReturnType<typeof listModel>} m @param {any} ctx @param {{ me?: string }} o */
 export function tableTpl(m, ctx, { me = "" } = {}) {
-  const byId = new Map(m.rows.map((r) => [r.i.id, r.i]));
+  const byId = new Map(m.rows.map((r) => [r.i.id, r.i])), named = listNames(m.rows.map((r) => r.i));
   const youTpl = html`<span class="v2-who">${me ? html`<span class="or-avatar wk-av" aria-hidden="true">${me[0].toUpperCase()}</span>` : nothing}<b class="wk-you">${WKWORDS.you}</b></span>`;
   const where = (/** @type {any} */ q) => { if (q.slice) return html`<span class="wk-in">${gi("slice")}${q.slice}</span>`;
     const next = q.nextItem ? byId.get(q.nextItem) : null;   // a handed-on item says where the work continued (the old Where column's rule)
@@ -254,9 +257,9 @@ export function tableTpl(m, ctx, { me = "" } = {}) {
   const sep = (/** @type {unknown[]} */ xs) => xs.filter((x) => x && x !== nothing).map((x, n) => html`${n ? " · " : ""}${x}`);
   const tr = (/** @type {any} */ r) => {
     const q = r.i, p = r.progress, u = updatedWords(q.updatedAt);
-    const who = q.assignee?.kind === "agent" && q.open && !q.nextItem ? html`<span class="v2-who">${markTpl(r.a?.app ?? "")}${whoCell(q, byId)}</span>` : whoCell(q, byId, youTpl);
+    const who = q.assignee?.kind === "agent" && q.open && !q.nextItem ? html`<span class="v2-who">${markTpl(r.a?.app ?? "")}${whoCell(q, byId, undefined, named)}</span>` : whoCell(q, byId, youTpl, named);
     return html`<tr data-item=${q.id} class=${r.stuck ? "wk-stuck" : ""}><td data-label=${WKWORDS.cols.item}><a class="or-row-link wk-title" href=${ctx.href({ item: q.id })}>${q.title ? titleHtml(q.title) : WKWORDS.noSummary}</a>${q.tour ? html` ${tourChip(q)}` : nothing}<span class="wk-meta">${
-      q.reference?.ref ? html`<span class="wk-ref">${q.reference.ref}</span>` : nothing}${sep([q.stream?.name, where(q), q.from?.kind === "person" ? `from ${whoWords(q.from)}` : "", q.network ? netFromHtml(q.network) : ""])}</span></td>${
+      q.reference?.ref ? html`<span class="wk-ref">${q.reference.ref}</span>` : nothing}${sep([q.stream?.name, where(q), q.from?.kind === "person" ? `from ${whoWords(q.from)}` : "", q.network ? netFromHtml(q.network, named) : ""])}</span></td>${
       html`<td data-label=${WKWORDS.cols.progress} class=${`wk-prog ${p.tone}`}>${p.bar ? barTpl(p.bar, p.tone) : nothing}<span class="wk-progw">${p.words}</span>${rowActTpl(r, ctx)}</td>`}${
       html`<td data-label=${WKWORDS.cols.who} class="wk-who">${who}</td><td data-label=${WKWORDS.cols.updated} class="muted nowrap wk-upd">${u ? html`<span title=${dayClock(q.updatedAt)}>${u}</span>` : html`<span data-untimed>${WKWORDS.notRecorded}</span>`}</td></tr>`}`;
   };

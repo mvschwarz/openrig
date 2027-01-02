@@ -202,7 +202,52 @@ describe("a stopped seat is waiting, not a bad address", () => {
     expect(queue.getByIdOrThrow(row.qitemId).lastNudgeResult).toBe("failed:standby-resume-not-confirmed");
   });
 
-  it.each(["launching", "failed:exception", "refused:guard_target_unknown"])("uses Core's exact-stop %s record without promising pickup or suppressing recovery", async outcome => {
+  // Edge 7 (wake on a send): a seat waking inside its wake window, or one that woke after the row's wake, isn't an owner that
+  // couldn't be woken. Only a failed wake, or one that overran its window, is a finding.
+  /** The reaper's real standby stop: the seat keeps its tmux binding, and the stop names the pane it stopped. */
+  function standby(): number {
+    // Its pane is dead while it sleeps: nothing typed reaches it, so the sweep's own retry can't deliver.
+    queue.attachTransport({ send: async (destination: string) => ({ ok: false, sessionName: destination, sent: false, inputPhase: "not_reached",
+      reason: "target_runtime_not_running", error: "the seat is asleep" }) } as never);
+    db.prepare("INSERT INTO bindings (id,node_id,attachment_type,tmux_session,tmux_pane) VALUES ('binding-worker','worker','tmux',?,'%2')").run(DESTINATION);
+    return db.transaction(() => bus.persistWithinTransaction({ type: "session.stopped", rigId: "rig", nodeId: "worker", sessionName: DESTINATION,
+      sessionId: "session-worker", reason: "idle_reap", operator: "daemon:seat-reaper", standbyPane: "$7|4242|1700000000|%2" } as never))().seq;
+  }
+
+  it("edge 7: a seat waking inside its wake window raises no couldn't-wake finding", async () => {
+    const row = await create();
+    expect(row.lastNudgeResult).not.toBe("verified");
+    // The reaper's own stop record (binding kept, pane named), and its wake under way now.
+    wakeRecord("launching", standby());
+    // The sweep retries a wake first and reports it on a later pass: two minutes on, the wake is still inside its window.
+    await sweep();
+    await sweep({ now: new Date(Date.now() + 2 * 60_000) });
+    expect(findings()).toHaveLength(0);
+  });
+
+  it("edge 7: a wake that overran its window is reported", async () => {
+    await create();
+    db.prepare("INSERT INTO seat_cold_starts (node_id,last_attempt_at,last_outcome,consecutive_failures,standby_stop_seq) VALUES ('worker',?,?,0,?)")
+      .run(new Date(Date.now() - 11 * 60_000).toISOString(), "launching", standby());
+    await sweep();
+    await sweep({ now: new Date(Date.now() + 10 * 60_000) });
+    expect(findings()).toHaveLength(1);
+  });
+
+  it("edge 7: a seat that woke after the row's wake attempt raises no couldn't-wake finding", async () => {
+    queue.attachStandbyWake(destination => destination === DESTINATION ? Promise.resolve(false) : undefined);
+    const row = await create();
+    expect(row.lastNudgeResult).toBe("failed:standby-resume-not-confirmed");
+    // The seat came back (its wake finished after this row's attempt): a new running session, the ledger's success after the attempt.
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status,intentionally_stopped,created_at) VALUES ('session-woken','worker',?,'running',0,'2026-11-29T01:00:00Z')").run(DESTINATION);
+    const woke = new Date(Date.now() + 1_000).toISOString();
+    db.prepare("INSERT INTO seat_cold_starts (node_id,last_attempt_at,last_outcome,consecutive_failures,last_success_at,standby_stop_seq) VALUES ('worker',?,'resumed',0,?,?)")
+      .run(woke, woke, stopSeq);
+    await sweep();
+    expect(findings()).toHaveLength(0);
+  });
+
+  it.each(["failed:exception", "refused:guard_target_unknown"])("uses Core's exact-stop %s record without promising pickup or suppressing recovery", async outcome => {
     wakeRecord(outcome);
     const row = await create();
     expect(row.lastNudgeResult).toContain(`Last recorded wake attempt for this stop: ${outcome}. Pickup is not confirmed or promised`);
@@ -242,6 +287,6 @@ describe("a stopped seat is waiting, not a bad address", () => {
     await create("missing@team");
     await sweep();
     expect(findings()).toHaveLength(1);
-    expect(findings()[0]!.body).toContain("Fix the address");
+    expect(findings()[0]!.body).toContain("Otherwise fix the address");
   });
 });

@@ -7,14 +7,14 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
-import { seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog } from "../src/domain/seat-skill-storage.js";
+import { recordSeatSkillWrite, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog } from "../src/domain/seat-skill-storage.js";
 import { applySeatSkills, inspectSeatSkills, type SeatRef, type SeatSkillSender } from "../src/domain/seat-skill-apply.js";
 import { reanchorBuiltinStartupFile } from "../src/domain/builtin-startup-files.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -84,17 +84,17 @@ function catalogWith(ids: Record<string, string>): { root: string; catalog: stri
 }
 
 describe("B: `rig skill loadout --seat` reconciles a seat's own selection and tells its occupant once, by the transport's evidence", () => {
-  function seatFixture() {
+  function seatFixture(runtime: SeatRef["runtime"] = "codex") {
     const ids: Record<string, string> = { "queue-handoff": "Use when handing work to another seat." };
     const cat = catalogWith(ids);
     const home = scratch("seat-apply-home-");
-    const seat: SeatRef = { nodeId: "node-1", rigId: `rig-${Math.random().toString(36).slice(2)}`, logicalId: "dev.impl", runtime: "codex", sessionName: "dev-impl@team", cwd: join(home, "project") };
+    const seat: SeatRef = { nodeId: "node-1", rigId: `rig-${Math.random().toString(36).slice(2)}`, logicalId: "dev.impl", runtime, sessionName: "dev-impl@team", cwd: join(home, "project") };
     mkdirSync(seat.cwd, { recursive: true });
-    const paths = seatSkillPaths({ rigId: seat.rigId, logicalId: seat.logicalId, runtime: "codex" });
+    const paths = seatSkillPaths({ rigId: seat.rigId, logicalId: seat.logicalId, runtime });
     // The seat's launch: its selection recorded in its own storage.
     const resolved = resolveSkillLoadout({ catalogRoot: cat.catalog, topologySkills: ["queue-handoff"] });
     if (!resolved.ok) throw new Error(JSON.stringify(resolved.errors));
-    expect(reconcileSkillLoadout({ loadout: resolved.loadout, runtime: "codex", cwd: seat.cwd, apply: true, topologyOwner: seat.sessionName, location: seatSkillLocation(paths, "codex") }).ok).toBe(true);
+    expect(reconcileSkillLoadout({ loadout: resolved.loadout, runtime, cwd: seat.cwd, apply: true, topologyOwner: seat.sessionName, location: seatSkillLocation(paths, runtime) }).ok).toBe(true);
     const sent: Array<{ text: string; deliveryId: string }> = [];
     const sender = (outcome: string, extra: Partial<{ ok: boolean; error: string }> = {}): SeatSkillSender => ({
       send: async (_s, text, opts) => { sent.push({ text, deliveryId: opts.deliveryId }); return { ok: outcome !== "failed", outcome: outcome as never, ...extra }; },
@@ -186,6 +186,42 @@ describe("B: `rig skill loadout --seat` reconciles a seat's own selection and te
     expect(f.sent[1]!.text).toContain("with its row.");
   });
 
+  it("#5420: with the seat's selection as its spec declares it today, reconciles that loadout and brings its agent-spec skills up to their sources; an edit is kept and named", async () => {
+    const f = seatFixture();
+    f.ids["review-pr"] = "Use when reviewing a pull request.";
+    f.cat.commit();
+    const resolved = resolveSkillLoadout({ catalogRoot: f.cat.catalog, topologySkills: ["queue-handoff", "review-pr"] });
+    if (!resolved.ok) throw new Error(JSON.stringify(resolved.errors));
+    const src = scratch("seat-apply-src-");
+    const skill = (id: string, trigger: string) => `---\nname: ${id}\ndescription: ${trigger}\n---\n\n# ${id}\n`;
+    const put = (file: string, text: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text); };
+    // Two agent-spec skills an earlier launch copied in and recorded. tdd's source changed since; notes was edited in the seat.
+    for (const id of ["tdd", "notes"]) {
+      const text = skill(id, `Use when ${id} v1.`);
+      put(join(src, id, "SKILL.md"), text);
+      put(join(f.paths.skillsRoot, id, "SKILL.md"), text);
+      recordSeatSkillWrite(f.paths.skillsRoot, join(f.paths.skillsRoot, id, "SKILL.md"), join(src, id, "SKILL.md"), text);
+    }
+    put(join(src, "tdd", "SKILL.md"), skill("tdd", "Use when tdd v2."));
+    put(join(src, "notes", "SKILL.md"), skill("notes", "Use when notes v2."));
+    put(join(f.paths.skillsRoot, "notes", "SKILL.md"), "the seat's own notes");
+    put(join(src, "aws", "SKILL.md"), skill("aws", "Use when deploying to AWS."));
+    const today = { selected: new Set(["tdd", "notes", "aws"]), following: [], loadout: resolved.loadout,
+      declared: ["tdd", "notes", "aws"].map((id) => ({ id, source: join(src, id) })) };
+
+    const out = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered"), today });
+
+    expect(out.disk).toMatchObject({ ok: true, selection: "reconciled", errors: [], declared: { added: ["aws"], refreshed: ["tdd"],
+      kept: [`Apply: kept ${join(f.paths.skillsRoot, "notes")}: ${join(f.paths.skillsRoot, "notes", "SKILL.md")} was edited; it is declared today, but an edit is never overwritten`] } });
+    expect(readFileSync(join(f.paths.skillsRoot, "review-pr", "SKILL.md"), "utf8")).toContain("reviewing a pull request");
+    expect(readFileSync(join(f.paths.skillsRoot, "tdd", "SKILL.md"), "utf8")).toContain("tdd v2");
+    expect(readFileSync(join(f.paths.skillsRoot, "aws", "SKILL.md"), "utf8")).toContain("deploying to AWS");
+    expect(readFileSync(join(f.paths.skillsRoot, "notes", "SKILL.md"), "utf8")).toBe("the seat's own notes");
+    // The occupant is sent the list as the seat's storage now has it.
+    expect(f.sent).toHaveLength(1);
+    for (const text of ["reviewing a pull request", "deploying to AWS", "tdd v2."]) expect(f.sent[0]!.text).toContain(text);
+  });
+
   it("reads without changing anything, and says why it sends nothing to a seat it can't tell", async () => {
     const f = seatFixture();
     writeSeatSkillCatalog(f.paths);
@@ -199,6 +235,40 @@ describe("B: `rig skill loadout --seat` reconciles a seat's own selection and te
     const claude = { ...f.seat, runtime: "claude-code" as const, rigId: `${f.seat.rigId}-c` };
     expect((await applySeatSkills({ db: f.db, seat: claude, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered") })).delivery.state).toBe("not-sent");
     expect(f.sent).toHaveLength(0);
+  });
+
+  it("#3245: sends a Claude seat its list as files to read with launch.claude_sideload off, once, and nothing with it on", async () => {
+    const f = seatFixture("claude-code");
+    const saved = process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"];
+    try {
+      delete process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"];
+      expect((await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered") })).delivery)
+        .toEqual({ state: "not-sent", reason: "a Claude seat reads its skills from its own plugin; nothing is sent to the running session" });
+      process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"] = "false";
+      const first = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered") });
+      expect(first.delivery).toMatchObject({ state: "sent", record: { occupant: "gen-1", outcome: "delivered" } });
+      expect(f.sent).toHaveLength(1);
+      expect(f.sent[0]!.text).toContain("- **queue-handoff**: Use when handing work to another seat.");
+      expect(f.sent[0]!.text).toContain("These are files to read, not Claude Code skills");
+      const again = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered") });
+      expect(again.delivery).toMatchObject({ state: "already-delivered" });
+      expect(f.sent).toHaveLength(1);
+      // The seat stops keeping its skills: the occupant is sent the empty list in place of the one it has, once.
+      const none = resolveSkillLoadout({ catalogRoot: f.cat.catalog, topologySkills: [] });
+      expect(reconcileSkillLoadout({ loadout: none.loadout, runtime: "claude-code", cwd: f.seat.cwd, apply: true, topologyOwner: f.seat.sessionName,
+        location: seatSkillLocation(f.paths, "claude-code") }).ok).toBe(true);
+      const emptied = await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered") });
+      expect(emptied.delivery).toMatchObject({ state: "sent", record: { occupant: "gen-1", outcome: "delivered" } });
+      expect(f.sent).toHaveLength(2);
+      expect(f.sent[1]!.text).toContain("This list replaces any earlier OpenRig skill list in this conversation.");
+      expect(f.sent[1]!.text).toContain("No OpenRig skills are kept for this seat.");
+      expect(existsSync(f.paths.catalogPath)).toBe(false);
+      expect((await applySeatSkills({ db: f.db, seat: f.seat, occupant: "gen-1", catalogRoot: f.cat.catalog, sender: f.sender("delivered") })).delivery)
+        .toMatchObject({ state: "already-delivered" });
+      expect(f.sent).toHaveLength(2);
+    } finally {
+      if (saved === undefined) delete process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"]; else process.env["OPENRIG_LAUNCH_CLAUDE_SIDELOAD"] = saved;
+    }
   });
 });
 
@@ -227,6 +297,32 @@ describe("B: the seat routes", () => {
       expect((await get("")).status).toBe(400);
       rmSync(paths.root, { recursive: true, force: true });
     } finally {
+      db.close();
+    }
+  });
+
+  it("#5420: when the seat's spec can't be read today, apply takes the stored selection and says why", async () => {
+    const { createFullTestDb, createTestApp } = await import("./helpers/test-app.js");
+    const { RigRepository } = await import("../src/domain/rig-repository.js");
+    const { SessionRegistry } = await import("../src/domain/session-registry.js");
+    const db = createFullTestDb();
+    migrate(db, ALL_MIGRATIONS);
+    const rigRepo = new RigRepository(db);
+    const rig = rigRepo.createRig("seat-routes-today");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "codex", cwd: "/project" }); // no launch recipe
+    new SessionRegistry(db).registerSession(node.id, "dev-impl@seat-routes-today");
+    const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "codex" });
+    try {
+      const { app } = createTestApp(db);
+      const applied = await app.request("/api/skills/seat/apply", { method: "POST", headers: { Host: "127.0.0.1:7433", "Content-Type": "application/json" },
+        body: JSON.stringify({ session: "dev-impl@seat-routes-today" }) });
+      expect(applied.status).toBe(200);
+      const body = await applied.json() as { disk: { ok: boolean; selection: string; declared?: unknown }; todayUnavailable?: string };
+      expect(body.disk).toMatchObject({ ok: true, selection: "none" });
+      expect(body.disk.declared).toBeUndefined();
+      expect(body.todayUnavailable).toBe("dev.impl has no launch recipe");
+    } finally {
+      rmSync(paths.root, { recursive: true, force: true });
       db.close();
     }
   });

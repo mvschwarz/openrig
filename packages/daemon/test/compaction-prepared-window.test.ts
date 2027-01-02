@@ -83,7 +83,7 @@ async function fixture() {
   const transport = new SessionTransport({ db, tmuxAdapter: tmux, rigRepo: new RigRepository(db), sessionRegistry: new SessionRegistry(db),
     // Held-window cases explicitly opt in to transport.draft_delivery=refuse.
     deliverOverDraft: () => false,
-    sleep: async (ms) => { clock += ms; }, now: () => new Date(clock), waitForIdlePollMs: 5 });
+    sleep: async (ms) => { clock += ms; }, now: () => new Date(clock), monotonicNow: () => clock, waitForIdlePollMs: 5 });
   let activity = "idle";
   (transport as any).classifySendReadiness = async () => ({ state: activity, reason: "fixture", evidenceSource: "pane_heuristic" });
   (transport as any).claudeDeliveryObservation = async () => ({ state: "unknown", detail: "fixture" });

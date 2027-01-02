@@ -220,17 +220,29 @@ function isUnavailable(home, session, jobId) {
 
 // --- reader claims -------------------------------------------------------------------------------------------------------
 
-// A reader asks for a claim on the exact packet before its path goes into a restore request. The same attempt, occupant and
-// reader asking again (a retry) gets its claim back; any other gets its own. A refusal says why, and the reader goes on without
-// the packet (the current one, or the transcript rebuild): `unavailable` (cleanup took it), `no-packet`, `not-published`,
-// `build-failed`, or `unknown` (the claim could not be recorded: the answer is "can't tell", never "no").
-function claimPacket({ home, session, jobId, attemptId = null, occupant, reader, now }) {
+// Whether a reader could claim this packet now, without claiming it: the checks claimPacket makes before it takes the lock. It
+// records nothing and takes no lock, so the answer can change before a claim, which checks again. The restore notice uses it to
+// name a packet without holding it.
+function checkPacket({ home, session, jobId }) {
   if (!validIdentity(session, jobId)) return { ok: false, reason: "invalid-identity" };
   try {
     if (!home || !fs.existsSync(home)) return { ok: false, reason: "unknown" };
     if (isUnavailable(home, session, jobId)) return { ok: false, reason: "unavailable" };
     const first = readUsable(home, session, jobId, { requirePublished: false });
-    if (!first.usable) return { ok: false, reason: first.reason };
+    return first.usable ? { ok: true } : { ok: false, reason: first.reason };
+  } catch {
+    return { ok: false, reason: "unknown" };
+  }
+}
+
+// A reader asks for a claim on the exact packet before its path goes into a restore request. The same attempt, occupant and
+// reader asking again (a retry) gets its claim back; any other gets its own. A refusal says why, and the reader goes on without
+// the packet (the current one, or the transcript rebuild): `unavailable` (cleanup took it), `no-packet`, `not-published`,
+// `build-failed`, or `unknown` (the claim could not be recorded: the answer is "can't tell", never "no").
+function claimPacket({ home, session, jobId, attemptId = null, occupant, reader, now }) {
+  const first = checkPacket({ home, session, jobId });
+  if (!first.ok) return first;
+  try {
     return withLock(lockPathOf(home, session, jobId), () => {
       if (isUnavailable(home, session, jobId)) return { ok: false, reason: "unavailable" };
       const again = readUsable(home, session, jobId, { requirePublished: false });
@@ -349,6 +361,14 @@ function rebuildSource(home, session, jobId) {
 }
 
 function shellWord(value) { return `'${String(value).split("'").join("'\\''")}'`; }
+
+// What a reader runs to hold a packet it was only told about (the restore notice): the claim prints its folder and release command.
+function claimCommand(packet) {
+  const parts = ["rig compaction-packets claim", "--session", shellWord(packet.session), "--job", shellWord(packet.jobId),
+    "--occupant", shellWord(packet.occupant)];
+  if (packet.attemptId) parts.push("--attempt", shellWord(packet.attemptId));
+  return parts.join(" ");
+}
 
 // What a reader runs after its last read of the packet and its post-restore audit.
 function releaseCommand(claim) {
@@ -529,12 +549,13 @@ function isClaimRecord(data, claimId, session, jobId) {
 // For the decision to remove. Only a recognized released record of this packet ends protection: an open claim holds it, a claim
 // file that cannot be read holds it, and so does one that can be read but is not recognized (valid JSON of another shape, a
 // missing or unknown disposition, another packet's identity).
-function heldBy(home, session, jobId) {
+function heldBy(home, session, jobId, names) {
+  if (names === null) return "claims-unreadable";
   try {
     const prefix = `${session}.${jobId}.claim.`;
     let open = false;
     let unrecognized = false;
-    for (const name of listDir(jobsDir(home))) {
+    for (const name of names === undefined ? listDir(jobsDir(home)) : names) {
       if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
       const data = readJson(path.join(jobsDir(home), name));
       const shaped = isClaimRecord(data, name.slice(prefix.length, -".json".length), session, jobId);
@@ -547,7 +568,7 @@ function heldBy(home, session, jobId) {
 }
 
 // The packets of one session sorted newest first, each with the reasons it is kept (empty = removable if the count says so).
-function judge(home, session, list) {
+function judge(home, session, list, claimNames) {
   const allUsable = list.filter((p) => p.usable && !p.unavailable).sort((a, b) => (orderKey(b) > orderKey(a) ? 1 : -1));
   const usable = uniqueFolders(allUsable);
   const kept = [];
@@ -566,7 +587,7 @@ function judge(home, session, list) {
     if (!p.keep) reasons.push("no-keep-reason-recorded");
     else if (!p.keep.supersededBy) reasons.push("latest-usable");
     if (index === 0 && !reasons.includes("latest-usable")) reasons.push("newest-in-session");
-    const held = heldBy(home, session, p.jobId);
+    const held = heldBy(home, session, p.jobId, claimNames);
     if (held) reasons.push(held);
     if (reasons.length) kept.push(...reasons.map((reason) => ({ jobId: p.jobId, reason })));
     else candidates.push(p);
@@ -599,6 +620,10 @@ function bounded(sessionPackets, limit) {
 function preview({ home, limit } = {}) {
   const n = limitOf({ limit });
   const packets = scan(home);
+  // The preview is advisory; apply rechecks each claim under the packet lock.
+  // A failed shared read still keeps every packet whose claim state is unknown.
+  let claimNames;
+  try { claimNames = listDir(jobsDir(home)); } catch { claimNames = null; }
   const roots = new Set();
   const known = new Set();
   const sessions = {};
@@ -608,7 +633,7 @@ function preview({ home, limit } = {}) {
   const realRoots = realRootsOf(packets);
   for (const [session, list] of Object.entries(packets)) {
     for (const p of list) if (p.outputDir) { roots.add(path.dirname(p.outputDir)); known.add(p.outputDir); }
-    const j = judge(home, session, list);
+    const j = judge(home, session, list, claimNames);
     const beyond = n ? new Set(bounded(j, n)) : new Set();
     // The same call apply makes: with a record in this session that cannot be read, nothing here can be shown to have n newer
     // usable packets, so no packet of the session is offered and each says why it is kept.
@@ -699,6 +724,7 @@ function apply({ home, limit } = {}) {
 
 // `_lockForTests` is for the owner-aware lock's own tests only.
 module.exports = {
-  claimPacket, claimForMarker, claimLatest, lookupPacket, validIdentity, releaseCommand, releaseClaim, recordKeep, preview, apply, UNCLEAR_SESSION,
+  checkPacket, claimPacket, claimForMarker, claimLatest, lookupPacket, validIdentity, claimCommand, releaseCommand, releaseClaim, recordKeep,
+  preview, apply, UNCLEAR_SESSION,
   _lockForTests: { withLock }, _removeForTests: { removeOne, scan, realRootsOf },
 };

@@ -162,6 +162,123 @@ describe("SeatLifecycleService.setEnv", () => {
   });
 });
 
+describe("SeatLifecycleService.setEnv compare-and-set (#5036)", () => {
+  let db: Database.Database;
+  let rigRepo: RigRepository;
+  let service: SeatLifecycleService;
+
+  beforeEach(() => {
+    db = createFullTestDb();
+    rigRepo = new RigRepository(db);
+    const tmux = { probeSession: async () => ({ state: "present" }) } as unknown as TmuxAdapter;
+    service = new SeatLifecycleService({ db, rigRepo, sessionRegistry: new SessionRegistry(db), eventBus: new EventBus(db), tmuxAdapter: tmux });
+  });
+  afterEach(() => db.close());
+
+  function seat(logicalId: string, env?: Record<string, string>) {
+    const rig = rigRepo.findRigsByName("env-rig")[0] ?? rigRepo.createRig("env-rig");
+    const node = rigRepo.addNode(rig.id, logicalId, { runtime: "claude-code", cwd: "/project", ...(env ? { env } : {}) });
+    const sessionName = `${logicalId.replace(".", "-")}@env-rig`;
+    new SessionRegistry(db).registerSession(node.id, sessionName);
+    return { node, sessionName };
+  }
+
+  const base = (sessionName: string) => ({ seatRef: sessionName, assignments: [] as string[], unset: [] as string[], reason: "cas" });
+
+  it("applies when every expected value and absence matches the stored env", async () => {
+    const { node, sessionName } = seat("dev.impl", { RESOURCE_DIGEST: "B", KEEP: "k" });
+    const result = await service.setEnv({
+      ...base(sessionName),
+      assignments: ["RESOURCE_DIGEST=A"],
+      expect: ["RESOURCE_DIGEST=B"],
+      expectAbsent: ["NEW_KEY"],
+    });
+    expect(result).toMatchObject({ ok: true, changed: true, saved: { RESOURCE_DIGEST: "A", KEEP: "k" } });
+    expect(rigRepo.readNodeEnv(node.id)).toEqual({ RESOURCE_DIGEST: "A", KEEP: "k" });
+  });
+
+  it("refuses when an expected value no longer matches, naming the key but never its values, and writes nothing", async () => {
+    const { node, sessionName } = seat("dev.impl", { RESOURCE_DIGEST: "actual-secret-C7" });
+    const result = await service.setEnv({
+      ...base(sessionName),
+      assignments: ["RESOURCE_DIGEST=rolled-back-A"],
+      expect: ["RESOURCE_DIGEST=expected-secret-B2"],
+    });
+    expect(result).toMatchObject({ ok: false, code: "env_expectation_conflict", conflictingKeys: ["RESOURCE_DIGEST"] });
+    if (result.ok) throw new Error("expected refusal");
+    expect(result.message).toContain("RESOURCE_DIGEST");
+    expect(result.message).not.toContain("expected-secret-B2");
+    expect(result.message).not.toContain("actual-secret-C7");
+    expect(rigRepo.readNodeEnv(node.id)).toEqual({ RESOURCE_DIGEST: "actual-secret-C7" });
+    expect(eventsOfType(db, "node.env_changed")).toEqual([]);
+  });
+
+  it("covers the A→B→C→A lost-update order: a concurrent C makes the stale B expectation conflict and C survives", async () => {
+    const { node, sessionName } = seat("dev.impl", { RESOURCE_DIGEST: "C" });
+    const result = await service.setEnv({
+      ...base(sessionName),
+      assignments: ["RESOURCE_DIGEST=A"],
+      expect: ["RESOURCE_DIGEST=B"],
+    });
+    expect(result).toMatchObject({ ok: false, code: "env_expectation_conflict" });
+    expect(rigRepo.readNodeEnv(node.id)).toEqual({ RESOURCE_DIGEST: "C" });
+  });
+
+  it("refuses when a key expected absent is set, and accepts expect-absent when it is unset", async () => {
+    const taken = seat("dev.taken", { LOCK: "yes" });
+    const conflict = await service.setEnv({ ...base(taken.sessionName), assignments: ["OTHER=1"], expectAbsent: ["LOCK"] });
+    expect(conflict).toMatchObject({ ok: false, code: "env_expectation_conflict", conflictingKeys: ["LOCK"] });
+    expect(rigRepo.readNodeEnv(taken.node.id)).toEqual({ LOCK: "yes" });
+
+    const free = seat("dev.free");
+    const ok = await service.setEnv({ ...base(free.sessionName), assignments: ["OTHER=1"], expectAbsent: ["LOCK"] });
+    expect(ok).toMatchObject({ ok: true, saved: { OTHER: "1" } });
+  });
+
+  it("checks every expectation and reports only the conflicting keys", async () => {
+    const { sessionName } = seat("dev.impl", { A: "1", B: "2", C: "3" });
+    const result = await service.setEnv({
+      ...base(sessionName),
+      assignments: ["D=4"],
+      expect: ["A=1", "B=WRONG", "C=3"],
+      expectAbsent: ["MISSING"],
+    });
+    expect(result).toMatchObject({ ok: false, code: "env_expectation_conflict", conflictingKeys: ["B"] });
+  });
+
+  it("validates expectation shapes before touching the stored env", async () => {
+    const { node, sessionName } = seat("dev.impl", { KEEP: "k" });
+    const bad = [
+      { expect: ["NOVALUE"] },
+      { expect: ["lower=1"] },
+      { expect: ["A=1", "A=2"] },
+      { expectAbsent: ["bad-name"] },
+      { expect: ["A=1"], expectAbsent: ["A"] },
+    ];
+    for (const extra of bad) {
+      const result = await service.setEnv({ ...base(sessionName), assignments: ["X=1"], ...extra });
+      expect(result, JSON.stringify(extra)).toMatchObject({ ok: false, code: "invalid_expectation" });
+    }
+    expect(rigRepo.readNodeEnv(node.id)).toEqual({ KEEP: "k" });
+    expect(eventsOfType(db, "node.env_changed")).toEqual([]);
+  });
+
+  it("does not echo a malformed expectation token that may carry a secret value", async () => {
+    const { sessionName } = seat("dev.impl");
+    const result = await service.setEnv({ ...base(sessionName), assignments: ["X=1"], expect: ["=supersecret-token"] });
+    expect(result).toMatchObject({ ok: false, code: "invalid_expectation" });
+    if (result.ok) throw new Error("expected refusal");
+    expect(result.message).not.toContain("supersecret-token");
+  });
+
+  it("allows setting a key together with expect-absent for that same key when it is currently unset (claim-once)", async () => {
+    const { node, sessionName } = seat("dev.impl");
+    const result = await service.setEnv({ ...base(sessionName), assignments: ["NEW_KEY=1"], expectAbsent: ["NEW_KEY"] });
+    expect(result).toMatchObject({ ok: true, saved: { NEW_KEY: "1" } });
+    expect(rigRepo.readNodeEnv(node.id)).toEqual({ NEW_KEY: "1" });
+  });
+});
+
 describe("POST /set-env with lists that aren't lists of strings", () => {
   it.each([JSON.stringify({ set: "A=1" }), JSON.stringify({ set: [1] }), JSON.stringify({ unset: [null] })])
     ("answers 400 for %s", async (body) => {
@@ -169,4 +286,27 @@ describe("POST /set-env with lists that aren't lists of strings", () => {
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ ok: false });
     });
+});
+
+describe("POST /set-env compare-and-set routing (#5036)", () => {
+  it("answers 400 when expect/expectAbsent are not lists of strings on the CAS route", async () => {
+    for (const body of [
+      JSON.stringify({ set: ["A=1"], expect: "A=1" }),
+      JSON.stringify({ set: ["A=1"], expect: [1] }),
+      JSON.stringify({ set: ["A=1"], expectAbsent: [null] }),
+    ]) {
+      const response = await seatRoutes.request("/set-env-cas/dev.impl", { method: "POST", headers: { "content-type": "application/json" }, body });
+      expect(response.status, body).toBe(400);
+      expect(await response.json()).toMatchObject({ ok: false });
+    }
+  });
+
+  it("refuses expectation fields on the unconditional /set-env route instead of ignoring them", async () => {
+    const response = await seatRoutes.request("/set-env/dev.impl", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ set: ["A=1"], expect: ["A=2"], reason: "r" }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ ok: false, code: "invalid_expectation" });
+  });
 });

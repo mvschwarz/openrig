@@ -4,6 +4,7 @@
 // whose stories open the team posts they came from; a team file as a post, line by line with each line's links. Every mention opens where
 // it lives, resolved live by the server (server/places/home.mjs); one that's gone says so.
 import { html, nothing } from "../../shell/tpl.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 
 const shortDay = (/** @type {string} */ d) => { const t = Date.parse(`${d}T12:00:00Z`); return Number.isFinite(t) ? new Date(t).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }) : d; };
 const plural = (/** @type {number} */ n, /** @type {string} */ one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -30,7 +31,11 @@ function mention(label, n, mentions, ctx) {
   if (m.kind === "url") return r?.href ? html`<a class="lnkin" href=${r.href} target="_blank" rel="noopener">${label}</a> <span class="sub" style="display:inline">${r.host ?? ""}</span>` : html`${label} <span class="gone">(not available)</span>`;
   if (m.kind === "decision") return r?.id && !r.unavailable ? html`<a class="lnkin" href=${ctx.href({ work: { decision: r.id } })}>${label}</a>${r.replaced ? html` <span class="gone">(replaced)</span>` : nothing}` : html`${label} <span class="gone">(not available)</span>`;
   if (m.kind === "change") { const code = html`<code class="sub" style="display:inline">${[r?.repo, String(r?.revision ?? "").slice(0, 8)].filter(Boolean).join(" ")}</code>`;
-    return r?.href ? html`<a class="lnkin" href=${r.href} target="_blank" rel="noopener">${label}</a> ${code}` : html`${label} ${code}`; }
+    // The change opens in Studio (Work › Change, read from a checkout here): in the drawer beside this page when the shell has one, else
+    // its own page. A modified click (a new tab) keeps the page link. The forge's own page stays beside it.
+    const open = (/** @type {MouseEvent} */ e) => { if (ctx.peek && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); ctx.peek({ kind: "change", ref: m.target }); } };
+    return html`<a class="lnkin" href=${ctx.href({ work: { change: m.target } })} @click=${open}>${label}</a> ${code}${
+      r?.href ? html` <a class="lnkin sub" style="display:inline" href=${r.href} target="_blank" rel="noopener">${/gitlab\.com/.test(r.href) ? "On GitLab" : "On GitHub"}</a>` : nothing}`; }
   if (r?.unchecked) return html`${label} <span class="gone">(not linked)</span>`;
   if (!r?.file) return html`${label} <span class="gone">(not available)</span>`;
   return html`<a class="lnkin" href=${ctx.href({ file: r.file })}>${label}</a>`;
@@ -99,10 +104,11 @@ function unmarked(l, ctx) {
 }
 /** A team file as a post: who did what, when, each line with its links. @param {any} dg @param {any} ctx */
 export function olderPost(dg, ctx) {
+  const nm = namesOf([dg.by, ...(dg.lines ?? []).map((/** @type {any} */ l) => l.who)].filter((a) => typeof a === "string" && a));   // one post's names
   const agents = new Set((dg.lines ?? []).map((/** @type {any} */ l) => l.who).filter(Boolean)).size;
   return html`<div class="front"><div class="fmast"><h2 class="fhead">${dg.title || dg.label || String(dg.team ?? "").replace(/-/g, " ")}</h2>
-    <span class="sub">By ${lname(dg.by)}${agents ? ` · ${plural(agents, "agent")}` : ""}${clockOf(dg.at, dg.date) ? ` · ${clockOf(dg.at, dg.date)}` : ""}</span></div>
-    <ul class="fdlines">${(dg.lines ?? []).map((/** @type {any} */ l) => html`<li><span class="sub">${lname(l.who)}${clockOf(l.at, dg.date) ? ` · ${clockOf(l.at, dg.date)}` : ""}</span><p>${withMentions(l.what, l.links, ctx)}</p>${unmarked(l, ctx)}</li>`)}</ul>
+    <span class="sub">By ${nm(dg.by)}${agents ? ` · ${plural(agents, "agent")}` : ""}${clockOf(dg.at, dg.date) ? ` · ${clockOf(dg.at, dg.date)}` : ""}</span></div>
+    <ul class="fdlines">${(dg.lines ?? []).map((/** @type {any} */ l) => html`<li><span class="sub">${nm(l.who)}${clockOf(l.at, dg.date) ? ` · ${clockOf(l.at, dg.date)}` : ""}</span><p>${withMentions(l.what, l.links, ctx)}</p>${unmarked(l, ctx)}</li>`)}</ul>
     ${dg.newerInvalid ? html`<p class="warn">The newest version of this couldn't be read, so you're seeing the one before it.</p>` : nothing}</div>`;
 }
 export { shortDay };

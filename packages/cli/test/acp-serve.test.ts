@@ -319,7 +319,7 @@ describe("rig acp serve", () => {
     await move("asker@team", "/api/queue/create", { qitemId: "qitem-ask-untagged", destinationSession: CALLER, body: "Which region?", summary: "Region?", nudge: false,
       humanQuestions: [{ id: "q1", question: "Which region?", options: [{ id: "eu", label: "EU" }, { id: "us", label: "US" }] }] });
     await move("asker@team", "/api/queue/create", { qitemId: "qitem-ask-db", destinationSession: CALLER, body: "Redis is faster; SQLite is already here.", summary: "Which store?", nudge: false,
-      tags: [`acp-session:${sessionId}`], humanQuestions: [{ id: "q1", question: "Which store?", options: [{ id: "a", label: "Redis" }, { id: "b", label: "SQLite", recommended: true }] }] });
+      tags: [`acp-session:${sessionId}`], humanQuestions: [{ id: "q1", question: "Which store?", irreversible: true, options: [{ id: "a", label: "Redis", irreversible: true }, { id: "b", label: "SQLite", recommended: true }, { id: "c", label: "Redis (can't be undone)" }] }] });
     const answered = await until(() => {
       const row = db.prepare("SELECT human_answers FROM queue_items WHERE qitem_id = 'qitem-ask-db'").get() as { human_answers: string | null };
       return row.human_answers ? JSON.parse(row.human_answers) : undefined;
@@ -330,8 +330,11 @@ describe("rig acp serve", () => {
     expect(await turn).toEqual({ stopReason: "end_turn" });
 
     expect(asked).toHaveLength(1);
-    expect(asked[0]!.toolCall).toMatchObject({ toolCallId: "qitem-ask-db#q1", title: "asker@team asks: Which store?" });
-    expect(asked[0]!.options).toEqual([{ optionId: "a", name: "Redis", kind: "allow_once" }, { optionId: "b", name: "SQLite (recommended)", kind: "allow_once" }]);
+    expect(asked[0]!.toolCall).toMatchObject({ toolCallId: "qitem-ask-db#q1", title: "asker@team asks: Which store? (can't be undone)" });
+    // A marked "Redis" and a label that already reads "Redis (can't be undone)" would show the same name: names that repeat carry their option's
+    // id, as the form's choices do (CodeRabbit on #5461).
+    expect(asked[0]!.options).toEqual([{ optionId: "a", name: "Redis (can't be undone) (a)", kind: "allow_once" }, { optionId: "b", name: "SQLite (recommended) (b)", kind: "allow_once" },
+      { optionId: "c", name: "Redis (can't be undone) (c)", kind: "allow_once" }]);
     const result = updates.filter((u) => u.toolCallId === "qitem-ask-db#q1").at(-1)!;
     expect(result.status).toBe("completed");
     expect((result.content as Array<{ content: { text: string } }>)[0]!.content.text).toBe("You answered: SQLite. asker@team gets it as your answer.");
@@ -660,7 +663,7 @@ describe("rig acp serve", () => {
     const task = await until(() => rowsTo("asker7@team")[0], "the work row");
     await move("asker7@team", `/api/queue/${task.qitem_id}/claim`, {});
     await move("asker7@team", "/api/queue/create", { qitemId: "qitem-ask-replayed", destinationSession: CALLER, body: "Redis or SQLite", summary: "Store?", nudge: false,
-      tags: [`acp-session:${sessionId}`], humanQuestions: [{ id: "q1", question: "Which store?", options: [{ id: "a", label: "Redis" }, { id: "b", label: "SQLite" }] }] });
+      tags: [`acp-session:${sessionId}`], humanQuestions: [{ id: "q1", question: "Which store?", irreversible: true, options: [{ id: "a", label: "Redis" }, { id: "b", label: "SQLite" }] }] });
     await until(() => ((db.prepare("SELECT human_answers FROM queue_items WHERE qitem_id = 'qitem-ask-replayed'").get() as { human_answers: string | null }).human_answers ? true : undefined), "the answer");
     await move("asker7@team", `/api/queue/${task.qitem_id}/update`, { state: "done", closureReason: "no-follow-on", resolution: "SQLite it is." });
     await turn;
@@ -671,7 +674,8 @@ describe("rig acp serve", () => {
     await second.client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
     expect(await second.client.request("session/load", { sessionId, cwd: "/tmp", mcpServers: [] })).toEqual({});
     expect(second.updates.map((u) => u.sessionUpdate)).toEqual(["user_message_chunk", "tool_call", "tool_call_update", "tool_call", "agent_message_chunk"]);
-    expect(second.updates[3]).toMatchObject({ toolCallId: "qitem-ask-replayed#q1", status: "completed", title: "asker7@team asks: Which store?" });
+    // Replayed as it was asked: a question marked irreversible keeps its mark (CodeRabbit on #5461).
+    expect(second.updates[3]).toMatchObject({ toolCallId: "qitem-ask-replayed#q1", status: "completed", title: "asker7@team asks: Which store? (can't be undone)" });
     expect((second.updates[3]!.content as Array<{ content: { text: string } }>).map((c) => c.content.text)).toEqual(["Redis or SQLite", "You answered: SQLite."]);
     expect(messages(second.updates).at(-1)).toBe(`asker7@team closed ${task.qitem_id} done.\n\nSQLite it is.`);
     expect(asked).toEqual([]);

@@ -48,7 +48,7 @@ sources. `removeByRef()` removes the selected pack directory and rescans, but re
 shipped builtin packs. Library mutation and lookup share ref validation.
 
 `packages/daemon/src/domain/context-packs/manifest-parser.ts` parses manifests.
-Its supported file suffixes include Markdown/YAML/text and `.sh`, `.ts`, `.mjs`,
+Its supported file suffixes include Markdown/YAML/text and `.sh`, `.ts`, `.mjs`, `.cjs`,
 `.py` helper assets. Those assets are served as text; pack assembly does not execute them.
 The parser also validates atom metadata and named profiles.
 
@@ -66,7 +66,10 @@ These are separate projections:
 
 Situation composition selects fresh atoms for `fresh`, fresh plus handover atoms for
 `handover`, and post-compaction plus handover atoms for `post-compaction`. Runtime
-selection is Claude or Codex, with `any` atoms applicable to either. Required atoms join
+selection preserves each built-in or registered community harness's own name (`claude-code` uses the `claude`
+manifest key), with `any` atoms applicable to all.
+The request checks the daemon's existing community preset registration; unknown runtimes fail without a Claude
+fallback. Manifest validation checks name syntax independently of host registration. Required atoms join
 the selection; missing dependencies or runtime-incompatible dependencies fail composition.
 The output is ordered by atom order, then ID. Profile-only atoms are excluded from ordinary
 situation selection, but the dependency closure doesn't check that flag, so one can still join
@@ -185,8 +188,8 @@ The guard keys its result by image name, not version: every version of one name 
 status computed for the last-listed version, carrying that version's image ID. The delete
 route looks up by image ID, so on delete only that last-listed version of a name is matched,
 and its other versions are deleted without `force` even when pinned. `rig agent-image prune`
-sends a dry run unless `--force` is given, and `--force` also overrides the guard, so a
-guarded real prune is reachable only through the HTTP route.
+sends a dry run unless `--force` is given without `--dry-run`, and `--force` also overrides
+the guard, so a guarded real prune is reachable only through the HTTP route.
 
 The routes mount at `/api/agent-images` and expose list/sync, snapshot/fork,
 entry/preview, pin/unpin, delete and prune.
@@ -326,10 +329,54 @@ occupant generation, the policy becoming disabled, or the deadline passing stops
 that clearly wasn't sent is retried at most three times; an uncertain prep or `/compact` is
 never replayed.
 
-The restore prompt names a restore-pending marker at
-`compaction/restore-pending/<session>.json` in the OpenRig home, which the `openrig-core`
-PreCompact hook writes. A per-seat `compaction/post-compact-extra/<session>.md` is preferred
-over the global extra file, and an extra file that declares a different seat is refused.
+The operational restore-pending marker stays at `compaction/restore-pending/<session>.json`
+in the OpenRig home. For Claude seats with a registered launch project, the restore request
+names immutable reading copies of that marker and the selected extra instructions inside
+the project's ignored `.openrig/compaction/` area. A per-seat
+`compaction/post-compact-extra/<session>.md` is preferred over the global extra file, and an
+extra file that declares a different seat is refused before copying. The marker's packet
+path and its hold/release identity stay unchanged, including older pending packets.
+For private transcript/instruction contents, possible size and Docker/sync/archive exclusions,
+see [private Claude compaction files](../../reference/agent-startup-guide.md#private-claude-compaction-files).
+Configured relative extra paths resolve against the launch project before the seat check,
+reading copy and exact-file read grant are selected.
+Unchanged marker/extra snapshots are named by their content and reused on restore-request
+retries. A changed source gets a new immutable snapshot; an existing file is reused only
+when its complete contents match. Two seats keep their own filename prefixes.
+
+New packets default to `.openrig/compaction/packets/` in the launch project. `--out` and the seat's
+own `OPENRIG_COMPACTION_OUT_ROOT` select a final root, without mirroring conversation text into
+the project. A daemon root is passed separately in `OPENRIG_COMPACTION_PACKET_ROOT` and used
+after the seat's value, except when it equals the home default: that value is ignored as a
+legacy default even if explicitly configured in the daemon. Packet claims, release and opt-in limits follow each job's recorded
+output directory, so they cover project-local packets too. Full shortened Claude restore
+and refocus hook text is also saved in `.openrig/compaction/`, with an exclusive filename
+and owner-only mode. Codex's saved hook text is unchanged.
+
+The launch project may have a symlinked spelling, but `.openrig`, `compaction` and the
+selected `packets` component must be ordinary directories at their canonical project-local
+paths. All existing components are checked before creating missing ones; a linked storage
+component uses home fallback. A nonempty ignore file must be an ordinary two-byte `*\n`
+file and is never replaced. New ignore files are written completely before linking into
+place; an empty ordinary file in owned storage can be repaired after an older failed write.
+Filesystems without hard links retain exclusive creation, with cleanup on a failed write.
+Packet read-block warnings compare physical paths on both sides.
+
+When creating or writing project storage fails, the existing home fallback for complete
+hook text remains. When a local marker/extra copy cannot be saved, the request names its
+original source rather than dropping that reading instruction. Both fallbacks warn that
+Claude's read policy may block the outside path. A failed read or save is a named gap; the remaining
+restore instructions and bounded hook text are still delivered. This does not detect or
+change Claude's working-directory read block or widen its working directories. Other external reading
+sources, explicit packet roots and older packets can still be blocked.
+The packet writer's shared project helper travels inside the skill folder, so a copied
+skill still chooses local storage. A script copied alone retains explicit output roots
+and home fallback without requiring the surrounding plugin.
+
+Two seats sharing a launch project can read that project's restore material: filenames
+separate deliveries but are not an isolation boundary. Project owners clean up reading
+copies and saved long hook text, as they do restore maps; there is no automatic expiry.
+Packet retention only removes tracked packet folders, never these delivery snapshots.
 
 `rig compact <session>` (`packages/cli/src/commands/compact.ts`) runs the same sequence
 manually through `/api/compaction/trigger`, `cancel` and `state`, which use the terminal

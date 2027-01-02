@@ -311,9 +311,10 @@ describe("rig scope slice create", () => {
     const proof = fs.readFileSync(proofPath, "utf8");
     expect(proof).toContain("# PROOF — OPR.0.3.2.2 Proof Contract");
     expect(proof).toContain("Closed by:");
-    expect(proof).toContain("## What this proves");
-    expect(proof).toContain("## Artifacts (media in proof/)");
+    expect(proof).toContain("## Result");
     expect(proof).toContain("## Residue / caveats (if any)");
+    // Each R gets its `## R<n>` section as it's proven: a fresh PROOF.md has none, so Studio reads it as nothing proven yet.
+    expect(proof).not.toMatch(/^## R\d+\s*$/m);
   });
 
   it("adds a new slice to explicit mission composition in stable order", async () => {
@@ -1799,6 +1800,28 @@ describe("rig scope repair frontmatter conformance (OPR.0.4.1.6 FR-4)", () => {
     expect(fs.existsSync(path.join(slice, "PROGRESS.md"))).toBe(true);
     expect(fs.existsSync(path.join(slice, "PROOF.md"))).toBe(true);
     expect(fs.statSync(path.join(slice, "proof")).isDirectory()).toBe(true);
+  });
+
+  it("backfills the whole Intent section on one line, and the title when the section is empty", async () => {
+    const mission = path.join(substrate.missionsRoot, "wrapped-intent");
+    writeFile(path.join(mission, "README.md"),
+      "# CSV import\n\n## Intent\n\nLet a person upload a CSV file and see which rows\nwere rejected.\n\nNever delete data.\n\n## Scope\n\n- parser\n");
+    const slices = {
+      "01-crlf": ["# Parse\r\n\r\n## Intent\r\n\r\nRead the file row\r\nby row.\r\n\r\n## Mini-requirements\r\n", "Read the file row by row."],
+      "02-last-section": ["# Report\n\n## Intent\nShow the\nreport.\n", "Show the report."],
+      "03-empty": ["# Export the errors\n\n## Intent\n\n## Mini-requirements\n\n1. Export as CSV\n", "Export the errors"],
+      "04-placeholder": ["# Import the rest\n\n## Intent\n\n[What this is for]\n\n## Mini-requirements\n", "Import the rest"],
+      "05-brackets": ["# Sign in\n\n## Intent\n\n[ABC-12] Let people sign in.\nSee also [the plan]\n", "[ABC-12] Let people sign in. See also [the plan]"],
+    } as const;
+    for (const [name, [readme]] of Object.entries(slices)) writeFile(path.join(mission, "slices", name, "README.md"), readme);
+
+    const result = await run(["mission", "repair", "wrapped-intent", "--json"], substrate.missionsRoot);
+    expect(result.exitCode).toBe(0);
+    expect(readFrontmatter(path.join(mission, "SPEC.md")).intent)
+      .toBe("Let a person upload a CSV file and see which rows were rejected. Never delete data.");
+    for (const [name, [, intent]] of Object.entries(slices)) {
+      expect(readFrontmatter(path.join(mission, "slices", name, "SPEC.md")).intent).toBe(intent);
+    }
   });
 
   it("keeps current NOTES.md authoritative when both names exist", async () => {

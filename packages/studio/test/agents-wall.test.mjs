@@ -507,6 +507,21 @@ test("readBatch: with 224 agents and 10 visible, every batch is visible tiles (p
   assert.equal(readBatch(list, 24, new Set(), new Set(), new Map()).length, 24, "before the first layout: the first tiles in wall order");
 });
 
+test("a plain-shell rig send folds as a delivery from OpenRig, with either of its footers, batched or stray", () => {
+  const env = (footer) => `From: <unknown sender>\nTo: me@r\nSent: 12-26 18:00Z\n---\nplease look at the build\n---\n${footer}`;
+  const routed = "\u21a9 Sent from a plain shell, so there's no sender to reply to. Its default return route is ada@external, this machine's default person. To ask them, which grants no approval: rig queue create --destination ada@external --human-intent decision --summary \"<one line>\" --body \"...\" --verify (it shows in their Needs you, and their answer comes back to you).";
+  const none = "\u21a9 Sent from a plain shell, so there's no sender to reply to. No return route is attached: no person is registered. rig gateway human list --json lists who's registered; rig gateway human add registers a person, and rig gateway default <id> chooses the default.";
+  for (const footer of [routed, none]) {
+    assert.deepEqual(deliveredBlocks(env(footer))?.map((b) => [b.sender, b.summary]), [["OpenRig", "please look at the build"]], footer.slice(0, 80));
+    assert.deepEqual(deliveredBlocks(env(footer) + env(footer))?.map((b) => [b.sender, b.summary]), [["OpenRig", "please look at the build"], ["OpenRig", "please look at the build"]], "batched");
+    assert.deepEqual(deliveredBlocks(env(footer) + "\n---\n" + footer)?.map((b) => [b.sender, b.summary]), [["OpenRig", "please look at the build"]], "a stray footer drops");
+  }
+  // Only Core's whole fixed opening is a footer: a person's own line that merely starts with the same words stays theirs.
+  const mixed = "From: helper@demo\nTo: me@demo\n---\nplease look at the build\n---\n\u21a9 Reply: rig send helper@demo \"...\"\n\u21a9 Sent from a plain shell command; please keep its output.";
+  assert.deepEqual(deliveredBlocks(mixed)?.map((b) => b.person ? ["me", b.summary] : [b.sender, b.summary]),
+    [["helper", "please look at the build"], ["me", "\u21a9 Sent from a plain shell command; please keep its output."]]);
+});
+
 test("Core's wake notices read 'From OpenRig' though sent with the resolving seat as From: (Northwind); a seat's own words keep its name", () => {
   const env = (body) => `From: workshop-build@ws\nTo: workshop-lead@ws\nSent: 11-20 12:49Z\n---\n${body}\n---\n↩ Reply: rig send workshop-build@ws "..."`;
   for (const body of ["Blocker qitem-20261120124500-abcdef12 resolved; parked qitem qitem-20261120124000-12345678 is pending. Resume the recorded continuation and update the row.",

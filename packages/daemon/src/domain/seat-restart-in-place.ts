@@ -23,6 +23,7 @@ import type { RunningCodexLaunch } from "../adapters/codex-runtime-adapter.js";
 import { emittedEffortFromArgv } from "./seat-effort.js";
 import { CODEX_NETWORK_DEFAULT_OVERRIDE } from "./codex-network-default.js";
 import { CODEX_CONVERSATION_PLUGIN_OFF } from "./codex-core-plugin-install.js";
+import { CODEX_REVIEWER_PERSON_OVERRIDE } from "./codex-approvals.js";
 import { CODEX_NON_LOGIN_SHELL_OVERRIDE } from "./native-resume-probe.js";
 import { launchDirEnv } from "./seat-launch-environment.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
@@ -1008,6 +1009,13 @@ function nodeLaunchScript(argv: string[]): string | undefined {
   return undefined;
 }
 
+/** Only the Node entry script identifies the npm launcher. A later argument can mention Codex anywhere. */
+export function isCodexNodeScript(argv: string[]): boolean {
+  const script = nodeLaunchScript(argv);
+  return !!script && nodePath.isAbsolute(script)
+    && (nodePath.basename(script) === "codex" || script.endsWith("/bin/codex.js"));
+}
+
 /** The Codex process and its Codex launcher ancestors, deepest first, up to the pane root. */
 function codexChain(rows: NativeProcessRow[], deepest: NativeProcessRow, panePid: number,
   launcherFacts: ReadonlyMap<number, ProcessFacts | null>): NativeProcessRow[] {
@@ -1023,12 +1031,9 @@ function codexChain(rows: NativeProcessRow[], deepest: NativeProcessRow, panePid
     const facts = launcherFacts.get(parent.pid);
     const mainThreadNode = name === "MainThread" && nodePath.basename(facts?.exe ?? "") === "node";
     // ps flattens argument boundaries; only exact argv can distinguish an option value from the entry script.
-    const script = mainThreadNode ? nodeLaunchScript(facts?.argv ?? []) : undefined;
-    const codexScript = !!script && nodePath.isAbsolute(script)
-      && (nodePath.basename(script) === "codex" || script.endsWith("/bin/codex.js"));
     const launcher = /^codex/i.test(name)
       || (name === "node" && processArgv(parent.command).some((arg) => /codex/i.test(arg)))
-      || (mainThreadNode && codexScript);
+      || (mainThreadNode && isCodexNodeScript(facts?.argv ?? []));
     if (!launcher) break;
     chain.push(parent);
     current = parent;
@@ -1166,14 +1171,18 @@ export function parseEffectiveSettings(argv: string[]): EffectiveSettings {
 const DEVELOPER_INSTRUCTIONS_DRIFT = "config developer_instructions";
 
 /** Which settings differ. Config overrides are named by key only; their values may be paths. OpenRig's own exact
- *  override that leaves the person's conversation plugin out of a seat is no drift: a seat started before OpenRig
- *  passed it, in a home that names the plugin, gains it on restart. Any other value of that key still differs. */
+ *  override that leaves the person's conversation plugin out of a seat is no drift, and so is the one naming the person as
+ *  approvals reviewer when the relaunch passes it: a seat started before OpenRig passed them gains them on restart. The
+ *  reviewer override on the running Codex that the relaunch drops (a config now names a reviewer) differs, so who answers
+ *  approvals doesn't change without the person knowing. Any other value of those keys still differs. */
 function settingsDrift(running: EffectiveSettings, relaunch: EffectiveSettings): string[] {
   const differs: string[] = [];
   for (const key of ["model", "profile", "sandbox", "approval"] as const) if (running[key] !== relaunch[key]) differs.push(key);
   if (running.bypass !== relaunch.bypass) differs.push("approval/sandbox bypass");
   const configKey = (entry: string) => entry.split("=")[0]!;
-  const owned = (entries: string[]) => entries.filter((entry) => entry !== CODEX_CONVERSATION_PLUGIN_OFF);
+  const reviewerKept = relaunch.config.includes(CODEX_REVIEWER_PERSON_OVERRIDE);
+  const owned = (entries: string[]) => entries.filter((entry) => entry !== CODEX_CONVERSATION_PLUGIN_OFF
+    && !(reviewerKept && entry === CODEX_REVIEWER_PERSON_OVERRIDE));
   const a = new Set(owned(running.config));
   const b = new Set(owned(relaunch.config));
   const keys = new Set([...owned(running.config).filter((entry) => !b.has(entry)), ...owned(relaunch.config).filter((entry) => !a.has(entry))].map(configKey));

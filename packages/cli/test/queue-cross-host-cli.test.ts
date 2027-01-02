@@ -418,6 +418,17 @@ describe("rig queue: the daemon's answers for network destinations (0.8.2)", () 
     expect(process.exitCode).toBeUndefined();
   });
 
+  // And its words that the same id was pushed to a host earlier and may have arrived there, so this may be a second
+  // delivery. Red before: text output never printed them.
+  it("the daemon's possible-duplicate advisory prints on stderr beside the result", async () => {
+    const words = "qitem qitem-local-1 was pushed from here to host 'box-c' earlier, and whether that push arrived there isn't known, so this request may be a second delivery of the same work.";
+    const { deps } = answering(201, { ...NETWORK_ANSWER, advisories: [{ code: "possible_duplicate", message: words }] });
+    await create(deps);
+    expect(stdout).toEqual(["Sent to orch-lead@acme@box-c over the network."]);
+    expect(stderr).toContain(`Note: ${words}`);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("a network create the hub refused prints its words on stderr and exits 1", async () => {
     const { deps } = answering(201, { ...NETWORK_ANSWER, state: "refused", message: "No agent at orch-lead@acme@box-c on this network." });
     await create(deps);

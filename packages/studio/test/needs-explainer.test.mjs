@@ -2,7 +2,7 @@
 // and the session summary. Invented daemon and page context.
 import test, { beforeEach, afterEach } from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 import {handle as needsHost,_resetPathCache} from '../server/places/needs.mjs';import {_closeStores,_resetAgents} from '../server/places/lib/context.mjs';
-import needs, { ownerOf, askeeOf, threadOf, sessionWords } from '../web/places/needs/index.mjs';
+import needs, { ownerOf, askeeOf, threadOf, sessionWords, WITHDRAW, RESUMED_WORDS } from '../web/places/needs/index.mjs';
 import { fakeEl } from './browser/tpl-string.mjs';
 
 const dirs=[];
@@ -88,15 +88,13 @@ const draw=async(items,r={},{store=null,x={},has=()=>true,agents=null,lead}={})=
   return {html:e.innerHTML,kept};
 };
 
-test('on the page, an open card dims the rest (visual only), shows its path, and Ask stays inside the card',async()=>{
+test('on the page, an open card shows its path, and Ask stays inside the card',async()=>{
   const path={through:[{kind:'agent',name:'builder',address:'builder@team'},{kind:'unknown',address:'lead@team'}],settled:2};
   const {html}=await draw([itemOf('a',{path}),itemOf('b')],{open:'a'});
-  assert.match(html,/class="feed focus"/);
   assert.match(html,/Came up through builder → lead · 2 already settled below you/);
   assert.match(html,/data-tstart="a"[^>]*>Ask lead</,'the owner is asked here, not in another tab (the owner\'s name, no "about this")');
   assert.doesNotMatch(html,/data-ask="a"/);
   const closed=(await draw([itemOf('a',{path}),itemOf('b')])).html;
-  assert.doesNotMatch(closed,/feed focus/,'nothing open: nothing dimmed');
   assert.match(closed,/Came up through builder → lead</,'a closed card says the path without the count');
   assert.doesNotMatch(closed,/already settled/);
   // A Studio-in-Core desk has no network module but does serve conversations, so the thread is
@@ -128,7 +126,7 @@ test('multi-machine: another machine\'s card keys by <machine>/<id>, is asked th
   const remote = itemOf('qitem-20261123000009-99999999', { machine: 'laptop', path: null });
   const { html } = await draw([remote, itemOf('b')], { open: 'laptop/qitem-20261123000009-99999999' });
   assert.match(html, /data-open="laptop\/qitem-20261123000009-99999999"/);
-  assert.match(html, /class="feed focus"/, 'focus works on a remote card too');
+  assert.match(html, /class="ask-card open"/, 'a remote card opens too');
   assert.doesNotMatch(html, /data-tstart="laptop\//, 'home\'s conversations can\'t reach another machine\'s agent');
   assert.match(html, /data-ask="laptop\/qitem-20261123000009-99999999"/);
   assert.doesNotMatch(html.split('data-open="b"')[0], /Came up through/);
@@ -156,6 +154,31 @@ test('who Ask talks to: the owner, else the lead; another machine\'s card keeps 
   assert.doesNotMatch(noLead,/data-tstart="c"/);
   assert.match(noLead,/Add a note to this request/);
   assert.match(noLead,/data-send="c"[^>]*>Add note</);
+});
+
+test('a kernel card asks and declines the seat as people know it: Ask your Advisor, we\'ll tell your Advisor',async()=>{
+  const adv={kind:'agent',name:'advisor-lead',address:'advisor-lead@kernel'};
+  const card=itemOf('k',{asker:adv});
+  const html=(await draw([card],{open:'k'},{has:(k)=>k!=='network',lead:'operator-agent@kernel'})).html;
+  assert.match(html,/data-tstart="k"[^>]*>Ask your Advisor</,'the owning kernel seat by its role, never its address');
+  assert.doesNotMatch(html,/advisor-lead|operator-agent/,'no kernel address anywhere on the page');
+  assert.match(html,/we'll tell your Advisor\./,'Decline names it too');
+  assert.equal(WITHDRAW.told('your Advisor'),"Your Advisor is told you won't answer it.",'a capital at the sentence start');
+  assert.equal(WITHDRAW.done('your Advisor'),"Declined. Your Advisor is told you won't answer this.");
+  assert.equal(WITHDRAW.told('Sam'),"Sam is told you won't answer it.",'any other name as it is');
+  assert.equal(RESUMED_WORDS.done('your Advisor'),'Your Advisor finished it.','what happened next opens with it too');
+  // The thread under an opened card: the agent's lines and the box below them.
+  const e=fakeEl({innerHTML:'',contains:()=>true,querySelector:()=>null,addEventListener(){}}), ac=new AbortController();
+  const api=async(p)=>p.startsWith('/api/studio/agents/advisor-lead%40kernel/conversation')
+    ? {ok:true,canSend:true,messages:[{from:'me',text:'Which one?',about:{item:'k'}},{from:'agent',text:'The first.'}]}
+    : p==='/api/studio/agents'?null:body([card]);
+  await needs.main(e,{layer:'current',stream:'all',open:'k'},{api,href:()=>'/needs',badge(){},go(){},has:()=>true,lead:'operator-agent@kernel',
+    store:{get:(k,d=null)=>d,set(){}}},ac.signal);
+  for(let n=0;n<5;n++) await new Promise((res)=>setTimeout(res,0));
+  ac.abort();
+  assert.match(e.innerHTML,/<b>Your Advisor<\/b>/,'its answer is signed with its name, capitalised');
+  assert.match(e.innerHTML,/Your questions for your Advisor about this/);
+  assert.doesNotMatch(e.innerHTML,/advisor-lead|operator-agent/,'no kernel address in the thread either');
 });
 
 test('an ancestor that can\'t be read means no line, never a path with a silent gap',async()=>{

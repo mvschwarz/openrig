@@ -11,8 +11,8 @@ applies-when: |
   the topology navigation/overlay contracts.
 siblings: [shell-and-routing.md, project-and-for-you.md]
 prerequisite-reads: [../README.md, shell-and-routing.md]
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: d4dd47ed506966bbea252753e1039dbd66223540
+last-updated: 2026-12-25
 ---
 
 # UI Topology — Graph/Table/Terminal, HotPotato, ActivityRing
@@ -21,7 +21,10 @@ Topology is a scoped workspace with graph, table, and terminal views at the
 `/topology` route family (`shell-and-routing.md` §3). It is the operator's
 live picture of host → rig → pod → seat.
 
-> Verified against source at `e8f0ab34` (package version 0.6.7). The web UI
+> Verified against source at `d4dd47ed` (package version 0.7.1). This is the
+> classic UI (`packages/ui`), served under `/classic/` since 0.8.0
+> (`docs/reference/classic-ui-migration.md`), so the route family is
+> `/classic/topology…` in a browser. The web UI
 > is in maintenance mode (`docs/reference/developing.md`). The source file
 > that defines the hybrid nodes is `HybridTopologyNodes.tsx` (DESIGN.md's
 > implementation reference).
@@ -31,8 +34,8 @@ live picture of host → rig → pod → seat.
 > `HybridAgentNode` and `HybridPodGroupNode` are exports inside
 > `packages/ui/src/components/topology/HybridTopologyNodes.tsx`, not
 > top-level files (`HybridPodGroupNode = memo(...)` at
-> `HybridTopologyNodes.tsx:101`; `HybridAgentNode = memo(HybridAgentNodeInner,
-> ...)` at `:321`).
+> `HybridTopologyNodes.tsx:108`; `HybridAgentNode = memo(HybridAgentNodeInner,
+> ...)` at `:330`).
 
 Components in `packages/ui/src/components/topology/`:
 
@@ -76,13 +79,17 @@ Components in `packages/ui/src/components/topology/`:
 The rig and pod graphs are not the hybrid graph: rig and pod scopes render
 `components/RigGraph.tsx` (`RigNode` cards, `graph-layout.ts` layout),
 sharing `HotPotatoEdge` and `useTopologyActivity`. Rig scope's Overview tab
-renders `RigOverviewTab` (`RigSpecDisplay`); pod scope's is a placeholder.
+renders `RigOverviewTab`: the running rig's current configuration, exported
+from this instance (`useRigSpecExport`, `GET /api/rigs/:rigId/spec`) and shown
+through `RigSpecDisplay` (YAML while the preview loads). With a remote host
+selected it shows "current rig spec unavailable"; it never substitutes a library
+template. Pod scope's is a placeholder.
 On narrow viewports the graph tab falls back to the table.
 
 > Source: `topology/TopologyViewModeTabs.tsx` (`HOST_SCOPE_TABS`,
 > `RIG_POD_SCOPE_TABS`, `SEAT_SCOPE_TABS`); `topology/ScopePages.tsx`
-> (`TerminalLauncher` `:270`, `RigGraph` `:322`/`:437`, `RigOverviewTab`
-> `:342`, `useOverlayForActiveTab`); `topology/TerminalPreviewPopover.tsx`
+> (`TerminalLauncher` `:272`, `RigGraph` `:324`/`:416`, `RigOverviewTab`
+> `:344`, `useOverlayForActiveTab`); `topology/TerminalPreviewPopover.tsx`
 > (`progressive`); `topology/TopologyTerminalView.tsx` (`SAFE_N` `:35`).
 
 > Note (vs `DESIGN.md` "Topology"): DESIGN.md lists the exported brand
@@ -129,8 +136,9 @@ importer (tests only). `topology-activity.ts` computes ring states and
 hot-potato edges, and `activity-visuals.ts` the rollups and activity dots.
 Runtime/tool identity on the cards comes from the central
 `lib/runtime-brand.ts` / `lib/tool-brand.ts` and
-`components/graphics/RuntimeMark.tsx` (runtimes: Claude Code, Codex, Pi,
-OMP, terminal, unknown). Do not duplicate brand logic (DESIGN.md "Do
+`components/graphics/RuntimeMark.tsx` (built-in runtimes: Claude Code, Codex,
+Pi, OMP, terminal; any other named runtime gets a plain generic mark with its
+own name; only a missing runtime shows as unknown). Do not duplicate brand logic (DESIGN.md "Do
 not").
 
 ## See also

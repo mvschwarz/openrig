@@ -57,7 +57,8 @@ test("a conversation that doesn't open with OpenRig's notice folds nothing: the 
 
 test("the page draws it as one muted line that opens, its time the first message's, every message as its usual row", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /const lead = startupRun\(messages\);\n\s+const entries = lead \? \[\{ key: `started:\$\{keys\[0\]\}`, started: messages\.slice\(0, lead\) \}, \.\.\.foldEntries\(messages\.slice\(lead\), keys\.slice\(lead\)\)\] : foldEntries\(messages, keys\);/);
+  assert.match(src, /const entries = foldThread\(view, keys, gap\);/, "the whole thread drawn: pages read above the newest window, then it");
+  assert.match(src, /const lead = gap > 0 \? Math\.min\(startupRun\(messages\), gap\) : startupRun\(messages\);[\s\S]*?return lead \? \[\{ key: `started:\$\{keys\[0\]\}`, started: messages\.slice\(0, lead\) \}, \.\.\.rest\] : rest;/, "its startup run first (foldThread)");
   assert.match(src, /<div class="msg other event" data-started=\$\{e\.started\.length\}><details class="orig"><summary class="sub">\$\{STARTED_WORDS\.started\(e\.started\[0\]\?\.at \? when\(e\.started\[0\]\.at\) : ""\)\}<\/summary>\$\{e\.started\.map\(\(m\) => row\(m\)\)\}<\/details><\/div>/);
   assert.match(src, /e\.started \? startedEntry\(e\)/);
 });

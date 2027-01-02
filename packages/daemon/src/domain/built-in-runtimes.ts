@@ -2,6 +2,11 @@
  *  preset can't take one of these names. */
 export const BUILT_IN_RUNTIMES: ReadonlySet<string> = new Set(["claude-code", "codex", "pi", "omp", "omp-tui", "terminal", "stub"]);
 
+/** The preset's filename/name grammar, shared with declarative runtime selectors. */
+export function isCommunityHarnessName(name: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{0,62}$/.test(name);
+}
+
 /** A runtime name that isn't built in names a community harness. */
 export function isCommunityHarnessRuntime(runtime: string | null | undefined): runtime is string {
   return !!runtime && !BUILT_IN_RUNTIMES.has(runtime);

@@ -441,9 +441,10 @@ function evaluatePassiveCeremony(o: Extract<HealthDetectorObservation, { kind: "
   // needs recent activity, a clearing needs only a current read of complete, unchanged evidence.
   const recent = current && o.lastObservedAt !== null && Date.parse(o.source.freshness.evaluatedAt) - Date.parse(o.lastObservedAt) <= policy.freshnessSeconds * 1000;
   const complete = c.missingFacts.length === 0 && !result?.missingFacts.length;
-  const known = recent && complete && result?.conclusion === "established" && result.boundedAuthority !== null;
-  const ratio = known ? o.coordinationTransitions / Math.max(result.outcomes.length, 1) : null;
-  const cleared = current && complete && (result?.conclusion === "false-positive" || (known && (result.boundedAuthority || ratio! < policy.thresholds.ceremonyRatio)));
+  const established = complete && result?.conclusion === "established" && result.boundedAuthority !== null;
+  const known = recent && established;
+  const ratio = current && established ? o.coordinationTransitions / Math.max(result.outcomes.length, 1) : null;
+  const cleared = current && complete && (result?.conclusion === "false-positive" || (established && (result.boundedAuthority || ratio! < policy.thresholds.ceremonyRatio)));
   c.stage = cleared ? "cleared" : known ? "confirmed" : !current || c.assessment || c.missingFacts.length ? "indeterminate" : "needs-diagnosis";
   const count = `${o.coordinationTransitions} coordination transitions in the declared ${o.lineageId} handoff family`;
   const explanation = ratio === null ? `${count}; no ratio is computed. Product progress and the selected SDLC boundary require agent judgment.`

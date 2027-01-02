@@ -43,6 +43,9 @@ function typesLeftOut(omit: readonly string[]): string {
   return omit.length ? ` AND type NOT IN (${omit.map(() => "?").join(", ")})` : "";
 }
 
+/** How far seqAtOrAfter walks back over events written out of time order (a clock that stepped back). */
+export const SEQ_WALK_BACK = 64;
+
 export class EventBus {
   private subscribers = new Set<Subscriber>();
   private activeEnvelope: ActiveEnvelope | null = null;
@@ -447,6 +450,36 @@ export class EventBus {
     } finally {
       this.drainingNotifyRows = false;
     }
+  }
+
+  /** The first seq at or after a time, found by halving over seq (there's no time index): about 20 primary-key reads for a million
+   *  events. created_at is "YYYY-MM-DD HH:MM:SS" (UTC). Live's catch-up and replay pages start here. Best effort: created_at isn't assumed
+   *  to rise with seq (a clock that stepped back; queue-retention.ts says the same), so after the halving it walks back over the
+   *  SEQ_WALK_BACK events before it, across any dip, and starts at the earliest one at or after the time: a page may then hold an event
+   *  from before the time (the dip's own), never a gap. Past that bound it's best effort. */
+  seqAtOrAfter(atMs: number): number {
+    const at = new Date(atMs).toISOString().replace("T", " ").slice(0, 19);
+    const first = this.db.prepare("SELECT created_at FROM events WHERE seq >= ? ORDER BY seq LIMIT 1");
+    let lo = 0, hi = this.maxSeq() + 1;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2), row = first.get(mid) as { created_at: string } | undefined;
+      if (row && row.created_at < at) lo = mid + 1; else hi = mid;
+    }
+    const before = this.db.prepare("SELECT seq, created_at FROM events WHERE seq < ? ORDER BY seq DESC LIMIT 1");
+    let start = lo, cursor = lo;
+    for (let i = 0; i < SEQ_WALK_BACK; i++) {
+      const row = before.get(cursor) as { seq: number; created_at: string } | undefined;
+      if (!row) break;
+      cursor = row.seq;
+      if (row.created_at >= at) start = row.seq;
+    }
+    return start;
+  }
+
+  /** The events retention floor: events at or below it may have been pruned (opt-in events retention; 0 when none ran). */
+  retentionFloor(): number {
+    try { return (this.db.prepare("SELECT low_water_seq AS n FROM events_retention_marks WHERE id = 1").get() as { n: number } | undefined)?.n ?? 0; }
+    catch { return 0; }
   }
 
   /** The newest stored event's seq, 0 for an empty log. */
