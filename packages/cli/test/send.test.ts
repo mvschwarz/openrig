@@ -1994,7 +1994,9 @@ describe("Send CLI", () => {
       expect(output).not.toMatch(/re-?send|send again/i);
     });
 
-    it("reads the singular [Pasted text #N +1 line] label as this send's own two-line message and asks for one guarded Enter (#2429)", async () => {
+    // Only the CLI's request is checked here: with a lone counted label on screen, the real daemon answers staged_mismatch
+    // and presses nothing, as for `+N lines`.
+    it("requests one guarded Enter for the singular [Pasted text #N +1 line] label of its own two-line message (#2429)", async () => {
       await captureLogs(async () => {
         await makeCmd().parseAsync(["node", "rig", "send", "singular-paste-session", "first line\nsecond line", "--raw", "--verify"]);
       });
