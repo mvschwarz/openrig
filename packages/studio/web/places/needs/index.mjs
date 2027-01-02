@@ -492,11 +492,11 @@ export function writeKept(i, kept, now = Date.now()) {
   } catch { /* storage full or refused: the page still holds them */ }
 }
 /** A card's reply being written, and its question to the agent that owns it (their own boxes, beside the answer's): kept the same way,
- *  so a sign-in round trip or a renew's reload gives them back too. @param {any} i @param {"reply" | "question"} kind */
+ *  so a sign-in round trip or a renew's reload gives them back too. @param {any} i @param {"reply" | "question" | "decline"} kind */
 export function readWords(i, kind) {
   try { const v = JSON.parse(draftStorage()?.getItem(`${draftKey(i)}|${kind}`) ?? "null"); return typeof v?.text === "string" ? v.text : ""; } catch { return ""; }
 }
-/** Keep them as they stand (emptied: removed). @param {any} i @param {"reply" | "question"} kind @param {string} text */
+/** Keep them as they stand (emptied: removed). @param {any} i @param {"reply" | "question" | "decline"} kind @param {string} text */
 export function writeWords(i, kind, text, now = Date.now()) {
   try {
     const st = draftStorage(); if (!st || !i) return;
@@ -504,7 +504,7 @@ export function writeWords(i, kind, text, now = Date.now()) {
   } catch { /* storage full or refused: the page still holds them */ }
 }
 /** The answer was confirmed received: its draft goes, and the card's reply and question with it. */
-export function clearDraft(i) { try { const st = draftStorage(); st?.removeItem(draftKey(i)); st?.removeItem(`${draftKey(i)}|reply`); st?.removeItem(`${draftKey(i)}|question`); } catch { /* nothing kept */ } }
+export function clearDraft(i) { try { const st = draftStorage(); st?.removeItem(draftKey(i)); st?.removeItem(`${draftKey(i)}|reply`); st?.removeItem(`${draftKey(i)}|question`); st?.removeItem(`${draftKey(i)}|decline`); } catch { /* nothing kept */ } }
 /** Drop drafts older than DRAFT_DAYS (and any that can't be read). */
 export function pruneDrafts(now = Date.now()) {
   try {
@@ -1302,6 +1302,7 @@ function restoreDrafts({ notes, chosen, restored }, items, keepPicks = (/** @typ
     if (!notes.has(`off:${k}`)) { const kept = readKept(i); if (kept.length) notes.set(`off:${k}`, kept); }
     if (!notes.has(`draft:${k}`)) { const w = readWords(i, "reply"); if (w) { notes.set(`draft:${k}`, w); notes.set(`ask-open:${k}`, true); } }
     if (!notes.has(`tdraft:${k}`)) { const w = readWords(i, "question"); if (w) notes.set(`tdraft:${k}`, w); }
+    if (!notes.has(`wreason:${k}`)) { const w = readWords(i, "decline"); if (w) notes.set(`wreason:${k}`, w); }   // its box open again, as left
     if (notes.has(`own:${k}`) || chosen.has(k)) continue;
     const dr = readDraft(i); if (!dr) continue;
     if (dr.text) notes.set(`own:${k}`, dr.text);
@@ -2477,6 +2478,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // definitely refused, the next Send of those words is a new note with a new id.
         const k = `reply-op:${id}:${text}`, reusedOp = ctx.store.get(k) != null, op = ctx.store.get(k) ?? opId(); ctx.store.set(k, op);
         notes.set(`draft:${id}`, text);
+        const sentFrom = find(id);   // the card as it was sent: it can leave the list (Later, another tab) before the answer comes
         const attempt = opId();   // each send is its own attempt, even when it reuses an unconfirmed operation id
         notes.set(`reply:${id}`, { id, op, attempt, outcome: "sending", text });
         draw();   // the card's status says Sending…
@@ -2496,7 +2498,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const keepSent = cur?.op === op && cur.outcome === "sent" && !confirmed;
         if (own && !keepSent) notes.set(`reply:${id}`, { id, op, attempt: cur?.attempt ?? attempt, text, ...(confirmed ? { outcome: "sent", at: res.at, kind: res.kind } : res.signedOut === true ? { outcome: "signedout" } : uncertain ? { outcome: "uncertain" }
           : res.outcome === "changed" ? { outcome: "changed", why: res.why } : { outcome: "failed", why: res.why }) });
-        if (own && confirmed && notes.get(`draft:${id}`) === text) { notes.delete(`draft:${id}`); if (readWords(find(id), "reply").trim() === text) writeWords(find(id), "reply", ""); }   // as sent: trimmed
+        if (own && confirmed && notes.get(`draft:${id}`) === text) { notes.delete(`draft:${id}`); const card = find(id) ?? sentFrom; if (readWords(card, "reply").trim() === text) writeWords(card, "reply", ""); }   // as sent: trimmed
         if (!uncertain && ctx.store.get(k) === op && (confirmed || cur?.attempt === attempt)) ctx.store.set(k, null);   // only an unconfirmed send keeps its id for a retry; never retire another's
         // If the person has left this view, don't redraw (or remount) the page they're on now.
         if (signal.aborted) { fresh(); return; }
@@ -2622,7 +2624,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); if (!res.signedOut) notes.set(ds.withdraw, { outcome: "refused", why: res.why });
           // Signed out: the page is drawn again (keepHere), and the reason only lived in its box. It's kept, with its box open, for the
           // Decline after signing in.
-          else if (reason) notes.set(`wreason:${ds.withdraw}`, reason); } else { notes.delete(`wreason:${ds.withdraw}`); const it = find(ds.withdraw), f = it?.from;
+          // In this browser too: Sign in leaves the page (location.assign), and the person's words come back with the card.
+          else if (reason) { notes.set(`wreason:${ds.withdraw}`, reason); writeWords(find(ds.withdraw), "decline", reason); } } else { notes.delete(`wreason:${ds.withdraw}`); writeWords(find(ds.withdraw), "decline", ""); const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
           words: goneOf(it) ?? (res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(askerWords(it))) }); } await moved(t, ds.withdraw, res); return; }
       if (ds.tstart) {

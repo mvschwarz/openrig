@@ -165,11 +165,14 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
     // never a reason to keep a whole Studio off behind its door.
     if (!link) {
       // The value as written, but with nothing that may be a secret, since logs get pasted. On the raw text, before any quoting (so a
-      // quote can't stop it): everything before the last "@" becomes "***" (a user name and password, whatever they hold; a scheme
-      // before it goes too), then everything from a "?" or "#" on becomes "?…" (a query's token, key or signature).
+      // quote can't stop it), only what is both after the last "@" and before the first "?" or "#" is shown: everything before the "@"
+      // becomes "***" (a user name and password, whatever they hold; a scheme before it goes too), and everything from the "?" or "#" on
+      // becomes "?…" (a query's token, key or signature). An "@" after the "?" or "#" leaves nothing that is surely neither, so none of
+      // the value is shown.
       const v = raw[key];
       const text = typeof v === "string" ? v : (() => { try { return JSON.stringify(v) ?? String(v); } catch { return String(v); } })();
-      const masked = text.replace(/^[\s\S]*@/, "***@").replace(/[?#][\s\S]*$/, "?…");
+      const at = text.lastIndexOf("@"), q = text.search(/[?#]/);
+      const masked = at < 0 ? (q < 0 ? text : `${text.slice(0, q)}?…`) : q < 0 ? `***@${text.slice(at + 1)}` : at < q ? `***@${text.slice(at + 1, q)}?…` : "***@…";
       const shown = typeof v === "string" ? JSON.stringify(masked) : masked;
       log(`[studio] environment file ${file}: warning: the ${key} ${shown.length > 120 ? `${shown.slice(0, 117)}...` : shown} isn't a path on the Studio's own address ("/…") or an https URL ("https://…"), so it's dropped`);
       continue;
@@ -178,14 +181,15 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
   }
   if (raw.doorTimeoutMs !== undefined) {
     const ms = raw.doorTimeoutMs;
+    // Optional, as the door links are: one it can't use is dropped with a warning naming the rule, and Studio starts with the UI's own
+    // bound. The value isn't shown (a setting holding something else could hold anything).
     if (!Number.isInteger(ms) || (ms as number) < DOOR_TIMEOUT_MIN_MS || (ms as number) > DOOR_TIMEOUT_MAX_MS) {
-      throw off(`has a doorTimeoutMs that isn't a whole number of milliseconds from ${DOOR_TIMEOUT_MIN_MS} to ${DOOR_TIMEOUT_MAX_MS}`);
-    }
-    env.doorTimeoutMs = ms as number;
+      log(`[studio] environment file ${file}: warning: the doorTimeoutMs isn't a whole number of milliseconds from ${DOOR_TIMEOUT_MIN_MS} to ${DOOR_TIMEOUT_MAX_MS}, so it's left out`);
+    } else env.doorTimeoutMs = ms as number;
   }
   if (raw.pressDuties !== undefined) {
-    if (typeof raw.pressDuties !== "boolean") throw off("has a pressDuties that isn't true or false");
-    env.pressDuties = raw.pressDuties;
+    if (typeof raw.pressDuties !== "boolean") log(`[studio] environment file ${file}: warning: the pressDuties isn't true or false, so it's left out`);
+    else env.pressDuties = raw.pressDuties;
   }
   return env;
 }

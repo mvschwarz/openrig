@@ -3919,8 +3919,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const account = await accountOf();
         // Who is viewing: behind a door, the admitted person (their email, and Core's name for the registered person the door named or
         // whose email it is); else this computer's owner, as before.
+        // The name from the people list as it is after actorOf, which reads Core's list again for a person the door just registered (a
+        // Viewing as pick skips that read, so the list read above can be the older one).
         const me = theDoor ? await (async () => { const id = (await actorOf(req).catch(() => null))?.id ?? null;
-          return { name: id ? list?.find((h) => h.id === id)?.name ?? null : null, email: viewer.admittedEmail ?? null }; })() : { name: viewer.name };
+          const now = id ? await humans().catch(() => list) : null;
+          return { name: id ? (now ?? list)?.find((h) => h.id === id)?.name ?? null : null, email: viewer.admittedEmail ?? null }; })() : { name: viewer.name };
         // A door's own links, offered only behind a door and only when configured: the page's Sign out and Invite people. door: true tells
         // the page a door is in front, so it can read a door's refusal as being signed out.
         const signOut = doorLinkOf(cfg.signOut), invite = doorLinkOf(cfg.invite);

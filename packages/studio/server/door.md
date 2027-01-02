@@ -37,8 +37,8 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 | `account`, `machinePage`, `network` | Optional. Passed into the UI's config as the UI reads them. |
 | `signOut` | Optional. Where your door signs a person out: a path on Studio's own address (`"/…"`, never `"//…"`) or an https URL. With it, the account menu offers **Sign out** (see below). Without it, there is no Sign out. One written any other way (`http://`, `https:` without `//`, a relative path, a user name in it) is left out with a warning at start, and Studio still starts. |
 | `invite` | Optional. Where people are invited: an https URL or a path on Studio's own address. With it, the account menu offers **Invite people**, and People's Invite people opens it too. One that isn't either is left out with a warning at start, and Studio still starts. |
-| `doorTimeoutMs` | Optional. How long your door may take to decide a request, in milliseconds: a whole number from 500 to 30000. Without it, 2000 (see **Fail closed** below). |
-| `pressDuties` | Optional. `false` turns off this Studio's own Press duties (its scheduled posts and front page). Set it on a Studio whose Press duties another Studio on the same machine performs, so the posts aren't made twice. Without it, or `true`, this Studio performs them as usual. |
+| `doorTimeoutMs` | Optional. How long your door may take to decide a request, in milliseconds: a whole number from 500 to 30000. Without it, 2000 (see **Fail closed** below). Any other value is left out with a warning, and Studio starts with 2000. |
+| `pressDuties` | Optional. `false` turns off this Studio's own Press duties (its scheduled posts and front page). Set it on a Studio whose Press duties another Studio on the same machine performs, so the posts aren't made twice. Without it, or `true`, this Studio performs them as usual. Any other value is left out with a warning, as if it weren't there. |
 
 Other keys are ignored, with one log line each. OpenRig reads and checks the file every time it starts Studio. If the
 file can't be read, isn't JSON, names no door, or fails any check, **Studio stays off** and its status says why. It
