@@ -448,6 +448,11 @@ const outsideLabelOf = (value: unknown): string | null => {
   const clean = typeof l === "string" ? l.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "";
   return clean || null;
 };
+/** The hub's name for who sent it, on a listed row or a show: a name only (no "@"), on one line, at most 120 characters; else none. */
+const sourceNameOf = (v: unknown): string | null => {
+  const n = typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+  return n && !n.includes("@") ? n : null;
+};
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
@@ -468,6 +473,8 @@ const item = (value: unknown): HubItem => {
     ...((l) => (l ? { outsideLabel: l } : {}))(outsideLabelOf(row.outside)),
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
+    // A listed row can carry the sender's name too (a hub that lists rows with their body is read without a show).
+    ...((n) => (n ? { sourceName: n } : {}))(sourceNameOf(row.sourceName)),
     ...(row.humanAnswers && typeof row.humanAnswers === "object" && !Array.isArray(row.humanAnswers) ? { humanAnswers: row.humanAnswers as Record<string, unknown> } : {}),
     ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
   };
@@ -552,8 +559,8 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
       const files = hubAttachments(shown?.attachments), holder = holderPickupOf(shown?.holderPickup);
       return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}),
         ...(holder ? { holderPickup: holder } : {}),
-        // Who sent it, by the team's name for them: a name only (an address, or anything unlike a name, is left out).
-        ...(typeof shown?.sourceName === "string" && shown.sourceName.trim() && !shown.sourceName.includes("@") ? { sourceName: shown.sourceName.trim().slice(0, 120) } : {}),
+        // Who sent it, by the team's name for them (the show's own field, beside its item): a name only.
+        ...((n) => (n ? { sourceName: n } : {}))(sourceNameOf(shown?.sourceName)),
         ...(typeof shown?.answeredByPersonId === "string" && shown.answeredByPersonId ? { answeredByPersonId: shown.answeredByPersonId } : {}),
         ...(typeof shown?.answeredBy === "string" && shown.answeredBy.trim() ? { answeredBy: shown.answeredBy.trim() } : {}) };
     },
