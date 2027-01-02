@@ -53,5 +53,5 @@ test("a conversation with no agent page around it (the app drawer) follows the a
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(opts\.followState\) \{[^\n]*\n\s*nowLine\(document\.createElement\("span"\), a, ctx, until\.signal,/, "the conversation follows the state when asked");
   const apps = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
-  assert.match(apps, /agents\.conversation\(box, v\.agent, \{\}, ctx, signal, \{ canSend: v\.canSend, followState: true \}\)/, "the drawer asks");
+  assert.match(apps, /agents\.conversation\(box, agent, \{\}, ctx, tabSignal, \{ canSend: v\.canSend, followState: true,/, "the drawer asks");
 });
