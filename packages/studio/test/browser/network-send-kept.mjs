@@ -16,6 +16,8 @@ export async function run() {
     if (p.endsWith("/requests") && init?.method === "POST") {
       const sent = JSON.parse(init.body); posts.push(sent.text); if (sent.picture) pics.push(sent.picture);
       if (answer === "oldcore") return wire(200, { ok: true, id: "qitem-20260101000000-0123456789abcdef", pictureNotSent: true });
+      if (answer === "netrefused") return wire(200, { ok: true, id: "qitem-20260101000000-0123456789abcdee", pictureNotSent: true, pictureWhy: "network" });
+      if (answer === "netunknown") return wire(200, { ok: true, id: "qitem-20260101000000-0123456789abcded", pictureUnknown: true });
       if (answer === "refused") return wire(409, { ok: false, why: "This machine's OpenRig didn't send it." });
       if (answer === "unknown") return wire(200, { unknown: true, why: "Delivery isn't confirmed. Check this conversation before sending again." });
       return wire(200, { ok: true, id: "qitem-20260101000000-0123456789abcdef" });
@@ -51,6 +53,13 @@ export async function run() {
       await wait(30); answer = "oldcore"; type(p0.root, "Look at this"); p0.root.querySelector("#nreq button[type=submit]").click();
       await until(() => posts.length === 2); await wait(80);
       check("network picture: an older Core sends the words only, and the line says the picture didn't go", /without the picture/.test(p0.root.textContent), p0.root.querySelector("#nsent")?.textContent);
+      // The network refused the picture, or didn't say: each said as it is, never as went.
+      for (const [ans, re, what] of [["netrefused", /Sent, without the picture: the network didn't take it\./, "refused"], ["netunknown", /Sent\. Whether the picture went with it isn't known\./, "unknown"]]) {
+        const dtn = new DataTransfer(); dtn.items.add(png); p0.root.querySelector("textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dtn, bubbles: true, cancelable: true }));
+        await wait(30); answer = ans; const before = posts.length; type(p0.root, `Look again (${what})`); p0.root.querySelector("#nreq button[type=submit]").click();
+        await until(() => posts.length === before + 1); await wait(80);
+        check(`network picture: the network's ${what} answer reads as ${what}`, re.test(p0.root.textContent), p0.root.querySelector("#nsent")?.textContent);
+      }
       // A refused message with a picture: its Retry sends the picture again (kept in memory with its bubble), never the words alone.
       const dt3 = new DataTransfer(); dt3.items.add(png); p0.root.querySelector("textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt3, bubbles: true, cancelable: true }));
       await wait(30); answer = "refused"; type(p0.root, "With a picture"); p0.root.querySelector("#nreq button[type=submit]").click();

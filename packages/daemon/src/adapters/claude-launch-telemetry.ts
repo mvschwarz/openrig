@@ -6,7 +6,7 @@ import { type ActivityRelayEvent, managedClaudeNodeCommand, parseManagedClaudeNo
 import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import { throttledCollectorCommand } from "../domain/claude-statusline-throttle.js";
 import { contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
-import { composeClaudeLaunchSettings, claudeSettingsLayers, withClaudeSeatFolder, type ClaudeSeatFolder, type ClaudeSettingsSeat } from "./claude-settings-transport.js";
+import { composeClaudeLaunchSettings, claudeSettingsLayers, withClaudeSeatFolder, type ClaudeDeniedMcpSizeChoice, type ClaudeSeatFolder, type ClaudeSettingsSeat } from "./claude-settings-transport.js";
 
 export type ClaudeLaunchTelemetry = (input: {
   args: string[];
@@ -22,6 +22,8 @@ export type ClaudeLaunchTelemetry = (input: {
   activitySelected?: boolean;
   warnings: string[];
   onStatusLineDecision?: (decision: StatusLineDecision) => void;
+  /** The saved deny list this launch puts in its settings, to leave out if they would be too large to start with. */
+  denied?: ClaudeDeniedMcpSizeChoice;
   /** #3766: leave the project's shared settings as they are (an in-place restart, whose running Claude may still read them). */
   keepProjectSettings?: boolean;
   /** #3245: false when this launch runs with launch.claude_sideload off, so it loads no openrig-core whatever the session's
@@ -69,6 +71,7 @@ type LaunchMaterial = ClaudeSettingsSeat & {
   throttleSeconds: number | null;
   denyInsteadOfPrompting?: boolean;
   prepareLocalCleanup?: () => ClaudeLocalSettingsCleanup | undefined;
+  denied?: ClaudeDeniedMcpSizeChoice;
   onStatusLineDecision?: (decision: StatusLineDecision) => void;
 };
 
@@ -77,11 +80,17 @@ function settingsPath(file: string): string {
   try { return fs.realpathSync.native(file); } catch { return path.resolve(file); }
 }
 
+/** A --bare or --safe-mode launch takes no telemetry, and still must not send a list that keeps Claude from starting. */
+export function withoutClaudeLaunchTelemetry(args: string[], seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
+  denied?: ClaudeDeniedMcpSizeChoice, onSeatFolderAdded?: (folder: string | null) => void): string[] {
+  return withClaudeSeatFolder(args, undefined, seat, cwd, warnings, { denied, onSeatFolderAdded });
+}
+
 /** Put telemetry in Claude's one launch-local settings value before applying any planned project cleanup. */
 export function withClaudeLaunchTelemetry(args: string[], material: LaunchMaterial, warnings: string[]): string[] {
   if (args.includes("--bare") || args.includes("--safe-mode")) {
     material.onStatusLineDecision?.({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
-    return withClaudeSeatFolder(args, undefined, material, material.cwd, warnings, { onSeatFolderAdded: material.onSeatFolderAdded });
+    return withoutClaudeLaunchTelemetry(args, material, material.cwd, warnings, material.denied, material.onSeatFolderAdded);
   }
   const layers = claudeSettingsLayers(args, material.cwd, material.configDir, warnings);
   const layerSettings = layers.map(layer => layer?.settings);
@@ -167,5 +176,5 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
   }, reason => {
     // The private overlay never took effect. Its renderer/collector decision does not describe the fallback arguments.
     material.onStatusLineDecision?.({ decision: "unknown", reason, collectorAdded: false });
-  }, { folder: material.seatFolder, layers: layerSettings, onSeatFolderAdded: material.onSeatFolderAdded });
+  }, material.denied, { folder: material.seatFolder, layers: layerSettings, onSeatFolderAdded: material.onSeatFolderAdded });
 }

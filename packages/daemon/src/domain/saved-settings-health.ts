@@ -3,7 +3,7 @@ import { lstartToMinTs } from "./codex-thread-id.js";
 import type { HealthDetectorObservation, HealthObservationSource } from "./health-detectors.js";
 import { adaptOccupantModelEvidence, boundHealthEvidence, deriveHealthSourceFreshness, type HealthEvidenceReference } from "./health-projection.js";
 import type { ModelObservation } from "./model-divergence/current-model-reader.js";
-import { modelsMatch } from "./model-divergence/model-divergence-monitor.js";
+import { aliasPredatesMeasurement, modelsMatch } from "./model-divergence/model-divergence-monitor.js";
 import {
   listNativeProcessesOrThrow,
   type NativeProcessRow,
@@ -222,6 +222,7 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
     // A resumed conversation keeps the earlier launch's turns; only one since this process started speaks for it.
     if (!(Math.floor(Date.parse(read.observedAt) / 1000) > launched.startSeconds)) return "unknown";
     if (modelsMatch(setting.saved, read.model, setting.runtime)) return "matches";
+    if (setting.runtime === "claude-code" && aliasPredatesMeasurement(setting.saved, read.model, read.clientVersion)) return "unknown";
     return this.finding(setting, launched, read.model, adaptOccupantModelEvidence({
       sourceOrder: 0, observedAt: read.observedAt, nodeId: setting.nodeId,
       occupantGeneration: this.generation(setting), runtime: setting.runtime, model: read.model,

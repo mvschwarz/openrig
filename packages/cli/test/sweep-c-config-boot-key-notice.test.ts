@@ -20,7 +20,8 @@ describe("SWEEP-c — boot-only config keys warn while the daemon runs", () => {
   beforeEach(() => { errSpy = vi.spyOn(console, "error").mockImplementation(() => {}); vi.spyOn(console, "log").mockImplementation(() => {}); });
   afterEach(() => vi.restoreAllMocks());
 
-  it.each([["daemon.port", "9999"], ["daemon.db_conflict", "stop"]])("%s with a RUNNING daemon prints the restart-required notice", async (key, value) => {
+  it.each([["daemon.port", "9999"], ["daemon.db_conflict", "stop"],
+    ["daemon.slow_operations_max_bytes", "8388608"], ["daemon.slow_operations_backups", "6"]])("%s with a RUNNING daemon prints the restart-required notice", async (key, value) => {
     vi.stubEnv("OPENRIG_URL", "");
     vi.stubEnv("RIGGED_URL", "");
     await runSet(key, value, true);

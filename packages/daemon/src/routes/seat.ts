@@ -357,7 +357,9 @@ seatRoutes.get("/status/node/:nodeId", (c) => {
 /** The handover's dependencies, which a runtime switch's successor launch shares. */
 function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverService>[0] {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
+  const launcher = c.get("nodeLauncher" as never) as import("../domain/node-launcher.js").NodeLauncher | undefined;
   return {
+    hostHoldRefusal: rigName => launcher?.hostHoldRefusal(rigName) ?? null,
     codexPermissions: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     db: rigRepo.db,
     rigRepo,
@@ -589,7 +591,7 @@ const handoverHandler = (checked: boolean) => async (c: Context) => {
   if (result.code === "tmux_probe_failed") {
     return c.json(result, 502);
   }
-  if (result.code === "rename_committed_moves_pending" || result.code === "address_conflict" || result.code === "current_occupant_required" ||
+  if (result.code === "host_hold" || result.code === "rename_committed_moves_pending" || result.code === "address_conflict" || result.code === "current_occupant_required" ||
     result.code === "discovered_not_active" ||
     result.code === "successor_tmux_absent" ||
     result.code === "successor_already_managed" ||
@@ -711,9 +713,9 @@ const setPermissionsHandler = async (c: Context) => {
   if (!actor) return c.json({ error: "Sender identity is required; pass --operator <address> when running outside a managed seat." }, 400);
   if (!body || Array.isArray(body)) return c.json({ error: "mode is required" }, 400);
   // autoMode: null clears the seat's block.
-  const given = [body.mode, body.rules, body.autoMode, body.denyInsteadOfPrompting, body.codexPermissions, body.codexProfile].filter(value => value !== undefined).length;
+  const given = [body.mode, body.rules, body.autoMode, body.denyInsteadOfPrompting, body.deniedMcpServers, body.codexPermissions, body.codexProfile].filter(value => value !== undefined).length;
   if (given === 0) return c.json({ error: "mode is required" }, 400);
-  if (given > 1) return c.json({ error: "Choose exactly one of mode, rules, autoMode, denyInsteadOfPrompting, codexPermissions or codexProfile" }, 400);
+  if (given > 1) return c.json({ error: "Choose exactly one of mode, rules, autoMode, denyInsteadOfPrompting, deniedMcpServers, codexPermissions or codexProfile" }, 400);
   if (body.mode !== undefined && typeof body.mode !== "string") return c.json({ error: "mode must be a string" }, 400);
   if (body.denyInsteadOfPrompting !== undefined && body.denyInsteadOfPrompting !== null && typeof body.denyInsteadOfPrompting !== "boolean") return c.json({ error: "denyInsteadOfPrompting must be true, false or null (inherit)" }, 400);
   if (body.codexProfile !== undefined && typeof body.codexProfile !== "string") return c.json({ error: "codexProfile must be a string" }, 400);
@@ -721,6 +723,7 @@ const setPermissionsHandler = async (c: Context) => {
   const choice = typeof body.mode === "string" ? { mode: body.mode } : body.rules !== undefined ? { rules: body.rules }
     : body.autoMode !== undefined ? { autoMode: body.autoMode }
     : body.denyInsteadOfPrompting !== undefined ? { denyInsteadOfPrompting: body.denyInsteadOfPrompting }
+    : body.deniedMcpServers !== undefined ? { deniedMcpServers: body.deniedMcpServers }
     : body.codexPermissions !== undefined ? { codexPermissions: body.codexPermissions } : { codexProfile: body.codexProfile as string };
   const result = await seatLifecycleService(c).setPermissions({
     ...settingTarget(c), ...choice, reason: body.reason, actor,

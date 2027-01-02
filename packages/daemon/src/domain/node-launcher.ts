@@ -31,6 +31,7 @@ import { tmuxSessionHome } from "./tmux-session-home.js";
 import { tmuxAttachCommand, tmuxKillSessionCommand } from "../adapters/tmux-server.js";
 
 import type { Session, Binding } from "./types.js";
+import type { HostHold } from "./host-hold.js";
 
 export type LaunchResult =
   | { ok: true; sessionName: string; session: Session; binding: Binding; warnings?: string[];
@@ -83,6 +84,9 @@ interface LaunchOpts {
   /** #3253: how the new session treats the seat's process limit it can't apply (default "fresh": refused). A restore or
    *  resume passes "recovery": it goes ahead without the limit, with a structured warning. */
   processLimitsMode?: import("../adapters/tmux.js").ProcessLimitsMode;
+  /** The caller asked the machine's hold (hostHoldRefusal) before anything it stopped or cleaned: a hold that turned on
+   *  since then doesn't stop the replacement, which would leave the seat with nothing running. */
+  hostHoldAsked?: boolean;
   /** A launch from a spec: create the member's declared working folder when it isn't there yet, before the terminal
    *  starts in it. A restore or relaunch leaves this unset, so a saved folder missing on this machine isn't recreated. */
   createCwd?: boolean;
@@ -125,6 +129,8 @@ interface NodeLauncherDeps {
   listProcesses?: NativeProcessLister;
   /** Creates a folder and its parents, for `createCwd`. When omitted (most unit tests), a launch creates no folder. */
   createFolder?: (path: string) => void;
+  /** The machine's own hold while it is out of room (host-hold.ts): a new agent outside the kernel isn't started. */
+  hostHold?: () => HostHold | null;
 }
 
 /** For a kept pane: the failures that come before its takeover sent any signal, so this attempt stopped nothing. Every
@@ -134,6 +140,8 @@ export const NOTHING_STOPPED_LAUNCH_CODES: ReadonlySet<string> = new Set([
   "pane_not_found",
   // #888: the empty-shell recheck refused before any signal.
   "pane_not_empty",
+  // The machine's own hold refused before anything was touched.
+  "host_hold",
 ]);
 
 /** For a new terminal: the failures that leave none, the refusals before its creation and tmux reporting that none was
@@ -160,11 +168,20 @@ export class NodeLauncher {
   private defaultSilenceWindowSeconds: number;
   private tmuxOptionDefaults: TmuxOptionDefaultsApplier | null;
   private createFolder: ((path: string) => void) | null;
+  private hostHold: (() => HostHold | null) | null;
   private paneExit: PaneCutoverTiming;
   private listProcesses?: NativeProcessLister;
   private onSeatRenameComplete?: (from: string, to: string) => void;
   private onSeatRenameConfigMove?: (move: SeatRenameConfigMove, from: string, to: string) => void;
   private onSeatRenameBeforeMove?: (from: string) => void;
+
+  /** The machine's own hold, as a refusal for a new agent in this rig (host-hold.ts), or null. The kernel is never held.
+   *  Callers that stop or clean anything before launching ask first, so a held machine keeps what it has. */
+  hostHoldRefusal(rigName: string): { ok: false; code: "host_hold"; message: string; retryable: true } | null {
+    if (rigName === "kernel") return null;
+    const hold = this.hostHold?.() ?? null;
+    return hold ? { ok: false, code: "host_hold", message: hold.message, retryable: true } : null;
+  }
 
   constructor(deps: NodeLauncherDeps) {
     // Hard runtime invariant: all domain services must share the same db handle.
@@ -195,6 +212,7 @@ export class NodeLauncher {
     this.defaultSilenceWindowSeconds = deps.defaultSilenceWindowSeconds ?? 3;
     this.tmuxOptionDefaults = deps.tmuxOptionDefaults ?? null;
     this.createFolder = deps.createFolder ?? null;
+    this.hostHold = deps.hostHold ?? null;
     this.paneExit = deps.paneExit ?? { pollMs: 100, timeoutMs: 3_000, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) };
   }
 
@@ -220,6 +238,10 @@ export class NodeLauncher {
     if (!node) {
       return { ok: false, code: "node_not_found", message: `Node ${logicalId} not found in rig` };
     }
+    // A machine out of room starts no new agent. The kernel (the Advisor and the Operator) still starts, and a restore
+    // or resume brings back an agent that was already there.
+    const hold = opts?.processLimitsMode !== "recovery" && !opts?.hostHoldAsked ? this.hostHoldRefusal(rig.rig.name) : null;
+    if (hold) return hold;
     const selectedRegistrationAllowed = () => !opts?.expectedNodeId || (
       !!this.rigRepo.getRig(rigId)?.nodes.some(current => current.id === node.id && current.logicalId === logicalId)
       && !!opts.beforeEffect?.() && !!opts.beforeRegistration?.()

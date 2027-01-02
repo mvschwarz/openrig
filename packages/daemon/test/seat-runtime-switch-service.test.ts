@@ -658,6 +658,15 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(result.settings.effort.value).toBe("max");
   });
 
+  it("a held machine refuses a runtime switch before staging a second agent", async () => {
+    const result = await service({ hostHoldRefusal: () => ({ ok: false, code: "host_hold", message: "The disk is nearly full.", retryable: true }) })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "switch runtime" });
+    expect(result).toMatchObject({ ok: false, code: "host_hold", retryable: true, message: "Nothing was changed: The disk is nearly full." });
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT 1 FROM seat_runtime_switches").get()).toBeUndefined();
+    expect(sessionRegistry.getSessionsForRig(rigRepo.listRigs()[0]!.id)).toHaveLength(1);
+  });
+
   it("refuses Pi homes without credentials before staging", async () => {
     db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(nodeId);
     expect(await service().setRuntime({ seatRef: SEAT, runtime: "pi", accountHome: home, reason: "No auth", dryRun: true })).toMatchObject({ ok: false, code: "invalid_runtime_settings" });
@@ -1905,6 +1914,8 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     db.prepare("UPDATE nodes SET claude_permissions_json=? WHERE id=?").run(JSON.stringify(rules), nodeId);
     const claudeAutoMode = { soft_deny: ["$defaults", "Never push to main"] };
     db.prepare("UPDATE nodes SET claude_auto_mode_json=? WHERE id=?").run(JSON.stringify(claudeAutoMode), nodeId);
+    const claudeDeniedMcpServers = ["claude.ai Gmail", "github"];
+    db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json=? WHERE id=?").run(JSON.stringify(claudeDeniedMcpServers), nodeId);
     rigRepo.setNodeClaudeMcp(nodeId, claudeMcp ?? null);
     new NativePermissionStore(db).write(nodeId, { runtime: "codex", mode: "floor" }, "operator", "earlier Codex choice");
     const claude = adapter("claude-code");
@@ -1913,7 +1924,7 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", permissionMode: "acceptEdits", reason: "switch with retained rules" }))
       .toMatchObject({ ok: true, to: "claude-code" });
     expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({
-      claudePermissions: rules, claudeAutoMode, permissionMode: "acceptEdits", claudeMcp,
+      claudePermissions: rules, claudeAutoMode, claudeDeniedMcpServers, permissionMode: "acceptEdits", claudeMcp,
     }), expect.objectContaining({ name: SEAT }));
   });
 

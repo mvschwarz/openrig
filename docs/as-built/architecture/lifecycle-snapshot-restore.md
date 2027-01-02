@@ -193,10 +193,15 @@ Restore behavior, each point checked in `restore-orchestrator.ts`:
 - Writes a **transcript boundary marker before re-launch**
   (`writeBoundaryMarker`, `:900`, called before `launchNode` at `:911`) when
   the transcript store is enabled.
-- Refuses to restore over live sessions (`:259–262` — `rig_not_stopped`: "Rig …
-  has live sessions. Stop the rig with 'rig down' before restoring, or use the
-  latest auto-pre-down snapshot."). A tmux probe that fails also blocks it
-  (`classifyRunningSessions`, `:612`).
+- Never restores over a live session. A whole-rig restore leaves a seat whose
+  session tmux confirms live as it is: not launched, detached or stopped, and
+  named in the result's `leftInPlace` with a warning, outside `nodes` and the
+  rig result. The rest of the rig restores. Such a seat gets only a custody
+  lease, so a draft-aware or paused live seat doesn't refuse the restore. A
+  seat whose tmux probe fails goes through the ordinary restore with a
+  `liveness_probe_unknown` warning naming its result, as a subset launch does
+  (`classifyRunningSessions`). An explicit replacement of startup's exact
+  occupants still refuses any other live or unknown session (`rig_not_stopped`).
 - Checks that the harness actually resumed. The resume adapters judge the
   pane with `assessNativeResumeProbe` (`domain/native-resume-probe.ts:84`). A
   pod-aware resume counts as resumed only when startup reports `resumed`

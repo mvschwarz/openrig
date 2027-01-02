@@ -36,6 +36,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
   ];
   const saved: Record<string, string | undefined> = {};
@@ -169,7 +170,13 @@ describe("config routes (User Settings v0)", () => {
     // + 1 press.enabled (the Press's scheduled reminders; default true).
     // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
     // + 1 runtime.codex.prereview_window_seconds (opt-in pre-review window for Codex PermissionRequest hooks; default 0, off).
-    expect(Object.keys(body.settings).length).toBe(134); // + policies.seat_scale.on_demand_quiet_seconds + press.enabled + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.exec_run_events_days + retention.send_log_text_days + terminal.macos_app + runtime.codex.prereview_window_seconds + launch.claude_sideload
+    // + 1 policies.claude_compaction.post_restore_audit_mode (separate by default).
+    // + 1 policies.seat_scale.on_demand_quiet_seconds and 1 launch.claude_sideload.
+    // + 2 daemon.slow_operations_max_bytes / daemon.slow_operations_backups (the slow-operation log's size; 1048576 and 3).
+    expect(Object.keys(body.settings).length).toBe(137);
+    expect(body.settings["daemon.slow_operations_max_bytes"]).toMatchObject({ value: 1048576, source: "default", defaultValue: 1048576 });
+    expect(body.settings["daemon.slow_operations_backups"]).toMatchObject({ value: 3, source: "default", defaultValue: 3 });
+    expect(body.settings["policies.claude_compaction.post_restore_audit_mode"]).toMatchObject({ value: "separate", source: "default", defaultValue: "separate" });
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });

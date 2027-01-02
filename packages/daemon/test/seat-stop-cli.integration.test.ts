@@ -95,12 +95,20 @@ describe("intentional seat stop CLI journey", () => {
     });
     expect(await reviewerSummary()).toMatchObject({ sessionStatus: "exited", intentionallyStopped: true });
 
-    for (const selection of [["--last"], ["--rigs", rigName]]) {
+    // The running worker is left as it is and named each time, and the seat stopped on purpose is never started, so the stop persists.
+    // (Before restore left live seats in place, the live worker refused the whole rig.) The first restore's snapshot predates the stop,
+    // so the stopped seat stops for a decision; that restore's own pre-restore snapshot records the stop, so the next one keeps it down.
+    const leftWorker = [expect.objectContaining({ logicalId: "dev.impl", reason: "its session is live, so restore left it as it is" })];
+    for (const [selection, code, expected] of [
+      [["--last"], 1, { status: "partially_restored", leftInPlace: leftWorker, nodes: [expect.objectContaining({ logicalId: "dev.qa", status: "awaiting-decision" })] }],
+      [["--rigs", rigName], 0, { status: "fully_restored", leftInPlace: leftWorker, nodes: [],
+        keptDown: [expect.objectContaining({ logicalId: "dev.qa", reason: "deliberately stopped, not started" })] }],
+    ] as const) {
       const start = await runRig(["start", ...selection, "--json"], daemon!.readEnv, rigBin);
-      expect(start.code, JSON.stringify({ selection, ...start })).toBe(1);
+      expect(start.code, JSON.stringify({ selection, ...start })).toBe(code);
       const result = JSON.parse(start.stdout);
       expect(result.candidates).toEqual([{ rigName, lifecycleState: "degraded" }]);
-      expect(result.restoredRigs).toEqual([{ rigId: initial.rigId, rigName, status: "rig_not_stopped", nodes: [], error: expect.any(String) }]);
+      expect(result.restoredRigs).toEqual([expect.objectContaining({ rigId: initial.rigId, rigName, ...expected })]);
       expect(sessions()).toEqual([worker]);
     }
 

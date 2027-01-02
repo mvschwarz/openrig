@@ -960,6 +960,8 @@ describe("Daemon Lifecycle", () => {
         host: "127.0.0.1",
         port: 7555,
         healthy: true,
+        // Its /healthz named no host id, so whose daemon it is couldn't be told: used as before, with a warning.
+        ownerUnread: "daemon",
       });
     } finally {
       if (savedPort === undefined) delete process.env["OPENRIG_PORT"];
