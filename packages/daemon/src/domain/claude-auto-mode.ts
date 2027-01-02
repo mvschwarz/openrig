@@ -1,4 +1,13 @@
 import type Database from "better-sqlite3";
+import { powershellQuote } from "../adapters/windows-launch.js";
+
+/** The copy-paste command that prints Claude's effective auto-mode lists for this block, quoted for `platform`'s
+ *  operator shell: POSIX single quotes on Unix, PowerShell's single quotes on Windows. */
+export function claudeAutoModeInspect(block: ClaudeAutoMode, platform: NodeJS.Platform = process.platform): string {
+  const json = JSON.stringify({ autoMode: block });
+  const quoted = platform === "win32" ? powershellQuote(json) : `'${json.replace(/'/g, "'\\''")}'`;
+  return `claude --settings ${quoted} auto-mode config`;
+}
 
 export const CLAUDE_AUTO_MODE_LISTS = ["environment", "allow", "soft_deny", "hard_deny"] as const;
 export type ClaudeAutoModeList = typeof CLAUDE_AUTO_MODE_LISTS[number];
@@ -104,7 +113,7 @@ export function claudeAutoModeStatus(db: Database.Database, nodeId: string, appl
   if (saved.state === "recorded" && plannedAuto === false) notes.push("The next launch isn't planned in auto mode, so the classifier won't read this block unless the session switches to auto mode.");
   return { saved, lastLaunch, matchesLastLaunch, plannedAutoMode: plannedAuto ?? null, notes,
     advisories: saved.state === "recorded" ? claudeAutoModeAdvisories(saved.block) : [],
-    ...(saved.state === "recorded" ? { inspect: `claude --settings '${JSON.stringify({ autoMode: saved.block }).replace(/'/g, "'\\''")}' auto-mode config` } : {}) };
+    ...(saved.state === "recorded" ? { inspect: claudeAutoModeInspect(saved.block) } : {}) };
 }
 
 /** Read the current seat. Minimal old fixtures have no column. */
