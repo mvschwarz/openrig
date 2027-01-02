@@ -11,6 +11,7 @@ import type { ContextUsageStore } from "./context-usage-store.js";
 import { physicalSessionName } from "./session-registry.js";
 import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import { currentClaudeThemeMenu } from "./claude-theme-menu.js";
+import { currentCodexThemePicker } from "./codex-theme-menu.js";
 import { currentClaudeSettingsPanel } from "./claude-settings-panel.js";
 import { currentClaudeModelMenu, currentCodexModelPicker, isModelPickerHeader } from "./native-model-picker.js";
 import { currentCodexCommandApproval, isCodexCommandApprovalEvidence } from "./codex-command-approval.js";
@@ -1157,8 +1158,9 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
     : null;
   // Claude's resume picker types a paste into its search and resumes a card on Enter. A Codex or Pi pane printing one is output.
   const claudePicker = options.runtime === "codex" || options.runtime === "pi" ? null : currentClaudeResumePicker(paneContent);
+  // Codex's /theme likewise: a paste goes into its filter and Enter selects a theme, so a wake typed there never reached the agent.
   const themeMenu = options.runtime === undefined || options.runtime === "claude-code"
-    ? currentClaudeThemeMenu(paneContent) : null;
+    ? currentClaudeThemeMenu(paneContent) : options.runtime === "codex" ? currentCodexThemePicker(paneContent) : null;
   // Claude's settings panel (/config) fires no hook and draws its own search field in place of the input box, so text typed into
   // it lands in that field. Its current footer names it (currentClaudeSettingsPanel), so it holds a send as Claude's other menus do.
   // Only on a Claude seat or one whose runtime isn't known: the daemon's pane reading passes a seat's known runtime as seatRuntime,
