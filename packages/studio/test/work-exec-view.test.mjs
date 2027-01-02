@@ -3,6 +3,7 @@
 // field shapes (q1_lanes, q2_sequencing, q3_care, q4_ladder, q4_records, q5_park, readiness); the text is invented.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { reduceExecution, readExecution, problemOf } from "../server/places/lib/exec-view.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 import * as plan from "../web/places/work/plan.mjs";
@@ -147,3 +148,27 @@ test("After names a slice only when exactly one is meant: an exact folder wins o
   assert.doesNotMatch(t, /Prices on a phone|Menu|Old one/);
 });
 
+
+// Inactive members (#5949's follow-up): Core's execution view puts each shown slice's own outcome on its ladder row, inactive ones too,
+// while mission readiness stays active-only. Work counts done from the row, as the TUI does (the same snapshots, tui/test).
+const inactive = () => JSON.parse(fs.readFileSync(new URL("./fixtures/inactive-slice-outcomes.json", import.meta.url), "utf8")).fixtures;
+const counts = (/** @type {any} */ x) => ({ complete: x.complete, total: x.total, state: x.open ? "in-progress" : "done", next: x.nextWhy });
+
+test("an inactive member's accepted outcome counts it done in Work, as in the TUI; closed-only and unconfigured ones don't", () => {
+  for (const f of inactive()) assert.deepEqual(counts(reduceExecution(f.execution)), f.expected, f.name);
+});
+
+test("inactive members' controls: a rejected outcome isn't done, an older Core without the row's outcome counts active ones only, and no active members still counts what's shown", () => {
+  const [mixed, whole] = inactive();
+  const rejected = structuredClone(mixed);
+  for (const it of rejected.execution.q4_ladder.find((/** @type {any} */ l) => l.dir === "two").readiness.items) it.state = "rejected";
+  assert.deepEqual(counts(reduceExecution(rejected.execution)), { complete: 1, total: 3, state: "in-progress", next: "Nothing lined up next yet." });
+  // An older Core sends no outcome on the ladder row: Work reads mission readiness, which names active members only.
+  const older = structuredClone(whole);
+  for (const l of older.execution.q4_ladder) delete l.readiness;
+  assert.deepEqual(counts(reduceExecution(older.execution)), { complete: 1, total: 2, state: "in-progress", next: "Nothing lined up next yet." });
+  // No active members: mission readiness has no slices, and the rows' own outcomes still say what's done.
+  const resting = structuredClone(whole);
+  resting.execution.readiness = { ...resting.execution.readiness, activeSlices: 0, slices: [], state: "not-ready" };
+  assert.deepEqual(counts(reduceExecution(resting.execution)), { complete: 2, total: 2, state: "done", next: "Every slice is done." });
+});

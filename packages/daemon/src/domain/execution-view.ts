@@ -2,7 +2,7 @@ import { physicalSessionName } from "./session-registry.js";
 import { resolveNodeFile } from "./scope/node-file.js";
 import { belongsToProject, projectTagIds } from "./workspace/project-catalog.js";
 import { inspectGraph } from "./workflow-reconciliation.js";
-import { createProofPolicyRead, readMissionReadiness, readProjectReadinessAsync } from "./proof/judgments.js";
+import { createProofPolicyRead, readMissionReadiness, readProjectReadinessAsync, readSliceReadiness } from "./proof/judgments.js";
 import { lifecycleObligations } from "./lifecycle-obligations.js";
 import { renderWorkflowProjectCommand } from "./workflow-projector.js";
 import { QueueWakeRepository } from "./queue-wake-repository.js";
@@ -1438,6 +1438,18 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   }
   const readPolicy = createProofPolicyRead();
   const readiness = missionsRoot && mission !== INDETERMINATE ? readMissionReadiness(path.join(missionsRoot, mission), readPolicy) : null;
+  // Each displayed slice's own outcome, on its ladder row, for the views that count done slices over the whole ladder (Studio's Work and
+  // the TUI). Mission readiness judges active members only, so an inactive slice (still shown, still in the total) is read here, once, with
+  // the same policy reader; an active one reuses what mission readiness already read. Mission readiness, its active count and eligibility
+  // are unchanged: an inactive slice's accepted outcome counts it done where it's shown, never as active work.
+  if (readiness && missionsRoot && mission !== INDETERMINATE) {
+    const judged = new Map(readiness.slices.map((s) => [s.scope, s.readiness] as const));
+    for (const row of q4) {
+      const dir = row["dir"];
+      if (typeof dir !== "string" || !dir) continue;
+      row["readiness"] = judged.get(dir) ?? readSliceReadiness(path.join(missionsRoot, mission, "slices", dir), undefined, readPolicy);
+    }
+  }
   for (const sequenced of q2) {
     const derived = readiness?.slices.find(s => s.scope === sequenced.dir);
     if (!derived?.readiness.configured) continue;
