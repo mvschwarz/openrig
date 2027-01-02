@@ -4045,7 +4045,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // read lets a tab key and save under who the read was actually for, not its own possibly-stale copy.
           if (pm[1] === "needs" && pm[2] === "/items" && obj && typeof obj === "object" && !("resolvedPersonId" in obj)) obj = { ...obj, resolvedPersonId: entityId ?? null };
           return json(res, code, obj);
-        }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
+        }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, studioDir: cfg.studioDir ?? null, configFile: configFile ? path.resolve(configFile) : null, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
         if (!done && !res.headersSent) return json(res, 404, { ok: false, why: "Not a route of that place." });
         return;
       }
@@ -4147,7 +4147,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             const r = await net.send(nm[1], { text, ...(pic ? { picture: pic } : {}) });
             // Core records the request as the team's lead's (no person field reaches the network); this host's log keeps who typed it.
             if (r?.ok === true && coreNet) console.error(`studio-ui network: request ${String(r.id).slice(0, 60)} sent as the team's lead, typed by this computer`);
-            if (r?.ok === true && typeof r.id === "string" && r.id) return json(res, 200, { ok: true, id: r.id, ...(r.pictureNotSent === true ? { pictureNotSent: true } : {}) });
+            // What became of a picture goes on to the page as the network module said it: not sent (and whose refusal: the network's), or
+            // not known; nothing extra when it went.
+            if (r?.ok === true && typeof r.id === "string" && r.id) return json(res, 200, { ok: true, id: r.id,
+              ...(r.pictureNotSent === true ? { pictureNotSent: true, ...(r.pictureWhy === "network" ? { pictureWhy: "network" } : {}) } : r.pictureUnknown === true ? { pictureUnknown: true } : {}) });
             // The network couldn't be reached (core.mjs): said as such, so the composer words it.
             if (r?.ok === false && !r.unknown) return json(res, 409, { ok: false, why: String(r.why ?? "Not sent."), ...(r.unreachable === true ? { unreachable: true } : {}) });
             if (r?.unknown === true && r.saved === true && typeof r.id === "string" && r.id) return json(res, 200, { unknown: true, saved: true, id: r.id });
