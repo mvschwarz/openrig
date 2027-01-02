@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { carriedMessagesOf, HubError, keptHubConnect, KEPT_HUB_SESSION_MS, type HubSession } from "../src/domain/network/hub-client.js";
 
 // The connector used to open a new MCP session for every pass and every look (initialize, initialized, a stream GET, then its
@@ -279,4 +280,25 @@ it("the hub's real show answer: the person's note and every note-only transition
     { id: "2", at: "2026-06-01T10:00:02.000Z", by: "person-dana@n-net", byConnection: "conpersondana", text: "First." },
     { id: "3", at: "2026-06-01T10:00:03.000Z", by: "person-dana@n-net", byConnection: "conpersondana", text: "Second." }]);
   await connect.closeAll();
+});
+
+// The hub's own answers, captured from the hub in-process (an agent's request, then two notes from the network's owner): its
+// rig_queue_show result, with the latest note's carried copy, and its rig_team result.
+const REAL = JSON.parse(readFileSync(new URL("./fixtures/hub-show-person-notes.json", import.meta.url), "utf8")) as { shown: unknown; team: unknown };
+
+it("the hub's captured show answer: both person's notes by their numeric transition ids, the latest person's note, and its carried copy", async () => {
+  const connect = keptHubConnect();
+  fixture.result = REAL.shown;
+  const hub = await connect("https://hub.example/n/a/mcp", "tok");
+  const shown = await hub.show("qitem-cap1");
+  expect(shown.personNote).toMatchObject({ by: "Rowan", text: "Second: never mind, main." });
+  expect(shown.notes?.map((n) => [n.id, n.text, n.byConnection])).toEqual([
+    ["5", "First: which branch?", "conrowanaaaaaaaaaaaaaaaaaaaaa"], ["6", "Second: never mind, main.", "conrowanaaaaaaaaaaaaaaaaaaaaa"]]);
+  expect(hub.carried?.().map((m) => [m.from, m.thread, m.text])).toEqual([["Rowan", "qitem-cap1", 'A note on your request "Ship the notes today?": Second: never mind, main.']]);
+  await connect.closeAll();
+});
+
+it("the hub's captured team answer names the network's owner as a person", () => {
+  const sc = (REAL.team as { structuredContent: { seats: Array<{ connection: string; kind: string; label: string }> } }).structuredContent;
+  expect(sc.seats.find((e) => e.connection === "conrowanaaaaaaaaaaaaaaaaaaaaa")).toMatchObject({ kind: "person", label: "Rowan" });
 });

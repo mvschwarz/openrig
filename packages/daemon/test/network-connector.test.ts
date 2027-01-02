@@ -6725,7 +6725,12 @@ describe("network connector", () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-note");
         await send(b.id, "req-note");
         note(hubId, DANA, "I'll look at this tomorrow.");
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
         await pass(b.id);
+        // What the pass read back, in counts and never the note's words.
+        const told = warn.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith("[network] Notes on req-note"));
+        expect(told).toEqual([`[network] Notes on req-note (hub item ${hubId}): read 1 (own 0, agents 0); pending 1 (persons 1, kind unknown 0); delivered 1, failed 0.`]);
+        warn.mockRestore();
         await pass(b.id);
         const items = delivered();
         expect(items).toHaveLength(1);
