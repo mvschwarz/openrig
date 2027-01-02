@@ -19,6 +19,75 @@ import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 beforeEach(() => { vi.spyOn(queueOwner, "readReceivingAgentSetting").mockReturnValue({ session: null }); });
 afterEach(() => { vi.restoreAllMocks(); });
 
+it.each(["disabled", "conversation_identity_unknown", "target_needs_input", "session_missing", "restore_submission_unconfirmed"])("a completion-wait notice preserves delivery uncertainty and sends no more input: %s", async reason => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db), rig = rigs.createRig("completion-notice");
+    const owner = rigs.addNode(rig.id, "owner", {runtime:"claude-code"}), seat = rigs.addNode(rig.id, "writer", {runtime:"claude-code"});
+    sessions.registerSession(owner.id,"owner@completion-notice"); sessions.updateBinding(owner.id,{tmuxSession:"owner@completion-notice"});
+    sessions.registerSession(seat.id,"writer@completion-notice"); rigs.addEdge(rig.id,owner.id,seat.id,"delegates_to");
+    const send = vi.fn(async()=>({ok:true,verified:true}));
+    const queue = new QueueRepository(db,new EventBus(db),{validateRig:()=>true,loadHumanRegistry:()=>({ok:true,entities:[]}),transport:{send}});
+    const failure: RestoreDeliveryFailure = {sessionName:"writer@completion-notice",attemptId:"waiting",mapPath:"/maps/waiting/RESTORE-MAP.md",postRestoreAuditMode:"with_restore",
+      lastDelivery:{stage:"compliance_prompt",at:"2026-12-30T18:00:00Z",ok:false,reason,failures:2,...(reason==='restore_submission_unconfirmed'?{submissionStaged:true}:{})},
+      pendingOverThreshold:{stage:"compliance_prompt",pendingSince:"2026-12-30T17:59:00Z",pendingMs:60_000,usedPercentage:92,thresholdPercent:80,sampledAt:"2026-12-30T18:00:00Z"}};
+    await reportRestoreDeliveryFailure(db,queue,failure);
+    const row = queue.getById("qitem-compaction-restore-waiting")!;
+    expect(row.summary).toContain("with context at 92% (threshold 80%)");
+    if(reason==='conversation_identity_unknown'){
+      expect(row.summary).toContain("confirm the conversation before manual restore");
+      expect(row.body).toContain("Do not reuse that map or packet without this match");
+    }
+    expect(row.summary).toContain(reason==='restore_submission_unconfirmed'?'restore submission pending for':"restore completion pending for");
+    expect(row.summary).not.toContain("compliance_prompt");
+    await reportRestoreDeliveryFailure(db,queue,failure);
+    expect(row.destinationSession).toBe("owner@completion-notice"); expect(send).toHaveBeenCalledTimes(1);
+    if(reason==='restore_submission_unconfirmed'){
+      expect(row.summary).toContain('restore submission unconfirmed');
+      expect(row.summary).not.toContain('restore delivered');
+      expect(row.body).not.toContain('already delivered');
+      expect(row.body).toContain('may still be staged');
+      expect(row.body).toContain('Readiness cannot confirm delivery');
+      expect(row.body).toContain('--cancel');
+    }else expect(row.summary).toContain("restore delivered, completion waiting for readiness");
+    expect(row.summary).not.toContain("compliance_prompt undeliverable");
+    expect(row.body).toContain("No separate audit or repeated restore request is sent");
+    expect(row.body).not.toContain("after repeated delivery failures");
+  } finally {db.close();}
+});
+
+it.each([false,undefined])("completion with unconfirmed unstaged submission settles notices without claiming delivery (staged=%s)", async submissionStaged => {
+  const db=createAllMigrationsTestDb();
+  try {
+    const rigs=new RigRepository(db),sessions=new SessionRegistry(db),rig=rigs.createRig("uncertain-completion");
+    const owner=rigs.addNode(rig.id,"owner",{runtime:"claude-code"}),seat=rigs.addNode(rig.id,"writer",{runtime:"claude-code"});
+    sessions.registerSession(owner.id,"owner@uncertain-completion");sessions.updateBinding(owner.id,{tmuxSession:"owner@uncertain-completion"});
+    sessions.registerSession(seat.id,"writer@uncertain-completion");rigs.addEdge(rig.id,owner.id,seat.id,"delegates_to");
+    const send=vi.fn(async()=>({ok:true,verified:true}));
+    const queue=new QueueRepository(db,new EventBus(db),{validateRig:()=>true,loadHumanRegistry:()=>({ok:true,entities:[]}),transport:{send}});
+    const failure:RestoreDeliveryFailure={sessionName:"writer@uncertain-completion",attemptId:"uncertain",mapPath:"/maps/restore.md",postRestoreAuditMode:"with_restore",
+      lastDelivery:{stage:"compliance_prompt",at:"2027-01-01T00:00:00Z",ok:false,reason:"restore_submission_unconfirmed",submissionStaged,failures:2}};
+    await reportRestoreDeliveryFailure(db,queue,failure);
+    const id="qitem-compaction-restore-uncertain";
+    expect(queue.getById(id)?.body).not.toContain("to release its hold");
+    failure.lastDelivery={...failure.lastDelivery,readinessReason:"disabled",activity:{state:"needs_input",reason:"permission_prompt"}};
+    await reportRestoreDeliveryFailure(db,queue,failure);
+    expect(queue.getById(id)?.summary).toContain("disabled");
+    expect(queue.getById(id)?.summary).toContain("permission_prompt");
+    failure.lastDelivery={...failure.lastDelivery,readinessReason:"target_needs_input",activity:{state:"needs_input",reason:"selection_prompt"}};
+    await reportRestoreDeliveryFailure(db,queue,failure);
+    expect(queue.getById(id)?.summary).toContain("selection_prompt");
+    expect(queue.getById(id)?.summary).not.toContain("disabled");
+    failure.lastDelivery={...failure.lastDelivery,stage:"restore_prompt",failures:0};
+    await reportRestoreDeliveryFailure(db,queue,failure,{completed:true});
+    const row=queue.getById(id)!;
+    expect(row.state).toBe("done");expect(row.summary).toContain("submission remains unconfirmed");
+    expect(row.summary).not.toContain("delivered");expect(row.resolution).toContain("not confirmed delivery");
+    await reportRestoreDeliveryFailure(db,queue,failure,{completed:true});
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally {db.close();}
+});
+
 it.each(["target_activity_unknown", "input_box_not_empty"])("notifies the seat's owner once for %s, updates a changed refusal without another wake, and honors the owner's closure", async (reason) => {
   const db = createAllMigrationsTestDb();
   try {
@@ -136,7 +205,8 @@ it.each(["target_activity_unknown", "input_box_not_empty"])("a person's notice n
   } finally { selected.mockRestore(); db.close(); }
 });
 
-it("a restore whose uptake is unknown tells the seat's owner once, with its map, and never calls it failed", async () => {
+it.each(["separate", "with_restore", "unconfirmed"] as const)("a restore whose uptake is unknown tells the seat's owner once without calling it failed (%s)", async mode => {
+  const postRestoreAuditMode = mode === "separate" ? "separate" : "with_restore";
   const db = createAllMigrationsTestDb();
   try {
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
@@ -151,14 +221,17 @@ it("a restore whose uptake is unknown tells the seat's owner once, with its map,
     rigs.addEdge(rig.id, owner.id, seat.id, "delegates_to");
     const send = vi.fn(async () => ({ ok: true, verified: true }));
     const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
-    const unknown = { sessionName: seatName, attemptId: "attempt-up", mapPath: "/maps/attempt-up/RESTORE-MAP.md", doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30 };
+    const unknown = { sessionName: seatName, attemptId: "attempt-up", mapPath: "/maps/attempt-up/RESTORE-MAP.md", doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30, postRestoreAuditMode, ...(mode === "unconfirmed" ? { submissionUnconfirmed: true as const } : {}) };
     await reportRestoreUptakeUnknown(db, queue, unknown);
     await reportRestoreUptakeUnknown(db, queue, unknown);
     const row = queue.getById("qitem-compaction-uptake-attempt-up")!;
     expect(row.destinationSession).toBe(ownerName);
-    expect(row.summary).toBe(`Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after the audit was sent)`);
-    expect(row.body).toContain("the last at 2026-11-21T03:00:00.000Z");
-    expect(row.body).toContain("whether the seat took up the restore is unknown");
+    expect(row.summary).toBe(postRestoreAuditMode === "with_restore"
+      ? `Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after OpenRig ended its restore sequence)`
+      : `Managed restore for ${seatName}: uptake unknown (no restore note 30 minutes after the audit was sent)`);
+    if(mode === "unconfirmed"){expect(row.body).toContain("submission remains unconfirmed");expect(row.body).not.toContain("OpenRig delivered");}
+    expect(row.body).toContain("at 2026-11-21T03:00:00.000Z");
+    expect(row.body.toLowerCase()).toContain("whether the seat took up the restore is unknown");
     expect(row.body).toContain("OpenRig resends nothing.");
     expect(row.body).toContain("send it a restore request naming this map: /maps/attempt-up/RESTORE-MAP.md.");
     expect(row.body).not.toMatch(/undeliverable|restore failed/);
@@ -769,7 +842,13 @@ it("updates a persisted registered-person alias without adding agent-only prepar
 });
 
 // Completion is distinct from an intermediate delivery: only the final owed stage retires the notice.
-it.each(["delivered", "delivered_over_unreadable_pane"])("closes only the completed attempt's open notice without another wake: %s", async (reason) => {
+it.each([
+  {reason:"delivered",postRestoreAuditMode:"separate",stage:"compliance_prompt",unknownAllowed:false},
+  {reason:"delivered_over_unreadable_pane",postRestoreAuditMode:"separate",stage:"compliance_prompt",unknownAllowed:false},
+  {reason:"delivered",postRestoreAuditMode:"with_restore",stage:"restore_prompt",unknownAllowed:false},
+  {reason:"delivered_over_unreadable_pane",postRestoreAuditMode:"with_restore",stage:"restore_prompt",unknownAllowed:false},
+  {reason:"delivered",postRestoreAuditMode:"with_restore",stage:"restore_prompt",unknownAllowed:true},
+] satisfies {reason:string;postRestoreAuditMode:NonNullable<RestoreDeliveryFailure["postRestoreAuditMode"]>;stage:RestoreDeliveryFailure["lastDelivery"]["stage"];unknownAllowed:boolean}[])("closes only the completed attempt's open notice without another wake: $postRestoreAuditMode/$reason/$unknownAllowed", async ({reason,postRestoreAuditMode,stage,unknownAllowed}) => {
   const db = createAllMigrationsTestDb();
   try {
     const send = vi.fn(async () => ({ ok: true, verified: true }));
@@ -777,12 +856,13 @@ it.each(["delivered", "delivered_over_unreadable_pane"])("closes only the comple
     const failure: RestoreDeliveryFailure = { sessionName: "writer@demo", attemptId: "completed", mapPath: "/maps/restore.md",
       lastDelivery: { stage: "compliance_prompt", at: "2026-01-01T00:00:00Z", ok: false, reason: "target_activity_unknown", failures: 2 } };
     for (const id of ["completed", "other"]) await queue.create({ qitemId: `qitem-compaction-restore-${id}`, sourceSession: "writer@demo", destinationSession: "owner@demo", body: "Restore still owed", nudge: false });
-    const landed = { ...failure, lastDelivery: { ...failure.lastDelivery, ok: true, reason, failures: 0, at: "2026-01-01T00:01:00Z",
+    const landed = { ...failure, postRestoreAuditMode, lastDelivery: { ...failure.lastDelivery, stage, ok: true, reason, failures: 0, at: "2026-01-01T00:01:00Z", ...(unknownAllowed ? {unknownAllowed:true as const} : {}),
       ...(reason === "delivered_over_unreadable_pane" ? { activity: { state: "unknown" as const, reason: "no_activity_signal" } } : {}) } };
     await reportRestoreDeliveryFailure(db, queue, landed, { completed: true });
     const row = queue.getById("qitem-compaction-restore-completed")!;
     expect(row).toMatchObject({ state: "done", closureReason: "no-follow-on" });
-    expect(row.summary).toContain("compliance_prompt delivered at 2026-01-01T00:01:00Z");
+    expect(row.summary).toContain(`${postRestoreAuditMode==='with_restore'?'restore request':stage} delivered at 2026-01-01T00:01:00Z`);
+    if(postRestoreAuditMode==='with_restore')expect(row.summary).toContain(unknownAllowed?'unverified activity after bounded unknown polls':'completion readiness accepted');
     const closed = queue.listTransitions(row.qitemId).at(-1)!;
     expect(closed.actorSession).toBe("system:compaction");
     expect(closed.transitionNote).toContain("not proof the seat read it");

@@ -17,6 +17,7 @@ import { ORIGIN_UNKNOWN_HEADER, fromLocalClient, transportSenderSession } from "
 import type { RigRepository } from "../domain/rig-repository.js";
 import { readSeatContext } from "../domain/seat-context.js";
 import { deriveCanonicalSessionName } from "../domain/session-name.js";
+import { seatReleasedAddress } from "../domain/session-registry.js";
 
 function depsOf(c: { get(key: never): unknown }): CheckDeps {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
@@ -45,11 +46,12 @@ function isMissingSessionsTable(err: unknown): boolean {
 
 function storedSessionInRig(db: Database.Database, seat: string, rigId: string): { rigId: string; logicalId: string } | null {
   try {
-    const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
+    const stored = (db.prepare(`SELECT n.id AS nodeId, n.rig_id AS rigId, n.logical_id AS logicalId
       FROM sessions s JOIN nodes n ON n.id = s.node_id
       WHERE s.session_name = ? AND n.rig_id = ?
-      ORDER BY s.rowid DESC LIMIT 1`).get(seat, rigId) as { rigId: string; logicalId: string } | undefined;
-    return stored ?? null;
+      ORDER BY s.rowid DESC`).all(seat, rigId) as Array<{ nodeId: string; rigId: string; logicalId: string }>)
+      .find(row => !seatReleasedAddress(db, row.nodeId, seat));
+    return stored ? { rigId: stored.rigId, logicalId: stored.logicalId } : null;
   } catch (err) {
     if (isMissingSessionsTable(err)) return null; /* a database without sessions: the names below */
     throw err;
@@ -79,11 +81,12 @@ export function resolveSeatRef(db: Database.Database, seat: string, rig?: string
   // including the newest live generation of `@<rig>` and excluding only its older shadowed generations, newest registration first.
   const excludedRigName = suffixRigId ? rigSuffix : null;
   try {
-    const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId
+    const stored = (db.prepare(`SELECT n.id AS nodeId, n.rig_id AS rigId, n.logical_id AS logicalId
       FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
       WHERE s.session_name = ? AND r.archived_at IS NULL AND (? IS NULL OR r.name != ? OR r.id = ?)
-      ORDER BY s.rowid DESC LIMIT 1`).get(seat, excludedRigName, excludedRigName, suffixRigId) as { rigId: string; logicalId: string } | undefined;
-    if (stored) return stored;
+      ORDER BY s.rowid DESC`).all(seat, excludedRigName, excludedRigName, suffixRigId) as Array<{ nodeId: string; rigId: string; logicalId: string }>)
+      .find(row => !seatReleasedAddress(db, row.nodeId, seat));
+    if (stored) return { rigId: stored.rigId, logicalId: stored.logicalId };
   } catch (err) {
     if (!isMissingSessionsTable(err)) throw err; /* a database without sessions */
   }

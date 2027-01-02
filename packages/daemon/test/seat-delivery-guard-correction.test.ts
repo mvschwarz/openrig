@@ -9,6 +9,9 @@ import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { StandbySends } from "../src/domain/standby-send.js";
+import { confirmedUnwrittenRetry } from "../src/domain/draft-aware-delivery.js";
 
 // Real services and private SQLite; terminal/file effects are injected, never executed.
 function fixture(hooks: { file?: () => Promise<void>; exec?: (command: string) => Promise<string>; realPanes?: boolean } = {}) {
@@ -40,6 +43,154 @@ function fixture(hooks: { file?: () => Promise<void>; exec?: (command: string) =
   return { ...deps, tmux, guard, commands, claim, teardown, transport, outbox: new OutboxHandler(db) };
 }
 function signal() { let release!: () => void; const ready = new Promise<void>(r => { release = r; }); return { ready, release }; }
+
+describe("a send that waits while the daemon puts its seat to sleep", () => {
+  it("types nothing into the stopped pane, and says the seat is asleep", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const gate = signal();
+      // The reaper's stop holds the seat's lifecycle lease, and records the standby stop before it lets go.
+      const stop = f.guard.lifecycle(["a"], async () => {
+        await gate.ready;
+        f.db.exec("UPDATE sessions SET status='exited', intentionally_stopped=1 WHERE id='sa'");
+        f.eventBus.emit({ type: "session.stopped", rigId: "r", nodeId: "a", sessionId: "sa", sessionName: "worker@fixture",
+          operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|4242|1700000000|%1" } as never);
+      });
+      const sent = f.transport.send("worker@fixture", "are you there?", { force: true });
+      gate.release();
+      await stop;
+      expect(await sent).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "seat_asleep" });
+      expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
+  it("with the real transport and the caller's deliveryId, a send that waits through the stop can be kept under that same id", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const gate = signal();
+      const stop = f.guard.lifecycle(["a"], async () => {
+        await gate.ready;
+        f.db.exec("UPDATE sessions SET status='exited', intentionally_stopped=1 WHERE id='sa'");
+        f.eventBus.emit({ type: "session.stopped", rigId: "r", nodeId: "a", sessionId: "sa", sessionName: "worker@fixture",
+          operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|4242|1700000000|%1" } as never);
+      });
+      const sent = f.transport.send("worker@fixture", "are you there?", { force: true, deliveryId: "d-kept-1" });
+      gate.release();
+      await stop;
+      expect(await sent).toMatchObject({ ok: false, sent: false, reason: "seat_asleep" });
+      // As the route does for seat_asleep: keep it for the seat, under the caller's deliveryId.
+      const queue = new QueueRepository(f.db, f.eventBus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+      queue.attachOutbox(f.outbox); queue.attachTransport(f.transport as never);
+      const keeper = new StandbySends({ db: f.db, wakeStandby: async () => false, wakeRefusal: () => null,
+        deliverKept: session => queue.deliverStandbyKeptMessages(session), log: () => {} });
+      const seat = keeper.standbyFor("worker@fixture");
+      expect(seat).not.toBeNull();
+      const kept = keeper.keep({ sessionName: "worker@fixture", text: "are you there?", sender: "sender@fixture", deliveryId: "d-kept-1" }, seat!);
+      expect(kept).toMatchObject({ ok: true, outcome: "retained" });
+      expect(f.db.prepare("SELECT count(*) AS n FROM outbox_entries WHERE outbox_id = 'd-kept-1'").get()).toEqual({ n: 1 });
+      // (Its delivery after the wake isn't shown here: in this fixture the kept-message pass types nothing. standby-send
+      // covers that delivery with a stand-in transport.)
+    } finally { f.db.close(); }
+  });
+
+  it("a send that would wait for idle, to a seat already asleep, answers asleep at once and types nothing", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'; UPDATE sessions SET status='exited', intentionally_stopped=1 WHERE id='sa'");
+      f.eventBus.emit({ type: "session.stopped", rigId: "r", nodeId: "a", sessionId: "sa", sessionName: "worker@fixture",
+        operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|4242|1700000000|%1" } as never);
+      const started = Date.now();
+      const sent = await f.transport.send("worker@fixture", "are you there?", { waitForIdleMs: 3_000 });
+      expect(sent).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "seat_asleep" });
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
+  const putToSleep = (f: ReturnType<typeof fixture>) => {
+    f.db.exec("UPDATE sessions SET status='exited', intentionally_stopped=1 WHERE id='sa'");
+    f.eventBus.emit({ type: "session.stopped", rigId: "r", nodeId: "a", sessionId: "sa", sessionName: "worker@fixture",
+      operator: "daemon:seat-reaper", reason: "work_done", standbyPane: "$1|4242|1700000000|%1" } as never);
+  };
+
+  it("a seat that falls asleep during the wait for idle answers asleep (so the send can be kept), not as an unknown wait", async () => {
+    // The wait reads the pane over and over without yielding to timers, so the seat is put to sleep from one of those reads.
+    let reads = 0;
+    const f: ReturnType<typeof fixture> = fixture({ exec: async command => {
+      if (command.includes("capture-pane") && ++reads === 20) putToSleep(f);
+      return command.includes("list-panes") ? "%1|0|/inert|80|24|1\n"
+        : command.startsWith("tmux show-environment") ? "OPENRIG_NODE_ID=a\n"
+        : command.startsWith("tmux display-message") && command.includes("#{pid}") ? "$1|4242|1700000000"
+        : command.includes("#{session_id}") ? "$1" : "";
+    } });
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const sent = await f.transport.send("worker@fixture", "are you there?", { waitForIdleMs: 600 });
+      expect(sent).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached", reason: "seat_asleep" });
+      expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
+  // A retained conditional retry settles by confirmedUnwrittenRetry (both settlement paths): the answer a seat that fell
+  // asleep during the wait gives must return the retry to retained custody, not fail the held message.
+  it("a retained retry whose seat falls asleep during its wait for idle goes back to retained, and only when nothing was written", async () => {
+    let reads = 0;
+    const f: ReturnType<typeof fixture> = fixture({ exec: async command => {
+      if (command.includes("capture-pane") && ++reads === 20) putToSleep(f);
+      return command.includes("list-panes") ? "%1|0|/inert|80|24|1\n"
+        : command.startsWith("tmux show-environment") ? "OPENRIG_NODE_ID=a\n"
+        : command.startsWith("tmux display-message") && command.includes("#{pid}") ? "$1|4242|1700000000"
+        : command.includes("#{session_id}") ? "$1" : "";
+    } });
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const asleep = await f.transport.send("worker@fixture", "are you there?", { waitForIdleMs: 600 });
+      expect(asleep).toMatchObject({ reason: "seat_asleep", inputPhase: "not_reached", sent: false });
+      expect(confirmedUnwrittenRetry(asleep)).toBe(true);
+      // Never when input may have been written, and the ordinary uncertain shapes stay out.
+      expect(confirmedUnwrittenRetry(asleep, true)).toBe(false);
+      expect(confirmedUnwrittenRetry({ ...asleep, inputPhase: "attempted" })).toBe(false);
+      expect(confirmedUnwrittenRetry({ ...asleep, sent: true } as never)).toBe(false);
+      expect(confirmedUnwrittenRetry({ ...asleep, reason: "seat_gone" } as never)).toBe(false);
+    } finally { f.db.close(); }
+  });
+
+  it("control: a seat still awake when the wait for idle fails keeps the wait's own answer", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const sent = await f.transport.send("worker@fixture", "are you there?", { waitForIdleMs: 300 });
+      expect(sent.reason).not.toBe("seat_asleep");
+      expect(sent).toMatchObject({ ok: false, sent: false });
+    } finally { f.db.close(); }
+  });
+
+  it("a send whose caller cancels while the stop holds the lease is answered as cancelled, never as asleep", async () => {
+    const f = fixture();
+    try {
+      f.db.exec("UPDATE bindings SET attachment_type='tmux'");
+      const gate = signal();
+      const stop = f.guard.lifecycle(["a"], async () => { await gate.ready; putToSleep(f); });
+      const cancel = new AbortController();
+      const sent = f.transport.send("worker@fixture", "are you there?", { force: true, signal: cancel.signal });
+      cancel.abort();
+      gate.release();
+      await stop;
+      expect(await sent).toMatchObject({ ok: false, sent: false, reason: "caller_cancelled" });
+      expect(f.commands.some(c => c.includes("paste-buffer") || c.includes("send-keys"))).toBe(false);
+    } finally { f.db.close(); }
+  });
+
+  it("guard: a send to the same seat awake is typed as before", async () => {
+    const f = fixture();
+    try {
+      expect((await f.transport.send("worker@fixture", "hello", { force: true })).ok).toBe(true);
+      expect(f.commands.some(c => c.includes("paste-buffer"))).toBe(true);
+    } finally { f.db.close(); }
+  });
+});
 
 describe("missing-pane repair through real guard/adapter/transport", () => {
   it("keeps a matching-binding send working without adopting it", async () => {

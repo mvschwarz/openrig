@@ -92,6 +92,7 @@ const LABELS: Record<string, string> = {
   "policies.claude_compaction.message_inline": "Restore instruction",
   "policies.claude_compaction.message_file_path": "Restore instruction file",
   "policies.claude_compaction.post_restore_audit_instruction": "Restore audit instruction",
+  "policies.claude_compaction.post_restore_audit_mode": "Restore audit mode",
   "policies.idle_gate_qitem.scan_interval_seconds": "Idle-gate scan interval",
   "policies.idle_gate_qitem.active_wake_interval_seconds": "Active-wake interval",
   "policies.idle_gate_qitem.opt_in_sessions": "Opt-in sessions",

@@ -83,6 +83,21 @@ test("a page written before its window ended (00:44) doesn't stop the 07:00 run:
   assert.equal(draftFrontPage(dir, { date: SAT, author: "a@k", timeZone: LA, until: MORNING + 3600000, now: MORNING + 3600000 }, press).already, FRONT_WORDS.already);
 });
 
+// The page's own record of what it covers: a page drafted by hand before the time (its band ends then) but filed after it is still a
+// part-day page, whenever its file was written. Its header carries the band's end, so the 07:00 run writes the whole page.
+test("a page drafted before its time but filed after it doesn't stand as the day's page: its header says where its band ends", { skip }, (t) => {
+  const dir = tmp(t);
+  const handRun = Z("2026-12-19T14:50:00Z");   // Sat 06:50 PT
+  const d = draftFrontPage(dir, { date: SAT, author: "advisor-lead@kernel", timeZone: LA, until: handRun, now: handRun }, press);
+  const page = `${d.header.replace('"title":""', '"title":"A quiet day"')}<p data-band>SINCE YESTERDAY MORNING</p><p data-quiet>A quiet day: nothing new since yesterday.</p>`;
+  const filed = fileNext(dir, { kind: "front-page", date: SAT, slug: null }, page, press).file;
+  const late = new Date(Z("2026-12-19T15:05:00Z"));   // filed at 07:05 PT
+  fs.utimesSync(filed, late, late);
+  const n = draftFrontPage(dir, { date: SAT, author: "advisor-lead@kernel", timeZone: LA, until: Z("2026-12-19T15:10:00Z"), now: Z("2026-12-19T15:10:00Z") }, press);
+  assert.equal(n.already, undefined, "a 06:50 band filed at 07:05 isn't the 07:00 edition");
+  assert.ok(n.earlier); assert.ok(n.page);
+});
+
 // ---- the whole night, through the script, on a simulated clock ---------------------------------------------------------------------
 const NODES = [{ logicalId: "advisor.lead", canonicalSessionName: "advisor-lead@kernel", rigId: "r-kernel" }, { logicalId: "operator.agent", canonicalSessionName: "operator-agent@kernel", rigId: "r-kernel" },
   { logicalId: "crew.planner", canonicalSessionName: "planner@orchard", rigId: "r-orchard" }];
@@ -178,7 +193,7 @@ test("the whole night: an evening restart writes Friday's page; the 07:00 run wr
   assert.equal(morning.band.words, "SINCE YESTERDAY MORNING · 24 hours · Fri 07:00 to Sat 07:00");
   // It counts what finished in its window: the first pass (before the restart) and the other rig's plan (after it); OpenRig's own notice isn't work.
   assert.equal(morning.figures.finished, 2); assert.equal(morning.quiet, undefined);
-  assert.deepEqual(morning.sinceLastPost.map((x) => [x.team, x.lines.map((l) => l.facts.item)]), [["operator", ["first-pass"]], ["orchard-crew", ["orchard-plan"]]]);
+  assert.deepEqual(morning.sinceLastPost.map((x) => [x.team, x.lines.map((l) => l.facts.item)]), [["kernel--operator", ["first-pass"]], ["orchard--crew", ["orchard-plan"]]]);
   // Its waiting list is Needs you's Current: every card, numbered or not.
   assert.deepEqual(morning.needs.map((n) => n.link), ["/needs?ref=GEN-0004", "/needs?open=q-order", "/needs?open=recovery%3Asignin%3Ahere%3Acodex"]);
   assert.deepEqual(morning.needs.map((n) => n.title), ["Which photos does deleting an album remove?", "Which order should shared photos show in?", "A sign-in is waiting"], "an untitled card in words, never its raw kind");

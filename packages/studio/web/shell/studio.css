@@ -18,11 +18,14 @@
   --featured:#1d1c16; --route:#735538; --prop:#8fb7ff; --prop-s:#17202e; --term:#0c0d0b; --term-ink:#cfd3c6;
   color-scheme:dark;
 }
+/* The names above resolve on :root, outside the kit's app scope, so its higher-contrast values are taken here. */
+@media (prefers-contrast:more){openrig-shell{--edge:var(--or-line);--dim:var(--or-dim)}}
 *{box-sizing:border-box}
 p,li{text-wrap:pretty}
 html,body{background:var(--bg);color:var(--ink)}
 body{font:400 16px/24px var(--sans);-webkit-font-smoothing:antialiased}
 button,input,textarea{font:inherit;color:inherit}
+.ask-card textarea::placeholder,.v2a-cbox textarea::placeholder{color:var(--or-placeholder)}   /* the browser's own grey is under 4.5:1 here */
 button{cursor:pointer;background:none;border:0;padding:0;text-align:inherit}
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -201,7 +204,9 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 .stt[aria-pressed="true"]{box-shadow:inset 0 0 0 1px var(--accent-edge);background:var(--featured)}
 .stt .n{font:400 21px/28px var(--sans);font-variant-numeric:tabular-nums}
 .ask-card{border-radius:var(--r8);background:var(--panel);box-shadow:inset 0 0 0 1px var(--edge)}
-.ask-card.open{box-shadow:inset 0 0 0 1px var(--accent-edge);background:var(--featured)}
+/* The open card stands out on its own (ring, raised surface, shadow); nothing around it fades. */
+.ask-card.open{box-shadow:inset 0 0 0 2px var(--or-accent-edge),var(--or-shadow-1);background:var(--or-raised)}
+@media (forced-colors:active){.ask-card.open{outline:2px solid Highlight;outline-offset:-2px}}
 .ask-card .hd{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:16px 16px;cursor:pointer}
 .ask-card .hd b{font-weight:500;font-size:16px;line-height:24px;display:block}
 .meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:4px}
@@ -225,7 +230,7 @@ a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:va
 .st8{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);align-self:flex-end}
 .composer{padding:12px 12px 12px;box-shadow:inset 0 1px 0 var(--edge);display:flex;flex-direction:column;gap:8px}
 .composer .box{display:flex;gap:8px;align-items:flex-end}
-.composer textarea{flex:1;min-height:44px;max-height:120px;resize:none;border:0;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);background:var(--bg);padding:12px 12px;font-size:14px;line-height:24px}
+.composer textarea{flex:1;min-height:44px;max-height:120px;resize:none;border:0;border-radius:var(--r4);box-shadow:var(--or-field-edge);background:var(--bg);padding:12px 12px;font-size:14px;line-height:24px}
 
 /* Command palette */
 .scrim{position:absolute;inset:0;background:rgba(8,9,7,.6);z-index:20;display:flex;justify-content:center;align-items:flex-start;padding-top:72px}
@@ -620,7 +625,15 @@ openrig-shell[narrow] .v2-page{padding:var(--or-space-4)}
 .v2-state.working{color:var(--or-ok)} .v2-state.waiting{color:var(--or-wait)} .v2-state.stuck{color:var(--or-danger)} .v2-state.idle,.v2-state.offline{color:var(--or-muted)}
 .v2-section{display:flex;flex-direction:column;gap:var(--or-space-3)}
 .v2-section + .v2-section{margin-top:var(--or-space-4)}
-/* The quiet Offline group at the end: a closed disclosure with a section head; open, its sub then the cards. */
+/* A seat that stopped unexpectedly: the kit's icon in the dot's place, in the warning colour. A state's muted line under it. */
+.v2-lost{display:inline-flex;align-items:center;flex:none;color:var(--or-wait)}
+.v2-lost::before{content:"\200b"}   /* a text baseline, so what follows the words lines up with them */
+:is(.v2a-head,[data-machine-chip]) .v2a-chip.v2a-chip:has(.v2-lost){color:var(--or-wait)}   /* a header's other states keep neutral words */
+.v2-treelost{display:flex;align-items:baseline;gap:6px;white-space:normal;color:var(--or-wait);font-size:var(--or-tag-size);line-height:var(--or-tag-lh)}
+.or-tree-row:has(.v2-treelost){height:auto;padding-block:4px}
+.or-agent-cards.small .or-agent-card:has([data-restart]) .or-agent-card-links{display:flex}   /* a Restart shows at every size */
+.v2-statenote{display:block;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);white-space:normal}
+/* The quiet groups at the end, Stopped (open) and Offline (closed): a disclosure with a section head; open, its sub then the cards. */
 .v2-quiet > details > summary{display:flex;align-items:baseline;gap:var(--or-space-2);list-style:none;cursor:pointer;border-radius:var(--or-radius-control)}
 .v2-quiet > details > summary::-webkit-details-marker{display:none}
 .v2-quiet > details > summary::before{content:"";flex:none;align-self:center;width:6px;height:6px;margin-right:var(--or-space-1);border-right:1.5px solid var(--or-muted);border-bottom:1.5px solid var(--or-muted);transform:rotate(-45deg);transition:transform .15s}
@@ -628,6 +641,7 @@ openrig-shell[narrow] .v2-page{padding:var(--or-space-4)}
 .v2-quiet > details > summary .v2-sech{color:var(--or-text-2)}
 .v2-quiet > details > summary:hover .v2-sech{color:var(--or-text)}
 .v2-quiet > details > summary:focus-visible{outline:var(--or-focus);outline-offset:2px}
+.v2-quiet > details > .or-agent-cards{margin-top:var(--or-space-3)}
 .v2-quiet > details > .v2-sub{margin:var(--or-space-2) 0 var(--or-space-3);color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
 @media (prefers-reduced-motion: reduce){ .v2-quiet > details > summary::before{transition:none} }   /* sections 32 apart (the page's 16 gap + 16) */
 .v2-sec{display:flex;align-items:baseline;gap:var(--or-space-2);min-width:0}
@@ -675,6 +689,8 @@ openrig-shell[narrow] .v2-table :is(.v2-where,.v2-doing,.v2-pod){display:none}
 openrig-shell[narrow] .v2-table{table-layout:fixed;width:100%}
 openrig-shell[narrow] .v2-table :is(td,th){overflow-wrap:anywhere}
 openrig-shell[narrow] .v2-table .v2-state{white-space:normal}
+openrig-shell[narrow] .v2-table td:has([data-restart]){white-space:normal}   /* Restart wraps under a long state */
+.v2-table [data-restart]{white-space:nowrap}
 /* ---- An agent's page (web/places/agents/index.mjs, agent-page.mjs, agent-work.mjs, knows.mjs).
    The parts are the kit's (.or-crumbs, .or-chip.mono, .or-dot, .or-tabs and .segmented, .or-table, .or-split, .or-kv, .or-notice.band,
    .or-card.urgent, .or-ref, .or-search, .or-btn); this is the page's own layout, and the messages and composer the kit doesn't have yet. ---- */
@@ -769,8 +785,13 @@ mark[data-hit]{background:color-mix(in srgb,currentColor 18%,transparent);color:
 .v2a-composer textarea{min-height:44px;background:var(--or-panel)}
 /* Terminal: the frame, the LIVE line, Watch | Type, the terminal, the footer. */
 .v2a-term{margin:20px 28px 24px}
-.v2a-termbar{gap:12px;margin-bottom:12px}
+.v2a-termbar{position:relative;gap:12px;margin-bottom:12px}
 .v2a-live{display:inline-flex;align-items:center;gap:8px;min-width:0;color:var(--or-muted);font-family:var(--or-sans);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}   /* sentence case */
+.v2a-tmore{display:flex;flex:none;margin-right:auto;white-space:normal}   /* "…" beside the LIVE line: unseen until focused, open, or something in it is on */
+.v2a-tmore:not([data-on],:focus-within,:has([open])){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.v2a-tmore .or-menu > summary{min-width:32px;height:32px}
+.v2a-tmore :is(or-menu,.or-menu){position:static}   /* its menu hangs from the bar's left edge: from the button's, a long LIVE line pushed it off the screen */
+.tv .xterm-accessibility{overflow:clip}   /* screen reader mode's unseen rows are in the page's font, so they can run wider than the terminal */
 .v2a-seg{flex:none}
 /* The working folder keeps its case (mono, the text colour) and gives way first; "started …" in the sans line. */
 .v2a-livedir{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--or-text);font-family:var(--or-mono)}
@@ -823,7 +844,7 @@ mark[data-hit]{background:color-mix(in srgb,currentColor 18%,transparent);color:
 [data-about-card] .or-status{white-space:normal}   /* About's state words wrap in the kit's lined facts */
 .v2a-runs{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px}
 .v2a-aboutacts{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
-.v2a-remove{margin-left:16px}
+.v2a-remove:not(:first-child){margin-left:16px}
 .v2a-confirm{margin:0;max-width:560px}
 /* Phone: "‹ Agents › rig › pod", the name, then the chip with "<App> · <location>"; the tabs scroll; no header actions. */
 .v2a-break{flex-basis:100%;height:0}
@@ -870,6 +891,9 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
 .st-mmode{padding:2px 8px 8px}
 .st-mmode small{font-size:var(--or-tag-size)}
 .st-mnote{margin:0;padding:4px 8px 8px;color:var(--or-muted);font:400 var(--or-micro-size)/var(--or-micro-lh) var(--or-sans)}
+.st-mswitch{display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer}
+.st-mswitch:focus-within{background:var(--or-panel)}
+.st-mswitch span{font:400 var(--or-label-size)/var(--or-label-lh) var(--or-sans)}
 /* Files: one browser. The kit's crumbs, table and tree; only the row's name link and the file view are laid out here. */
 .fl-page{max-width:1040px}
 .fl-crumbs{margin-bottom:-6px}
@@ -907,7 +931,9 @@ openrig-shell[narrow] .fl-table .fl-changed{display:none}
 .ap-offsec{margin-top:24px}
 .ap-offlist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
 .ap-offrow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 12px;border:1px solid var(--or-line);border-radius:var(--or-radius-card)}
-.ap-offname{flex:1 1 12ch;min-width:0;font-weight:600}
+.ap-offtext{flex:1 1 24ch;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ap-offname{min-width:0;font-weight:600}
+.ap-offsum{color:var(--or-text-2);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
 .ap-offrow > .ap-msg{flex-basis:100%}
 .ap-offrow .or-btn[aria-disabled="true"]{opacity:.6;cursor:progress}
 .ap-cardhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
@@ -1166,7 +1192,7 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 .v2a-tabs{margin-top:4px}
 /* The chat box: one rounded box, the words on top, its bar inside (the request option, how to send, Send); a quiet ring on focus, never a
    thick one around the textarea alone. */
-.v2a-composer .box.v2a-cbox{display:flex;flex-direction:column;align-items:stretch;gap:0;border-radius:12px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line);transition:box-shadow .15s ease}
+.v2a-composer .box.v2a-cbox{display:flex;flex-direction:column;align-items:stretch;gap:0;border-radius:12px;background:var(--or-panel);box-shadow:var(--or-field-edge);transition:box-shadow .15s ease}
 .v2a-composer .box.v2a-cbox:focus-within{box-shadow:inset 0 0 0 1px var(--or-muted),0 0 0 3px color-mix(in srgb,var(--or-signal) 18%,transparent)}
 .v2a-composer .v2a-cbox textarea{flex:none;width:100%;min-height:44px;max-height:240px;field-sizing:content;padding:12px 16px 4px;border:0;border-radius:12px 12px 0 0;background:none;box-shadow:none;resize:none;color:var(--or-text);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
 /* On a phone, a box under 16px makes iOS zoom the page on focus, and it stays zoomed after Done: the conversation's box and the first-message
@@ -1178,6 +1204,11 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 .v2a-cbar{display:flex;align-items:center;gap:12px;padding:4px 8px 8px 16px}
 .v2a-chint{margin-left:auto;min-width:0;text-align:right;color:var(--or-placeholder);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
 .v2a-asreq{display:inline-flex;flex:none;white-space:nowrap;align-items:center;gap:6px;color:var(--or-text-2);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);cursor:pointer}
+/* The locked box's tooltip: on hover and keyboard focus only, and nothing when it's empty (not locked). */
+.v2a-asreq{position:relative}
+.v2a-asreq:has(input[aria-disabled="true"]){cursor:default}
+.v2a-asreq-tip{display:none;position:absolute;left:0;bottom:calc(100% + 6px);z-index:5;width:max-content;max-width:min(340px,80vw);white-space:normal;padding:6px 8px;border:1px solid var(--or-line);border-radius:6px;background:var(--or-panel);color:var(--or-text);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.v2a-asreq:hover .v2a-asreq-tip:not(:empty),.v2a-asreq:focus-within .v2a-asreq-tip:not(:empty){display:block}
 openrig-shell[narrow] .v2a-chint{display:none}
 .v2a-cbar > .or-btn{flex:none}   /* the request's words keep one line; the line beside them wraps */
 @media (prefers-reduced-motion: reduce){ .v2a-composer .box.v2a-cbox{transition:none} }
@@ -1211,3 +1242,11 @@ openrig-shell[narrow] .st-talk{display:none}
 #viewer[data-peek^="app-agent:"] .or-drawer-head.vh3{padding-inline:0}
 #viewer[data-peek^="app-agent:"] .or-drawer-head > .row{flex:none;flex-wrap:nowrap}
 #viewer[data-peek^="app-agent:"] .or-drawer-head > .vhk{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Pictures with a message (agents/pictures.mjs): waiting above the box, and shown in the thread. */
+.v2a-pics{display:flex;flex-wrap:wrap;gap:8px;padding:8px 8px 0}
+.v2a-pic{position:relative;width:64px;height:64px;border-radius:6px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--or-line)}
+.v2a-pic img{width:100%;height:100%;object-fit:cover;display:block}
+.v2a-pic-x{position:absolute;top:2px;right:2px;width:20px;height:20px;border-radius:50%;border:0;background:var(--or-panel);color:var(--or-text);font-size:var(--or-meta-size);line-height:1;cursor:pointer}
+.v2a-cbox.dropping{box-shadow:0 0 0 2px var(--or-signal)}
+.v2a-shown{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 6px}
+.v2a-shown img{max-width:240px;max-height:240px;border-radius:6px;display:block}

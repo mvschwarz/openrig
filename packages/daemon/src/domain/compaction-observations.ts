@@ -83,6 +83,11 @@ function hasTable(db: Database): boolean {
 
 const safeCount = (n: unknown): number | null => (typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null);
 
+/** SQL over an `events.payload`: a SessionStart(compact) that names no sub-agent. A sub-agent's compaction runs the seat's
+ *  hooks and names its agent (`activity.hookAgentId`); it isn't the seat's compaction, so the count and the enforcer's read
+ *  ("compacted on its own") both leave it out. No agent named (null, or absent from an older relay) reads as before. */
+export const SUBAGENT_REPORT_EXCLUDED = "COALESCE(json_extract(payload, '$.activity.hookAgentId'), '') = ''";
+
 /** Claude: the readings for one accepted SessionStart(compact) event, keyed to its `seq`. `tokensBefore` is the last
  *  context reading the daemon held from before the report and after the node's previous compaction, and only from the same known occupant: a reading with no
  *  generation, or a report with none, is not shown to be the same occupant, so the reading stays unknown. A replay of
@@ -228,6 +233,7 @@ function compactReports(db: Database, nodeId: string): CompactReport[] {
         json_extract(payload, '$.activity.sessionOwnership') AS ownership, json_extract(payload, '$.activity.hookSessionId') AS sid FROM events
       WHERE node_id = ? AND type = 'agent.activity' AND seq > ? AND instr(payload, 'compact') > 0
         AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart' AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
+        AND ${SUBAGENT_REPORT_EXCLUDED}
       ORDER BY seq ASC`).all(nodeId, entry.lastSeq) as CompactReport[];
     entry.reports.push(...added);
     entry.lastSeq = Math.max(top, added.at(-1)?.seq ?? 0); // an event that landed between the two statements is not read again next time

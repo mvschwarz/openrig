@@ -193,10 +193,15 @@ Restore behavior, each point checked in `restore-orchestrator.ts`:
 - Writes a **transcript boundary marker before re-launch**
   (`writeBoundaryMarker`, `:900`, called before `launchNode` at `:911`) when
   the transcript store is enabled.
-- Refuses to restore over live sessions (`:259–262` — `rig_not_stopped`: "Rig …
-  has live sessions. Stop the rig with 'rig down' before restoring, or use the
-  latest auto-pre-down snapshot."). A tmux probe that fails also blocks it
-  (`classifyRunningSessions`, `:612`).
+- Never restores over a live session. A whole-rig restore leaves a seat whose
+  session tmux confirms live as it is: not launched, detached or stopped, and
+  named in the result's `leftInPlace` with a warning, outside `nodes` and the
+  rig result. The rest of the rig restores. Such a seat gets only a custody
+  lease, so a draft-aware or paused live seat doesn't refuse the restore. A
+  seat whose tmux probe fails goes through the ordinary restore with a
+  `liveness_probe_unknown` warning naming its result, as a subset launch does
+  (`classifyRunningSessions`). An explicit replacement of startup's exact
+  occupants still refuses any other live or unknown session (`rig_not_stopped`).
 - Checks that the harness actually resumed. The resume adapters judge the
   pane with `assessNativeResumeProbe` (`domain/native-resume-probe.ts:84`). A
   pod-aware resume counts as resumed only when startup reports `resumed`
@@ -291,6 +296,16 @@ cited here by number with the code that carries them):
   `rig launch <rig> <seat> --snapshot-id <id>` names it.
 - `rig up <rig-name> --plan` is a read-only restore preview that never
   captures a snapshot (`routes/up.ts:127`).
+- For a tokenless Pi seat with no written session file, the preview and
+  restore-check add the seat's conversation record to their text
+  (`domain/pi-conversation-record.ts`). It reads `unused` only when the final
+  record was written by the runner of the launch the sidecar names, for the
+  node's current occupant and this session row, with no session file in the
+  seat's sessions folder, no stored token, no open account switch and that
+  runner gone. Anything it can't confirm reads `unknown`. Restore itself does
+  not ask: such a seat stops as before. One known limit: a runner started by
+  hand, whose every sidecar write fails, leaves the earlier launch's record in
+  place.
 - If no usable snapshot exists, or the chosen one names an older occupant
   (`snapshotMatchesCurrentOccupants`, `routes/up.ts:110`), `rig up` captures
   an `auto-rehydrate` snapshot of current DB state when that state is

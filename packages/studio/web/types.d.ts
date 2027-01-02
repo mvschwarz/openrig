@@ -9,7 +9,12 @@ export interface ApiInit { method?: string; body?: unknown; signal?: AbortSignal
 export type ApiRead = (path: string, init?: ApiInit) => Promise<any>;
 
 /** A place's own view state, kept per tab (sessionStorage) under the place's namespace. */
-export interface PlaceStore { get(key: string, fallback?: any): any; set(key: string, value: unknown): void }
+export interface PlaceStore {
+  get(key: string, fallback?: any): any;
+  set(key: string, value: unknown): void;
+  /** Use the receiving place's same tab state for an explicit cross-place handoff. */
+  forPlace?(place: string): PlaceStore;
+}
 
 /** The ctx every place gets (the shell's ctxFor, web/shell/app.mjs). */
 export interface PlaceCtx {
@@ -47,6 +52,17 @@ export interface PlaceCtx {
   sideless?(on: boolean): void;
   /** Draws the sidebar again in place; undefined once the route's signal has aborted. */
   refreshSidebar?(): Promise<unknown> | undefined;
+  /** The shell's shared Needs-you watch (web/shell/needs-watch.mjs), where this Studio provides one. */
+  readonly needsWatch?: {
+    /** A read's other consumers. */
+    add(fn: (d: any) => void): () => void;
+    /** A read's start, before the fetch: a consumer captures the state the read begins under. */
+    onStart?(fn: () => void): () => void;
+    mount(): () => void;
+    arm(on: boolean): void;
+    readAll(): void;
+    stop(): void;
+  };
 }
 
 /** A place's parsed route: its own keys (agent, tab, view, item, open, …). */
@@ -103,6 +119,11 @@ export interface Item {
   title: string | null;
   /** Core's permission ask: "<agent> asks to run:" and its command, drawn as code on the card. */
   permission?: { lead: string; command: string };
+  /** A held reply (tags held-reply + question 'send'): the request it answers (for), its asker (a chat's, or read from that request), and
+   *  the agent holding the words. */
+  heldReply?: { for: string | null; asker: string | null; agent: string };
+  /** A held reply its asker reads: only the wait, nothing to press. */
+  heldWait?: boolean;
   network?: { from: string | null; fromId?: string; to?: string | null; toId?: string };
   /** Whoever asked has left (a network agent removed from its network, say): the server's words for the card's note. A Decline then tells
    *  nobody, and there's no one to ask. */

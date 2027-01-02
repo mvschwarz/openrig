@@ -100,7 +100,7 @@ export function destinationReachability(repo: QueueRepository, seat: string, now
  *  for the next call. Already-pending work answers at once on a call with no cursor. It subscribes to queue changes before
  *  its first read, so work that lands between the read and the wait can't be missed, and it reads the queue itself, never
  *  an event's payload. An open wait is listening, not a pickup: the caller claims what it takes. */
-export function waitForInboxWork(repo: QueueRepository, bus: EventBus, seat: string, since: number | null, seconds: number,
+export function waitForInboxWork(repo: QueueRepository, bus: EventBus, seat: string | (() => string), since: number | null, seconds: number,
   signal: AbortSignal): Promise<InboxWaitResult> {
   // A daemon that's stopping answers with what's there now (answerOpenQueueWaits).
   if (queueWaitsEnded()) seconds = 0;
@@ -120,10 +120,11 @@ export function waitForInboxWork(repo: QueueRepository, bus: EventBus, seat: str
     const read = (timedOut = false) => {
       if (settled) return;
       try {
-        const { items, cursor } = readInboxWork(repo, seat, since);
+        const address = typeof seat === "string" ? seat : seat();
+        const { items, cursor } = readInboxWork(repo, address, since);
         if (items.length === 0 && !timedOut && seconds > 0) return;
         cleanup();
-        resolve({ seat, items, cursor, outcome: items.length ? "work" : "timeout", seconds });
+        resolve({ seat: address, items, cursor, outcome: items.length ? "work" : "timeout", seconds });
       } catch (error) { cleanup(); reject(error); }
     };
     unsubscribe = bus.subscribe((event) => { if ("qitemId" in event) read(); });

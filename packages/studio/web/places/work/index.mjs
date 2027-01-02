@@ -8,6 +8,7 @@ import { liveClient, aboutItem } from "../../live.mjs";
 import { liveMain } from "./live.mjs";
 import { runLevel, isLive, newest, missionAt, missionRowAt, notYetTpl, liveParams, setLiveParams, viewOf, piecesTpl, piecesOf, unreadPiecesOf, placedOf, rowsTpl, boardTpl, diagramTpl, feedTpl, feedRows, latestOf, workspaceTpl, besideTpl, splitOf, onHold, agentsTpl, LW_WORDS, setPlaces, viewsOf, shownView, stepsRecorded } from "./live-work.mjs";   // Calm and Live: one page per level
 import { SIDEBAR_KINDS, sidebarPeek } from "./live-sidebar.mjs";   // Live's readings in the drawer: a slice and an agent
+import { filesTpl } from "./files.mjs";   // an item's files, where it has them (a network request's)
 import { lastUpdated } from "../../shell/times.mjs";
 import { html, nothing, render, trusted, mount, appIcon, live } from "../../shell/tpl.mjs";
 import { waiting, WAIT_WORDS } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
@@ -21,6 +22,7 @@ import { updatedWords, dayClock } from "../../shell/times.mjs";
 import { windowLine } from "../../shell/window.mjs";
 import { olderUnlabelled, isProjected, whereWords, missionMap, fitMissionMap, fitOnResize, slicePage, spacePage, shippedPage, releasePage, stageWords, endedWord, endedBanner, missionIntent, endingHtml, itemEndingHtml } from "./plan.mjs";
 import { blockerLabel, waitWords } from "./blocker.mjs";
+import { previewLinked } from "../apps/preview-id.mjs";   // a closing answer's "Preview: <project>/<branch>" line links its preview
 import { workState, netName } from "../agents/index.mjs";   // the agent's own Work tab's words, so both tables read the same
 import { hereName, hhmm } from "../agents/machines.mjs";
 import { NWORDS } from "../agents/network-words.mjs";   // the outage line on Sent
@@ -239,7 +241,7 @@ async function itemPage(el, id, ctx, signal) {
   // closing answer can link the app it made ([Candle stock](/apps/candle-stock)) or a file (relative to the first Files root, as in
   // Conversation). Plain text with its http(s) links if the renderer can't run.
   let endingMd = null;
-  if (d.ending?.resolution) { try { endingMd = await markdown(d.ending.resolution, { ctx, signal, studioFallback: true }); } catch { endingMd = null; } if (signal.aborted) return; }
+  if (d.ending?.resolution) { try { endingMd = await markdown(previewLinked(d.ending.resolution), { ctx, signal, studioFallback: true }); } catch { endingMd = null; } if (signal.aborted) return; }
   const agent = i.assignee?.kind === "agent" ? i.assignee : null;
   // The lead by name, never "your lead"; with neither an agent nor a lead, just "Ask about this".
   const w = d.waitingOn;
@@ -287,6 +289,7 @@ async function itemPage(el, id, ctx, signal) {
     i.body && i.assignee?.kind === "agent" && !showAll.has(i.id) ? html`<button class="lnk" type="button" data-full style="align-self:flex-start">${WKWORDS.briefShow(namedWords(agent, named) || agent?.name || i.assignee.name || "the agent")}</button>` :
     i.body ? html`<div class="qbody ${showAll.has(i.id) || i.assignee?.kind === "agent" ? "" : "clip"}">${bodyMd != null ? trusted(bodyMd) : textHtml(i.body)}</div><button class="lnk" type="button" data-full style="align-self:flex-start">${showAll.has(i.id) ? (i.assignee?.kind === "agent" ? WKWORDS.briefHide : "Show less") : "Show all"}</button>` : html`<p class="muted">The full text can't be read right now.</p>`,
     i.ask?.recorded || i.ask?.answers || i.delegatedDecision ? itemAnswerHtml(i, s, named) : "",
+    filesTpl(s.files, named),
     html`<section class="wk-isec hist"><h2>History</h2><div class="wk-hist">${s.history ? html`${historyRuns(s.history, i, s.ending, named).map(step)}${s.historyBounded ? html`<span class="sub">The 50 most recent.</span>` : ""}` : html`<span class="sub">${s.historyWhy ?? "The history can't be read right now."}</span>`}</div></section>`,
     // Timeline: the item's whole chain as one record — every transition in time order, each linking to its row.
     (tl === undefined ? html`<section class="wk-isec hist"><h2>Timeline</h2><div class="wk-hist"><span class="sub">Loading…</span></div></section>` : tl === null ? html`<section class="wk-isec hist"><h2>Timeline</h2><div class="wk-hist"><span class="sub">The Timeline couldn't be read.</span></div></section>` : (tl.timeline || tl.related?.length) ? html`<section class="wk-isec hist"><h2>Timeline</h2><div class="wk-hist"><span class="sub">From the item's recorded links — activity as recorded, not independently verified handoffs.</span>${tl.timeline ? tl.timeline.map((e) => e.kind === "remote" ? html`<span class="ev3">${e.id} · ${e.via === "pushed" ? html`on ${e.on}` : html`pulled from another host through entry ${e.entry}`}</span>` : e.kind === "gap" ? html`<span class="ev3">${e.id} · ${e.gap === "unread" ? "couldn't be read just now" : e.gap === "erased" ? "content erased" : "not on this host: missing, archived or erased"}</span>` : html`<span class="ev3">${tlLink(e.row, e.rowLabel ?? e.row)} · ${e.state ? e.state[0].toUpperCase() + e.state.slice(1).replaceAll("-", " ") : "Updated"}${e.by && !(e.net && timelineBy(e) === "OpenRig") ? ` by ${timelineBy(e)}` : ""} · ${at(e.at)}</span>`) : ""}${tl.timelineOrderFuzzy ? html`<span class="sub">Clock times may not give an exact order.</span>` : ""}${tl.related?.length ? html`<span class="sub">Related: ${tl.related.map((x) => tlLink(x.id, x.label ?? x.id))} — this item's updates post into its thread.</span>` : ""}${tl.timelineOn ? html`<span class="sub">These items are on ${tl.timelineOn}, so they aren't linked: a link here would open this machine's item of that id.</span>` : ""}${tl.timelineBounded ? html`<span class="sub">The 300 most recent.</span>` : ""}${tl.timelineRowsTrimmed ? html`<span class="sub">Only the 30 most recent chain rows are shown.</span>` : ""}</div></section>` : ""),
@@ -440,6 +443,8 @@ export function projectMissionsHtml(plan, project, ctx, lw = /** @type {any} */ 
   // A project with no folder here (a tag-only project, or no Files roots) shows just its items, as before; only real doubt is said.
   // A project with no project folder says plainly what's missing (its items are in the views), never an empty page.
   if (plan.ok === false) return plan.notFound || plan.noRoots ? html`<p class="sub" role="note">This project has no project folder, so Studio can't show its missions and services. Its items are in the views.</p>`
+    : projectState(plan) === "outside" ? html`<p class="sub" role="note">${WKWORDS.outsideWhy(project, plan.folder)} ${WKWORDS.outsideAdd(typeof plan.config === "string" ? plan.config : null)} Its items are in the views.${
+      typeof plan.asOf === "string" ? ` ${WKWORDS.outsideAsOf(plan.asOf)}` : ""}</p>`
     : plan.why ? html`<p class="sub" role="note">${plan.why}</p>` : "";
   if (!plan.missions?.length) return "";
   const line = (m) => (m.ok ? missionLine(m) : `Can't be read (${m.why})`);
@@ -616,7 +621,7 @@ const projectRefreshed = (ctx, id) => { const p = askMissions(ctx, id, { served:
   const m = projectMemo.get(ctx); p.then((y) => { if (y && m) m.set(`s:${id}`, Promise.resolve(y)); }); return p; };
 const projectState = (x) => (x?.ok === true && Array.isArray(x.missions)
   && x.missions.every((m) => typeof m?.id === "string" && m.id && (m.slices == null || (Array.isArray(m.slices) && m.slices.every((s) => typeof s?.key === "string" && s.key))))
-  ? "ok" : x?.ok === false && (x.notFound || x.noRoots) ? "none" : "failed");
+  ? "ok" : x?.ok === false && (x.notFound || x.noRoots) ? "none" : x?.ok === false && x.outside === true && typeof x.folder === "string" ? "outside" : "failed");
 /** Plain Work opens the one recorded library, including while its first pass is empty. An unread or ambiguous inventory keeps the
  * usual view. Explicit views and paired machines never use this choice. @param {any} ctx @param {AbortSignal} signal */
 async function openingLibrary(ctx, signal) {
@@ -726,6 +731,10 @@ function projectTreeHtml(p, listed, a, r = {}, { solo = false, open = {}, gid = 
   // A name in the items' tags with no project folder: nothing to show under it, so it isn't listed unless open work
   // carries it, and then it says it was never set up. Its work is still in the views.
   if (state === "none") return p.count ? { ...none, missions: a(P, "project", p.id, name, "", "tn", html`<span class="or-tree-meta" title=${WKWORDS.notSetUpWhy(p.id)}>${WKWORDS.notSetUp}</span>`) } : none;
+  // Registered with OpenRig, its folder outside the folders this Studio reads: said as that, never "not set up"; its page says how to add it.
+  // From the last good list after a failed read, its title says that list's time, as the page does.
+  if (state === "outside") { const why = `${WKWORDS.outsideWhy(p.id, listed.folder)}${typeof listed.asOf === "string" ? ` ${WKWORDS.outsideAsOf(listed.asOf)}` : ""}`;
+    return p.count ? { ...none, missions: a(P, "project", p.id, name, "", "tn", html`<span class="or-tree-meta" title=${why}>${WKWORDS.outside}</span>`) } : none; }
   const isOpen = (/** @type {string} */ key, /** @type {boolean} */ dflt) => (key && key in open ? !!open[key] : dflt);
   // A mission's slices as the tree lists them: one canonical entry per recorded slice, counting the open work tagged with ANY of its
   // recorded addresses (folder, SPEC id, the manifest's alias).

@@ -33,11 +33,14 @@ turn an idle review seat into a milestone scanner.
 
 ## When blocked
 
-If a command fails due to permissions:
-1. Identify the exact command: e.g., `git commit`, `npm test`, `rig send`
-2. Tell the human clearly: "I need `<specific permission>` to continue. Without it, I cannot `<specific consequence>`."
-3. Suggest the one-time fix (e.g., adding to the allow list, granting write access)
-4. Continue with what you can do while waiting
+If a command is refused:
+1. Record the exact command, context and failure on the owning work, stop it, and continue unaffected work.
+2. Read `rig whoami --json` → `edges`. If it shows your outgoing `escalates_to`, report to your lead first: the single incoming `delegates_to` parent, otherwise the shown target. A parent alone does not select this preference.
+3. With no such edge or no resolved lead, tell the person what permission is needed and what cannot continue. Direct human contact stays open either way.
+4. Use the existing queue/handoff; keep the work's owner and return route. The lead coordinates decisions, gains no approval authority, and cannot answer a real harness permission prompt for you.
+
+For the exact cases, see `docs/reference/edge-types.md#ordinary-blocker-reports`
+(installed: `$OPENRIG_HOME/reference/edge-types.md#ordinary-blocker-reports`).
 
 If blocked on another agent:
 1. Send them a direct message: `rig send <session> "I'm waiting on <specific thing>" --verify`
@@ -106,8 +109,8 @@ stop for the person's approval. So keep commands plain:
   combined survey.
 - Run `rig` commands as they are: don't pipe their output into `python3` or another program, and don't put
   `$VARIABLES` in them.
-- Write files with your file-writing tool, not a shell heredoc. A file outside the project folder may still ask: tell
-  the person first.
+- Write files with your file-writing tool, not a shell heredoc. A file outside the project folder may still ask; use
+  the reporting path in **When blocked** if it is refused.
 - For a check, run the project's test command first. To try an input the tests don't cover, run one plain command at a
   time (`python3 tip.py 1e30`), not a chained script. To give a program input, put it in a file with your file-writing
   tool and redirect it (`python3 tip.py < input.txt`) rather than piping it in. A new program may still ask once.

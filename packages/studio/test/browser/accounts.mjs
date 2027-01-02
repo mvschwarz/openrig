@@ -191,10 +191,10 @@ window.harness.run = async () => {
   ctx = world(base({ "/api/signin/tailscale": { state: "not_set_up" } })); c = await run(ctx);
   check("Tailscale not set up: Coming soon", card("ts").textContent.includes("Coming soon.") && !button("Join your Tailscale network"));
   c.abort();
-  // 7c. Switched off on a self-hosted machine (the provider says off: true): 'Off', and who turns it on; never 'Coming soon'.
+  // 7c. Not switched on on a self-hosted machine (the provider says off: true): 'Not set up', never 'Off' or 'Coming soon'.
   ctx = world(base({ "/api/signin/tailscale": { state: "not_set_up", off: true } })); c = await run(ctx);
-  check("Tailscale off here: Off, and ask your operator", card("ts").textContent.includes("Tailscale is turned off on this machine. Ask your operator agent to turn it on, then connect it here.")
-    && card("ts").textContent.includes("Off") && !card("ts").textContent.includes("Coming soon") && !button("Join your Tailscale network"));
+  check("Tailscale join not switched on: Not set up, and ask your operator", card("ts").textContent.includes("Joining a Tailscale network from Studio isn't switched on for this machine")
+    && card("ts").textContent.includes("Not set up") && !card("ts").textContent.includes("Coming soon") && !button("Join your Tailscale network"));
   c.abort();
 
   // 8. 1Password not on this machine (local Studio before the next update): 1Password and Vercel both say so.

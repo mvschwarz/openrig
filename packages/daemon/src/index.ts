@@ -9,12 +9,12 @@ import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js"
 import { keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioStaysOff, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
 import { readStudioEnvironment } from "./domain/studio-environment.js";
 import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
-import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
+import { NO_SERVED_ORIGINS, serveWatch, previewOriginPorts, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
 import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
 import { appSkillsOf } from "./domain/studio-app-skills.js";
 import { appAgentDepsOf, refreshAppAgentsQuietly } from "./domain/studio-app-agent.js";
-import { checkTurnOn, readStudioConfig, reportWhileStudioRuns, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
+import { announceTurningOn, checkTurnOn, readStudioConfig, reportWhileStudioRuns, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
 import { launchExecutable } from "./domain/seat-launch-environment.js";
@@ -202,6 +202,7 @@ export function startQueueRetentionScheduler(deps: {
       eventsRetentionDays: num("retention.events_days", RETENTION_DEFAULTS.eventsRetentionDays),
       closedContentDays: num("retention.closed_content_days", RETENTION_DEFAULTS.closedContentDays),
       closedMetadataDays: num("retention.closed_metadata_days", RETENTION_DEFAULTS.closedMetadataDays),
+      execRunEventsRetentionDays: num("retention.exec_run_events_days", RETENTION_DEFAULTS.execRunEventsRetentionDays),
       sendLogTextDays,
       ...(ledger() ? { erasureLedgerPath: ledger() } : {}),
     }).then((summary) => {
@@ -535,7 +536,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let studioServeTimer: ReturnType<typeof setInterval> | undefined;
   // The owner's serve config, read through their tailscale CLI (looked for again at each read, so one installed later is
   // found), and the Serve addresses the running Studio was composed with, so a change restarts it with the new list.
-  const studioServe = serveWatch({ findTailscale: () => tailscaleCli(() => {
+  const studioServe = serveWatch({ previewPorts: () => previewOriginPorts(path.join(process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio"), "data", "studio-ui", "preview-origins.json")), findTailscale: () => tailscaleCli(() => {
     try { return launchExecutable("tailscale", process.env.PATH ?? "", process.cwd()); } catch { return ""; }
   }) });
   deps.studioServeConfig = () => studioServe.serveConfig();
@@ -623,7 +624,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         payload, studioDir, daemonUrl: `http://${formatDaemonHostForUrl(connectHost)}:${daemonPort}`,
         // A NEW Studio's writing folder, beside media (Writing in 0.8.0); an existing Studio keeps its roots.
         writingRoot: path.join(studioDir, "data", "writing"),
-        coreVersion: getDaemonVersion(), environment: { ...process.env },
+        // Studio uses this daemon's home, never one it works out again from HOME: a second daemon can't steer it at another home.
+        coreVersion: getDaemonVersion(), environment: { ...process.env, OPENRIG_HOME },
         // Vendored at startup, before this; Studio's host registers the Press duties with this copy's digests skill.
         corePluginDir: vendoredCorePluginDir(),
         // Studio's header names the machine: the configured host.name, else the host's short name.
@@ -815,25 +817,30 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       (message) => console.warn(message));
     refreshAppSkillsAfterStart = () => { void refreshAppSkills(); };
     setTimeout(() => { void refreshAppSkills(); }, 0);
-    deps.enableStudioApp = async (id, opts) => {
+    deps.enableStudioApp = async (id) => {
       const workspace = studioWorkspace(), app = shippedStudioApp(workspace, id);
       // Only a report the current Studio wrote counts (since its start began, by default): a repeat ask never takes a previous
       // runtime's "active". A failed Studio can't write one: Core's known failure wins, before the runtime is asked and after (a helper
       // that exits while it's polled), in curated words (the raw error is in the log).
       const report = (waitMs: number, since = studioStartedAt) => reportWhileStudioRuns(() => deps.studioEntry,
         () => runtimeReport({ workspace, id, waitMs, pollMs: 250, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), since }));
-      if (app.on) return { app, done: report(0).then((r) => ({ id, name: app.name, ...r, already: true as const })) };
+      // Studio's address with every answer, so `rig ui enable-app` can give the app's own link.
+      const at = () => typeof deps.studioEntry?.url === "string" ? { url: deps.studioEntry.url } : {};
+      if (app.on) return { app, done: report(0).then((r) => ({ id, name: app.name, ...r, already: true as const, ...at() })) };
       // Refused before anything is queued or stopped, so a page's ask is never answered "restarting" first: an app whose page isn't in
       // the release, a studio.json a turn-on can't change, and a restart this platform can't confirm.
       checkTurnOn(workspace, id, app.name);
-      // A background ask (the Studio host's) restarts a moment after it's answered, so that answer reaches the page before the host stops.
-      const done = studioRepair.then(() => opts?.startAfterMs ? new Promise((resolve) => setTimeout(resolve, opts.startAfterMs)) : undefined).then(async () => {
+      const done = studioRepair.then(async () => {
         studioAbort.signal.throwIfAborted();
         // Checked again in the queue, before the Studio is stopped: an ask that came twice (the CLI and a page) finds it on and restarts
         // nothing, and a studio.json that can't be changed is refused in plain words with no restart.
-        if (shippedStudioApp(workspace, id).on) return { id, name: app.name, ...(await report(0)), already: true as const };
+        if (shippedStudioApp(workspace, id).on) return { id, name: app.name, ...(await report(0)), already: true as const, ...at() };
         readStudioConfig(workspace);
         if (!studioEndpoint) throw new Error("Studio has no bound Core endpoint yet.");
+        // Every open Studio page hears that it's restarting, and why, before it stops (this wait also lets the host's own 202 reach the
+        // page that asked).
+        await announceTurningOn(app, (event) => deps.eventBus.emit(event), (ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+        studioAbort.signal.throwIfAborted();
         studioRepairing = true;
         if (studioRetry) { clearTimeout(studioRetry); studioRetry = undefined; }
         try {
@@ -1098,6 +1105,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["terminal-sessions", () => closeTerminalSessions()],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
+      // Then the server OpenRig started, which `tmux -D` keeps up while the daemon runs: it ends if no session is left.
+      // Its request is bounded by what's left of this budget, so a server that doesn't answer can't hold the steps after.
+      ["tmux-server", (phase) => deps.tmuxAdapter.endEmptyStartedServer({ budgetMs: phase.remainingMs() })],
       ["recorder", async () => {
         deps.requestPhaseObserver?.close();
         if (await drainSlowOpRecorderOnShutdown(deps.slowOpRecorder) !== 0) {

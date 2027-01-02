@@ -18,6 +18,8 @@ export const WORDS = Object.freeze({
   // openrig.ai out of reach: the networks as last known, and when.
   deskKept: (at) => (at ? `Couldn't reach openrig.ai. Showing your networks as of ${at}.` : "Couldn't reach openrig.ai."),
   atDesk: "At my desk", away: "Away", soon: "Coming soon", backToDefault: "Back to this browser's default", browserDefault: "this browser's default",
+  iconBadge: "Count on app icon",   // the account menu's opt-in for the app-icon badge; the tab title needs no switch
+  needsAlerts: "Desktop alerts for new Needs-you items",   // the account menu's opt-in for the desktop alert
 });
 
 /** The header's label beside the O mark: "Studio · <machine>" on a machine's Studio, plain "Studio" when its name isn't known yet (openrig.ai,
@@ -200,7 +202,7 @@ export function peopleHtml({ people = [], state = "", cur = "", source = "", ids
 export function talkHtml(/** @type {string} */ label) {
   return `<button slot="header-actions" class="or-btn icon st-talk" type="button" data-talk-agent aria-label="${esc(label)}" title="${esc(label)}">${icon("chat", { size: 18 })}</button>`;
 }
-export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false, talk = "" }) {
+export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false, talk = "", iconBadge = null, needsAlerts = null }) {
   // Who: an e-mail when the host names one, else the owner's name (this Studio has no sign-in).
   const who = String(email || name || "").trim(), first = (who[0] || "?").toUpperCase();
   const item = (href, words, extra = "") => (href ? `<a role="menuitem" href="${esc(href)}">${esc(words)}${extra}</a>` : "");
@@ -215,6 +217,8 @@ export function accountHtml({ email = "", name = "", links = { account: "", help
     + (choosable ? `<span class="st-mlab">${WORDS.viewingAs}</span><div class="st-mpeople" data-viewing-list>${viewing}</div>` : "")
     + (mode ? `<span class="st-mlab">${WORDS.mode}</span><div class="st-mmode"><div class="or-tabs segmented" role="group" aria-label="${WORDS.mode}" data-mode><button type="button" aria-pressed="true">${WORDS.atDesk}</button><button type="button" aria-pressed="false" disabled>${WORDS.away} <small>· ${WORDS.soon}</small></button></div></div>` : "")
     + (talk ? `<button role="menuitem" type="button" class="ors-narrow-only" data-talk-agent>${esc(talk)}</button>` : "")
+    + (iconBadge?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-icon-badge aria-label="${esc(WORDS.iconBadge)}"${iconBadge.on ? " checked" : ""}><span>${WORDS.iconBadge}</span></label>${iconBadge.why ? `<p class="st-mnote" data-icon-badge-note>${esc(iconBadge.why)}</p>` : ""}` : "")
+    + (needsAlerts?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-needs-alerts aria-label="${esc(WORDS.needsAlerts)}"${needsAlerts.on ? " checked" : ""}><span>${WORDS.needsAlerts}</span></label>${needsAlerts.why ? `<p class="st-mnote" data-needs-alerts-note>${esc(needsAlerts.why)}</p>` : ""}` : "")
     + (links.help ? `<a role="menuitem" class="ors-narrow-only" href="${esc(links.help)}">${WORDS.help}</a>` : "")
     + `</div></details></or-menu><span class="sub st-msg" id="youmsg" role="status"></span></span>`;
 }

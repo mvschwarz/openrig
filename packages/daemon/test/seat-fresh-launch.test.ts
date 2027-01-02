@@ -36,6 +36,9 @@ import { resolveStartup } from "../src/domain/startup-resolver.js";
 import { deriveOriented } from "../src/domain/startup-proof.js";
 import { deriveRehydrateSessionIdByNode } from "../src/domain/active-occupant.js";
 import { readFreshOccupantRelations } from "../src/domain/fresh-occupant-relation.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
+import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import type { NativeProcessLister, NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { ProcessTableRow } from "../src/domain/process-table.js";
 
@@ -188,6 +191,27 @@ describe("SeatLifecycleService.launchFresh", () => {
 
   afterEach(() => db.close());
 
+  it("a failed rename recovery under the lease leaves fresh-start history and binding untouched", async () => {
+    db.exec(outboxEntriesSchema.sql);
+    db.exec(seatDeliveryGuardSchema.sql);
+    const seat = seedSeat();
+    alive.delete(seat.sessionName);
+    sessionRegistry.updateStatus(seat.session!.id, "detached");
+    const guard = new SeatDeliveryGuard(db, name => resolveGuardTarget(db, name));
+    tmux.deliveryGuard = guard;
+    const recover = vi.spyOn(NodeLauncher.prototype, "finishPendingSeatRename").mockImplementation(nodeId => {
+      expect(guard.ownsLifecycle(nodeId)).toBe(true);
+      throw new Error("conflicting target folder");
+    });
+    const before = { sessions: sessionRegistry.getSessionsForRig(seat.rig.id), binding: sessionRegistry.getBindingForNode(seat.node.id) };
+    const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "replace occupant" });
+    recover.mockRestore();
+    expect(result).toMatchObject({ ok: false, message: expect.stringContaining("conflicting target folder") });
+    expect({ sessions: sessionRegistry.getSessionsForRig(seat.rig.id), binding: sessionRegistry.getBindingForNode(seat.node.id) }).toEqual(before);
+    expect(invalidations).toEqual([]);
+    expect(killed).toEqual([]);
+  });
+
   const customStartupRoots: string[] = [];
   afterEach(() => {
     for (const root of customStartupRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
@@ -200,6 +224,17 @@ describe("SeatLifecycleService.launchFresh", () => {
     fs.writeFileSync(absolutePath, "Custom startup instructions.");
     return { ownerRoot, absolutePath };
   }
+
+  it("a machine hold that turns on after the first ask doesn't stop the replacement of a stopped seat: it fails open", async () => {
+    const seat = seedSeat();
+    let asked = 0;
+    const hold = vi.spyOn(NodeLauncher.prototype, "hostHoldRefusal").mockImplementation(() =>
+      (++asked === 1 ? null : { ok: false, code: "host_hold", message: "Full.", retryable: true }));
+    try {
+      const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace occupant" });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+    } finally { hold.mockRestore(); }
+  });
 
   it("reports saved startup text when an override overlaps saved fresh-launch actions", async () => {
     const seat = seedSeat();
@@ -554,6 +589,20 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     delivery.mockClear();
     expect((await service.continueStartup(seat.sessionName)).ok).toBe(false);
     expect(delivery).not.toHaveBeenCalled();
+  });
+
+  // #3245: the continuation delivers to the gated launch's running Claude, so it keeps the setting that launch read.
+  it("continues a gated occupant with the launch.claude_sideload its launch read, though the setting changed since", async () => {
+    const seat = seedSeat();
+    adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+    adapter.checkReady = async () => ({ ready: true });
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode");
+    expect((await service.continueStartup(seat.sessionName)).ok).toBe(true);
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ skipHarnessLaunch: true, claudeSideload: false }));
   });
 
   it("#4547: a continuation keeps the Claude file its conversation was launched with after another launch changed the rig's setting", async () => {

@@ -452,7 +452,7 @@ export class SliceDetailProjector {
       const sliceDir = slice.slicePath;
       const docEntries = fs.readdirSync(sliceDir, { withFileTypes: true });
       for (const entry of docEntries) {
-        if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
         const st = fs.statSync(path.join(sliceDir, entry.name));
         events.push({
           ts: st.mtime.toISOString(),
@@ -852,14 +852,29 @@ export class SliceDetailProjector {
       // Resolve rig display names from the rigs table when possible. If the
       // rig isn't registered locally (e.g., session names from another host),
       // we keep the parsed key as a placeholder rigId.
+      // Prefer active rigs (oldest first) over archived generations (newest
+      // first); fall back cleanly on legacy schemas without `archived_at`.
       const rigNames = new Map<string, string>();
-      try {
-        const rigRows = this.db.prepare(
-          `SELECT id, name FROM rigs`
-        ).all() as Array<{ id: string; name: string }>;
-        for (const r of rigRows) rigNames.set(r.name, r.id);
-      } catch {
-        // rigs table unavailable — fall back to parsed key as both id and name.
+      for (const sql of [
+        `SELECT id, name FROM rigs
+          ORDER BY
+            archived_at IS NOT NULL ASC,
+            CASE WHEN archived_at IS NULL THEN created_at END ASC,
+            CASE WHEN archived_at IS NULL THEN rowid END ASC,
+            created_at DESC,
+            rowid DESC`,
+        `SELECT id, name FROM rigs ORDER BY created_at ASC, rowid ASC`,
+        `SELECT id, name FROM rigs`,
+      ]) {
+        try {
+          const rigRows = this.db.prepare(sql).all() as Array<{ id: string; name: string }>;
+          for (const r of rigRows) {
+            if (!rigNames.has(r.name)) rigNames.set(r.name, r.id);
+          }
+          break;
+        } catch {
+          // Try progressively simpler legacy schemas; if rigs is unavailable, keep parsed keys.
+        }
       }
 
       const affectedRigs: TopologyRigEntry[] = [];

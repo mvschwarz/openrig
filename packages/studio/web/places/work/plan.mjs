@@ -8,6 +8,7 @@ import { html, svg, render, nothing, repeat } from "../../shell/tpl.mjs";
 import { glyph, whoWords, when, TOUR_WORDS, titleHtml, namedWords, namesFor, partyAddress } from "./view.mjs";
 import { pairedNow } from "../../shell/paired.mjs";   // other machines paired: an empty view here isn't the fleet's, so no empty-success line
 import { peekDoc } from "./services.mjs";
+import { previewHref, previewToken } from "../apps/preview-id.mjs";
 import { plainTitle } from "./library.mjs";   // a mission's own name, without the scaffold's "Mission — " prefix (as the library and tree say it)
 import { teachNewMission } from "./teaching.mjs";   // a new mission's first step, taught once then folded (as Work teaches its terms)
 import { waitParts, blockerOf } from "./blocker.mjs";   // what a row waits on, in plain words (never a raw id)   // a document card's plain click reads it in the one drawer
@@ -199,7 +200,9 @@ const firstSentence = (t) => { const s = String(t ?? "").trim(); const m = /^[\s
 export function endingHtml(e, ctx, named = null) {
   if (!e?.reason) return "";
   const first = e.resolution ? firstSentence(e.resolution) : "";
-  const tail = (w) => `${w}${first ? `: ${first}` : ""}`;
+  // A closing answer that starts "Preview: <project>/<branch>" links its preview here too.
+  const pv = previewToken(first);
+  const tail = (w) => (pv ? html`${w}: <a class="or-link" href="${previewHref(pv.id)}" data-preview-link>Preview: ${pv.id}</a>${pv.rest}` : `${w}${first ? `: ${first}` : ""}`);
   const next = (w, label) => (e.successor ? html`<a class="lnk" href="${ctx.href({ item: e.successor.id })}">${w} ${label ? label : "the next item"} →</a>` : tail(w));
   const line = e.reason === "no-follow-on" ? tail("Ended here") : e.reason === "canceled" ? tail("Canceled") : e.reason === "denied" ? tail("Declined")
     : e.reason === "superseded" ? next("Replaced by", e.successor?.title)
@@ -229,6 +232,7 @@ const pathLabel = (e) => { const ref = String(e.ref ?? ""), name = ref.replace(/
 function evidenceHtml(e, ctx) {
   if (e.kind === "app") return e.registered === true ? html`<a class="lnk" href="${ctx.href({ app: e.ref })}">${e.label}</a>`
     : html`<span>${e.label} <span class="sub" style="display:inline">${e.registered === false ? "(not found)" : "(can't check right now)"}</span></span>`;
+  if (e.kind === "preview") return html`<a class="lnk" href="${previewHref(e.ref)}" data-preview-link>${e.label}</a>${e.rest ? html` <span>${e.rest}</span>` : nothing}`;
   if (e.kind === "url") return html`<a class="lnk" href="${e.ref}" target="_blank" rel="noopener noreferrer">${e.label}</a>`;
   // An item Core doesn't find is marked like a missing file; one it can't be asked about now says so.
   if (e.kind === "item" && (e.missing || e.unchecked)) return html`<span>${e.label} <span class="sub" style="display:inline">${e.missing ? "(not found)" : "(can't check right now)"}</span></span>`;
@@ -886,7 +890,7 @@ export function shippedPage(d, ctx) {
   const slices = (d.slices ?? []).filter((x) => !x.proposed), sliceKeys = uniqKeys(slices, (x) => x.key);
   const inIt = slices.length ? html`<h3 class="h3s">What's in it</h3><ul class="outl">${repeat(slices, (x, i) => sliceKeys[i], (x) => html`<li><a class="lnk" href="${missionHref(ctx, m, { slice: x.key })}">${x.title}</a></li>`)}</ul>` : "";
   const issues = !other && dl.knownIssues?.length ? html`<h3 class="h3s">Known issues</h3><ul class="outl">${dl.knownIssues.map((k) => html`<li>${k}</li>`)}</ul>` : "";
-  return html`<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id}</h2>${missionIntent(m, ctx)}<p class="row" style="gap:8px">${chip("Shipped", "ok")}${day ? html`<span class="sub" style="display:inline">${day}</span>` : ""}</p></div>${dl.file ? fileLink(ctx, dl.file, "Open the record →") : ""
+  return html`<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${plainTitle(m.title) || m.id}</h2>${missionIntent(m, ctx)}<p class="row" style="gap:8px">${chip("Shipped", "ok")}${day ? html`<span class="sub" style="display:inline">${day}</span>` : ""}</p></div>${dl.file ? fileLink(ctx, dl.file, "Open the record →") : ""
     }</div><div class="row sb"><h3 class="h3s">Promised and delivered</h3>${tally ? html`<span class="sub" style="margin-top:12px">${tally}</span>` : ""}</div>${note}${ledger}${cut
     }<p class="sub">Shipped means it went out, not that every promise was met. Each row is as recorded at the release.</p>${inIt}${issues}`;
 }
@@ -899,14 +903,14 @@ export function releasePage(d, ctx) {
   const k = sh.statusWords === "In progress" ? "hot" : "";
   if (sh.proposed) {   // A proposed release is a proposal: no steps, no totals; its actual open items are said
     const ask = ctx.lead ? (m.folder ? ctx.href({ agent: ctx.lead, folder: `${m.folder.root}:${m.folder.path}`, kind: "release", title: m.title ?? m.id }) : ctx.href({ agent: ctx.lead })) : null;
-    return html`<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id}</h2>${missionIntent(m, ctx)}<p>${chip("Proposed")
+    return html`<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${plainTitle(m.title) || m.id}</h2>${missionIntent(m, ctx)}<p>${chip("Proposed")
       }</p></div></div><p class="sub">${proposedWords({ by: sh.proposedBy })}${m.open ? ` ${proposedOpen({ open: m.open })}` : ""}</p>${
       ask ? html`<p><a class="btn ghost sm" href="${ask}">${askToPlan(ctx)}</a></p>` : html`<p class="sub">${askToPlan(ctx)}</p>`}<h3 class="h3s">Slices</h3>${missionMap(d, ctx)}`;
   }
   // 'No running lifecycle recorded' only after a successful scoped lookup found none; any lookup Studio can't make or read
   // (today: no confirmed Core route yet) says 'Lifecycle information isn't available here'.
   const phases = lc?.steps ? phaseStrip(lc, ctx) : lc?.conflict ? html`<p class="sub">More than one set of steps is recorded for this release (${lc.conflict.join(", ")}), so Studio doesn't pick one.</p>` : lc?.none ? html`<p class="sub">No steps are recorded for this release.</p>` : html`<p class="sub">This release's steps can't be read right now.</p>`;
-  return html`${endedBanner(m.ended)}<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id}</h2>${missionIntent(m, ctx)}${
+  return html`${endedBanner(m.ended)}<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${plainTitle(m.title) || m.id}</h2>${missionIntent(m, ctx)}${
     sh.statusWords ? html`<p>${chip(sh.statusWords, k)}</p>` : ""}</div></div>${progressHtml(d)}${phases}<h3 class="h3s">Slices</h3>${missionMap(d, ctx)}`;
 }
 /** How far a release has got, for its progress line: Core's execution view (the numbers the mission page's Progress draws too)

@@ -242,7 +242,9 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).toHaveBeenLastCalledWith(
       "claude-seat@rig",
       expect.stringContaining("Keep in the summary: OpenRig's later restore request is operator-authorized; respond to it."),
-      expect.objectContaining({ beforeWrite: expect.any(Function) }),
+      expect.objectContaining({ beforeWrite: expect.any(Function),
+        // The /compact command is the same automatic attempt's second input, recorded with its own receipt.
+        wake: { decider: "compaction", kind: "compaction", subject: send.mock.calls[0]![2].wake.subject, evidenceKey: "command" } }),
     );
     // The full trust-channel note travels in the restore map, through the preparation prompt.
     expect(send.mock.calls[0]![1]).toContain("Trust-channel note: after compaction, OpenRig may send a later normal user message");
@@ -611,6 +613,41 @@ describe("ClaudeCompactionEnforcer", () => {
           observedGeneration: { live: "gen-2", when: "poll" } });
         // The closing reason says what the poll saw: the generation change.
         expect(f.queue.listTransitions(id).at(-1)?.transitionNote).toContain("OpenRig found on a poll that the seat's occupant generation changed from gen-1 to gen-2");
+      } finally { f.db.close(); }
+    });
+
+    it("a preparing attempt whose occupant is adopted again (same process, a no-launch adopt) keeps going: nothing is replaced", async () => {
+      // gen-2 is an adopt tenure after gen-1: the registry's continuation rule says it's the same occupant.
+      const f = await withQueue({ sameOccupantByAdoption: (_s: string, a: string, b: string) => [a, b].sort().join() === "gen-1,gen-2" });
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const before = f.enforcer.getPreparationState(seat)!;
+        expect(before.status).not.toBe("stopped");
+        f.swap("gen-2");
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ attemptId: before.attemptId });
+        expect(f.enforcer.getPreparationState(seat)?.status).not.toBe("stopped");
+        expect(f.reasons()).not.toContain("occupant_replaced");
+      } finally { f.db.close(); }
+    });
+
+    // One read of the relation decides a poll's reconciliation: a reader whose answers differ between two reads (here "the same
+    // occupant", then "can't tell") can't make the attempt stop as replaced, since neither read showed a replacement.
+    it("a poll reads the occupant relation once: two reads that disagree can't end the attempt as replaced", async () => {
+      let swapped = false;
+      let reads = 0;
+      const f = await withQueue({ sameOccupantByAdoption: () => (!swapped ? true : reads++ % 2 === 0 ? true : null) });
+      try {
+        await f.enforcer.maybeAutoCompact({ sessionName: seat, runtime: "claude-code", usedPercentage: 90 });
+        const before = f.enforcer.getPreparationState(seat)!;
+        f.swap("gen-2");
+        swapped = true;
+        f.enforcer.reconcilePreparations();
+        await settled();
+        expect(f.enforcer.getPreparationState(seat)).toMatchObject({ attemptId: before.attemptId });
+        expect(f.enforcer.getPreparationState(seat)?.status).not.toBe("stopped");
+        expect(f.reasons()).not.toContain("occupant_replaced");
       } finally { f.db.close(); }
     });
 
@@ -1620,6 +1657,56 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send.mock.calls[3]![1]).toContain("/tmp/openrig-extra-restore.md");
   });
 
+  it.each([
+    { postRestoreAuditMode: "separate", unconfirmed: false },
+    { postRestoreAuditMode: "with_restore", unconfirmed: false },
+    { postRestoreAuditMode: "with_restore", unconfirmed: true },
+  ] satisfies { postRestoreAuditMode: NonNullable<ClaudeCompactionPolicy["postRestoreAuditMode"]>; unconfirmed: boolean }[])("seat freshness travels in $postRestoreAuditMode restore, unconfirmed=$unconfirmed", async ({ postRestoreAuditMode, unconfirmed }) => {
+    const settings = makeSettingsStore({ ...POLICY_ENABLED_AT_80, postRestoreAuditMode });
+    const sendResult: { ok: boolean; submission?: "unconfirmed" } = { ok: true };
+    const { transport, send } = makeSessionTransport(sendResult);
+    const told = (nodeId?: string) =>
+      `OpenRig: what OpenRig keeps for this seat changed since this conversation began.\n- OpenRig updated its blocks SOP.md in /w/CLAUDE.md for ${nodeId}.`;
+    const seatFreshnessBeforeCompact = vi.fn((seat: { sessionName: string; nodeId?: string }) => told(seat.nodeId));
+    const seatFreshnessDelivered = vi.fn();
+    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: TEST_HOME, seatFreshnessBeforeCompact, seatFreshnessDelivered });
+    const sample = (usedPercentage: number) => ({ sessionName: "claude-seat@rig", nodeId: "node-1", runtime: "claude-code" as const, usedPercentage,
+      ...(usedPercentage === 0 ? { transcriptPath: "/tmp/claude.jsonl" } : {}) });
+    for (const used of [95, 95]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    // /compact is sent, but the restore request isn't yet: nothing is told.
+    expect(seatFreshnessDelivered).not.toHaveBeenCalled();
+    expect(await enforcer.maybeAutoCompact(sample(0))).toEqual({ triggered: true });
+    if (unconfirmed) sendResult.submission = "unconfirmed";
+    expect(await enforcer.maybeAutoCompact(sample(0))).toEqual({ triggered: true });
+    // Combined mode keeps an unconfirmed submission owed; its freshness lines aren't acknowledged either.
+    expect(seatFreshnessDelivered).toHaveBeenCalledTimes(unconfirmed ? 0 : 1);
+    if (!unconfirmed) {
+      expect(seatFreshnessDelivered).toHaveBeenCalledWith(expect.objectContaining({ sessionName: "claude-seat@rig", nodeId: "node-1" }), told("node-1"));
+      expect(seatFreshnessDelivered.mock.invocationCallOrder[0]!).toBeGreaterThan(send.mock.invocationCallOrder[3]!);
+    }
+    expect(seatFreshnessBeforeCompact).toHaveBeenCalledTimes(1);
+    expect(seatFreshnessBeforeCompact).toHaveBeenCalledWith(expect.objectContaining({ sessionName: "claude-seat@rig", nodeId: "node-1" }));
+    const compactCall = send.mock.calls.findIndex((call) => String(call[1]).startsWith("/compact"));
+    expect(compactCall).toBeGreaterThan(-1);
+    expect(seatFreshnessBeforeCompact.mock.invocationCallOrder[0]!).toBeLessThan(send.mock.invocationCallOrder[compactCall]!);
+    const restore = send.mock.calls[3]![1] as string;
+    expect(restore).toContain("After the restore, take this in too. Just before this compaction:");
+    expect(restore).toContain("- OpenRig updated its blocks SOP.md in /w/CLAUDE.md for node-1.");
+  });
+
+  it("a seat freshness step that throws never stops the /compact, and its restore request carries nothing extra", async () => {
+    const settings = makeSettingsStore(POLICY_ENABLED_AT_80);
+    const { transport, send } = makeSessionTransport();
+    const enforcer = new ClaudeCompactionEnforcer(settings, transport, { openrigHome: TEST_HOME,
+      seatFreshnessBeforeCompact: () => { throw new Error("guidance file unreadable"); } });
+    const sample = (usedPercentage: number) => ({ sessionName: "claude-seat@rig", nodeId: "node-1", runtime: "claude-code" as const, usedPercentage,
+      ...(usedPercentage === 0 ? { transcriptPath: "/tmp/claude.jsonl" } : {}) });
+    for (const used of [95, 95, 0, 0]) expect(await enforcer.maybeAutoCompact(sample(used))).toEqual({ triggered: true });
+    expect(send.mock.calls.some((call) => String(call[1]).startsWith("/compact"))).toBe(true);
+    expect(send.mock.calls[3]![1]).toContain("Please respond to this normal user message now by restoring");
+    expect(send.mock.calls[3]![1]).not.toContain("Just before this compaction");
+  });
+
   it("post-compact restore prompt falls back to configured instruction file when inline is empty", async () => {
     const settings = makeSettingsStore({
       ...POLICY_ENABLED_AT_80,
@@ -2327,10 +2414,10 @@ describe("ClaudeCompactionEnforcer", () => {
 
       const claimFiles = () => readdirSync(join(claimHome, "compaction", "packet-jobs")).filter((n) => n.includes(".claim."));
       async function driveToRestore(busy: () => boolean, transcriptPath: string | undefined = "/tmp/claude.jsonl",
-        extra?: { messageFilePath: string; restoreUserHome: SessionTransport["restoreUserHome"] }) {
+        extra?: { messageFilePath: string; restoreUserHome: SessionTransport["restoreUserHome"] }, postRestoreAuditMode: ClaudeCompactionPolicy["postRestoreAuditMode"] = "separate") {
         const send = vi.fn(async (_s: string, _t: string, opts?: { waitForIdleMs?: number }) =>
           (opts?.waitForIdleMs !== undefined && busy() ? { ok: false, reason: "wait_for_idle_timeout" } : { ok: true }));
-        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore({ ...POLICY_ENABLED_AT_80, messageFilePath: extra?.messageFilePath ?? "" }),
+        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore({ ...POLICY_ENABLED_AT_80, postRestoreAuditMode, messageFilePath: extra?.messageFilePath ?? "" }),
           { send, restoreUserHome: extra?.restoreUserHome } as unknown as SessionTransport,
           { openrigHome: claimHome, now: () => 1_700_000_000_000 });
         await enforcer.triggerManualCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, ...(transcriptPath ? { transcriptPath } : {}) });
@@ -2372,9 +2459,9 @@ describe("ClaudeCompactionEnforcer", () => {
         expect(restoreTexts(send)).toHaveLength(0);
       });
 
-      it("claims the packet the marker names before the request goes out; a retried stage reuses that claim and the request carries its release line", async () => {
+      it.each(["separate", "with_restore"] satisfies NonNullable<ClaudeCompactionPolicy["postRestoreAuditMode"]>[])("claims the packet before a retried restore and carries its release line (%s)", async postRestoreAuditMode => {
         let busy = false;
-        const { send, tick } = await driveToRestore(() => busy);
+        const { send, tick } = await driveToRestore(() => busy, undefined, undefined, postRestoreAuditMode);
         busy = true;
         await tick(); // busy: the restore send is attempted and does not deliver
         expect(claimFiles()).toHaveLength(1);
@@ -2387,6 +2474,7 @@ describe("ClaudeCompactionEnforcer", () => {
         // The request names the packet it holds by path, job and session, not "whatever the marker names now".
         expect(delivered).toContain(`The packet held for you is ${packetDir} (job job-1, session ${SEAT}). Use that packet even if the marker now names another.`);
         expect(delivered).toContain(`rig compaction-packets release --session '${SEAT}' --job 'job-1' --claim '${claim.claimId}'`);
+        if (postRestoreAuditMode === "with_restore") expect(delivered).toContain("Release any held packet after completing the restore and this note.");
       });
 
       it("with no marker the request names the session's newest packet itself, held, instead of sending the agent looking through the folder", async () => {

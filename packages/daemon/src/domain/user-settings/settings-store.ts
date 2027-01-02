@@ -18,17 +18,17 @@
 import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, lstatSync, readlinkSync, realpathSync, statSync, chmodSync, chownSync, openSync, closeSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import * as os from "node:os";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, validateQueueWaitCeiling } from "../../queue-wait-settings.js";
 import { isIP } from "node:net";
+import { getOpenRigHome, userHome } from "../../openrig-compat.js";
 
 const DEFAULT_CONFIG_PATH = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "config.json",
 );
 
 const DEFAULT_WORKSPACE_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "workspace",
 );
 
@@ -36,18 +36,18 @@ const DEFAULT_WORKSPACE_ROOT = path.join(
 // altitude is the TOP of this root: <root>/<CHAIN>.md, then
 // <root>/rigs/<rig>/<CHAIN>.md, then <root>/rigs/<rig>/seats/<seat>/<CHAIN>.md.
 const DEFAULT_TOPOLOGY_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "topology",
 );
 
 // OPR.0.5.9.5 Wave B — canonical addressable context library.
 const DEFAULT_CONTEXT_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "context",
 );
 
 const DEFAULT_SKILLS_ROOT = path.join(
-  process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig"),
+  getOpenRigHome(),
   "skills",
 );
 
@@ -61,7 +61,7 @@ const DEFAULT_SKILLS_ROOT = path.join(
  *  fallback and must emit the named advisory when a read resolves here. */
 export function resolveLegacyTopologyRigsRoot(): string {
   const sharedDocsRoot = process.env["OPENRIG_SHARED_DOCS_ROOT"]?.trim()
-    || path.join(os.homedir(), ".openrig", "shared-docs");
+    || path.join(userHome(), ".openrig", "shared-docs");
   return path.join(sharedDocsRoot, "rigs");
 }
 
@@ -82,6 +82,10 @@ export const SETTINGS_VALID_KEYS = [
   // to "" (server.ts). Twins of the CLI keys.
   "daemon.allowed_hosts",
   "daemon.allowed_origins",
+  // The slow-operation log's size before it rotates and how many rotated files it keeps (logs/slow-operations.jsonl, .1,
+  // .2, ...). Read once when the recorder starts at daemon start; defaults 1048576 bytes and 3 (at most 1000). Twins of the CLI keys.
+  "daemon.slow_operations_max_bytes",
+  "daemon.slow_operations_backups",
   // OPR.0.4.6.MH1 FR-1 — the persisted host-selection pointer, ONE
   // static key, lockstep with cli/src/config-store.ts VALID_KEYS (the
   // twins parity test pins both). Default "local" (unset ≡ local host).
@@ -130,6 +134,9 @@ export const SETTINGS_VALID_KEYS = [
   "onboarding.default_pack.enabled",
   "launch.non_interruptive",
   "launch.codex_login_shell",
+  // #3245: off for a Claude login whose managed settings set disableSideloadFlags. A Claude seat then starts without
+  // CLAUDE_CODE_PLUGIN_DIRS, which that setting refuses; read at each launch. Twin of the CLI key.
+  "launch.claude_sideload",
   "health.context_pressure.warning_percent",
   "health.context_pressure.critical_percent",
   "files.allowlist",
@@ -190,7 +197,7 @@ export const SETTINGS_VALID_KEYS = [
   "runtime.codex.prereview_window_seconds",
   "runtime.readiness_timeout_seconds",
   // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10:
-  // 9 keys (lockstep with cli/src/config-store.ts VALID_KEYS).
+  // Keys stay in lockstep with cli/src/config-store.ts VALID_KEYS.
   // Opt-in default-off; daemon ContextMonitor reads `enabled` +
   // `threshold_percent` to decide when to send pre-compact prep +
   // /compact. The daemon wraps `pre_compact_instruction` with usage
@@ -206,6 +213,7 @@ export const SETTINGS_VALID_KEYS = [
   "policies.claude_compaction.message_inline",
   "policies.claude_compaction.message_file_path",
   "policies.claude_compaction.post_restore_audit_instruction",
+  "policies.claude_compaction.post_restore_audit_mode",
   // #4839: opt-in (0 = off), minutes a new automatic preparation may wait while a person or the operator agent is
   // writing to the seat, counted from when it first became due.
   "policies.claude_compaction.live_conversation_max_delay_minutes",
@@ -222,6 +230,7 @@ export const SETTINGS_VALID_KEYS = [
   "policies.seat_scale.observe",
   "policies.seat_scale.idle_threshold_minutes",
   "policies.seat_scale.max_reaps_per_24h",
+  "policies.seat_scale.on_demand_quiet_seconds",
   "policies.seat_scale.protected_rigs",
   "policies.seat_scale.opt_in_rigs",
   "snapshots.periodic.enabled",
@@ -295,6 +304,8 @@ export const SETTINGS_VALID_KEYS = [
   // Slice 22 outcome 9 — stream retention: unreferenced items older than N days or beyond the newest N.
   "retention.stream_days",
   "retention.stream_max_items",
+  // #4903: exec run events, removed this many days after the run's outcome; 0 keeps them.
+  "retention.exec_run_events_days",
   "stream.intake",
   "retention.batch_size",
   // S04 (OPR.0.5.5.4) — pickup-receipt stall threshold; net-new key, OPENRIG_* only,
@@ -332,6 +343,8 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   [QUEUE_WAIT_MAX_SECONDS_KEY]: { primary: "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS" },
   "daemon.allowed_hosts": { primary: "OPENRIG_ALLOWED_HOSTS" },
   "daemon.allowed_origins": { primary: "OPENRIG_ALLOWED_ORIGINS" },
+  "daemon.slow_operations_max_bytes": { primary: "OPENRIG_SLOW_OPERATIONS_MAX_BYTES" },
+  "daemon.slow_operations_backups": { primary: "OPENRIG_SLOW_OPERATIONS_BACKUPS" },
   "db.path": { primary: "OPENRIG_DB", legacy: "RIGGED_DB" },
   "transcripts.enabled": { primary: "OPENRIG_TRANSCRIPTS_ENABLED", legacy: "RIGGED_TRANSCRIPTS_ENABLED" },
   "transcripts.path": { primary: "OPENRIG_TRANSCRIPTS_PATH", legacy: "RIGGED_TRANSCRIPTS_PATH" },
@@ -353,6 +366,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "onboarding.default_pack.enabled": { primary: "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED" },
   "launch.non_interruptive": { primary: "OPENRIG_LAUNCH_NON_INTERRUPTIVE" },
   "launch.codex_login_shell": { primary: "OPENRIG_LAUNCH_CODEX_LOGIN_SHELL" },
+  "launch.claude_sideload": { primary: "OPENRIG_LAUNCH_CLAUDE_SIDELOAD" },
   "health.context_pressure.warning_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_WARNING_PERCENT" },
   "health.context_pressure.critical_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_CRITICAL_PERCENT" },
   "files.allowlist": { primary: "OPENRIG_FILES_ALLOWLIST" },
@@ -397,6 +411,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "policies.claude_compaction.message_inline": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE" },
   "policies.claude_compaction.message_file_path": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH" },
   "policies.claude_compaction.post_restore_audit_instruction": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION" },
+  "policies.claude_compaction.post_restore_audit_mode": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE" },
   "policies.claude_compaction.live_conversation_max_delay_minutes": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES" },
   "policies.idle_gate_qitem.scan_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
@@ -406,6 +421,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "policies.seat_scale.observe": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OBSERVE" },
   "policies.seat_scale.idle_threshold_minutes": { primary: "OPENRIG_POLICIES_SEAT_SCALE_IDLE_THRESHOLD_MINUTES" },
   "policies.seat_scale.max_reaps_per_24h": { primary: "OPENRIG_POLICIES_SEAT_SCALE_MAX_REAPS_PER_24H" },
+  "policies.seat_scale.on_demand_quiet_seconds": { primary: "OPENRIG_POLICIES_SEAT_SCALE_ON_DEMAND_QUIET_SECONDS" },
   "policies.seat_scale.protected_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_PROTECTED_RIGS" },
   "policies.seat_scale.opt_in_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OPT_IN_RIGS" },
   "snapshots.periodic.enabled": { primary: "OPENRIG_SNAPSHOTS_PERIODIC_ENABLED" },
@@ -451,6 +467,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "retention.watchdog_keep_per_job": { primary: "OPENRIG_RETENTION_WATCHDOG_KEEP_PER_JOB" },
   "retention.stream_days": { primary: "OPENRIG_RETENTION_STREAM_DAYS" },
   "retention.stream_max_items": { primary: "OPENRIG_RETENTION_STREAM_MAX_ITEMS" },
+  "retention.exec_run_events_days": { primary: "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS" },
   "stream.intake": { primary: "OPENRIG_STREAM_INTAKE" },
   "retention.batch_size": { primary: "OPENRIG_RETENTION_BATCH_SIZE" },
   // S04 — net-new key; OPENRIG_* primary only.
@@ -475,6 +492,8 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   [QUEUE_WAIT_MAX_SECONDS_KEY]: ["daemon", "queueWaitMaxSeconds"],
   "daemon.allowed_hosts": ["daemon", "allowedHosts"],
   "daemon.allowed_origins": ["daemon", "allowedOrigins"],
+  "daemon.slow_operations_max_bytes": ["daemon", "slowOperationsMaxBytes"],
+  "daemon.slow_operations_backups": ["daemon", "slowOperationsBackups"],
   "db.path": ["db", "path"],
   "transcripts.enabled": ["transcripts", "enabled"],
   "transcripts.path": ["transcripts", "path"],
@@ -496,6 +515,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "onboarding.default_pack.enabled": ["onboarding", "defaultPack", "enabled"],
   "launch.non_interruptive": ["launch", "nonInterruptive"],
   "launch.codex_login_shell": ["launch", "codexLoginShell"],
+  "launch.claude_sideload": ["launch", "claudeSideload"],
   "health.context_pressure.warning_percent": ["health", "contextPressure", "warningPercent"],
   "health.context_pressure.critical_percent": ["health", "contextPressure", "criticalPercent"],
   "files.allowlist": ["files", "allowlist"],
@@ -534,6 +554,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "policies.claude_compaction.message_inline": ["policies", "claudeCompaction", "messageInline"],
   "policies.claude_compaction.message_file_path": ["policies", "claudeCompaction", "messageFilePath"],
   "policies.claude_compaction.post_restore_audit_instruction": ["policies", "claudeCompaction", "postRestoreAuditInstruction"],
+  "policies.claude_compaction.post_restore_audit_mode": ["policies", "claudeCompaction", "postRestoreAuditMode"],
   "policies.claude_compaction.live_conversation_max_delay_minutes": ["policies", "claudeCompaction", "liveConversationMaxDelayMinutes"],
   "policies.idle_gate_qitem.scan_interval_seconds": ["policies", "idleGateQitem", "scanIntervalSeconds"],
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
@@ -543,6 +564,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "policies.seat_scale.observe": ["policies", "seatScale", "observe"],
   "policies.seat_scale.idle_threshold_minutes": ["policies", "seatScale", "idleThresholdMinutes"],
   "policies.seat_scale.max_reaps_per_24h": ["policies", "seatScale", "maxReapsPer24h"],
+  "policies.seat_scale.on_demand_quiet_seconds": ["policies", "seatScale", "onDemandQuietSeconds"],
   "policies.seat_scale.protected_rigs": ["policies", "seatScale", "protectedRigs"],
   "policies.seat_scale.opt_in_rigs": ["policies", "seatScale", "optInRigs"],
   "snapshots.periodic.enabled": ["snapshots", "periodic", "enabled"],
@@ -586,6 +608,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "retention.watchdog_keep_per_job": ["retention", "watchdogKeepPerJob"],
   "retention.stream_days": ["retention", "streamDays"],
   "retention.stream_max_items": ["retention", "streamMaxItems"],
+  "retention.exec_run_events_days": ["retention", "execRunEventsDays"],
   "stream.intake": ["stream", "intake"],
   "retention.batch_size": ["retention", "batchSize"],
   "queue.pickup_stall_threshold_minutes": ["queue", "pickupStallThresholdMinutes"],
@@ -829,7 +852,7 @@ const DEFAULT_CLAUDE_COMPACTION_COMPACT_INSTRUCTION = "";
 const DEFAULT_CLAUDE_COMPACTION_RESTORE_INSTRUCTION =
   "Read the claude-compaction-restore skill and follow its \"If You Just Compacted\" protocol.";
 
-const DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION =
+export const DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION =
   "Read the claude-compaction-restore skill and follow its \"Required Read-Depth Audit\" protocol.";
 
 const DEFAULT_CLAUDE_COMPACTION_EXTRA_INSTRUCTION_RELATIVE_PATH = path.join(
@@ -873,6 +896,9 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case QUEUE_WAIT_MAX_SECONDS_KEY: return DEFAULT_QUEUE_WAIT_MAX_SECONDS;
     case "daemon.allowed_hosts": return "";
     case "daemon.allowed_origins": return "";
+    // The recorder's own defaults (SLOW_OPERATION_ROTATION_BYTES / _COUNT); slow-op-retention-settings.test.ts pins them equal.
+    case "daemon.slow_operations_max_bytes": return 1048576;
+    case "daemon.slow_operations_backups": return 3;
     case "db.path": return path.join(path.dirname(DEFAULT_CONFIG_PATH), "openrig.sqlite");
     case "transcripts.enabled": return true;
     case "transcripts.path": return path.join(path.dirname(DEFAULT_CONFIG_PATH), "transcripts");
@@ -897,6 +923,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "onboarding.default_pack.enabled": return true;
     case "launch.non_interruptive": return false;
     case "launch.codex_login_shell": return false;
+    case "launch.claude_sideload": return true;
     case "health.context_pressure.warning_percent": return 95;
     case "health.context_pressure.critical_percent": return 99;
     case "files.studio_socket": return ""; // unset: no Studio Files service; every root is Core's own
@@ -944,6 +971,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "policies.claude_compaction.message_inline": return DEFAULT_CLAUDE_COMPACTION_RESTORE_INSTRUCTION;
     case "policies.claude_compaction.message_file_path": return defaultClaudeCompactionExtraInstructionFilePath();
     case "policies.claude_compaction.post_restore_audit_instruction": return DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION;
+    case "policies.claude_compaction.post_restore_audit_mode": return "separate";
     case "policies.claude_compaction.live_conversation_max_delay_minutes": return 0;
     case "policies.idle_gate_qitem.scan_interval_seconds": return 60;
     case "policies.idle_gate_qitem.active_wake_interval_seconds": return 900;
@@ -954,6 +982,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "policies.seat_scale.observe": return true;
     case "policies.seat_scale.idle_threshold_minutes": return 240;
     case "policies.seat_scale.max_reaps_per_24h": return 12;
+    case "policies.seat_scale.on_demand_quiet_seconds": return 120;
     case "policies.seat_scale.protected_rigs": return '["coordination"]';
     case "policies.seat_scale.opt_in_rigs": return "[]";
     case "snapshots.periodic.enabled": return true;
@@ -1007,6 +1036,7 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "retention.watchdog_keep_per_job": return 50;
     case "retention.stream_days": return 30;
     case "retention.stream_max_items": return 20000;
+    case "retention.exec_run_events_days": return 30; // 0 = keep
     case "stream.intake": return "queue.worker";
     case "retention.batch_size": return 500;
     case "queue.pickup_stall_threshold_minutes": return 3;
@@ -1073,6 +1103,15 @@ function positiveIntegerConstraint(key: string) {
   };
 }
 
+/** A whole number from 1 to max (Number.MAX_SAFE_INTEGER unless given); the message names the unit, range and default, so a refused set says what to write. */
+function positiveSafeIntegerConstraint(key: string, unit: string, defaultValue: number, max = Number.MAX_SAFE_INTEGER) {
+  return (raw: string, coerced: string | number | boolean): void => {
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isSafeInteger(coerced) || coerced < 1 || coerced > max) {
+      throw new Error(`Invalid value for ${key}: must be a whole number of ${unit} from 1 to ${max} (default ${defaultValue}), got "${raw}"`);
+    }
+  };
+}
+
 function nonNegativeIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
     if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
@@ -1124,6 +1163,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
     // bad write turns every read into a failed pass and the reaper terminates itself.
     positiveIntegerConstraint("policies.seat_scale.max_reaps_per_24h")(raw, value);
     if (typeof value !== "number" || value > 10000) throw new RangeError("Seat reap cap must be 1..10000 reaps per 24h");
+  },
+  "policies.seat_scale.on_demand_quiet_seconds": (raw, value) => {
+    // An on-demand seat sleeps this long after its work is done: at least 30 seconds, at most a day.
+    positiveIntegerConstraint("policies.seat_scale.on_demand_quiet_seconds")(raw, value);
+    if (typeof value !== "number" || value < 30 || value > 86400) throw new RangeError("On-demand quiet window must be 30..86400 whole seconds");
   },
   // Range is clamped in coerceValue, not rejected here - this only guards the file-read path
   // (a hand-edited config.json) against a value of the wrong shape entirely.
@@ -1190,6 +1234,9 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   [QUEUE_WAIT_MAX_SECONDS_KEY]: validateQueueWaitCeiling,
   "daemon.allowed_hosts": (raw) => { const p = allowedListProblem("daemon.allowed_hosts", raw); if (p) throw new Error(p); },
   "daemon.allowed_origins": (raw) => { const p = allowedListProblem("daemon.allowed_origins", raw); if (p) throw new Error(p); },
+  "daemon.slow_operations_max_bytes": positiveSafeIntegerConstraint("daemon.slow_operations_max_bytes", "bytes", 1048576),
+  // At most 1000: each rotation walks every kept file's number, so the count bounds that work (the recorder's own cap too).
+  "daemon.slow_operations_backups": positiveSafeIntegerConstraint("daemon.slow_operations_backups", "rotated files", 3, 1000),
   "transport.draft_delivery": choiceConstraint(["refuse", "deliver"],
     (raw) => `Invalid value for transport.draft_delivery: must be "refuse" or "deliver", got "${raw}"`),
   "transcripts.lines": (raw, value) => {
@@ -1243,6 +1290,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "health.context_pressure.critical_percent": percentageConstraint("health.context_pressure.critical_percent"),
   "policies.idle_gate_qitem.scan_interval_seconds": positiveIntegerConstraint("policies.idle_gate_qitem.scan_interval_seconds"),
   "policies.idle_gate_qitem.active_wake_interval_seconds": positiveIntegerConstraint("policies.idle_gate_qitem.active_wake_interval_seconds"),
+  "policies.claude_compaction.post_restore_audit_mode": described({ choices: ["separate", "with_restore"] }, (raw, value) => {
+    if (typeof value !== "string" || (value !== "separate" && value !== "with_restore")) {
+      throw new Error(`Invalid value for policies.claude_compaction.post_restore_audit_mode: must be "separate" or "with_restore", got "${raw}"`);
+    }
+  }),
   "policies.idle_gate_qitem.auto_register": choiceConstraint(["off", "all"],
     (raw) => `Invalid value for policies.idle_gate_qitem.auto_register: must be "off" or "all", got "${raw}"`, true),
   // Policy threshold: integer in [1, 100]. Documented contract from
@@ -1348,6 +1400,13 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "retention.closed_content_days": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
       throw new Error(`Invalid value for retention.closed_content_days: must be an integer >= 0 (0 keeps the content), got "${raw}"`);
+    }
+  },
+  "retention.exec_run_events_days": (raw, coerced) => {
+    // As retention.send_log_text_days below: a saved 1e21 reads back as the same whole number, never as the 30-day default.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.exec_run_events_days: must be an integer >= 0 (0 keeps them), got "${raw}"`);
     }
   },
   "retention.closed_metadata_days": (raw, coerced) => {
@@ -1532,6 +1591,8 @@ export function describeSettingKey(key: string): SettingKeyDescription {
  * consumes this snapshot per-poll; the PreCompact hook reads the same
  * shape via direct config.json read (without depending on the daemon).
  */
+export type PostRestoreAuditMode = "separate" | "with_restore";
+
 export interface ClaudeCompactionPolicy {
   /** Empty or absent keeps workspace-first preparation; read for each new attempt. */
   preparationRoot?: string;
@@ -1542,6 +1603,8 @@ export interface ClaudeCompactionPolicy {
   messageInline: string;
   messageFilePath: string;
   postRestoreAuditInstruction: string;
+  /** Snapshotted for each new attempt. Older policy consumers retain the separate audit. */
+  postRestoreAuditMode?: PostRestoreAuditMode;
   /** #4839: 0 (the default) is off. Optional so a policy built before the key reads as off. */
   liveConversationMaxDelayMinutes?: number;
 }
@@ -1579,6 +1642,17 @@ export class SettingsStore {
 
   constructor(configPath?: string) {
     this.configPath = configPath ?? DEFAULT_CONFIG_PATH;
+  }
+
+  /** Read-only references for rename preflight, including a saved value hidden by an environment override. */
+  explicitValues(key: SettingsValidKey): Array<{ source: "env" | "file"; value: unknown; location: string }> {
+    const values: Array<{ source: "env" | "file"; value: unknown; location: string }> = [];
+    const env = readEnv(ENV_MAP[key].primary, ENV_MAP[key].legacy);
+    if (env !== undefined && env !== "") values.push({ source: "env", value: env, location: ENV_MAP[key].primary });
+    const file = getNestedValue(this.readConfigFile(), KEY_TO_PATH[key]);
+    if (file !== undefined && file !== null && file !== "") values.push({ source: "file", value: file,
+      location: `${this.configPath}: ${KEY_TO_PATH[key].join(".")}` });
+    return values;
   }
 
   resolveOne(key: SettingsValidKey, fileConfig?: Record<string, unknown>, workspaceRoot?: string): ResolvedSetting {
@@ -1627,6 +1701,12 @@ export class SettingsStore {
         return { value: coerceAndValidate(key, envVal, wr), source: "env", defaultValue };
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
+        // The slow-operation log's two settings: a value that isn't valid at start takes that value's default, not the
+        // saved one (the recorder's contract: a bad value falls back to its default with a notice, never clamped).
+        if (key === "daemon.slow_operations_max_bytes" || key === "daemon.slow_operations_backups") {
+          process.stderr.write(`[openrig-settings] env override for ${key} rejected: ${reason}; using the default ${defaultValue}\n`);
+          return { value: defaultValue, source: "default", defaultValue };
+        }
         process.stderr.write(
           `[openrig-settings] env override for ${key} rejected: ${reason}; falling back to file/default\n`,
         );
@@ -1712,6 +1792,7 @@ export class SettingsStore {
       messageInline: this.resolveOne("policies.claude_compaction.message_inline", fc, wr).value as string,
       messageFilePath: this.resolveOne("policies.claude_compaction.message_file_path", fc, wr).value as string,
       postRestoreAuditInstruction: this.resolveOne("policies.claude_compaction.post_restore_audit_instruction", fc, wr).value as string,
+      postRestoreAuditMode: this.resolveOne("policies.claude_compaction.post_restore_audit_mode", fc, wr).value === "with_restore" ? "with_restore" : "separate",
       liveConversationMaxDelayMinutes: this.resolveOne("policies.claude_compaction.live_conversation_max_delay_minutes", fc, wr).value as number,
     };
   }

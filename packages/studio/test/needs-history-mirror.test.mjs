@@ -29,6 +29,7 @@ function box(t) {
       destinationSession: "owner@external", sourceSession: "operator-agent@kernel", tags: [], tsCreated: "2026-12-23T21:54:00.000Z", tsUpdated: "2026-12-23T21:56:32.000Z" },
   };
   let open = [CARD];
+  let cleared = [];
   const reads = /** @type {string[]} */ ([]), failing = new Set();
   const d = async (/** @type {string} */ p) => {
     const u = new URL(p, "http://d");
@@ -55,8 +56,9 @@ function box(t) {
   const pass = () => mirrorPass({ cfg, get: d, post: async () => ({ status: 200 }), net, now: () => now, mirror: true });
   const call = async (/** @type {string} */ p) => { const r = /** @type {any} */ ({}); await needs({ method: "GET", url: `http://x/api/places/needs/${p}` }, {}, { path: p.split("?")[0],
     viewer: { owner: true, entityId: "owner" }, daemon: d, cfg, json: (/** @type {any} */ _r, /** @type {number} */ c, /** @type {any} */ b) => { r.code = c; r.body = b; return true; },
-    readBody: async () => "{}" }); return r.body; };
-  return { cfg, rows, reads, failing, pass, call, at: (/** @type {number} */ x) => { now = x; }, close: () => { open = []; } };
+    readBody: async () => "{}", recovery: async () => ({ current: [], cleared }) }); return r.body; };
+  return { cfg, rows, reads, failing, pass, call, at: (/** @type {number} */ x) => { now = x; }, close: () => { open = []; },
+    clearRecovery: () => { cleared = [{ id: "recovery:cleared", layer: "decided", title: "Recovered" }]; } };
 }
 
 test("a seat-way copy answered on the network, its card closed here first with no answer: in History with that answer, and the count agrees", async (t) => {
@@ -113,16 +115,28 @@ test("a copy answered after a count saw its card closed with none: the next coun
   assert.deepEqual((await b.call("items?layer=decided")).items.map((/** @type {any} */ i) => i.id), [CARD]);
 });
 
-// The web refreshes the sidebar's History count from either read, so the list's count and the sidebar's must agree, mirror on or off: a
-// mirror-off Studio with a card closed without an answer would otherwise flip its badge between two numbers.
-test("History's list and its sidebar report the same count, mirror on or off", async (t) => {
+// The mirror's quick count covers local decision cards. The full History read also includes cleared recovery cards;
+// opening History replaces either scoped quick count with the assembled card count.
+test("mirrored quick count names local cards while full History includes a cleared recovery card", async (t) => {
   for (const on of [false, true]) {
     _resetNeedsCache();
     const b = box(t); b.cfg.needsMirror = on;
     Object.assign(b.rows[CARD], { state: "done", closureReason: "no-follow-on", resolution: "Closed by its agent.", tsUpdated: "2026-12-23T22:10:00.000Z" }); b.close();
-    const side = (await b.call("items?layer=decided&count=1")).count, list = (await b.call("items?layer=decided")).count;
-    assert.equal(list, side, `mirror ${on ? "on" : "off"}: the list's count is the sidebar's`);
+    const side = await b.call("items?layer=decided&count=1"), list = await b.call("items?layer=decided");
+    if (on) { assert.equal(side.countScope, "local-cards"); assert.equal(side.count, list.count); }
+    else { assert.equal(side.countScope, "closed-items"); assert.equal(list.count, 0); assert.ok(side.count > list.count); }
   }
+  const b = box(t);
+  b.clearRecovery();
+  const side = await b.call("items?layer=decided&count=1"), list = await b.call("items?layer=decided");
+  assert.equal(side.countScope, "local-cards");
+  assert.equal(side.count, 0);
+  assert.equal(list.count, 1);
+  Object.assign(b.rows[CARD], { state: "done", closureReason: "no-follow-on", resolution: "Green", humanAnswers: { colour: "green" }, tsUpdated: "2026-12-23T23:42:54.000Z" });
+  b.close();
+  const answered = await b.call("items?layer=decided&count=1"), assembled = await b.call("items?layer=decided");
+  assert.equal(answered.count, 1, "the quick response counts the viewed person's local decision only");
+  assert.equal(assembled.count, 2, "History also includes the cleared recovery card");
 });
 
 // A copy that can't be read (a 503) is an answer not known yet: History says it couldn't read everything (Check again), never "nothing".

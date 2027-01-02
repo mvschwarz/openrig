@@ -11,6 +11,7 @@ import { physicalSessionName } from "./session-registry.js";
 import { LAST_DATE_MS } from "./watchdog-due.js";
 import { RIG_DOWN_STOP_REASON } from "./declared-watchdogs.js";
 import { retargetedJobSpec, sameValue } from "./yaml-spec-edit.js";
+import { pinWatchdogSeatOwner } from "./seat-address-identity.js";
 
 /**
  * Watchdog jobs repository (PL-004 Phase C; extended in Phase D).
@@ -604,6 +605,7 @@ export class WatchdogJobsRepository {
         `INSERT INTO watchdog_jobs (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
       )
       .run(...values);
+    pinWatchdogSeatOwner(this.db, jobId, input.targetSession);
     return this.getByIdOrThrow(jobId);
   }
 
@@ -715,6 +717,7 @@ export class WatchdogJobsRepository {
         input.scanIntervalSeconds ?? null,
         existing.jobId,
       );
+      pinWatchdogSeatOwner(this.db, existing.jobId, input.targetSession);
       return this.getByIdOrThrow(existing.jobId);
     }
     return this.register(input);
@@ -1010,6 +1013,7 @@ export class WatchdogJobsRepository {
         WHERE job_id = ? AND state = 'active' AND target_session = ? AND spec_yaml = ?`,
     ).run(input.destinationSession, specYaml, input.jobId, input.expectedTargetSession, row.spec_yaml);
     if (result.changes !== 1) return false;
+    pinWatchdogSeatOwner(this.db, input.jobId, input.destinationSession);
     const started = this.inFlight.get(input.jobId);
     if (started?.specYaml === row.spec_yaml && started.intervalSeconds === row.interval_seconds
       && sameSpecApartFromRecipient(row.spec_yaml, specYaml)) {
@@ -1017,6 +1021,19 @@ export class WatchdogJobsRepository {
       this.updatedFrom.set(input.jobId, replaced.slice(-8));
     }
     return true;
+  }
+
+  /** Rename keeps the same recipient identity and generation, unlike move-work, which gives work to another seat.
+   * A stopped job follows too: it can resume later. Terminal job/history records stay untouched. */
+  carrySeatIdentity(jobId: string, nodeId: string, destination: string): void {
+    const job = this.getByIdOrThrow(jobId);
+    if (job.state === "terminal") throw new Error("seat rename job changed");
+    const spec = retargetedJobSpec(job.specYaml, destination);
+    if (spec === null) throw new Error(`seat rename cannot preserve watchdog ${jobId}'s spec`);
+    this.db.prepare("UPDATE watchdog_jobs SET target_session=?,spec_yaml=? WHERE job_id=?")
+      .run(destination, spec, jobId);
+    this.db.prepare(`INSERT INTO watchdog_seat_owners(job_id,target_node_id) VALUES (?,?)
+      ON CONFLICT(job_id) DO UPDATE SET target_node_id=excluded.target_node_id`).run(jobId, nodeId);
   }
 
   /** Record the evaluation and attempted fire. A delivery's schedule snapshot
