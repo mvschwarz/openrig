@@ -221,6 +221,50 @@ describe("the machine's own hold file", () => {
   };
   const cannotTellFor = (p: string): HostHold => ({ reason: "unknown", message: `${p}: timeout`, since: null });
 
+  it("a watcher stopped when the daemon's call settles still counts until it exits: the next stall starts no second one", async () => {
+    let now = 0, release = () => {};
+    const watchers: { alive: boolean }[] = [];
+    const watch: HoldWatch = () => {
+      const w = { alive: true };
+      watchers.push(w);
+      return { alive: () => w.alive, watching: () => false, stop: () => { /* the kill is asked for; the kernel holds it, so no exit yet */ } };
+    };
+    const readFile = () => new Promise<HostHold | null>((resolve) => { release = () => resolve(null); });
+    const probe: HoldProbe = async (p) => ({ hold: cannotTellFor(p), timedOut: true, refused: true });
+    const hold = new HostHoldFile(file, () => now, 40, 20, readFile, probe, watch);
+    hold.start();
+    try {
+      expect(await hold.refresh()).toMatchObject({ reason: "unknown" });   // the daemon's call stalls: watcher A
+      expect(watchers).toHaveLength(1);
+      release(); await new Promise((r) => setTimeout(r, 10));               // it settles: A is stopped, and hasn't exited
+      now += 10 * MAX_PROBE_DELAY_MS;
+      expect(await hold.refresh()).toMatchObject({ reason: "unknown" });   // a new stall
+      now += 10 * MAX_PROBE_DELAY_MS; await hold.refresh();
+      expect(watchers).toHaveLength(1);                                     // A still counts: no second watcher
+      watchers[0]!.alive = false;                                           // A exits at last
+      now += 10 * MAX_PROBE_DELAY_MS; await hold.refresh();
+      expect(watchers).toHaveLength(2);
+    } finally { hold.stop(); }
+  });
+
+  it("a change reported after the last answer, with no look for it, never gets that answer back: can't tell until it's looked at", async () => {
+    const f = fakes();
+    let lookFor2 = false;
+    const probe: HoldProbe = async (p, t, slot = "timer") =>
+      slot === "change:2" && !lookFor2 ? { hold: cannotTellFor(p), timedOut: true, refused: true } : f.probe(p, t, slot);
+    const hold = new HostHoldFile(file, () => f.state.now, 40, 20, f.hung, probe, f.watch);
+    hold.start();
+    try {
+      await hold.refresh();
+      f.state.file = false; f.ready(f.state.watchers[0]!);   // change 1 (the watch set): looked at, and clear
+      expect(await hold.refresh()).toBeNull();
+      f.state.file = true; f.state.watchers[0]!.change();     // change 2: a hold file appears; its look can't be made yet
+      expect(await hold.refresh()).toMatchObject({ reason: "unknown" });
+      lookFor2 = true;
+      expect(await hold.refresh()).toMatchObject({ reason: "disk" });
+    } finally { hold.stop(); }
+  });
+
   it("the first change look is held in the kernel too; a later real removal still gets its own look, and clears, with no restart", async () => {
     fs.writeFileSync(file, JSON.stringify({ reason: "disk", message: "Full." }));
     let inDaemon = 0;

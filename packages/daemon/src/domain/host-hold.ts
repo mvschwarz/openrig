@@ -31,11 +31,12 @@ import { sessionRigOf } from "./session-name.js";
  *   does, or MAX_CHANGE_LOOKS change looks alive at once (a backstop: each for a later change than the one before, all held
  *   in the kernel). An unanswered change look is tried again on the next pass. While the daemon's call is stuck (and only
  *   then), a long-lived watcher child (fs.watch on the folder) reports the changes, so nothing on the daemon's event loop
- *   touches the path: one at a time, killed if it hasn't set its watch within the read bound, its restarts spaced out like
- *   failed looks, and ended when the daemon's call settles. Its watch being set counts as a change: the folder answered.
- * A pass that makes no look changes nothing: the last look's answer stands while the watch is set, for at most
- * MAX_PROBE_DELAY_MS (then its age counts as a change, so a fresh look is tried); with no watch set (a gap in the watch
- * voids it) or no answered look, it's "can't tell", which holds. So a change made on this machine is looked at afresh at the
+ *   touches the path: one at a time (a watcher asked to end, when the daemon's call settles or the watch isn't set within
+ *   the read bound, counts until its process exits), its restarts spaced out like failed looks. Its watch being set counts
+ *   as a change: the folder answered.
+ * A pass that makes no look changes nothing: the last look's answer stands while the watch is set and no change has been
+ * reported since, for at most MAX_PROBE_DELAY_MS (then its age counts as a change, so a fresh look is tried); with no watch
+ * set (a gap in the watch voids it), a change not yet looked at, or no answered look, it's "can't tell", which holds. So a change made on this machine is looked at afresh at the
  * next pass after it's reported, even while the daemon's call, both timed children and earlier change looks are all stuck.
  * No fresh look is made while the daemon's call is stuck, both timed children are alive, and either no change is reported
  * (a change from another machine on a network mount; a folder that can't be watched) and no standing answer has aged out,
@@ -95,7 +96,12 @@ export class HostHoldFile {
    *  the watch has covered the folder since. */
   private seen: HostHold | null | undefined = undefined;
   private seenAt = 0;
+  /** The latest change that answer covers: a change reported after it, with no look yet, means it no longer stands. */
+  private seenGen = 0;
   private watcher: Watcher | null = null;
+  /** Watchers stopped (the daemon's call settled, or the daemon stopping) whose process hasn't exited yet: each still counts
+   *  against one at a time, until its exit. */
+  private stopping: Watcher[] = [];
   private nextWatchAt = 0;
   private watchDelay: number;
   constructor(readonly path: string | null, private readonly now: () => number = () => Date.now(),
@@ -118,15 +124,26 @@ export class HostHoldFile {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    this.watcher?.stop();
+    this.retire();
+  }
+
+  /** Stops the watcher and keeps it counted until its process exits. */
+  private retire(): void {
+    if (this.watcher) { this.watcher.stop(); this.stopping.push(this.watcher); }
     this.watcher = null;
+  }
+
+  /** Whether any watcher's process is still alive: the current one, or one stopped that hasn't exited. */
+  private watcherAlive(): boolean {
+    this.stopping = this.stopping.filter((w) => w.alive());
+    return !!this.watcher?.alive() || this.stopping.length > 0;
   }
 
   /** The watcher, started once the timer runs and again after it exits: one at a time (a watcher that doesn't set its watch
    *  within the read bound is killed, and counts until it exits), with restarts spaced out, doubling from the read interval to
    *  MAX_PROBE_DELAY_MS, until one sets its watch. */
   private arm(): void {
-    if (!this.path || !this.watch || !this.timer || !this.stalled || this.watcher?.alive() || this.now() < this.nextWatchAt) return;
+    if (!this.path || !this.watch || !this.timer || !this.stalled || this.watcherAlive() || this.now() < this.nextWatchAt) return;
     this.seen = undefined;   // a gap in the watch: what was seen before it needs a fresh look (the new watch's start is a change)
     this.nextWatchAt = this.now() + this.watchDelay;
     this.watchDelay = Math.min(this.watchDelay * 2, MAX_PROBE_DELAY_MS);
@@ -137,7 +154,7 @@ export class HostHoldFile {
   /** The daemon's stuck call settled: reads are made in the daemon again, and the watcher (only needed meanwhile) ends. */
   private settled(): void {
     this.stalled = false; this.probeDelay = this.readEveryMs; this.nextProbeAt = 0;
-    this.watcher?.stop(); this.watcher = null; this.watchDelay = this.readEveryMs; this.nextWatchAt = 0; this.seen = undefined;
+    this.retire(); this.watchDelay = this.readEveryMs; this.nextWatchAt = 0; this.seen = undefined;
   }
 
   /** The hold as last read, or null (none yet read, or none). Starts the next read when one is due; never waits. */
@@ -183,20 +200,22 @@ export class HostHoldFile {
       if (r.timedOut && !r.refused) this.seen = undefined;   // a look made after the last answer didn't answer: can't tell
       if (!r.refused && !r.timedOut) {
         this.answeredGen = Math.max(this.answeredGen, gen);
-        this.probeDelay = this.readEveryMs; this.nextProbeAt = 0; this.seen = r.hold; this.seenAt = this.now(); return r.hold;
+        this.probeDelay = this.readEveryMs; this.nextProbeAt = 0; this.seen = r.hold; this.seenAt = this.now(); this.seenGen = gen; return r.hold;
       }
     }
     if (this.stalled) {
       // A pass that makes no look (spaced out, or the timer's children all still alive) changes nothing: the last look's answer
       // stands while the watcher is there to report a change; otherwise, or with no answered look yet, can't tell.
-      const standing = () => (this.seen !== undefined && this.watcher?.watching() ? this.seen : cannotTell(path, "timeout"));
+      // A change reported after that answer, with no look for it yet, means it no longer stands.
+      const standing = () => (this.seen !== undefined && this.seenGen >= this.changeGen && this.watcher?.watching() ? this.seen : cannotTell(path, "timeout"));
       if (this.now() < this.nextProbeAt) return standing();
+      const before = this.changeGen;   // the timed look covers the changes reported before it starts, not those during it
       const r = await this.probe(path, this.readTimeoutMs, "timer")
         .catch(() => ({ hold: cannotTell(path, "unknown"), timedOut: false, refused: false }));
       this.probeDelay = r.timedOut ? Math.min(this.probeDelay * 2, MAX_PROBE_DELAY_MS) : this.readEveryMs;
       this.nextProbeAt = r.timedOut ? this.now() + this.probeDelay : 0;
       if (r.refused) return standing();
-      this.seen = r.timedOut ? undefined : r.hold; this.seenAt = this.now();
+      this.seen = r.timedOut ? undefined : r.hold; this.seenAt = this.now(); this.seenGen = before;
       return r.hold;
     }
     this.answeredGen = this.changeGen; this.seen = undefined;   // a read in the daemon is fresh anyway
