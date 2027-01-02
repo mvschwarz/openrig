@@ -1,0 +1,78 @@
+// rig config for the slow-operation log's size and backup count: the CLI twin of the daemon keys, with the same
+// defaults, the same refusals (which say what to write) and the restart note a boot-read key gets.
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfigStore } from "../src/config-store.js";
+import { configCommand } from "../src/commands/config.js";
+
+const MAX = "daemon.slow_operations_max_bytes";
+const BACKUPS = "daemon.slow_operations_backups";
+const dirs: string[] = [];
+
+function configPath(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "slow-op-retention-"));
+  dirs.push(dir);
+  return path.join(dir, "config.json");
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe("rig config: slow-operation log retention", () => {
+  it("defaults to 1048576 bytes and 3 backups, and saves whole numbers from 1", () => {
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_MAX_BYTES", "");
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_BACKUPS", "");
+    const file = configPath();
+    const store = new ConfigStore(file);
+    expect(store.resolveWithSource(MAX)).toMatchObject({ value: 1048576, source: "default" });
+    expect(store.resolveWithSource(BACKUPS)).toMatchObject({ value: 3, source: "default" });
+    expect(store.resolve().daemon).toMatchObject({ slowOperationsMaxBytes: 1048576, slowOperationsBackups: 3 });
+    store.set(MAX, "8388608");
+    store.set(BACKUPS, "6");
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).daemon).toMatchObject({ slowOperationsMaxBytes: 8388608, slowOperationsBackups: 6 });
+    expect(store.resolveWithSource(MAX)).toMatchObject({ value: 8388608, source: "file" });
+    expect(store.resolve().daemon).toMatchObject({ slowOperationsMaxBytes: 8388608, slowOperationsBackups: 6 });
+  });
+
+  it("refuses a value that isn't a whole number from 1 to the safe-integer limit, and says what to write", async () => {
+    const file = configPath();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    for (const bad of ["0", "1.5", "8MiB", String(Number.MAX_SAFE_INTEGER + 1)]) {
+      process.exitCode = undefined;
+      await configCommand(file, { probeDaemonRunning: async () => false }).parseAsync(["node", "rig", "set", MAX, bad]);
+      expect(process.exitCode, bad).toBe(1);
+    }
+    process.exitCode = undefined;
+    const out = errors.mock.calls.map((call) => call.join(" ")).join("\n");
+    expect(out).toContain(`Invalid value for ${MAX}: must be a whole number of bytes from 1 to 9007199254740991 (default 1048576), got "0"`);
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it("falls back per value when config.json holds a bad one", () => {
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_MAX_BYTES", "");
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_BACKUPS", "");
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const file = configPath();
+    fs.writeFileSync(file, JSON.stringify({ daemon: { slowOperationsMaxBytes: 0, slowOperationsBackups: 6 } }));
+    const store = new ConfigStore(file);
+    expect(store.resolveWithSource(MAX)).toMatchObject({ value: 1048576, source: "default" });
+    expect(store.resolveWithSource(BACKUPS)).toMatchObject({ value: 6, source: "file" });
+  });
+
+  it("lists both keys in the help, with their defaults, the restart and the disk use", () => {
+    const cmd = configCommand(configPath());
+    let text = "";
+    cmd.configureOutput({ writeOut: (chunk) => { text += chunk; } });
+    cmd.outputHelp();
+    expect(text).toContain("slow_operations_max_bytes, slow_operations_backups");
+    expect(text).toContain("defaults 1048576 and 3");
+    expect(text).toContain("restart the daemon to apply");
+    expect(text).toContain("(backups + 1) x max_bytes");
+  });
+});

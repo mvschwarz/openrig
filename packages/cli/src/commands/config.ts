@@ -53,7 +53,8 @@ function getContextPressureFallbackInfo(store: ConfigStore, key: string): Contex
 }
 
 // These settings remain boot-only; capture interval/line settings and the two poll intervals reload live.
-const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "db.path", "terminal.tmux_server"];
+const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "db.path", "terminal.tmux_server",
+  "daemon.slow_operations_max_bytes", "daemon.slow_operations_backups"];
 // The running daemon checks config.json about once a second and moves its pollers to a changed value.
 const LIVE_POLL_KEYS = ["daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms"];
 const BOOT_ONLY_PREFIXES = ["transcripts.enabled", "transcripts.path"];
@@ -105,6 +106,9 @@ Keys:
                          queue_wait_max_seconds (ceiling for queue reads, in seconds; default 50)
                          allowed_hosts, allowed_origins (comma lists: extra names and browser origins the daemon accepts,
                          read at startup; OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set)
+                         slow_operations_max_bytes, slow_operations_backups (logs/slow-operations.jsonl rotates past
+                         max_bytes and keeps that many rotated files; defaults 1048576 and 3, whole numbers from 1;
+                         read at daemon start, so restart the daemon to apply; disk use is about (backups + 1) x max_bytes)
                          daemon.host is configuration, not a listener list. See rig daemon status.
   db.path
   transcripts.*          enabled, path, lines, poll_interval_seconds

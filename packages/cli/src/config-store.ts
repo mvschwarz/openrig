@@ -25,7 +25,7 @@ export interface RiggedConfig {
   specs: { builtinsVisible: boolean };
   /** claudeSideload (#3245): false for a Claude login whose managed settings set disableSideloadFlags. Daemon-read. */
   launch: { nonInterruptive: boolean; codexLoginShell: boolean; claudeSideload: boolean };
-  daemon: { port: number; host: string; dbConflict?: "warn" | "stop"; seatPollIntervalMs?: number; identityPollIntervalMs?: number; startReadinessWaitSeconds?: number; queueWaitMaxSeconds?: number; allowedHosts?: string; allowedOrigins?: string };
+  daemon: { port: number; host: string; dbConflict?: "warn" | "stop"; seatPollIntervalMs?: number; identityPollIntervalMs?: number; startReadinessWaitSeconds?: number; queueWaitMaxSeconds?: number; allowedHosts?: string; allowedOrigins?: string; slowOperationsMaxBytes?: number; slowOperationsBackups?: number };
   // OPR.0.4.6.MH1 FR-1 — the persisted host-selection pointer.
   // OPR.0.4.6.MH1 FR-4 — the own-host display name (default "localhost").
   host: { selected: string; name: string };
@@ -313,7 +313,7 @@ const DEFAULT_CLAUDE_COMPACTION_EXTRA_INSTRUCTION_FILE_PATH = getDefaultOpenRigP
 
 const DEFAULTS = {
   launch: { nonInterruptive: false, codexLoginShell: false, claudeSideload: true },
-  daemon: { port: 7433, host: "127.0.0.1", dbConflict: "warn", seatPollIntervalMs: 1000, identityPollIntervalMs: 5000, startReadinessWaitSeconds: 180, queueWaitMaxSeconds: DEFAULT_QUEUE_WAIT_MAX_SECONDS, allowedHosts: "", allowedOrigins: "" },
+  daemon: { port: 7433, host: "127.0.0.1", dbConflict: "warn", seatPollIntervalMs: 1000, identityPollIntervalMs: 5000, startReadinessWaitSeconds: 180, queueWaitMaxSeconds: DEFAULT_QUEUE_WAIT_MAX_SECONDS, allowedHosts: "", allowedOrigins: "", slowOperationsMaxBytes: 1048576, slowOperationsBackups: 3 },
   // OPR.0.4.6.MH1 FR-1 — "local" ≡ no remote selection (LOCAL_HOST_ID).
   // FR-4 — own-host display name; default "localhost" (PRD-named).
   host: { selected: "local", name: "localhost" },
@@ -515,6 +515,10 @@ export const VALID_KEYS = [
   // OPENRIG_ALLOWED_ORIGINS win whenever they are set, even to "". Twins of the daemon keys.
   "daemon.allowed_hosts",
   "daemon.allowed_origins",
+  // The slow-operation log's size before it rotates and how many rotated files it keeps (logs/slow-operations.jsonl, .1,
+  // .2, ...). Read once when the daemon starts; defaults 1048576 bytes and 3. Twins of the daemon keys.
+  "daemon.slow_operations_max_bytes",
+  "daemon.slow_operations_backups",
   // OPR.0.4.6.MH1 FR-1 — the persisted host-selection pointer (the
   // kubectl current-context shape). ONE static key, lockstep with the
   // daemon settings-store twin (parity test pins both). Registry-
@@ -726,6 +730,8 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   [QUEUE_WAIT_MAX_SECONDS_KEY]: { primary: "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS" },
   "daemon.allowed_hosts": { primary: "OPENRIG_ALLOWED_HOSTS" },
   "daemon.allowed_origins": { primary: "OPENRIG_ALLOWED_ORIGINS" },
+  "daemon.slow_operations_max_bytes": { primary: "OPENRIG_SLOW_OPERATIONS_MAX_BYTES" },
+  "daemon.slow_operations_backups": { primary: "OPENRIG_SLOW_OPERATIONS_BACKUPS" },
   "db.path": { primary: "OPENRIG_DB", legacy: "RIGGED_DB" },
   "transcripts.enabled": { primary: "OPENRIG_TRANSCRIPTS_ENABLED", legacy: "RIGGED_TRANSCRIPTS_ENABLED" },
   "transcripts.path": { primary: "OPENRIG_TRANSCRIPTS_PATH", legacy: "RIGGED_TRANSCRIPTS_PATH" },
@@ -877,6 +883,8 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   [QUEUE_WAIT_MAX_SECONDS_KEY]: ["daemon", "queueWaitMaxSeconds"],
   "daemon.allowed_hosts": ["daemon", "allowedHosts"],
   "daemon.allowed_origins": ["daemon", "allowedOrigins"],
+  "daemon.slow_operations_max_bytes": ["daemon", "slowOperationsMaxBytes"],
+  "daemon.slow_operations_backups": ["daemon", "slowOperationsBackups"],
   "db.path": ["db", "path"],
   "transcripts.enabled": ["transcripts", "enabled"],
   "transcripts.path": ["transcripts", "path"],
@@ -1237,6 +1245,15 @@ function positiveIntegerConstraint(key: string) {
   };
 }
 
+/** A whole number from 1 to Number.MAX_SAFE_INTEGER; the message names the unit and the default, so a refused set says what to write. */
+function positiveSafeIntegerConstraint(key: string, unit: string, defaultValue: number) {
+  return (raw: string, coerced: string | number | boolean): void => {
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isSafeInteger(coerced) || coerced < 1) {
+      throw new Error(`Invalid value for ${key}: must be a whole number of ${unit} from 1 to ${Number.MAX_SAFE_INTEGER} (default ${defaultValue}), got "${raw}"`);
+    }
+  };
+}
+
 function nonNegativeIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
     if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
@@ -1341,6 +1358,8 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   [QUEUE_WAIT_MAX_SECONDS_KEY]: validateQueueWaitCeiling,
   "daemon.allowed_hosts": (raw) => { const p = allowedListProblem("daemon.allowed_hosts", raw); if (p) throw new Error(p); },
   "daemon.allowed_origins": (raw) => { const p = allowedListProblem("daemon.allowed_origins", raw); if (p) throw new Error(p); },
+  "daemon.slow_operations_max_bytes": positiveSafeIntegerConstraint("daemon.slow_operations_max_bytes", "bytes", 1048576),
+  "daemon.slow_operations_backups": positiveSafeIntegerConstraint("daemon.slow_operations_backups", "rotated files", 3),
   "runtime.readiness_timeout_seconds": (raw, coerced) => {
     if (!/^\d+$/.test(raw.trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 1 || coerced > 600) {
       throw new Error(`Invalid value for runtime.readiness_timeout_seconds: must be an integer in [1, 600], got "${raw}"`);
@@ -1737,6 +1756,8 @@ export class ConfigStore {
         queueWaitMaxSeconds: Number(v(QUEUE_WAIT_MAX_SECONDS_KEY)),
         allowedHosts: v("daemon.allowed_hosts") as string,
         allowedOrigins: v("daemon.allowed_origins") as string,
+        slowOperationsMaxBytes: v("daemon.slow_operations_max_bytes") as number,
+        slowOperationsBackups: v("daemon.slow_operations_backups") as number,
       },
       host: {
         selected: v("host.selected") as string,

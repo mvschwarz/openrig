@@ -12,6 +12,31 @@ export interface SlowOperationSnapshot {
   healthy: boolean;
   reason?: string;
   site?: string;
+  /** The size the running recorder rotates past, in bytes (daemon.slow_operations_max_bytes as applied at start). */
+  maxBytes?: number;
+  /** How many rotated files the running recorder keeps (daemon.slow_operations_backups as applied at start). */
+  backups?: number;
+}
+
+/**
+ * The size and backup count a recorder uses. Each value must be a whole number from 1 to Number.MAX_SAFE_INTEGER; an
+ * absent one takes its default quietly, and one that isn't valid takes its default with a notice, while the other value
+ * is kept. The recorder never refuses to start over these and never logs without a bound.
+ */
+export function resolveSlowOpRetention(
+  requested: { maxBytes?: unknown; rotationCount?: unknown },
+  notice: (message: string) => void = (message) => console.error(message),
+): { maxBytes: number; rotationCount: number } {
+  const pick = (name: string, value: unknown, fallback: number): number => {
+    if (value === undefined) return fallback;
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1) return value;
+    notice(`[slow-operation] ${name} ${String(value)} is not a whole number from 1 to ${Number.MAX_SAFE_INTEGER}; using the default ${fallback}`);
+    return fallback;
+  };
+  return {
+    maxBytes: pick("daemon.slow_operations_max_bytes", requested.maxBytes, SLOW_OPERATION_ROTATION_BYTES),
+    rotationCount: pick("daemon.slow_operations_backups", requested.rotationCount, SLOW_OPERATION_ROTATION_COUNT),
+  };
 }
 
 /**
@@ -94,9 +119,12 @@ export function createSlowOpRequestMiddleware(
 
 interface SlowOpRecorderOptions {
   logPath: string;
+  /** Checked again here (resolveSlowOpRetention): a value that isn't valid takes its default with a notice. */
   maxBytes?: number;
   rotationCount?: number;
   slowThresholdMs?: number;
+  /** Where a retention notice goes; stderr by default. */
+  notice?: (message: string) => void;
 }
 
 interface Span {
@@ -178,8 +206,9 @@ export class SlowOpRecorder implements SlowOperationInstrumentation {
 
   constructor(options: SlowOpRecorderOptions) {
     this.logPath = options.logPath;
-    this.maxBytes = options.maxBytes ?? SLOW_OPERATION_ROTATION_BYTES;
-    this.rotationCount = options.rotationCount ?? SLOW_OPERATION_ROTATION_COUNT;
+    const retention = resolveSlowOpRetention(options, options.notice);
+    this.maxBytes = retention.maxBytes;
+    this.rotationCount = retention.rotationCount;
     this.slowThresholdMs = options.slowThresholdMs ?? SLOW_OPERATION_THRESHOLD_MS;
     this.worker = new Worker(WORKER_SOURCE, { eval: true, execArgv: [] });
     this.worker.unref();
@@ -214,7 +243,7 @@ export class SlowOpRecorder implements SlowOperationInstrumentation {
   }
 
   snapshot(): SlowOperationSnapshot {
-    return { ...this.degraded };
+    return { ...this.degraded, maxBytes: this.maxBytes, backups: this.rotationCount };
   }
 
   beginSyncSpan(site: string): Span {

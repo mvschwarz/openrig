@@ -95,3 +95,30 @@ received it. A record is a request and that status, not a committed change, and
 limits as the diagnostics above: nothing is written on the request path, a record that
 doesn't fit is dropped and counted while the request goes on, and a failure to record
 never changes the response.
+
+## How much the log keeps
+
+`logs/slow-operations.jsonl` rotates when the next record would take it past its size: the live
+file becomes `.1`, `.1` becomes `.2`, and so on, and the oldest kept file is replaced. Two settings
+choose how much is kept:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `daemon.slow_operations_max_bytes` (`OPENRIG_SLOW_OPERATIONS_MAX_BYTES`) | `1048576` (1 MiB) | The size a file rotates past, in bytes. |
+| `daemon.slow_operations_backups` (`OPENRIG_SLOW_OPERATIONS_BACKUPS`) | `3` | How many rotated files are kept beside the live one. |
+
+Each is a whole number from 1 to 9007199254740991. `rig config set` refuses anything else and says
+what to write. Both are read once when the daemon starts, so a saved change applies at the next
+daemon restart, and `rig config set` says so when a daemon is running. `rig config get` shows the
+saved value and its source, and `/healthz` `slowOperations.maxBytes` and `.backups` show what the
+running daemon uses. If a value in `config.json` or the environment isn't valid when the daemon
+starts, that value falls back to its default with a notice on the daemon's stderr, and the other
+value is still applied. The daemon still starts, and the log stays bounded.
+
+Disk use is about `(backups + 1) x max_bytes`. For example, 8 MiB with 6 backups is about 56 MiB,
+not 48, because the live file counts too. A file passes `max_bytes` only when one record is larger
+than `max_bytes`: a record is never split, so it is written whole in a file of its own. How much time the log
+covers depends on how much the daemon records, so no size promises a period such as 24 hours.
+
+Lowering `backups` doesn't delete anything: files numbered above the new count stay on disk and
+are no longer rotated. Removing them is up to you.
