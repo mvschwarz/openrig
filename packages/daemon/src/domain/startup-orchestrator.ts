@@ -48,6 +48,7 @@ import { join } from "node:path";
 import { guidanceFileIsLink, readFootprintAnswer, readGuidanceFile, routerLineSkipReason, type FootprintAnswer, type RouterLineWriteResult } from "./footprint-choice.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkillsLineEdited, refusedSeatSkillsRootForNode, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
+import { codexSeatConversationStarted } from "./seat-freshness.js";
 import { launchHeldMessagesNotice } from "./outbox-handler.js";
 import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
 import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
@@ -1067,6 +1068,13 @@ export class StartupOrchestrator {
                   else recordConversationPromptForNode(this.db, input.nodeId, normalizedResumeToken);
                 } catch { /* best-effort */ }
               }
+            }
+            // A new Codex conversation: OpenRig's blocks it starts with are recorded, so its exact restores tell it only what
+            // changed since (seat-freshness). A resume or a fork starts from an earlier conversation, so nothing is recorded.
+            if (input.adapter.runtime === "codex" && !launchResumeToken?.trim() && !input.forkSource) {
+              let seatSkillsLineYes = false;
+              try { seatSkillsLineYes = readFootprintAnswer(this.readinessSettings).state === "yes"; } catch { /* unreadable: not a yes */ }
+              codexSeatConversationStarted({ db: this.db }, { nodeId: input.nodeId, cwd: input.binding.cwd, seatSkillsLineYes });
             }
             break;
           }
