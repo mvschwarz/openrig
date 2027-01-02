@@ -6925,8 +6925,61 @@ describe("network connector", () => {
       });
 
       // Two people's same words a second apart, as the hub allows (it checks only each writer's own latest note).
-      const copyOf = (hubId: string, from: string, at: string) =>
-        ({ id: `msg-${from}-${hubId}`, from, text: 'A note on your request "Review the release notes": Approved.', thread: hubId, at });
+      const copyOf = (hubId: string, from: string, at: string, words = "Approved.", id = `msg-${from}-${hubId}`) =>
+        ({ id, from, text: `A note on your request "Review the release notes": ${words}`, thread: hubId, at });
+      // One writer's "Approved.", "Wait.", "Approved." half a second apart: three notes the hub accepts, each with its own transition
+      // and carried copy.
+      const aba = (hubId: string) => {
+        const t0 = Date.parse(new Date().toISOString());
+        return (["Approved.", "Wait.", "Approved."] as const).map((text, i) => ({ text, at: new Date(t0 + i * 500).toISOString(), tr: `tr-aba${i}-${hubId}`, msg: `msg-aba${i}-${hubId}` }));
+      };
+      const writeNote = (hubId: string, n: { text: string; at: string; tr: string }) =>
+        notes.get(hubId)!.push({ id: n.tr, at: n.at, by: "person@n-net", byConnection: DANA, text: n.text });
+      const danaSaid = () => delivered().map((i) => i.summary).filter((x) => x.startsWith("Dana"));
+
+      it("one writer's A, B, A half a second apart, from the request with the first delivered before the rest were read: three deliveries", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-aba-history");
+        await send(b.id, "req-aba-history");
+        note(hubId, LEE, "Starting.");
+        const three = aba(hubId);
+        writeNote(hubId, three[0]!);
+        await pass(b.id);
+        writeNote(hubId, three[1]!); writeNote(hubId, three[2]!);
+        await pass(b.id);
+        await pass(b.id);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+      });
+
+      it("one writer's A, B, A as carried copies after the request was closed here: three deliveries, and the copies again add none", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-aba-carried");
+        await send(b.id, "req-aba-carried");
+        await pass(b.id);
+        repo.update({ qitemId: "req-aba-carried", actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+        await pass(b.id);
+        const three = aba(hubId), copies = () => three.map((n) => copyOf(hubId, "Dana", n.at, n.text, n.msg));
+        carry = copies();
+        await pass(b.id);
+        carry = copies();
+        await pass(b.id);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+      });
+
+      it("one writer's A, B, A: the first by its copy, then all three in the request, then the last two copies, across a restart: three deliveries", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-aba-both");
+        await send(b.id, "req-aba-both");
+        const three = aba(hubId);
+        carry = [copyOf(hubId, "Dana", three[0]!.at, three[0]!.text, three[0]!.msg)];
+        await pass(b.id);
+        note(hubId, LEE, "Starting.");
+        for (const n of three) writeNote(hubId, n);
+        await pass(b.id);
+        vi.resetModules();
+        const fresh = await import("../src/domain/network/network-connector.js");
+        carry = three.slice(1).map((n) => copyOf(hubId, "Dana", n.at, n.text, n.msg));
+        await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
+        await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+      });
 
       it("two people's same words a second apart, from the request: two deliveries, the first delivered before the second was read", async () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-twoatonce");

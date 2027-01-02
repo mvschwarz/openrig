@@ -1911,25 +1911,49 @@ const wordsTag = (text: string): string => `network-note-words:${sha256(text.tri
 const byTag = (name: string): string => `network-note-by:${sha256(name.trim()).slice(0, 16)}`;
 const fromTag = (connection: string): string => `network-note-from:${connection}`;
 
-/** Whether this note (these words, by this writer, written at this time on this hub item) has already reached the seat here, by either
- *  path (its transition or its carried copy): read from the delivered items themselves, so it holds across a restart. The writer is
- *  the same when both sides name its connection and they match, else when their names match; two people's same words are two notes.
- *  An unreadable time, or a writer that can't be told, matches nothing: the note is delivered (a second copy over a lost one). */
-function deliveredAlready(deps: Pick<NetworkRequestDeps, "db">, hubQitemId: string, text: string, at: string, writer: { name: string; connection?: string | null }): boolean {
+/** One occurrence of a note: its transition on the hub item ("t"), or the message the hub carried for it ("m"). */
+type NoteOccurrence = { kind: "t" | "m"; id: string };
+const alsoTag = (o: NoteOccurrence): string => `network-note-also:${o.kind}:${o.id}`;
+
+/** Whether this occurrence has already reached the seat here: delivered under its own id, or counted as the other path's delivery of
+ *  the same note. A note reaches a seat by two paths, its transition and its carried copy, with no id in common; so a transition is
+ *  the same note as a carried delivery (and a copy as a transition's delivery) with these words, by this writer, within 2 s, that
+ *  no other occurrence of this path has claimed. The claim is recorded on that delivery (network-note-also:), so it holds across a
+ *  restart, and each delivery stands for at most one occurrence of the other path: the same writer's same words twice, however
+ *  close, are two notes. The writer is the same when both sides name its connection and they match, else when their names match. An
+ *  unreadable time, a writer that can't be told, or a claim that can't be written matches nothing: the note is delivered (a second
+ *  copy over a lost one). */
+function deliveredAlready(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, hubQitemId: string, text: string, at: string,
+  writer: { name: string; connection?: string | null }, self: NoteOccurrence, ownId: string): boolean {
+  if (deps.queueRepo.getById(ownId)) return true;
+  if ((deps.db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id >= 'qitem-netmsg-' AND qitem_id < 'qitem-netnotf' AND tags LIKE ? LIMIT 1`)
+    .get(`%"${alsoTag(self)}"%`))) return true;
   const when = Date.parse(at);
   if (!Number.isFinite(when)) return false;
-  const rows = deps.db.prepare(`SELECT tags FROM queue_items WHERE qitem_id >= 'qitem-netmsg-' AND qitem_id < 'qitem-netnotf' AND tags LIKE ? AND tags LIKE ?`)
-    .all(`%"network-hub-item:${hubQitemId}"%`, `%"${wordsTag(text)}"%`) as Array<{ tags: string | null }>;
-  return rows.some((row) => {
-    let tags: unknown; try { tags = JSON.parse(row.tags ?? "[]"); } catch { return false; }
+  // The other path's deliveries: a transition pairs with a carried delivery, a copy with a transition's.
+  const [from, to] = self.kind === "t" ? ["qitem-netmsg-", "qitem-netmsh"] : ["qitem-netnote-", "qitem-netnotf"];
+  const rows = deps.db.prepare(`SELECT qitem_id AS id, tags FROM queue_items WHERE qitem_id >= ? AND qitem_id < ? AND tags LIKE ? AND tags LIKE ?`)
+    .all(from, to, `%"network-hub-item:${hubQitemId}"%`, `%"${wordsTag(text)}"%`) as Array<{ id: string; tags: string | null }>;
+  const other = self.kind === "t" ? "network-note-also:t:" : "network-note-also:m:";
+  const free = rows.flatMap((row) => {
+    let tags: unknown; try { tags = JSON.parse(row.tags ?? "[]"); } catch { return []; }
     const list = Array.isArray(tags) ? (tags as unknown[]).filter((t): t is string => typeof t === "string") : [];
+    if (list.some((t) => t.startsWith(other))) return [];
     const tag = list.find((t) => t.startsWith("network-note-at:"));
     const then = tag ? Date.parse(tag.slice("network-note-at:".length)) : NaN;
-    if (!Number.isFinite(then) || Math.abs(then - when) > SAME_NOTE_MS) return false;
+    if (!Number.isFinite(then) || Math.abs(then - when) > SAME_NOTE_MS) return [];
     const theirs = list.find((t) => t.startsWith("network-note-from:"));
-    if (theirs && writer.connection) return theirs === fromTag(writer.connection);
-    return !!writer.name.trim() && list.includes(byTag(writer.name));
-  });
+    const same = theirs && writer.connection ? theirs === fromTag(writer.connection) : !!writer.name.trim() && list.includes(byTag(writer.name));
+    return same ? [{ id: row.id, gap: Math.abs(then - when) }] : [];
+  }).sort((a, b) => a.gap - b.gap);
+  if (!free.length) return false;
+  try {
+    deps.queueRepo.addTags({ qitemId: free[0]!.id, actorSession: OPENRIG_SENDER, tags: [alsoTag(self)] });
+    return true;
+  } catch (error) {
+    console.warn(`[network] A note's second path couldn't be recorded on ${free[0]!.id} (${error instanceof Error ? error.message : String(error)}); it's delivered again.`);
+    return false;
+  }
 }
 
 type NoteTarget = { receipt: RequestRow; local: QueueItem } | null;
@@ -1971,7 +1995,7 @@ async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBin
   const agents = read.filter((n) => n.byConnection && n.byConnection !== binding.connectionId && known.get(n.byConnection) === false).length;
   // Nor by its carried copy, delivered first when it came with a result before this read: the same words, time and writer.
   const pending = candidates.filter((n) => known.get(n.byConnection!) !== false
-    && !deliveredAlready(deps, hubId, n.text, n.at, { name: writerName(n), connection: n.byConnection }));
+    && !deliveredAlready(deps, hubId, n.text, n.at, { name: writerName(n), connection: n.byConnection }, { kind: "t", id: n.id }, noteItemId(hubId, n.id)));
   if (!pending.length) { if (unmatched) tell(`read ${read.length} (own ${own}, agents ${agents}), none pending, but the hub's latest person's note matched no note read.`); return true; }
   const persons = pending.filter((n) => known.get(n.byConnection!) === true).length, unknown = pending.filter((n) => !known.has(n.byConnection!)).length;
   let all = true, delivered = 0, failed = 0;
@@ -2053,7 +2077,7 @@ export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: 
       const target = receipt && local ? { receipt, local } : null;
       const words = (target ? NOTE_MESSAGE.exec(message.text)?.[1] ?? message.text : message.text).trim();
       if (target) onRequest++; else other++;
-      if (target && deliveredAlready(deps, target.receipt.hub_qitem_id, words, message.at, { name: message.from })) { already++; continue; }
+      if (target && deliveredAlready(deps, target.receipt.hub_qitem_id, words, message.at, { name: message.from }, { kind: "m", id: message.id }, messageItemId(binding.id, message.id))) { already++; continue; }
       await deliverNetworkNote(deps, binding, target, { by: message.from, text: words, at: message.at }, messageItemId(binding.id, message.id));
     } catch (error) {
       console.warn(`[network] A message the hub handed ${binding.id} (${message.id}) couldn't be delivered (${error instanceof Error ? error.message : String(error)}).`);
