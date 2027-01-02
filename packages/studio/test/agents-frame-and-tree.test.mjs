@@ -786,3 +786,15 @@ test("a slow machine in the tree reads 'Slow right now', never 'Not reachable', 
   const gone = buildModel({ hereName: "h", agents: [], others: [{ machine: { id: "busy-box", name: "busy-box" }, agents: [seat], lastSeen: at, why: "busy-box couldn't be reached just now." }] });
   assert.equal(gone.locations.find((x) => x.key === "m:busy-box").sub, LWORDS.notReachable);
 });
+
+test("About offers no Restart for a seat let go with rig unclaim, and keeps its folder and Remove", async () => {
+  const { aboutWrites } = await import("../web/places/agents/agent-page.mjs");
+  for (const [state, restarts] of /** @type {[string, boolean][]} */ ([["released", false], ["detached", true], ["stopped", true]])) {
+    const el = { innerHTML: "", closest: () => null }, ac = new AbortController();
+    /** @type {any} */ (el)._$litPart$ = { _$AI: (/** @type {any} */ v) => { el.innerHTML = toHtml(v); } };
+    aboutWrites(/** @type {any} */ (el), { id: "w@team", name: "w", rig: "team", state }, { ...ctxOf(), api: async () => null }, ac.signal, { canSend: true, folder: "its folder" });
+    assert.equal(/data-restart/.test(el.innerHTML), restarts, state);
+    assert.match(el.innerHTML, /data-remove/, state); assert.match(el.innerHTML, /its folder/, state);
+    ac.abort();
+  }
+});

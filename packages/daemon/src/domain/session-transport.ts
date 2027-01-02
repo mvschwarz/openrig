@@ -3436,6 +3436,9 @@ export class SessionTransport {
   /** The managed compaction state OpenRig has recorded for a seat (the compaction enforcer's), for the sender's notice. */
   private compactionObserver?: (sessionName: string) => { stage: string; detail: string } | null;
   private evidenceFailureLogged = false;
+  /** The last not-delivered record per message: a retry whose fact matches it adds no row (a failed wake retries about
+   *  once a second, and events retention is off by default). Bounded; a delivered send clears its message. */
+  private readonly lastUndelivered = new Map<string, { state: string; attemptId: string }>();
   setCompactionObserver(observer: (sessionName: string) => { stage: string; detail: string } | null): void {
     this.compactionObserver = observer;
   }
@@ -3590,8 +3593,19 @@ export class SessionTransport {
       // An outbox read that fails leaves admission unknown, never none or a partial list.
       let admissionUnknown = false;
       const admitted = outboxIds.filter((id) => { try { return Boolean(outbox.getById(id)); } catch { admissionUnknown = true; return false; } });
+      const written = writtenFact(result);
+      // One record per message per state while nothing reaches its input: a retry with the same fact names that record.
+      const keyed = opts?.deliveryId ?? outboxIds[0];
+      const state = keyed && written === "none" ? JSON.stringify([seat.kind, seat.pane, seat.occupant, admissionUnknown ? "unknown" : admitted,
+        result.outcome ?? null, result.verified ?? null, result.reason ?? null, bridgeUnavailable, usageLimit]) : null;
+      const previous = keyed ? this.lastUndelivered.get(keyed) : undefined;
+      if (state && previous?.state === state) {
+        try { opts?.onDeliveryEvidence?.(previous.attemptId); } catch { /* as below */ }
+        return;
+      }
       // A paste the guard withheld the Enter of is named by the attempt id its receipt keeps.
       const attemptId = result.withheldPaste?.attemptId ?? randomUUID();
+      if (keyed) this.lastUndelivered.delete(keyed);
       try { opts?.onDeliveryEvidence?.(attemptId); } catch { /* the evidence is recorded whatever a listener does */ }
       this.eventBus.emit({
         type: "transport.delivery_evidence", sessionName: result.sessionName ?? sessionName, seatKind: seat.kind,
@@ -3602,6 +3616,11 @@ export class SessionTransport {
         ...(bridgeUnavailable ? { hookBridgeUnavailable: bridgeUnavailable } : {}),
         ...(usageLimit ? { usageLimit } : {}),
       });
+      // Only a record that was written stands for later retries.
+      if (keyed && state) {
+        this.lastUndelivered.set(keyed, { state, attemptId });
+        if (this.lastUndelivered.size > 5000) this.lastUndelivered.delete(this.lastUndelivered.keys().next().value!);
+      }
     } catch (err) {
       if (!this.evidenceFailureLogged) {
         this.evidenceFailureLogged = true;
