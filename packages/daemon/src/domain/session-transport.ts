@@ -11,6 +11,7 @@ import type { ContextUsageStore } from "./context-usage-store.js";
 import { physicalSessionName } from "./session-registry.js";
 import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import { currentClaudeThemeMenu } from "./claude-theme-menu.js";
+import { currentClaudeSettingsPanel } from "./claude-settings-panel.js";
 import { currentClaudeModelMenu, currentCodexModelPicker, isModelPickerHeader } from "./native-model-picker.js";
 import { currentCodexCommandApproval, isCodexCommandApprovalEvidence } from "./codex-command-approval.js";
 import { currentClaudeResumePicker, looksLikeCodexHookReviewPrompt } from "./native-resume-probe.js";
@@ -1158,6 +1159,13 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const claudePicker = options.runtime === "codex" || options.runtime === "pi" ? null : currentClaudeResumePicker(paneContent);
   const themeMenu = options.runtime === undefined || options.runtime === "claude-code"
     ? currentClaudeThemeMenu(paneContent) : null;
+  // Claude's settings panel (/config) fires no hook and draws its own search field in place of the input box, so text typed into
+  // it lands in that field. Its current footer names it (currentClaudeSettingsPanel), so it holds a send as Claude's other menus do.
+  // Only on a Claude seat or one whose runtime isn't known: the daemon's pane reading passes a seat's known runtime as seatRuntime,
+  // and another agent's output quoting the panel isn't a Claude dialog.
+  const panelRuntime = options.runtime ?? options.seatRuntime;
+  const settingsPanel = panelRuntime == null || panelRuntime === "claude-code"
+    ? currentClaudeSettingsPanel(paneContent) : null;
   // The program's own /model picker: its highlighted row can sit above the scan window, and Enter there confirms it.
   const modelPicker = options.runtime === "codex" ? currentCodexModelPicker(paneContent)
     : options.runtime === undefined || options.runtime === "claude-code" ? currentClaudeModelMenu(paneContent) : null;
@@ -1165,7 +1173,7 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   // person may run Claude); on an agent of another kind (Codex, Pi, OMP, a community harness) one on the screen is its output.
   const mcpMenu = options.runtime == null || options.runtime === "claude-code" || options.runtime === "terminal"
     ? currentClaudeMcpMenu(paneContent) : null;
-  const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? mcpMenu ?? findCurrentClaudeQuestion(paneContent);
+  const programSelection = modelPicker ?? themeMenu ?? settingsPanel ?? claudePicker ?? mcpMenu ?? findCurrentClaudeQuestion(paneContent);
   const heldRuntime = options.runtime ?? options.seatRuntime;
   if (!programSelection && (heldRuntime == null || heldRuntime === "claude-code") && currentClaudeHeldMessage(lastNonBlank)) {
     return { state: "attention", reason: "permission_prompt", evidence: "Held message from another session" };

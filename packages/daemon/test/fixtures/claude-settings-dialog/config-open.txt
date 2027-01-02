@@ -1,0 +1,24 @@
+
+❯ /config
+
+────────────────────────────────────────────────────────────────────────────────
+  Settings  Status   Config   Usage   Stats
+
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ⌕ Search settings…                                                       │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+  ❯ Auto-compact                      on
+    Idle compaction                   on
+    Continue automatically at usage…  on
+    Switch models when a message is…  Switch automatically ›
+    Show tips                         on
+    Reduce motion                     off
+    Thinking mode                     on
+    Thinking can't be turned off for Sonnet 5.5
+    Prompt suggestions                on
+    Session recap                     on
+    ↓ 37 more
+
+  ↓ to navigate · ↑ to switch tabs · Esc to go back
+─────────────────────────────────────────────────────────── dev-review@starter ─
+

@@ -1,0 +1,24 @@
+
+❯ /config
+
+────────────────────────────────────────────────────────────────────────────────
+  Settings  Status   Config   Usage   Stats
+
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ⌕ From: human@hostFrom: <unknown sender>                                 │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+  No settings match "From: human@hostFrom: <unknown sender>"
+
+  ↓ to navigate · ↑ to switch tabs · Esc to clear
+
+
+
+
+
+
+
+
+
+
+─────────────────────────────────────────────────────────── dev-review@starter ─
+

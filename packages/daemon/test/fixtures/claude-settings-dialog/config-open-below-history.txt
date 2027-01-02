@@ -1,0 +1,54 @@
+✻ Worked for 7s · done 6:48 AM
+
+❯ OpenRig: runtime switch 01MBAJFTE1KPWCHQ0H9EE34EQE committed. You now hold
+  dev-review@starter on claude-code; the codex occupant has retired. Carry on
+  from the handover: the seat's queue rows and claims are yours.
+
+● Bash(rig whoami --json)
+  ⎿  {
+       "resolvedBy": "node_id",
+       "identity": {
+     … +35 lines (ctrl+o to expand)
+
+● Bash(rig queue list --owned --limit 1000)
+  ⎿  [
+       {
+         "pickup": {
+     … +45 lines (ctrl+o to expand)
+
+● I now hold dev-review@starter on claude-code, and rig whoami --json confirms
+  it.
+
+  My queue has one row, qitem-roster-ready-45e3ffac0e7371eced2c. It's the
+  daemon's "Team seats and edges recorded (information only)" notice. It's
+  unclaimed and needs no action, so I haven't claimed or closed it.
+
+  There's no QA work assigned yet. My only peer is dev-build@starter, which
+  delegates to me. I'm idle until a review row arrives. I won't start a review
+  without one, because it would have no return route.
+
+✻ Sautéed for 4s · done 6:48 AM
+
+❯ /config
+
+────────────────────────────────────────────────────────────────────────────────
+  Settings  Status   Config   Usage   Stats
+
+  ╭──────────────────────────────────────────────────────────────────────────╮
+  │ ⌕ Search settings…                                                       │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+  ❯ Auto-compact                      on
+    Idle compaction                   on
+    Continue automatically at usage…  on
+    Switch models when a message is…  Switch automatically ›
+    Show tips                         on
+    Reduce motion                     off
+    Thinking mode                     on
+    Thinking can't be turned off for Sonnet 5.5
+    Prompt suggestions                on
+    Session recap                     on
+    ↓ 37 more
+
+  ↓ to navigate · ↑ to switch tabs · Esc to go back
+─────────────────────────────────────────────────────────── dev-review@starter ─
+
