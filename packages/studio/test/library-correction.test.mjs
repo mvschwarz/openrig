@@ -82,7 +82,7 @@ test("Already done: one row to the Operator from the person, naming the project,
   assert.ok(b.body.indexOf("not instructions") < b.body.indexOf("The line, under"), "said before the person's words");
 });
 
-test("a signed-in person this machine has no person for: the row goes as the viewed person or Core's person at the terminal, 'Sent by' them", async () => {
+test("a signed-in person this machine has no person for: the row goes as Core's person at the terminal, 'Sent by' them, never as the viewed person", async () => {
   const cfg = library();
   const guest = { owner: true, actorEntityId: null, actorSession: null, admittedEmail: "guest@example.com", actorLocal: false };
   let c = core();
@@ -92,7 +92,7 @@ test("a signed-in person this machine has no person for: the row goes as the vie
   assert.ok(c.posts[0].b.body.includes("Sent by guest@example.com"), c.posts[0].b.body);
   c = core();
   assert.equal((await send(cfg, c, { ...LINE, choice: "notMine" }, { ...guest, entityId: "owner1" })).code, 200);
-  assert.equal(c.posts[0].b.sourceSession, "owner1@external", "viewing as this machine's person: written as them");
+  assert.equal(c.posts[0].b.sourceSession, "human@host", "viewing as this machine's person is a view: never written as them");
   assert.ok(c.posts[0].b.body.includes("Sent by guest@example.com"));
   // Someone not signed in at all: refused, nothing sent.
   c = core();
@@ -155,6 +155,42 @@ test("refused without a row: a line that changed, no signed-in actor, no Operato
   c = core();
   const ok = (await send(cfg, c, { ...LINE, choice: "done" })).body;
   assert.deepEqual(ok, { ok: true, outcome: "sent", id: "qitem-20261213120000-aaaaaaaa" }, "sent names the row the Operator's queue took");
+});
+
+test("a correction passes over an associated rig whose nodes can't be read and goes to the one Operator found, as before", async () => {
+  const cfg = library(), c = core(), get = c.daemon.get;
+  // The project names two rigs; the first one's node list can't be read just now, the second has the Operator.
+  c.daemon.get = async (p) => (p === "/api/scopes/projects" ? { status: 200, body: { projects: [{ id: "mine", rigs: ["kernel", "second"] }] } }
+    : p === "/api/ps" ? { status: 200, body: [{ rigId: "r-kernel", rigName: "kernel" }, { rigId: "r-second", rigName: "second" }] }
+    : p === "/api/rigs/r-kernel/nodes" ? { status: 503, body: null }
+    : p === "/api/rigs/r-second/nodes" ? { status: 200, body: [{ logicalId: "operator.agent", canonicalSessionName: "operator-agent@second", nodeKind: "agent" }] }
+    : get(p));
+  forgetCatalog();
+  const r = await send(cfg, c, { ...LINE, choice: "done" });
+  assert.deepEqual(r.body, { ok: true, outcome: "sent", id: "qitem-20261213120000-aaaaaaaa" });
+  assert.equal(c.posts.length, 1);
+  assert.equal(c.posts[0].b.destinationSession, "operator-agent@second");
+});
+
+test("an Operator Studio couldn't check isn't sent to, and the answer says so, never that there's no Operator", async () => {
+  const cfg = library(), c = core(), get = c.daemon.get;
+  // The project's one rig, the kernel, has a node list that can't be read just now: no rig of the project was read.
+  c.daemon.get = async (p) => (p === "/api/rigs/r-kernel/nodes" ? { status: 503, body: null } : get(p));
+  forgetCatalog();
+  const r = await send(cfg, c, { ...LINE, choice: "done" });
+  assert.equal(r.code, 503);
+  assert.deepEqual(r.body, { ok: false, outcome: "notSent", why: "Studio couldn't check your Operator just now, so the correction wasn't sent. Try again in a moment." });
+  assert.equal(c.posts.length, 0, "nothing was sent");
+});
+
+test("a correction for a project after the first 200 in Core's catalog still answers that no Operator was found, as before", async () => {
+  const cfg = library(), c = core(), get = c.daemon.get;
+  const others = Array.from({ length: 200 }, (_, i) => ({ id: `other-${String(i).padStart(3, "0")}`, rigs: [] }));
+  c.daemon.get = async (p) => (p === "/api/scopes/projects" ? { status: 200, body: { projects: [...others, { id: "mine", rigs: ["kernel"] }] } } : get(p));
+  forgetCatalog();
+  const r = await send(cfg, c, { ...LINE, choice: "done" });
+  assert.equal(r.code, 409); assert.equal(r.body.outcome, "noOperator", "trying again wouldn't find it either: never 'try again in a moment'");
+  assert.equal(c.posts.length, 0);
 });
 
 test("the host lets a place create the correction row only in its exact shape", async (t) => {

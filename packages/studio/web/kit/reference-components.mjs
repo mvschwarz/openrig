@@ -4,6 +4,7 @@
 import { icon } from "./icons.mjs";
 import { logoParts } from "./logos.mjs";
 import { sparkline } from "./sparkline.mjs";
+import { lineChart, chartLegend, chartValues } from "./line-chart.mjs";
 import { waiting, waitFailed } from "./waiting.mjs";
 
 const i = (name, size = 16) => icon(name, { size });
@@ -233,6 +234,16 @@ function menuPanel() {
 const mark = (app) => `<span class="or-agent-card-mark" aria-hidden="true">${logoParts(app, { brand: true }).html}</span>`;
 const treeMark = (app) => `<span class="or-tree-icon" aria-hidden="true"><span style="display: inline-flex; width: 13px; height: 13px">${logoParts(app, { brand: true }).html}</span></span>`;
 const treeIcon = (name) => `<span class="or-tree-icon" aria-hidden="true">${icon(name, { size: 14 })}</span>`;
+// The reference chart: seven UTC days, one not measured, the last still filling.
+const CHART_DAY0 = Date.UTC(2026, 11, 1), CHART_DAY = 86_400_000;
+const chartDay = (i, v, partial = false) => ({ t: CHART_DAY0 + (i + 0.5) * CHART_DAY, v, partial });
+const CHART = {
+  title: "Work finished", yLabel: "Pieces of work", unit: "count", from: CHART_DAY0, until: CHART_DAY0 + 7 * CHART_DAY,
+  series: [
+    { label: "Finished", points: [chartDay(0, 4), chartDay(1, 7), chartDay(2, null), chartDay(3, 9), chartDay(4, 6), chartDay(5, 11), chartDay(6, 3, true)] },
+    { label: "Handed on", points: [chartDay(0, 2), chartDay(1, 3), chartDay(2, null), chartDay(3, 5), chartDay(4, 2), chartDay(5, 4), chartDay(6, 1, true)] },
+  ],
+};
 const SERIES = {
   cpu: [42, 41, 44, 47, 46, 46, 50, 47, 45, 46, 48, 45, 43, 48, 48, 50, 49, 52, 52, 52, 55, 59, 55, 50, 54, 55, 50, 53, 54, 53, 51, 54, 57, 52, 53, 55, 55, 49, 46, 44, 41, 40, 38],
   mem: [68, 68, 68, 68, 69, 68, 69, 69, 69, 69, 70, 70, 70, 70, 70, 69, 70, 70, 71, 70, 70, 70, 70, 71, 71, 71, 70, 71, 70, 71, 71, 71, 70, 70, 70, 70, 70],
@@ -372,6 +383,12 @@ placeholder in <code>#8d8a82</code>, an optional <code>&lt;kbd class="or-key"&gt
 <div class="or-metric alt"><div class="or-metric-head">Memory<span class="or-metric-span">last 10 min</span></div><div class="or-metric-figure"><span class="or-metric-value">11.2 GB</span><span class="or-metric-sub">of 16 GB · 70%</span></div>${sparkline(SERIES.mem, { min: 0, max: 100 })}<meter class="or-meter" value="0.7" aria-label="Memory 70%">70%</meter></div>
 <div class="or-metric plain"><div class="or-metric-head">Storage</div><div class="or-metric-figure"><span class="or-metric-value">214 GB</span><span class="or-metric-sub">of 512 GB · 42%</span></div><div style="height: 34px; display: flex; flex-direction: column; justify-content: center; gap: 7px"><meter class="or-meter lg" value="0.42" aria-label="Storage 42%">42%</meter><span class="or-metric-span" style="margin: 0">+3.1 GB this week</span></div></div>
 </div></div>
+
+<h3 id="v2-charts">Line charts over time: <code>.or-chart-card</code></h3>
+<p class="muted">A chart a person reads values from (<code>lineChart(chart)</code> from <code>line-chart.mjs</code>): both axes named, round
+steps, a "·" where a day wasn't measured, a hollow point for the day still filling, and the same numbers under <i>Values</i>. A series
+takes <code>--or-series-N</code>. This one is drawn on UTC days (<code>tzOffsetMin: 0</code>).</p>
+<div class="or-app k-v2"><div class="or-charts"><section class="or-chart-card"><h3>Work finished</h3>${chartLegend(CHART.series)}${lineChart(CHART, { tzOffsetMin: 0 })}<p class="or-chart-how">Finished: closed with nothing more to do. Handed on: passed to another agent.</p>${chartValues(CHART, { tzOffsetMin: 0 })}</section></div></div>
 
 <h3 id="v2-band">Notice band: <code>.or-notice.band</code></h3>
 <p class="muted">A page's or a section's state with one action on the right. <code>.stale</code> is the greyed kind.</p>

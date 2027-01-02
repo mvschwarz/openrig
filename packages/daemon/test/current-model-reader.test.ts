@@ -33,7 +33,9 @@ function fixture(runtime = "claude-code", bulk = true) {
   const path = join(dir, `${id}.jsonl`);
   const claudeRecord = (timestamp: string | undefined = stamp, model = "response-model") => JSON.stringify({ timestamp, type: "assistant", message: { role: "assistant", model, content: "PRIVATE_MARKER_NOT_A_MODEL" } }) + "\n";
   const rpc = runtime === "pi" || runtime === "omp";
+  // OMP writes a title record before the session header; Pi starts with the header.
   const rpcRecord = (model: string) => [
+    ...(runtime === "omp" ? [{ type: "title", v: 1, title: "", updatedAt: new Date(boot).toISOString() }] : []),
     { type: "session", version: 3, id: "pi-session", timestamp: new Date(boot).toISOString(), cwd: dir },
     { type: "message", id: "own-message", timestamp: stamp, message: { role: "assistant", provider: "example", model, stopReason: "stop", content: [] } },
   ].map(r => JSON.stringify(r)).join("\n") + "\n";
@@ -554,3 +556,12 @@ it.each(["child-replaced", "child-moved", "pane-replaced", "binding-changed", "o
     expect((await f.reader.readEffectiveModel(f.seat)).ok).toBe(false);
   },
 );
+
+it("a Codex observation's recheck after its thread read still asks the lister for a fresh census, with the slow-observation timing in place", async () => {
+  const f = fixture("codex");
+  const calls: Array<{ fresh?: boolean } | undefined> = [];
+  const lister = vi.fn(async (opts?: { fresh?: boolean }) => { calls.push(opts); return f.processRows; });
+  await f.reader.observeInventory([f.input], lister);
+  expect(f.thread).toHaveBeenCalled();
+  expect(calls).toContainEqual({ fresh: true });
+});

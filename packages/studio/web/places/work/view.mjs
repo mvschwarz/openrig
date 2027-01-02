@@ -92,6 +92,9 @@ export function recordedAnswerText(i) {
 // entityId, only when the Slack user maps to a person. That stamp is Core's own Slack provenance, so it reads like the proven-reply case.
 const SLACK = "gateway:slack:v1";
 const inSlack = (provenance, via) => via === "slack" || provenance === SLACK;
+// Core stamps a person's answer that came by their urgent text route 'gateway:text:v1', with the person their registered phone
+// maps to (Core's text-route-inbound.ts). Like the Slack stamp it proves a person, never a seat: that person, by text.
+const TEXT = "gateway:text:v1";
 // An item OpenRig itself closed (Core's stuck sweep, recorded as stuck-sweep@system with no
 // provenance) read "done, someone". Core's own actors name OpenRig, the same way its wake notices read "From OpenRig" (host.mjs).
 // A rig may be named "system", and its seats are real senders (Core's pane-envelope.ts), so the address alone isn't enough.
@@ -116,6 +119,10 @@ export function actorWords(actor, provenance, via = null) {
   // An answer the server proved came through Core's Slack gateway (recordedViaSlack: the answer's own Slack
   // reply row) names its person, in Slack.
   if (inSlack(provenance, via) && (actor?.kind === "you" || actor?.kind === "person")) return actor.kind === "you" ? "you, in Slack" : `${actor.name || "someone"}, in Slack`;
+  if (provenance === TEXT && (actor?.kind === "you" || actor?.kind === "person")) return actor.kind === "you" ? "you, by text" : `${actor.name || "someone"}, by text`;
+  // An answer given in the network's Needs you, which Core recorded on the card as a person here (server items.mjs via "network"). One
+  // that matched no one here is recorded as the binding's seat: networkAnswerer names it from the network's own name.
+  if (via === "network" && (actor?.kind === "you" || actor?.kind === "person")) return actor.kind === "you" ? "you, on the network" : `${whoWords(actor)}, on the network`;
   if (!["transport:v1", "relay:v1", "claimed:v1", "principal:v1"].includes(provenance)) return "someone";
   if (actor?.kind === "you") return "you";
   if (actor?.kind === "agent") return kernelNameOf(actor.address) || actor.name || "someone";   // the kernel's members by their names
@@ -138,7 +145,8 @@ export function provenSeat(actor, provenance) {
 }
 const delegatedBy = (d, named = null) => { const a = typeof d.by?.address === "string" ? d.by.address : "", n = a && named ? named(a) : "";
   return `${n.includes(" · ") ? n : d.by?.name || a.split("@")[0] || "an agent"}, deciding for you`; };   // read apart from a namesake on the page
-// A Slack answer's history step says what happened ('Answered by you in Slack'), never 'Done by'.
+// A Slack answer's history step says what happened ('Answered by you in Slack'), never 'Done by'. A text's steps keep their state's
+// label ('Done by Pat, by text'): Core stamps a person's texted words that answered nothing with the same provenance.
 export const historyLabel = (h) => (inSlack(h.provenance, h.via) ? "Answered" : h.state ? (h.state[0].toUpperCase() + h.state.slice(1)).replace("-", " ") : "Updated");
 // Long runs of bare "Blocked" / "Pending" steps (a wait re-parked, or a sweep re-pending it) read as
 // one line each. Consecutive steps with the same label and the same named actor become ONE line with how many times and the first..last
@@ -181,9 +189,24 @@ export const apartWords = (w, actor, named) => { if (!named || w === "someone" |
 const declaredAnswerer = (i) => i.ask?.recorded && !i.ask.recorded.via
   && [null, undefined, "claimed:v1"].includes(i.ask.recorded.provenance) && ["you", "person"].includes(i.ask.recorded.by?.kind)
   && whoWords(i.ask.recorded.by) !== "someone" ? whoWords(i.ask.recorded.by) : null;   // a person with no name on record stays "someone", never "as someone"
+/** Who answered in the network's Needs you (recorded.via "network", from Core's own record): the person here Core credited ("you", or their
+ *  name), else the name the network showed (networkName: Core recorded it as the binding's seat, crediting no one here); null when the
+ *  network named no one. Never the seat, never the card's own person. @param {any} r */
+export function networkAnswerer(r) {
+  if (r?.via !== "network") return null;
+  if (r.by?.kind === "you") return "you";
+  if (r.by?.kind === "person" && r.by.name) return whoWords(r.by);
+  return typeof r.networkName === "string" && r.networkName ? r.networkName : null;
+}
 export function recordedAnswerAttribution(i, named = itemNames(i)) {
   const r = i?.ask?.recorded; if (!r) return "";
   const declared = declaredAnswerer(i), who = apartWords(actorWords(r.by, r.provenance, r.via), r.by, named);
+  // Answered in the network's Needs you: "on the network by Sam" ("For Rosa · answered on the network by Sam" on someone else's card), or
+  // "on the network" when the network named no one.
+  if (r.via === "network") {
+    const name = networkAnswerer(r), line = name ? `on the network by ${name}` : "on the network";
+    return i.answeredFor ? `For ${whoWords(i.answeredFor)} · answered ${line}` : line;
+  }
   return i.answeredFor ? `For ${whoWords(i.answeredFor)} · answered ${declared ? `as ${declared}` : `by ${who.replace(", in Slack", " in Slack")}`}` : declared ? `as ${declared}` : who;   // a declaration reads "as" everywhere (Work's ended line says the same)
 }
 /** The item page's recorded answer (and a delegated decision) with the page's names. @param {any} i @param {any} d the item read */
@@ -231,6 +254,8 @@ export function endedWhoHtml(q, said, named = null) {
   const rec = q.ask?.recorded;
   const declared = declaredAnswerer(q);
   if (declared) return html`as ${doerHtml(declared)} <span class="sub" style="display:inline">· answered</span>`;
+  // Answered in the network's Needs you: by whom the network said ("Pat Doe · answered on the network"), never the seat that recorded it.
+  if (rec?.via === "network") { const w = networkAnswerer(rec); return html`${w ? html`${doerHtml(w)} ` : ""}<span class="sub" style="display:inline">· answered on the network</span>`; }
   if (rec?.by) { const w = actorWords(rec.by, rec.provenance, rec.via);
     // An agent that answered reads apart from a namesake on the page, as Live names it (a person's answer never gets a team).
     const apart = w !== "someone" && named && partyAddress(rec.by) ? named(partyAddress(rec.by)) : "";

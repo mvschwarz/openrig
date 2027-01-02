@@ -108,12 +108,15 @@ function parseWindowsProcesses(output) {
       executablePath: typeof row.ExecutablePath === "string" ? row.ExecutablePath : "",
       command: typeof row.CommandLine === "string" ? row.CommandLine : "",
       startedAt: typeof row.StartedAt === "string" ? row.StartedAt : "",
-      ...(!identityReadable ? { identityReadable: false } : {}) }];
+      ...(!identityReadable ? { identityReadable: false, ...(row.Ended === true ? { ended: true } : {}) } : {}) }];
   });
 }
 
 function windowsCensusArgs() {
-  const script = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,@{n='StartedAt';e={if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}}}) | ConvertTo-Json -Compress";
+  const script = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $rows=@(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,@{n='StartedAt';e={if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}}}); "
+    // A process that exits during the query can look like a live one we can't read.
+    + "$live=[Collections.Generic.HashSet[int]]::new(); foreach($p in [Diagnostics.Process]::GetProcesses()){[void]$live.Add($p.Id)}; "
+    + "$rows | Select-Object *,@{n='Ended';e={-not $live.Contains([int]$_.ProcessId)}} | ConvertTo-Json -Compress";
   return ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
 }
 

@@ -91,6 +91,19 @@ describe("context-usage-threshold token/percent units", () => {
     }
   });
 
+  it("resolves a cached reading by canonical alias only while the physical session is bound", () => {
+    db.prepare("UPDATE sessions SET session_name='custom-shell' WHERE id='session-1'").run();
+    db.prepare(`INSERT INTO context_usage(node_id,session_name,availability,source,used_percentage,sampled_at,occupant_generation)
+      VALUES ('node-1','custom-shell','known','claude_statusline_json',40,?,'gen-1')`).run(new Date().toISOString());
+    db.prepare("INSERT INTO bindings (id,node_id,tmux_session,tmux_pane) VALUES ('binding-1','node-1','custom-shell','%1')").run();
+    const sample = { usedPercentage: 40, fresh: true };
+    expect(repo.findContextUsageForSession("target@rig", "gen-1")).toMatchObject(sample);
+
+    db.prepare("DELETE FROM bindings WHERE id='binding-1'").run();
+    expect(repo.findContextUsageForSession("custom-shell", "gen-1")).toMatchObject(sample);
+    expect(repo.findContextUsageForSession("target@rig", "gen-1")).toBeNull();
+  });
+
   it("fires once when the sampled token estimate crosses the token threshold", async () => {
     const job = register({ thresholdTokens: 400_000 });
     const outcome = await engine().evaluate(repo.getByIdOrThrow(job.jobId));

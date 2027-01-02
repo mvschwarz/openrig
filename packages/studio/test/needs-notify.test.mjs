@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { notifyPass, mailsOf, linkBase, requestIdOf, startNotify, NOTIFY_ON, ownerNoticeSummary, SETTLE_MS, RETRY_MS, MAX_ATTEMPTS, LOST_MS } from "../server/places/needs-notify.mjs";
-import createCoreNetwork, { OWNER_NOTICE, ADDRESS } from "../modules/network/core.mjs";
+import createCoreNetwork, { OWNER_NOTICE, ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 import { storeFor, _closeStores } from "../server/places/lib/context.mjs";
 
 const A = "qitem-20261212100001-aaaaaaaaaaaaaaaa", B = "qitem-20261212100002-bbbbbbbbbbbbbbbb";
@@ -299,7 +299,7 @@ test("the owner notice's summary: 'asker=<name>' for one, 'count=<n>' and one na
 
 // A seat stuck at a terminal prompt waits on the person too (a seat sat at a permission prompt for
 // 3 h and nothing was mailed, because the pass read only Core's queued asks). Core's own node shape: activityState.display needs-input.
-import { promptsOf } from "../server/places/needs-notify.mjs";
+import { promptsOf, questionsOf } from "../server/places/needs-notify.mjs";
 test("a seat at a terminal prompt is mailed like a question: kind=prompt, since, the link is Needs you; a sign-in hold isn't one; a cleared prompt can mail again", async (t) => {
   const nodes = [
     { canonicalSessionName: "dev-build@starter", activityState: { display: "needs-input", needsInput: { count: 1, reason: "permission_prompt" }, lastSwap: "2026-12-13T06:00:04Z" } },
@@ -447,7 +447,7 @@ test("several waiting at once: one mail, a line each for a question or a prompt"
 test("the owner notice crosses host.mjs's write gate: one long question, several with questions, a prompt; other requests keep 120", async () => {
   const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
-  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS);
+  const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
   const posts = /** @type {any[]} */ ([]);
   const net = createCoreNetwork({}, { get: async () => ({ status: 200, body: [{ id: "bind-1", state: "active", hubSeat: "lead@team@host-1a2b3c4d", connectionId: "con_lead", networkId: "net-a", localSession: "lead@team" }] }),
     post: async (/** @type {string} */ p, /** @type {any} */ b) => { posts.push([p, b]); return { status: 201, body: { state: "sent", localQitemId: b.requestId } }; }, lead: "lead@team" });
@@ -512,4 +512,32 @@ test("a new occupant is a new stop; Core's prompt-hook rule; away needs two read
   at = [{ id: "prompt:coder@starter", asker: "coder", prompt: true, since: "2026-12-13T14:03:00Z", gen: "g2" }]; w.at(T0 + 4 * SETTLE_MS + 120_000); await w.pass(deps());
   w.at(T0 + 6 * SETTLE_MS); await w.pass(deps());
   assert.equal(w.state.sends.length, 2, "a new occupant is a new stop");
+});
+
+// The box's questions mirrored to the network (mirrorPass): a request to a person's own network seat crosses the gate like an agent's, and
+// the person's answer comes back only as Core's relayed answer on one item, attributed to an @external person, channel "network".
+test("the write gate: a person's network seat is a request's peer; a relayed answer from the network crosses, nothing looser", () => {
+  const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
+  const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
+  const [networkRequest, relayedAnswer] = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return [networkRequest, relayedAnswer];`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
+  const req = { peer: "person-0123456789abcdef-ab12@n-x1", requestId: "qitem-20261223040400-0123456789abcdef", body: "advisor asks:\n\nWhich day?", summary: "Which day?" };
+  assert.equal(networkRequest("/api/network/bindings/netb-1/requests", req), true, "a suffixed person seat too");
+  assert.equal(networkRequest("/api/network/bindings/netb-1/requests", { ...req, peer: "person-0123456789abcdef-ab12@n-x1 extra" }), false);
+  const P = "/api/queue/qitem-20261223040300-aaaaaaaaaaaaaaaa/relayed-answer", ok = { attributedTo: "owner@external", channel: "network-request", text: "Saturday", questionId: "day", optionId: "sat", answeredAt: "2026-12-23T04:09:00.000Z", actor: "lead-agent@my-rig" };
+  assert.equal(relayedAnswer(P, ok), true);
+  for (const bad of [(({ actor, ...x }) => x)(ok), { ...ok, actor: "no-at-sign" }, { ...ok, channel: "slack" }, { ...ok, channel: "network" }, { ...ok, attributedTo: "lead@team" }, { ...ok, text: "" }, { ...ok, extra: 1 }, { ...ok, optionId: "a b" }, { ...ok, answeredAt: "soon" }])
+    assert.equal(relayedAnswer(P, bad), false, JSON.stringify(bad));
+  assert.equal(relayedAnswer("/api/queue/qitem-20261223040300-aaaaaaaaaaaaaaaa/answer", ok), false, "only the relayed-answer route");
+  // What the relay says it saw (expect: the card's summary and questions, as mirrorPass reads them with questionsOf), for Core's check inside
+  // its write. The exact body the relay builds crosses; a loose or oversized one doesn't.
+  const card = { humanQuestions: JSON.stringify([{ id: "day", question: "Which day?", options: [{ id: "sat", label: "Saturday" }, { id: "sun", label: "Sunday", recommended: true }] }]) };
+  const seen = { summary: "Which day?", humanQuestions: questionsOf(card) };
+  assert.equal(relayedAnswer(P, { ...ok, expect: seen }), true, "the relay's own expect, as mirrorPass builds it");
+  assert.equal(relayedAnswer(P, { ...ok, expect: { summary: "Publish the menu?", humanQuestions: [] } }), true, "a plain ask's");
+  // Core sets no length on a card's summary and mirrorPass sends the whole of it, so the gate doesn't either: a long one crosses.
+  for (const n of [5000, 70000]) assert.equal(relayedAnswer(P, { ...ok, expect: { summary: "x".repeat(n), humanQuestions: [] } }), true, `a ${n}-character summary`);
+  for (const bad of [{ summary: 3, humanQuestions: [] }, { summary: "x" }, { summary: "x", humanQuestions: "no" }, { summary: "x", humanQuestions: [], extra: 1 },
+    { summary: "x", humanQuestions: Array.from({ length: 5 }, () => seen.humanQuestions[0]) },
+    { summary: "x", humanQuestions: [{ ...seen.humanQuestions[0], body: "y" }] }, { summary: "x", humanQuestions: [{ ...seen.humanQuestions[0], options: [{ id: "a", label: 3 }] }] }, "seen", null])
+    assert.equal(relayedAnswer(P, { ...ok, expect: bad }), false, JSON.stringify(bad));
 });

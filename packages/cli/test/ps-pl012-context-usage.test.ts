@@ -101,7 +101,8 @@ function rigAt(rigId: string, name: string, status: "running" | "stopped", nodeC
   };
 }
 
-const contextFilterCases = [
+const nodeOnlyFilterCases = [
+  { filter: "agentActivity.state=running", key: "agentActivity.state", value: "running" },
   { filter: "contextUsage.percent>=80", key: "contextUsage.percent", value: "80" },
   { filter: "contextUsage.state=critical", key: "contextUsage.state", value: "critical" },
 ] as const;
@@ -255,6 +256,14 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     expect(result.logs.join("\n")).toContain("75% (runner-reported)");
   });
 
+  it("labels a harness context percentage with its reporting source", async () => {
+    nodesByRig["rig-1"] = [{ ...nodeAt("harness", 75), contextUsage: { ...nodeAt("harness", 75).contextUsage, source: "runner_reported", reporter: "harness" } }];
+    const result = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); });
+    expect(result.exitCode).toBeUndefined();
+    expect(result.errLogs).toEqual([]);
+    expect(result.logs.join("\n")).toContain("75% (harness-reported)");
+  });
+
   it("--filter contextUsage.percent>=80 narrows to critical seats", async () => {
     nodesByRig["rig-1"] = [
       nodeAt("alpha", 90),
@@ -336,7 +345,7 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     expect(entries.map((e: { canonicalSessionName: string }) => e.canonicalSessionName)).toEqual(["demo-delta"]);
   });
 
-  it.each(contextFilterCases)("keeps the rig-tier JSON envelope for $filter", async ({ filter, key }) => {
+  it.each(nodeOnlyFilterCases)("keeps the rig-tier JSON envelope for $filter", async ({ filter, key }) => {
     const result = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "ps", "--json", "--filter", filter]);
     });
@@ -353,7 +362,7 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     expect(result.errLogs[0]).toContain("--nodes");
   });
 
-  it.each(contextFilterCases)("keeps stopped rigs in the filtered table for $filter", async ({ filter, key }) => {
+  it.each(nodeOnlyFilterCases)("keeps stopped rigs in the filtered table for $filter", async ({ filter, key }) => {
     rigs = [
       rigAt("rig-1", "demo", "running", 4, 4),
       rigAt("rig-2", "stopped-demo", "stopped", 2, 0),
@@ -373,7 +382,7 @@ describe("PL-012 ps --filter contextUsage.* + CTX field", () => {
     expect(result.errLogs[0]).toContain("--nodes");
   });
 
-  it.each(contextFilterCases)("keeps the filtered empty-result message for $filter", async ({ filter, key, value }) => {
+  it.each(nodeOnlyFilterCases)("keeps the filtered empty-result message for $filter", async ({ filter, key, value }) => {
     rigs = [];
     const result = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "ps", "--filter", filter]);

@@ -1,5 +1,8 @@
 import type { ScopeViewError } from "./scope-task-terminal-view.js";
 import { pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
+import { pinDriftState, parseWindowPinLine, seatTiles, WINDOW_PIN_FORMAT } from "./seat-pin-read.js";
+import { TmuxAdapter, type TmuxClientSize } from "../../adapters/tmux.js";
+import { execCommand } from "../../adapters/tmux-exec.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { parseTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, tmuxViewerCloseArgs, TMUX_VIEWER_OPTION_SNAPSHOT, TMUX_VIEWER_KEPT } from "./tmux-viewer-guard.js";
 import type { ViewerKey, ViewerResult } from "./herdr-viewer.js";
@@ -98,6 +101,11 @@ export interface OpenViewRequest {
   viewportColumns?: number;
   /** Reuse a workspace that still shows this view live instead of opening a copy (herdr). */
   reuseLive?: boolean;
+  /** Focus this seat's pane once the view is on screen (herdr): an agent's own "Open in Herdr". */
+  focusSeat?: string;
+  /** With focusSeat and a rig view (herdr): the agent alone. Its pane is focused wherever the rig's Herdr spaces already show it; else
+   *  only that agent opens, in a space of its own (view seat:<rig>/<logicalId>), never its whole rig. */
+  alone?: boolean;
   /** The herdr-app client (its app home) for provider herdr-app. */
   herdrApp?: HerdrAppTarget;
   /** True only when previewing a rig for bulk `--all` open (partitions stopped/unbound/remote). */
@@ -149,8 +157,31 @@ export interface TerminalStatusResult {
   providers: ProviderStatusReport[];
   tmux?: TmuxServerSelection;
   session?: string;
+  /** Every OpenRig-managed seat window with an OpenRig pin on the daemon's tmux server, with its
+   *  recorded pin's drift state against the comparable tiles. Present only when that server could
+   *  be read. */
+  pins?: SeatPinStatus[];
+  /** OpenRig-managed windows sized by hand (manual with no pin record) on the same server: counted, never reported as drift. */
+  handFixed?: number;
+  /** The pin report was dropped because its read outran its own deadline: the reason the
+   *  reader sees instead of guessing between "no drift" and "not read". */
+  pinsOmitted?: "pin_read_timeout" | "pin_inventory_unavailable";
   error?: string;
   code?: string;
+}
+
+/** One seat window's recorded pin and its drift against the comparable tiles attached to it
+ *  (`rig terminal status --json`). `tile` is the comparable size when there is exactly one, and
+ *  null when the state is ambiguous or unknown; `focusFitted` says a tile's focus hook currently
+ *  fits the window (its size is that tile's, legitimately). */
+export interface SeatPinStatus {
+  session: string;
+  window: string;
+  pin: { width: number; height: number };
+  tile: { width: number; height: number } | null;
+  tiles: { writable: number; readOnly: number };
+  focusFitted: boolean;
+  state: "in-sync" | "drift" | "ambiguous" | "unknown";
 }
 
 export interface OpenAllRequest {
@@ -258,7 +289,7 @@ export interface TerminalServiceDeps {
   /** Directory storing `<sha256(endpoint)>.json` rig-viewer ownership ledgers. Omit for isolated memory in tests. */
   rigViewersDir?: string;
   /** Injectable tmux command runner on the daemon's tmux server (used for close --all and tests). */
-  tmuxExec?(args: string[]): Promise<string>;
+  tmuxExec?(args: string[], options?: { signal?: AbortSignal }): Promise<string>;
   /** Injectable daemon tmux server args (default: `daemonTmuxServerArgs()`). */
   tmuxServerArgs?(): readonly string[];
 }
@@ -291,6 +322,10 @@ function savedMemberToInput(m: SavedViewMember): ViewMemberInput {
 }
 
 const BULK_UNSUPPORTED_PROVIDERS = new Set(["herdr-app", "cmux", "rex"]);
+
+/** An internal constant, deliberately not a configuration: the pin read is optional,
+ *  so its budget is a fixed fraction of the status call's, never a knob. */
+const PIN_READ_DEADLINE_MS = 1500;
 
 function normalizeTerminalSession(raw: unknown): { ok: true; session: string } | { ok: false; code: "invalid_terminal_session"; error: string } {
   const session = typeof raw === "string" ? raw.trim() : "";
@@ -384,12 +419,12 @@ async function readTmuxInventory(runTmux: (args: string[]) => Promise<string>): 
   return byId;
 }
 
-/** The default kernel view's space name in a terminal multiplexer such as Herdr. */
-export const KERNEL_SPACE_LABEL = "openrig kernel";
+import { KERNEL_SPACE_LABEL, KERNEL_ROLE_LABELS } from "./tile-layout.js";
+export { KERNEL_SPACE_LABEL } from "./tile-layout.js";
 
 type ResolvedView = { id: string; rigName?: string; rigViewer?: boolean; members: ViewMemberInput[]; kernelLayout?: string; columns?: number; panesPerPage?: number; task?: TaskMembership } | { code: string; error: string };
 type ComposedTerminalView = ComposedView & { kernelLayout?: string };
-type TileProvider = Pick<TerminalProvider, "panesPerPage" | "pinsWritableSeats">;
+type TileProvider = Pick<TerminalProvider, "panesPerPage" | "pinsWritableSeats" | "packsPods">;
 
 export class TerminalService {
   private localTmux?: Promise<string | undefined>;
@@ -528,6 +563,25 @@ export class TerminalService {
     const composed = await this.resolveComposedWithMeta(req.view, provider, req.viewportColumns);
     if ("code" in composed) return errorResult(providerName, composed.code, composed.error);
     const { composed: composedView, rigViewer } = composed;
+    if (req.alone && req.focusSeat && composedView.id.startsWith("rig:") && provider instanceof HerdrAdapter) {
+      // A preview's plan is the rig's: checked here as on every open, before anything is focused or opened.
+      if (req.expectedPlan !== undefined && req.expectedPlan !== this.planId(providerName, composedView, session)) {
+        return errorResult(providerName, "preview_changed", "View membership, layout or provider session changed. Refresh the preview before Open; nothing was launched.");
+      }
+      const seat = req.focusSeat;
+      if ((await provider.focusSeatAnywhere(composedView, seat)).focused) {
+        return { provider: providerName, ok: true, opened: [seat], absent: [], degraded: [], pages: 0, focusedSeat: seat, notes: [`${seat} was already open in Herdr, so its pane is focused.`] };
+      }
+      const rigId = composedView.id.slice("rig:".length);
+      const logicalId = ((await this.deps.listRigSeats(rigId)) ?? []).find((row) => row.canonicalSessionName === seat)?.logicalId;
+      if (!logicalId) return errorResult(providerName, "seat_not_found", `${seat} isn't an agent in this rig, so nothing was opened.`);
+      // By the rig's id, the one rig asked for (names can repeat); its space still reads with the rig's name (planTileLabels).
+      const opened = await this.openView({ ...req, alone: false, expectedPlan: undefined, view: `seat:${rigId}/${logicalId}` });
+      // Opened just now, so not "already open": landing on its pane after a new open isn't the focus a caller reads as found.
+      // A reused space was already showing it, so a focus there stands.
+      if (opened.ok && !opened.reusedWorkspace) delete opened.focusedSeat;
+      return opened;
+    }
     await this.viewerMappings(provider, composedView);
     const planId = this.planId(providerName, composedView, session);
     if (req.expectedPlan !== undefined && req.expectedPlan !== planId) {
@@ -542,7 +596,7 @@ export class TerminalService {
         absent: composedView.absent, degraded: composedView.degraded, notes,
       };
     }
-    const tracked = await this.openTrackedHerdr(provider, composedView, planId, req.reuseLive, rigViewer, true);
+    const tracked = await this.openTrackedHerdr(provider, composedView, planId, req.reuseLive, rigViewer, true, req.focusSeat);
     const result = tracked.result;
     notes.push(...tracked.extraNotes);
     // herdr-app opens in the client the request came from: its failure says why, never "attach by hand elsewhere".
@@ -565,9 +619,10 @@ export class TerminalService {
     reuseLive?: boolean,
     collectCreated = false,
     noteIncomplete = false,
+    focusSeat?: string,
   ): Promise<{ result: OpenViewResult; workspaceId?: string; extraNotes: string[] }> {
     const extraNotes: string[] = [];
-    const openOpts = reuseLive ? { reuseLive: true } : undefined;
+    const openOpts = reuseLive || focusSeat ? { ...(reuseLive ? { reuseLive: true } : {}), ...(focusSeat ? { focusSeat } : {}) } : undefined;
     if (collectCreated && provider instanceof HerdrAdapter) {
       const tracked = await provider.openViewTracked({ ...composed, planId }, openOpts, true);
       if (tracked.created && "workspaceId" in tracked.created && !tracked.result.reusedWorkspace) {
@@ -615,6 +670,7 @@ export class TerminalService {
       localTmuxServer: this.getTmuxServerArgs(),
       localTmuxServerMode: daemonTmuxServerInfo()?.mode,
       ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}),
+      ...(provider?.packsPods ? { podTabs: true } : {}),
       ...(viewportColumns !== undefined ? { viewportColumns } : {}),
     });
     composed.rigName = identity.name;
@@ -633,7 +689,7 @@ export class TerminalService {
     const resolved = await this.resolveView(view);
     if ("code" in resolved) return resolved;
     const rigViewer = resolved.rigViewer === true;
-    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}) });
+    const composed = composeView(resolved.id, await this.refineLiveness(resolved.members), { resolveHost: (id) => this.deps.resolveHost(id), panesPerPage: resolved.panesPerPage ?? provider?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(provider?.pinsWritableSeats ? { pinWritableSeats: true } : {}), ...(provider?.packsPods && resolved.panesPerPage === undefined ? { podTabs: true } : {}) });
     if (resolved.rigName !== undefined) composed.rigName = resolved.rigName;
     const saved = view.startsWith("saved:") ? this.deps.viewsStore.get(view.slice(6))
       : !/^(qitem|mission|slice|pod|seat|rig):/.test(view) ? this.deps.viewsStore.get(view) : null;
@@ -699,10 +755,10 @@ export class TerminalService {
     return this.deps.tmuxServerArgs ? this.deps.tmuxServerArgs() : daemonTmuxServerArgs();
   }
 
-  private async runDaemonTmux(args: string[], serverArgs: readonly string[] = this.getTmuxServerArgs()): Promise<string> {
-    if (this.deps.tmuxExec) return this.deps.tmuxExec(args);
+  private async runDaemonTmux(args: string[], serverArgs: readonly string[] = this.getTmuxServerArgs(), options?: { signal?: AbortSignal }): Promise<string> {
+    if (this.deps.tmuxExec) return options ? this.deps.tmuxExec(args, options) : this.deps.tmuxExec(args);
     const bin = (await this.resolveLocalTmux()) ?? "tmux";
-    return execArgvCommand([bin, ...serverArgs, ...args]);
+    return execArgvCommand([bin, ...serverArgs, ...args], options);
   }
 
   private async rigIdentities(): Promise<Array<{ id: string; name: string }>> {
@@ -1121,13 +1177,112 @@ export class TerminalService {
       const inventory = await this.deps.listRigSeatsBatch?.(result.rigIdentities.map(rig => rig.id));
       for (const entry of entries) {
         const rows = entry.kind === "derived" ? inventory?.get(entry.view.slice(4)) : undefined;
-        const plan = rows ? composeView(entry.view, await this.refineLiveness(deriveViewMembers(rows, { readOnly: false })), { resolveHost: id => this.deps.resolveHost(id), panesPerPage: this.deps.resolveProvider(DEFAULT_PROVIDER)?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode })
+        const plan = rows ? composeView(entry.view, await this.refineLiveness(deriveViewMembers(rows, { readOnly: false })), { resolveHost: id => this.deps.resolveHost(id), panesPerPage: this.deps.resolveProvider(DEFAULT_PROVIDER)?.panesPerPage, localTmux: await this.resolveLocalTmux(), localTmuxServer: this.getTmuxServerArgs(), localTmuxServerMode: daemonTmuxServerInfo()?.mode, ...(this.deps.resolveProvider(DEFAULT_PROVIDER)?.packsPods ? { podTabs: true } : {}) })
           : await this.resolveComposed(entry.view, this.deps.resolveProvider(DEFAULT_PROVIDER) ?? undefined);
         if ("code" in plan) continue;
         result.catalog.push({ ...entry, members: [...plan.opened, ...plan.absent, ...plan.degraded].map((m) => m.seat), ready: plan.opened.length, absent: plan.absent.length, degraded: plan.degraded.length, pages: plan.pages.length });
       }
     }
     return result;
+  }
+
+  /** Every OpenRig-managed seat window with an OpenRig pin on the daemon's tmux server, with
+   *  its drift state — strictly read-only: one `list-clients` and one `list-windows -a` per
+   *  status call, so every seat's tiles come from the same client sample, and a server that
+   *  vanishes between the two reads omits the report rather than reading as a detached seat.
+   *  Any failure omits the report: nothing in it may fail or delay the shared status response.
+   *  Hand-fixed windows are counted, never reported as drift.
+   *
+   *  The whole read runs under its own deadline (PIN_READ_DEADLINE_MS), well inside the
+   *  status call's 5s CLI budget — a stalled tmux listing must never cost the caller the
+   *  provider liveness it asked for. On the deadline the in-flight read-only tmux calls are
+   *  aborted (the signal reaches the exec child) and this returns the timeout reason for the
+   *  status response to name, instead of the pins. */
+  private async readSeatPins(): Promise<{ pins: SeatPinStatus[]; handFixed: number } | "pin_read_timeout" | "pin_inventory_unavailable" | null> {
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"pin_read_timeout">((resolve) => {
+      timer = setTimeout(() => { abort.abort(); resolve("pin_read_timeout"); }, PIN_READ_DEADLINE_MS);
+    });
+    try {
+      return await Promise.race([this.readSeatPinsWithin(abort.signal), timedOut]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async readSeatPinsWithin(signal: AbortSignal): Promise<{ pins: SeatPinStatus[]; handFixed: number } | "pin_inventory_unavailable" | null> {
+    try {
+      // Without the batch seat reader there is no managed-session set: an empty report would
+      // read as "no pins anywhere", so the caller says the inventory is unavailable instead.
+      if (!this.deps.listRigSeatsBatch) return "pin_inventory_unavailable";
+      let identities: Awaited<ReturnType<TerminalService["rigIdentities"]>> | undefined;
+      let inventory: Awaited<ReturnType<NonNullable<TerminalServiceDeps["listRigSeatsBatch"]>>> | undefined;
+      try {
+        identities = await this.rigIdentities();
+        inventory = await this.deps.listRigSeatsBatch(identities.map((rig) => rig.id));
+      } catch {
+        return "pin_inventory_unavailable";
+      }
+      if (inventory === undefined) return "pin_inventory_unavailable";
+      // Only a tmux attachment's row names a managed tmux session; an external_cli seat's
+      // canonicalSessionName is not one, and admitting it would let an unrelated namesake
+      // window into the report (the same filter deriveViewMembers applies).
+      const managed = new Set([...(inventory?.values() ?? [])]
+        .flatMap((rows) => rows.filter((row) => row.attachmentType === "tmux").map((row) => row.tmuxSession))
+        .filter((session): session is string => typeof session === "string" && session !== ""));
+      // The adapter is the specified path for the client snapshot; its argvExec routes through
+      // runDaemonTmux, so an injected tmuxExec serves tests exactly as production's exec. The
+      // deadline's abort signal is bound into this read's exec calls, so the in-flight child
+      // is ended at the deadline, never left running past the request.
+      const adapter = new TmuxAdapter(execCommand, undefined, (argv) => this.runDaemonTmux(argv.slice(1), undefined, { signal }));
+      const clients = await adapter.listClientSizes();
+      const windows = (await this.runDaemonTmux(["list-windows", "-a", "-F", WINDOW_PIN_FORMAT], undefined, { signal }))
+        .split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "")
+        .map((line) => parseWindowPinLine(line)).filter((read): read is NonNullable<typeof read> => read !== null)
+        .filter((read) => managed.has(read.session));
+      const clientsBySession = new Map<string, TmuxClientSize[]>();
+      for (const client of clients) {
+        const list = clientsBySession.get(`${client.serverPid}:${client.sessionId}`) ?? [];
+        list.push(client);
+        clientsBySession.set(`${client.serverPid}:${client.sessionId}`, list);
+      }
+      let handFixed = 0;
+      const pins: SeatPinStatus[] = [];
+      for (const read of windows) {
+        if (read.handFixed) { handFixed += 1; continue; }
+        if (!read.pin) continue;
+        // Matching by full instance identity: a session recreated under the same name between
+        // the client snapshot and this read has a new id, and a restarted server reuses $N ids —
+        // either way the client snapshot finds no window of its instance and reads unknown,
+        // never drift or in-sync across two different instances.
+        const tiles = seatTiles(clientsBySession.get(`${read.serverPid}:${read.sessionId}`) ?? [], read.statusLines);
+        const comparable = tiles.filter((tile) => tile.comparable && tile.size !== null);
+        const sizes = comparable.map((tile) => tile.size!);
+        const state = pinDriftState(read.pin, sizes);
+        const one = new Set(sizes.map(({ width, height }) => `${width}x${height}`));
+        const tile = one.size === 1 ? sizes[0]! : null;
+        pins.push({
+          session: read.session,
+          window: read.window,
+          pin: read.pin,
+          tile,
+          tiles: {
+            writable: tiles.filter((entry) => !entry.readOnly).length,
+            readOnly: tiles.filter((entry) => entry.readOnly).length,
+          },
+          // The focus marker outlives the client it fitted (a hung-up tile leaves it set), so the
+          // fit only counts while that client is still in the same sample that supplies the tiles.
+          focusFitted: read.focusedClient !== null && tiles.some((entry) => entry.name === read.focusedClient),
+          state,
+        });
+      }
+      return { pins, handFixed };
+    } catch {
+      return null;
+    }
   }
 
   /** Provider availability + liveness (doctor). Unknown named provider → empty report for it. */
@@ -1146,7 +1301,12 @@ export class TerminalService {
         status: await selected.provider.status(), liveness: await selected.provider.liveness() }] };
     }
     const names: string[] = providerName ? [providerName] : ["herdr", "cmux", "rex"];
-    // Checked side by side, so a slow provider never delays the others.
+    // Checked side by side, so a slow provider never delays the others. The pin read starts
+    // alongside them for the same reason: its deadline must not stack on top of provider time
+    // (a 1500ms pin read after a 4s provider phase would outrun the caller's 5s CLI budget).
+    const seatPinsPromise = providerName === undefined ? this.readSeatPins() : null;
+    // (A provider-filtered call narrows the provider reports, so it narrows the pin report
+    // too; pins carry no provider to filter by, so a filtered call omits them.)
     const providers = await Promise.all(names.map(async (name): Promise<ProviderStatusReport> => {
       const p = this.deps.resolveProvider(name);
       if (!p) {
@@ -1158,7 +1318,10 @@ export class TerminalService {
       }
       return { name, status: await p.status(), liveness: await p.liveness() };
     }));
-    return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}) };
+    const seatPins = await seatPinsPromise;
+    return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}),
+      ...(seatPins === "pin_read_timeout" || seatPins === "pin_inventory_unavailable" ? { pinsOmitted: seatPins }
+        : seatPins ? { pins: seatPins.pins, handFixed: seatPins.handFixed } : {}) };
   }
 
   /** Resolve a view argument into composer-ready members (precedence in the file header). */
@@ -1208,11 +1371,13 @@ export class TerminalService {
       }
       const rigArg = rest.slice(0, slash);
       const logicalId = rest.slice(slash + 1);
-      const rows = ((await this.deps.listRigSeats(rigArg)) ?? []).filter((row) => row.logicalId === logicalId);
+      // The rig by its id first (names can repeat), then a name; its name labels the agent's own space.
+      const identity = await this.resolveRigIdentity(rigArg);
+      const rows = ((await this.deps.listRigSeats(identity?.id ?? rigArg)) ?? []).filter((row) => row.logicalId === logicalId);
       if (rows.length === 0) {
         return { code: "view_not_found", error: `unknown seat '${logicalId}' in rig '${rigArg}'` };
       }
-      return { id: view, members: deriveViewMembers(rows, { readOnly: false }) };
+      return { id: view, ...(identity ? { rigName: identity.name } : {}), members: deriveViewMembers(rows, { readOnly: false }) };
     }
 
     // 3. a rig — either the bare name (the common case: `rig terminal open acme`)
@@ -1256,7 +1421,7 @@ export class TerminalService {
     const kernelLayout = runtimesKnown ? (singleRuntime ? "single-runtime" : "dual-runtime") : "runtime layout unverified; TUI, advisor and operator";
     // One full-width conversation per page; the operator is the first populated page when ready.
     // Panes and tabs are named for what the person sees there, not by logical id.
-    const roles: Array<[string, string]> = [["operator.agent", "operator"], ["operator.human", "dashboard"], ["advisor.lead", "advisor"]];
+    const roles = Object.entries(KERNEL_ROLE_LABELS);
     const members = roles.map(([logicalId, label]) => {
       const row = rows.find(row => row.logicalId === logicalId);
       const bound = row && deriveViewMembers([row])[0];

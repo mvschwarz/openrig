@@ -57,6 +57,9 @@ import {
 } from "./workflow-keepalive-arming.js";
 import { requiredLifecycleSteps } from "./lifecycle-obligations.js";
 import { shellQuote } from "../adapters/shell-quote.js";
+import * as path from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { readProofSubject, resolveProofScope, type ProofSubjectRead } from "./proof/judgments.js";
 
 const WORKFLOW_CONTEXT_SHORTCUT =
   "Context: this workflow packet is a shortcut, not the whole story; inspect additional project, mission, and receipt evidence before choosing an authored exit.";
@@ -192,6 +195,8 @@ export interface ProjectStepInput {
 }
 
 export interface ProjectStepResult {
+  /** Current advisory coverage of the closing step's opted-in subject; never persisted as a decision. */
+  proofSubject?: ProofSubjectRead;
   instance: WorkflowInstance;
   closurePriorPacketId: string;
   closureReason: WorkflowExitKind;
@@ -222,6 +227,9 @@ export interface ProjectStepResult {
  *  next hop were recorded on the workflow, and the queue row wasn't written. project() never stores a caller's value
  *  for this key, so only the projector writes it. */
 const QUEUE_ROW_ALREADY_CLOSED = "queue_row_already_closed";
+/** The projector's own trail record of a dependency-graph completion's result note (null without one), kept so a join
+ *  released later gets it. The projector writes it on every done or handoff, so a caller's evidence never supplies it. */
+const COMPLETION_RESULT_NOTE = "completion_result_note";
 type QueueRowAlreadyClosed = {
   state: string; exit: WorkflowExitKind; actor: string; result_note: string | null; blocked_on: string | null;
   next_owner: string | null; evidence: Record<string, unknown> | null; next_qitem_ids: string[]; next_step_ids: string[];
@@ -394,7 +402,7 @@ export class WorkflowProjector {
       }
     }
 
-    validateAcceptance(currentStep, input, instance);
+    const proofSubject = validateAcceptance(currentStep, input, instance, specRow.sourcePath);
 
     // A frontier packet an ordinary queue handoff already closed: the queue refuses closing it again, and its history
     // stays as recorded. The exit and next hop are still recorded on the workflow; only this row isn't written.
@@ -417,7 +425,7 @@ export class WorkflowProjector {
           { instanceId: instance.instanceId, currentPacketId: input.currentPacketId },
         );
       }
-      return this.projectDependencyGraph({
+      const result = await this.projectDependencyGraph({
         input,
         instance,
         spec,
@@ -427,6 +435,7 @@ export class WorkflowProjector {
         unansweredHumanGate,
         alreadyClosed,
       });
+      return { ...result, ...(proofSubject ? { proofSubject } : {}) };
     }
 
     // Determine next step (one-hop default; multi-hop is graduation).
@@ -480,6 +489,7 @@ export class WorkflowProjector {
           nextStepId: null,
           emittedEventTypes: [],
           absorbedReplay: true,
+          ...(proofSubject ? { proofSubject } : {}),
         };
       }
     }
@@ -1047,6 +1057,7 @@ export class WorkflowProjector {
       nextOwnerSession,
       nextStepId,
       emittedEventTypes: persistedEvents.map((e) => e.type),
+      ...(proofSubject ? { proofSubject } : {}),
       ...withAdvisories([
         unansweredHumanGate,
         alreadyClosed ? alreadyClosedNotice(input.currentPacketId, alreadyClosed, input.exit) : undefined,
@@ -1065,6 +1076,9 @@ export class WorkflowProjector {
     const recorded = readAlreadyClosedRecord(entry?.closureEvidence);
     if (!entry || !recorded || !sameIntent(recorded, input)) return null;
     const nextQitemId = recorded.next_qitem_ids[0] ?? null;
+    const specRow = this.specCache.getForInstance(instance);
+    const step = specRow?.spec.steps.find(candidate => candidate.id === entry.stepId);
+    const proofSubject = step && specRow ? readWorkflowProofSubject(step, instance, specRow.sourcePath) : undefined;
     return {
       instance,
       closurePriorPacketId: input.currentPacketId,
@@ -1078,6 +1092,7 @@ export class WorkflowProjector {
       nextStepIds: recorded.next_step_ids,
       emittedEventTypes: [],
       absorbedReplay: true,
+      ...(proofSubject ? { proofSubject } : {}),
       advisories: [alreadyClosedNotice(input.currentPacketId, recorded.state, input.exit)],
     };
   }
@@ -1346,29 +1361,64 @@ export class WorkflowProjector {
 
     const mappedTarget = currentStep.next_hop?.on?.[input.exit];
     const completesPrerequisite = input.exit === "done" || input.exit === "handoff";
-    const completed = completedStepIds(spec, this.trailLog.listForInstanceInAppendOrder(instance.instanceId),
-      completesPrerequisite ? currentStep.id : undefined);
+    const trail = this.trailLog.listForInstanceInAppendOrder(instance.instanceId);
+    const completed = completedStepIds(spec, trail, completesPrerequisite ? currentStep.id : undefined);
 
     const liveBindings = this.instanceStore.listFrontierBindings(instance.instanceId);
-    const liveStepIds = new Set(liveBindings.map((binding) => binding.stepId));
     const unresolved = this.instanceStore.listFailureOccurrences(instance.instanceId, "unresolved");
     const unresolvedStepIds = new Set(unresolved.map((occurrence) => occurrence.stepId));
     let nextSteps: WorkflowStepSpec[] = [];
+    // Stale prerequisites started again for a successor; they go to their own owners, not the caller's override.
+    const rerunStepIds = new Set<string>();
     if (mappedTarget) {
       const target = spec.steps.find((step) => step.id === mappedTarget);
       if (!target) {
         throw new WorkflowProjectorError("branch_target_missing", `step "${currentStep.id}" maps ${input.exit} to missing step "${mappedTarget}"`, { instanceId: instance.instanceId, stepId: currentStep.id, mappedTarget });
       }
-      nextSteps = [target];
+      // A done or handoff route into a step that another packet holds already adds no second packet: that one runs it.
+      const targetLive = completesPrerequisite && liveBindings
+        .some((binding) => binding.stepId === target.id && binding.packetId !== input.currentPacketId);
+      nextSteps = targetLive ? [] : [target];
     } else if (completesPrerequisite) {
-      nextSteps = spec.steps.filter((candidate) => {
-        const dependencies = candidate.depends_on;
-        if (!dependencies || dependencies.length === 0) return false;
-        if (!dependencies.includes(currentStep.id)) return false;
-        if (!dependencies.every((dependency) => completed.has(dependency))) return false;
-        if (completed.has(candidate.id) || liveStepIds.has(candidate.id) || unresolvedStepIds.has(candidate.id)) return false;
-        return true;
-      });
+      // The packet being closed doesn't hold its step: a closing step whose completion doesn't count is walked through.
+      const heldStepIds = new Set(liveBindings
+        .filter((binding) => binding.packetId !== input.currentPacketId).map((binding) => binding.stepId));
+      const open = (step: WorkflowStepSpec) =>
+        !completed.has(step.id) && !heldStepIds.has(step.id) && !unresolvedStepIds.has(step.id);
+      const successors = spec.steps.filter((candidate) => (candidate.depends_on ?? []).includes(currentStep.id) && open(candidate));
+      const ready = (step: WorkflowStepSpec) => (step.depends_on ?? []).every((dependency) => completed.has(dependency));
+      // A successor held up by a prerequisite that completed before an earlier step ran again gets that work run again,
+      // from the earliest stale step whose own prerequisites count, unless it is live already. Nothing else would start
+      // it, and the run would end with the successor never run.
+      const ranBefore = new Set([currentStep.id, ...trail
+        .filter((entry) => entry.closureReason === "done" || entry.closureReason === "handoff").map((entry) => entry.stepId)]);
+      const rerun = new Set<string>();
+      // The walk from a successor keeps to steps that ran before. The walk at completion also enters a prerequisite that
+      // never ran, but only below a stale step that needs it.
+      const findStale = (stepId: string, visited: Set<string>, enterNeverRun: boolean): void => {
+        const step = spec.steps.find((candidate) => candidate.id === stepId);
+        if (visited.has(stepId) || !step || !(enterNeverRun || ranBefore.has(stepId)) || !open(step)) return;
+        visited.add(stepId);
+        const pending = (step.depends_on ?? []).filter((dependency) => !completed.has(dependency));
+        if (pending.length === 0) rerun.add(stepId);
+        else pending.forEach((dependency) => findStale(dependency, visited, enterNeverRun));
+      };
+      const visitedFromSuccessors = new Set<string>();
+      successors.filter((candidate) => !ready(candidate))
+        .forEach((candidate) => (candidate.depends_on ?? [])
+          .forEach((dependency) => findStale(dependency, visitedFromSuccessors, false)));
+      const direct = successors.filter(ready);
+      nextSteps = spec.steps.filter((step) => direct.includes(step) || rerun.has(step.id));
+      // The run would complete here: no step is queued, no other packet is live and no failure is unresolved. A step that
+      // ran before and no longer counts runs again, and so does a prerequisite of it that never ran.
+      if (nextSteps.length === 0 && unresolved.length === 0
+        && instance.currentFrontier.every((packetId) => packetId === input.currentPacketId)) {
+        const visitedAtCompletion = new Set<string>();
+        spec.steps.filter((step) => ranBefore.has(step.id))
+          .forEach((step) => findStale(step.id, visitedAtCompletion, true));
+        nextSteps = spec.steps.filter((step) => rerun.has(step.id));
+      }
+      nextSteps.filter((step) => !direct.includes(step)).forEach((step) => rerunStepIds.add(step.id));
     }
 
     // A dependency graph advances each branch from its own durable binding,
@@ -1398,6 +1448,7 @@ export class WorkflowProjector {
       : input.closureEvidence;
     if (maxHopsTripped) nextSteps = [];
     const isFailureOccurrence = effectiveExit === "failed" && (!mappedTarget || maxHopsTripped);
+    const completedNow = effectiveExit === "done" || effectiveExit === "handoff";
 
     const evaluatedAt = this.now().toISOString();
     const emitted: PersistedEvent[] = [];
@@ -1405,7 +1456,14 @@ export class WorkflowProjector {
     const createdPackets: ProjectedSuccessor[] = [];
     this.eventBus.withNotifyEnvelope((register) => {
       const addEvent = (event: PersistedEvent): void => { emitted.push(event); register(event); };
-      const ownerPlans = this.planSuccessors(instance, spec, nextSteps, input.nextOwnerSession);
+      // The caller's owner applies only to this step's own successors; a re-run keeps its step's configured owner.
+      const plans = [
+        ...this.planSuccessors(instance, spec, nextSteps.filter((step) => !rerunStepIds.has(step.id)), input.nextOwnerSession),
+        ...this.planSuccessors(instance, spec, nextSteps.filter((step) => rerunStepIds.has(step.id))),
+      ];
+      const ownerPlans = nextSteps.map((step) => plans.find((plan) => plan.step === step)!);
+      // A waiting exit parks the packet in place only when it routes nowhere; a mapped waiting moves on to its target.
+      const parkedInPlace = effectiveExit === "waiting" && ownerPlans.length === 0;
 
       if (!alreadyClosed) {
         const closureOwner = ownerPlans.length === 1 ? ownerPlans[0]!.owner : null;
@@ -1452,7 +1510,7 @@ export class WorkflowProjector {
         addEvent(updated.persistedEvent);
       }
 
-      if (effectiveExit !== "waiting") {
+      if (!parkedInPlace) {
         this.instanceStore.removeFrontierBinding(instance.instanceId, input.currentPacketId);
         if (this.watchdogJobsRepo) {
           disarmWorkflowKeepalive(
@@ -1464,6 +1522,18 @@ export class WorkflowProjector {
         }
       }
 
+      // For a join, each prerequisite and the packet and note of its latest completion, this closure's included. Both
+      // walks wait for every input to be current before they select a join. An explicit route can start a step earlier,
+      // so its prerequisites' latest completions may be stale: it gets no list.
+      const prerequisiteResults = (step: WorkflowStepSpec) => mappedTarget
+        || (step.depends_on ?? []).length < 2 ? undefined
+        : step.depends_on!.filter((stepId) => completed.has(stepId)).map((stepId) => {
+          if (stepId === currentStep.id) return { stepId, packetId: input.currentPacketId, note: effectiveResultNote };
+          const latest = trail.filter((entry) => entry.stepId === stepId
+            && (entry.closureReason === "done" || entry.closureReason === "handoff")).at(-1);
+          const note = latest?.closureEvidence?.[COMPLETION_RESULT_NOTE];
+          return { stepId, packetId: latest?.priorQitemId ?? null, note: typeof note === "string" ? note : undefined };
+        });
       createdPackets.push(...this.createSuccessors({
         instance, spec, plans: ownerPlans, actorSession: input.actorSession,
         identityProvenance: input.identityProvenance ?? null, writerRuntime: input.writerRuntime, chainOfRecord: [input.currentPacketId], addEvent,
@@ -1475,6 +1545,7 @@ export class WorkflowProjector {
           nextStep: plan.step,
           actorSession: input.actorSession,
           resultNote: effectiveResultNote,
+          prerequisiteResults: completedNow ? prerequisiteResults(plan.step) : undefined,
           gate: plan.gate,
           packetId: plan.packetId,
           ownerSession: plan.owner,
@@ -1502,7 +1573,7 @@ export class WorkflowProjector {
       }
 
       const remainingFrontier = instance.currentFrontier.filter((packetId) => packetId !== input.currentPacketId);
-      const nextFrontier = effectiveExit === "waiting"
+      const nextFrontier = parkedInPlace
         ? [...remainingFrontier, input.currentPacketId]
         : [...remainingFrontier, ...createdPackets.map((packet) => packet.qitemId)];
       const unresolvedCount = this.instanceStore.listFailureOccurrences(instance.instanceId, "unresolved").length;
@@ -1534,6 +1605,9 @@ export class WorkflowProjector {
         closureEvidence: {
           ...(effectiveClosureEvidence ?? {}),
           next_qitem_ids: createdPackets.map((packet) => packet.qitemId),
+          // A completion keeps its own result note, apart from the caller's evidence, so a join that a later
+          // prerequisite releases still gets it. Written on every completion, so evidence can't supply it.
+          ...(completedNow ? { [COMPLETION_RESULT_NOTE]: effectiveResultNote ?? null } : {}),
           ...(alreadyClosed ? { [QUEUE_ROW_ALREADY_CLOSED]: alreadyClosedRecord(input, alreadyClosed,
             createdPackets.map((packet) => packet.qitemId), createdPackets.map((packet) => packet.step.id),
             createdPackets.map((packet) => packet.owner)) } : {}),
@@ -2112,23 +2186,61 @@ export function workflowHumanGateGuidance(person: string): string[] {
   ];
 }
 
-/** The steps whose latest done or handoff completion is newer than each of their prerequisites' latest completion,
- *  under `spec`'s dependencies. Ranked by trail append order, not closed_at, so a clock step-back can't reorder
- *  completions; a completion older than a prerequisite's latest one no longer counts, so a step re-run through a routed
- *  exit sends the steps that depend on it round again. `justCompleted` counts as the latest completion of all. */
+/** The steps whose latest done or handoff completion still counts under `spec`'s dependencies. Ranked by trail append
+ *  order, not closed_at, so a clock step-back can't reorder completions. A completion counts while each prerequisite's
+ *  latest completion is older and still counts itself, so a step re-run through a routed exit sends every step after it
+ *  round again, not only the next one; a prerequisite that never completed doesn't hold a step up. A completion whose
+ *  exit the step routes straight to a later step (`next_hop.on`) skipped the steps on the dependency path between them,
+ *  so it doesn't make their earlier completions stale; every other step after it still has to run after it. A route to a
+ *  step that is newer than the step's latest completion sent it round again, so that completion doesn't count.
+ *  `justCompleted` counts as the latest completion of all. */
 export function completedStepIds(spec: WorkflowSpec, trail: ReadonlyArray<{ stepId: string; closureReason: string }>,
   justCompleted?: string): Set<string> {
-  const latestCompletion = new Map<string, number>();
+  const stepById = new Map(spec.steps.map((step) => [step.id, step]));
+  const completions = new Map<string, Array<{ rank: number; routedTo: string | undefined }>>();
+  const latestRouteTo = new Map<string, number>();
+  const add = (stepId: string, rank: number, routedTo: string | undefined) => {
+    const list = completions.get(stepId);
+    if (list) list.push({ rank, routedTo });
+    else completions.set(stepId, [{ rank, routedTo }]);
+    if (routedTo !== undefined) latestRouteTo.set(routedTo, rank);
+  };
+  // Whether `stepId` depends on `ancestor`, directly or through other steps.
+  const dependsOn = (stepId: string, ancestor: string, seen = new Set<string>()): boolean => {
+    if (seen.has(stepId)) return false;
+    seen.add(stepId);
+    return (stepById.get(stepId)?.depends_on ?? [])
+      .some((dependency) => dependency === ancestor || dependsOn(dependency, ancestor, seen));
+  };
   trail.forEach((entry, index) => {
-    if (entry.closureReason === "done" || entry.closureReason === "handoff") latestCompletion.set(entry.stepId, index + 1);
+    if (entry.closureReason === "done" || entry.closureReason === "handoff") {
+      add(entry.stepId, index + 1, stepById.get(entry.stepId)?.next_hop?.on?.[entry.closureReason]);
+    }
   });
-  if (justCompleted !== undefined) latestCompletion.set(justCompleted, trail.length + 1);
-  return new Set(
-    [...latestCompletion]
-      .filter(([stepId, rank]) => (spec.steps.find((step) => step.id === stepId)?.depends_on ?? [])
-        .every((dependency) => (latestCompletion.get(dependency) ?? 0) < rank))
-      .map(([stepId]) => stepId),
-  );
+  if (justCompleted !== undefined) add(justCompleted, trail.length + 1, undefined);
+  const counts = new Map<string, boolean>();
+  const visiting = new Set<string>();
+  const stillCounts = (stepId: string): boolean => {
+    const known = counts.get(stepId);
+    if (known !== undefined) return known;
+    if (visiting.has(stepId)) return false;
+    visiting.add(stepId);
+    const rank = completions.get(stepId)!.at(-1)!.rank;
+    const result = (latestRouteTo.get(stepId) ?? 0) < rank
+      && (stepById.get(stepId)?.depends_on ?? []).every((dependency) => {
+        const dependencyCompletions = completions.get(dependency);
+        if (dependencyCompletions === undefined) return true;
+        // The prerequisite's latest completion that didn't route past this step, to a step that depends on it.
+        const dependencyRank = dependencyCompletions
+          .filter((completion) => completion.routedTo === undefined || !dependsOn(completion.routedTo, stepId))
+          .at(-1)?.rank ?? 0;
+        return dependencyRank < rank && stillCounts(dependency);
+      });
+    visiting.delete(stepId);
+    counts.set(stepId, result);
+    return result;
+  };
+  return new Set([...completions.keys()].filter(stillCounts));
 }
 
 function workflowHandoffBody(input: {
@@ -2141,6 +2253,8 @@ function workflowHandoffBody(input: {
   nextStep: WorkflowStepSpec;
   actorSession: string;
   resultNote: string | undefined;
+  /** For a join: each prerequisite's latest completed packet and its note. */
+  prerequisiteResults?: Array<{ stepId: string; packetId: string | null; note: string | undefined }>;
   gate?: GateCompileResult | null;
   packetId: string;
   ownerSession: string;
@@ -2170,6 +2284,10 @@ function workflowHandoffBody(input: {
   if (input.resultNote) {
     lines.push("", `Prior step note: ${input.resultNote}`);
   }
+  if (input.prerequisiteResults) {
+    lines.push("", "Prerequisite results:", ...input.prerequisiteResults.map((result) =>
+      `- ${result.stepId}: packet ${result.packetId ?? "not recorded"}${result.note ? `, note: ${result.note}` : ""}`));
+  }
   return withWorkflowContinuation({
     body: lines.join("\n"),
     contextRefs: input.spec.context_refs,
@@ -2186,8 +2304,10 @@ function validateAcceptance(
   step: WorkflowStepSpec,
   input: ProjectStepInput,
   instance: WorkflowInstance,
-): void {
-  if (!step.acceptance || input.exit === "waiting") return;
+  sourcePath: string,
+): ProofSubjectRead | undefined {
+  if (!step.acceptance) return;
+  if (input.exit === "waiting") return readWorkflowProofSubject(step, instance, sourcePath);
   const raw = input.closureEvidence?.acceptance;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new WorkflowProjectorError(
@@ -2214,4 +2334,43 @@ function validateAcceptance(
       { instanceId: instance.instanceId, stepId: step.id, mismatches },
     );
   }
+  return readWorkflowProofSubject(step, instance, sourcePath);
+}
+
+/** The instance's slice binding wins. Only unbound steps use the authored scope; failure is advisory unknown. */
+export function readWorkflowProofSubject(step: WorkflowStepSpec, instance: WorkflowInstance, sourcePath: string): ProofSubjectRead | undefined {
+  const subject = step.acceptance?.proof_subject;
+  if (!subject) return undefined;
+  let ref = typeof subject.ref === "string" ? subject.ref : "";
+  let scope: string | null = null;
+  const unknown = (reason: string): ProofSubjectRead => ({ ref, scope, state: "unknown", reason, judgment: null });
+  try {
+    if (!ref.trim()) return unknown("No resolvable subject file ref is recorded");
+    ref = path.resolve(path.dirname(sourcePath), ref);
+    const slices = instance.scope?.stepSlices;
+    if (slices && Object.hasOwn(slices, step.id)) {
+      const sources: unknown = instance.lifecycleBinding?.sources;
+      const members = Array.isArray(sources) ? sources.filter((s: unknown): s is { kind: "slice"; path: string } =>
+        s !== null && typeof s === "object" && "kind" in s && s.kind === "slice" && "path" in s && typeof s.path === "string" && path.isAbsolute(s.path)) : [];
+      const manifests = [...new Set(members.map(s => path.dirname(s.path)).filter(dir => path.basename(dir) === slices[step.id]))]
+        .map(dir => path.join(dir, "slice.yaml"));
+      if (manifests.length !== 1) return unknown("The mapped slice has no unique recorded member path");
+      const manifest = manifests[0]!;
+      scope = path.dirname(manifest);
+      const mission = Array.isArray(sources) ? sources.find((s: unknown): s is { kind: "mission"; path: string } =>
+        s !== null && typeof s === "object" && "kind" in s && s.kind === "mission" && "path" in s && typeof s.path === "string" && path.isAbsolute(s.path)) : undefined;
+      if (!mission) return unknown("The mapped slice has no recorded mission source");
+      const missionDir = path.dirname(mission.path), relative = path.relative(missionDir, scope);
+      if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep))
+        return unknown("The mapped slice is outside its recorded mission");
+      // Reuse the proof resolver's real-path containment check before reading the bound slice's ledger.
+      if (resolveProofScope(missionDir, scope) !== scope)
+        return unknown("The mapped slice no longer has its recorded path");
+      const currentManifest = path.join(scope, "slice.yaml");
+      if (lstatSync(currentManifest).isSymbolicLink() || realpathSync(currentManifest) !== manifest)
+        return unknown("The mapped slice manifest no longer has its recorded path");
+    } else if (subject.scope) scope = path.resolve(path.dirname(sourcePath), subject.scope);
+    else return unknown("No slice binding or explicit proof subject scope is recorded");
+    return readProofSubject(scope, ref);
+  } catch { return unknown("Subject ref or selected slice judgments cannot be read"); }
 }

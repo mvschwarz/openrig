@@ -12,16 +12,19 @@ In your project folder, add OpenRig's `rigs` skill to the agent you use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.7/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.7/skills/rigs --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs --skill rigs --agent pi
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.7/skills/rigs --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.8.4` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.8.7` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
+
+skills.sh may show a rating or an install count while it installs. Neither is a trust check, good or bad: check that
+the source is `github.com/mvschwarz/openrig` at the release tag in the commands above.
 
 These use this release's tag, for a new install. If OpenRig is already installed, replace the tag after `tree/` with
 the one that matches `rig --version` (`v` and its version number), or upgrade first. If the command fails with `npx: command not found`, Node.js isn't
@@ -76,6 +79,17 @@ Then open a new terminal and run `nvm install 22`. If nvm's installer says you n
 `xcode-select --install`, then its install command again. That's nvm v0.40.8's install command; [nvm's
 page](https://github.com/nvm-sh/nvm#install--update-script) has the newest.
 
+On Linux, a distribution's Node.js can be too old (Ubuntu 24.04's is 18). Even with a supported version,
+`npm install -g` can fail with `EACCES` when npm's global folder isn't writable by your account. If the failed
+path is inside the global prefix shown by `npm prefix -g`, install Node.js for your own account with
+[nvm](https://github.com/nvm-sh/nvm) (`nvm install 22`, then `nvm alias default 22` if nvm already had another
+default), open a new terminal and run the installer again. For a cache path or another location, follow npm's error
+for that path instead.
+If you use only Claude Code, add `--providers claude`
+(`curl -fsSL https://openrig.dev/install.sh | sh -s -- --providers claude`). Without it, setup also installs Codex, and
+if Codex's sign-in is all that's left, `INSTALLED, SETUP NOT COMPLETE` still means OpenRig is installed: run
+`rig setup --providers claude`.
+
 ## What happens, step by step
 
 Each step shows the command, so you can run it yourself.
@@ -99,7 +113,7 @@ rig setup --providers claude
 
 Use `codex` or `both` in place of `claude` to match the coding agents you use. Add `--dry-run` first to see the plan without changing anything. Setup does four things:
 - it checks Node.js, tmux and your sign-in;
-- it installs a missing tmux (with Homebrew on macOS, if you have it) or the coding agent you chose;
+- it installs a missing tmux on macOS (with Homebrew, if you have it; on Linux, install tmux yourself) or the coding agent you chose;
 - it installs Herdr, a terminal workspace app the OpenRig view can use, unless you add `--no-herdr`;
 - it adds an OpenRig block to `~/.tmux.conf` (mouse support and longer scrollback).
 
@@ -209,8 +223,8 @@ curl -fsSL https://openrig.dev/install.sh | sh -s -- --dry-run
 curl -fsSL https://openrig.dev/install.sh | sh
 ```
 
-It checks Node.js and npm, installs the latest `@openrig/cli`, then runs `rig setup`. It doesn't know which coding agent
-you use, so it checks and may install both. For just one, use steps 1 and 2. If a sign-in is missing, setup reports
+It checks Node.js and npm, installs the latest `@openrig/cli`, then runs `rig setup`. On its own it checks and may
+install both coding agents. For just one, add `--providers claude` (or `codex`) after `sh -s --`. If a sign-in is missing, setup reports
 it as the step to finish: sign in, then continue at step 3.
 
 ## What these words mean

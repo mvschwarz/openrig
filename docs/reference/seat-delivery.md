@@ -22,6 +22,11 @@ level only changes how OpenRig's notices reach the seat, so managed compaction a
 seat still compacts when its context runs out. Each write they make is checked as at `draft-aware`, so it never types
 over a person's draft or an input it can't read (it waits for a later attempt), but an active seat isn't refused the
 way `draft-aware` refuses lifecycle work. Binding reconciliation stays refused, as at every level but `off`.
+`rig down` asks each seat's agent to exit before it closes the seat's terminal. Once the agent is seen to exit, or was
+already gone, the close goes ahead past the shell prompt the agent leaves, which doesn't read as an input box; text in
+the input box still stops it. When OpenRig couldn't ask the agent (its input box held text or couldn't be read), or
+didn't see it exit (it was still running, or its process couldn't be checked), the close is checked as before: it
+leaves copy mode to read the input box, and text there or an input box it can't read stops it.
 
 At `queue-only` a watchdog reminder never types. One about the seat's parked rows (a park timer, a wait, a
 `--wake-watchdog` attachment) is noted on each row of the seat whose current park that job wakes, with the reminder's
@@ -175,7 +180,7 @@ exceptions reads as Custom. The setter replaces the complete choice; omit
 exceptions to return to the preset's defaults. Outside a managed seat, use `--operator <address>` for
 audit attribution. This does not establish an authenticated identity.
 
-Enforcement covers managed compaction and saved model/effort changes only.
+Intervention enforcement covers managed compaction and saved model/effort changes.
 The latter take effect at the next managed continuation, not in the current
 process. Other interventions remain guidance-only. Managed compaction applies
 to Claude seats; it is not offered for Codex or Pi. A policy change during
@@ -186,6 +191,43 @@ Existing seats retain current behaviour on upgrade. To choose a default for
 newly added seats in a rig, add `--rig-default` to the setter above: existing
 seats keep their own copied choices. OpenRig's standing managed-compaction
 authority stays active unless its exception is deliberately changed.
+
+The same policy can independently limit a managed caller's **whole-team starts
+and stops** to its own team. This is opt-in and off by default:
+
+~~~sh
+rig seat set-terminal-policy builder@my-rig --preset full-control \
+  --own-team-only --reason "Keep team starts and stops within my-rig"
+rig seat status builder@my-rig
+~~~
+
+This checks the caller's stored team ID for `rig up` of an existing team,
+snapshot restore, Explorer up, `rig down` and fleet restore. Fresh teams from a
+spec, bundle, import or topology are outside that ID, even when they reuse its
+name. A fleet selection containing another team is refused before any team
+starts. Read-only plans remain available. Single-agent start, stop and restart
+in another team are not covered.
+
+A refusal names the caller's team and the requested team, with their IDs, and
+asks for a seat in the requested team or an authorised operator to do it instead.
+For a fresh team it says that a new generation is being created. A person can
+change the saved choice; repeating the setter without `--own-team-only` turns it
+off. The setter still replaces the complete policy, so include any peer preset,
+helpers and exceptions you want to keep. `--rig-default` copies this choice to
+newly added seats only. API callers use the boolean `ownTeamOnly` on the existing
+`POST /api/seat/set-terminal-policy/:seatRef` endpoint; omission means false.
+The CLI reports an unconfirmed outcome if an older daemon ignores the new field;
+other policy choices may already have been saved, so upgrade the daemon and read
+the seat account before relying on the restriction.
+
+This uses the existing cooperative transport caller, not a body `operator`
+claim or an authentication system. Missing or unresolved caller identities and
+older schemas retain current behaviour. If the caller's terminal policy cannot be read,
+the team action proceeds and the daemon logs a warning naming that policy and request.
+It does not restrict direct tmux,
+individual-seat lifecycle actions, runtime handovers, automatic daemon-start recovery or
+explicit kernel boot (`POST /api/kernel/boot`). It does not add cross-host caller
+authentication or a general role permission system.
 
 Caller attribution is cooperative. An unattributed caller retains current
 behaviour rather than being labelled the person or a peer. The existing
@@ -274,17 +316,38 @@ to finish. The API may return HTTP 202 with `pending: true`; wait for
 `pending: false` before relying on the requested mode. Status reports desired
 and effective modes and retains the text `Typing guard: on (hold)` for hold.
 
+A send kept as a queue row, not typed: exit 0. It returns `outcome: "queued"`
+and its `qitemId`. This includes `--verify`: nothing was typed, so there is
+nothing for it to check. An exit status never means the agent read the message. Read the printed
+result or JSON outcome to see what happened.
+
 A held send immediately returns `outcome: "retained"`, `sent: false`, its exact
 reason and the saved attempt's `outboxIds`. No automatic
 retry is scheduled, except for a message held only for a draft (see "Messages held
-for a draft" below). `rig send` to several seats and `rig broadcast` print a held
-recipient as `retained, not delivered; inspect with rig seat held-messages`, never
-as sent, and their summary adds the held count (`1/3 delivered, 1 held`). A held
-recipient alone doesn't make the command fail. The reasons are:
+for a draft" below) and a message kept for a seat's wake: kept while its seat wakes, or,
+once the seat is awake, kept behind messages kept earlier (`kept_in_order`). OpenRig tries
+to deliver those in order once the seat runs: check `rig seat held-messages <seat>` before resending. A held message isn't delivered, so `rig send` exits 1 for it,
+as `rig walk` stops on it (earlier versions exited 0). The exit status is all that
+changes: the saved message, its reason and outbox ids stay as they are, and it isn't
+retried, retired or marked failed because of it. `rig send` to several seats and
+`rig broadcast` print a held recipient as `retained, not delivered; inspect with rig
+seat held-messages`, never as sent, and their summary adds the held count
+(`1/3 delivered, 1 held`). One held recipient makes the command exit 1, without
+counting as delivered or failed, and the other recipients' sends stand. Exit 0
+alone still doesn't prove the agent took a message: it covers `Typed into <seat>,
+unconfirmed` too. A nonzero exit is not blanket permission to resend: a lost
+response may have delivered, and a retained draft-only attempt may still have
+recovery pending. Inspect the recorded outcome before deciding what to do. The
+daemon's HTTP answer and MCP `rig_send` don't change: a held send is still a
+successful request whose `outcome` is `retained`, so read the outcome there. Over an
+ssh host the remote `rig send` decides the exit, so a remote running an older version
+still exits 0 for it. The reasons are:
 
 - `typing_guard_enabled`: the seat's mode holds this send (`hold`, or a level that
   holds this kind of message).
 - `runtime_switch_in_progress`: the seat is switching runtime.
+- `seat_waking`: the idle reaper put the seat in standby and OpenRig is waking it.
+- `seat_wake_failed`: the seat is in standby and its wake failed or can't start.
 - In `draft-aware` mode, a refusal before any input was written:
   `draft_input_busy` (the input holds unsubmitted text), `draft_input_unknown` (the
   input can't be read), `draft_input_changed` (the input or its target changed during
@@ -296,6 +359,15 @@ recipient alone doesn't make the command fail. The reasons are:
   `tmux_unavailable`. Each explicit draft-aware request is a new attempt, including
 one with a reused `deliveryId`; the result warns older callers that this field no
 longer deduplicates input. The CLI does not generate a deduplication key.
+
+A message kept while the seat wakes, or after its wake fails, also exits 1. It is
+saved for later delivery, but this attempt has not delivered it. A failed wake may
+need recovery. Do not resend just because of the exit status: read the returned
+reason and inspect the original held message (`rig seat held-messages <seat>`). In
+JSON, `ok: true` means the request was accepted; `outcome: retained` and
+`sent: false` mean it has not been delivered. Keeping a message while its seat
+wakes applies to a send to one seat: `rig send --to`, `--pod`, `--rig` and
+`rig broadcast` take the fan-out path, which doesn't keep it for a sleeping seat.
 
 An [activity-bound conditional send](daemon-http-clients.md#conditional-terminal-input) keeps its condition
 with the delivery ID. If a draft blocks that send, it stays for inspection. After input may have been written,
@@ -314,7 +386,7 @@ refusal nor retries an attempt; missing metadata cannot establish which check
 caused a historical refusal.
 
 Clearing a draft, changing modes or restarting does not flush saved messages or
-callbacks, except a message held only for a draft (below). To try again, send a current request: it rechecks the recipient and input.
+callbacks, except a message held only for a draft (below) and a message kept for a seat's wake (kept while it wakes, or behind messages kept earlier once it's awake), which OpenRig tries to deliver in order once the seat runs (check `rig seat held-messages <seat>` before resending). To try again, send a current request: it rechecks the recipient and input.
 A caller abort before paste cancels input; after a write may have started, the
 result preserves that uncertainty rather than claiming nothing was sent.
 
@@ -334,7 +406,7 @@ ones at that seat into itself (`retired_by: outbox@system`, reason `coalesced in
 draft, which keeps its own outcome (below). The newest names them: `rig seat
 held-messages` shows `coalesced: { count, outboxIds }` on it, and each coalesced
 record stays readable with `--id`. Held messages are never replayed, except a message
-held only for a draft (below), and a `draft-aware` queue wake's bounded retry, below,
+held only for a draft (below) and a message kept for a seat's wake (above), and a `draft-aware` queue wake's bounded retry, below,
 delivers only an entry still held, so this changes
 no delivery. A `draft-aware` attempt takes its sender's place only once it settles
 as held; one that is then delivered leaves the held messages as they are. A queue
@@ -440,7 +512,7 @@ The bridge is used only for an occupant launched with it, once its waiter has ar
 
 **Handed over is not read or acted on.**
 - The waiter's acknowledgement marks the row `delivered`, with `guard_delivery.state` `handed-to-hook`. It wrote the message to its hook's output and is exiting 2. Claude Code reports nothing back, so that Claude read it isn't observed.
-- A queue wake records `bridged:queued`, then how it ended at the bridge: `bridged:handed-to-hook`, the typed fallback's own result (so a refusal at a prompt is retried when the prompt clears, as for a typed wake), `failed:hook_bridge_not_delivered`, or `indeterminate:hook_bridge_claimed_unacked`.
+- A queue wake records `bridged:queued`, then how it ended at the bridge: `bridged:handed-to-hook`, the typed fallback's own result (so a refusal at a prompt before any text was typed is retried when the prompt clears, as for a typed wake), `failed:hook_bridge_not_delivered`, or `indeterminate:hook_bridge_claimed_unacked`. A wake whose text was pasted but whose Enter was withheld, because a prompt opened while it was being typed, is recorded as `indeterminate` instead and isn't retried when the prompt clears, since its text may still be in the input box; the queue's rule for an uncertain wake follows it up.
 - The row's claim and result stay with what the agent actually does.
 - A batch whose answer was lost is handed to the same waiter, for the same seat and occupant, again at its next poll, unless the typing guard holds it by then: then it's left `indeterminate` (`claimed-unacked`), never handed out or requeued.
 - The waiter acknowledges a batch only once it has written all of it to the hook's output; a write that fails isn't acknowledged, and the batch becomes uncertain as below.
@@ -664,3 +736,20 @@ so a held input cannot starve another owner. Interactive prompts stay with the e
 Its own reminders wait while managed compaction owes the turn boundary, restore or audit, including a fresh check
 at the paste and Enter boundary. A stage that begins after paste leaves an honest partial-input result; OpenRig
 does not erase or replay that text. Peer messages and unrelated reminder policies keep their existing behavior.
+
+The same parked-owner reminder also covers a positively idle seat whose only work is healthy `blocked` rows waiting on
+another open agent task, using the existing waiting view and reminder cadence (idle grace, `owner_min_interval_s`,
+compaction/background-shell/sign-out/queue-only/terminal guards). It names the waiting task, its dependency and
+recorded continuation, the dependency's known state, and the activity of the agent assigned to it (keeping unknown
+activity as `unknown`), and asks whether anything can go ahead while the dependency remains. Judgment stays with the
+agent: the reminder makes no claim that the dependency is unnecessary, that the seat is unhealthy, or that work can
+proceed, and leaves both tasks, the dependency, and any required review unchanged. The dependency's assigned agent need
+not be idle. It sends at most one reminder per unchanged wait once delivery reaches the seat or writes/attempts input
+(`ok`, `written`, or `attempted`); if a soft attempt is held back or fails before input reaches the seat (`retained` or
+`not_reached`), it waits `owner_min_interval_s` before trying again (activity or open-state changes on the dependency
+alone, or re-blocking on the same dependency and continuation, do not re-trigger a sent reminder). When a cadence or
+delivery guard defers or excludes a healthy waiting seat (sign-out, compaction, terminal seat, unchanged retention
+quota, idle grace, a recorded background shell of any age, or `owner_min_interval_s`), the scan stays quiet without writing per-scan history
+rows. It uses its own dependency-wait row notes rather than parked-owner wake-failure notes, does not start the
+ordinary parked-owner minimum interval or feed unclaimed-row escalation once a waiting task unblocks, and skips waits
+on people, external events or other recorded gates, and seats waiting at an input prompt or with unknown activity.

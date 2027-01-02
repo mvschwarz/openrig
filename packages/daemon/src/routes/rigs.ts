@@ -2,6 +2,7 @@ import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
 import { Hono } from "hono";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 import { observeInventoryHandler, observeInventoryQuery } from "../domain/request-phase-observer.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "../domain/rig-repository.js";
@@ -31,6 +32,7 @@ import { deriveRigLifecycleState, deriveRigLifecycleFromInventory } from "../dom
 import { identityVerdictConfirmsSessionMissing } from "../domain/types.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows } from "../domain/restore-plan-preview.js";
+import { piRestoreForecast } from "../domain/pi-conversation-record.js";
 import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
 import { composeRigStatus, type SeatLifecycleInput } from "../domain/rig-status-compose.js";
@@ -47,7 +49,8 @@ import type { EdgeOpOutcome } from "../domain/rig-edge-ops.js";
 import type { RigLifecycleService } from "../domain/rig-lifecycle-service.js";
 import type { SelfAttachService } from "../domain/self-attach-service.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
-import { projectRigNodesPayload } from "./sessions.js";
+import { projectRigsNodesPayload } from "./sessions.js";
+import { restoreRefusalNext } from "../domain/existing-rig-restore.js";
 
 export const rigsRoutes = new Hono();
 
@@ -99,6 +102,8 @@ function normalizeExpansionPodFragment(raw: Record<string, unknown>): ExpansionP
     id,
     label: typeof label === "string" ? label : id,
     summary: typeof raw["summary"] === "string" ? raw["summary"] : undefined,
+    // The pod's on_demand (its members' default) as authored, for the canonical validator, as a rig spec's pod carries it.
+    ...(raw["on_demand"] !== undefined ? { onDemand: raw["on_demand"] } : raw["onDemand"] !== undefined ? { onDemand: raw["onDemand"] } : {}),
     // Preserve the member as authored; the service translates legacy aliases and
     // the canonical RigSpec validator decides its shape and accepted fields.
     members: members as ExpansionPodFragment["members"],
@@ -207,10 +212,10 @@ rigsRoutes.get("/nodes", observeInventoryHandler, async (c) => {
   const full = c.req.query("full") === "true" || refresh;
   const skipModel = c.req.query("model") === "false";
   const assignedByDest = rigIds.length > 0 ? readAssignedWorkBySession(repo.db) : undefined;
+  // Each rig's rows are built as its own /nodes route builds them; the model observation is made once for all of them.
+  const built = await projectRigsNodesPayload(c, rigIds, { full, skipModel, assignedByDest });
   const rigs: Record<string, unknown[]> = {};
-  for (const rigId of rigIds) {
-    rigs[rigId] = await projectRigNodesPayload(c, rigId, { full, skipModel, assignedByDest });
-  }
+  for (const rigId of rigIds) rigs[rigId] = built.get(rigId)!;
   return c.json({ rigs });
 });
 
@@ -228,7 +233,8 @@ rigsRoutes.get("/:id/status", (c) => {
   const snapshotRepo = c.get("snapshotRepo" as never) as SnapshotRepository;
   const snapshot = snapshotRepo.findLatestRestoreUsable(rig.rig.id) ?? null;
   // Read-only per-seat forecast (mutated:false) — the restore-plan signal.
-  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)));
+  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
+    piRestoreForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined));
 
   // ps-lifecycle — per-node lifecycleState (never from pane text).
   const nodes: SeatLifecycleInput[] = getNodeInventory(repo.db, rig.rig.id).map((e) => ({
@@ -241,7 +247,7 @@ rigsRoutes.get("/:id/status", (c) => {
   // contributes nothing (fold still reads plan + lifecycle) rather than 500-ing.
   let recovery: RecoveryPlan | null = null;
   try {
-    recovery = createRestoreCheckService(repo, snapshotRepo)
+    recovery = createRestoreCheckService(repo, snapshotRepo, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined)
       .check({ rig: rig.rig.name, noQueue: true, noHooks: true, recoveryOnly: true })
       .recovery;
   } catch {
@@ -281,7 +287,8 @@ rigsRoutes.post("/:id/launch-plan", async (c) => {
   const snapshotRepo = c.get("snapshotRepo" as never) as SnapshotRepository;
   const snapshot = snapshotRepo.findLatestRestoreUsable(rig.rig.id) ?? null;
   return c.json(
-    buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id))),
+    buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
+    piRestoreForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined)),
     200,
   );
 });
@@ -406,6 +413,8 @@ rigsRoutes.get("/:id/graph", async (c) => {
     inProgressWorkCount: n.inProgressWorkCount ?? 0,
     blockedWorkCount: n.blockedWorkCount ?? 0,
     identityVerdict: n.identityVerdict ?? null,
+    sessionStatus: n.sessionStatus,
+    intentionallyStopped: n.intentionallyStopped ?? false,
   }));
   const projectedPods: Pod[] = pods.map((pod) => ({
     id: pod.id,
@@ -443,6 +452,9 @@ rigsRoutes.delete("/:id", async (c) => {
 
   try {
     const remove = async () => {
+      // Recovery acknowledges filesystem moves outside the deletion transaction; a later conflict must not undo them.
+      try { repo.prepareNodeRemoval(repo.getRig(rigId)?.nodes.map(node => node.id) ?? []); }
+      catch (error) { return c.json({ ok: false, code: "seat_path_move_pending", error: error instanceof Error ? error.message : String(error) }, 409); }
       const persistedEvent = txn();
       eventBus.notifySubscribers(persistedEvent);
       return c.body(null, 204);
@@ -475,11 +487,13 @@ rigsRoutes.post("/:id/archive", async (c) => {
       ? "attention_required"
       : entry.lifecycleState
   ));
-  if ((lifecycleState === "running" || lifecycleState === "degraded") && !force) {
+  if ((lifecycleState === "running" || lifecycleState === "degraded" || lifecycleState === "not_answering") && !force) {
     return c.json({
       error: {
-        fact: `Rig '${rig.rig.name}' is ${lifecycleState} (it has live sessions).`,
-        consequence: "Archiving it would hide a rig with running seats from the default view.",
+        fact: lifecycleState === "not_answering" ? `Rig '${rig.rig.name}' is not answering (its sessions are recorded running).`
+          : `Rig '${rig.rig.name}' is ${lifecycleState} (it has live sessions).`,
+        consequence: lifecycleState === "not_answering" ? "Archiving it would hide a rig whose seats are recorded running from the default view."
+          : "Archiving it would hide a rig with running seats from the default view.",
         action: `Stop it first ('rig down ${rigId}'), or re-run with --force to archive anyway.`,
       },
     }, 409);
@@ -542,6 +556,7 @@ rigsRoutes.post("/:id/release", async (c) => {
     case "rig_not_found":
       return c.json(result, 404);
     case "contains_launched_nodes":
+    case "seat_path_move_pending":
       return c.json(result, 409);
     default:
       return c.json(result, 500);
@@ -613,6 +628,7 @@ rigsRoutes.post("/:id/attach-self", async (c) => {
       return c.json(result, 404);
     case "runtime_required":
       return c.json(result, 400);
+    case "rename_committed_moves_pending":
     case "address_conflict":
     case "already_bound":
     case "duplicate_logical_id":
@@ -639,6 +655,8 @@ rigsRoutes.post("/:id/up", async (c) => {
   // NO body, so plan:true was silently ignored and the route always mutated.
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const plan = body["plan"] === true;
+  const policy = !plan && teamLifecyclePolicyResponse(c, "start", rigId);
+  if (policy) return policy;
   // OPR.0.3.4.1 — thread freshLogicalIds so the id-based route supports
   // the awaiting-decision fresh-prime retry (operation B).
   const freshLogicalIds = Array.isArray(body["freshLogicalIds"])
@@ -670,7 +688,7 @@ rigsRoutes.post("/:id/up", async (c) => {
     const eligibility = assessCurrentStateRehydrateEligibility(repo.db, rig);
     if (!eligibility.ok) {
       return c.json({
-        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. Start fresh with: rig up <spec-path>`,
+        error: `Rig "${rig.rig.name}" exists but ${staleSnapshot ? "its restore snapshots name an older occupant" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. ${restoreRefusalNext(rig.rig.name, { noSnapshot: !staleSnapshot })}`,
         code: "no_snapshot",
         blockers: eligibility.blockers,
       }, 404);
@@ -680,7 +698,8 @@ rigsRoutes.post("/:id/up", async (c) => {
   // OPR.0.3.4.4 — read-only plan gate BEFORE the auto-rehydrate capture
   // (the capture is itself a mutation) and before restoreOrch.restore().
   if (plan) {
-    return c.json(buildRestorePlanPreview(rig, snapshot ?? null, collectPreviewSessionRows(repo.db, rig, snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id))), 200);
+    return c.json(buildRestorePlanPreview(rig, snapshot ?? null, collectPreviewSessionRows(repo.db, rig, snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
+    piRestoreForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined)), 200);
   }
 
   if (!snapshot) {
@@ -719,17 +738,19 @@ async function renderExplorerRestore(
   const joinedWarning = joined ? [JOINED_AUTOMATIC_RESTORE_WARNING] : [];
   if (!result.ok) {
     if (result.code === "restore_unavailable") return c.json({ error: result.message }, 500);
-    if (result.code === "pre_restore_validation_failed") {
+    if (result.code === "pre_restore_validation_failed" || result.code === "service_boot_failed") {
+      const validationFailed = result.code === "pre_restore_validation_failed";
       return c.json({
-        status: "not_attempted",
+        status: result.result.rigResult,
         rigId,
         rigName,
         error: result.message,
         code: result.code,
         snapshotKind: snapshot.kind,
         ...result.result,
-        remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [],
-      }, 409);
+        ...(joined ? { warnings: [...result.result.warnings, ...joinedWarning] } : {}),
+        ...(validationFailed ? { remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [] } : {}),
+      }, validationFailed ? 409 : 400);
     }
     return c.json({ error: result.message, code: result.code, ...(joined ? { warnings: joinedWarning } : {}) }, result.code === "rig_not_stopped" ? 409 : 400);
   }
@@ -934,6 +955,7 @@ rigsRoutes.delete("/:rigId/pods/:podRef", async (c) => {
       : result.code === "fallback_not_running" ? 409
       : result.code === "fallback_in_target" ? 409
       : result.code === "kill_failed" ? 409
+      : result.code === "seat_path_move_pending" ? 409
       : 500;
     return c.json(result, status);
   }

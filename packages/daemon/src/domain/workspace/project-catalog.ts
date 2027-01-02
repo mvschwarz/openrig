@@ -58,6 +58,33 @@ export function selectCatalogProject(catalogPath: string, selectedId?: string): 
   try { return { id, root: fs.realpathSync(nominal) }; }
   catch { throw new ProjectReadError("project_root_missing", `project '${id}' root does not exist: ${nominal}`); }
 }
+/**
+ * The project's missions root: project.yaml's optional `missions.root` when it is a relative path inside the
+ * project, else the conventional `missions`. Null when it resolves outside the project. Work positions and
+ * mission creation both use it, so they agree on where a project's missions live.
+ */
+export function projectMissionsRoot(
+  projectRoot: string,
+  projectManifest: Record<string, unknown> | null,
+  warnings: string[],
+): string | null {
+  let missionsRel = "missions";
+  const missions = projectManifest?.["missions"];
+  const root = missions !== null && typeof missions === "object" && !Array.isArray(missions)
+    ? (missions as Record<string, unknown>)["root"]
+    : undefined;
+  if (root !== undefined) {
+    if (typeof root === "string" && !path.isAbsolute(root) && !root.split(/[\\/]/).includes("..")) {
+      missionsRel = root;
+    } else {
+      warnings.push("project.yaml: optional missions.root must be a relative path inside the project; kept the conventional missions root");
+    }
+  }
+  const missionsRoot = path.resolve(projectRoot, missionsRel);
+  const rel = path.relative(projectRoot, missionsRoot);
+  return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`)) ? missionsRoot : null;
+}
+
 /** The rig of a canonical seat session (`member@rig`). Pod and member ids can't
  *  contain `@`, so the rig is everything after the first one. */
 export function rigFromSession(sessionName: string | null | undefined): string | null {

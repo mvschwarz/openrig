@@ -7,6 +7,7 @@ import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { CLAUDE_BYPASS_CONSENT } from "./fixtures/claude-bypass-consent.js";
+import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 
 const token = "22222222-2222-4222-8222-222222222222";
 const history = "Claude Code v2.1.303\n─────────\n❯ predecessor finished turn\n─────────\n  ⏵⏵ accept edits on (shift+tab to cycle)";
@@ -18,13 +19,14 @@ function fixture() {
   const getPaneCommand = vi.fn(async () => "zsh");
   const getPanePid = vi.fn(async (): Promise<number | null> => 100);
   const listProcesses = vi.fn((): NativeProcessRow[] => { throw new Error("ps unavailable"); });
+  const sendText = vi.fn(async () => ({ ok: true }));
   const tmux = { hasSession: vi.fn(async () => true), getPaneCommand, capturePaneContent, capturePaneScreen,
-    sendText: vi.fn(async () => ({ ok: true })), sendKeys: vi.fn(async () => ({ ok: true })),
+    sendText, sendKeys: vi.fn(async () => ({ ok: true })),
     listPanes: vi.fn(async () => [{ id: "%9" }]), getPanePid } as unknown as TmuxAdapter;
   const fail = () => { throw new Error("unexpected filesystem access"); };
   const adapter = new ClaudeCodeAdapter({ tmux, listProcesses, sessionIdFactory: () => token, sleep: async () => {},
     fsOps: { exists: () => false, readFile: fail, writeFile: fail, mkdirp: fail, copyFile: fail } });
-  return { adapter, capturePaneScreen, capturePaneContent, getPaneCommand, getPanePid, listProcesses };
+  return { adapter, capturePaneScreen, capturePaneContent, getPaneCommand, getPanePid, listProcesses, sendText };
 }
 const launch = (adapter: ClaudeCodeAdapter, opts: Partial<Parameters<RuntimeAdapter["launchHarness"]>[1]> = {}) =>
   adapter.launchHarness(binding, { name: "seat", inPlace: true, ...opts });
@@ -179,7 +181,7 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     f.capturePaneScreen.mockResolvedValue(screen);
     await launch(f.adapter);
     expect(await f.adapter.checkReady(binding)).toMatchObject({ ready: false, code: "awaiting_runtime" });
-    expect(f.capturePaneScreen).toHaveBeenCalledWith("%9");
+    expect(f.capturePaneScreen).toHaveBeenCalledWith("%9", { joinWrappedLines: true });
     f.capturePaneScreen.mockResolvedValue(history);
     expect(await f.adapter.checkReady(binding)).toEqual({ ready: true });
   });
@@ -203,6 +205,53 @@ describe("fresh in-place readiness requires current launch evidence", () => {
       expect(await f.adapter.checkReady(binding)).toEqual({ ready: true });
     },
   );
+
+  it("does not borrow a predecessor's complete frame above a direct fresh launch command on a non-chevron prompt", async () => {
+    const f = fixture();
+    let sent = "";
+    f.sendText.mockImplementation(async (_session: string, text: string) => { sent = text; return { ok: true }; });
+    f.getPaneCommand.mockResolvedValue("claude");
+    f.listProcesses.mockReturnValue(ownProcess());
+    await launch(f.adapter);
+    const retained = `${history}\noperator@host$ ${sent}`;
+    f.capturePaneScreen.mockResolvedValue(retained);
+    expect(await f.adapter.checkReady(binding)).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    expect(f.capturePaneScreen).toHaveBeenCalledWith("%9", { joinWrappedLines: true });
+    f.capturePaneScreen.mockResolvedValue(`${retained}\n───────── seat ─\n❯ \n─────────`);
+    expect(await f.adapter.checkReady(binding)).toEqual({ ready: true });
+  });
+
+  it("does not borrow a predecessor's complete frame above a staged fresh launch command on a non-chevron prompt", async () => {
+    const stagedInvocation = "/bin/sh '/fixture/openrig-tmux-send-123.txt'";
+    const capturePaneScreen = vi.fn(async (): Promise<string | null> => `${history}\noperator@host$ ${stagedInvocation}`);
+    const tmux = {
+      hasSession: vi.fn(async () => true),
+      getPaneCommand: vi.fn(async () => "sh"),
+      capturePaneContent: vi.fn(async () => history),
+      capturePaneScreen,
+      sendShellCommand: vi.fn(async (_session: string, _cmd: string, _before: unknown, options?: { onInvocation?: (inv: string) => void }) => {
+        options?.onInvocation?.(stagedInvocation);
+        return { ok: true };
+      }),
+      sendText: vi.fn(async () => ({ ok: true })),
+      sendKeys: vi.fn(async () => ({ ok: true })),
+      listPanes: vi.fn(async () => [{ id: "%9" }]),
+      getPanePid: vi.fn(async () => 100),
+    } as unknown as TmuxAdapter;
+    const fail = () => { throw new Error("unexpected filesystem access"); };
+    const managedBinding: NodeBinding = { ...binding, permissionMode: "acceptEdits" };
+    const adapter = new ClaudeCodeAdapter({
+      tmux, listProcesses: vi.fn(() => ownProcess()), sessionIdFactory: () => token, sleep: async () => {},
+      claudeManagedLaunch: { prepare: async () => ({ command: (args: readonly string[]) => `claude ${args.join(" ")}`,
+        assertCurrent: () => {}, configDir: "/fixture" }) } as never,
+      fsOps: { exists: () => false, readFile: fail, writeFile: fail, mkdirp: fail, copyFile: fail },
+    });
+    await adapter.launchHarness(managedBinding, { name: "seat", inPlace: true });
+    expect(await adapter.checkReady(managedBinding)).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    expect(capturePaneScreen).toHaveBeenCalledWith("%9", { joinWrappedLines: true });
+    capturePaneScreen.mockResolvedValue(`${history}\noperator@host$ ${stagedInvocation}\n───────── seat ─\n❯ \n─────────`);
+    expect(await adapter.checkReady(managedBinding)).toEqual({ ready: true });
+  });
 
   it.each([
     ["retained header", "Claude Code v2.1.303"],
@@ -271,6 +320,8 @@ describe("fresh in-place readiness requires current launch evidence", () => {
   it.each([
     ["Accessing workspace:\nYes, I trust this folder", "trust_gate"],
     ["new MCP servers found in .mcp.json\nSelect any you wish to enable\nEnter to confirm", "mcp_gate"],
+    [CLAUDE_MCP_SERVER_PROMPT, "mcp_gate"],
+    [CLAUDE_MCP_SERVER_PROMPT_NUMBERED, "mcp_gate"],
     [CLAUDE_BYPASS_CONSENT, "bypass_consent_gate"],
     ["How would you like to resume?\n❯ Resume from summary\n  Resume full session as-is", "claude_resume_selection_prompt"],
     [resumePicker, "claude_resume_selection_prompt"],
@@ -281,6 +332,18 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     f.capturePaneScreen.mockResolvedValue(screen);
     await launch(f.adapter);
     expect(await f.adapter.checkReady(binding)).toMatchObject({ ready: false, code });
+  });
+
+  // A restart in place whose own Claude process is proved, stopped at the prompt for one project MCP server: the prompt's
+  // focused choice ("❯ Continue without using this MCP server") is not Claude's input box, so the seat is not ready, and the
+  // reason names the server.
+  it.each([CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED])("waits for the person at the prompt for one MCP server, with its own process confirmed: %s", async screen => {
+    const f = fixture();
+    f.getPaneCommand.mockResolvedValue("sh");
+    f.capturePaneScreen.mockResolvedValue(screen);
+    f.listProcesses.mockReturnValue(ownProcess());
+    await launch(f.adapter);
+    expect(await f.adapter.checkReady(binding)).toEqual({ ready: false, code: "mcp_gate", reason: MINE_PROMPT_REASON });
   });
 
   it("does not promote a historically blocked result from a ready-looking current frame", async () => {

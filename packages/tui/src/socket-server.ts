@@ -218,7 +218,12 @@ async function createReservedControlSocket(options: ControlSocketOptions): Promi
   }
   fs.mkdirSync(path.dirname(socketPath), { recursive: true });
 
+  const connections = new Set<net.Socket>();
   const server = net.createServer((conn) => {
+    connections.add(conn);
+    conn.on("close", () => connections.delete(conn));
+    // A client that vanishes mid-reply raises EPIPE/ECONNRESET here; unhandled, it would crash the TUI.
+    conn.on("error", () => conn.destroy());
     let buf = "";
     const decoder = new StringDecoder("utf8");
     conn.on("data", (d) => {
@@ -288,6 +293,10 @@ async function createReservedControlSocket(options: ControlSocketOptions): Promi
   }
   return {
     path: socketPath,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    // server.close() waits for every open connection; a client that stays connected would hang shutdown.
+    close: () => new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      for (const conn of connections) conn.destroy();
+    }),
   };
 }

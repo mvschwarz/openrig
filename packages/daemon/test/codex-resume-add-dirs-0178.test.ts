@@ -19,6 +19,7 @@ import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-obse
 import { getNodeDetail, getNodeInventory } from "../src/domain/node-inventory.js";
 import { observeCodexSandbox, type AppliedLaunchObservation } from "../src/domain/permission-drift.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
+import type { RoleMcpReader } from "../src/domain/role-mcp.js";
 import { validateCodexMemberPermissions } from "../src/domain/codex-member-permissions.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -204,8 +205,9 @@ function writeRollout(
 }
 
 describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-dir", () => {
+  const roleMcp: RoleMcpReader = () => ({ args: ["-c", 'mcp_servers.openrig_fixture_tools.command="fixture-server"'], warnings: ["fixture role notice"] });
   it("omits --add-dir on managed resume for Codex 0.178.0", async () => {
-    const { adapter, sentCommands } = makeAdapter("0.178.0", "thread-1");
+    const { adapter, sentCommands } = makeAdapter("0.178.0", "thread-1", { roleMcp });
     const result = await adapter.launchHarness(makeBinding(), {
       name: "dev-impl@demo",
       resumeToken: "thread-1",
@@ -216,10 +218,12 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain("resume 'thread-1'");
     expect(commands[0]).not.toContain("--add-dir");
+    expect(commands[0]).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
+    expect(result.warnings).toContain("fixture role notice");
   });
 
   it("omits --add-dir on in-place restart resume command for Codex 0.178.0", async () => {
-    const { adapter } = makeAdapter("0.178.0");
+    const { adapter } = makeAdapter("0.178.0", undefined, { roleMcp });
     const built = await adapter.buildResumeCommand(makeBinding(), {
       name: "dev-impl@demo",
       resumeToken: "thread-1",
@@ -236,10 +240,12 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(built.core).toContain("resume 'thread-1'");
     expect(built.core).not.toContain("--add-dir");
     expect(built.command).not.toContain("--add-dir");
+    expect(built.command).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
+    expect(built.warnings).toContain("fixture role notice");
   });
 
   it("still passes --add-dir on fresh launch for Codex 0.178.0", async () => {
-    const { adapter, sentCommands } = makeAdapter("0.178.0");
+    const { adapter, sentCommands } = makeAdapter("0.178.0", undefined, { roleMcp });
     const result = await adapter.launchHarness(makeBinding(), {
       name: "dev-impl@demo",
     });
@@ -247,13 +253,14 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(result.ok).toBe(true);
     const commands = sentCommands();
     expect(commands).toHaveLength(1);
+    expect(commands[0]).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
     for (const dir of ALL_ADD_DIRS) {
       expect(commands[0]).toContain(`--add-dir '${dir}'`);
     }
   });
 
   it("still passes --add-dir on resume for Codex 0.177.4", async () => {
-    const { adapter, sentCommands } = makeAdapter("0.177.4", "thread-1");
+    const { adapter, sentCommands } = makeAdapter("0.177.4", "thread-1", { roleMcp });
     const result = await adapter.launchHarness(makeBinding(), {
       name: "dev-impl@demo",
       resumeToken: "thread-1",
@@ -263,6 +270,7 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     const commands = sentCommands();
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain("resume 'thread-1'");
+    expect(commands[0]).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
     for (const dir of ALL_ADD_DIRS) {
       expect(commands[0]).toContain(`--add-dir '${dir}'`);
     }
@@ -274,6 +282,7 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     const resolveGitAddDirs = vi.fn(async () => [GIT_DIR_ROOT]);
     const { tmux, sentCommands } = makeTmux();
     const resume = new CodexResumeAdapter(tmux, {
+      roleMcp,
       codexVersion: async () => "0.178.0",
       prepareTeamWorkspace,
       prepareSeatFolder,
@@ -306,6 +315,8 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain("resume 'thread-1'");
     expect(commands[0]).not.toContain("--add-dir");
+    expect(commands[0]).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
+    expect(result.warnings).toContain("fixture role notice");
   });
 
   it("still passes --add-dir on CodexResumeAdapter restore for Codex 0.177.4", async () => {
@@ -348,7 +359,7 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     // Red before this change: the 0.178.0 fork dropped the network-on override without reading Codex's answer and without
     // a word, so a forked seat lost network access silently.
     const readNetworkDefault0178 = vi.fn(async () => ({ apply: true as const, elapsedMs: 0 }));
-    const v0178 = makeAdapter("0.178.0", undefined, { readNetworkDefault: readNetworkDefault0178 });
+    const v0178 = makeAdapter("0.178.0", undefined, { readNetworkDefault: readNetworkDefault0178, roleMcp });
     const fork0178 = await v0178.adapter.launchHarness(makeBinding(), {
       name: "dev-impl@demo",
       forkSource: { kind: "native_id", value: "parent-thread", pendingIdAllowed: true },
@@ -359,6 +370,8 @@ describe("mvschwarz/openrig#5016: Codex >= 0.178.0 resume must not pass --add-di
     expect(cmd0178).toContain(" fork 'parent-thread'");
     expect(cmd0178).toContain(" -s workspace-write");
     expect(cmd0178).not.toContain("--add-dir");
+    expect(cmd0178).toContain('mcp_servers.openrig_fixture_tools.command="fixture-server"');
+    expect(fork0178.warnings).toContain("fixture role notice");
     expect(cmd0178).not.toContain("sandbox_workspace_write.network_access=true");
     if (fork0178.ok) {
       expect(fork0178.warnings).toEqual(expect.arrayContaining([
@@ -2676,6 +2689,7 @@ describe("mvschwarz/openrig#5016: the printed recovery command repeats the seat'
   // Loaded inside the tests that use them, so the rest of this file still runs against a build without them.
   const notesApi = () => import("../src/domain/native-resume-probe.js");
   const UPDATE_OFF = "'-c' 'check_for_update_on_startup=false'";
+  const REVIEWER = "-c 'approvals_reviewer=\"user\"'";
   const NETWORK_ON = "-c 'sandbox_workspace_write.network_access=true'";
   const tableOf = (command: string) => shellWordsOf(command).filter((word) => word.startsWith("sandbox_workspace_write."));
 
@@ -2741,15 +2755,15 @@ describe("mvschwarz/openrig#5016: the printed recovery command repeats the seat'
       .toMatchObject({ value: "workspace-write", networkOverride: true, codexVersion: "0.178.0" });
 
     const floor = (recordedLaunch: AppliedLaunchObservation) => ({ resolvedPosture: "floor" as const, recordedLaunch });
-    expect(buildCodexResumeDisplay("tok-on", floor(on.facts)).command).toBe(`codex -s workspace-write ${UPDATE_OFF} ${NETWORK_ON} resume 'tok-on'`);
+    expect(buildCodexResumeDisplay("tok-on", floor(on.facts)).command).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} ${NETWORK_ON} resume 'tok-on'`);
     expect(codexResumeDisplayNotes(floor(on.facts))).toEqual([]);
     // A recorded decision against it is kept too: the command leaves network access to Codex's configuration, as the launch
     // did, with no note.
-    expect(buildCodexResumeDisplay("tok-off", floor(off.facts)).command).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-off'`);
+    expect(buildCodexResumeDisplay("tok-off", floor(off.facts)).command).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-off'`);
     expect(codexResumeDisplayNotes(floor(off.facts))).toEqual([]);
     // No recorded decision (a launch recorded before decisions were kept): the command doesn't guess, and the note says so.
     const unrecorded = floor(observeCodexSandbox("-s workspace-write"));
-    expect(buildCodexResumeDisplay("tok-unrecorded", unrecorded).command).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-unrecorded'`);
+    expect(buildCodexResumeDisplay("tok-unrecorded", unrecorded).command).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-unrecorded'`);
     expect(codexResumeDisplayNotes(unrecorded)).toEqual([CODEX_NETWORK_CHOICE_NOT_RECORDED]);
     expect(codexResumeDisplayNotes({ resolvedPosture: "floor" })).toEqual([CODEX_NETWORK_CHOICE_NOT_RECORDED]);
     // Full access and a named profile aren't the plain floor: neither the argument nor the note.
@@ -2811,19 +2825,19 @@ describe("mvschwarz/openrig#5016: the printed recovery command repeats the seat'
 
       const on = printed({ ...plainFloor, networkOverride: true, codexVersion: "0.178.0" });
       expect(on.stored).toMatchObject({ networkOverride: true, codexVersion: "0.178.0" });
-      expect(on.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${NETWORK_ON} resume 'sess-456'`);
+      expect(on.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} ${NETWORK_ON} resume 'sess-456'`);
       expect(on.guidance.commands[0]).toBe(on.resumeCommand);
       expect(on.guidance.notes).not.toContain(CODEX_NETWORK_CHOICE_NOT_RECORDED);
 
       const off = printed({ ...plainFloor, networkOverride: false });
       expect(off.stored).toMatchObject({ networkOverride: false });
       expect(off.stored).not.toHaveProperty("codexVersion");
-      expect(off.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'sess-456'`);
+      expect(off.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'sess-456'`);
       expect(off.guidance.notes).not.toContain(CODEX_NETWORK_CHOICE_NOT_RECORDED);
 
       const unrecorded = printed(plainFloor);
       expect(unrecorded.stored).not.toHaveProperty("networkOverride");
-      expect(unrecorded.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'sess-456'`);
+      expect(unrecorded.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'sess-456'`);
       expect(unrecorded.guidance.notes).toContain(CODEX_NETWORK_CHOICE_NOT_RECORDED);
     } finally {
       db.close();

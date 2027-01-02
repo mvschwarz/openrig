@@ -21,6 +21,12 @@ describe("local Studio composition", () => {
     expect(config.profileKeep).toEqual(["files", "content", "terminal"]);
   });
 
+  it("carries press.enabled false into the UI config as pressDuties, and leaves it out when on", () => {
+    expect(localStudioComposition(options()).uiConfig).not.toHaveProperty("pressDuties");
+    expect(localStudioComposition({ ...options(), pressEnabled: true }).uiConfig).not.toHaveProperty("pressDuties");
+    expect(localStudioComposition({ ...options(), pressEnabled: false }).uiConfig).toMatchObject({ pressDuties: false });
+  });
+
   it("always runs the UI with its SDK runtime, the shape Studio's live-sdk-routes test loads", () => {
     // packages/studio/test/live-sdk-routes.test.mjs builds this config to prove Live's /api/live/* stay with the UI host.
     expect(localStudioComposition(options()).uiConfig).toMatchObject({ port: 9440, frontDoor: "desk", sdkRuntime: "http://127.0.0.1:9450",
@@ -32,6 +38,17 @@ describe("local Studio composition", () => {
     expect(localStudioComposition({ ...options(), versioned: [] }).uiConfig).not.toHaveProperty("versioned");
     expect(localStudioComposition({ ...options(), roots: { project: "/work", writing: "/studio/data/writing" }, versioned: ["writing"] }).uiConfig)
       .toMatchObject({ versioned: ["writing"], roots: { project: "/work", writing: "/studio/data/writing" } });
+  });
+
+  it("keeps the apps' marks in a file in Studio's own data, so they survive a restart", () => {
+    expect(localStudioComposition(options()).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/studio/data/annotations.json" });
+  });
+
+  it("keeps an operator's own marks file when Core's environment already names one", () => {
+    const own = { ...options(), environment: { ...options().environment, OPENRIG_STUDIO_ANNOTATIONS: "/srv/marks.json" } };
+    expect(localStudioComposition(own).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/srv/marks.json" });
+    const blank = { ...options(), environment: { ...options().environment, OPENRIG_STUDIO_ANNOTATIONS: "" } };
+    expect(localStudioComposition(blank).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/studio/data/annotations.json" });
   });
 
   it("tells the SDK's providers which daemon is this box's own, and leaves Tailscale sign-in to the owner", () => {
@@ -194,6 +211,14 @@ describe("local Studio composition", () => {
     expect(runtime.sdkEnvironment).toMatchObject({ OPENRIG_AUTH_BEARER_TOKEN: undefined, OPENRIG_TERMINAL_BEARER_TOKEN: undefined });
   });
 
+  it("gives the UI host the daemon's key for agents' app requests, and the SDK never; with no key, neither has one, whatever Core's environment says", () => {
+    const stale = { PATH: "/usr/bin", OPENRIG_STUDIO_DAEMON_KEY: "stale" };
+    const keyed = localStudioComposition({ ...options(), environment: stale, daemonKey: "k-1" }).runtime;
+    expect([{ ...keyed.environment, ...keyed.uiEnvironment }, { ...keyed.environment, ...keyed.sdkEnvironment }].map((c) => c.OPENRIG_STUDIO_DAEMON_KEY)).toEqual(["k-1", undefined]);
+    const none = localStudioComposition({ ...options(), environment: stale }).runtime;
+    expect([{ ...none.environment, ...none.uiEnvironment }, { ...none.environment, ...none.sdkEnvironment }].map((c) => c.OPENRIG_STUDIO_DAEMON_KEY)).toEqual([undefined, undefined]);
+  });
+
   it("tells both children the vendored openrig-core folder, the copy seats load; without one, nothing, whatever Core's environment says", () => {
     const told = (corePluginDir?: string, environment: NodeJS.ProcessEnv = { PATH: "/usr/bin" }) => {
       const { runtime } = localStudioComposition({ ...options(), environment, ...(corePluginDir ? { corePluginDir } : {}) });
@@ -338,4 +363,12 @@ describe("preview slots in the UI's config", () => {
     expect(desk[1]!.origins).toEqual([loopback(9482), "https://box.tailnet.example:9482"]);
     expect(desk[3]).toEqual({ port: 9484, origin: loopback(9484), origins: [loopback(9484)] });
   });
+});
+
+
+it("a later owned preview's Serve route is discovered without turning it into an initial port preference", () => {
+  const served = { origins: [], publicOrigins: [], slots: { 12001: { origins: ["https://box.tailnet.example:12001"], publicOrigins: [] } } };
+  const previews = localStudioComposition({ ...options(), served }).uiConfig.previews;
+  expect(previews.slots.map(s => s.port)).toEqual([9481, 9482, 9483, 9484]);
+  expect(previews.routes).toEqual([{ port: 12001, origin: "http://127.0.0.1:12001", origins: ["http://127.0.0.1:12001", "https://box.tailnet.example:12001"] }]);
 });

@@ -287,6 +287,7 @@ export class ReviewGatherer {
       },
       readme,
       nodeFileName: nodeFile ? path.basename(nodeFile.path) as "SPEC.md" | "README.md" : undefined,
+      ...(nodeFile && path.basename(nodeFile.path) === "SPEC.md" ? { legacyReadme: this.readFile(path.join(slice.slicePath, "README.md")) } : {}),
       prd,
       proofMd,
       artifacts,

@@ -15,6 +15,7 @@ import {
   isScaffoldPlaceholderText,
   GENERIC_SCAFFOLD_ACCEPTANCE,
 } from "../src/domain/scope/scaffold-placeholder.js";
+import { requirementsSection } from "../src/domain/scope/requirement-items.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..");
 const TEMPLATES_DIR = path.join(REPO_ROOT, "packages/cli/src/lib/scope-templates");
@@ -48,43 +49,64 @@ function numberedTexts(body: string): string[] {
   return out;
 }
 
-const SLICE_TEMPLATES_WITH_CONTRACT = [
-  "placeholder.md",
-  "implementation-prd.md",
-  "bug-fix.md",
-  "research.md",
-  "release-feature.md",
-  "backlog-deprecation.md",
-  "backlog-tech-debt.md",
-];
+// Derived from the shipped files, so a template that changes shape changes its cell. The slice templates now plan in `## Requirements`
+// (numbered R promises); a template that still ships the older `## Mini-requirements` / `## Proof contract` keeps the old cells, since
+// scope-audit and review compose still read older slices in that shape.
+const TEMPLATE_FILES = fs.readdirSync(TEMPLATES_DIR).filter((f) => f.endsWith(".md")).sort();
+const read = (file: string) => fs.readFileSync(path.join(TEMPLATES_DIR, file), "utf8");
+const WITH_REQUIREMENTS = TEMPLATE_FILES.filter((f) => requirementsSection(read(f)) !== null);
+const WITH_CONTRACT = TEMPLATE_FILES.filter((f) => sectionBody(read(f), "Proof contract") !== null);
+const WITH_MINI_REQS = TEMPLATE_FILES.filter((f) => sectionBody(read(f), "Mini-requirements") !== null);
+const SLICE_TEMPLATES = ["placeholder.md", "bug-fix.md", "research.md", "release-feature.md", "backlog-deprecation.md", "backlog-tech-debt.md"];
+// Every comment out, an unclosed one to the end, until nothing changes: a removal can't join two halves into a new `<!--`.
+const noComments = (s: string) => { let prev: string; do { prev = s; s = s.replace(/<!--[\s\S]*?(?:-->|$)/g, ""); } while (s !== prev); return s; };
 
 describe("T1 — isScaffoldPlaceholderText unit vectors", () => {
-  it("every shipped template's proof-contract checkbox text classifies placeholder", () => {
-    let vectors = 0;
-    for (const file of SLICE_TEMPLATES_WITH_CONTRACT) {
-      const content = fs.readFileSync(path.join(TEMPLATES_DIR, file), "utf8");
-      const body = sectionBody(content, "Proof contract");
-      expect(body, `${file} must have a ## Proof contract section`).not.toBeNull();
-      for (const text of checkboxTexts(body!)) {
-        expect(isScaffoldPlaceholderText(text), `${file}: ${text}`).toBe(true);
-        vectors++;
+  it("every shipped slice template plans in `## Requirements`, and an untouched one names no R (Work reads it as not written yet)", () => {
+    for (const file of SLICE_TEMPLATES) expect(WITH_REQUIREMENTS, `${file} must have a ## Requirements section`).toContain(file);
+    for (const file of WITH_REQUIREMENTS) {
+      const section = requirementsSection(read(file))!;
+      // The scaffold's example R sits in an HTML comment, which the shared reader drops: no promise until someone writes one.
+      expect(section.items, `${file}: an untouched scaffold names no R`).toEqual([]);
+      // Anything else left in the section is placeholder text, never an authored item.
+      for (const line of section.body.split("\n").map((l) => l.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").trim()).filter(Boolean)) {
+        expect(isScaffoldPlaceholderText(line), `${file}: ${line}`).toBe(true);
       }
     }
-    expect(vectors).toBeGreaterThanOrEqual(SLICE_TEMPLATES_WITH_CONTRACT.length);
   });
 
-  it("every shipped template's mini-reqs numbered item classifies placeholder", () => {
+  it("the shipped PROOF.md scaffold has no `## R<n>` section, and its residue line classifies placeholder", () => {
+    const content = read("proof.md");
+    expect(noComments(content)).not.toMatch(/^##\s+R\d+\s*$/m);
+    const residue = sectionBody(content, "Residue / caveats \\(if any\\)");
+    expect(residue, "proof.md must have its residue section").not.toBeNull();
+    const texts = noComments(residue!).split("\n").map((l) => l.trim()).filter(Boolean);
+    expect(texts.length).toBeGreaterThanOrEqual(1);
+    for (const text of texts) expect(isScaffoldPlaceholderText(text), `proof.md: ${text}`).toBe(true);
+  });
+
+  it("a template still in the older shape: every proof-contract checkbox text classifies placeholder", () => {
+    expect(WITH_CONTRACT, "implementation-prd.md still ships the older shape").toContain("implementation-prd.md");
     let vectors = 0;
-    for (const file of ["placeholder.md", "implementation-prd.md"]) {
-      const content = fs.readFileSync(path.join(TEMPLATES_DIR, file), "utf8");
-      const body = sectionBody(content, "Mini-requirements");
-      expect(body, `${file} must have a ## Mini-requirements section`).not.toBeNull();
-      for (const text of numberedTexts(body!)) {
+    for (const file of WITH_CONTRACT) {
+      for (const text of checkboxTexts(sectionBody(read(file), "Proof contract")!)) {
         expect(isScaffoldPlaceholderText(text), `${file}: ${text}`).toBe(true);
         vectors++;
       }
     }
-    expect(vectors).toBeGreaterThanOrEqual(2);
+    expect(vectors).toBeGreaterThanOrEqual(WITH_CONTRACT.length);
+  });
+
+  it("a template still in the older shape: every mini-reqs numbered item classifies placeholder", () => {
+    expect(WITH_MINI_REQS).toContain("implementation-prd.md");
+    let vectors = 0;
+    for (const file of WITH_MINI_REQS) {
+      for (const text of numberedTexts(sectionBody(read(file), "Mini-requirements")!)) {
+        expect(isScaffoldPlaceholderText(text), `${file}: ${text}`).toBe(true);
+        vectors++;
+      }
+    }
+    expect(vectors).toBeGreaterThanOrEqual(WITH_MINI_REQS.length);
   });
 
   it("real text is NOT a placeholder", () => {
@@ -245,5 +267,23 @@ describe("isPristineScaffoldSection — section-level pristine grammar (PM dogfo
     expect(fn(null)).toBe(false);
     expect(fn("")).toBe(false);
     expect(fn("   \n \n")).toBe(false);
+  });
+});
+
+describe("isAuthoredContractSection", () => {
+  it("a section holding only comments authors nothing, even when removing one would join two halves into a new comment", async () => {
+    const { isAuthoredContractSection } = await import("../src/domain/scope/scaffold-placeholder.js");
+    expect(isAuthoredContractSection("\n<!-- checkboxes go here -->\n")).toBe(false);
+    expect(isAuthoredContractSection("<!-<!-- x -->- y -->")).toBe(false);
+    expect(isAuthoredContractSection("<!-- unclosed")).toBe(false);
+    expect(isAuthoredContractSection("- [ ] A real promise. <!-- proof-item: a -->")).toBe(true);
+  });
+
+  it("the pristine scaffold placeholder with a comment beside it authors nothing, as the placeholder alone doesn't", async () => {
+    const { isAuthoredContractSection, isPristineScaffoldSection } = await import("../src/domain/scope/scaffold-placeholder.js");
+    expect(isPristineScaffoldSection("- [ ] [One promised deliverable]")).toBe(true);
+    expect(isAuthoredContractSection("- [ ] [One promised deliverable]")).toBe(false);
+    expect(isAuthoredContractSection("<!-- a note -->\n- [ ] [One promised deliverable]")).toBe(false);
+    expect(isAuthoredContractSection("- [ ] [One promised deliverable] <!-- proof-item: a -->")).toBe(false);
   });
 });

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { ExecRunEvents } from "../src/domain/exec-run-events.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
@@ -112,6 +113,20 @@ it("confirms an in-progress row activation wrote as projectedToPending", () => {
   expect(report.counts).toEqual({ superseded: 1 });
   expect(report).toMatchObject({ evacuation: "complete", rows: [{ qitemId: "qitem-a", outcome: "superseded" }] });
   expect(repo.getById("qitem-a")).toMatchObject({ state: "canceled", closureReason: "superseded" });
+});
+
+it("ends the run of an in-progress row it cancels, once the reconcile commits (#4903)", async () => {
+  const events = new ExecRunEvents(db, repo, {}, new EventBus(db));
+  const claimedAt = repo.claim({ qitemId: "qitem-a", destinationSession: "b@old" }).claimedAt;
+  events.ingest("run-a", "b@old", { qitemId: "qitem-a", claimedAt, events: [{ seq: 1, type: "run.state", data: { state: "started" } }] });
+  const input = snapshot();
+  const result = activation(input);
+  source.relinquish(input);
+  await Promise.resolve();
+  expect(events.outcomeSeq("run-a")).toBeNull();
+  expect(source.reconcile({ ...input, result }).counts).toEqual({ superseded: 1 });
+  await Promise.resolve();
+  expect(events.outcomeSeq("run-a")).toBe(3);
 });
 
 it("keeps a fully erased row on the confirmed_erased path", () => {

@@ -41,6 +41,13 @@ it("daemon start --port with a bindable port still reaches startup on that port"
   expect(vi.mocked(startDaemon).mock.calls[0]![0]).toMatchObject({ port: 7434 });
 });
 
+it("daemon start --no-kernel runs the daemon by hand: the OS manager's daemon boots its kernel, as at login", async () => {
+  await daemonCommand({} as never).parseAsync(["start", "--no-kernel"], { from: "user" });
+  expect(vi.mocked(startDaemon).mock.calls[0]![0]).toMatchObject({ skipKernelBoot: true, byHand: true });
+  await daemonCommand({} as never).parseAsync(["start"], { from: "user" });
+  expect(vi.mocked(startDaemon).mock.calls[1]![0]).not.toHaveProperty("byHand");
+});
+
 it("daemon start --port 0 reaches startup asking for any free port", async () => {
   await daemonCommand({} as never).parseAsync(["start", "--port", "0"], { from: "user" });
   expect(startDaemon).toHaveBeenCalledTimes(1);

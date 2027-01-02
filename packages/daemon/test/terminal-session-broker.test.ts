@@ -169,6 +169,60 @@ describe("TerminalSessionBroker", () => {
     expect(order.join("")).toBe("echo");
   });
 
+  // On native Windows a failed text can leave keys in the console, and an Enter queued behind it could run them in the
+  // pane's shell. Elsewhere the queue keeps going, as before.
+  it.each([true, false])("keys queued behind a failed text, native Windows %s", async (isNativeWindows) => {
+    const sent: string[] = [];
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      isNativeWindows,
+      sendText: async () => ({ ok: false, code: "unknown", message: "reader exited", inputIssued: true }),
+      sendKeys: async (_name, keys) => { sent.push(...keys); return { ok: true }; },
+    })));
+    const writes = await Promise.allSettled([
+      broker.input({ type: "text", text: "unfinished" }),
+      broker.input({ type: "keys", keys: ["Enter"] }),
+      broker.input({ type: "keys", keys: ["C-m"] }),
+    ]);
+    await broker.input({ type: "keys", keys: ["C-u"] });
+    expect(sent).toEqual(isNativeWindows ? ["C-u"] : ["Enter", "C-m", "C-u"]);
+    expect(writes.map((write) => write.status)).toEqual(isNativeWindows
+      ? ["rejected", "rejected", "rejected"] : ["rejected", "fulfilled", "fulfilled"]);
+  });
+
+  // Only a text can be left part-typed: a key that fails cancels nothing behind it.
+  it("on native Windows, input queued behind a failed key still goes", async () => {
+    const sent: string[] = [];
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      isNativeWindows: true,
+      sendKeys: async (_name, keys) => {
+        if (keys[0] === "Enter") return { ok: false, code: "unknown", message: "key lost" };
+        sent.push(...keys);
+        return { ok: true };
+      },
+    })));
+    const writes = await Promise.allSettled([
+      broker.input({ type: "keys", keys: ["Enter"] }),
+      broker.input({ type: "keys", keys: ["C-u"] }),
+    ]);
+    expect(writes.map((write) => write.status)).toEqual(["rejected", "fulfilled"]);
+    expect(sent).toEqual(["C-u"]);
+  });
+
+  // The terminal route hands each frame buffered before attach the count from when it arrived.
+  it("cancels input whose count was taken before a failed Windows text", async () => {
+    const sent: string[] = [];
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      isNativeWindows: true,
+      sendText: async () => ({ ok: false, code: "unknown", message: "reader exited", inputIssued: true }),
+      sendKeys: async (_name, keys) => { sent.push(...keys); return { ok: true }; },
+    })));
+    const before = broker.inputGeneration;
+    await expect(broker.input({ type: "text", text: "unfinished" }, before)).rejects.toMatchObject({ cancelQueued: true, inputIssued: true });
+    await expect(broker.input({ type: "keys", keys: ["Enter"] }, before)).rejects.toMatchObject({ code: "terminal_input_cancelled" });
+    await broker.input({ type: "keys", keys: ["C-u"] });
+    expect(sent).toEqual(["C-u"]);
+  });
+
   it("drops input queued behind an in-flight write after final teardown", async () => {
     let releaseFirst!: () => void;
     let firstStarted!: () => void;
@@ -1243,8 +1297,8 @@ describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", ()
 });
 
 // ---- explicit web pins release to inherited sizing --------------------------
-// While a browser explicitly opts into fixed geometry the window is pinned (window-size manual). On last release,
-// the local override is unset, so native clients size it under the inherited policy. The
+// While a browser explicitly opts into fixed geometry the window is pinned (window-size manual). On last release the
+// window gets its own `window-size` back, or has the override unset when it had none. The
 // window is named by its id, and the pin is recorded on the window with its holders, so another live broker keeps it
 // and a later broker gives back a pin whose holders are gone.
 
@@ -1295,7 +1349,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
   it.each([
     ["the window's own value", "largest" as string | null],
     ["none (inherited)", null],
-  ])("last opt-in viewer releases %s to inherited sizing, once", async (_, prior) => {
+  ])("last opt-in viewer gives back %s, once", async (_, prior) => {
     const resizeWindow = vi.fn(async () => ({ ok: true as const }));
     const { tmux, calls, window, restoreWindowOption } = sizingTmux(prior, { resizeWindow });
     const evicted: string[] = [];
@@ -1313,11 +1367,11 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(calls).toEqual([
       `set:@2:@openrig-window-size-prior=${prior ?? "inherit"} H`,
       "set:@2:window-size=manual",
-      "restore:@2:window-size=null",
+      `restore:@2:window-size=${prior}`,
       "restore:@2:@openrig-window-size-prior=null",
       "empty",
     ]);
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(window).toEqual({ own: prior, recorded: "" });
   });
 
   it.each(["first", "second"])("two brokers on one window: the pin lasts until the last leaves, whichever leaves %s", async (order) => {
@@ -1333,7 +1387,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(window.own).toBe("manual"); // the other browser still watches: still pinned
     expect(calls.filter((call) => call.startsWith("restore:"))).toEqual([]);
     stays[0].detach(stays[1]);
-    await vi.waitFor(() => expect(window).toEqual({ own: null, recorded: "" }));
+    await vi.waitFor(() => expect(window).toEqual({ own: "largest", recorded: "" }));
   });
 
   it("a pin held by a broker in another live daemon is kept; this broker only drops itself", async () => {
@@ -1353,11 +1407,17 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(norm(window.recorded)).toBe(`${record} H`);
     expect(window.own).toBe("manual");
     await visit(tmux);
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(window).toEqual({ own: prior, recorded: "" });
   });
 
   it("a pin whose holder's daemon is gone is given back by the next broker", async () => {
     const { tmux, window } = sizingTmux("manual", {}, `largest ${deadPid}.1`);
+    await visit(tmux);
+    expect(window).toEqual({ own: "largest", recorded: "" });
+  });
+
+  it("a recorded manual is unset, so a leftover pin never leaves the window fixed", async () => {
+    const { tmux, window } = sizingTmux("manual", {}, `manual ${deadPid}.1`);
     await visit(tmux);
     expect(window).toEqual({ own: null, recorded: "" });
   });
@@ -1388,7 +1448,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     expect(norm(window.recorded)).toBe("largest H");
     const next = sizingTmux("manual", {}, window.recorded); // its holder is no longer live
     await visit(next.tmux);
-    expect(next.window).toEqual({ own: null, recorded: "" });
+    expect(next.window).toEqual({ own: "largest", recorded: "" });
   });
 
   it("a window whose sizing could not be read receives no untracked pin", async () => {
@@ -1441,8 +1501,8 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     await b.attach(a);
     await vi.waitFor(() => expect(calls.at(-1)).toBe("empty"));
     expect(a.closed[0]?.code).toBe(1001);
-    expect(calls.slice(-3)).toEqual(["restore:@2:window-size=null", "restore:@2:@openrig-window-size-prior=null", "empty"]);
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(calls.slice(-3)).toEqual(["restore:@2:window-size=largest", "restore:@2:@openrig-window-size-prior=null", "empty"]);
+    expect(window).toEqual({ own: "largest", recorded: "" });
   });
 
   it("dispose gives the sizing back before the registry can create a new broker", async () => {
@@ -1493,7 +1553,7 @@ describe("TerminalSessionBroker - window sizing after the last viewer", () => {
     await Promise.all([attached, disposed]);
     expect(a.closed[0]?.code).toBe(1011);
     expect(calls.at(-1)).toBe("empty");
-    expect(window).toEqual({ own: null, recorded: "" });
+    expect(window).toEqual({ own: "largest", recorded: "" });
   });
 });
 

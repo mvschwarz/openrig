@@ -31,6 +31,10 @@ const WARNING_ABOVE_IDLE_PROMPT = [
   "  ← for agents · ? for shortcuts",
 ].join("\n");
 
+// Edit: the same frame with its box between two rules, as Codex 0.177.3 draws it.
+const WARNING_ABOVE_RULED_BOX = WARNING_ABOVE_IDLE_PROMPT.replace("\n› Ask Codex to do anything\n\n",
+  `\n${"─".repeat(80)}\n› Ask Codex to do anything\n${"─".repeat(80)}\n`);
+
 const WARNINGS_MODAL_IDLE = [
   "■ Error running remote compact task: You’ve hit your usage limit. Visit",
   "https://chatgpt.com/settings/usage to purchase more credits or try again",
@@ -136,6 +140,7 @@ function makeCodexHarness(initialScreen: string) {
 
 describe("Codex idle no-op PTY redraws never flip the activity oracle to working", () => {
   it.each([
+    ["warning banner above a ruled box", WARNING_ABOVE_RULED_BOX],
     ["completed idle prompt without warnings", COMPLETED_NO_WARNINGS],
     ["warning banner above idle prompt", WARNING_ABOVE_IDLE_PROMPT],
     ["completed idle prompt without warnings, its box between two rules", framedComposer(COMPLETED_NO_WARNINGS)],

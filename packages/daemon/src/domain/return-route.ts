@@ -51,6 +51,19 @@ export const RELAY_CLAIMED_PREFIX = `${RETURN_ROUTE_NOTE_PREFIX}relay-claimed`;
 export const RELAY_TAG = "return-route-relay";
 export const RELAY_FOR_PREFIX = "relay-for:";
 export const RELAY_KEY_PREFIX = "relay-notification-key:";
+/** The escalation and notification key of OpenRig's own relay task, read from its one `relay-for:` and one notification-key
+ *  tag and checked against its id and source (isEpisodeRelay). Null for any other row, one that copies a relay's tags
+ *  included. */
+export function genuineRelayOf(row: { qitemId: string; sourceSession: string; tags?: string[] | null }, openRigSender: string):
+  { escalationId: string; notificationKey: string } | null {
+  const tags = row.tags ?? [];
+  const escalations = tags.filter((tag) => tag.startsWith(RELAY_FOR_PREFIX));
+  const keys = tags.filter((tag) => tag.startsWith(RELAY_KEY_PREFIX));
+  if (!tags.includes(RELAY_TAG) || escalations.length !== 1 || keys.length !== 1) return null;
+  const escalationId = escalations[0]!.slice(RELAY_FOR_PREFIX.length), notificationKey = keys[0]!.slice(RELAY_KEY_PREFIX.length);
+  return isEpisodeRelay(row, escalationId, notificationKey, openRigSender) ? { escalationId, notificationKey } : null;
+}
+
 /** A prompt alert raised for routed work stuck at a seat's prompt (held by the seat, or waiting on it) names that row. */
 export const PROMPT_ROUTED_WORK_PREFIX = "prompt-routed-work:";
 
@@ -184,18 +197,29 @@ export function isHandedOnRow(row: { state: string; closureReason?: string | nul
  *  in its hands, so work it has claimed since, with a route or without, takes over. The native ask and the prompt alert's
  *  relay both read it. */
 export function handedOnRoutedRow(db: Database.Database, seat: string, nowMs = Date.now()): { qitemId: string; route: string; minutes: number } | null {
+  // Delivery's reading: a read error is no route, as it always was. The routing report uses the strict reading below.
   try {
-    if (db.prepare(`SELECT 1 FROM queue_items WHERE destination_session = ? AND (state = 'in-progress'
-        OR (state IN ('pending','blocked') AND return_route IS NOT NULL)) LIMIT 1`).get(seat)) return null;
-    const row = db.prepare(`SELECT qitem_id, return_route, ts_updated FROM queue_items WHERE destination_session = ?
-        AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL ORDER BY ts_updated DESC, rowid DESC LIMIT 1`).get(seat) as
-      { qitem_id: string; return_route: string; ts_updated: string } | undefined;
-    if (!row || routeOnThisHost(row.return_route) === seat) return null;
-    // The window is exact, as the wake ladder's cutoff is; only the reported minutes are rounded.
-    const elapsedMs = nowMs - Date.parse(row.ts_updated);
-    return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs <= HANDED_ON_ROUTE_MINUTES * 60_000
-      ? { qitemId: row.qitem_id, route: row.return_route, minutes: Math.floor(elapsedMs / 60_000) } : null;
+    const row = handedOnRoutedRowStrict(db, seat, nowMs);
+    return row ? { qitemId: row.qitemId, route: row.route, minutes: row.minutes } : null;
   } catch { return null; }
+}
+
+/** handedOnRoutedRow's reading with the same eligibility, for a report that must tell "no route" from "couldn't read":
+ *  either read's error is thrown, never returned as null. It also carries the selected row's update time and rowid, so
+ *  rows from several seats can be ordered newest first. */
+export function handedOnRoutedRowStrict(db: Database.Database, seat: string, nowMs = Date.now()):
+{ qitemId: string; route: string; minutes: number; tsUpdated: string; rowid: number } | null {
+  if (db.prepare(`SELECT 1 FROM queue_items WHERE destination_session = ? AND (state = 'in-progress'
+      OR (state IN ('pending','blocked') AND return_route IS NOT NULL)) LIMIT 1`).get(seat)) return null;
+  const row = db.prepare(`SELECT qitem_id, return_route, ts_updated, rowid FROM queue_items WHERE destination_session = ?
+      AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL ORDER BY ts_updated DESC, rowid DESC LIMIT 1`).get(seat) as
+    { qitem_id: string; return_route: string; ts_updated: string; rowid: number } | undefined;
+  if (!row || routeOnThisHost(row.return_route) === seat) return null;
+  // The window is exact, as the wake ladder's cutoff is; only the reported minutes are rounded.
+  const elapsedMs = nowMs - Date.parse(row.ts_updated);
+  return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs <= HANDED_ON_ROUTE_MINUTES * 60_000
+    ? { qitemId: row.qitem_id, route: row.return_route, minutes: Math.floor(elapsedMs / 60_000), tsUpdated: row.ts_updated, rowid: row.rowid }
+    : null;
 }
 
 /** The open rows blocked on one row that carry a route: the work that waits on it. */

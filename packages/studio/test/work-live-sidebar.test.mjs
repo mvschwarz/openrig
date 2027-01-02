@@ -47,29 +47,29 @@ test("an agent: what it has, what waits (longest first), what it finished since 
 });
 
 test("the slice's reading: names link to the agents, a stuck one offers to ask its agent, an untitled request says so", () => {
-  const out = toHtml(sliceTpl({ requests: map(built, { ...check, title: null }), now: NOW, from: FROM, stuck: CORE, place: () => ({ title: "Online orders", missionTitle: "New website", step: "In review" }) }, "site/02-orders", ctx));
+  const out = toHtml(sliceTpl({ read: "complete", requests: map(built, { ...check, title: null }), now: NOW, from: FROM, stuck: CORE, place: () => ({ title: "Online orders", missionTitle: "New website", step: "In review" }) }, "site/02-orders", ctx));
   assert.match(out, /New website · In review/); assert.match(out, /Waiting for reviewer for 2h 40m; nobody has picked it up\./); assert.match(out, /class="wait late"/);
-  const quiet = toHtml(sliceTpl({ requests: map(built, { ...check, st: "claim", since: min(100) }), now: NOW, from: FROM, stuck: new Map([["b", { kind: "stalled", since: new Date(min(100)).toISOString() }]]) }, "site/02-orders", ctx));
+  const quiet = toHtml(sliceTpl({ read: "complete", requests: map(built, { ...check, st: "claim", since: min(100) }), now: NOW, from: FROM, stuck: new Map([["b", { kind: "stalled", since: new Date(min(100)).toISOString() }]]) }, "site/02-orders", ctx));
   assert.match(quiet, /reviewer has had it for 1h 40m with no sign of work\./, "a claim Core reads as stalled");
-  assert.doesNotMatch(toHtml(sliceTpl({ requests: map(built, check), now: NOW, from: FROM }, "site/02-orders", ctx)), /Ask reviewer|late/, "no judgement (a past moment, or not known): no stuck words");
+  assert.doesNotMatch(toHtml(sliceTpl({ read: "complete", requests: map(built, check), now: NOW, from: FROM }, "site/02-orders", ctx)), /Ask reviewer|late/, "no judgement (a past moment, or not known): no stuck words");
   assert.match(out, /href="\/agents\/reviewer@bakery\?about=b">Ask reviewer about it</);
   assert.match(out, /href="\/agents\/maker@bakery"/); assert.match(out, /Untitled request/);
-  assert.match(toHtml(sliceTpl({ requests: new Map(), now: NOW, from: FROM }, "site/09-none", ctx)), /Nobody has been asked yet\./);
+  assert.match(toHtml(sliceTpl({ read: "complete", requests: new Map(), now: NOW, from: FROM }, "site/09-none", ctx)), /Nobody has been asked yet\./);
 });
 
 test("two agents with one short name on different teams are told apart; everyone else stays short", () => {
   const name = namesOf(["qa@website", "qa@deliveries", "maker@bakery", "maker@bakery", null]);
   assert.deepEqual(["qa@website", "qa@deliveries", "maker@bakery", null].map(name), ["qa · website", "qa · deliveries", "maker", "someone"]);
-  const out = toHtml(sliceTpl({ requests: map({ ...built, to: "qa@website" }, { ...check, to: "qa@deliveries" }), now: NOW, from: FROM, stuck: CORE }, "site/02-orders", ctx));
+  const out = toHtml(sliceTpl({ read: "complete", requests: map({ ...built, to: "qa@website" }, { ...check, to: "qa@deliveries" }), now: NOW, from: FROM, stuck: CORE }, "site/02-orders", ctx));
   assert.match(out, /Waiting for qa · deliveries for 2h 40m; nobody has picked it up\./); assert.match(out, /href="\/agents\/qa@website"[^>]*>qa · website</); assert.match(out, />lead</);
 });
 
 test("the agent's reading: each entry links to its slice, work in no slice says so, a long history is cut and counted, and text is escaped", () => {
   const many = Array.from({ length: EARLIER_MAX + 4 }, (_, i) => rq(`n${i}`, { st: "done", how: "done", since: min(20 + i), doneAt: min(20 + i) }));
-  const out = toHtml(agentTpl({ requests: map(rq("x", { title: "<img src=x>", st: "claim", since: min(3), slice: null }), ...many), now: NOW, from: FROM }, "maker@bakery", ctx));
+  const out = toHtml(agentTpl({ read: "complete", requests: map(rq("x", { title: "<img src=x>", st: "claim", since: min(3), slice: null }), ...many), now: NOW, from: FROM }, "maker@bakery", ctx));
   assert.match(out, /Working on 1 thing\./); assert.match(out, /Not in a slice/); assert.match(out, /And 4 more\./);
   assert.match(out, /href="\/work\/mission\/site\/02-orders"/); assert.match(out, /&lt;img src=x&gt;/); assert.doesNotMatch(out, /<img/);
-  assert.match(toHtml(agentTpl({ requests: new Map(), now: NOW, from: FROM }, "maker@bakery", ctx)), /Free right now\..*Nothing finished yet\./s);
+  assert.match(toHtml(agentTpl({ read: "complete", requests: new Map(), now: NOW, from: FROM }, "maker@bakery", ctx)), /Free right now\..*Nothing finished yet\./s);
 });
 
 test("a plain click opens the reading beside the page; a modified click follows the link; people have no reading", () => {
@@ -84,7 +84,7 @@ test("a plain click opens the reading beside the page; a modified click follows 
 test("a cold slice link carries its project and never includes a namesake project's requests", () => {
   const requests = map(rq("green", { project: "green", title: "Green only" }), rq("blue", { project: "blue", title: "Blue only" }));
   assert.equal(sliceRef("site", "02-orders", "green"), "green/site/02-orders");
-  const h = toHtml(sliceTpl({ requests, now: NOW, from: FROM }, "green/site/02-orders", ctx));
+  const h = toHtml(sliceTpl({ read: "complete", requests, now: NOW, from: FROM }, "green/site/02-orders", ctx));
   assert.match(h, /Green only/); assert.doesNotMatch(h, /Blue only/);
 });
 
@@ -133,9 +133,9 @@ test("same-named agents are told apart by rig, and by machine too when their rig
 // moment and its requests were put together (never "Just asked" for one asked later).
 test("a reading at a past moment leaves out requests asked after it", () => {
   const later = rq("c", { asked: NOW + 5 * 60_000, since: NOW + 5 * 60_000 });
-  const slice = toHtml(sliceTpl({ requests: map(built, check, later), now: NOW, from: FROM }, "site/02-orders", ctx));
+  const slice = toHtml(sliceTpl({ read: "complete", requests: map(built, check, later), now: NOW, from: FROM }, "site/02-orders", ctx));
   assert.doesNotMatch(slice, /Request c|Just asked/, "the slice: not asked yet at this moment");
   assert.match(slice, /Request b/);
-  const agent = toHtml(agentTpl({ requests: map(built, check, later), now: NOW, from: FROM }, "maker@bakery", ctx));
+  const agent = toHtml(agentTpl({ read: "complete", requests: map(built, check, later), now: NOW, from: FROM }, "maker@bakery", ctx));
   assert.doesNotMatch(agent, /Request c|Just asked/, "the agent: not asked yet at this moment");
 });

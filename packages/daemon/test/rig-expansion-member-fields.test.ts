@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
+import { readClaudeDenyInsteadOfPrompting, readClaudePermissionRules } from "../src/domain/claude-permission-rules.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 
@@ -88,6 +89,25 @@ describe("expansion member fidelity", () => {
     expect(bindings).toHaveLength(1);
   });
 
+  it.each(["canonical", "camel", "single-add"])("%s preserves false prompt handling without creating a rule policy", async path => {
+    const rig = setup.rigRepo.createRig("prompt-rig");
+    if (path === "single-add") {
+      const seed = await setup.rigExpansionService.expand({ rigId: rig.id, pod: { id: "qa", label: "QA",
+        members: [{ id: "terminal", runtime: "terminal", agentRef: "builtin:terminal", profile: "none", cwd: "/synthetic" }], edges: [] } });
+      expect(seed.ok).toBe(true);
+      const response = await setup.app.request(`/api/rigs/${rig.id}/pods/qa/members`, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rigRoot: "/project/rig", member: { ...member(), claude_deny_instead_of_prompting: false } }) });
+      expect(response.status).toBe(201);
+    } else {
+      const response = await routeExpand(rig.id, { ...member(), [path === "camel" ? "claudeDenyInsteadOfPrompting" : "claude_deny_instead_of_prompting"]: false });
+      expect(response.status).toBe(201);
+    }
+    const node = setup.rigRepo.getRig(rig.id)!.nodes.find(n => n.logicalId === "qa.reviewer")!;
+    expect(readClaudeDenyInsteadOfPrompting(db, node.id)).toBe(false);
+    expect(readClaudePermissionRules(db, node.id)).toBeUndefined();
+    expect(bindings).toHaveLength(1);
+  });
+
   it("passes canonical member fields intact to the one validator instead of whitelisting them", async () => {
     const rig = setup.rigRepo.createRig("field-rig");
     const spy = vi.spyOn(setup.podInstantiator, "materializeStructured").mockResolvedValue({ ok: false, code: "validation_failed", errors: ["stop at validator"] });
@@ -152,5 +172,18 @@ describe("expansion member fidelity", () => {
     const rig = setup.rigRepo.createRig("malformed-member");
     const response = await routeExpand(rig.id, null);
     expect(response.status).toBe(400); expect(bindings).toHaveLength(0);
+  });
+
+  // A fragment added to a running rig may carry a cross-pod edge to a live seat that is not in
+  // the fragment; launch must ignore it, not refuse the expansion as a cycle.
+  it.each(["delegates_to", "spawned_by"])("expand ignores a %s edge to a live seat outside the fragment", async (kind) => {
+    const rig = setup.rigRepo.createRig("cross-edge-rig");
+    const seed = await setup.rigExpansionService.expand({ rigId: rig.id, pod: { id: "qa", label: "QA",
+      members: [{ id: "terminal", runtime: "terminal", agentRef: "builtin:terminal", profile: "none", cwd: "/tmp" }], edges: [] } });
+    expect(seed.ok).toBe(true);
+    const result = await setup.rigExpansionService.expand({ rigId: rig.id, rigRoot: "/project/rig",
+      pod: { id: "web", label: "Web", members: [member()], edges: [] },
+      crossPodEdges: [{ from: "web.reviewer", to: "qa.terminal", kind }] });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, status: "ok", nodes: [{ logicalId: "web.reviewer", status: "launched" }] });
   });
 });
