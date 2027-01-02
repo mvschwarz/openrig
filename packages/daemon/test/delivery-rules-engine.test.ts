@@ -2017,3 +2017,137 @@ describe("#5234 — a person's delay before a permission-prompt alert posts, end
     expect(notesOf(alert!.qitemId).filter((n) => n.startsWith("ladder-exhausted:"))).toHaveLength(1);
   });
 });
+
+describe("delivery-deferral parseContext malformed-spec guards", () => {
+  let db: Database.Database;
+  let repo: QueueRepository;
+  let jobs: WatchdogJobsRepository;
+
+  beforeEach(() => {
+    db = createAllMigrationsTestDb();
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    jobs = new WatchdogJobsRepository(db);
+  });
+
+  afterEach(() => db.close());
+
+  function registerRawJob(specYaml: string): string {
+    return jobs.register({
+      policy: "delivery-deferral",
+      specYaml,
+      targetSession: "alex@external",
+      intervalSeconds: 60,
+      registeredBySession: "daemon@kernel",
+    }).jobId;
+  }
+
+  it("falls back to raw occupant token on malformed percent-encoding instead of throwing URIError", async () => {
+    const row = await repo.create({ sourceSession: "a@r", destinationSession: "alex@external", body: "x", nudge: false });
+    const armedAt = "2026-11-01T10:00:00.000Z";
+    const jobId = registerRawJob([
+      "context:",
+      `  qitemId: "${row.qitemId}"`,
+      `  entityId: "alex"`,
+      "  minutes: 10",
+      `  armedAt: "${armedAt}"`,
+      `  notificationKey: "${row.qitemId}:ep1"`,
+      `  kind: "permission-alert-delay"`,
+      `  occupants: "bad%ZZ@rig,good%40rig,%E0%A4%A"`,
+    ].join("\n"));
+
+    const seenOccupants: Array<readonly string[]> = [];
+    const deliver = vi.fn(async () => ({ ok: true }));
+
+    // Before fireAt: evaluates cleanly without throwing URIError and does not dispatch early.
+    const beforeDue = await fireDeliveryDeferralIfDue({
+      jobsRepo: jobs,
+      queueRepo: repo,
+      jobId,
+      deliverInterrupt: deliver,
+      permissionAlertState: (check) => {
+        seenOccupants.push(check.occupants);
+        return "owed";
+      },
+      now: new Date(Date.parse(armedAt) + 5 * 60_000),
+    });
+    expect(beforeDue).toEqual({ fired: false, permissionAlertDelay: true });
+    expect(seenOccupants).toEqual([["bad%ZZ@rig", "good@rig", "%E0%A4%A"]]);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(jobs.getById(jobId)!.state).toBe("active");
+
+    // Once due: dispatches normally through both fireDeliveryDeferralIfDue and policy.evaluate.
+    const afterDue = await fireDeliveryDeferralIfDue({
+      jobsRepo: jobs,
+      queueRepo: repo,
+      jobId,
+      deliverInterrupt: deliver,
+      permissionAlertState: () => "owed",
+      now: new Date(Date.parse(armedAt) + 11 * 60_000),
+    });
+    expect(afterDue).toEqual({ fired: false, permissionAlertDelay: true });
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { label: "non-numeric minutes", minutes: "abc", armedAt: "2026-11-01T10:00:00.000Z", kind: null },
+    { label: "NaN minutes", minutes: "NaN", armedAt: "2026-11-01T10:00:00.000Z", kind: null },
+    { label: "Infinity minutes", minutes: "Infinity", armedAt: "2026-11-01T10:00:00.000Z", kind: null },
+    { label: "whitespace-only quoted minutes", minutes: `"   "`, armedAt: "2026-11-01T10:00:00.000Z", kind: null },
+    { label: "overflow minutes", minutes: "1e308", armedAt: "2026-11-01T10:00:00.000Z", kind: null },
+    { label: "unparseable armedAt", minutes: "30", armedAt: "not-a-date", kind: null },
+    { label: "unparseable armedAt on permission-alert-delay", minutes: "10", armedAt: "not-a-date", kind: "permission-alert-delay" },
+  ])("fails closed and marks job terminal without firing on $label", async ({ minutes, armedAt, kind }) => {
+    const row = await repo.create({ sourceSession: "a@r", destinationSession: "alex@external", body: "x", nudge: false });
+    const jobId = registerRawJob([
+      "context:",
+      `  qitemId: "${row.qitemId}"`,
+      `  entityId: "alex"`,
+      `  minutes: ${minutes}`,
+      `  armedAt: "${armedAt}"`,
+      `  notificationKey: "${row.qitemId}:ep-bad"`,
+      ...(kind ? [`  kind: "${kind}"`, `  occupants: "seat%40rig"`] : []),
+    ].join("\n"));
+
+    const deliver = vi.fn(async () => ({ ok: true }));
+    const res = await fireDeliveryDeferralIfDue({
+      jobsRepo: jobs,
+      queueRepo: repo,
+      jobId,
+      deliverInterrupt: deliver,
+      now: new Date("2026-11-01T10:05:00.000Z"),
+    });
+    expect(res).toEqual({ fired: false });
+    expect(deliver).not.toHaveBeenCalled();
+    expect(jobs.getById(jobId)!.state).toBe("terminal");
+  });
+
+  it("valid control: preserves encoded occupants (including %, comma, @) and zero-minute deferrals", async () => {
+    const row = await repo.create({ sourceSession: "a@r", destinationSession: "alex@external", body: "x", nudge: false });
+    const armedAt = new Date("2026-11-01T10:00:00.000Z");
+    const { jobId } = armDeliveryDeferral({
+      jobsRepo: jobs,
+      queueRepo: repo,
+      qitemId: row.qitemId,
+      entityId: "alex",
+      minutes: 0,
+      notificationKey: `${row.qitemId}:ep-ok`,
+      permissionAlertDelay: { occupants: ["seat,1@rig", "100%@rig"] },
+      now: armedAt,
+    });
+
+    const seenOccupants: Array<readonly string[]> = [];
+    const deliver = vi.fn(async () => ({ ok: true }));
+    const policy = makeDeliveryDeferralPolicy({
+      jobsRepo: jobs,
+      queueRepo: repo,
+      deliverInterrupt: deliver,
+      permissionAlertState: (check) => {
+        seenOccupants.push(check.occupants);
+        return "owed";
+      },
+    });
+    await policy.evaluate({ jobId } as never);
+    expect(seenOccupants).toEqual([["seat,1@rig", "100%@rig"]]);
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+});

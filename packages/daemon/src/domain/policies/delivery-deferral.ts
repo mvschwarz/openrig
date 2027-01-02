@@ -146,6 +146,14 @@ export interface FireDeliveryDeferralInput {
   now?: Date;
 }
 
+function decodeOccupant(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function parseContext(specYaml: string): DeferralContext | null {
   const grab = (k: string): string | null => {
     const m = specYaml.match(new RegExp(`${k}:\\s*"?([^"\\n]+)"?`));
@@ -153,12 +161,18 @@ function parseContext(specYaml: string): DeferralContext | null {
   };
   const qitemId = grab("qitemId");
   const entityId = grab("entityId");
-  const minutes = grab("minutes");
+  const minutesRaw = grab("minutes");
   const armedAt = grab("armedAt");
   const notificationKey = grab("notificationKey");
-  if (!qitemId || !entityId || !minutes || !armedAt || !notificationKey) return null;
-  const occupants = (grab("occupants") ?? "").split(",").filter(Boolean).map((o) => decodeURIComponent(o));
-  return { qitemId, entityId, minutes: Number(minutes), armedAt, notificationKey, kind: grab("kind"), occupants };
+  if (!qitemId || !entityId || !minutesRaw || !armedAt || !notificationKey) return null;
+  const minutesText = minutesRaw.trim();
+  const minutes = Number(minutesText);
+  const armedAtMs = Date.parse(armedAt);
+  if (!minutesText || !Number.isFinite(minutes) || !Number.isFinite(armedAtMs) || !Number.isFinite(armedAtMs + minutes * 60_000)) {
+    return null;
+  }
+  const occupants = (grab("occupants") ?? "").split(",").filter(Boolean).map(decodeOccupant);
+  return { qitemId, entityId, minutes, armedAt, notificationKey, kind: grab("kind"), occupants };
 }
 
 /** Fire the deferral iff due — v3 (dual-rebind repair, R1 76a8cfd1 + R2
