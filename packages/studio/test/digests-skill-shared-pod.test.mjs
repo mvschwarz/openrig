@@ -355,6 +355,19 @@ test("an undated post after the day's draft was posted is a new post, not a corr
   assert.equal(fs.readFileSync(path.join(w.pressDir, D0, "posts", "starter--dev.md"), "utf8"), first);
 });
 
+test("a day's post drafted later with --date never takes that day's unwritten daily window, so the next post starts at the last one", { skip }, async (t) => {
+  const w = world(t, { rigs: ["starter"] });
+  await w.post("starter", "2030-01-13T05:00:00Z");
+  // The day's 05:00 draft is gathered but never written; that night the day is written from a draft of its own day (--date).
+  await w.draft("starter", `${D0}T05:00:00Z`);
+  await run$(process.execPath, [script, "draft", "post", "--pod", "dev", "--date", D0, ...w.where, "--out", w.out], { env: w.env("starter", `${D1}T02:00:00Z`) });
+  const day = JSON.parse(fs.readFileSync(w.out, "utf8"));
+  await w.write("starter", { ...day, title: "starter news", summary: "Done.", lines: [{ who: "dev-lead@starter", what: "Work finished.", links: [] }] }, `${D1}T02:05:00Z`);
+  assert.deepEqual(w.posts(D0), ["starter--dev.md"]);
+  // That post told the day itself, not the window from the last post, so the next daily post still starts where the last one ended.
+  assert.equal((await w.draft("starter", `${D1}T05:00:00Z`)).since, "2030-01-13T05:00:00.000Z");
+});
+
 test("another rig's running own-pod reminder doesn't hide that this rig's stopped, when its old post is under the bare name", { skip }, async (t) => {
   const w = world(t, { jobs: [reminder("build")] });
   w.oldPost("starter", D0, "2030-01-13T05:00:00.000Z", `${D0}T05:00:00.000Z`);
