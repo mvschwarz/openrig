@@ -1326,7 +1326,8 @@ async function main(argv) {
       return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", ...rest, rules: POST_RULES, ...(label ? { label } : {}),
         ...(other ? { rig } : {}), ...(host ? { host } : {}),
         // daily: this is the team's daily post and the window it covers; write post records it in Studio's data folder, so the next window starts there.
-        ...(since != null ? { since: new Date(since).toISOString(), daily: { since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() } } : {}),
+        // A --date draft gathers that owner day, not a window: `daily: false` says so, and write post never gives it another draft's window.
+        ...(since != null ? { since: new Date(since).toISOString(), daily: { since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() } } : flags.date ? { daily: false } : {}),
         ...(others?.posts.length ? { otherPosts: others.posts, otherPostsNote: "Other agents posted these since your team's last post. Link each one that matters in a line of this post." } : {}),
         // A quiet day still gets its post: the quiet-day lines, with every decision waiting on the person linked (not only this team's:
         // the waiting decisions may belong to another pod than the lead's, and a "nothing waits" that only counted this pod skipped the post).
@@ -1341,7 +1342,8 @@ async function main(argv) {
       // Any other post (no draft post behind it) gives its words only. Its day is today in the owner's zone, its author is the seat writing
       // it, and its id comes from its title, so a second post the same day is a post of its own, never a new version of the first.
       // A daily draft rewritten without its `daily` block: the window draft post kept is its window, under its team's id and day.
-      if (!draft.daily) {
+      // A --date draft (`daily: false`) told its owner day, so it has no window to find.
+      if (!draft.daily && draft.daily !== false) {
         // `team` is a pod's name, not a post's id: another rig can have a pod of that name.
         const id = press && press.SLUG.test(draft.id ?? "") ? draft.id : slugOf(draft.id);
         const kept = keptDraft(records, { id, pod: id ? null : slugOf(draft.team), rig: draft.rig ?? null, date: String(draft.date ?? "").trim() || null, author: String(draft.author ?? "").trim() || me(), now: nowOf() });
