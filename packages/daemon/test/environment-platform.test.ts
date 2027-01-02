@@ -64,6 +64,12 @@ function fixture() {
     expect(response.status, JSON.stringify(await response.clone().json())).toBeLessThan(300);
   };
   return { root, db, resources, files, driver, input, request, create, task, project, health: () => f.app.request("/healthz"),
+    app: () => f.app,
+    rawPost: (path: string, body: string) => f.app.request(`/api/environments${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-openrig-session": "coordinator@environment-fixture" },
+      body,
+    }),
     counts: () => ({ creates, downloads }), loseCreate: () => { loseCreate = true; }, restart: () => { f = build(); } };
 }
 
@@ -238,4 +244,65 @@ it("reports an already-bound seat as a typed conflict", async () => {
   const f = fixture(); expect((await f.create()).status).toBe(201);
   const result = await f.request("/create", { ...f.input, bindingId: "other-binding", operationId: "other-create" });
   expect(result.status).toBe(409); expect(result.body.code).toBe("environment_seat_bound");
+});
+
+describe("environment routes malformed JSON and corrupt receipt handling", () => {
+  const postPaths = [
+    "/create",
+    "/attach",
+    "/binding-one/validate",
+    "/binding-one/export",
+    "/binding-one/effect",
+    "/binding-one/checkpoint",
+    "/binding-one/recreate",
+    "/binding-one/completion",
+  ];
+
+  it.each(postPaths)("POST %s returns 400 invalid_environment_request instead of 503 on malformed or non-object JSON", async (path) => {
+    const f = fixture();
+    for (const raw of ["{bad", "", "null", "[]", '"text"', "42"]) {
+      const res = await f.rawPost(path, raw);
+      expect(res.status, `${path} body=${raw}`).toBe(400);
+      expect(await res.json()).toEqual({
+        code: "invalid_environment_request",
+        error: "Request body must be a JSON object",
+      });
+    }
+    expect(f.counts().creates).toBe(0);
+    expect(f.db.prepare("SELECT count(*) AS n FROM environment_operations").get()).toEqual({ n: 0 });
+  });
+
+  it("keeps a body-stream TypeError on 503 environment_unconfirmed rather than 400", async () => {
+    const f = fixture();
+    const body = new ReadableStream({
+      pull(controller) {
+        controller.error(new TypeError("body stream failed"));
+      },
+    });
+    const req = new Request("http://localhost/api/environments/create", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-openrig-session": "coordinator@environment-fixture" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    const res = await f.app().request(req);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: "environment_unconfirmed" });
+  });
+
+  it("GET /:bindingId returns 200 with null receipt for a corrupt receipt_json row while keeping valid receipts intact", async () => {
+    const f = fixture();
+    expect((await f.create()).status).toBe(201);
+    f.db.prepare(
+      "INSERT INTO environment_operations(operation_id,binding_id,kind,request_json,state,receipt_json) VALUES ('corrupt-op','binding-one','effect','{}','confirmed','{truncated')",
+    ).run();
+
+    const res = await f.request("/binding-one");
+    expect(res.status).toBe(200);
+    expect(res.body.bindingId).toBe("binding-one");
+    const ops = res.body.operations as Array<{ operationId: string; receipt: unknown }>;
+    expect(ops).toHaveLength(2);
+    expect(ops.find(op => op.operationId === "create-one")?.receipt).toMatchObject({ id: "immutable-resource-1" });
+    expect(ops.find(op => op.operationId === "corrupt-op")?.receipt).toBeNull();
+  });
 });
