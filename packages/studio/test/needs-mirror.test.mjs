@@ -837,7 +837,9 @@ test("a copy whose request now lives on another binding is closed there: not fou
   assert.equal(rec(w, A).done?.closed, "answered-here", "closed, not refused");
   assert.deepEqual(w.s.writes.filter((x) => /answered-elsewhere$/.test(x.p)).map((x) => x.p.split("/")[4]), ["netb-0000example0000000c", "netb-0000example0000000d"]);
   // A copy with no binding recorded (filed uncertain, or adopted), the preferred one not its owner: every listed binding is tried.
-  const v = askCore(t); await v.settle(); delete rec(v, A).sent.binding;
+  const v = askCore(t); await v.settle();
+  await storeFor(v.cfg).update("mirror", (d) => { const { binding: _b, ...sent } = d.cards[A].sent; return { data: { ...d, cards: { ...d.cards, [A]: { ...d.cards[A], sent } } }, result: null }; });
+  assert.equal(rec(v, A).sent.binding, undefined, "kept with no binding, as a copy filed before bindings were recorded");
   v.s.more = ["netb-0000example0000000e"]; v.s.owner = "netb-0000example0000000e";
   v.s.items = []; v.s.rows[A].state = "done"; v.later(); await v.pass();
   assert.equal(rec(v, A).done?.closed, "answered-here");
