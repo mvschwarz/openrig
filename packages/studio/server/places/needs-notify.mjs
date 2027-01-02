@@ -445,7 +445,7 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         // Open again here: a close tried earlier is over, so a later close starts its own window.
         if (c.closeTries !== undefined || c.closeSince !== undefined) { const { closeTries: _t, closeSince: _s, ...rest } = c; cards[id] = rest; }
         if (!row) { if (r?.status === 404 && t - Date.parse(c.sent.at) >= LOST_MS) cards[id] = again(cards[id] ?? c); continue; }   // never reached Core: again later
-        if (row.state === "failed") { cards[id] = again(c); continue; }   // the network couldn't take it: again later, as a new attempt
+        if (row.state === "failed") { cards[id] = again(cards[id] ?? c); continue; }   // the network couldn't take it: again later, as a new attempt (the cleared close window kept)
         if (row.state !== "done") continue;
         // Core closed the copy while the card looked open here. Core records the network's answer on the card before it closes the copy,
         // so the card is read again: this pass's list may be from before that.
@@ -611,11 +611,14 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         // The card's id and nothing else: Core builds the copy's words from the card.
         r = await Promise.resolve(net.askOwnPerson({ requestId: req, mirrorOf: id })).catch(() => ({ unknown: true }));
         // Filed: which binding took it, so its close goes there (recorded after, as the record above must come before Core is asked).
-        if (r?.ok && typeof r.binding === "string" && cards[id]?.sent?.req === req) await record({ ...cards[id].sent, binding: r.binding });
+        // Filed, or maybe filed (an uncertain answer): which binding it went to, so its close goes there first.
+        if ((r?.ok || r?.unknown) && typeof r.binding === "string" && cards[id]?.sent?.req === req) await record({ ...cards[id].sent, binding: r.binding });
         // Another live copy of this card is already on the network (an earlier attempt Core still counts, or one an agent here made; either
         // carries the card's own words): this card follows THAT one, so closing the card here closes it.
         if (r?.code === "mirror_taken" && r.taken) {
-          cards[id] = { ...cards[id], sent: { ...cards[id].sent, req: r.taken, adopted: true }, reqs: [...new Set([...(cards[id].reqs ?? []), r.taken])] };
+          // Another live copy, adopted: which binding holds it isn't known (it can be another one), so none is kept; its close looks for it.
+          const { binding: _b, ...was } = cards[id].sent ?? {};
+          cards[id] = { ...cards[id], sent: { ...was, req: r.taken, adopted: true }, reqs: [...new Set([...(cards[id].reqs ?? []), r.taken])] };
           noteMirrored(r.taken); r = { ok: true, id: r.taken };
         }
         // No request was made at all (this team has no active network binding: none yet, or one that ended): nothing is spent, as the

@@ -675,7 +675,8 @@ function askCore(t, { old = false, items = [A] } = {}) {
     if (u.pathname === "/api/attention" && !u.searchParams.get("view")) return { status: 200, body: { items: [], perspective: { actingAs: { person: "owner@external" } } } };
     if (u.pathname === "/api/attention") return { status: 200, body: { items: s.items.map((id) => ({ kind: "action", id: `queue:${id}`, asker: "advisor-lead@kernel", summary: s.rows[id].summary })) } };
     if (u.pathname === "/api/network/bindings") return { status: 200, body: { bindings: s.join === "none" ? [] : s.join === "waiting" ? [{ id: s.listed ?? BINDING, nodeId: "n1", localSession: BOUND, hubSeat: HUB, state: "active", ...(s.lastError ? { lastError: s.lastError } : {}) }]
-      : [{ id: s.listed ?? BINDING, nodeId: "n1", localSession: BOUND, hubSeat: HUB, connectionId: "con_lead", networkId: NET, state: s.join === "ended" ? "revoked" : "active" }] } };
+      : [{ id: s.listed ?? BINDING, nodeId: "n1", localSession: BOUND, hubSeat: HUB, connectionId: "con_lead", networkId: NET, state: s.join === "ended" ? "revoked" : "active" },
+        ...(s.more ?? []).map((id) => ({ id, nodeId: "n1", localSession: BOUND, hubSeat: HUB, connectionId: "con_lead", networkId: NET, state: "active" }))] } };
     if (/\/peers$/.test(u.pathname)) return { status: 200, body: { bindingId: BINDING, hubSeat: HUB, team } };
     const m = /^\/api\/queue\/([^/]+)$/.exec(u.pathname), id = m ? decodeURIComponent(m[1]) : "";
     if (m && s.unread === id) return { status: 500, body: null };
@@ -702,9 +703,11 @@ function askCore(t, { old = false, items = [A] } = {}) {
       s.rows[b.requestId] ??= { qitemId: b.requestId, state: "blocked", summary: `To ${b.peer} via network hub: ${b.summary}`, tags: ["network-direction:outbound", `network-peer:${b.peer}`] };
       return { status: 201, body: { state: "sent", localQitemId: b.requestId } };
     }
-    const ae = /^\/api\/network\/bindings\/[^/]+\/requests\/([^/]+)\/answered-elsewhere$/.exec(p);
+    const ae = /^\/api\/network\/bindings\/([^/]+)\/requests\/([^/]+)\/answered-elsewhere$/.exec(p);
     if (ae) {
-      const req = decodeURIComponent(ae[1]); s.elsewhere.push(req);
+      const req = decodeURIComponent(ae[2]); s.elsewhere.push(req);
+      // Core looks the request up on the binding named (WHERE local_qitem_id = ? AND binding_id = ?): not its owner, not found there.
+      if (s.owner && decodeURIComponent(ae[1]) !== s.owner) return { status: 404, body: { error: "request_not_found" } };
       if (old) return { status: 404, body: null };
       if (s.elsewhereStatus.length) return s.elsewhereStatus.shift();
       // As Core decides it: by the card's own row, never by whether Needs you lists it.
@@ -826,6 +829,24 @@ test("askPerson: a network answer Core couldn't record on the card leaves it ope
   assert.deepEqual([rec(x, A).done.closed, rec(x, A).done.unplaced], ["canceled", undefined]); assert.equal(x.lines.some((l) => /couldn't record/.test(l)), false);
 });
 
+test("a copy whose request now lives on another binding is closed there: not found on the recorded one, the others are tried", async (t) => {
+  // The receipt was carried to a successor binding (Core's reconcile): the recorded one answers request_not_found, the preferred finds it.
+  const w = askCore(t); await w.settle();
+  w.s.listed = "netb-0000example0000000d"; w.s.owner = "netb-0000example0000000d";
+  w.s.items = []; w.s.rows[A].state = "done"; w.later(); await w.pass();
+  assert.equal(rec(w, A).done?.closed, "answered-here", "closed, not refused");
+  assert.deepEqual(w.s.writes.filter((x) => /answered-elsewhere$/.test(x.p)).map((x) => x.p.split("/")[4]), ["netb-0000example0000000c", "netb-0000example0000000d"]);
+  // A copy with no binding recorded (filed uncertain, or adopted), the preferred one not its owner: every listed binding is tried.
+  const v = askCore(t); await v.settle(); delete rec(v, A).sent.binding;
+  v.s.more = ["netb-0000example0000000e"]; v.s.owner = "netb-0000example0000000e";
+  v.s.items = []; v.s.rows[A].state = "done"; v.later(); await v.pass();
+  assert.equal(rec(v, A).done?.closed, "answered-here");
+  // Found on none of them: refused, as before.
+  const u = askCore(t); await u.settle(); u.s.owner = "netb-0000example0000000f";
+  u.s.items = []; u.s.rows[A].state = "done"; u.later(); await u.pass();
+  assert.equal(rec(u, A).done?.closed, "refused");
+});
+
 test("a copy is closed through the binding that filed it, though the preferred binding changed since", async (t) => {
   const w = askCore(t); await w.settle();
   assert.equal(rec(w, A).sent.binding, "netb-0000example0000000c", "the filing binding is recorded");
@@ -888,6 +909,19 @@ test("answered here: the network copy is closed once, from Core's record, with a
   const x = askCore(t); await x.settle(); x.s.items = []; x.s.rows[A].state = "done"; x.s.elsewhereStatus = [{ status: 409, body: { error: "not_a_mirrored_ask" } }];
   x.later(); await x.pass(); x.later(); await x.pass();
   assert.equal(x.s.elsewhere.length, 1); assert.deepEqual([rec(x, A).done.closed, rec(x, A).done.code], ["refused", "not_a_mirrored_ask"]);
+});
+
+test("a card open again whose copy failed is filed anew with a fresh close window: the old close tries aren't carried to the new copy", async (t) => {
+  const w = askCore(t); await w.settle();
+  // A close the hub didn't answer: counted, with its window's start.
+  w.s.items = []; w.s.rows[A].state = "done"; w.s.elsewhereStatus = [{ status: 503, body: { error: "hub_unavailable" } }];
+  w.later(); await w.pass();
+  assert.equal(rec(w, A).closeTries, 1); assert.ok(rec(w, A).closeSince);
+  // Open again here, and the network couldn't keep its copy: it's filed again later, as a new attempt, with no close tries of its own.
+  w.s.items = [A]; w.s.rows[A].state = "pending"; w.s.rows[rec(w, A).sent.req] = { ...w.s.rows[rec(w, A).sent.req], state: "failed" };
+  w.later(); await w.pass();
+  assert.equal(rec(w, A).sent, null, "filed again later");
+  assert.deepEqual([rec(w, A).closeTries, rec(w, A).closeSince], [undefined, undefined], "the new copy starts its own close window");
 });
 
 test("still open in Core (mirror_still_open) isn't a failure: never given up, asked every pass a few times, then every MIRROR_RETRY_MS", async (t) => {
@@ -999,7 +1033,7 @@ test("the network module: askOwnPerson and answeredElsewhere through Core's bind
     [taken(`${A} is already copied to the network.`)[0], { ok: false, refused: true, why: "Core refused it (409 mirror_taken).", code: "mirror_taken", taken: null }],
     [taken(`${A} is already copied to the network by request ${A}. Retry …`)[0], { ok: false, refused: true, why: "Core refused it (409 mirror_taken).", code: "mirror_taken", taken: null }],
     [taken(`${A} is already copied to the network by request ${EARLIER}0. Retry …`)[0], { ok: false, refused: true, why: "Core refused it (409 mirror_taken).", code: "mirror_taken", taken: null }],
-    [{ status: 503, body: { error: "hub_unavailable" } }, { unknown: true, id: req }]];
+    [{ status: 503, body: { error: "hub_unavailable" } }, { unknown: true, id: req, binding: "netb-1" }]];
   for (const [reply, want] of cases) {
     replies.push(reply); const r = await n.askOwnPerson(args);
     if (want === "unsupported") assert.equal(r.unsupported, true, JSON.stringify(reply)); else assert.deepEqual(r, want, JSON.stringify(reply));
