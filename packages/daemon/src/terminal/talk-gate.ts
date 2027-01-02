@@ -294,14 +294,15 @@ export class TalkGate {
   }
 
   /** A "!" where this viewer's line is unknown: it starts a line when the composer (else its prompt row) shows nothing typed. Neither
-   *  readable: taken as starting it, so the "!" is held back. */
+   *  readable: not known to start one, so the "!" goes, as typing does when its input can't be read (an unknown composer is never taken
+   *  as known empty). */
   private async startsLine(line: string | null): Promise<boolean> {
     if (line === "") return true;
     if (line !== null) return false;
-    // The composer reader first, else the prompt row on the screen (Codex's reader often can't say). Neither readable: taken as the line's
-    // start, so the "!" is held back rather than let into the agent's input, where a refusal at Enter would leave it.
+    // The composer reader first, else the prompt row on the screen (Codex's reader often can't say). Only a positively read empty one
+    // starts the line.
     const shown = (await this.composer()) ?? promptRowText(await this.screen());
-    return shown === null || shown.trim() === "";
+    return shown !== null && shown.trim() === "";
   }
 
   /**

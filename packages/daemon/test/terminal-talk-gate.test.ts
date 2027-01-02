@@ -260,10 +260,15 @@ describe("TalkGate", () => {
     const v = new TalkGate({ ...probe({ screen: composer("❯ make it so") }), composer: async () => null });
     await v.admit({ type: "keys", keys: ["Up"] });
     expect(await v.admit({ type: "text", text: "!" })).toEqual({ ok: true });
-    // Nothing readable at all: a ! that may start a line is held back, never let into the agent's input.
+    // Neither the composer nor its prompt row can be read: the line isn't known to start there, so the ! goes, as typing does when its
+    // input can't be read (an unknown composer is never taken as known empty). Only a positively empty composer or prompt row (above) holds it.
     const w = new TalkGate({ ...probe({ screen: null }), composer: async () => null });
     await w.admit({ type: "keys", keys: ["Up"] });
-    expect(await w.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });
+    expect(await w.admit({ type: "text", text: "!" })).toEqual({ ok: true });
+    // The screen is read but draws no prompt row (the agent is redrawing): the same.
+    const x = new TalkGate({ ...probe({ screen: "Claude Code is drawing\n" }), composer: async () => null });
+    await x.admit({ type: "keys", keys: ["Up"] });
+    expect(await x.admit({ type: "text", text: "!" })).toEqual({ ok: true });
   });
 
   it("the terminal's focus reports (ESC [ I, ESC [ O) aren't typing: they pass and leave this viewer's line as it was, so a ! after them still starts it", async () => {
