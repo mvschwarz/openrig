@@ -86,9 +86,12 @@ const REQUEST_LIMIT = 50;
 /** The states a hub item ends in. A handed-off one ends at its successor, which is followed while it can be read. */
 const HUB_FINAL = new Set(["done", "canceled", "denied", "failed"]);
 const LOCAL_CLOSED = new Set(["done", "canceled", "denied", "failed", "handed-off"]);
-/** A request's unsettled receipt whose notes a carried message brought but couldn't be delivered here: reconcile reads the request's
- *  notes again before it settles, even once it's closed here. */
+/** A request's receipt whose notes a carried message brought but couldn't be delivered here: reconcile reads the request's notes again
+ *  before it settles, whatever happens to its local item meanwhile. One opened again after it settled keeps its outcome after a colon
+ *  (`notes_owed:done`), given back when it settles again. */
 const NOTES_OWED = "notes_owed";
+const owedOutcome = (outcome: string | null): string | null | undefined =>
+  outcome === NOTES_OWED ? null : outcome?.startsWith(`${NOTES_OWED}:`) ? outcome.slice(NOTES_OWED.length + 1) : undefined;
 /** How many local handoffs a local item's chain is followed through, for its result and its turn to report. */
 export const FINAL_ITEM_HOPS = 20;
 
@@ -1661,8 +1664,10 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       // A mirror's copy is withdrawn on the network before its card is free for another request, so an open card never has two
       // live copies (CodeRabbit on #5601). A withdrawal the hub doesn't confirm keeps the slot; the next pass tries again.
       if (receipt.mirror_of) { await finishClosedMirrorRequest(deps, hub, receipt, now); continue; }
-      // A note a carried message brought that couldn't be written here: read the request's notes again, and settle once they're in.
-      if (receipt.outcome === NOTES_OWED) {
+      // A note a carried message brought that couldn't be written here: read the request's notes again, and settle once they're in,
+      // with the outcome it had before, if it had settled.
+      const was = owedOutcome(receipt.outcome);
+      if (was !== undefined) {
         let shown: HubItem;
         try { shown = await hub.show(receipt.hub_qitem_id); } catch (error) {
           if (error instanceof HubError && error.kind === "revoked") throw error;
@@ -1671,6 +1676,7 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
           continue;
         }
         if (shown.notes?.length && !(await deliverRequestNotes(deps, binding, hub, { receipt, local }, shown))) continue;
+        if (was && was !== "local_closed") { settle(deps, receipt, was, now, receipt.last_error); continue; }
       }
       settle(deps, receipt, "local_closed", now);
       continue;
@@ -2014,14 +2020,14 @@ function teamEntries(team: Record<string, unknown>): Array<{ connection: string;
       name: typeof e.label === "string" && e.label.trim() ? e.label.trim() : typeof e.name === "string" ? e.name.trim() : "" }));
 }
 
-/** Who a note on a request is for now: the seat holding the request's continuation (a carry to a replacement seat moves it, and a
- *  later handoff of it is followed), else, for a binding carried to another node, that node's seat, else the request's asker. */
+/** Who a note on a request is for now: the seat holding the request's continuation while it's still open (a carry to a replacement seat
+ *  moves it, and a later handoff of it is followed to its end). Otherwise the request's node's seat now: a carry moves the request to the
+ *  binding's new node, and a seat started again keeps its node. Else the request's asker. The request's own record isn't changed. */
 function noteRecipient(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, binding: NetworkBinding, target: { receipt: RequestRow; local: QueueItem }): string | null {
   const wait = continuation(deps, target.receipt);
-  const holder = wait ? handoffChain(deps.queueRepo, wait).at(-1)!.destinationSession : null;
-  if (holder && holder !== OPENRIG_SENDER) return holder;
-  if (target.receipt.node_id && target.receipt.node_id !== binding.nodeId) return currentSession(deps.db, binding.nodeId) ?? target.local.sourceSession;
-  return target.local.sourceSession;
+  const end = wait ? handoffChain(deps.queueRepo, wait).at(-1)! : null;
+  if (end && !LOCAL_CLOSED.has(end.state) && end.destinationSession !== OPENRIG_SENDER) return end.destinationSession;
+  return currentSession(deps.db, target.receipt.node_id || binding.nodeId) ?? target.local.sourceSession;
 }
 
 /** Brings a person's note (or any direct message the hub handed this binding) to the seat it's for: a note on the seat's own
@@ -2092,12 +2098,26 @@ async function deliverNetworkNote(deps: Pick<NetworkRequestDeps, "db" | "queueRe
 export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db" | "queueRepo" | "connect" | "hubTimeoutMs">, binding: NetworkBinding,
   messages: readonly HubCarriedMessage[], token?: string | null): Promise<void> {
   let total = 0, onRequest = 0, read = 0, copies = 0, other = 0, failed = 0;
-  // A note that couldn't be written here stays owed: its request's receipt is read again, before it settles, even once it's closed here
-  // (reconcile). Only when even that can't be recorded is the message kept for the next pass while the daemon runs.
+  // A note that couldn't be written here stays owed on its request's receipt, read again before it settles, whatever becomes of its local
+  // item meanwhile (reconcile):
+  //  - an unsettled receipt is marked owed, so a local close before the next pass still reads its notes;
+  //  - a settled one whose local item is closed (closed here, or ended on the hub) is opened again, keeping its outcome to give back.
+  //  A refused request (never on the hub) or a mirror's isn't opened again. Then, and when the mark can't be written, the message is
+  //  kept for the next pass while the daemon runs.
   const owe = (receipt: RequestRow, message: HubCarriedMessage) => {
-    // Only a request settled because it was closed here is opened again for it; an open one is read every pass anyway.
-    try { deps.db.prepare("UPDATE network_requests SET settled_at = NULL, outcome = ? WHERE local_qitem_id = ? AND outcome = 'local_closed'").run(NOTES_OWED, receipt.local_qitem_id); }
-    catch (error) {
+    try {
+      const row = deps.db.prepare("SELECT settled_at, outcome, mirror_of FROM network_requests WHERE local_qitem_id = ?").get(receipt.local_qitem_id) as
+        Pick<RequestRow, "settled_at" | "outcome" | "mirror_of"> | undefined;
+      if (row && owedOutcome(row.outcome) !== undefined && !row.settled_at) return;
+      const local = row ? deps.queueRepo.getById(receipt.local_qitem_id) : null;
+      const changed = !row ? 0
+        : !row.settled_at ? deps.db.prepare("UPDATE network_requests SET outcome = ? WHERE local_qitem_id = ? AND settled_at IS NULL AND outcome IS NULL").run(NOTES_OWED, receipt.local_qitem_id).changes
+        : !row.mirror_of && row.outcome !== "refused" && local && LOCAL_CLOSED.has(local.state)
+          ? deps.db.prepare("UPDATE network_requests SET settled_at = NULL, outcome = ? WHERE local_qitem_id = ? AND settled_at IS NOT NULL AND outcome IS ?")
+            .run(row.outcome && row.outcome !== "local_closed" ? `${NOTES_OWED}:${row.outcome}` : NOTES_OWED, receipt.local_qitem_id, row.outcome).changes
+          : 0;
+      if (!changed) leaveCarried(binding.id, [message]);
+    } catch (error) {
       console.warn(`[network] A note owed on ${receipt.local_qitem_id} couldn't be recorded (${error instanceof Error ? error.message : String(error)}); it's kept for the next pass.`);
       leaveCarried(binding.id, [message]);
     }

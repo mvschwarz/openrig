@@ -7337,6 +7337,63 @@ describe("network connector", () => {
         expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-owed-closed'").get()).toEqual({ settled: 1, outcome: "local_closed" });
       });
 
+      // A note a read for a route carried, whose note and message copy both can't be written now; then storage recovers.
+      const failingWrites = () => {
+        const create = repo.create.bind(repo);
+        const state = { failing: true, failed: 0 };
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (state.failing && (input.qitemId?.startsWith("qitem-netnote-") || input.qitemId?.startsWith("qitem-netmsg-"))) { state.failed++; throw new Error("disk full"); }
+          return create(input);
+        });
+        return { state, restore: () => spy.mockRestore() };
+      };
+      const close = (b: ReturnType<typeof bind>, id: string) =>
+        repo.update({ qitemId: id, actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+
+      // Red before: owed marked only a receipt already settled as closed here, so one still unsettled kept nothing, and the local close
+      // then settled it without a read.
+      it.each(["closed here before the note's writes failed", "closed here after they failed, before the next pass"] as const)(
+        "a note whose writes fail on a request not yet settled stays owed through a local close: a later pass reads it and delivers it, once (%s)", async (when) => {
+        const b = bind(), id = when.startsWith("closed here before") ? "req-owed-early" : "req-owed-late", X = networkHubRequestId(b, id);
+        await send(b.id, id);
+        if (when.startsWith("closed here before")) close(b, id);
+        note(X, DANA, "Check the totals.");
+        const writes = failingWrites();
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        carry = [copyOf(X, "Dana", lastAt(X), "Check the totals.")];
+        await listNetworkPeers(deps, bindings.get(b.id)!);
+        expect(writes.state.failed).toBeGreaterThanOrEqual(2);
+        if (!when.startsWith("closed here before")) close(b, id);
+        writes.state.failing = false;
+        await pass(b.id);
+        await pass(b.id);
+        writes.restore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Check the totals."]);
+        expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = ?").get(id)).toEqual({ settled: 1, outcome: "local_closed" });
+      });
+
+      // Red before: a receipt the hub's answer had settled was never opened again, so the failed note was spent.
+      it("a note whose writes fail on a request the hub already ended stays owed: a later pass delivers it, once, and the request keeps its outcome", async () => {
+        const b = bind(), X = networkHubRequestId(b, "req-owed-ended");
+        await send(b.id, "req-owed-ended");
+        answer(X, { state: "done", closureReason: "no-follow-on", resolution: "Fine." });
+        await pass(b.id);
+        expect(db.prepare("SELECT outcome FROM network_requests WHERE local_qitem_id = 'req-owed-ended'").get()).toEqual({ outcome: "done" });
+        note(X, DANA, "One more thing.");
+        const writes = failingWrites();
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        carry = [copyOf(X, "Dana", lastAt(X), "One more thing.")];
+        await pass(b.id);
+        expect(writes.state.failed).toBeGreaterThanOrEqual(2);
+        writes.state.failing = false;
+        await pass(b.id);
+        await pass(b.id);
+        writes.restore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: One more thing."]);
+        expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-owed-ended'").get()).toEqual({ settled: 1, outcome: "done" });
+        expect(repo.getById("req-owed-ended")).toMatchObject({ state: "done", resolution: "Fine." });
+      });
+
       // Red before: the latest person's note was matched by time and words alone, so Dana's note (the first alike) was cached as Lee's.
       it("two people's same words in one hub millisecond, the team unreadable: neither is named as the other, and both arrive", async () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-alike");
@@ -10589,6 +10646,41 @@ describe("network connector", () => {
       });
 
       // Red before: a note on the request went to the request's author, the retired seat, though its wait had moved to the new one.
+      // Red before: with no wait open to follow, the note went to the request's author, the retired seat: the carry had moved the request's
+      // node to the new one, so it didn't read as moved.
+      it.each(["no continuation (filed without one)", "a continuation finished at the old seat before the carry"] as const)("a person's note on a request whose binding was carried, with %s, reaches the new seat, once", async (how) => {
+        const { held, oldNode, lab } = await heldSeat();
+        const hubId = "qitem-netout-unanswered";
+        if (how.startsWith("no continuation")) {
+          // As a request filed with continuation: false: the request and its receipt, no wait.
+          await repo.create({ qitemId: "req-unanswered", sourceSession: OLD, destinationSession: OPENRIG_SENDER, body: "Review the release notes", nudge: false });
+          const at = new Date().toISOString();
+          db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256, created_at, hub_created_at)
+            VALUES ('req-unanswered', ?, ?, ?, ?, ?, ?, ?, ?, 'sha', ?, ?)`).run(held.id, oldNode, MCP, `${OLD}@${HOST}`, HELD, PEER, PEER_CONNECTION, hubId, at, at);
+        } else {
+          const waitId = await unansweredRequest(held, oldNode);
+          await repo.update({ qitemId: waitId, actorSession: OLD, state: "done", closureReason: "no-follow-on", resolution: "Resumed and finished." });
+        }
+        hub.add(hubId, "Review the release notes", PEER, PEER_CONNECTION);
+        relaunchRenamed(lab, oldNode);
+        expect((await carry(NEW, held.id)).status).toBe(200);
+        const plain = deps.connect!;
+        deps.connect = async (url, token, signal) => {
+          const session = await plain(url, token, signal);
+          return { ...session, show: async (id: string) => {
+            const it = await session.show(id);
+            return id !== hubId ? it : { ...it, notes: [{ id: "tr-carried-note2", at: "2026-06-01T10:00:00.000Z", by: "dana@n-net", byConnection: "con_dana", text: "Use the new template." }],
+              personNote: { by: "Dana", at: "2026-06-01T10:00:00.000Z", text: "Use the new template." } };
+          } };
+        };
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await pass(held.id);
+        await pass(held.id);
+        warn.mockRestore();
+        const notesHere = db.prepare("SELECT qitem_id FROM queue_items WHERE qitem_id LIKE 'qitem-netnote-%'").all().map((r: any) => repo.getById(r.qitem_id)!);
+        expect(notesHere.map((i) => [i.destinationSession, i.summary])).toEqual([[NEW, "Dana noted on your network request: Use the new template."]]);
+      });
+
       // The second: the new seat hands the wait on, deliberately, while the read that brings the note waits on the hub.
       it.each(["the new seat", "the seat the new one handed the wait to while the read was on its way"] as const)("a person's note on a request whose wait was carried to the new seat reaches %s, once, and nothing at the old address", async (to) => {
         const { held, oldNode, lab } = await heldSeat();
