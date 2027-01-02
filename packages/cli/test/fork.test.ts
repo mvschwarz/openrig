@@ -91,6 +91,9 @@ describe("rig fork", () => {
           } else if (parsed.member === "dupe") {
             res.writeHead(409, { "Content-Type": "application/json" });
             res.end(JSON.stringify(CONFLICT));
+          } else if (parsed.member === "unreadable") {
+            res.writeHead(201, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ...OK, claudeDeniedMcpServersNote: "claude_denied_mcp_servers left out of the fork: can't be read" }));
           } else if (parsed.member === "warning") {
             res.writeHead(201, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ...OK, result: { ...OK.result,
@@ -227,6 +230,14 @@ describe("rig fork", () => {
     expect(out).toContain("[OK] dev.forked");
     expect(out).toContain("forked@dst");
     expect(out).toContain("One-shot fork");
+    expect(out).not.toContain("Warning:");
+  });
+
+  it("warns when the source seat's denied MCP servers were left out of the fork", async () => {
+    const { logs } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "fork", "dev-impl@src", "--rig", "dst-rig", "--pod", "dev", "--member", "unreadable"]);
+    });
+    expect(logs).toContain("  Warning: claude_denied_mcp_servers left out of the fork: can't be read");
   });
 
   it("--keep-image sends keepImage and reports the pinned image", async () => {

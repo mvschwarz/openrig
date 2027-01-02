@@ -1,5 +1,4 @@
 import { readClaudeDenyInsteadOfPromptingForLaunch } from "./domain/claude-permission-rules.js";
-import { withClaudeSeatFolder } from "./adapters/claude-settings-transport.js";
 import { coreLeaveOutSkills } from "./domain/plugin-vendor-service.js";
 import { applySeatRenameConfigMove } from "./domain/seat-rename-config.js";
 import { appSkillsOf } from "./domain/studio-app-skills.js";
@@ -38,7 +37,7 @@ import { configureShadowCapture } from "./domain/shadow-capture.js";
 import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddressedOccupantGeneration, resolveGuardTarget, watchdogTargetNameCarried } from "./domain/seat-delivery-guard.js";
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, sideloadOffSkillReads, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
-import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
+import { withClaudeLaunchTelemetry, withoutClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
 import { makePermissionPromptReader, permissionAlertDelayState, queueRecoveryOwnersAmong, queueRecoveryOwnsWake, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
@@ -1096,8 +1095,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     if (input.args.includes("--bare") || input.args.includes("--safe-mode")) {
       if (denyInsteadOfPrompting !== undefined) input.warnings.push("Claude launch settings are disabled; the saved denyInsteadOfPrompting choice was not passed.");
       input.onStatusLineDecision?.({ decision: "unknown", reason: "settings_disabled", collectorAdded: false });
-      return withClaudeSeatFolder(input.args, undefined, { openrigHome: OPENRIG_HOME, session: input.session },
-        input.cwd, input.warnings, { onSeatFolderAdded: input.onSeatFolderAdded });
+      return withoutClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session }, input.cwd, input.warnings, input.denied, input.onSeatFolderAdded);
     }
     const getPaneEnv = (name: string) => tmuxAdapter.getSessionEnv(input.paneSession, name).catch(() => undefined);
     const configDir = input.configDir ?? await getPaneEnv("CLAUDE_CONFIG_DIR")
@@ -1147,7 +1145,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events, seatFolder: input.seatFolder,
       throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId), denyInsteadOfPrompting,
-      onStatusLineDecision: input.onStatusLineDecision, onSeatFolderAdded: input.onSeatFolderAdded,
+      onStatusLineDecision: input.onStatusLineDecision, denied: input.denied, onSeatFolderAdded: input.onSeatFolderAdded,
       prepareLocalCleanup: collector && !input.keepProjectSettings
         ? () => claudeAdapter.prepareLegacyLaunchSettingsCleanup(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
     }, input.warnings);

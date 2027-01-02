@@ -95,7 +95,9 @@ describe("rig daemon status — the running daemon's version beside the installe
     expect(unseen[2]).toBe("  Finish the upgrade with: `rig daemon restart`; the seats keep running. It may refuse here: this shell can't see the daemon's process, so it stops it only through a service manager that runs it. If it refuses (nothing is stopped), run it from a shell that can see that process.");
     const unrecorded = await statusLines(deps(answers(stamped(OLDER)), { startupRegistration: async () => none,
       readFile: vi.fn(() => null), exists: vi.fn(() => false) }));
-    expect(unrecorded[2]).toBe("  Finish the upgrade with: `rig daemon restart`; the seats keep running. It may refuse here: this home has no record of the running daemon (only its address answered), so it stops it only once it's shown to be this home's. If it refuses (nothing is stopped), stop the daemon where it was started, then run `rig daemon start`.");
+    // This daemon's /healthz names no host id, so whose it is couldn't be told: said before the version lines.
+    expect(unrecorded[1]).toMatch(/^  Warning: This OpenRig home has no daemon record, and OpenRig couldn't tell whether the daemon at 127\.0\.0\.1:7433 is this home's/);
+    expect(unrecorded[3]).toBe("  Finish the upgrade with: `rig daemon restart`; the seats keep running. It may refuse here: this home has no record of the running daemon (only its address answered), so it stops it only once it's shown to be this home's. If it refuses (nothing is stopped), stop the daemon where it was started, then run `rig daemon start`.");
   });
 
   // A restart through the OS manager starts what its unit or agent records. When whether that's this install couldn't be

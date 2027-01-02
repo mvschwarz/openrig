@@ -598,6 +598,33 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(store.readCurrent(w.node.id)?.value).toBe(result === "not-sent" ? "auto" : "acceptEdits");
   });
 
+  // The builder records a captured list as OpenRig's own only when it matches what the last launch sent.
+  it("gives the builder the denied MCP names the current record says were sent", async () => {
+    const w = world();
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    new AppliedLaunchObservationStore(w.db).recordGeneration(generation,
+      { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: ["claude-in-chrome", "serena"] });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(w.builds).toEqual([expect.objectContaining({ appliedDeniedMcpServers: ["claude-in-chrome", "serena"] })]);
+  });
+
+  it("gives the builder no record while the current occupant's generation is unknown", async () => {
+    const w = world();
+    const previous = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    new AppliedLaunchObservationStore(w.db).recordGeneration(previous,
+      { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: ["github"] });
+    // The current occupant registers, and writing its tenure fails.
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(w.sessionRegistry, "mintOccupantTenure").mockImplementationOnce(() => { throw new Error("ledger write failed"); });
+    const current = w.sessionRegistry.registerSession(w.node.id, SEAT);
+    w.sessionRegistry.updateStatus(current.id, "running");
+    w.sessionRegistry.updateResumeToken(current.id, "claude_id", TOKEN, "scrape");
+    expect(w.sessionRegistry.isOccupantGenerationUnknown(w.node.id)).toBe(true);
+    const result = await planThenRun(w);
+    expect(result, JSON.stringify(result)).toMatchObject({ outcome: "restarted" });
+    expect(w.builds[0]!.appliedDeniedMcpServers).toBeUndefined();
+  });
+
   it("creates no observation when the restart launches without a prior record", async () => {
     const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
     const w = world({ statusLineDecision: decision });
@@ -945,6 +972,27 @@ describe("rig seat restart --keep-conversation, Claude: MCP plan", () => {
     expect(result).toMatchObject({ ok: true, outcome: "restarted", change: { applies: true, reasons: expect.arrayContaining([expect.stringContaining("MCP")]) } });
     expect(w.builds[0]?.args.join(" ")).not.toContain("old-server");
     expect(w.builds[0]?.args.join(" ").includes("current-server")).toBe(change !== "removed");
+  });
+
+  it("restarts with the role's servers and keeps the running denied MCP list", async () => {
+    const current = declaration("docs-server");
+    const settings = JSON.stringify({ deniedMcpServers: [{ serverName: "github" }] });
+    const w = world({ launchRecord: {}, runningOptions: ["--settings", settings], roleMcp: () => current });
+    expect(await planThenRun(w)).toMatchObject({ ok: true, outcome: "restarted" });
+    const args = w.builds[0]!.args;
+    expect(args.filter(arg => arg === "--settings")).toHaveLength(1);
+    expect(JSON.parse(args[args.indexOf("--settings") + 1]!).deniedMcpServers).toEqual([{ serverName: "github" }]);
+    expect(args.slice(args.indexOf("--mcp-config"), args.indexOf("--mcp-config") + 2)).toEqual(current.args);
+  });
+
+  it("carries the seat's model choice and keeps the running denied MCP list", async () => {
+    const settings = JSON.stringify({ deniedMcpServers: [{ serverName: "github" }] });
+    const w = world({ savedModel: "sonnet", launchRecord: {}, runningOptions: ["--settings", settings, "--permission-mode", "auto"] });
+    // A carried saved model isn't a reason to restart on its own.
+    expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ ok: true, outcome: "restarted", launch: { model: "sonnet" } });
+    const args = w.builds[0]!.args;
+    expect(args.slice(args.indexOf("--model"), args.indexOf("--model") + 2)).toEqual(["--model", "sonnet"]);
+    expect(JSON.parse(args[args.lastIndexOf("--settings") + 1]!).deniedMcpServers).toEqual([{ serverName: "github" }]);
   });
 
   it("rejects a declaration edit between preview and execution before any stop", async () => {

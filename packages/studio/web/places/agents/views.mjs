@@ -671,7 +671,7 @@ function chips(/** @type {import("./locations.mjs").Row[]} */ rows, /** @type {s
   // The five always show, so the row keeps its shape and "0 working now" is said; a 0 chip is greyed and
   // can't be picked (unless it's the one already picked). Stuck shows only when something is stuck.
   const n = (/** @type {string} */ f) => rows.filter((r) => inFilter(r, f)).length;
-  return html`<div class="or-chip-row v2-chips" role="group" aria-label=${VWORDS.show}>${FILTERS.filter((f) => (f !== "stuck" && f !== "other") || n(f) > 0 || filter === f).map((f) => {
+  return html`<div class="or-chip-row v2-chips" role="group" aria-label=${VWORDS.show}>${FILTERS.filter((f) => (f !== "stuck" && f !== "asleep" && f !== "other") || n(f) > 0 || filter === f).map((f) => {
     const zero = f !== "all" && n(f) === 0 && filter !== f;
     return html`<button class="or-chip ${zero ? "" : f === "needs" ? "warn" : f === "stuck" ? "bad" : ""}${zero ? " v2-chip-zero" : ""}" type="button" data-filter=${f} aria-pressed=${String(filter === f)} ?disabled=${zero} @click=${() => pick(f)}>${FILTER_WORDS[f]} <span class="or-chip-count">${n(f)}</span></button>`;
   })}</div>`;
@@ -782,9 +782,9 @@ export function locationTpl(/** @type {any} */ model, l, /** @type {any} */ ctx,
   })}</tbody></table></div></section>` : nothing;
   const byKey = new Map(model.locations.map((/** @type {any} */ x) => [x.key, x]));
   const sched = l.kind === "here" ? scheduleLine({ zone: ctx.teamZone ?? null, hosted: hereSubOf(ctx) === LWORDS.hosted, change: ctx.cloud?.addHosted ?? "" }) : null;
-  return html`<div class="v2-page" data-location=${l.key}>${head(status, o.herdr ?? nothing)}${sched ? html`<p class="v2-sub" data-team-tz>${sched.text}${sched.change ? html` <a class="or-link" href=${sched.change}>Change</a>` : nothing}</p>` : nothing}${l.readAt ? html`<div class="or-notice stale band" role="status"><p>${LWORDS.staleNote(l.name, hhmm(l.readAt))}</p></div>` : l.why ? html`<div class="or-notice warn band" role="status"><p>${l.why}</p></div>` : nothing}${
+  return html`<div class="v2-page" data-location=${l.key}>${head(status, o.herdr ?? nothing)}${sched ? html`<p class="v2-sub" data-team-tz>${sched.text}${sched.change ? html` <a class="or-link" href=${sched.change}>Change</a>` : nothing}</p>` : nothing}${l.readAt ? html`<div class="or-notice stale band" role="status"><p>${(l.slow ? LWORDS.slowNote(l.name, hhmm(l.readAt), l.busy) : LWORDS.staleNote(l.name, hhmm(l.readAt)))}</p></div>` : l.why ? html`<div class="or-notice warn band" role="status"><p>${l.why}</p></div>` : nothing}${
     machine ? html`<div class="or-metrics v2-metrics">${l.readAt ? [VWORDS.cpu, VWORDS.memory, VWORDS.storage].map((x) => noFigure(x, RWORDS.notReported)) : resourceTiles(o.resources?.read, o.resources?.samples)}${agentsTile(l.rows)}</div>` : nothing}${
-    rigTable}${l.rows.length ? html`<section class="v2-section">${secHead(html`<b>${VWORDS.agentsHere}</b>`, LWORDS.agents(l.rows.length))}${gridTpl(l.rows, ctx, (r) => byKey.get(r.loc)?.name ?? "", "default")}</section>` : l.why ? nothing : html`<p class="v2-none">${VWORDS.none}</p>`}${
+    rigTable}${l.truncated ? html`<p class="v2-sub" data-location-cut>${MWORDS.cut(l.rows.length, l.truncated)}</p>` : nothing}${l.rows.length ? html`<section class="v2-section">${secHead(html`<b>${VWORDS.agentsHere}</b>`, LWORDS.agents(l.rows.length))}${gridTpl(l.rows, ctx, (r) => byKey.get(r.loc)?.name ?? "", "default")}</section>` : l.why ? nothing : html`<p class="v2-none">${VWORDS.none}</p>`}${
     // Forget (link.mjs forgetSlot): a linked machine only, filled once after the draw.
     l.kind === "machine" ? html`<div data-forget-machine></div>` : nothing}</div>`;
 }

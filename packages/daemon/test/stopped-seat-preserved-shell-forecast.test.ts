@@ -73,9 +73,9 @@ describe("stopped-seat preserved-shell forecast",()=>{
     const promised=advice.launched[0].error.includes("start a fresh conversation")?"fresh-primed":"awaiting-decision";
     expect(applied.launched[0].status,"advice must forecast the same pinned snapshot").toBe(promised);
   });
-  // In a rig whose other seats started, `rig up --existing --fresh` is refused (rig_not_stopped), so the
-  // held seat's own fresh start is `rig seat launch <seat> --fresh`.
-  it("a held seat in a rig whose other seats started can be started fresh on its own",async()=>{
+  // In a rig whose other seats started, the held seat starts fresh on its own with `rig seat launch <seat> --fresh`, and
+  // `rig up --existing --fresh <seat>` starts it fresh too, leaving the running seats as they are.
+  it.each(["one-seat launch","whole-rig up --existing --fresh"] as const)("a held seat in a rig whose other seats started can be started fresh on its own (%s)",async(route)=>{
     const h=fixture();
     const peer=h.rigRepo.addNode(h.rig.id,"dev.newcomer",{runtime:"claude-code",podId:"pod",cwd:"/tmp"});
     h.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')").run(peer.id);
@@ -83,11 +83,17 @@ describe("stopped-seat preserved-shell forecast",()=>{
     const up=await (await h.post(`/api/rigs/${h.rig.id}/up`)).json();
     expect(up.nodes.find((n:any)=>n.nodeId===h.node.id)?.status).toBe("awaiting-decision");
     expect(up.nodes.find((n:any)=>n.nodeId===peer.id)?.status).toBe("fresh-primed");
+    if(route==="one-seat launch"){
+      const fresh=await h.post(`/api/seat/launch/${encodeURIComponent(`${h.node.logicalId}@${h.rig.name}`)}`,{fresh:true,reason:"start the held seat fresh"});
+      expect(fresh.status).toBe(200);
+      expect((await fresh.json()).ok).toBe(true);
+      return;
+    }
+    // The running peer is left as it is and named; only the held seat starts, fresh.
     const retry=await h.post("/api/up",{sourceRef:h.rig.name,existing:true,freshLogicalIds:[h.node.logicalId]});
-    expect(retry.status).toBe(409);
-    expect((await retry.json()).code).toBe("rig_not_stopped");
-    const fresh=await h.post(`/api/seat/launch/${encodeURIComponent(`${h.node.logicalId}@${h.rig.name}`)}`,{fresh:true,reason:"start the held seat fresh"});
-    expect(fresh.status).toBe(200);
-    expect((await fresh.json()).ok).toBe(true);
+    const body=await retry.json();
+    expect(retry.status,JSON.stringify(body)).toBe(200);
+    expect(body.nodes.map((n:any)=>`${n.logicalId}:${n.status}`)).toEqual([`${h.node.logicalId}:fresh-primed`]);
+    expect(body.leftInPlace).toEqual([expect.objectContaining({nodeId:peer.id})]);
   });
 });

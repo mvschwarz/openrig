@@ -4,7 +4,7 @@ import test from 'node:test'; import assert from 'node:assert/strict'; import fs
 import { startupOf, agentOf } from '../server/places/machines.mjs';
 import { aboutOf } from '../server/host.mjs';
 import { recoveryOf, signinLine } from '../web/places/agents/recovery.mjs';
-import { conditionsOf, createConditionHistory, HISTORY_MS, signinsOn } from '../server/places/recovery.mjs';
+import { conditionsOf, createConditionHistory, HISTORY_MS, signinsOn, machineRead } from '../server/places/recovery.mjs';
 import { handle as needs } from '../server/places/needs.mjs';
 import needsPlace from '../web/places/needs/index.mjs';
 import { _closeStores, _resetAgents } from '../server/places/lib/context.mjs';
@@ -252,7 +252,7 @@ test('a stopped agent: its header offers About\'s own Restart where the person i
   assert.equal(STOPPED_WORDS.draft('writer'), 'Your draft is kept. Restart writer to send it.', 'never a promise to send by itself');
   assert.equal(agents.parse(['w@team'], { restart: '1' }).restart, '1'); assert.equal(agents.parse(['w@team'], { restart: 'yes' }).restart, '');
   const page = fs.readFileSync(new URL('../web/places/agents/index.mjs', import.meta.url), 'utf8');
-  assert.match(page, /const stoppedNow = \(\/\*\* @type \{any\} \*\/ x\) => OFFLINE_STATES\.has\(x\?\.state\) \|\| x\?\.about\?\.shellBlocked === true \|\| x\?\.about\?\.agentGone === true;\n\s+const stopped = !need && canSend && stoppedNow\(a\);/, 'signed out wins: Restart alone won\'t help it (an agent dropped to its shell where this machine offers none counts as stopped)');
+  assert.match(page, /const stoppedNow = \(\/\*\* @type \{any\} \*\/ x\) => OFFLINE_STATES\.has\(x\?\.state\) \|\| x\?\.about\?\.shellBlocked === true \|\| x\?\.about\?\.agentGone === true;\n\s+const stopped = !need && canSend && !asleep && stoppedNow\(a\);/, 'signed out wins: Restart alone won\'t help it (an agent dropped to its shell where this machine offers none counts as stopped)');
   assert.match(page, /if \(stopped\) aboutWrites\(el\.querySelector\("\[data-restart-here\]"\), a, ctx, signal, \{ canSend, restartOnly: true, saidEl: el\.querySelector\("\[data-restart-said\]"\), open: route\.restart === "1"/);
   const ap = fs.readFileSync(new URL('../web/places/agents/agent-page.mjs', import.meta.url), 'utf8');
   assert.match(ap, /\$\{restartOnly \? nothing : folder\}\$\{\n\s*isLead \|\| restartOnly \? nothing :/, 'no Remove beside it in the header');
@@ -391,4 +391,15 @@ test("an agent's unknown entry keeps that agent's card only: lead@team never cov
   t += 60_000;
   h.note([card("recovery:prompt:m1:a@x")]); t += 60_000;
   assert.deepEqual(h.note([], ["recovery:prompt:m1:"]).current.map((c) => c.id), ["recovery:prompt:m1:a@x"], "a machine's prefix keeps its cards");
+});
+
+test("a machine read cut short of agents or rigs keeps its prompt and sign-in cards as they were, never Cleared on an absence", () => {
+  const m = { id: "big", name: "Big box" }, agents = [{ id: "m:big:a@r", seat: "a@r" }];
+  for (const cut of [{ truncated: { rigs: 0, agents: 6, services: 0 } }, { truncated: { rigs: 2, agents: 0, services: 0 } }, { unreadRigs: ["lab"] }]) {
+    const got = machineRead(m, { status: 200, body: { agents, ...cut } });
+    assert.ok(got.machine, "its agents still count where they're read");
+    assert.deepEqual(got.unknown.sort(), ["recovery:prompt:big:", "recovery:signin:big:"], JSON.stringify(cut));
+  }
+  // A services-only cut is a whole agent list: nothing held.
+  assert.deepEqual(machineRead(m, { status: 200, body: { agents, truncated: { rigs: 0, agents: 0, services: 3 } } }).unknown, []);
 });

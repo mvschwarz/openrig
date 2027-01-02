@@ -109,14 +109,26 @@ describe("an automatic restore that kept a stopped seat with no session down, an
       }
       const body = await response.json();
       const completed = db.prepare("SELECT payload FROM events WHERE type = 'restore.completed'").all() as Array<{ payload: string }>;
-      expect(completed).toHaveLength(1);
+      // A request that doesn't join is its own restore attempt (below), so it records its own completion.
+      expect(completed).toHaveLength(control ? 2 : 1);
       expect(JSON.parse(completed[0]!.payload).result.keptDown).toEqual([
         { nodeId: later.id, logicalId: "operator.later", reason: "stopped before its first start, not started" },
       ]);
       if (control) {
-        expect(response.status, JSON.stringify(body)).not.toBe(200);
+        // Not joined: the request restores the rig as it is now. The live operator is left as it is and named, nothing is
+        // stopped, and only a seat that is down and eligible starts: the later seat once its stop was cleared. A seat
+        // stopped before its first start stays down.
+        expect(response.status, JSON.stringify(body)).toBe(200);
         expect(JSON.stringify(body)).not.toContain("no second restore");
-        expect(tmux.createSession).toHaveBeenCalledTimes(1);
+        expect(body.leftInPlace).toEqual([expect.objectContaining({ logicalId: "operator.agent" })]);
+        expect(tmux.killSession).not.toHaveBeenCalled();
+        if (control === "cleared") {
+          expect(tmux.createSession).toHaveBeenCalledTimes(2);
+          expect(body.nodes.map((n: { logicalId: string }) => n.logicalId)).toEqual(["operator.later"]);
+        } else {
+          expect(tmux.createSession).toHaveBeenCalledTimes(1);
+          expect(body.keptDown.map((k: { logicalId: string }) => k.logicalId)).toContain("operator.later");
+        }
         return;
       }
       expect(response.status, JSON.stringify(body)).toBe(200);

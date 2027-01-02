@@ -179,15 +179,29 @@ describe("automatic kernel restore with a drained seat pool agent, and a manual 
       }
       const body = await response.json();
       const completed = db.prepare("SELECT payload FROM events WHERE type = 'restore.completed'").all() as Array<{ payload: string }>;
-      expect(completed).toHaveLength(1);
+      // A request that doesn't join is its own restore attempt (below), so it records its own completion.
+      expect(completed).toHaveLength(refuses && control !== "unlaunched" ? 2 : 1);
       if (agentId) expect(JSON.parse(completed[0]!.payload).result.keptDown).toEqual([
         { nodeId: agentId, logicalId: "operator.agent-s1", reason: "drained pool agent, not started" },
       ]);
       if (refuses) {
         expect(JSON.stringify(body)).not.toContain("no second restore");
-        expect(response.status).toBe(control === "unlaunched" ? 404 : 409);
-        if (control === "unlaunched") expect(body.code).toBe("no_snapshot");
-        expect(tmux.createSession).toHaveBeenCalledTimes(control === "partial" ? 2 : 1);
+        if (control === "unlaunched") {
+          expect(response.status).toBe(404);
+          expect(body.code).toBe("no_snapshot");
+          expect(tmux.createSession).toHaveBeenCalledTimes(1);
+          return;
+        }
+        // Not joined: the request restores the rig as it is now. The kernel's live operator is left as it is and named, and
+        // nothing is stopped. Only a seat that is down and eligible is launched: the pool agent once it's undrained, or the
+        // seat whose first launch failed. A drained agent stays down.
+        expect(response.status, JSON.stringify(body)).toBe(200);
+        expect(body.leftInPlace).toEqual([expect.objectContaining({ logicalId: "operator.agent", sessionName: name })]);
+        expect(tmux.killSession).not.toHaveBeenCalled();
+        const undrained = control.startsWith("undrained");
+        expect(tmux.createSession).toHaveBeenCalledTimes(undrained ? 2 : control === "partial" ? 3 : 1);
+        if (undrained) expect(body.nodes.map((n: { logicalId: string }) => n.logicalId)).toEqual(["operator.agent-s1"]);
+        else if (agentId) expect(body.keptDown).toEqual([expect.objectContaining({ logicalId: "operator.agent-s1" })]);
         if (control === "partial") expect(JSON.parse(completed[0]!.payload).result.rigResult).toBe("partially_restored");
         return;
       }
