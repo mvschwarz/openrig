@@ -169,7 +169,9 @@ function linesOf(buf, at, partial) {
 const clip = (t, n) => (t.length > n ? `${t.slice(0, n).trimEnd()}…` : t);
 /** A message as shown: clipped to its limit plus a margin, redacted, then clipped to its limit, so the work stays bounded (a message can
  *  be megabytes) and a secret straddling the limit is redacted before it's cut. */
-export const REDACT_MARGIN = 1024;
+// The margin covers the longest secret shape that matches only whole (redact.mjs: a JWT's three parts, 3 + 2000 + 1 + 2000 + 1 + 2000; an
+// installation code, 4 + 4000 + 1 + 43), so one cut by the margin before redact() is never left half-shown (CodeRabbit on #5777).
+export const REDACT_MARGIN = 8192;
 export const shownText = (/** @type {string} */ t, /** @type {number} */ n) => clip(redact(t.length > n + REDACT_MARGIN ? t.slice(0, n + REDACT_MARGIN) : t), n);
 /** Fold records into messages: the person's words, then Claude's text until the person speaks again (tool calls and results never break a
  *  turn and never show). */

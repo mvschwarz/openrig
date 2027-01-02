@@ -13,6 +13,10 @@ import { citedLine } from "../server/places/lib/planproof.mjs";
 const q = (k, v) => `"${k}": "${v}"`;
 const pem = (kind) => `-----BEGIN ${kind}PRIVATE KEY-----`;
 const pemEnd = (kind) => `-----END ${kind}PRIVATE KEY-----`;
+/** An invented network join code in its real shape: ec3.enc<26 base32>.<43 base64url>. */
+const netCode = () => `ec3.enc${"k2".repeat(13)}.${"Zq9_".repeat(10)}x-Y`;
+/** An invented installation code in its real shape: ec1.<base64url body>.<43 base64url>. */
+const instCode = () => `ec1.${"eyJ3Ijoi".repeat(6)}.${"Ab3-".repeat(10)}xyz`;
 
 const SHAPES = [
   [`{${q("password", "hunter2hunter2")}}`, "hunter2hunter2"],
@@ -34,6 +38,13 @@ const SHAPES = [
   [`ghp_${"e5".repeat(12)}`, `ghp_${"e5".repeat(12)}`],
   [`AKIA${"F6".repeat(8)}`, `AKIA${"F6".repeat(8)}`],
   [`${pem("RSA ")}\nMIIEpAIBAAKCAQEA\n${pemEnd("RSA ")}`, "MIIEpAIBAAKCAQEA"],
+  // A network join code, as a setup line carries it ("My network code: ec3.enc….…"): the whole code goes.
+  [`put it on my network. My network code: ${netCode()}. My network's site: https://example.com.`, netCode()],
+  // An installation code (ec1.<base64url body>.<43-character signature>).
+  [`rig network enroll --code-stdin <<< ${instCode()}`, instCode()],
+  // Any other value said as a network, join or invite code, when it carries a digit.
+  [`My network code: Q7-ab12-zz`, "Q7-ab12-zz"],
+  [`the invite code is plum7tower`, "plum7tower"],
 ];
 
 for (const [text, value] of SHAPES) {
@@ -53,7 +64,8 @@ test("the name stays, only the value goes: a key, an Authorization header, a URL
 
 test("ordinary text is untouched", () => {
   const plain = "The password is long and the token count was 5. compass: northward. Basic understanding. Bearer instrument. "
-    + "max_tokens: 40. See https://example.com/a?b=c, then email me@example.com. A key: value pair. passing: yes. git@github.com:org/repo.git";
+    + "max_tokens: 40. See https://example.com/a?b=c, then email me@example.com. A key: value pair. passing: yes. git@github.com:org/repo.git"
+    + " The network code is on the page. Paste the invite code: it's below.";
   assert.equal(redact(plain), plain);
   assert.equal(redact(""), ""); assert.equal(redact(null), "");
 });
@@ -62,7 +74,8 @@ test("linear: a megabyte of each worst-case shape is redacted in under 200 ms", 
   const MB = 1 << 20;
   const worst = ["a_PASSWORD".repeat(MB / 10), "TOKEN ".repeat(MB / 6), "x".repeat(MB), "Bearer ".repeat(MB / 7), `eyJ${"a".repeat(MB)}`,
     pem("").repeat(MB / 27), "a://b:".repeat(MB / 6), "Authorization:".repeat(MB / 14), `password=${" ".repeat(MB)}`,
-    `"${"k".repeat(30)}SECRET": "`.repeat(MB / 40)];
+    `"${"k".repeat(30)}SECRET": "`.repeat(MB / 40), `ec3.enc${"a".repeat(26)}.`.repeat(MB / 34), `ec1.${"a".repeat(MB)}`,
+    "network code: ".repeat(MB / 14), `network code: ${"a".repeat(MB)}`];
   for (const w of worst) {
     const t0 = performance.now(); redact(w); const ms = performance.now() - t0;
     assert.ok(ms < 200, `${w.slice(0, 24)}…: ${ms.toFixed(0)} ms`);
@@ -77,7 +90,7 @@ test("a message is clipped to its limit plus a margin before redacting, then to 
   assert.ok(shown.length <= n + 1, "clipped to the limit (and its …)");
   const huge = `${"word ".repeat(800_000)}`, t0 = performance.now(); shownText(huge, n);
   assert.ok(performance.now() - t0 < 50, "a 4 MB message costs only its limit plus the margin");
-  assert.equal(REDACT_MARGIN, 1024);
+  assert.equal(REDACT_MARGIN, 8192);
 });
 
 test("redact.mjs stands alone (no imports, pure) so another tool can carry a byte-identical copy; library.mjs imports it", () => {
@@ -106,6 +119,28 @@ test("redact.mjs is the one shared redaction file, pinned by its hash (a parity 
   const { createHash } = await import("node:crypto");
   const { readFileSync } = await import("node:fs");
   const f = readFileSync(new URL("../server/places/lib/redact.mjs", import.meta.url));
-  assert.equal(createHash("sha256").update(f).digest("hex"), "ff358d8f4361e0a4481d83ddd9cc7fe78677a10b61fd0592e8ff18846672519b",
+  assert.equal(createHash("sha256").update(f).digest("hex"), "93664d3e880ca1848faa88ac3023a4c98c0a4f1d7d46db33979ebcd1bc11283a",
     "changing redact.mjs means updating any byte-identical copy and this pin");
+});
+
+// CodeRabbit on #5777 (redact.mjs:29): a pattern that needs its whole span (an installation code's signature, a JWT's three parts) cut by the
+// margin before redact() isn't matched, so its start shows. The margin covers the longest such span.
+test("a long installation code or JWT across the limit is redacted whole, never its start shown", () => {
+  const n = WINDOW.textMax;
+  const longInst = `ec1.${"eyJ3Ijoi".repeat(250)}.${"Ab3-".repeat(10)}xyz`;   // a 2000-character body, within the pattern's bound
+  const jwt = `eyJ${"a".repeat(1990)}.${"b".repeat(1990)}.${"c".repeat(1990)}`;
+  for (const secret of [longInst, jwt]) {
+    const shown = shownText(`${"x".repeat(n - 20)} ${secret} ${"y".repeat(100)}`, n);
+    assert.ok(!shown.includes(secret.slice(0, 12)), `its start shows: …${shown.slice(-40)}`);
+  }
+});
+
+// CodeRabbit on #5777 (redact.mjs:32): a labeled code's whole value goes, wherever its digit is and however long it is.
+test("a labeled code's whole value is redacted: a long one leaves no tail, a digit late in it still counts", () => {
+  for (const value of ["7" + "a".repeat(249), "a".repeat(201) + "7", "a".repeat(2500) + "7"]) {
+    const said = redact(`join code: ${value} thanks`);
+    assert.equal(said, "join code: [redacted] thanks", `${value.length} characters: ${said.slice(0, 80)}`);
+  }
+  assert.equal(redact("the network code is on the page"), "the network code is on the page", "words stay words");
+  assert.equal(redact("invite code: abcdefgh"), "invite code: abcdefgh", "no digit: words");
 });

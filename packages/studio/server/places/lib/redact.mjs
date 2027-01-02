@@ -23,6 +23,15 @@ export const SECRETS = Object.freeze([
   [/\bAKIA[0-9A-Z]{16}\b/g, "[redacted]"],
   [/\bAIza[0-9A-Za-z_-]{30,500}/g, "[redacted]"],
   [/\beyJ[A-Za-z0-9_-]{10,2000}\.[A-Za-z0-9_-]{10,2000}\.[A-Za-z0-9_-]{10,2000}/g, "[redacted]"],
+  // A network join code (ec3.enc<26 base32>.<43 base64url>), as a "Connect a computer" setup line carries it, and an installation code
+  // (ec1.<base64url body>.<43-character signature>).
+  [/\bec3\.enc[a-z2-7]{26}\.[A-Za-z0-9_-]{43}/g, "[redacted]"],
+  [/\bec1\.[A-Za-z0-9_-]{16,4000}\.[A-Za-z0-9_-]{43}/g, "[redacted]"],
+  // Any other value said as a network, join, enrollment or invite code ("network code: …", "the invite code is …"), when it carries a
+  // digit, so "the network code is on the page" stays words. The whole value is read once and checked for a digit, then replaced whole:
+  // a long one leaves no tail and a late digit still counts (CodeRabbit on #5777). One run of one class: linear.
+  [/\b((?:network|join|enrol(?:l)?ment|invite)[ \t]{1,4}code(?:[ \t]{0,4}[:=]|[ \t]{1,4}(?:is|was))[ \t]{0,4})([^\s"',;]{4,})/gi,
+    (/** @type {string} */ m, /** @type {string} */ label, /** @type {string} */ value) => (/\d/.test(value) ? `${label}[redacted]` : m)],
   // An Authorization header's credentials, whatever their scheme (Basic, Bearer, Token, Digest).
   [/\b(Authorization)(["']?[ \t]{0,4}[:=][ \t]{0,4}["']?[ \t]{0,4})(?:(?:Basic|Bearer|Token|Digest)[ \t]{1,4})?[^\s"',;]{4,2000}/gi, "$1$2[redacted]"],
   // A Bearer token anywhere else, short ones too (it carries a digit, so "Bearer instrument" stays words).
