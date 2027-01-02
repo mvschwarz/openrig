@@ -2936,7 +2936,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const cwd = binding.cwd;
     const targetPath = nodePath.join(cwd, "AGENTS.md");
     const queued = binding.guidanceLaunchInstructions && binding.tmuxSession ? this.launchInstructions.get(binding.tmuxSession) : undefined;
-    if (!queued || blockId === SEAT_SKILLS_BOOTSTRAP_BLOCK_ID || isPerSeatRoleGuidance(blockId, sourcePath)) {
+    if (!queued || !codexGuidanceMayUseDeveloperInstructions(blockId, sourcePath)) {
       // A seat folder this machine doesn't have isn't recreated to hold it (insideMissingFolder). Guidance queued for the
       // launch below still goes with it.
       if (insideMissingFolder(targetPath, cwd, this.folderPresent)) {
@@ -3807,6 +3807,11 @@ export function codexAcceptsDeveloperInstructions(version: string): boolean {
   const match = /^(\d+)\.(\d+)/.exec(version);
   if (!match) return false;
   return parseInt(match[1]!, 10) > 0 || parseInt(match[2]!, 10) >= 164;
+}
+
+/** The skills pointer keeps its file placement; per-seat roles never join launch guidance. */
+export function codexGuidanceMayUseDeveloperInstructions(blockId: string, sourcePath?: string): boolean {
+  return blockId !== SEAT_SKILLS_BOOTSTRAP_BLOCK_ID && !isPerSeatRoleGuidance(blockId, sourcePath);
 }
 
 /** Codex 0.178.0 or later restores each thread's saved workspace roots on resume and refuses `--add-dir` (#5016). */
