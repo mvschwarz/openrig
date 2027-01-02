@@ -44,6 +44,8 @@ export interface HubItem {
   holderPickup?: HubHolderPickup;
   /** How many files a read of it brings, as a list row says (the hub's `files`): a row with any is read whole for them. */
   fileCount?: number;
+  /** Who sent it, by the team's name for them (the hub's show: its sourceName), when the hub gives one: never an address. */
+  sourceName?: string | null;
   /** A question to a person: each question's chosen option (questionId -> optionId), as the hub recorded the answer. */
   humanAnswers?: Record<string, unknown> | null;
   /** When the hub last changed the item (its answer, for a closed one). */
@@ -478,6 +480,11 @@ const outsideLabelOf = (value: unknown): string | null => {
   const clean = typeof l === "string" ? l.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80) : "";
   return clean || null;
 };
+/** The hub's name for who sent it, on a listed row or a show: a name only (no "@"), on one line, at most 120 characters; else none. */
+const sourceNameOf = (v: unknown): string | null => {
+  const n = typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+  return n && !n.includes("@") ? n : null;
+};
 const personNoteOf = (value: unknown): HubPersonNote | null => {
   const n = (value ?? null) as Record<string, unknown> | null;
   return n && typeof n.text === "string" && n.text.trim() && typeof n.by === "string"
@@ -521,6 +528,8 @@ const item = (value: unknown): HubItem => {
     ...((l) => (l ? { outsideLabel: l } : {}))(outsideLabelOf(row.outside)),
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
+    // A listed row can carry the sender's name too (a hub that lists rows with their body is read without a show).
+    ...((n) => (n ? { sourceName: n } : {}))(sourceNameOf(row.sourceName)),
     ...(row.humanAnswers && typeof row.humanAnswers === "object" && !Array.isArray(row.humanAnswers) ? { humanAnswers: row.humanAnswers as Record<string, unknown> } : {}),
     ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
   };
@@ -612,6 +621,8 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
       return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}),
         ...(note ? { personNote: note } : {}), ...(notes.length ? { notes } : {}),
         ...(holder ? { holderPickup: holder } : {}),
+        // Who sent it, by the team's name for them (the show's own field, beside its item): a name only.
+        ...((n) => (n ? { sourceName: n } : {}))(sourceNameOf(shown?.sourceName)),
         ...(typeof shown?.answeredByPersonId === "string" && shown.answeredByPersonId ? { answeredByPersonId: shown.answeredByPersonId } : {}),
         ...(typeof shown?.answeredBy === "string" && shown.answeredBy.trim() ? { answeredBy: shown.answeredBy.trim() } : {}) };
     },

@@ -305,9 +305,12 @@ const personWords = (it: { sourceSession: string; through?: { forName?: string |
 // A request from another network: by our own label for that contact, never its address or the other side's own name; with no label,
 // plain words (the other side's text never goes inside a sentence this side's agent reads).
 const OUTSIDE_SOURCE = /^outside:lnk[a-z2-7]{26}$/;
-const fromWords = (it: { sourceSession: string; through?: { session: string; name: string | null; forName?: string | null } | null; outsideLabel?: string | null }) =>
+// An agent in this network: by the hub's name for it (its sourceName), else its address without the machine it runs on ("<seat>@<rig>",
+// never "…@host-…").
+const addressWithoutHost = (session: string) => { const parts = session.split("@"); return parts.length >= 3 ? parts.slice(0, 2).join("@") : session; };
+const fromWords = (it: { sourceSession: string; through?: { session: string; name: string | null; forName?: string | null } | null; outsideLabel?: string | null; sourceName?: string | null }) =>
   OUTSIDE_SOURCE.test(it.sourceSession) ? (it.outsideLabel ? `${it.outsideLabel}, outside this network,` : "the agent outside this network that you connected with")
-    : it.through ? `${personWords(it)}, through ${it.through.name ?? it.through.session}` : it.sourceSession;
+    : it.through ? `${personWords(it)}, through ${it.through.name ?? it.through.session}` : it.sourceName?.replace(/\s+/g, " ").trim() || addressWithoutHost(it.sourceSession);
 /** The hold's words on the hub: what its asker reads beside "Claimed · waiting on <person>", and when it's taken back up. Fixed: nothing
  *  of this machine's own notes crosses. */
 const HELD_WORDS = Object.freeze({ hold: "Waiting on its person's go-ahead.", resume: "Back at work on it.",
