@@ -390,6 +390,20 @@ export class TerminalSessionBroker {
     }
   }
 
+  /** A write another route makes to this pane (the image route's typed path), taken in the pane's input order: it waits for the input
+   *  already queued, so it can't land between a Talk cleanup's check and the key that check allows. Its writer is recorded as input()'s
+   *  are, including a failed write that may have reached the pane. It's written after teardown too: the route types with no viewer. */
+  writeInOrder<T>(source: string, write: () => Promise<T>): Promise<T> {
+    let out: T;
+    return this.enqueueInput(async () => {
+      try { out = await write(); this.noteWrite(source); }
+      catch (error) {
+        if ((error as { inputIssued?: boolean } | null)?.inputIssued !== false) this.noteWrite(source);
+        throw error;
+      }
+    }).then(() => out);
+  }
+
   /** The count of writes so far: a mark for foreignWriteSince. */
   writeMark(): number { return this.writeSeq; }
   /** Whether a writer other than `source` wrote to the pane after `mark` (a write with no source counts as another writer's). */

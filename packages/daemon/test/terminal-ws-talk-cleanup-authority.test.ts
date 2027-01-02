@@ -26,6 +26,12 @@ const press = (k: string) => {
 };
 const screen = () => ["  ● Done.", "", RULE, `❯ ${drawn}`, RULE, "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n");
 let server: ServerType;
+// Holds one composer read (the nth after arming) until released, to pause cleanup inside its queue slot.
+let holdAt = 0, reads = 0, release: (() => void) | null = null, held: Promise<void> | null = null;
+const composerRead = async () => {
+  if (holdAt && ++reads === holdAt) await (held = new Promise<void>((r) => { release = r; }));
+  return { screen: screen(), cursor: { x: 2 + drawn.length, y: 3, width: 80, height: 24 }, inMode: false };
+};
 // The image route saves a pasted picture under OPENRIG_HOME (no working folder is known here): a temporary home, read at import.
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "openrig talk authority "));
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 1)]).toString("base64");
@@ -45,7 +51,7 @@ beforeAll(async () => {
       getPaneCommand: async () => "claude",
       capturePaneContent: async () => screen(),
       // Core's composer reader reads the drawn screen, as it reads tmux's capture.
-      captureSessionComposerSnapshot: async () => ({ screen: screen(), cursor: { x: 2 + drawn.length, y: 3, width: 80, height: 24 }, inMode: false }),
+      captureSessionComposerSnapshot: composerRead,
       sendKeys: async (_n: string, keys: string[]) => { for (const k of keys) press(k); return { ok: true }; },
       sendText: async (_n: string, text: string) => { applied += text; return { ok: true }; },
     });
@@ -67,6 +73,13 @@ async function open() {
   await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = () => reject(new Error("open failed")); });
   return { ws, frames };
 }
+const postImage = () => new Promise<{ status: number; body: string }>((resolve, reject) => {
+  const req = http.request({ host: "127.0.0.1", port: PORT, path: "/api/terminal/seat-a/image", method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` } }, (res) => {
+    let body = ""; res.on("data", (d) => { body += d; }); res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+  });
+  req.on("error", reject); req.end(JSON.stringify({ data: PNG }));
+});
 const typed = async (ws: WebSocket, ch: string, draw = true) => {
   const before = applied;
   ws.send(JSON.stringify({ type: "text", text: ch }));
@@ -118,6 +131,33 @@ describe("Talk's cleanup authority is the draft's ownership, not an echo timer",
       await new Promise((r2) => setTimeout(r2, 300));
       expect(applied).toBe(`/exit${pasted}`);
     } finally { a.ws.close(); }
+  });
+
+  // The image route types outside this viewer's frames. A paste that arrives while cleanup is reading the input, inside the key's own
+  // queue slot, must not be erased by the key that follows: the paste waits for that slot, as any write to the pane does.
+  it("a picture pasted while cleanup reads the input is kept: the cleanup key can't erase it", async () => {
+    applied = ""; drawn = "";
+    const a = await open();
+    try {
+      for (const ch of "/exit") await typed(a.ws, ch);
+      // The second composer read after Enter is cleanup's check inside its queue slot, just before its first key.
+      reads = 0; holdAt = 2;
+      a.ws.send(JSON.stringify({ type: "keys", keys: ["Enter"] }));
+      await vi.waitFor(() => expect(release).not.toBeNull(), { timeout: 3000 });
+      const posted = postImage();
+      // Give the paste every chance to land during the read (the old frame, "/exit", stays drawn).
+      await new Promise((r) => setTimeout(r, 300));
+      expect(drawn).toBe("/exit");
+      release!(); holdAt = 0;
+      const r = await posted;
+      expect(r.status, r.body).toBe(200);
+      await vi.waitFor(() => expect(a.frames.some((f) => f.type === "talk" && f.why === "leave")).toBe(true), { timeout: 3000 });
+      await new Promise((r2) => setTimeout(r2, 300));
+      const path = String(JSON.parse(r.body).path);
+      // The pasted path is in the input whole, after whatever cleanup removed of this viewer's own line.
+      expect(applied, "input after cleanup").toContain(path.split("/").pop()!);
+      expect(applied.endsWith(`${path.replace(/([\\ ])/g, "\\$1")} `)).toBe(true);
+    } finally { release?.(); release = null; held = null; holdAt = 0; a.ws.close(); }
   });
 
   it("control: with no other viewer writing during the draft, the refused line is cleared through the queue", async () => {

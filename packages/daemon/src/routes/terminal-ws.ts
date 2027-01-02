@@ -269,9 +269,11 @@ export function registerTerminalWs(
       if (body?.type === false) return c.json({ ok: true, saved: true, path: file, where, type: img.type, bytes: img.bytes.length });
       // The path at the prompt, with a space after it so the person's next words don't run into it; no Enter.
       let inputIssued: boolean | undefined = false;
-      // The path is typed outside the pane's input queue: recorded as its own writer first, so Talk's cleanup of a viewer's refused line
-      // never takes it for that viewer's (it's noted before the write, since a failed write may still reach the pane).
-      getRegistry(tmux as unknown as BrokerTmux).get(sessionName)?.noteWrite("image-paste");
+      // With a viewer open, the path is typed in the pane's input order (writeInOrder), so it can't land between a Talk cleanup's check
+      // and its key. It's recorded as its own writer first as well, so that cleanup never takes it for the viewer's line (noted before
+      // the write, since a failed write may still reach the pane). With no viewer there's no queue, and it's typed directly.
+      const broker = getRegistry(tmux as unknown as BrokerTmux).get(sessionName);
+      broker?.noteWrite("image-paste");
       const type = async () => {
         // Spaces escaped as a terminal's own drag-and-drop does, so a state folder with a space still reads as one path.
         inputIssued = undefined;
@@ -280,7 +282,8 @@ export function registerTerminalWs(
         if (!r.ok) throw Object.assign(new Error(r.message ?? "not typed"), { code: r.code });
       };
       try {
-        if (typeof (tmux as any).humanInput === "function") await (tmux as any).humanInput(sessionName, type); else await type();
+        const deliver = () => typeof (tmux as any).humanInput === "function" ? (tmux as any).humanInput(sessionName, type) as Promise<void> : type();
+        if (broker) await broker.writeInOrder("image-paste", deliver); else await deliver();
       } catch (error) {
         const failure = error as { code?: unknown; inputIssued?: boolean };
         const issued = failure?.inputIssued ?? inputIssued;
