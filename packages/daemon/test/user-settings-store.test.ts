@@ -50,6 +50,7 @@ function clearEnv(): () => void {
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
     "OPENRIG_RETENTION_EVENTS_DAYS",
     "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
+    "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS",
     "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED",
     "OPENRIG_OUTPUT_REBUILD_RECAPS",
     "OPENRIG_BUNDLE_SERVICES_ENABLED",
@@ -62,6 +63,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
@@ -207,6 +209,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "onboarding.default_pack.enabled",
       "launch.non_interruptive",
       "launch.codex_login_shell",
+      "launch.claude_sideload",
       "health.context_pressure.warning_percent",
       "health.context_pressure.critical_percent",
       "files.allowlist",
@@ -248,6 +251,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "policies.claude_compaction.message_inline",
       "policies.claude_compaction.message_file_path",
       "policies.claude_compaction.post_restore_audit_instruction",
+      "policies.claude_compaction.post_restore_audit_mode",
       "policies.claude_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable daemon auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",
@@ -259,6 +263,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "policies.seat_scale.observe",
       "policies.seat_scale.idle_threshold_minutes",
       "policies.seat_scale.max_reaps_per_24h",
+      "policies.seat_scale.on_demand_quiet_seconds",
       "policies.seat_scale.protected_rigs",
       "policies.seat_scale.opt_in_rigs",
       "snapshots.periodic.enabled",
@@ -309,6 +314,7 @@ describe("SettingsStore (User Settings v0)", () => {
       "retention.watchdog_keep_per_job",
       "retention.stream_days", // slice 22 outcome 9: stream retention
       "retention.stream_max_items",
+      "retention.exec_run_events_days", // #4903: exec run events, by age after the run's outcome
       "stream.intake",
       "retention.batch_size",
       "queue.pickup_stall_threshold_minutes",
@@ -410,6 +416,11 @@ describe("SettingsStore (User Settings v0)", () => {
       delete process.env.OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS;
     }
     for (const raw of ["-1", "2.5", "90days"]) expect(() => store.set("retention.send_log_text_days", raw)).toThrow(/retention\.send_log_text_days/);
+  });
+
+  it("retention.exec_run_events_days: a setting saved as 1e21 days reads back from the file as saved, never as the 30-day default", () => {
+    new SettingsStore(configPath).set("retention.exec_run_events_days", "1000000000000000000000");
+    expect(new SettingsStore(configPath).resolveOne("retention.exec_run_events_days")).toMatchObject({ value: 1e21, source: "file" });
   });
 
   it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {
@@ -960,6 +971,27 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(policy.messageFilePath).toMatch(/^\//);
     expect(policy.messageFilePath.endsWith(DEFAULT_EXTRA_INSTRUCTION_FILE_SUFFIX)).toBe(true);
     expect(policy.postRestoreAuditInstruction).toContain(DEFAULT_AUDIT_INSTRUCTION_FRAGMENT);
+    expect(policy.postRestoreAuditMode).toBe("separate");
+  });
+
+  it("validates the audit mode across writes, file edits and environment overrides", () => {
+    const key = "policies.claude_compaction.post_restore_audit_mode";
+    const store = new SettingsStore(configPath);
+    store.set(key, "with_restore");
+    expect(store.resolveOne(key)).toMatchObject({ value: "with_restore", source: "file" });
+    expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("with_restore");
+    expect(JSON.parse(readFileSync(configPath, "utf8")).policies.claudeCompaction.postRestoreAuditMode).toBe("with_restore");
+    for (const value of ["", "auto", "WITH_RESTORE", "with_restore ", "true"]) {
+      expect(() => store.set(key, value)).toThrow(/must be/);
+    }
+    vi.stubEnv("OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE", "separate");
+    expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("separate");
+    vi.stubEnv("OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE", "invalid");
+    expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("with_restore");
+    vi.unstubAllEnvs();
+    writeFileSync(configPath, JSON.stringify({ policies: { claudeCompaction: { postRestoreAuditMode: ["with_restore"] } } }));
+    expect(store.resolveOne(key)).toMatchObject({ value: "separate", source: "default" });
+    expect(store.resolveClaudeCompactionPolicy().postRestoreAuditMode).toBe("separate");
   });
 
   it("HG-10: resolveClaudeCompactionPolicy picks up direct config.json edits without daemon restart (single resolve call rereads file)", () => {

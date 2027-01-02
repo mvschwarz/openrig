@@ -1,9 +1,9 @@
 // @ts-check
 // Needs you's conditions (team recovery). A team that can't work is the person's to-do even though nobody
-// asked: agents waiting for a sign-in, and a stopped agent that open work waits on. They aren't asks: no Answer, nothing recorded in Core.
+// asked: agents waiting for a sign-in, and an agent that open work waits on and that nobody stopped on purpose. They aren't asks: no Answer, nothing recorded in Core.
 // Each clears itself when its cause clears, then shows in History as "Cleared · <when>" for HISTORY_MS. Built only from what the host
 // already reads (this machine's roster, the other machines' agents, the stopped agent's open queue rows); the agent's own state stays its
-// state (Offline, or the sign-in reason) on Agents.
+// state (Stopped unexpectedly, or the sign-in reason) on Agents.
 import { recoveryOf, PROVIDER } from "../../web/places/agents/recovery.mjs";
 
 export const HISTORY_MS = 24 * 3600_000, OPEN_MAX = 5;
@@ -74,8 +74,9 @@ export async function conditionsOf({ here, machines = [], openOf = async () => n
   for (const m of machines) if (!m.stale) prompts(m.agents ?? [], m.id, m.name, m.id);
   // A stopped agent of this machine that open work waits on: one card each, naming the first open item. Signed-out ones are the sign-in
   // card's (Restart alone won't help them), and one stopped with nothing open never makes a card.
+  // Nor does one a person stopped on purpose: its work is paused, not waiting on anyone.
   for (const a of here.agents ?? []) {
-    if (recoveryOf(a)?.reason !== "stopped") continue;
+    const r = recoveryOf(a); if (r?.reason !== "stopped" || r.onPurpose) continue;
     const open = await openOf(a).then((x) => x, () => undefined);
     if (open === undefined) { unknown.push(`recovery:stopped:${a.id}`); continue; }   // its open work couldn't be read: as it was
     if (!open) continue;
@@ -99,8 +100,12 @@ export function machineRead(m, r) {
   const stale = ok && typeof r.body.readAt === "string";
   const unreachable = ok && !stale && typeof r.body.why === "string" && r.body.why !== "";
   if (!ok || unreachable) return { machine: null, unknown: [`recovery:signin:${m.id}:`, `recovery:prompt:${m.id}:`] };
-  return { machine: { id: m.id, name: r.body.machine?.name ?? m.name, page: r.body.machine?.page ?? m.page ?? null, agents: r.body.agents, stale },
-    unknown: stale ? [`recovery:prompt:${m.id}:`] : [] };
+  // A read cut short of agents or rigs (truncated, or rigs it couldn't read) hasn't seen every agent: an absence there proves nothing,
+  // so the machine's prompt and sign-in cards keep their state. A services-only cut is a whole agent list.
+  const t = r.body.truncated, cut = !!(t?.agents || t?.rigs) || (Array.isArray(r.body.unreadRigs) && r.body.unreadRigs.length > 0);
+  // cut: this read didn't see every agent, so a count built on it isn't a sure one (host.mjs makes the read unread).
+  return { machine: { id: m.id, name: r.body.machine?.name ?? m.name, page: r.body.machine?.page ?? m.page ?? null, agents: r.body.agents, stale }, cut,
+    unknown: cut ? [`recovery:prompt:${m.id}:`, `recovery:signin:${m.id}:`] : stale ? [`recovery:prompt:${m.id}:`] : [] };
 }
 
 /** A prompt card whose agent already has an open ask in Needs you that came up at or after it stopped (Agents' rule, locations.mjs: that

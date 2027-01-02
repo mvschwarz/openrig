@@ -193,6 +193,39 @@ it('a seat that compacts on its own while the /compact waits for idle gets no /c
   expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
 });
 
+it('seat freshness refreshed before a /compact that waited for idle reaches the restore after the seat compacts on its own, told once it is delivered', async () => {
+  const f = fixture();
+  const told = 'OpenRig: what OpenRig keeps for this seat changed since this conversation began.\n- OpenRig updated its blocks SOP.md in /w/CLAUDE.md.';
+  const seatFreshnessBeforeCompact = vi.fn(() => told);
+  const seatFreshnessDelivered = vi.fn();
+  const e = f.daemon({seatFreshnessBeforeCompact, seatFreshnessDelivered});
+  await e.maybeAutoCompact(high); const map = completeMap(e);
+  // The refresh runs, then the /compact is held before any input while the seat is busy.
+  vi.spyOn(f.transport, 'send').mockResolvedValueOnce({ok: false, reason: 'wait_for_idle_timeout', inputPhase: 'not_reached', sent: false} as any);
+  expect(await e.maybeAutoCompact(high)).toMatchObject({triggered: false, reason: 'waiting_for_idle'});
+  expect(seatFreshnessBeforeCompact).toHaveBeenCalledTimes(1);
+  expect(compacts(f)).toHaveLength(0);
+  // The seat compacts on its own before OpenRig sends /compact.
+  f.advance(POLL); f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+  await tick(e);
+  expect(seatFreshnessDelivered).not.toHaveBeenCalled();
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
+  for (let i = 0; i < 4; i++) await tick(e);
+  expect(restores(f)).toHaveLength(1);
+  expect(restores(f)[0]).toContain(names(map.mapPath));
+  expect(restores(f)[0]).toContain(OWN);
+  expect(restores(f)[0]).toContain(`After the restore, take this in too. Just before this compaction:\n${told}`);
+  expect(compacts(f)).toHaveLength(0);
+  expect(sequences(f)).toEqual({boundaries: 1, restores: 1, audits: 1});
+  // Told once, after the restore request carrying it went in.
+  expect(seatFreshnessDelivered).toHaveBeenCalledTimes(1);
+  expect(seatFreshnessDelivered).toHaveBeenCalledWith(expect.objectContaining({sessionName: seat}), told);
+  const sendText = (f.transport as any).tmuxAdapter.sendText as ReturnType<typeof vi.fn>;
+  const restoreWrite = sendText.mock.calls.findIndex((call) => String(call[1]).includes('restoring this Claude session after compaction'));
+  expect(seatFreshnessDelivered.mock.invocationCallOrder[0]!).toBeGreaterThan(sendText.mock.invocationCallOrder[restoreWrite]!);
+  expect(seatFreshnessBeforeCompact).toHaveBeenCalledTimes(1);
+});
+
 it('a report that lands while the paste is prepared, after the first write check, gets no /compact, and the restore request names the map', async () => {
   const f = fixture(); const e = f.daemon();
   await e.maybeAutoCompact(high); completeMap(e);
@@ -277,8 +310,9 @@ it('a manual request whose seat compacts on its own after writing its map writes
   expect(compacts(f)).toHaveLength(0);
 });
 
-it('rig compact tells the caller /compact was not sent because the seat compacted on its own', async () => {
+it.each(['separate','with_restore'])('rig compact describes the selected audit mode when the seat compacted on its own (%s)', async mode => {
   const f = fixture(); const e = f.daemon();
+  Object.assign(f.policy, {postRestoreAuditMode: mode});
   f.signals.push({observedAt: f.now(), generation: 'generation-one'});
   vi.spyOn(f.transport, 'resolveSessions').mockResolvedValue({ok: true, sessions: [seat]} as any);
   const app = new Hono();
@@ -293,7 +327,8 @@ it('rig compact tells the caller /compact was not sent because the seat compacte
   const response = await app.request('/api/compaction/trigger', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({session: seat, skipMap: true})});
   const body = await response.json();
   // What the person reads: /compact was not sent, and the restore steps follow, naming the map only if there is one.
-  expect(body.error).toContain('Its restore steps follow, as after a managed /compact: a turn boundary, then a normal restore request that names this attempt\'s restore map (with --skip-map, only one the seat completed anyway), then the post-restore audit.');
+  expect(body.error).toContain('with audit delivery following this attempt\'s selected mode.');
+  expect(body.error).not.toContain('then the post-restore audit.');
   expect(body.error).toContain(`Its map (attempt ${body.preparation.attemptId}), if written, is at ${body.preparation.mapPath}.`);
   expect(body.error).not.toContain('disarmed');
   expect(body.reason).toBe('seat_compacted_on_its_own');

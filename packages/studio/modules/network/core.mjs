@@ -13,7 +13,7 @@
 // says so before sending; it never invents an author for typed input. The network's PEOPLE aren't on the hub (rig_team lists agent
 // seats), so they're never read from here.
 import crypto from "node:crypto";
-import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, ADDRESS_ONLY, unlistedName, hubKeyOf } from "./server.mjs";
+import { CAVEAT_STATES, STUDIO_CAVEAT, NETWORK_ADDRESS, onNetworkAddress, memberConnection, hubAgentId, ADDRESS_ONLY, unlistedName, hubKeyOf } from "./server.mjs";
 import { KERNEL_TEAM, kernelNameOf } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by their names (Advisor, Operator)
 import { kernelNetName } from "../../web/places/agents/names.mjs";   // a kernel member's name, the same on both network modules
 import { GROUPS, placeOf, groupOf } from "../../web/kit/topology.mjs";   // the five groups a network agent can sit in (the kit's groupOf), and where an app's agents run
@@ -131,7 +131,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
   const opaque = (kind, value) => crypto.createHmac("sha256", secret).update(`openrig studio network ${kind} v1:${value}`).digest("base64url").slice(0, 22);
   // A member's opaque id: from its join-issued connection when the hub gives one, so a rename keeps its id (and its conversation) and a
   // later holder of its old address gets an id of its own; from its address only for a member with no connection.
-  const memberId = (session, connection) => (connection ? opaque("connection", connection) : opaque("seat", session));
+  // The hub's own id for it (rig_team's agentId, the id openrig.ai's Studio keys the same agent by) comes first, so both Studios key it alike.
+  const legacyMemberId = (session, connection) => connection ? opaque("connection", connection) : opaque("seat", session);
+  const memberId = (session, connection, agentId = null) => hubAgentId(agentId) ?? legacyMemberId(session, connection);
   // { at, bindingId, network, team, seats: Map(id -> session), listed: Map(session -> name), connections: Map(id -> connection),
   //   byConnection: Map(connection -> id) }
   let roster = null;
@@ -282,7 +284,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       const connection = memberConnection(s.connection);
       if (connection) { knownNames.delete(connection); knownNames.set(connection, name); }
       if (s.caveat !== STUDIO_CAVEAT) {
-        const id = memberId(session, connection);
+        const id = memberId(session, connection, s.agentId);
         seats.set(id, session);
         if (connection) { connections.set(id, connection); byConnection.set(connection, id); }
       }
@@ -375,7 +377,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (PERSON_SEAT.test(session)) continue;
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
-      agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+      const id = memberId(session, memberConnection(s.connection), s.agentId), legacyId = legacyMemberId(session, memberConnection(s.connection));
+      agents.push({ id, ...(id !== legacyId ? { legacyId } : {}), address: session, ...placeOfMember(s), name: kernelNetName(s, yoursName(s)) || yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),
@@ -605,7 +608,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       return { unknown: true, id: requestId };
     },
     // The one send: to the agent an opaque id names (its page's composer).
-    async send(agentId, { text: body, about } = {}) {
+    async send(agentId, { text: body, about, picture } = {}) {
       const request = String(body ?? "").trim();
       if (!request) return { ok: false, why: "Write the request first." };
       if (request.length > TEXT_MAX) return { ok: false, why: `Keep the request under ${TEXT_MAX} characters.` };
@@ -615,13 +618,23 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // that connection, whatever its address is now, and refuses (peer_not_found) when none does, so a rename or a reused address
       // between this roster read and the send never reaches another agent.
       const payload = { peer: seat.session, ...(seat.connection ? { peerConnection: seat.connection } : {}), requestId,
-        body: about ? `${request}\n\nAbout: ${text(about, 300)}` : request, summary: text(request.split("\n")[0], 120) };
+        body: about ? `${request}\n\nAbout: ${text(about, 300)}` : request, summary: text(request.split("\n")[0], 120),
+        // One picture with it, as a hub attachment (Core keeps the bytes, so the one retry below sends the same picture).
+        ...(picture && typeof picture.data === "string" ? { attachments: [{ name: text(picture.name, 120) || "picture.png", ...(picture.mimeType ? { mimeType: String(picture.mimeType) } : {}), data: picture.data }] } : {}) };
       const path = `/api/network/bindings/${encodeURIComponent(seat.team.bindingId)}/requests`;
       // Core: 201 {state: sent|unknown|refused}. Sent: written. Unknown or no answer: retried ONCE with the same id (Core's same requestId
       // returns where it stands and never sends twice). Refused: Core closed the local row failed and says why.
       let r = await post(path, payload);
       if (!(r?.status === 201 && r.body?.state === "sent") && !(r?.status === 201 && r.body?.state === "refused") && !(r?.status >= 400 && r?.status < 500)) r = await post(path, payload);
-      if (r?.status === 201 && r.body?.state === "sent" && r.body?.localQitemId === requestId) return { ok: true, id: requestId };
+      // Sent with a picture: what became of it is Core's reply's file, as the hub answered (went, not_sent, unknown). A reply without it
+      // (an older Core) says nothing either way, so it's unknown, never went or refused. A picture Core itself can't send stops the whole
+      // request (invalid_file, file_not_sent, below).
+      if (r?.status === 201 && r.body?.state === "sent" && r.body?.localQitemId === requestId) {
+        const outcome = payload.attachments ? r.body?.file?.outcome : null;
+        return { ok: true, id: requestId, ...(outcome === "not_sent" ? { pictureNotSent: true, pictureWhy: "network" } : payload.attachments && outcome !== "went" ? { pictureUnknown: true } : {}) };
+      }
+      // The picture couldn't go (Core: invalid_file, file_not_sent): nothing was sent.
+      if (r?.status >= 400 && r?.status < 500 && (r.body?.error === "invalid_file" || r.body?.error === "file_not_sent")) return { ok: false, why: "The picture couldn't go to the network, so nothing was sent." };
       if (r?.status === 201 && r.body?.state === "refused") return { ok: false, why: "The network didn't accept this request." };
       if (r?.status === 409 && r.body?.error === "binding_not_active") return { ok: false, why: WHY.notActive };
       // The agent chosen by its connection isn't on the network now (it left since this roster read): nothing was recorded.

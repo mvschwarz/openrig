@@ -37,7 +37,8 @@ const valuesOf = (tags, key) => tags.filter((t) => t.startsWith(`${key}:`)).map(
  *   you card, the seat that asked, as the digests skill reads a row its team sent)
  */
 export function factsOf(row, session = undefined) {
-  const tags = Array.isArray(row?.tags) ? row.tags.filter((t) => typeof t === "string") : [];
+  // A row read under a project alias also carries its tags as written (lib/project-alias.mjs); both are matched.
+  const tags = [...new Set([row?.tags, row?.tagsAsWritten].flatMap((t) => (Array.isArray(t) ? t : [])).filter((t) => typeof t === "string"))];
   const dest = typeof row?.destinationSession === "string" ? row.destinationSession : "", src = typeof row?.sourceSession === "string" ? row.sourceSession : "";
   // The seat whose work it is: the one doing it (the destination); for a row addressed to a person (a Needs you card: <name>@external, or
   // the unattributed terminal person, human@<host>), the seat that asked. Studio and the digests skill both read it this way.

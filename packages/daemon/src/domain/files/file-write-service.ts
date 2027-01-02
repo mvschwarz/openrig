@@ -28,6 +28,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { resolveAllowedPath, type AllowlistRoot } from "./path-safety.js";
+import { getOpenRigHome } from "../../openrig-compat.js";
 
 export interface FileWriteRequest {
   rootName: string;
@@ -87,11 +88,7 @@ export interface FileWriteServiceOpts {
   now?: () => Date;
 }
 
-const DEFAULT_AUDIT_FILE = path.join(
-  process.env.HOME ?? process.env.USERPROFILE ?? "/tmp",
-  ".openrig",
-  "file-edit-audit.jsonl",
-);
+const DEFAULT_AUDIT_FILE = path.join(getOpenRigHome(), "file-edit-audit.jsonl");
 
 export class FileWriteService {
   private readonly allowlist: AllowlistRoot[];

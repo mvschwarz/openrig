@@ -14,6 +14,7 @@
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
+import { installConfirm } from "../../kit/confirm.mjs";
 import { logoParts } from "../../kit/logos.mjs";
 import { esc } from "../../shell/html.mjs";
 import { sinceWords } from "../../shell/times.mjs";
@@ -220,8 +221,8 @@ const W = Object.freeze({
     approve: "Approve this machine in Tailscale to finish.", admin: "Waiting for your Tailscale admin to approve this machine.",
     connected: (net, machine, ip, n) => `On ${net} as ${machine}${ip ? ` (${ip})` : ""}. ${n} device${n === 1 ? "" : "s"} online.`,
     off: "Tailscale is turned off on this machine.",
-    // A machine the person runs, where Tailscale exists but its owner hasn't switched it on (the provider's off: true).
-    offHere: "Tailscale is turned off on this machine. Ask your operator agent to turn it on, then connect it here.", operator: "Run this once on the machine, then come back:",
+    // Joining from Studio isn't switched on here (the provider's off: true). It didn't run Tailscale, so it can't say whether it's running.
+    offHere: "Joining a Tailscale network from Studio isn't switched on for this machine, so Studio hasn't checked whether Tailscale is running. To join from here, ask your operator agent to switch it on.", operator: "Run this once on the machine, then come back:",
     askAdmin: "Tailscale changes need permission on this machine first. Ask your operator agent to allow them, then connect it here.",
     warn: (port) => `Every device on your Tailscale network can use this machine's agents. To limit that, edit your Tailscale access rules: remove or narrow the default rule that allows everything, then add this rule so only your devices can reach this machine on port ${port}.`,
     // One link beside the access-rule notice, to openrig.ai's own Tailscale help.
@@ -567,6 +568,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       asking: /** @type {string | null} */ (null) };   // the red action whose in-place confirm is open ("codex:remove:<accountId>", "op:disconnect", "ts:leave")
     const head = () => html`<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${W.title}</h1><p class="v2-sub">${typeof ctx?.workspace === "string" && ctx.workspace.trim() ? W.ledeAt(hereName(ctx)) : W.lede}</p></div></header>`;
     draw(el, html`<div class="v2-page acct">${head()}${trusted(waiting("Reading your accounts…"))}</div>`);
+    // Every confirm here: focus goes to its Keep or Cancel, and back to the button that opened it.
+    signal.addEventListener("abort", installConfirm(el, "[data-act$='-keep'], [data-act$='-cancel']"), { once: true });
 
     const load = async () => {
       const seq = ++st.seq, fresh = { signal, fresh: true };
@@ -755,7 +758,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const anywayOffer = (p) => {
       const o = st.anyway[p]; if (!o) return nothing;
       if (!st.anywayAsk[p]) return html`<div class="or-acts">${linkBtn(W.removeAnyway, () => { st.anywayAsk[p] = true; paint(); }, "remove-anyway", true)}</div>`;
-      return html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${W.removeAnywayAsk[p](o.who)}</p><div class="or-actions">${linkBtn(W.cancel, () => { delete st.anywayAsk[p]; paint(); }, "remove-anyway-cancel")}${btn(W.removeAnyway, () => {
+      return html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${W.removeAnywayAsk[p](o.who)}</p><div class="or-actions">${btn(W.cancel, () => { delete st.anywayAsk[p]; paint(); }, { attr: "remove-anyway-cancel" })}${btn(W.removeAnyway, () => {
         delete st.anywayAsk[p];
         act(p, "/api/signin/signout", { provider: p, accountId: o.accountId, anyway: true }, { ok: (r) => doneNote(p, r?.signedOut, o.who, o.accountId) });
       }, { danger: true, busy: st.busy.has(p), attr: "remove-anyway-confirm" })}</div></div>`;
@@ -779,7 +782,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       return html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${ask}</p><div class="or-actions">${btn(W.signOut, () => {
         delete st.signingOut[p];
         act(p, "/api/signin/signout", { provider: p, accountId: x.accountId }, { ok: (r) => doneNote(p, r?.signedOut, who, x.accountId) });
-      }, { busy: st.busy.has(p), attr: "signout-confirm" })}${linkBtn(W.cancel, () => { delete st.signingOut[p]; paint(); }, "signout-cancel")}</div></div>`;
+      }, { busy: st.busy.has(p), attr: "signout-confirm" })}${btn(W.cancel, () => { delete st.signingOut[p]; paint(); }, { attr: "signout-cancel" })}</div></div>`;
     };
     // Signed out, with saved copies still here: said plainly, each with Sign out only (a login ended elsewhere is never put back by Use).
     // After THIS page's own Sign out, the others are ordinary saved accounts (Use and Sign out), and the "ended elsewhere"
@@ -912,7 +915,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const who = (typeof g?.account === "string" && g.account) || P.name;
       const signOutBtn = can ? btn(W.signOut, () => { st.asking = "github:signout"; paint(); }, { busy, attr: "github-signout" }) : nothing;
       const signOutAsk = st.asking !== "github:signout" ? nothing : html`<div class="or-notice confirm acct-confirm" role="alertdialog"><p>${P.signOutAsk(who)}</p><div class="or-actions">${
-        btn(W.signOut, () => { st.asking = null; signOut(who); }, { busy, attr: "github-signout-confirm" })}${linkBtn(W.cancel, () => { st.asking = null; paint(); }, "github-signout-cancel")}</div></div>`;
+        btn(W.signOut, () => { st.asking = null; signOut(who); }, { busy, attr: "github-signout-confirm" })}${btn(W.cancel, () => { st.asking = null; paint(); }, { attr: "github-signout-cancel" })}</div></div>`;
       const couldnt = () => card("github", P.name, status("wait", "Couldn't check"), html`<p>${W.couldnt}</p>${say(st.notes.github)}`, { acts: btn(W.tryAgain, load) });
       // An older Sign in app without these routes answers 404: the same as not set up here.
       if (g?.ok === false && g.status === 404) return card("github", P.name, status("off", "Not set up"), html`<p>${P.notHere}</p>`);
@@ -1005,8 +1008,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         r?.state === "needs_operator" ? ((st.tsOperator = r.command || ""), null) : (st.tsOperator = null, r?.state === "bad_key") ? { text: "That doesn't look like a Tailscale auth key.", bad: true } : r?.state === "key_refused" ? { text: "Tailscale didn't accept that key. Check that it hasn't expired, or make a new one.", bad: true } : null });
       let chip = status("off", "Not connected"), body, acts = /** @type {any} */ (nothing);
       switch (t.ok === false ? "error" : t.state) {
-        // 'Coming soon' only where this machine's version really doesn't offer it; switched off on a self-hosted machine reads 'Off'.
-        case "not_set_up": if (t.off === true) { chip = status("off", "Off"); body = html`<p>${P.offHere}</p>`; } else { chip = status("off", "Coming soon"); body = html`<p>Coming soon.</p>`; } break;
+        // 'Coming soon' only where this machine's version really doesn't offer it; not switched on on a self-hosted machine reads 'Not set up'.
+        case "not_set_up": if (t.off === true) { chip = status("off", "Not set up"); body = html`<p>${P.offHere}</p>`; } else { chip = status("off", "Coming soon"); body = html`<p>Coming soon.</p>`; } break;
         case "not_installed": body = html`<p>${P.notInstalled}</p>`; break;
         case "not_running": body = html`<p>${P.notRunning}</p>`; break;
         case "off": body = html`<p>${P.off}</p>`; break;

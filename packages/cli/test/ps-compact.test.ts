@@ -456,6 +456,84 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // #99: a Claude seat held at its usage limit (the oracle's limit, not Codex's at_limit hook) reads as the limit and its
+  // reset in the table, keeps its reason and the limit in compact JSON, and the rig's ACTIVE cell says it isn't working.
+  it("shows a Claude seat held at its usage limit, its reset, and how many active seats are at their limit", async () => {
+    const node = RIG_B_NODES[0]!;
+    const original = { ...node };
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2026-12-30T17:00:00.000Z", resetsAt: "2026-12-30T19:00:00.000Z", reset: "pending" };
+    Object.assign(node, {
+      activityState: { activity: "unknown", display: "unknown", needsInput: { count: 0, reason: null }, decidedBy: "lifecycle-hooks", usageLimit },
+      agentActivity: { state: "unknown", reason: "usage_limit", evidenceSource: "runtime_hook", sampledAt: usageLimit.observedAt, evidence: null,
+        resetsAt: usageLimit.resetsAt, stale: false },
+      terminalActive: true,
+    });
+    const rig = PS_DATA.find((r) => r.rigId === "rig-b")!;
+    const rigOriginal = { ...rig };
+    Object.assign(rig, { activeCount: 2, usageLimitCount: 1, activeAtUsageLimitCount: 1 });
+    try {
+      const json = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms", "--json"]).then(() => {}));
+      const row = JSON.parse(json.logs.join(""))[0];
+      expect(row.activity).toBe("usage limit");
+      expect(row.agentActivity).toEqual({ state: "unknown", reason: "usage_limit" });
+      expect(row.usageLimit).toEqual({ observedAt: usageLimit.observedAt, resetsAt: usageLimit.resetsAt, reset: "pending" });
+      const text = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms"]).then(() => {}));
+      expect(text.logs.find((l) => l.includes(node.canonicalSessionName!))).toMatch(/usage limit\s.*resets 2026-12-30 19:00Z\s*$/);
+      const rigs = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps"]).then(() => {}));
+      expect(rigs.logs.find((l) => l.includes("openrig-comms"))).toContain("2 (1 at limit)");
+    } finally {
+      for (const key of Object.keys(node)) if (!(key in original)) Reflect.deleteProperty(node, key);
+      Object.assign(node, original);
+      for (const key of Object.keys(rig)) if (!(key in rigOriginal)) Reflect.deleteProperty(rig, key);
+      Object.assign(rig, rigOriginal);
+    }
+  });
+
+  // An older daemon serves the limit without its reset state: the compact JSON reads the stated time against the clock.
+  // A sign-in failure the daemon keeps beside a held limit keeps its own reason in REASON, with the reset after it.
+  it("reads an unstated reset state from the clock, and keeps a provider failure's reason beside the reset", async () => {
+    const node = RIG_B_NODES[0]!;
+    const original = { ...node };
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2020-01-01T00:00:00.000Z", resetsAt: "2020-01-01T09:00:00.000Z" };
+    Object.assign(node, {
+      activityState: { activity: "unknown", display: "unknown", needsInput: { count: 0, reason: null }, decidedBy: "lifecycle-hooks", usageLimit },
+      agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", sampledAt: usageLimit.observedAt, evidence: null, stale: false },
+      needsAttention: true, latestError: null,
+    });
+    try {
+      const json = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms", "--json"]).then(() => {}));
+      expect(JSON.parse(json.logs.join(""))[0].usageLimit.reset).toBe("passed");
+      const text = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms"]).then(() => {}));
+      expect(text.logs.find((l) => l.includes(node.canonicalSessionName!))).toContain("provider_auth_error; reset 2020-01-01 09:00Z passed");
+      const full = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms", "--full"]).then(() => {}));
+      expect(full.logs.join("\n")).toContain("provider_auth_error; reset 2020-01-01 09:00Z passed");
+    } finally {
+      for (const key of Object.keys(node)) if (!(key in original)) Reflect.deleteProperty(node, key);
+      Object.assign(node, original);
+    }
+  });
+
+  // The full table keeps its diagnostic first (a recorded error here) and adds the held limit's reset after it, as the compact
+  // table does, with or without a counted question.
+  it.each([[0], [1]])("the full table keeps a recorded error and adds the held reset (counted questions: %i)", async (questions) => {
+    const node = RIG_B_NODES[0]!;
+    const original = { ...node };
+    const usageLimit = { rung: "lifecycle-hooks", observedAt: "2020-01-01T00:00:00.000Z", resetsAt: null, reset: "unknown" };
+    Object.assign(node, {
+      activityState: { activity: "unknown", display: questions ? "needs-input" : "unknown", needsInput: { count: questions, reason: questions ? "permission_prompt" : null },
+        decidedBy: "lifecycle-hooks", usageLimit },
+      latestError: "startup failure", needsAttention: true,
+    });
+    try {
+      const full = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-comms", "--full"]).then(() => {}));
+      const row = full.logs.find((l) => l.includes(node.canonicalSessionName!))!;
+      expect(row).toContain("startup failure; reset not stated");
+    } finally {
+      for (const key of Object.keys(node)) if (!(key in original)) Reflect.deleteProperty(node, key);
+      Object.assign(node, original);
+    }
+  });
+
   // -- AC-5: --rig and --session filters compose --
   it("AC-5: --rig narrows to nodes of that rig", async () => {
     const { logs } = await captureLogs(async () => {
@@ -682,6 +760,23 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
       PS_DATA.pop();
       delete NODES_BY_RIG["rig-k"];
       kernelStatus = null;
+    }
+  });
+
+  it("a seat the daemon put to sleep reads asleep, and an on_demand seat says so in compact JSON", async () => {
+    const node = RIG_C_NODES[0] as Record<string, unknown>;
+    const saved = { ...node };
+    Object.assign(node, { standbyStopped: true, onDemand: true, sessionStatus: "exited", lifecycleState: "recoverable" });
+    try {
+      const { logs } = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]); });
+      const line = logs.join("\n").split("\n").find((l) => l.includes(String(node["canonicalSessionName"])));
+      expect(line).toContain("asleep");
+      const { logs: json } = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json"]); });
+      const rows = JSON.parse(json.join("")) as Array<Record<string, unknown>>;
+      expect(rows.find((r) => r["canonicalSessionName"] === node["canonicalSessionName"])).toMatchObject({ standbyStopped: true, onDemand: true });
+    } finally {
+      for (const key of Object.keys(node)) delete node[key];
+      Object.assign(node, saved);
     }
   });
 

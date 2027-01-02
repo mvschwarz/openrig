@@ -8,6 +8,7 @@ import { ANSWER_NOT_RETURNED_PREFIX, QueueRepository, UNPLACED_REPLY_KEPT_PREFIX
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
+import { TEXT_PROVENANCE } from "../src/domain/gateway/text-route-store.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "human-test@external";
@@ -45,10 +46,21 @@ function fixture() {
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   };
   const rowsTo = (destination: string) => (db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE destination_session = ?").get(destination) as { n: number }).n;
-  return { db, repo, ask, answer, rowsTo, learnFar: () => { farKnown = true; } };
+  return { db, repo, contract, ask, answer, rowsTo, learnFar: () => { farKnown = true; } };
 }
 
 describe("a person's answer to an ask whose source names an unknown rig", () => {
+  it("an answer that came by text, kept on the ask, records its person on the close as well as its provenance", async () => {
+    const f = fixture();
+    const qitemId = await f.ask(FAR);
+    // The relay's act for a text reply (relay-inbound.ts): the person's address, text provenance, their words.
+    await f.contract.act({ verb: "answer", qitemId, actorSession: PERSON, identityProvenance: TEXT_PROVENANCE, decision: "yes" });
+    expect(f.repo.keptAnswer(qitemId)?.words).toBe("yes");
+    // Failure: a close with text provenance and no person (a null principal), where an answer row would name them.
+    const close = f.repo.listTransitions(qitemId).find((t) => t.state === "done");
+    expect(close).toMatchObject({ actorSession: PERSON, identityProvenance: TEXT_PROVENANCE, identityPrincipal: "human-test" });
+  });
+
   it.each([PERSON, "human@host"])("keeps the committed answer when the source rig becomes known before %s retries", async (actorSession) => {
     const f = fixture();
     const qitemId = await f.ask(FAR);

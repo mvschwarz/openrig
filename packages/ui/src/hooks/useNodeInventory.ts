@@ -10,6 +10,7 @@ export interface AgentActivitySummary {
   sampledAt: string;
   eventAt?: string | null;
   rawEvent?: string | null;
+  rawSubtype?: string | null;
   evidence?: string | null;
   staleness?: number | null;
   stale?: boolean;

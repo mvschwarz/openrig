@@ -31,6 +31,12 @@
 // on, a routine ask that would post decides `hold` (no post, no mention), class A included. An escalation decides
 // exactly as outside quiet, and the posting dial still logs only. The quiet-release job posts held asks when it ends.
 //
+// PERMISSION-ALERT DELAY (#5234, the person's own opt-in, prefs.permissionAlertDelayMinutes): OpenRig's automatic alert
+// that a seat is waiting at a permission prompt is deferred by the minutes they chose, on the same one-shot deferral the
+// away rule uses, and it posts nothing if the prompt is answered first (the deferral checks that). It never shortens the
+// away deferral, and its post keeps the loudness decided here (off still never mentions). Without the opt-in, nothing
+// changes. Agents' own recovery of the prompt isn't decided here and isn't delayed.
+//
 // The delivery-state table (AM-F4 — one definition site, defined AGAINST the
 // S14 receipt stamps; the engine never re-spells a transport verdict):
 //   queued    = the row exists, no delivery transition yet
@@ -73,8 +79,12 @@ export interface DeliveryDecision {
   /** Mention iff interrupt — quiet cells never mention, by construction. */
   mention: boolean;
   digestWindow?: "4h" | "daily";
-  /** Present only for the deferred away-escalation interrupt (fires once at T+N). */
+  /** Present only for a deferred post: the away-escalation interrupt, or a permission-prompt alert the person chose to
+   *  delay (fires once at T+N). */
   deferMinutes?: number;
+  /** Present when deferMinutes includes the person's permission-alert delay: the deferral posts nothing if the prompt is
+   *  answered before it ends. */
+  permissionAlertDelay?: true;
   termination?: DeliveryTermination;
   /** Present only for `hold`: the quiet window, occurrence and revision the ask is held under. */
   quietHold?: QuietHoldRef;
@@ -104,6 +114,9 @@ export interface DeliveryDecisionInput {
   };
   /** The person's quiet window when it's on now; null or absent outside quiet. */
   quiet?: QuietHoldRef | null;
+  /** #5234: the minutes the person chose to wait before a permission-prompt alert posts. The caller gives it only for such
+   *  an alert and only when they chose one; absent, the decision is exactly as without it. */
+  permissionAlertDelayMinutes?: number | null;
 }
 
 /** Whole-field-absent legacy inference (the D1 convention): `away: true` reads
@@ -183,6 +196,16 @@ export function decideDelivery(input: DeliveryDecisionInput): DeliveryDecision {
       break;
   }
 
+  // #5234: the person's chosen delay for a permission-prompt alert, whatever their class or availability: it posts after
+  // that wait unless the prompt is answered first. The longer of it and the away deferral wins; the outcome, and so the
+  // mention, stays as decided above.
+  let permissionAlertDelay = false;
+  const delay = input.permissionAlertDelayMinutes;
+  if (input.escalation && typeof delay === "number" && delay > 0 && (outcome === "interrupt" || outcome === "notify")) {
+    deferMinutes = Math.max(deferMinutes ?? 0, delay);
+    permissionAlertDelay = true;
+  }
+
   // Quiet hours: a routine ask that would post waits, whatever its class (class A included: the window the person chose
   // wins). An urgent one (escalation) is decided above exactly as outside quiet, and the posting dial still logs only.
   if (input.quiet && !input.escalation) return { outcome: "hold", mention: false, quietHold: input.quiet };
@@ -195,6 +218,7 @@ export function decideDelivery(input: DeliveryDecisionInput): DeliveryDecision {
     mention: outcome === "interrupt",
     ...(outcome === "digest" ? { digestWindow: DIGEST_WINDOWS[deliveryClass as "C" | "D"] ?? "4h" } : {}),
     ...(deferMinutes !== undefined ? { deferMinutes } : {}),
+    ...(permissionAlertDelay ? { permissionAlertDelay: true as const } : {}),
     ...(termination !== undefined ? { termination } : {}),
   };
 }

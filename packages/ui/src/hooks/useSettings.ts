@@ -45,6 +45,7 @@ export type SettingsKey =
   | "policies.claude_compaction.message_inline"
   | "policies.claude_compaction.message_file_path"
   | "policies.claude_compaction.post_restore_audit_instruction"
+  | "policies.claude_compaction.post_restore_audit_mode"
   // OPR.0.4.4.15 (G15-P1) — the ONE registered dynamic key class:
   // per-host feed subscriptions. v1 per-host key set is CLOSED to
   // {enabled}; hostId segment [A-Za-z0-9_-]+, reserved toggle names

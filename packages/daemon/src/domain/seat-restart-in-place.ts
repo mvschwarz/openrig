@@ -1009,6 +1009,13 @@ function nodeLaunchScript(argv: string[]): string | undefined {
   return undefined;
 }
 
+/** Only the Node entry script identifies the npm launcher. A later argument can mention Codex anywhere. */
+export function isCodexNodeScript(argv: string[]): boolean {
+  const script = nodeLaunchScript(argv);
+  return !!script && nodePath.isAbsolute(script)
+    && (nodePath.basename(script) === "codex" || script.endsWith("/bin/codex.js"));
+}
+
 /** The Codex process and its Codex launcher ancestors, deepest first, up to the pane root. */
 function codexChain(rows: NativeProcessRow[], deepest: NativeProcessRow, panePid: number,
   launcherFacts: ReadonlyMap<number, ProcessFacts | null>): NativeProcessRow[] {
@@ -1024,12 +1031,9 @@ function codexChain(rows: NativeProcessRow[], deepest: NativeProcessRow, panePid
     const facts = launcherFacts.get(parent.pid);
     const mainThreadNode = name === "MainThread" && nodePath.basename(facts?.exe ?? "") === "node";
     // ps flattens argument boundaries; only exact argv can distinguish an option value from the entry script.
-    const script = mainThreadNode ? nodeLaunchScript(facts?.argv ?? []) : undefined;
-    const codexScript = !!script && nodePath.isAbsolute(script)
-      && (nodePath.basename(script) === "codex" || script.endsWith("/bin/codex.js"));
     const launcher = /^codex/i.test(name)
       || (name === "node" && processArgv(parent.command).some((arg) => /codex/i.test(arg)))
-      || (mainThreadNode && codexScript);
+      || (mainThreadNode && isCodexNodeScript(facts?.argv ?? []));
     if (!launcher) break;
     chain.push(parent);
     current = parent;

@@ -1,5 +1,21 @@
 # OpenRig UI kit: changelog
 
+## 1.40.3 (2027-01-01)
+
+- **A failed wake reads as one again (`agent-state.mjs` seatSleepOf):** Core reports a sleeping seat's wake beside `standbyStopped` in
+  `wakeState` and `wakeReason`; the kit read only `lifecycleState`, so a failed wake showed as plain "Asleep" and dropped out of Stuck and
+  Needs a look. Core's wake fields are read first, and an older Core's lifecycle fields are the fallback.
+- **Also in this release, from main since 1.40.2 (#5464, #5473):** text field borders are visible and text no longer fades behind an open
+  card (`tokens.css`, `components.css`, `components.mjs`); keyboard focus stays in place around confirmations and redraws (`confirm.mjs`).
+
+## 1.40.2 (2026-12-31)
+
+- **A menu's typeahead finds an item named by a label (`menu.mjs` itemName):** an item's typeahead name is its `aria-label`, else the
+  words of what its `aria-labelledby` names, else its own words (without the note in its `<small>`), as before. A switch or other input
+  item whose words sit beside it (Core's tab-title and app-badge toggles) is found by typing its name.
+- **A person's row icon keeps its size (`.or-person-ic` `flex: none`):** beside a long computer or agent name on a phone, where a page lets
+  the chip's words wrap, the icon shrank (10 px wide at 390); it stays 13 px.
+
 ## 1.40.1 (2026-12-30)
 
 - **The installed app window keeps a visible Back and Reload (`mark.mjs` manifest):** `display_override` tries `minimal-ui` before

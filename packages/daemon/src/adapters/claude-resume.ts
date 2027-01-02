@@ -1,9 +1,11 @@
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
+import { sentClaudeDenyInsteadOfPrompting } from "./claude-settings-transport.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resolveContinuationModel, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers, capturedClaudeDeniedMcpServers, handwrittenClaudeDeniedMcpServers, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
+import { claudeDeniedMcpServersForLaunch, keptClaudeDeniedMcpServersWarning, type ClaudeDeniedMcpServersChoice } from "../domain/claude-denied-mcp-servers.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { decisionsReaderRules, operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
-import { transportClaudeSettings } from "./claude-settings-transport.js";
+import { transportClaudeSettings, withClaudeSeatFolder } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, claudeMcpLaunchEnv, type ClaudeMcp } from "../domain/claude-mcp.js";
 import { claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader } from "../domain/role-mcp.js";
@@ -20,6 +22,7 @@ import { observeClaudePermission, type AppliedLaunchObservation } from "../domai
 import { automaticPermissionFallbackWarning, unresolvedClaudePermissionModes, type AutomaticPermissionFallback } from "../domain/native-permission-selection.js";
 import type { ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs, type SeatLaunchAdditions } from "../domain/seat-launch-additions.js";
+import type { PrepareCodexSeatFolder } from "../domain/codex-team-workspace.js";
 
 export type ResumeResult = { claudeReopenReady?: true; claudeReopenRejected?: true } & (
   // `launchedProcess` (Claude): the process this resume's own identity check observed (#1077).
@@ -50,6 +53,9 @@ interface ClaudeResumeOptions {
   openrigHome?: string;
   /** The compaction settings the restore reads from, so the launch grants those files too. */
   restoreReadPolicy?: () => RestoreReadPolicy | null;
+  /** #3245: what a seat reads by path when its restore has launch.claude_sideload off, granted with the restore reads. */
+  sideloadOffReads?: (nodeId: string) => { files: string[]; trees: string[] };
+  prepareSeatFolder?: PrepareCodexSeatFolder;
   /** Slice 13: whether this restore adds a seat's hook bridge (opted in, on a Claude with asyncRewake). */
   hookBridgeLaunch?: (nodeId: string, executable?: string) => boolean | Promise<boolean>;
   /** #3871: the seat's Remote Control choice, read at each restore as on a fresh launch; null when unset. */
@@ -110,6 +116,9 @@ export class ClaudeResumeAdapter {
     /** A seat on Claude's own mode: no permission flag, as on its fresh launch. */
     claudeNativeDefault?: boolean,
     automaticPermissionFallback?: AutomaticPermissionFallback,
+    /** #3245: launch.claude_sideload as the restore read it; off, the seat's skill list and skills are readable. */
+    claudeSideload = true,
+    claudeDeniedMcpServers?: ClaudeDeniedMcpServersChoice,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
       return { ok: false, code: "no_resume", message: "Claude resume not available" };
@@ -137,7 +146,7 @@ export class ClaudeResumeAdapter {
         if (!nodeId || !this.options.claudeManagedLaunch) await unresolvedClaudePermissionModes();
         managed = await this.options.claudeManagedLaunch!.prepare({ nodeId: nodeId!, cwd, session: tmuxSessionName,
           ...(executable ? { executable } : {}), ...(script ? { script } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}),
-          ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true,
+          ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true, ...(claudeSideload ? {} : { claudeSideload }),
           ...(continuation?.configDir !== undefined ? { continuationConfigDir: continuation.configDir } : {}) }, selectedPermissionMode);
       } catch (error) {
         const warning = automaticPermissionFallbackWarning(error, selectedPermissionMode, automaticPermissionFallback);
@@ -157,7 +166,7 @@ export class ClaudeResumeAdapter {
     const requiresApiKey = seatToken?.ref.kind === "api-key";
     const tokenWarnings: string[] = [...defaultWarnings, ...(managed?.warnings ?? seatToken?.warnings ?? [])];
     if (seatToken) tokenWarnings.push(...(await this.options.claudeManagedLaunch?.tokenPrecedenceWarnings?.(nodeId!, seatToken.ref) ?? []));
-    const choice = { claudePermissions, claudeAutoMode, kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture, permissionMode: selectedPermissionMode,
+    const choice = { claudePermissions, claudeAutoMode, claudeDeniedMcpServers, kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture, permissionMode: selectedPermissionMode,
       // The version gate reads the Claude this resume runs, not PATH's: the managed launch's selection (which reuses the
       // seat's start path when the caller names none), and a Node-run script rather than its Node.
       hookBridge: nodeId ? (await this.options.hookBridgeLaunch?.(nodeId,
@@ -166,15 +175,19 @@ export class ClaudeResumeAdapter {
     const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode, claudeNativeDefault);
     const autoMode = claudeAutoModeForLaunch(claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
+    const deniedMcpServers = claudeDeniedMcpServersForLaunch(claudeDeniedMcpServers);
+    if (deniedMcpServers.warning) tokenWarnings.push(deniedMcpServers.warning);
     const restorePolicy = this.options.restoreReadPolicy?.() ?? {};
     const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, tmuxSessionName) : undefined;
     const settingsSeat = { openrigHome: this.options.openrigHome, session: tmuxSessionName };
     const restoreContext = {
       openrigHome: this.options.openrigHome, session: tmuxSessionName, cwd, nativeSessionId: resumeToken!,
       ...restorePolicy, userHome,
+      ...(nodeId && !claudeSideload && this.options.sideloadOffReads ? { skillReads: this.options.sideloadOffReads(nodeId) } : {}),
     };
     // On the team default, the team's roster file too (teamRosterEditRules), as a fresh launch has it.
     const rosterRules = teamRosterEditRules(choice, restorePolicy.workspaceRoot);
+    const seatFolder = this.options.prepareSeatFolder ? () => this.options.prepareSeatFolder!(tmuxSessionName, true) : undefined;
     let launchArgs = withAllowRules(withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext), rosterRules);
     let wrapperPrefix = "";
     if (!managed && executable && launchWrapper?.length) {
@@ -190,7 +203,7 @@ export class ClaudeResumeAdapter {
     const modelChoice = continuation?.args ? resolveContinuationModel({ captured: continuation.args, keep: continuation.keepModel, saved: model }) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules, ...decisionsReaderRules(choice)] : [],
-      replacedRosterRules, modelChoice);
+      replacedRosterRules, modelChoice, deniedMcpServers.names ?? null);
     if (continuation?.args) {
       const warning = legacyClaudeMcpOptOutWarning(continuation.args, claudeMcp, continuation.openrigMcpOptOut);
       if (warning) tokenWarnings.push(warning);
@@ -209,12 +222,24 @@ export class ClaudeResumeAdapter {
     // The survey default (CLAUDE_FEEDBACK_SURVEY_ENV) for the classic commands below; a managed command decides it itself.
     const surveyEnv = nodeId && !managed ? await this.options.claudeManagedLaunch?.feedbackSurveyDefault?.(nodeId, tmuxSessionName) ?? {} : {};
     let statusLineDecision: import("../domain/types.js").StatusLineDecision | null = null;
-    const transportSettings = async (args: string[]) => transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
-      args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName,
-      onStatusLineDecision: decision => { statusLineDecision = decision; },
-      configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
-      executable: managed?.executable ?? executable, warnings: tokenWarnings,
-    }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
+    let deniedNotApplied: import("../domain/claude-denied-mcp-servers.js").ClaudeDeniedMcpNotApplied | undefined;
+    // Only captured arguments hold a list that can stand in for a saved one that doesn't fit.
+    const capturedDenied = sentNative && continuation?.args ? capturedClaudeDeniedMcpServers(continuation, settingsSeat) : null;
+    let claudeNotesFolder: string | null = null;
+    const transportSettings = async (args: string[]) => {
+      const denied = deniedMcpServers.names ? { saved: deniedMcpServers.names, previous: capturedDenied,
+        onNotApplied: (result: import("../domain/claude-denied-mcp-servers.js").ClaudeDeniedMcpNotApplied) => { deniedNotApplied = result; } } : undefined;
+      if (!nodeId || !this.options.launchTelemetry) args = withClaudeSeatFolder(args, seatFolder, settingsSeat, cwd, tokenWarnings, {
+        configDir: managed?.configDir ?? continuation?.configDir ?? undefined, denied, onSeatFolderAdded: folder => { claudeNotesFolder = folder; },
+      });
+      return transportClaudeSettings(nodeId ? await this.options.launchTelemetry?.({
+        args, nodeId, cwd, session: tmuxSessionName, paneSession: tmuxSessionName, seatFolder,
+        onSeatFolderAdded: folder => { claudeNotesFolder = folder; }, onStatusLineDecision: decision => { statusLineDecision = decision; },
+        configDir: managed?.configDir ?? continuation?.configDir ?? undefined,
+        executable: managed?.executable ?? executable, warnings: tokenWarnings, ...(claudeSideload === false ? { claudeSideload: false } : {}),
+        ...(denied ? { denied } : {}),
+      }) ?? args : args, settingsSeat, tokenWarnings, continuation?.args);
+    };
     if (sentNative) nativeArgs = await transportSettings(nativeArgs);
     else launchArgs = await transportSettings(launchArgs);
     const permissionMode = posture + launchArgs.map(arg => ` ${shellQuote(arg)}`).join("");
@@ -229,7 +254,18 @@ export class ClaudeResumeAdapter {
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = managed || (continuation?.args && executable) ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
-    const appliedLaunch = { ...observeClaudePermission(posture), ...(statusLineDecision ? { statusLineDecision } : {}), claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode };
+    // Captured arguments sent again can hold a key OpenRig didn't send, which is recorded as such.
+    // A handwritten list that was sent stays on record when its settings are too large to read back.
+    const sentDenied = deniedNotApplied && capturedDenied?.handwritten ? handwrittenClaudeDeniedMcpServers(capturedDenied.value)
+      : continuation?.args && sentNative ? appliedClaudeDeniedMcpServers(nativeArgs, settingsSeat, deniedNotApplied ? continuation.appliedDeniedMcpServers : deniedMcpServers.names)
+      : managed || (continuation?.args && executable) ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedNotApplied ? null : deniedMcpServers.names ?? null;
+    if (sentDenied && "handwritten" in sentDenied && !deniedNotApplied) tokenWarnings.push(keptClaudeDeniedMcpServersWarning(tmuxSessionName, !!deniedMcpServers.warning));
+    if (sentDenied === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its denied MCP server list; status shows the list as unknown.");
+    const appliedLaunch = { ...observeClaudePermission(posture), ...(claudeNotesFolder ? { claudeNotesFolder } : {}), ...(statusLineDecision ? { statusLineDecision } : {}),
+      claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode,
+      claudeDenyInsteadOfPrompting: sentClaudeDenyInsteadOfPrompting(managed || (continuation?.args && executable) ? nativeArgs : launchArgs, settingsSeat),
+      claudeDeniedMcpServers: sentDenied === undefined ? { unknown: "settings_file" as const } : sentDenied,
+      ...(deniedNotApplied ? { claudeDeniedMcpNotApplied: deniedNotApplied } : {}) };
 
     const assertSelected = beforeNativeDispatch ? () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Claude resume input"); } : undefined;
     const beforeManagedInput = beforeNativeDispatch ? () => { assertSelected?.(); managed?.assertCurrent?.(); } : managed?.assertCurrent;

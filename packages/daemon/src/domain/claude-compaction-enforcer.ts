@@ -1,19 +1,20 @@
 import type { InputReadDiagnostic } from "./input-read-diagnostic.js";
+import { declaredSeatOf } from "./compaction-instruction-seat.js";
 import { compactEvidenceSince, type CompactTranscriptEvidence } from "./compact-transcript-evidence.js";
 import type { PickupCompaction } from "./queue-pickup.js";
 import type { TerminalActor, TerminalPolicyStore } from "./terminal-policy.js";
 import { TerminalPolicyRefusal } from "./terminal-policy.js";
 import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport, type SendResult } from "./session-transport.js";
-import type { ClaudeCompactionPolicy, SettingsStore } from "./user-settings/settings-store.js";
+import { DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION, type ClaudeCompactionPolicy, type PostRestoreAuditMode, type SettingsStore } from "./user-settings/settings-store.js";
 import type { ConversationActivity } from "./live-conversation-signal.js";
 import { compactionPacketRoot, postCompactExtraSetting } from "./managed-restore-read-access.js";
 import { claimRestorePacket, type RestorePacketClaim } from "./compaction-packet-retention.js";
 import * as fs from "node:fs";
 import { checkWindowsDirectoryWriteAccess, readWindowsOwnedText } from "./windows-owned-text.js";
 import { createHash, randomUUID } from "node:crypto";
-import * as os from "node:os";
 import * as path from "node:path";
+import { resolveOpenRigHome } from "../openrig-compat.js";
 import { createRequire } from "node:module";
 
 // The same immutable reading-copy writer used by the Claude hooks. Operational state never moves.
@@ -190,7 +191,7 @@ export type ManualCompactionStage =
   | "preparing"
   | "compact-sent"
   | "restore-sent"
-  | "audit-sent"
+  | "audit-sent" // Includes an audit delivered with the restore request.
   | "cancelled"
   | "skipped-or-failed";
 
@@ -365,25 +366,7 @@ function sanitizeSessionKey(value: string): string {
 }
 
 function defaultOpenRigHome(): string {
-  return process.env["OPENRIG_HOME"] || process.env["RIGGED_HOME"] || path.join(os.homedir(), ".openrig");
-}
-
-/**
- * OPR.0.4.1.09: parse a WELL-FORMED leading frontmatter block for a declared target
- * seat (target_seat / seat / session). Returns null when no well-formed frontmatter
- * exists OR it declares no seat — a generic operator instruction, valid for any seat.
- *
- * rev1-r2 fix (42654c58 blocker): authoritative only inside a leading `---` fence that
- * is BOTH opened AND closed. The body is NEVER scanned. A generic extra with a broken/
- * unclosed `---` fence, or a prose "seat:" line in body text, must default to GENERIC =
- * inject — not be misread as a foreign-seat declaration and silently suppressed in the
- * recovery path. A well-formed frontmatter declaring a DIFFERENT seat still refuses.
- */
-function declaredSeatOf(content: string): string | null {
-  const fm = /^\s*---\s*\n([\s\S]*?)\n---/.exec(content);
-  if (!fm) return null;
-  const m = /^[ \t]*(?:target[_-]?seat|seat|session(?:[_-]?name)?)[ \t]*:[ \t]*["']?([^"'\n#]+?)["']?[ \t]*$/im.exec(fm[1]!);
-  return m ? m[1]!.trim() : null;
+  return resolveOpenRigHome();
 }
 
 function readExtraDeclaredSeat(filePath: string): { exists: boolean; declaredSeat: string | null } {
@@ -460,6 +443,10 @@ export function buildPostCompactRestorePrompt(input: {
   ignoredWrongSeatExtra?: boolean;
   /** The packet this request holds for the agent (#4249), or why it could not be held. Absent: nothing was claimed. */
   packetClaim?: RestorePacketClaim | null;
+  /** Present only when this attempt includes its audit in the restore request. */
+  auditWithRestore?: { instruction: string; mapFolder: string | null };
+  /** What OpenRig refreshed for the seat just before the /compact (seat-freshness), told once the restore is done. */
+  seatFreshness?: string | null;
 }): string {
   const markerPath = path.join(
     input.openrigHome,
@@ -560,6 +547,22 @@ export function buildPostCompactRestorePrompt(input: {
   pieces.push(`During this restore, read ${path.join(input.openrigHome, "plugins", "openrig-core", "skills", "refocusing", "SKILL.md")} and consume the current topology and work traces delivered with this restore request, if present; do not rerun Python just to duplicate a delivered trace. Missing trace delivery is a named gap. Read required notes and full sources with the native file-read tool; a pointer, compact summary or truncated extract is not a full source read. Name any missing source, the current user outcome, and your next action from the files you actually read, not from the compact summary.`);
   // The refocus delivered with this request opens with the seat's project install and current workflow packet (refocus.cjs).
   pieces.push("That delivery opens with a short summary of your selected project's install and your current workflow packet, or says plainly that there is none or that it is ambiguous: take your goal and owed next step from it, and expand it with the commands it names. If it did not arrive, name that gap too.");
+  if (input.auditWithRestore) {
+    pieces.push("Restore in this turn, reading the required sources in full and keeping verified live holds. OpenRig will not send a separate audit request. Use the short reconnect note requested here instead of the skill's read-depth table, unless a custom operator instruction below asks for one.");
+    const instruction = input.auditWithRestore.instruction.trim();
+    // The Studio form can save the factory text unchanged. Its value, not its config source, distinguishes it
+    // from custom text; otherwise merely saving the form brings the table back in combined mode.
+    if (instruction && instruction !== DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION) {
+      pieces.push(`Operator post-restore audit instruction: ${instruction}`);
+    }
+    if (input.auditWithRestore.mapFolder) {
+      pieces.push(`Write a short restore-uptake note named RESTORED-<UTC yyyymmdd-hhmm>.md in ${input.auditWithRestore.mapFolder}, beside this attempt's RESTORE-MAP.md. State what you restored, any gaps or live holds, and your next action. Only a new note in this attempt's folder counts; an older note or a reply here does not. Release any held packet after completing the restore and this note.`);
+    } else {
+      pieces.push("With no completed restore map, briefly report what you restored, any gaps or live holds, and your next action in your reply. There is no map-based uptake check.");
+    }
+  }
+  const freshness = input.seatFreshness?.trim();
+  if (freshness) pieces.push(`After the restore, take this in too. Just before this compaction:\n${freshness}`);
   return pieces.join("\n");
 }
 
@@ -601,6 +604,8 @@ export function buildPostCompactTurnBoundaryPrompt(): string {
   ].join(" ");
 }
 
+// compliance_prompt is also the non-sending completion wait in with_restore. Keep the journal phase compatible
+// with older daemons: a rollback can still wait and send its legacy audit rather than discard an unknown phase.
 type PendingPostCompactStage = "turn_boundary" | "restore_prompt" | "compliance_prompt";
 
 /** Safe delivery diagnostics: never retain pane contents or an exception message. */
@@ -614,13 +619,16 @@ export interface RestoreDeliveryAttempt {
   /** Retain a partial input effect until this stage advances, including across retries and restart. */
   sent?: boolean;
   inputPhase?: SendResult["inputPhase"];
+  submissionStaged?: SendResult["submissionStaged"];
+  /** Current completion refusal, independent of an earlier unconfirmed restore submission. */
+  readinessReason?: string;
   activity?: Pick<NonNullable<SendResult["activity"]>, "state" | "reason" | "evidenceSource">;
   errorClass?: string;
   failures: number;
   noticeErrorClass?: string;
   /** Consecutive polls of this owed stage whose readiness could not be determined. */
   unknownReadinessPolls?: number;
-  /** This attempt was sent with #2818's bounded unknown-readiness fallback (allowUnknownWhileIdle). */
+  /** This stage accepted #2818's bounded unknown-readiness fallback, including a non-sending completion. */
   unknownAllowed?: true;
   /** Legacy unreadable-poll count from records written before restore input followed ordinary delivery defaults. */
   unreadable?: number;
@@ -640,6 +648,9 @@ export interface RestoreUptakeUnknown {
   mapPath: string;
   doneAt: string;
   waitedMinutes: number;
+  /** Absent on legacy/separate attempts, preserving their notice text. */
+  postRestoreAuditMode?: PostRestoreAuditMode;
+  submissionUnconfirmed?: true;
 }
 
 /** A RESTORED note appeared beside the attempt's map after its uptake was reported unknown: the open uptake notice
@@ -696,6 +707,8 @@ export interface RestoreDeliveryFailure {
   sessionName: string;
   attemptId: string;
   mapPath: string;
+  /** Only a combined audit makes restore_prompt the final delivery. Absent means separate. */
+  postRestoreAuditMode?: PostRestoreAuditMode;
   /** The seat's restore-pending marker, which names the restore packet. */
   markerPath?: string;
   lastDelivery: RestoreDeliveryAttempt;
@@ -847,13 +860,17 @@ interface PreparationAttempt extends PreparationState {
   /** A manual request made with --skip-map: no map is required, so a poll that finds the seat compacted on its own ends it
    *  without waiting for one. */
   skipMap?: true;
+  /** Seat freshness, run once just before the /compact is sent: what to tell the seat (null: nothing, or not run). */
+  seatFreshness?: string | null;
 }
 
 /** What the restore request must carry because the /compact command could not. With --skip-map the attempt
  *  path and marker are kept so the restore can name a map the seat completed anyway, or say none was required.
  *  `compactedOnItsOwn`: the seat compacted on its own before OpenRig wrote /compact, so no command ran and the request
  *  carries the map and instruction whatever the command would have held, and says that no /compact was sent. */
-interface RestoreCarry { mapPath: string | null; compactInstruction: string | null; skipMap?: { mapPath: string; marker: string }; compactedOnItsOwn?: true }
+interface RestoreCarry { mapPath: string | null; compactInstruction: string | null; skipMap?: { mapPath: string; marker: string }; compactedOnItsOwn?: true;
+  /** What OpenRig refreshed for the seat just before this /compact (seat-freshness), for the restore request to tell it. */
+  seatFreshness?: string }
 
 /** #3389: an accepted /compact whose compaction the seat has not reported yet. */
 interface CompactSignalWait {
@@ -1031,7 +1048,7 @@ interface CompactionRecord {
   mode: "automatic" | "manual";
   /** `preparing`: waiting for the map. A post-compact stage: /compact was submitted and that stage is owed next.
    *  `compact_uncertain`: the attempt stopped after a /compact whose outcome is unknown, so its restore is owed if it ran.
-   *  `done`: the post-restore audit was sent. `ended`: the attempt stopped or was cancelled. */
+   *  `done`: the separate or combined restore audit was sent. `ended`: the attempt stopped or was cancelled. */
   phase: "preparing" | PendingPostCompactStage | "compact_uncertain" | "done" | "ended";
   startedAt?: number;
   /** This attempt's place in the order of the seat's admissions and operator cancels, written once when its record starts
@@ -1072,8 +1089,12 @@ interface CompactionRecord {
   conversationIdentityUnresolved?: true;
   /** When the attempt stopped (`updatedAt` is rewritten later). */
   endedAt?: number;
-  /** When the post-restore audit was sent and the attempt reached `done`, so a restart keeps the restore's uptake check. */
+  /** When the managed steps ended (audit delivery or non-sending completion), preserving the uptake clock on restart. */
   doneAt?: number;
+  /** Fixed when the attempt starts; absent on older records means separate, even if policy changed. */
+  postRestoreAuditMode?: PostRestoreAuditMode;
+  /** Keep the request's delivery caveat when later completion-readiness polls replace lastDelivery. */
+  restoreDeliveryCaveat?: "delivered_over_unreadable_pane" | "delivered_over_unreadable_input_box" | "restore_submission_unconfirmed";
   /** The compaction was cancelled after `done`, so a restart doesn't resume its uptake check. */
   uptakeCancelledAt?: number;
   /** A settle attempt for this attempt's uptake notice has already run (whether or not it found something to
@@ -1250,6 +1271,8 @@ function readCompactionRecord(file: string): CompactionRecord | null {
       && (r.deadlineAt === null || Number.isFinite(r.deadlineAt)) && Number.isInteger(r.sends) && r.sends >= 0 && r.sends <= PREP_SEND_ATTEMPTS_MAX
       && text(r.mapPath) && text(r.marker) && text(r.compactInstruction) && textOrNull(r.preparationRoot) && Number.isFinite(r.updatedAt)
       && (r.operatorInitiated === undefined || typeof r.operatorInitiated === "boolean") && (r.compactSending === undefined || r.compactSending === true)
+      && (r.postRestoreAuditMode === undefined || r.postRestoreAuditMode === "separate" || r.postRestoreAuditMode === "with_restore")
+      && (r.restoreDeliveryCaveat === undefined || r.restoreDeliveryCaveat === "delivered_over_unreadable_pane" || r.restoreDeliveryCaveat === "delivered_over_unreadable_input_box" || r.restoreDeliveryCaveat === "restore_submission_unconfirmed")
       && (r.uncertainCompact === undefined || r.uncertainCompact === true) && (r.compactSubmitted === undefined || r.compactSubmitted === true)
       && (r.prepared === undefined || r.prepared === true) && (r.preparedAt === undefined || Number.isFinite(r.preparedAt))
       && (r.preparedReason === undefined || text(r.preparedReason)) && (r.belowSince === undefined || Number.isFinite(r.belowSince))
@@ -1272,7 +1295,8 @@ function readCompactionRecord(file: string): CompactionRecord | null {
       && (r.thresholdNoticeReportedAt === undefined || isRecordedTime(r.thresholdNoticeReportedAt))
       && (carry === undefined || (typeof carry === "object" && carry !== null && textOrNull(carry.mapPath) && textOrNull(carry.compactInstruction)
         && (carry.skipMap === undefined || (text(carry.skipMap?.mapPath) && text(carry.skipMap?.marker)))
-        && (carry.compactedOnItsOwn === undefined || carry.compactedOnItsOwn === true)));
+        && (carry.compactedOnItsOwn === undefined || carry.compactedOnItsOwn === true)
+        && (carry.seatFreshness === undefined || text(carry.seatFreshness))));
     return valid ? r : null;
   } catch { return null; }
 }
@@ -1330,7 +1354,7 @@ export class ClaudeCompactionEnforcer {
   private readonly stranded = new Map<string, CompactionRecord>();
   /** Attempts that reached `done`, until the seat's RESTORED note appears beside the map or the wait passes. `since` is the
    *  map's own time: only a note written after it counts. */
-  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; notifying?: true; settling?: true }>();
+  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; postRestoreAuditMode?: PostRestoreAuditMode; submissionUnconfirmed?: true; notifying?: true; settling?: true }>();
   private readonly restoreUptakeWaitMs: number;
   private readonly onRestoreUptakeUnknown?: (unknown: RestoreUptakeUnknown) => Promise<void>;
   private readonly onRestoreUptakeSettled?: (settled: RestoreUptakeSettled) => Promise<void>;
@@ -1383,6 +1407,11 @@ export class ClaudeCompactionEnforcer {
     postRestoreUsedPercentage: number;
     saturationBoundPercentage: number;
   }) => Promise<void> | void;
+  /** Just before /compact: refresh OpenRig's unedited blocks in the seat's guidance file, so the compacted conversation
+   *  reloads the current text, and return what to tell the seat in its restore request (null: nothing). Never throws. */
+  private readonly seatFreshnessBeforeCompact?: (seat: { sessionName: string; nodeId?: string; cwd?: string | null }) => string | null;
+  /** The restore request carrying that text reached the seat, so its lines are told. Never throws. */
+  private readonly seatFreshnessDelivered?: (seat: { sessionName: string; nodeId?: string }, text: string) => void;
 
   private readonly onPreparationFailure?: (failure: PreparationFailure) => Promise<void | PreparationNoticeUnaddressed>;
   private readonly onHeldNoticesRecheck?: (sessionName: string) => Promise<void> | void;
@@ -1446,8 +1475,12 @@ export class ClaudeCompactionEnforcer {
         postRestoreUsedPercentage: number;
         saturationBoundPercentage: number;
       }) => Promise<void> | void;
+      seatFreshnessBeforeCompact?: (seat: { sessionName: string; nodeId?: string; cwd?: string | null }) => string | null;
+      seatFreshnessDelivered?: (seat: { sessionName: string; nodeId?: string }, text: string) => void;
     },
   ) {
+    this.seatFreshnessBeforeCompact = opts?.seatFreshnessBeforeCompact;
+    this.seatFreshnessDelivered = opts?.seatFreshnessDelivered;
     this.onRestoreDeliveryFailure = opts?.onRestoreDeliveryFailure;
     this.onRestoreDeliveryComplete = opts?.onRestoreDeliveryComplete;
     this.onRestoreUptakeUnknown = opts?.onRestoreUptakeUnknown;
@@ -1599,7 +1632,9 @@ export class ClaudeCompactionEnforcer {
     // The seat compacted on its own, before any /compact: it has compacted, and nothing of OpenRig's is being run.
     const own = owed === "turn_boundary" && this.restoreCarry.get(sessionName)?.compactedOnItsOwn === true;
     if (held?.held) return { stage: owed === "compliance_prompt" ? "restoring" : owed === "restore_prompt" || own ? "compacted" : "compacting", detail: held.detail };
-    if (owed === "compliance_prompt") return { stage: "restoring", detail: "mid-restore: the restore request was sent and the post-restore audit is still owed" };
+    if (owed === "compliance_prompt") return { stage: "restoring", detail: this.isCombinedCompletionWait(sessionName)
+      ? "mid-restore: the restore request was sent; completion follows the audit's normal readiness without sending another message"
+      : "mid-restore: the restore request was sent and the post-restore audit is still owed" };
     if (owed === "restore_prompt") return { stage: "compacted", detail: "compacted, with its restore not yet requested" };
     if (own) return { stage: "compacted", detail: "compacted on its own before OpenRig sent /compact, so none was sent; its restore steps haven't started" };
     const attempt = this.pendingPreCompactPrep.get(sessionName);
@@ -1624,6 +1659,11 @@ export class ClaudeCompactionEnforcer {
   hasPendingPostCompactStage(sessionName: string, seat?: { cwd?: string | null; runtime: string | null }): boolean {
     if (seat) this.recoverSeat({ sessionName, ...seat });
     return this.pendingPostCompactRestore.has(sessionName);
+  }
+
+  private isCombinedCompletionWait(session: string): boolean {
+    return this.pendingPostCompactRestore.get(session) === "compliance_prompt"
+      && this.records.get(session)?.record.postRestoreAuditMode === "with_restore";
   }
 
   /** #2661 (c): since when (epoch ms) a post-compact stage has been owed to this seat — the /compact this daemon sent,
@@ -1691,6 +1731,15 @@ export class ClaudeCompactionEnforcer {
     const pending = pendingSince !== undefined && pendingMs !== undefined ? { pendingSince, pendingMs } : {};
     const pendingDetail = pendingSince !== undefined && pendingMs !== undefined
       ? ` Pending for ${formatPendingDuration(pendingMs)} (since ${pendingSince}).` : "";
+    if (this.isCombinedCompletionWait(sessionName)) {
+      if (record?.restoreDeliveryCaveat === "restore_submission_unconfirmed") {
+        if (lastDelivery?.submissionStaged === true) return { stage, held: true, ...last, ...pending, detail: `The restore request was rendered, but its submission is unconfirmed; it is still staged in the input box. Readiness cannot confirm delivery. OpenRig keeps this attempt held and sends neither a second restore nor a separate audit. Inspect the pane before deciding whether to submit it; cancel the managed attempt to release its hold.${pendingDetail}` };
+        const readiness = lastDelivery?.stage === "compliance_prompt"
+          ? [lastDelivery.readinessReason, lastDelivery.activity?.reason].filter(Boolean).join("; ") : "";
+        return { stage, held: failed && lastDelivery?.stage === "compliance_prompt", ...last, ...pending, detail: `The restore request's submission is unconfirmed, with no text known to remain staged. Completion follows normal audit readiness without confirming delivery; no second restore or separate audit is sent.${pendingDetail}${readiness ? ` Last readiness result: ${readiness}.` : ""}` };
+      }
+      return { stage, held: failed, ...last, ...pending, detail: `The restore request was delivered. Completion follows the normal audit readiness, including its bounded unknown-activity fallback; no separate audit or repeated restore request is sent. Queue wakes and parked-owner reminders remain held until that check ends.${pendingDetail}${lastDelivery?.stage === "compliance_prompt" ? ` Last readiness result: ${lastDelivery.reason}.` : ""}` };
+    }
     if (!this.afterUncertainCompact.has(sessionName)) {
       return { stage, held: failed, ...last, ...pending, detail: `OpenRig owes this seat its ${step} next, sent once the pane is idle or after two consecutive polls cannot determine its activity.${pendingDetail}${failure}` };
     }
@@ -1882,7 +1931,9 @@ export class ClaudeCompactionEnforcer {
         ? await guard.custody([guard.target(input.sessionName).nodeId], async () => observeIfCurrent())
         : observe ? observeIfCurrent() : undefined;
       outcome = observed ?? (guard && input.runtime === "claude-code"
-        ? await guard.lifecycle([guard.target(input.sessionName).nodeId], runIfCurrent, [], { draftChecked: true }) : await runIfCurrent());
+        ? this.isCombinedCompletionWait(input.sessionName)
+          ? await guard.custody([guard.target(input.sessionName).nodeId], runIfCurrent)
+          : await guard.lifecycle([guard.target(input.sessionName).nodeId], runIfCurrent, [], { draftChecked: true }) : await runIfCurrent());
       // Refusals before send (policy, guard, observation) must be visible too. A send has already recorded its full result.
       // Waiting for the seat's report of its compaction is no delivery: nothing was attempted, so nothing failed. Nor is an
       // attempt that ended boundary-unconfirmed (#5053): no restore is owed, so none failed.
@@ -1913,14 +1964,15 @@ export class ClaudeCompactionEnforcer {
         // Bookkeeping is best-effort: a storage failure cannot turn delivered input into a failed drain.
         try {
           await this.onRestoreDeliveryComplete?.({ sessionName: input.sessionName, attemptId: record.record.attemptId,
-            mapPath: record.record.mapPath, lastDelivery: lastDelivery ?? { stage: "compliance_prompt", ok: true,
+            ...(record.record.postRestoreAuditMode === "with_restore" ? { postRestoreAuditMode: record.record.postRestoreAuditMode } : {}),
+            mapPath: record.record.mapPath, lastDelivery: lastDelivery ?? { stage: record.record.postRestoreAuditMode === "with_restore" ? "restore_prompt" : "compliance_prompt", ok: true,
               at: new Date(record.record.updatedAt).toISOString(), reason: "delivered", failures: 0 } });
         } catch (error) {
           console.warn("[compaction] restore completion notice failed", { sessionName: input.sessionName,
             attemptId: record.record.attemptId, errorClass: error instanceof Error ? error.name : typeof error });
         }
       }
-      const deliveredUnreadable = lastDelivery?.reason === "delivered_over_unreadable_pane";
+      const deliveredUnreadable = lastDelivery !== undefined && lastDelivery.stage === stage && lastDelivery.reason === "delivered_over_unreadable_pane";
       // Unknown readiness from an attempt without #2818's bounded fallback waits for that fallback to be tried. It opens after
       // two consecutive unknown polls of this stage, and the busy, prompt, draft, typing and beforeWrite guards still apply.
       // Only a refusal once it was tried, or any other repeated failure, says the stage couldn't be delivered.
@@ -1937,6 +1989,7 @@ export class ClaudeCompactionEnforcer {
             || (!deliveredUnreadable && this.pendingPostCompactRestore.get(input.sessionName) !== stage)) return false;
           await this.onRestoreDeliveryFailure!({
             sessionName: input.sessionName, attemptId, mapPath: record.record.mapPath,
+            ...(record.record.postRestoreAuditMode === "with_restore" ? { postRestoreAuditMode: record.record.postRestoreAuditMode } : {}),
             markerPath: path.join(this.openrigHome, "compaction", "restore-pending", `${sanitizeSessionKey(input.sessionName)}.json`),
             lastDelivery, ...(pendingOverThreshold ? { pendingOverThreshold } : {}),
           });
@@ -2013,13 +2066,14 @@ export class ClaudeCompactionEnforcer {
   ): void {
     if (!stage || !record || this.records.get(session) !== record || this.pendingPostCompactRestore.get(session) !== stage) return;
     const prior = record.record.lastDelivery;
+    const unconfirmed = record.record.restoreDeliveryCaveat === "restore_submission_unconfirmed";
     // A later pre-input refusal cannot erase this stage's earlier partial write.
-    const previousEffect = prior?.stage === stage ? prior : undefined;
+    const previousEffect = prior?.stage === stage || unconfirmed ? prior : undefined;
     const inputPhase = result.inputPhase === "written" || previousEffect?.inputPhase === "written" ? "written"
       : result.inputPhase === "attempted" || previousEffect?.inputPhase === "attempted" ? "attempted" : result.inputPhase;
     const inputSent = result.sent === true || previousEffect?.sent === true ? true : result.sent;
     // Active work is the expected wait between restore steps, not an undeliverable stage.
-    const waiting = result.reason === "wait_for_idle_timeout" && result.activity?.state === "running";
+    const waiting = !(unconfirmed && prior?.submissionStaged === true) && result.reason === "wait_for_idle_timeout" && result.activity?.state === "running";
     const unknownReadinessPolls = !result.ok && result.reason === "target_activity_unknown"
       ? (prior?.stage === stage ? prior.unknownReadinessPolls ?? 0 : 0) + 1 : 0;
     // Retain the earlier input-box diagnostic separately from unknown pane readiness.
@@ -2027,9 +2081,11 @@ export class ClaudeCompactionEnforcer {
     const unreadable = !result.ok && result.reason === "draft_input_unknown" && held && held !== "typed" && held !== "typed-with-suggestion"
       ? (prior && prior.stage === stage ? prior.unreadable ?? 0 : 0) + 1 : 0;
     const lastDelivery: RestoreDeliveryAttempt = {
-      stage, at: new Date(this.now()).toISOString(), ok: result.ok, reason: result.reason ?? "send_failed",
+      stage, at: new Date(this.now()).toISOString(), ok: result.ok, reason: unconfirmed ? "restore_submission_unconfirmed" : result.reason ?? "send_failed",
+      ...(unconfirmed && stage === "compliance_prompt" && result.reason && result.reason !== "restore_submission_unconfirmed" ? { readinessReason: result.reason } : {}),
       ...(result.outcome ? { outcome: result.outcome } : {}),
       ...(inputPhase ? { inputPhase } : {}), ...(inputSent !== undefined ? { sent: inputSent } : {}),
+      ...(unconfirmed && typeof prior?.submissionStaged === "boolean" ? { submissionStaged: prior.submissionStaged } : {}),
       ...(result.inputReadFailure ? { inputReadFailure: result.inputReadFailure } : {}),
       ...(result.activity ? { activity: { state: result.activity.state, reason: result.activity.reason, evidenceSource: result.activity.evidenceSource } } : {}),
       ...(errorClass ? { errorClass } : {}), failures: waiting ? 0 : (prior?.failures ?? 0) + 1,
@@ -2184,6 +2240,10 @@ export class ClaudeCompactionEnforcer {
       return { triggered: true };
     }
     if (pendingStage === "restore_prompt") {
+      const holder = this.records.get(input.sessionName);
+      const withRestore = holder?.record.postRestoreAuditMode === "with_restore";
+      // Journal writes remain best-effort, as in separate mode: a later failed write must not withhold recovery.
+      const mapPath = holder ? restoreMapOf(holder.record) : undefined;
       // OPR.0.4.1.09: resolve the extra FOR THIS SEAT (per-seat preferred; the legacy
       // global is refused if it declares a different seat) - never inject wrong-seat state.
       const userHome = /^~[\\/]/.test(policy.messageFilePath?.trim() ?? "") ? await this.sessionTransport.restoreUserHome?.(input.sessionName) : undefined;
@@ -2212,6 +2272,9 @@ export class ClaudeCompactionEnforcer {
           postCompactInstructionFilePath: extra.filePath,
           ignoredWrongSeatExtra: extra.ignoredWrongSeat,
           packetClaim,
+          ...(withRestore ? { auditWithRestore: { instruction: policy.postRestoreAuditInstruction,
+            mapFolder: mapPath ? path.dirname(mapPath) : null } } : {}),
+          seatFreshness: this.restoreCarry.get(input.sessionName)?.seatFreshness ?? null,
         }),
         sendOpts,
       );
@@ -2222,17 +2285,65 @@ export class ClaudeCompactionEnforcer {
         // undelivered send — retry the SAME stage next tick.
         return { triggered: false, reason: "send_failed" };
       }
-      this.reportIdentityFreeDelivery(input, "restore_prompt");
+      // An unconfirmed write may still be staged. Move out of the sending stage so no poll pastes it twice,
+      // but preserve its uncertainty through readiness polls and restart instead of claiming delivery.
+      const unconfirmed: RestoreDeliveryAttempt | undefined = withRestore && restore.submission === "unconfirmed"
+        ? { stage: "restore_prompt", at: new Date(this.now()).toISOString(), ok: false,
+          reason: "restore_submission_unconfirmed", outcome: restore.outcome, sent: restore.sent,
+          inputPhase: restore.inputPhase, submissionStaged: restore.submissionStaged, failures: 1 }
+        : undefined;
+      if (!unconfirmed) {
+        this.reportIdentityFreeDelivery(input, "restore_prompt");
+        this.advanceManualStage(input.sessionName, "compact-sent", "restore-sent");
+      }
       const compliancePendingSince = this.now();
       this.pendingPostCompactRestore.set(input.sessionName, "compliance_prompt");
       this.pendingStageSince.set(input.sessionName, compliancePendingSince);
-      this.persistStage(input.sessionName, "compliance_prompt", undefined, this.overUnreadableDelivery("restore_prompt", restore), compliancePendingSince);
+      this.persistStage(input.sessionName, "compliance_prompt", undefined, unconfirmed ?? this.overUnreadableDelivery("restore_prompt", restore), compliancePendingSince);
+      // The seat now holds the restore request: what it told about seat freshness is told.
+      const toldFreshness = this.restoreCarry.get(input.sessionName)?.seatFreshness;
+      if (toldFreshness && !unconfirmed) {
+        try {
+          const nodeId = input.nodeId ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.nodeId;
+          this.seatFreshnessDelivered?.({ sessionName: input.sessionName, ...(nodeId ? { nodeId } : {}) }, toldFreshness);
+        } catch { /* the lines stay pending: a later compaction tells them again */ }
+      }
       this.restoreCarry.delete(input.sessionName);
-      // OPR.0.4.3.14 — surface manual-trigger progress (no-op for auto seats).
-      this.advanceManualStage(input.sessionName, "compact-sent", "restore-sent");
       return { triggered: true };
     }
     if (pendingStage === "compliance_prompt") {
+      if (this.isCombinedCompletionWait(input.sessionName)) {
+        const holder = this.records.get(input.sessionName);
+        const requestedAt = holder?.record.stagePendingSince;
+        const ready = await this.sessionTransport.waitForRestoreReadiness(input.sessionName, { ...sendOpts, readinessFromPaneOnly: true });
+        if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+        if (input.isObservationCurrent && !input.isObservationCurrent()) return { triggered: false, reason: "stale_observation" };
+        if (holder?.record.restoreDeliveryCaveat === "restore_submission_unconfirmed" && holder.record.lastDelivery?.submissionStaged === true) {
+          const prior = holder.record.lastDelivery;
+          this.recordRestoreFailure(input.sessionName, pendingStage, holder, {
+            ok: false, reason: "restore_submission_unconfirmed", outcome: "rendered-unconfirmed",
+            sent: prior?.sent, inputPhase: prior?.inputPhase, activity: ready.activity,
+          });
+          return { triggered: false, reason: "send_failed" };
+        }
+        if (!ready.ok) {
+          this.recordRestoreFailure(input.sessionName, pendingStage, holder, ready, undefined,
+            { unknownAllowed: sendOpts.allowUnknownWhileIdle === true });
+          return { triggered: false, reason: "waiting_for_idle" };
+        }
+        // A retained pre-request sample can still be 'fresh' to the collector. It is not post-restore evidence.
+        const sampledAt = input.sampledAt ? Date.parse(input.sampledAt) : NaN;
+        const unknown = ready.activity?.state === "unknown";
+        const usage = !unknown && requestedAt !== undefined && Number.isFinite(sampledAt) && sampledAt > requestedAt ? input.usedPercentage : null;
+        if (unknown) console.warn("[compaction] restore completion readiness remained unknown; no extra input sent", { sessionName: input.sessionName, attemptId });
+        const unconfirmed = holder?.record.restoreDeliveryCaveat === "restore_submission_unconfirmed";
+        const prior = holder?.record.lastDelivery;
+        const delivered: RestoreDeliveryAttempt = { stage: "restore_prompt", ok: !unconfirmed,
+          at: new Date(requestedAt ?? this.now()).toISOString(), reason: holder?.record.restoreDeliveryCaveat ?? "delivered", failures: 0,
+          ...(unconfirmed ? { outcome: "rendered-unconfirmed", submissionStaged: prior?.submissionStaged, sent: prior?.sent, inputPhase: prior?.inputPhase } : {}),
+          ...(unknown ? { unknownAllowed: true } : {}) };
+        return this.finishPostCompactRestore(input, policy, delivered, isCurrentAfterSend, usage);
+      }
       // The record's mapPath is what the uptake check watches, so the folder the prompt names is the folder it looks
       // in. The in-memory restoreCarry is gone by this stage (deleted once the restore request lands), so this uses
       // the same persisted-record resolution as watchRestoreUptake and getOwedRestore, not a stale in-memory fallback.
@@ -2250,52 +2361,63 @@ export class ClaudeCompactionEnforcer {
         return { triggered: false, reason: "send_failed" };
       }
       this.reportIdentityFreeDelivery(input, "compliance_prompt");
-      // The width receipt records post-restore usage. Without a current sample there is none to
-      // record, and a stale pre-compact figure would misreport the restore.
-      if (input.usedPercentage != null) {
-        try {
-          await this.onPostRestoreComplete?.({
-            sessionName: input.sessionName,
-            occupantGeneration:
-              this.pendingStageGeneration.get(input.sessionName) ??
-              this.resolveOccupantGeneration?.(input.sessionName) ??
-              null,
-            postRestoreUsedPercentage: input.usedPercentage,
-            saturationBoundPercentage: policy.thresholdPercent,
-          });
-        } catch (error) {
-          // The audit was delivered; a failed width receipt must not leave it pending for another send.
-          console.warn("[compaction] post-restore width receipt failed", { sessionName: input.sessionName,
-            attemptId, errorClass: error instanceof Error ? error.name : typeof error });
-        }
-      }
-      if (!isCurrentAfterSend()) return { triggered: false, reason: "preparation_stopped" };
-      this.pendingPostCompactRestore.delete(input.sessionName);
-      this.pendingStageSince.delete(input.sessionName);
-      this.persistStage(input.sessionName, "done", undefined, this.overUnreadableDelivery("compliance_prompt", compliance));
-      const doneAt = this.now();
-      this.persistStageFields(input.sessionName, { doneAt });
-      this.watchRestoreUptake(input.sessionName, this.records.get(input.sessionName)?.record);
-      this.records.delete(input.sessionName);
-      this.afterUncertainCompact.delete(input.sessionName);
-      this.restoreCarry.delete(input.sessionName);
-      // The attempt is finished, including one stopped after a lost /compact result whose restore this was.
-      const finished = this.pendingPreCompactPrep.get(input.sessionName);
-      if (finished?.status === "compact-sent" || finished?.compact === "uncertain") this.pendingPreCompactPrep.delete(input.sessionName);
-      this.pendingStageGeneration.delete(input.sessionName); // GHOST-STAGE (b): stage completed → drop its gen
-      this.postCompactRestoreCooldownUntil.set(
-        input.sessionName,
-        doneAt + this.postCompactRestoreCooldownMs,
-      );
-      // A high sample may now finish the audit, but must not re-arm automatic compaction.
-      if (input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent) {
-        this.triggeredAboveThreshold.delete(input.sessionName);
-      }
-      // OPR.0.4.3.14 — terminal manual-trigger stage (no-op for auto seats).
-      this.advanceManualStage(input.sessionName, "restore-sent", "audit-sent");
-      return { triggered: true };
+      return this.finishPostCompactRestore(input, policy, this.overUnreadableDelivery("compliance_prompt", compliance), isCurrentAfterSend);
     }
     return null;
+  }
+
+  /** Delivery completion is not uptake: both modes keep the same attempt-bound note watch. */
+  private async finishPostCompactRestore(input: EnforcerInput, policy: ClaudeCompactionPolicy, lastDelivery: RestoreDeliveryAttempt | undefined,
+    isCurrent: () => boolean, receiptUsage: number | null = input.usedPercentage): Promise<EnforcerOutcome> {
+    // The width receipt records post-restore usage. Without a current sample there is none to
+    // record, and a stale pre-compact figure would misreport the restore.
+    if (receiptUsage != null) {
+      const attemptId = this.records.get(input.sessionName)?.record.attemptId;
+      try {
+        await this.onPostRestoreComplete?.({
+          sessionName: input.sessionName,
+          occupantGeneration:
+            this.pendingStageGeneration.get(input.sessionName) ??
+            this.resolveOccupantGeneration?.(input.sessionName) ??
+            null,
+          postRestoreUsedPercentage: receiptUsage,
+          saturationBoundPercentage: policy.thresholdPercent,
+        });
+      } catch (error) {
+        // Delivery succeeded in either mode; a failed receipt must not leave it pending for another send.
+        console.warn("[compaction] post-restore width receipt failed", { sessionName: input.sessionName,
+          attemptId, errorClass: error instanceof Error ? error.name : typeof error });
+      }
+    }
+    if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+    this.pendingPostCompactRestore.delete(input.sessionName);
+    this.pendingStageSince.delete(input.sessionName);
+    // Preserve main's two write attempts and its best-effort failed-write behavior in both modes.
+    this.persistStage(input.sessionName, "done", undefined, lastDelivery);
+    const doneAt = this.now();
+    this.persistStageFields(input.sessionName, { doneAt });
+    this.watchRestoreUptake(input.sessionName, this.records.get(input.sessionName)?.record);
+    this.records.delete(input.sessionName);
+    this.afterUncertainCompact.delete(input.sessionName);
+    this.restoreCarry.delete(input.sessionName);
+    // The attempt is finished, including one stopped after a lost /compact result whose restore this was.
+    const finished = this.pendingPreCompactPrep.get(input.sessionName);
+    if (finished?.status === "compact-sent" || finished?.compact === "uncertain") this.pendingPreCompactPrep.delete(input.sessionName);
+    this.pendingStageGeneration.delete(input.sessionName); // GHOST-STAGE (b): stage completed → drop its gen
+    this.postCompactRestoreCooldownUntil.set(
+      input.sessionName,
+      doneAt + this.postCompactRestoreCooldownMs,
+    );
+    // A high sample may now finish the audit, but must not re-arm automatic compaction.
+    if (input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent) {
+      this.triggeredAboveThreshold.delete(input.sessionName);
+    }
+    // OPR.0.4.3.14 — terminal manual-trigger stage (no-op for auto seats).
+    const manual = this.manualCompactionState.get(input.sessionName);
+    if (lastDelivery?.reason === "restore_submission_unconfirmed" && (manual?.stage === "compact-sent" || manual?.stage === "restore-sent")) {
+      this.setManualStage(input.sessionName, "skipped-or-failed", "restore_submission_unconfirmed", manual.operatorInitiated);
+    } else this.advanceManualStage(input.sessionName, "restore-sent", "audit-sent");
+    return { triggered: true };
   }
 
   /** Retire a different conversation's owed restore before resolving its hold. Custody-only: no input. */
@@ -2811,7 +2933,7 @@ export class ClaudeCompactionEnforcer {
     // A map cannot satisfy an unknown occupant. Keep the failed attempt visible and
     // disarmed; explicit skip-map still bypasses only the artifact prerequisite.
     if (occupantGeneration === null && !skipMap) this.stopPreparation(input.sessionName, "occupant_generation_unavailable");
-    if (skipMap && preparationRoot) { this.startRecord(input.sessionName, attempt); return attempt; }
+    if (skipMap && preparationRoot) { this.startRecord(input.sessionName, attempt, policy.postRestoreAuditMode); return attempt; }
     if (attempt.status !== "stopped" && (preparationRoot || (input.cwd && path.isAbsolute(input.cwd)))) {
       // An explicit root can be outside a workspace denied by Claude file permissions.
       // The daemon cannot prove those permissions; the operator grants access to this root.
@@ -2857,7 +2979,7 @@ export class ClaudeCompactionEnforcer {
       try { fs.mkdirSync(path.dirname(fallbackMapPath), { recursive: true }); }
       catch { /* Retain the existing path and deadline if the directory cannot be prepared. */ }
     }
-    if (attempt.status !== "stopped") this.startRecord(input.sessionName, attempt);
+    if (attempt.status !== "stopped") this.startRecord(input.sessionName, attempt, policy.postRestoreAuditMode);
     return attempt;
   }
 
@@ -2975,12 +3097,24 @@ export class ClaudeCompactionEnforcer {
       if (compactedOnItsOwn) throw new DeliveryGuardError("seat_compacted_on_its_own", "The seat compacted on its own after this attempt began; /compact was not submitted.");
     };
     const composed = composeManagedCompactCommand({ compactInstruction: attempt.compactInstruction, mapPath: skipMap ? null : attempt.mapPath });
+    // Seat freshness, once per attempt and before anything is sent: OpenRig's unedited blocks in the seat's guidance file are
+    // refreshed now, so the compacted conversation reloads today's text, and the restore request says what changed. The
+    // lines are told only once that request is delivered (seatFreshnessDelivered); an attempt that never sends /compact
+    // leaves them for the next one. It never stops or delays the /compact.
+    if (attempt.seatFreshness === undefined) {
+      try {
+        const nodeId = input.nodeId ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.nodeId;
+        attempt.seatFreshness = this.seatFreshnessBeforeCompact?.({ sessionName: input.sessionName, ...(nodeId ? { nodeId } : {}), cwd: input.cwd }) ?? null;
+      } catch { attempt.seatFreshness = null; }
+    }
+    const seatFreshness = attempt.seatFreshness ?? undefined;
     // Whatever the command could not carry, the restore request carries instead. An explicitly
     // selected preparation root also keeps its exact map in that request, even when the command fit it.
-    const carry: RestoreCarry | undefined = skipMap || attempt.preparationRoot !== null || !composed.mapPathInCommand || !composed.instructionInCommand ? {
+    const carry: RestoreCarry | undefined = skipMap || attempt.preparationRoot !== null || !composed.mapPathInCommand || !composed.instructionInCommand || seatFreshness ? {
       mapPath: !skipMap && (attempt.preparationRoot !== null || !composed.mapPathInCommand) ? attempt.mapPath : null,
       compactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
       ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}),
+      ...(seatFreshness ? { seatFreshness } : {}),
     } : undefined;
     const operatorInitiated = this.manualCompactionState.get(input.sessionName)?.operatorInitiated;
     let marked = false, pasted = false;
@@ -3009,7 +3143,11 @@ export class ClaudeCompactionEnforcer {
       // Idle comes from a live pane read: the newest hook can predate the rest of the preparation turn.
       const idleWait = this.compactSendIdleWaitMs + CAPTURE_READABLE_BUDGET_MS;
       return this.sessionTransport.send(input.sessionName, composed.command,
-        { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite, onInputEffect: () => { pasted = true; }, ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true } : {}) });
+        { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite, onInputEffect: () => { pasted = true; },
+          // The /compact command is the automatic attempt's second input, and the one that starts the compacting turn: it is
+          // recorded as its own attempt beside the preparation prompt's, so its receipt is kept too.
+          ...(attempt.mode === "automatic" ? { wake: { decider: "compaction", kind: "compaction" as const, subject: attempt.attemptId, evidenceKey: "command" } } : {}),
+          ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true } : {}) });
     };
     let result: Pick<SendResult, "ok" | "reason" | "outcome" | "sent" | "inputPhase" | "activity" | "heldInputBox" | "inputReadFailure">;
     let guardRefused = false;
@@ -3432,7 +3570,9 @@ export class ClaudeCompactionEnforcer {
     if (!mapPath) return;
     let since = record.mapReadyAt ?? 0;
     try { since = fs.statSync(mapPath).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; }
-    this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath, since, doneAt: record.doneAt });
+    this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath, since, doneAt: record.doneAt,
+      ...(record.restoreDeliveryCaveat === "restore_submission_unconfirmed" ? { submissionUnconfirmed: true as const } : {}),
+      ...(record.postRestoreAuditMode === "with_restore" ? { postRestoreAuditMode: record.postRestoreAuditMode } : {}) });
   }
 
   /** A settle attempt is written on the completed record, so a restart doesn't re-arm the watch - written the same
@@ -3504,7 +3644,9 @@ export class ClaudeCompactionEnforcer {
     // the open notice. A failed notice retries on the next poll, and the notice's own id keeps it to one.
     watch.notifying = true;
     const unknown: RestoreUptakeUnknown = { sessionName: session, attemptId: watch.attemptId, mapPath: watch.mapPath,
-      doneAt: new Date(watch.doneAt).toISOString(), waitedMinutes: Math.round(this.restoreUptakeWaitMs / 60_000) };
+      doneAt: new Date(watch.doneAt).toISOString(), waitedMinutes: Math.round(this.restoreUptakeWaitMs / 60_000),
+      ...(watch.submissionUnconfirmed ? { submissionUnconfirmed: true } : {}),
+      ...(watch.postRestoreAuditMode ? { postRestoreAuditMode: watch.postRestoreAuditMode } : {}) };
     void Promise.resolve().then(() => {
       // A cancel or a new attempt that ran before this turn replaced the check, so its notice is no longer owed.
       if (this.restoreUptake.get(session) !== watch) return;
@@ -3623,12 +3765,14 @@ export class ClaudeCompactionEnforcer {
   /** #5084: the seat compacted on its own after the attempt began, before OpenRig wrote /compact. None is sent, and the
    *  restore steps it would have brought are owed from the seat's report, as when compactSignalGate releases them: the first
    *  step waits for an idle pane, not for a report. No command ran, so the request carries the map and a non-empty
-   *  instruction whatever composeManagedCompactCommand would have fitted into it, and says that no /compact was sent. */
+   *  instruction whatever composeManagedCompactCommand would have fitted into it, and says that no /compact was sent. What
+   *  this attempt's seat freshness already refreshed travels too, told once the request is delivered, as after a /compact. */
   private oweRestoreAfterOwnCompaction(session: string, attempt: PreparationAttempt, signal: CompactSignal, skipMap: boolean,
     operatorInitiated: boolean | undefined): void {
     const carry: RestoreCarry = { mapPath: skipMap ? null : attempt.mapPath,
       compactInstruction: attempt.compactInstruction.trim() ? attempt.compactInstruction : null,
-      ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}), compactedOnItsOwn: true };
+      ...(skipMap ? { skipMap: { mapPath: attempt.mapPath, marker: attempt.marker } } : {}), compactedOnItsOwn: true,
+      ...(attempt.seatFreshness ? { seatFreshness: attempt.seatFreshness } : {}) };
     this.owePostCompactRestore(session, attempt, carry);
     // An older attempt's late-report watch would take this same report for its own: this restore is the one it owes, as the
     // restore after a later /compact is. Its --state receipt goes with it, as when its own late report restores it.
@@ -3736,7 +3880,7 @@ export class ClaudeCompactionEnforcer {
   }
 
   /** Start the record for a new attempt, beside its map. */
-  private startRecord(sessionName: string, attempt: PreparationAttempt): void {
+  private startRecord(sessionName: string, attempt: PreparationAttempt, postRestoreAuditMode: PostRestoreAuditMode = "separate"): void {
     const previous = this.records.get(sessionName)?.record;
     const preparationFailures = attempt.mode === "automatic" && (previous?.occupantGeneration === attempt.occupantGeneration
       || this.sameOccupant(sessionName, previous?.occupantGeneration, attempt.occupantGeneration))
@@ -3744,6 +3888,7 @@ export class ClaudeCompactionEnforcer {
     this.records.set(sessionName, { file: path.join(path.dirname(attempt.mapPath), COMPACTION_RECORD_FILE), record: {
       daemon: this.daemonInstance, attemptId: attempt.attemptId, session: sessionName, occupantGeneration: attempt.occupantGeneration, mode: attempt.mode,
       phase: "preparing", startedAt: attempt.startedAt, admittedOrder: this.nextEventOrder(), delivery: attempt.delivery, deadlineAt: attempt.deadlineAt, sends: attempt.sends, preparationFailures,
+      postRestoreAuditMode,
       mapPath: attempt.mapPath, marker: attempt.marker, compactInstruction: attempt.compactInstruction,
       preparationRoot: attempt.preparationRoot, ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
       ...(attempt.afterEnded !== undefined ? { afterEnded: attempt.afterEnded, afterEndedSessionId: attempt.afterEndedSessionId ?? null } : {}),
@@ -3784,6 +3929,9 @@ export class ClaudeCompactionEnforcer {
     const current = this.records.get(sessionName);
     if (current) this.persist(sessionName, current.record.attemptId, {
       phase, ...(reason !== undefined ? { reason } : {}), lastDelivery,
+      ...(phase === "compliance_prompt" && current.record.postRestoreAuditMode === "with_restore" ? {
+        restoreDeliveryCaveat: lastDelivery?.reason === "delivered_over_unreadable_pane" || lastDelivery?.reason === "delivered_over_unreadable_input_box" || lastDelivery?.reason === "restore_submission_unconfirmed" ? lastDelivery.reason : undefined,
+      } : {}),
       ...(stagePendingSince !== undefined ? { stagePendingSince } : phase === "done" || phase === "ended" ? { stagePendingSince: undefined, restoreOwedSince: undefined } : {}),
     });
   }
@@ -4029,7 +4177,9 @@ export class ClaudeCompactionEnforcer {
     this.lastAutoCompactAt.set(session, this.now());
     this.triggeredAboveThreshold.add(session);
     if (record.mode === "manual") {
-      this.setManualStage(session, phase === "compliance_prompt" ? "restore-sent" : "compact-sent", undefined, record.operatorInitiated);
+      // The internal completion-wait phase can also hold an unconfirmed submission; it isn't delivery proof.
+      const restoreSent = phase === "compliance_prompt" && record.restoreDeliveryCaveat !== "restore_submission_unconfirmed";
+      this.setManualStage(session, restoreSent ? "restore-sent" : "compact-sent", undefined, record.operatorInitiated);
     }
   }
 

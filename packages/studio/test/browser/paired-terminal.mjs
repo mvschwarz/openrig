@@ -84,14 +84,14 @@ window.harness = { run: async () => {
       check(`close ${code}${reason ? ` '${reason}'` : ""} has its own words and ${offers ? "Reconnect" : "no retry"}`, root.textContent.includes(words) && !!retry() === offers);
       check(`close ${code}${reason ? ` '${reason}'` : ""}: no LIVE, its words once`, !/Live/.test(live()) && times(words) === 1 && footer() === "");
       const gone = relayClose(code, { machine: "Peer", agent: "worker", reason }).stopped === true;
-      check(`close ${code}${reason ? ` '${reason}'` : ""}: ${gone ? "the agent reads Offline, never running" : "the agent's state is left as it was"}`, gone ? /Offline$/.test(live()) : !/Offline/.test(live()));
+      check(`close ${code}${reason ? ` '${reason}'` : ""}: ${gone ? "the agent reads Stopped, never running" : "the agent's state is left as it was"}`, gone ? /Stopped$/.test(live()) : !/Stopped/.test(live()));
     }
-    // A stopped seat while in Type: "worker isn't running." once, with Reconnect, Offline, and the page hears it.
+    // A stopped seat while in Type: "worker isn't running." once, with Reconnect, Stopped, and the page hears it.
     await draw("term"); typeBtn()?.click(); await flight;
     const typing = root.querySelector('[data-wm="type"]')?.getAttribute("aria-pressed") === "true", heard = stateEvents;
     sockets.at(-1).end(1001, "tmux session terminated");
-    check("Type, then the seat stops: its words once, Reconnect, no LIVE, Offline, and agent-state is sent", typing && times("worker isn't running.") === 1 && !!retry()
-      && footer() === "" && !/Live/.test(live()) && /Offline$/.test(live()) && stateEvents === heard + 1);
+    check("Type, then the seat stops: its words once, Reconnect, no LIVE, Stopped, and agent-state is sent", typing && times("worker isn't running.") === 1 && !!retry()
+      && footer() === "" && !/Live/.test(live()) && /Stopped$/.test(live()) && stateEvents === heard + 1);
     // The broker race (1011 'terminal broker unavailable'; the seat still runs): one quiet reconnect, no words; a second within 10 s shows
     // "worker's terminal closed. Reconnect to open it again." with Reconnect.
     await draw("term"); const before = sockets.length;

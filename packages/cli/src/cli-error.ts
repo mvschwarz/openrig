@@ -15,6 +15,7 @@ import { InvalidArgumentError } from "commander";
 import { DaemonHttpRefusalError, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
+import { checkSelectedHome, SelectedHomeStop, stopUnlessNoDaemonNeeded } from "./selected-home.js";
 import { DaemonGuardError } from "./daemon-reachability.js";
 
 /**
@@ -195,6 +196,14 @@ export function renderDaemonTransportError(
     };
   }
   if (!parts) return false;
+  // A command that only reads has no effect to check, whatever happened to its response.
+  if (parts.outcome === "unknown" && (e as { readOnly?: boolean }).readOnly) {
+    // A blocked connection keeps its explanation and step: repeating into the same block wouldn't help.
+    const code = e instanceof DaemonConnectionError ? e.causeCode : undefined;
+    const blocked = isBlockedConnectionCode(code) ? blockedConnectionGuidance(code) : undefined;
+    parts.consequence = ["This command only reads, so nothing was changed.", blocked?.consequence].filter(Boolean).join(" ");
+    parts.action = blocked?.action ?? "It is safe to repeat. If it keeps failing, check 'rig daemon status' and the daemon logs.";
+  }
   // How this command's own effect can be checked, when the outcome is unknown: said after the shared action, and as `check` in JSON.
   const check = parts.outcome === "unknown" && io.check ? io.check : undefined;
   if (io.json) {
@@ -253,6 +262,12 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
   // Each run starts clean: an earlier in-process run's failure isn't this run's status, and its sender isn't this run's.
   process.exitCode = undefined;
   resetSenderSession();
+  // #5755: a command run for an ssh entry's selected home warns first about a daemon.json there that can't be used. When
+  // that home names no daemon of its own, a command that talks to a daemon stops before its action, so before any
+  // request, and never falls back to another installation's daemon; one that needs no daemon (rig auth) runs.
+  const home = checkSelectedHome(argv.slice(2));
+  if (home.warning) err(`warning: ${home.warning}`);
+  stopUnlessNoDaemonNeeded(program, home.problem);
   try {
     await program.parseAsync(argv);
     // An action's own failure sets process.exitCode. It's returned, not passed to process.exit(), which can drop output
@@ -260,6 +275,12 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
     return typeof process.exitCode === "number" ? process.exitCode : 0;
   } catch (e) {
     if (isCleanCommanderExit(e)) return 0;
+    if (e instanceof SelectedHomeStop) {
+      if (json) out(JSON.stringify({ error: { code: "selected_home_unavailable", message: e.message } }));
+      else err(`error: ${e.message}`);
+      exit(1);
+      return 1;
+    }
     // Response-integrity: render daemon transport failures honestly (3-part, both
     // modes, honest nonzero exit) before the generic path — otherwise a thrown
     // bad-response/timeout is cryptic under --json and SILENT for a human run.

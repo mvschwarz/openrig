@@ -14,6 +14,7 @@ import { claudePane, codexPane, type Pane } from "./fixtures/runtime-exit-pane.j
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { windowsScopedLaunch } from "../src/adapters/windows-scoped-launch.js";
 import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
+import { OmpRuntimeAdapter } from "../src/adapters/omp-runtime-adapter.js";
 
 describe("SuccessorSessionLauncher", () => {
   let db: Database.Database;
@@ -640,6 +641,43 @@ describe("SuccessorSessionLauncher", () => {
     expect(discoveryRepo.listDiscovered()).toHaveLength(0);
   });
 
+  it("#5222: respawns the default shell as a login shell, as a fresh pane starts it, so it reads the same startup files", async () => {
+    const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+    expect(res.ok).toBe(true);
+    expect(respawnPane).toHaveBeenCalledTimes(1);
+    // The command stays the explicit default shell (KI-14); the option starts it with -l.
+    expect(respawnPane).toHaveBeenCalledWith("%7", "/bin/zsh", expect.objectContaining({ loginShell: true, processLimitsMode: "recovery" }));
+  });
+
+  it("#5222: a successor whose runner never reports ready fails with what its pane printed, not only the timeout", async () => {
+    // The real OMP adapter: it types the runner's launch into the pane, then waits for the runner's state for this launch.
+    // The pane's shell can't find `node`, so the runner never starts and never writes it.
+    const files: Record<string, string> = {};
+    const fsOps = {
+      readFile: (p: string) => { if (!(p in files)) throw new Error(`ENOENT: ${p}`); return files[p]!; },
+      writeFile: (p: string, c: string) => { files[p] = c; },
+      exists: (p: string) => p in files,
+      mkdirp: () => {},
+      listFiles: () => [],
+    };
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const capturePaneContent = vi.fn(async () => "$ /bin/sh '/tmp/launch'\nenv: 'node': No such file or directory\n$ \n");
+    const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand,
+      getSessionEnv, setSessionEnv, unsetSessionEnv, sendShellCommand, capturePaneContent } as unknown as TmuxAdapter;
+    const omp = new OmpRuntimeAdapter({ tmux, fsOps, stateRoot: "/state/omp", runnerEntryPath: "/dist/pi-runner.js", sleep: async () => {} });
+    const subject = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { omp }, sleep: async () => {}, exitPollMs: 1, exitTimeoutMs: 5 });
+
+    const res = await subject.createSuccessor({ node: { id: "n", runtime: "omp", cwd: "/w" }, departingSessionName: "a@r" });
+
+    expect(sendShellCommand).toHaveBeenCalledTimes(1);
+    expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_launch_failed", replacementStarted: true });
+    expect((res as { message: string }).message).toBe("Successor harness launch failed: omp launch: timed out waiting for the runner to report ready. "
+      + `The pane's last lines: "$ /bin/sh '/tmp/launch'" / "env: 'node': No such file or directory" / "$".`);
+    // The pane read is the successor's own.
+    expect(capturePaneContent).toHaveBeenCalledWith("%7", 40, { joinWrappedLines: true });
+    expect(killSession).not.toHaveBeenCalled();
+  });
+
   it("readiness timeout → structured start_agent failure, preserved seat NOT killed, no candidate", async () => {
     checkReady.mockResolvedValue({ ready: false, reason: "harness not interactive" });
     const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
@@ -770,6 +808,26 @@ describe("SuccessorSessionLauncher", () => {
       expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_attention_required", message: "Successor did not become a ready agent: trust prompt" });
       expect(discoveryRepo.listDiscovered()).toHaveLength(0);
       expect(killSession).not.toHaveBeenCalled();
+    });
+
+    // #5222: the successor's pane is a login shell, which runs its profile before the launch line is typed. A profile that
+    // reads the terminal can take that line as its answer, and nothing the check reads before typing tells those apart, so
+    // an inline launch (no launch script left to say more) that never became ready names that, beside what the pane showed.
+    it("an inline launch that never became ready names a login profile reading the terminal as a possible cause", async () => {
+      const capturePaneContent = vi.fn(async () => "Continue? \nready$ \n");
+      const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand,
+        getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}), stagedLaunchUnread: vi.fn(() => false), capturePaneContent } as unknown as TmuxAdapter;
+      const launcher = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { codex: fakeAdapter("codex") }, readinessTimeoutMs: 30_000,
+        sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); } });
+      checkReady.mockImplementation(async () => ({ ready: false, reason: "the runner did not start" }));
+
+      const res = await launcher.createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+
+      expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_not_ready" });
+      const message = (res as { message: string }).message;
+      expect(message).toContain("The successor's shell is a login shell, which runs its profile before OpenRig types the launch line: "
+        + "a profile that reads the terminal (a prompt, or a read) can take that line as its input.");
+      expect(message).toContain(`The pane's last lines: "Continue?" / "ready$".`);
     });
 
     it("#4347: a successor whose launch script is still present says its run is unconfirmed, with the pane's last lines", async () => {
@@ -959,6 +1017,41 @@ describe("SuccessorSessionLauncher", () => {
       // Unwind invariant: never kill the preserved seat; no candidate registered.
       expect(killSession).not.toHaveBeenCalled();
       expect(discoveryRepo.listDiscovered()).toHaveLength(0);
+    });
+
+    // #5222: the login shell runs its profile first, which can put an initializer in the foreground for a while. That is the selected shell
+    // still starting, so the check waits for it (bounded by the readiness timeout); a pane that never becomes a shell still refuses.
+    it("a login profile still running its initializer is waited for, then the successor starts", async () => {
+      let reads = 0;
+      getPaneCommand.mockImplementation(async () => (++reads <= 10 ? "nix-shell" : "zsh"));
+      const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-guard@rig" });
+      expect(res.ok).toBe(true);
+      expect(reads).toBeGreaterThan(10);
+      expect(launchHarness).toHaveBeenCalledTimes(1);
+    });
+
+    // The profile wait is bounded by elapsed time (the readiness timeout, 50 ms here), reads included: a pane whose every read is slow and
+    // never shows the shell is refused within that budget, not after a count of polls each paying its own read.
+    it("the profile wait ends at the readiness timeout even when each pane read is slow", async () => {
+      getPaneCommand.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve("nix-shell"), 20)));
+      const started = Date.now();
+      const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-guard@rig" });
+      const elapsed = Date.now() - started;
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      expect(elapsed).toBeLessThan(400);
+      expect(launchHarness).not.toHaveBeenCalled();
+    });
+
+    // The budget bounds the first reads too: with 40 ms reads and a 50 ms budget, a shell that only shows on the second read (about 80 ms in)
+    // comes after the budget, so it isn't taken as the blank shell; the refusal comes within the budget's reach.
+    it("the first pane reads are bounded by the profile budget too, and a shell seen after it isn't accepted", async () => {
+      let reads = 0;
+      getPaneCommand.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(++reads === 1 ? "nix-shell" : "zsh"), 40)));
+      const started = Date.now();
+      const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "dev-guard@rig" });
+      expect(res).toMatchObject({ ok: false, code: "successor_pane_not_blank" });
+      expect(Date.now() - started).toBeLessThan(200);
+      expect(launchHarness).not.toHaveBeenCalled();
     });
 
     it("r2 B1 regression: a configured NON-listed default shell (tcsh) is a VALID blank — never a false successor_pane_not_blank after the retiree is gone", async () => {
@@ -1183,6 +1276,15 @@ describe("SuccessorSessionLauncher", () => {
   // --permission-mode acceptEdits. The switch (and a handover) pass the seat's own-mode default to the launcher; the
   // successor's launch binding has to carry it, or the adapter applies the floor's acceptEdits.
   describe("a Claude seat's own-mode default", () => {
+    it("carries denied MCP names into a successor launch", async () => {
+      const names = ["claude.ai Gmail", "github"];
+      const created = await launcher().createSuccessor({
+        node: { id: "node-1", runtime: "claude-code", cwd: "/w", claudeDeniedMcpServers: names },
+        departingSessionName: "dev-impl@rig",
+      });
+      expect(created.ok).toBe(true);
+      expect(launchHarness.mock.calls[0]?.[0]).toMatchObject({ claudeDeniedMcpServers: names });
+    });
     it("carries it on the binding for createSuccessor and stageSuccessor, so the successor launches with no permission flag", async () => {
       const created = await launcher().createSuccessor({
         node: { id: "node-1", runtime: "claude-code", cwd: "/w", launchPosture: "floor", teamPermissionDefault: true, claudeNativeDefault: true },

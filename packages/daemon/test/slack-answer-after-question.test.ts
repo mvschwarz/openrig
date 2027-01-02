@@ -147,10 +147,10 @@ describe("#822: replies answer only the current posted question", () => {
     await sweep(row.qitemId);
     const askedTs = field(receipts(row.qitemId).find((n) => n.includes(`notification_key=${episodeKey(row.qitemId, park.transitionId)}`))!, "message_ts")!;
 
-    await say("3.1", "30.1", "The release branch.");
+    await say("3.1", "30.1", "Release &amp; staging.");
     expect(Number("30.1")).toBeGreaterThan(Number(askedTs));
     await vi.waitFor(() => expect(repo.getById(row.qitemId)?.state).toBe("in-progress"));
-    expect(resolveNote(row.qitemId)).toBe("The release branch.");
+    expect(resolveNote(row.qitemId)).toBe("Release & staging.");
   });
 
   it("4. a re-park ignores the older receipt until the current question posts", async () => {

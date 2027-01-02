@@ -17,7 +17,7 @@ export function readProofArtifacts(sliceDir: string) {
   const proofDir = path.join(sliceDir, "proof");
   let entries: string[] = [];
   try {
-    entries = fs.readdirSync(proofDir).filter((f) => f.endsWith(".md"));
+    entries = fs.readdirSync(proofDir).filter((f) => f.toLowerCase().endsWith(".md"));
   } catch {
     return [];
   }

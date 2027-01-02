@@ -30,6 +30,7 @@ test("switching apps keeps the first app's frame (the same element, never reload
   assert.equal(p.frames.length, 2, "no new frame on return");
   assert.equal(p.frames[0], board); assert.equal(board.hidden, false); assert.equal(p.frames[1].hidden, true);
   assert.equal(board.loads, 1, "its first-load listener was added once, not on every return");
+  assert.equal(board.srcWrites, 0, "and it was never navigated again (no src write, even of the same address)");
 });
 
 test("the Apps page hides the kept frames and keeps them; a redraw of the same app keeps its frame", async (t) => {
@@ -116,4 +117,17 @@ test("the stage shows only while an app with a frame is open, over the frame are
   assert.match(css, /#studio > openrig-shell > \.ap-stage\{position:fixed;z-index:1;display:none;/);
   assert.match(css, /#studio > openrig-shell:has\(\.ap-open\[data-staged\]\) > \.ap-stage\{display:flex\}/);
   assert.match(css, /\.ap-stage > iframe\[hidden\]\{display:none\}/);
+});
+
+test("a preview's own page hides the kept frames and keeps them, as the Apps page does", async (t) => {
+  const p = page([BOARD, NOTES]); t.after(() => p.done());
+  await p.open("board"); const board = p.frame("Board");
+  assert.equal(board.hidden, false);
+  // /apps/preview/<project>/<branch>: the place's preview route, drawn by the same place.
+  const { default: apps } = await import("../web/places/apps/index.mjs");
+  await apps.main(p.el, { preview: "shed-site/feature-quote" }, p.ctx, new AbortController().signal);
+  assert.equal(board.hidden, true, "no app's frame over a preview's page");
+  assert.equal(p.frames.length, 1, "kept, not dropped");
+  await p.open("board");
+  assert.equal(p.frames[0], board); assert.equal(board.hidden, false);
 });
