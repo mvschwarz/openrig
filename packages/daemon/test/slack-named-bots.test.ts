@@ -8,6 +8,7 @@ import path from "node:path";
 import { describe, it, expect } from "vitest";
 import { InboundRouter, handleEnvelope, type SlackEvent } from "../src/domain/gateway/slack/inbound.js";
 import { SeenStore, DeadLetterStore, type StateFsOps } from "../src/domain/gateway/slack/state-store.js";
+import { buildOutboundMessage } from "../src/domain/gateway/slack/message.js";
 import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
 import { BotLimiter, botInboxProblems, type BotLookup, type NamedBot } from "../src/domain/gateway/slack/bot-inbox.js";
 import { DEFAULT_CONFIG, loadConfig, staticReadiness } from "../src/domain/gateway/slack/config.js";
@@ -96,6 +97,28 @@ describe("named-bot delivery at the gateway boundary", () => {
     expect(row.body).toContain("Its post, quoted:\n```\nHere is the summary you asked for.\n```");
     expect(row.inReplyTo).toBeUndefined();
     expect(h.senders).toEqual([]); // the person registry is never consulted for a bot
+  });
+
+  it("decodes Slack escapes once in a bot's summary and quoted post", async () => {
+    const h = harness();
+    await h.deliver(botPost({ text: "A &amp; B &lt; C, literal &amp;lt;" }));
+    expect(h.rows[0]!.summary).toContain("A & B < C, literal &lt;");
+    expect(h.rows[0]!.body).toContain("A & B < C, literal &lt;");
+  });
+
+  it("quotes a link that a bot wrote as text unchanged, in the row and when the row is posted to Slack", async () => {
+    const h = harness();
+    const typed = "&lt;https://example.com/path|release-ready&gt;";
+    await h.deliver(botPost({ text: `See ${typed}\n- ${typed}` }));
+    const row = h.rows[0]!;
+    const link = "<https://example.com/path|release-ready>";
+    expect(row.body).toContain(`\`\`\`\nSee ${link}\n- ${link}\n\`\`\``);
+    expect(row.summary).toContain(`See ${link}`);
+
+    const message = buildOutboundMessage({ qitemId: "q", summary: row.summary, body: row.body }, { sourceLabel: "host" });
+    expect(message.text).toContain(`\`\`\`\nSee ${typed}\n- ${typed}\n\`\`\``);
+    expect(JSON.stringify(message.blocks)).toContain(JSON.stringify(`See ${typed}\n- ${typed}`).slice(1, -1));
+    expect(JSON.stringify(message)).not.toMatch(/<https:|"type":"link"/);
   });
 
   it("never answers or closes a decision, even replying in the decision's thread", async () => {

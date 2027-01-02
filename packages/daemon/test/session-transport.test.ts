@@ -1611,6 +1611,15 @@ describe("SessionTransport", () => {
     expect(result.outcome).toBeUndefined();
   });
 
+  // The adapter's note on a text it delivered (psmux: a Windows Codex pane whose reader it couldn't confirm) reaches the
+  // sender with the result. Red when a delivered text's warnings are dropped.
+  it("passes the adapter's warning on a delivered text to the sender", async () => {
+    seedCanonicalRig("codex");
+    const transport = createTransport(mockTmux({ sendText: async () => ({ ok: true, warnings: ["reader not confirmed"] }) }));
+    const result = await transport.send("dev-impl@my-rig", "hello");
+    expect(result).toMatchObject({ ok: true, warning: expect.stringContaining("reader not confirmed") });
+  });
+
   // Test 7: send with mid-work detected → DELIVER WITH ADVISORY (OPR.0.4.3.28 fast-follow —
   // mid_work downgraded from a hard refuse to a non-blocking advisory; busy is not a block).
   it.each(["codex", "claude-code"])("%s send with mid-work detected DELIVERS with a non-blocking advisory (not a refusal)", async (runtime) => {
@@ -2995,6 +3004,31 @@ describe("SessionTransport", () => {
       expect(fact.messageId).toBe(fact.attemptId);
       // In the shared words: the typed route took it, as OpenRig saw. Never that the member read it.
       expect(fact.outcome).toEqual({ fact: "accepted", reporter: "openrig-observed", route: "typed" });
+    });
+
+    // A kept message retried while its seat can't take it (a failed wake waits about a second between passes) was recorded
+    // on every pass: 192 rows in 3 minutes for one message, kept forever with events retention off. One record per message
+    // per state: a pass whose fact matches the last recorded one for that message adds none and names that record.
+    it("a message that keeps not reaching its seat is recorded once per state, not on every retry", async () => {
+      seedCanonicalRig();
+      let present = false;
+      const transport = createTransport(mockTmux({ hasSession: async () => present, capturePaneContent: async () => "hello" }), { eventBus: new EventBus(db) });
+      const named: string[] = [];
+      const send = (id: string) => transport.send("dev-impl@my-rig", "hello", { deliveryId: id, onDeliveryEvidence: (attempt) => { named.push(attempt); } });
+      for (let pass = 0; pass < 5; pass++) expect((await send("msg-1")).ok).toBe(false);
+      const first = evidence().filter((fact) => fact.messageId === "msg-1");
+      expect(first).toHaveLength(1);
+      expect(first[0]).toMatchObject({ written: "none" });
+      // Each pass still names the one record that describes it.
+      expect(named).toEqual(Array(5).fill(first[0].attemptId));
+      // Another message has its own record.
+      await send("msg-2");
+      expect(evidence().filter((fact) => fact.messageId === "msg-2")).toHaveLength(1);
+      // A change of state is recorded: here the seat is back and the message goes in.
+      present = true;
+      expect((await send("msg-1")).ok).toBe(true);
+      const after = evidence().filter((fact) => fact.messageId === "msg-1");
+      expect(after.map((fact) => fact.written)).toEqual(["none", "submitted"]);
     });
 
     it("records a typed wake to a Codex seat with its own labelled outcome, on the typed route", async () => {

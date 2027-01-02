@@ -40,6 +40,16 @@ export class RigDeliveryDrainStore {
     const rows = this.db.prepare("SELECT id FROM rigs WHERE name=? AND archived_at IS NULL").all(name) as { id: string }[];
     return rows.length === 1 ? rows[0]!.id : null;
   }
+  /** The rig name of a session: its seat's rig when the name resolves to a current seat (legacy and adopted names
+   *  included), else the rig a member@rig name says. */
+  rigNameForSession(session: string): string | null {
+    const nodeId = resolveSessionNodeId(this.db, session);
+    if (nodeId) {
+      const row = this.db.prepare("SELECT r.name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id=?").get(nodeId) as { name: string } | undefined;
+      if (row) return row.name;
+    }
+    return sessionRigOf(session) ?? null;
+  }
   isReviewJob(jobId: string): boolean {
     return this.available && !!this.db.prepare("SELECT 1 FROM rig_delivery_drains WHERE review_job_id=? AND ended_at IS NULL").get(jobId);
   }
@@ -65,19 +75,33 @@ export class RigDeliveryDrainStore {
     const terminal = this.terminalHold;
     return !!terminal && this.admissionRead(() => terminal.active() && terminal.hold(session));
   }
-  /** Any hold in force, a maintenance drain or an unreachable terminal server: the cheap check before a per-row one. */
+  /** A machine out of room (host-hold.ts): its seats outside the kernel get no new automatic delivery until there is
+   *  room again. Owed work stays owed, as under a drain. `hold` says whether a seat waits, `active` whether the hold is on. */
+  private hostHold?: { hold: (session: string) => boolean; active: () => boolean };
+  attachHostHold(hold: (session: string) => boolean, active: () => boolean): void {
+    this.hostHold = { hold, active };
+  }
+  heldByHost(session: string): boolean {
+    const host = this.hostHold;
+    return !!host && this.admissionRead(() => host.active() && host.hold(session));
+  }
+  /** Any hold in force, a maintenance drain, an unreachable terminal server or a machine out of room: the cheap check
+   *  before a per-row one. */
   anyHeld(): boolean {
     const terminal = this.terminalHold;
-    return (!!terminal && this.admissionRead(() => terminal.active())) || this.hasActive();
+    const host = this.hostHold;
+    return (!!terminal && this.admissionRead(() => terminal.active()))
+      || (!!host && this.admissionRead(() => host.active())) || this.hasActive();
   }
   holds(session: string, jobId?: string): boolean {
     // Every job is held here, the drain's review job too: nothing typed into the terminal could reach the seat.
     if (this.heldByTerminalServer(session)) return true;
     return this.drainHolds(session, jobId);
   }
-  /** Only the maintenance drain's hold. For a path that reaches the seat without its terminal (the hook bridge's poll),
-   *  which an unreachable tmux server doesn't stop. */
+  /** The maintenance drain's hold and a machine's own hold. For a path that reaches the seat without its terminal (the
+   *  hook bridge's poll), which an unreachable tmux server doesn't stop. */
   drainHolds(session: string, jobId?: string): boolean {
+    if (this.heldByHost(session)) return true;
     return this.admissionRead(() => {
       if (!this.hasActive()) return false;
       // The owner's stored review job remains usable even when its seat belongs to another drained rig.
@@ -133,7 +157,7 @@ export class RigDeliveryDrainStore {
       WHERE delivery_state='pending' AND substr(outbox_id,1,?)=? GROUP BY destination_session`)
       .all(WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as { session: string; n: number }[] : [];
     const pendingWakeIntents = active ? pending.filter(x => inRig(x.session)).reduce((n, x) => n + x.n, 0) : 0;
-    const dueJobs = active ? jobs.listActive().filter(job => !this.isReviewJob(job.jobId) && inRig(job.targetSession)
+    const dueJobs = active ? jobs.listActive().filter(job => job.pausedAt === null && !this.isReviewJob(job.jobId) && inRig(job.targetSession)
       && (nextDueAt(job) ?? 0) <= this.now().getTime()).length : 0;
     return { rigId, active, drain, retainedWorkCount: pendingWakeIntents + dueJobs,
       retained: { pendingWakeIntents, dueWatchdogJobs: dueJobs }, nativeStartsDeferred: false as const };

@@ -4,9 +4,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname } from "node:path";
+import nodePath, { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -14,8 +13,8 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { withPluginDirs } from "../src/domain/claude-core-plugin-env.js";
 import {
-  ensureSeatSkillPlugin, listSeatSkillRoots, rehydrateSeatSkills, seatSkillDiffers, seatSkillLocation, seatSkillName, seatSkillPaths, seatSkillsToKeep, cleanSeatSkills, recordSeatSkillWrite, hasSeatSkillRecords,
-  seatSkillPluginDir, seatSkillPluginDirForNode, writeSeatSkillCatalog, seatSkillReplay,
+  ensureSeatSkillPlugin, listSeatSkillRoots, rehydrateSeatSkills, seatSkillDiffers, seatSkillLocation, seatSkillName, seatSkillPaths, seatSkillsToKeep, cleanSeatSkills, recordSeatSkillFolderCopied, recordSeatSkillWrite, hasSeatSkillRecords,
+  seatSkillFileParts, seatSkillPluginDir, seatSkillPluginDirForNode, seatSkillsBehindSource, seatSkillsHeldDigest, writeSeatSkillCatalog, seatSkillReplay,
 } from "../src/domain/seat-skill-storage.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { discoverSkillsWithProvenance } from "../src/domain/skill-discovery.js";
@@ -217,8 +216,21 @@ describe("a restore keeps a Claude seat's selected skills, and repairs only what
     writeFileSync(join(target, "SKILL.md"), "someone's edit");
     const edited = seatSkillsToKeep([entry("queue-handoff")], paths);
     expect([...edited.keep]).toEqual(["queue-handoff"]);
-    expect(edited.warnings).toEqual([`Restore: kept ${target}: it differs from its source ${source} (an edit is never overwritten)`]);
+    expect(edited.warnings).toEqual([`Restore: kept ${target}: ${join(target, "SKILL.md")} was edited, so it differs from its source ${source} (an edit is never overwritten)`]);
     expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("someone's edit");
+  });
+
+  it("judges a kept copy by OpenRig's record of writing it, not its source: an unedited copy of a changed source is OpenRig's saved copy", () => {
+    const { paths, source, target } = seatWith({ "SKILL.md": "skill" });
+    const entry = { category: "skill", effectiveId: "queue-handoff", absolutePath: source };
+    writeFileSync(join(source, "SKILL.md"), "the source moved on");
+    const kept = seatSkillsToKeep([entry], paths);
+    expect([...kept.keep]).toEqual(["queue-handoff"]);
+    expect(kept.warnings).toEqual([`Restore: kept OpenRig's saved copy ${target}: it is as OpenRig wrote it, and its source ${source} has changed since (a saved skill stays saved: on_restore keep_saved)`]);
+    expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("skill");
+    // A file in the copy that OpenRig never wrote makes it someone's, whatever its source says.
+    writeFileSync(join(target, "mine.md"), "the person's note");
+    expect(seatSkillsToKeep([entry], paths).warnings).toEqual([`Restore: kept ${target}: ${join(target, "mine.md")} is not a file OpenRig wrote, so it differs from its source ${source} (an edit is never overwritten)`]);
   });
 
   it.each(["file", "directory"])("ignores repository metadata on either side when .git is a %s", metadata => {
@@ -335,7 +347,7 @@ describe("rig down removes only what OpenRig wrote into a seat's storage, and ke
     expect(hasSeatSkillRecords(paths)).toBe(true);
   });
 
-  it("keeps a recorded copy its source no longer has, so a restore brings back the copy the seat had", () => {
+  it("keeps a recorded copy its source no longer has, so a restore brings back the copy the seat had, and reports it as OpenRig's, not an edit", () => {
     const { paths, src, write } = seat();
     write("review-pr/SKILL.md", "v1");
     write("queue-handoff/SKILL.md", "handoff");
@@ -345,7 +357,8 @@ describe("rig down removes only what OpenRig wrote into a seat's storage, and ke
     rmSync(join(src, "queue-handoff"), { recursive: true }); // and this source is gone
     const down = cleanSeatSkills(paths);
     expect(down.removed).toEqual([]);
-    expect(down.kept.sort()).toEqual([copy, orphan].sort());
+    expect(down.kept).toEqual([]);
+    expect(down.keptSaved.sort()).toEqual([copy, orphan].sort());
     expect(readFileSync(copy, "utf8")).toBe("v1");
     // The restore finds each copy as it was: present and matching its record, so neither is missing nor substituted.
     ensureSeatSkillPlugin(paths);
@@ -365,7 +378,7 @@ describe("rig down removes only what OpenRig wrote into a seat's storage, and ke
     cleanSeatSkills(paths);
     expect(rehydrateSeatSkills(paths).restored).toEqual([join(paths.skillsRoot, "queue-handoff/SKILL.md")]);
     ensureSeatSkillPlugin(paths);
-    expect(cleanSeatSkills(paths, { dropRecords: true })).toEqual({ removed: [join(paths.skillsRoot, "queue-handoff/SKILL.md")], kept: [], refused: [] });
+    expect(cleanSeatSkills(paths, { dropRecords: true })).toEqual({ removed: [join(paths.skillsRoot, "queue-handoff/SKILL.md")], kept: [], keptSaved: [], refused: [] });
     // The seat's folder and its rig's go; the folder every seat shares stays.
     expect(existsSync(join(home, "state", "seats", "rig-1"))).toBe(false);
   });
@@ -443,5 +456,92 @@ describe("a Codex seat's catalog (C2): its skills' triggers and exact paths, del
     expect(existsSync(paths.catalogPath)).toBe(false);
     expect(rehydrateSeatSkills(paths).restored).toHaveLength(1);
     expect(writeSeatSkillCatalog(paths).count).toBe(1);
+  });
+});
+
+describe("skill folders whose names start with '..' inside skillsRoot", () => {
+  let home: string;
+  beforeEach(() => { home = mkdtempSync(join(tmpdir(), "seat-skills-dotdot-")); });
+  afterEach(() => { rmSync(home, { recursive: true, force: true }); });
+
+  it("seatSkillFileParts parses '..'-prefixed folders on POSIX and Windows while rejecting parent traversal", () => {
+    expect(seatSkillFileParts("/s/skills", "/s/skills/..notes/SKILL.md", nodePath.posix)).toEqual({ folder: "..notes", rel: "SKILL.md" });
+    expect(seatSkillFileParts("/s/skills", "/s/skills/..notes/scripts/check.sh", nodePath.posix)).toEqual({ folder: "..notes", rel: "scripts/check.sh" });
+    expect(seatSkillFileParts("/s/skills", "/s", nodePath.posix)).toBeNull();
+    expect(seatSkillFileParts("/s/skills", "/s/outside/SKILL.md", nodePath.posix)).toBeNull();
+    expect(seatSkillFileParts("/s/skills", "/s/..notes/SKILL.md", nodePath.posix)).toBeNull();
+    expect(seatSkillFileParts("/s/skills", "/s/skills/..notes", nodePath.posix)).toBeNull();
+
+    const winRoot = "C:\\Users\\me\\.openrig\\state\\seats\\rig\\dev.impl\\codex\\skills";
+    expect(seatSkillFileParts(winRoot, `${winRoot}\\..notes\\SKILL.md`, nodePath.win32)).toEqual({ folder: "..notes", rel: "SKILL.md" });
+    expect(seatSkillFileParts(winRoot, `${winRoot}\\..notes\\scripts\\check.sh`, nodePath.win32)).toEqual({ folder: "..notes", rel: "scripts/check.sh" });
+    expect(seatSkillFileParts(winRoot, "C:\\Users\\me\\.openrig\\state\\seats\\rig\\dev.impl\\codex", nodePath.win32)).toBeNull();
+    expect(seatSkillFileParts(winRoot, "C:\\Users\\me\\.openrig\\state\\seats\\rig\\dev.impl\\codex\\..notes\\SKILL.md", nodePath.win32)).toBeNull();
+    expect(seatSkillFileParts(winRoot, "D:\\other\\..notes\\SKILL.md", nodePath.win32)).toBeNull();
+    expect(seatSkillFileParts(winRoot, `${winRoot}\\..notes`, nodePath.win32)).toBeNull();
+  });
+
+  it("recordSeatSkillWrite clears whole and sets partial for '..notes' without marking outside writes", () => {
+    const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "dev.impl", runtime: "codex" }, home);
+    const folder = nodePath.resolve(paths.skillsRoot, "..notes");
+    const sourceDir = join(home, "src", "..notes");
+    const dest = join(folder, "SKILL.md");
+    const sourceFile = join(sourceDir, "SKILL.md");
+    mkdirSync(folder, { recursive: true });
+    mkdirSync(sourceDir, { recursive: true });
+    writeFileSync(sourceFile, "v1");
+    writeFileSync(dest, "v1");
+
+    recordSeatSkillFolderCopied(paths.skillsRoot, folder, sourceDir);
+    const before = JSON.parse(readFileSync(paths.projectionsPath, "utf8")) as { whole?: Record<string, string>; partial?: Record<string, boolean> };
+    expect(before.whole?.[folder]).toBe(nodePath.resolve(sourceDir));
+    expect(before.partial?.[folder]).toBeUndefined();
+
+    recordSeatSkillWrite(paths.skillsRoot, dest, sourceFile, "v1");
+    // Outside writes (e.g. seat additions or parent traversal) must not mark any skill folder partial.
+    const addition = join(paths.root, "additions", "prompt.md");
+    mkdirSync(dirname(addition), { recursive: true });
+    writeFileSync(addition, "prompt");
+    recordSeatSkillWrite(paths.skillsRoot, addition, join(home, "src", "prompt.md"), "prompt");
+    recordSeatSkillWrite(paths.skillsRoot, dirname(paths.skillsRoot), join(home, "src", "parent"), "parent");
+
+    const after = JSON.parse(readFileSync(paths.projectionsPath, "utf8")) as { whole?: Record<string, string>; partial?: Record<string, boolean> };
+    expect(after.whole?.[folder]).toBeUndefined();
+    expect(after.partial).toEqual({ [folder]: true });
+  });
+
+  it("seatSkillsBehindSource and seatSkillsHeldDigest include '..notes' while ignoring outside '..' relatives", () => {
+    const paths = seatSkillPaths({ rigId: "rig-1", logicalId: "dev.impl", runtime: "codex" }, home);
+    const folder = join(paths.skillsRoot, "..notes");
+    const sourceDir = join(home, "src", "..notes");
+    const dest = join(folder, "SKILL.md");
+    const sourceFile = join(sourceDir, "SKILL.md");
+    mkdirSync(folder, { recursive: true });
+    mkdirSync(sourceDir, { recursive: true });
+    writeFileSync(sourceFile, "v1");
+    writeFileSync(dest, "v1");
+    recordSeatSkillWrite(paths.skillsRoot, dest, sourceFile, "v1");
+
+    // Also record an addition outside skillsRoot whose relative path starts with '../'.
+    const addition = join(paths.root, "additions", "prompt.md");
+    const additionSrc = join(home, "src", "prompt.md");
+    mkdirSync(dirname(addition), { recursive: true });
+    writeFileSync(additionSrc, "prompt v1");
+    writeFileSync(addition, "prompt v1");
+    recordSeatSkillWrite(paths.skillsRoot, addition, additionSrc, "prompt v1");
+
+    const emptyDigest = seatSkillsHeldDigest(paths, []);
+    const digestV1 = seatSkillsHeldDigest(paths, ["..notes"]);
+    expect(digestV1).not.toBe(emptyDigest);
+    expect(seatSkillsHeldDigest(paths, [".."])).toBe(emptyDigest);
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
+
+    writeFileSync(sourceFile, "v2");
+    expect(seatSkillsBehindSource(paths)).toEqual(["..notes"]);
+
+    writeFileSync(dest, "v2");
+    recordSeatSkillWrite(paths.skillsRoot, dest, sourceFile, "v2");
+    expect(seatSkillsBehindSource(paths)).toEqual([]);
+    expect(seatSkillsHeldDigest(paths, ["..notes"])).not.toBe(digestV1);
   });
 });

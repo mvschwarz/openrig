@@ -322,6 +322,34 @@ describe("GET /api/hosts with the directory", () => {
     expect(moved.hosts.map((h: any) => [h.id, h.machineId])).toEqual([["box-b", null], ["directory:host-b", "host-b"]]);
   });
 
+  it("the id an offline paired machine reported survives this daemon's restart, so it isn't listed twice; it's display only, never a routing binding", async () => {
+    process.env.OPENRIG_HOME = home;
+    setSelfHostId(SELF);
+    writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: box-b\n    transport: http\n    url: http://127.0.0.1:1\n");
+    daemons({ "http://127.0.0.1:1": { selfHostId: "host-b" } });
+    await app(() => [net("net-1", [machine("host-b")])]).request("/api/hosts");
+    // A restart: a new route (nothing in memory), and the machine is offline now.
+    daemons({ "http://127.0.0.1:1": { down: true } });
+    const after = await (await app(() => [net("net-1", [machine("host-b")])]).request("/api/hosts")).json() as Record<string, any>;
+    expect(after.hosts.map((h: any) => [h.id, h.machineId])).toEqual([["box-b", "host-b"]]);
+    expect(existsSync(join(home, "host-bindings.json"))).toBe(false);
+    // Pointed at another address, a restart doesn't carry the old machine's id either.
+    writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: box-b\n    transport: http\n    url: http://127.0.0.1:2\n");
+    const moved = await (await app(() => [net("net-1", [machine("host-b")])]).request("/api/hosts")).json() as Record<string, any>;
+    expect(moved.hosts.map((h: any) => [h.id, h.machineId])).toEqual([["box-b", null], ["directory:host-b", "host-b"]]);
+  });
+
+  it("a corrupt reported-ids file is none, never a failed list", async () => {
+    process.env.OPENRIG_HOME = home;
+    setSelfHostId(SELF);
+    writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: box-b\n    transport: http\n    url: http://127.0.0.1:1\n");
+    writeFileSync(join(home, "host-reported-ids.json"), "{not json");
+    daemons({ "http://127.0.0.1:1": { down: true } });
+    const res = await app(() => [net("net-1", [machine("host-b")])]).request("/api/hosts");
+    expect(res.status).toBe(200);
+    expect((await res.json() as any).hosts.map((h: any) => [h.id, h.machineId])).toEqual([["box-b", null], ["directory:host-b", "host-b"]]);
+  });
+
   it("a learned binding (rig host doctor) joins and returns the machine's id beside the unchanged alias", async () => {
     process.env.OPENRIG_HOME = home;
     setSelfHostId(SELF);

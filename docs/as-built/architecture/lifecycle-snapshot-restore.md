@@ -193,10 +193,15 @@ Restore behavior, each point checked in `restore-orchestrator.ts`:
 - Writes a **transcript boundary marker before re-launch**
   (`writeBoundaryMarker`, `:900`, called before `launchNode` at `:911`) when
   the transcript store is enabled.
-- Refuses to restore over live sessions (`:259–262` — `rig_not_stopped`: "Rig …
-  has live sessions. Stop the rig with 'rig down' before restoring, or use the
-  latest auto-pre-down snapshot."). A tmux probe that fails also blocks it
-  (`classifyRunningSessions`, `:612`).
+- Never restores over a live session. A whole-rig restore leaves a seat whose
+  session tmux confirms live as it is: not launched, detached or stopped, and
+  named in the result's `leftInPlace` with a warning, outside `nodes` and the
+  rig result. The rest of the rig restores. Such a seat gets only a custody
+  lease, so a draft-aware or paused live seat doesn't refuse the restore. A
+  seat whose tmux probe fails goes through the ordinary restore with a
+  `liveness_probe_unknown` warning naming its result, as a subset launch does
+  (`classifyRunningSessions`). An explicit replacement of startup's exact
+  occupants still refuses any other live or unknown session (`rig_not_stopped`).
 - Checks that the harness actually resumed. The resume adapters judge the
   pane with `assessNativeResumeProbe` (`domain/native-resume-probe.ts:84`). A
   pod-aware resume counts as resumed only when startup reports `resumed`
@@ -269,14 +274,20 @@ cited here by number with the code that carries them):
   own result (`sessionsKilled`, `errors`).
 - `rig up <rig-name>`: a source with no `/` and no
   `.yaml`/`.yml`/`.rigbundle`/`.rigtopology` extension is a rig name
-  (`packages/daemon/src/domain/up-command-router.ts:49–50`). The CLI refuses
-  a name that matches only archived rigs, with `rig unarchive` guidance
-  (`packages/cli/src/commands/up.ts:256`). It then checks the spec library
-  unless `--existing` is given, and refuses a name that matches both
-  (`up.ts:306–325`); when `first-project` resolves to the built-in `starter`
-  spec, the archived and existing-rig checks also apply to `starter`
-  (`up.ts:314–317`). The daemon finds the rig by name, preferring unarchived
-  rigs (`packages/daemon/src/routes/up.ts:223–226`), and restores from
+  (`packages/daemon/src/domain/up-command-router.ts:49–50`). Unless
+  `--existing` is given, the CLI checks the spec library first
+  (`packages/cli/src/commands/up.ts:433–470`): a library name launches that
+  spec fresh, and names any archived rig of that name with the way to bring
+  it back instead (`up.ts:459–465`); a name that matches both an active rig
+  and a library spec is refused as ambiguous (`up.ts:448`). When
+  `first-project` resolves to the built-in `starter` spec, these checks also
+  apply to `starter` (`up.ts:444`). The daemon gives MCP `rig_up` and other
+  HTTP callers the same library answer
+  (`packages/daemon/src/routes/up.ts:252–264`). Any other name restores the
+  rig of that name: the daemon prefers an active one
+  (`routes/up.ts:288`), refuses several as `ambiguous_name` (`:295`), and
+  unarchives a sole archived one as it restores it, saying so in the answer
+  (`:300–317`). It restores from
   `selectRestoreUsable` (`routes/up.ts:106`), which prefers the newest
   snapshot of an automatic kind (`auto-pre-down`, `auto-periodic`,
   `runtime-switch`, `fresh-launch` or `handover`), even when a manual one is
@@ -285,6 +296,16 @@ cited here by number with the code that carries them):
   `rig launch <rig> <seat> --snapshot-id <id>` names it.
 - `rig up <rig-name> --plan` is a read-only restore preview that never
   captures a snapshot (`routes/up.ts:127`).
+- For a tokenless Pi seat with no written session file, the preview and
+  restore-check add the seat's conversation record to their text
+  (`domain/pi-conversation-record.ts`). It reads `unused` only when the final
+  record was written by the runner of the launch the sidecar names, for the
+  node's current occupant and this session row, with no session file in the
+  seat's sessions folder, no stored token, no open account switch and that
+  runner gone. Anything it can't confirm reads `unknown`. Restore itself does
+  not ask: such a seat stops as before. One known limit: a runner started by
+  hand, whose every sidecar write fails, leaves the earlier launch's record in
+  place.
 - If no usable snapshot exists, or the chosen one names an older occupant
   (`snapshotMatchesCurrentOccupants`, `routes/up.ts:110`), `rig up` captures
   an `auto-rehydrate` snapshot of current DB state when that state is

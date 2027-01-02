@@ -142,7 +142,8 @@ function labelFact(label: string | null | undefined): string | null {
 const CLOSE_DRAFT_MESSAGE = "The seat's input box holds text that hasn't been sent, so OpenRig didn't close its terminal. Send or clear that text, then run the command again.";
 
 export class DeliveryGuardError extends Error {
-  constructor(readonly code: string, message: string, readonly inputReadFailure?: InputReadDiagnostic) { super(message); }
+  /** `nodeId`: the seat the refusal is about, where the guard knows it (a writing lifecycle lease it refused). */
+  constructor(readonly code: string, message: string, readonly inputReadFailure?: InputReadDiagnostic, readonly nodeId?: string) { super(message); }
 
   // Hono's error protocol also preserves this typed refusal on lifecycle routes.
   getResponse(): Response {
@@ -418,6 +419,15 @@ export class SeatDeliveryGuard {
 
   maybeTarget(name: string): GuardTarget | null { return this.resolve(name); }
 
+  /** Whether the seat's input box reads positively empty, whatever its typing-protection mode: the guard's own composer
+   *  reading (state "empty", as its leftover and draft checks test it). Unknown (no pane, no reader, a read that fails or
+   *  can't tell) is false, so a caller that needs empty waits. */
+  async inputPositivelyEmpty(name: string): Promise<boolean> {
+    const target = this.resolve(name);
+    if (!target?.pane || !this.inspectInput) return false;
+    try { return (await this.inspectInput(target))?.state === "empty"; } catch { return false; }
+  }
+
   /** When the seat's recent-client-activity hold ends (epoch ms): the same quiet window the paste checks
    *  (quietBeforePaste), for a caller timing its next try past it. Null when no writable client is attached, the seat
    *  isn't known, or no activity reader is attached; undefined when tmux can't report it, which a caller treats as no
@@ -637,7 +647,7 @@ export class SeatDeliveryGuard {
           // An active protected seat requires an explicit guard mode change first.
           const absent = !lease.target.pane || await this.inputAbsent?.(lease.target) === true;
           this.assertCurrent(id, lease);
-          if (!absent) throw new DeliveryGuardError("draft_aware_lifecycle", "This active seat uses draft-aware delivery. Select off mode before a writing lifecycle operation; held messages are not replayed.");
+          if (!absent) throw new DeliveryGuardError("draft_aware_lifecycle", "This active seat uses draft-aware delivery. Select off mode before a writing lifecycle operation; held messages are not replayed.", undefined, id);
         }
         lease.lifecycle = true;
         return acquire(index + 1);

@@ -79,18 +79,18 @@ you use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.6/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.7/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.6/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.7/skills/rigs --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.6/skills/rigs --skill rigs --agent pi
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.8.7/skills/rigs --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.8.6` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.8.7` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
-skills.sh may show **Snyk FAIL / HIGH with four issues**, followed by **Proceed with installation** with **No** selected. Pressing Enter on No cancels the installation. Read the [Snyk review](https://skills.sh/mvschwarz/openrig/rigs/security/snyk) and [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine), including its default permissions. If you want to continue after reviewing them, use the arrow keys to select **Yes**, then press Enter. The choice is yours. A rating or an install count on skills.sh isn't a trust check, good or bad. Check that the source is `github.com/mvschwarz/openrig` at the release tag in the command above.
+The skills installer may show a security rating for this skill, then ask **Proceed with installation** with **No** selected. Pressing Enter on No cancels the installation. Read the findings it links to (the [Snyk review](https://skills.sh/mvschwarz/openrig/rigs/security/snyk)) and [what OpenRig changes on your machine](#what-openrig-changes-on-your-machine), including its default permissions. If you want to continue after reviewing them, use the arrow keys to select **Yes**, then press Enter. The choice is yours. A rating or an install count on skills.sh isn't a trust check, good or bad. Check that the source is `github.com/mvschwarz/openrig` at the release tag in the command above.
 
 Then type `/rigs` in Claude Code, `$rigs` in Codex, or `/skill:rigs` in OMP (after `/reload-plugins` if OMP was already
 open), and say what you want built. The skill has your agent tell you what it will run and change before it does,
@@ -106,11 +106,11 @@ install, the OpenRig view and the handoff to the Operator, so adding it isn't th
 **Or install OpenRig directly, without installing the skill first.** Follow [Before you start](docs/reference/getting-started.md#before-you-start) first, including the Node.js instructions for a Mac where you aren't an administrator. In a terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.6/scripts/install.sh | sh -s -- --dry-run
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.6/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.7/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.7/scripts/install.sh | sh
 ```
 
-The first line shows the plan and changes nothing. The second installs the latest published OpenRig and runs setup. It checks both Claude Code and Codex; to set up only one provider, use [the step-by-step route](#install-it-yourself).
+The first line shows the plan and changes nothing. The second installs the latest published OpenRig and runs setup. It checks both Claude Code and Codex; to set up only Claude Code, replace the final `sh` in the second line with `sh -s -- --providers claude`. For Codex only, use `sh -s -- --providers codex`.
 
 If setup reports that it isn't complete, follow the fixes for the provider you intend to use. For Claude Code only, run `rig setup --providers claude`; for Codex only, use `rig setup --providers codex`. The other provider is skipped, so you don't need its sign-in. You don't need to reinstall the CLI. Keep following any PATH, port or selected-provider fixes; the question about adding a line that helps your agent find OpenRig instructions is optional, not a failed check.
 
@@ -143,9 +143,10 @@ Setting up Node.js on Linux, on a Mac where you aren't an administrator, or on W
 > **What OpenRig changes on your machine**
 > - **Install:** `@openrig/cli` goes in globally with npm.
 > - **Setup:** `rig setup` adds an OpenRig block to `~/.tmux.conf`. It can install tmux (with Homebrew on macOS), and
->   Herdr unless you pass `--no-herdr`. Plain `rig setup`, which is what the one-command install runs, checks both
->   Claude Code and Codex and may install a missing one; `rig setup --providers claude` (or `codex`) limits it to
->   yours.
+>   Herdr unless you pass `--no-herdr` (the one-command install doesn't take it: to skip Herdr, run
+>   `npm install -g @openrig/cli`, then `rig setup --no-herdr`). Plain `rig setup`, which is what the one-command
+>   install runs unless you give it `--providers`, checks both Claude Code and Codex and may install a missing one;
+>   `rig setup --providers claude` (or `codex`), or the same option on the one-command install, limits it to yours.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
 >   - Codex: hooks and trust in `~/.codex/config.toml`.
 >   - Claude Code: workspace trust in `~/.claude.json`, plus activity hooks and context collection
@@ -164,14 +165,14 @@ Setting up Node.js on Linux, on a Mac where you aren't an administrator, or on W
 
 ### Install it yourself
 
-This runs OpenRig's install script from the `v0.8.6` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
+This runs OpenRig's install script from the `v0.8.7` release. It checks Node.js and npm, installs the latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check, then runs `rig setup --dry-run` and `rig setup`. The first line prints that plan and changes nothing:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.6/scripts/install.sh | sh -s -- --dry-run
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.6/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.7/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.7/scripts/install.sh | sh
 ```
 
-If the last step isn't ready, the installer reports `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any reported Fix, then rerun `rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider sign-ins, sign in to each selected provider as below and continue.
+If the last step isn't ready, the installer reports `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any reported Fix, then rerun `rig setup` with the same `--providers` choice, as the installer's output says; the CLI does not need reinstalling. If the only remaining failures are provider sign-ins, sign in to each selected provider as below and continue.
 
 **Or step by step:**
 
@@ -184,7 +185,7 @@ To install with Bun instead, run `bun add -g @openrig/cli`. OpenRig still runs o
 
 npm 11 and later can skip that postinstall script and print `npm warn install-scripts` lines naming `@openrig/cli`, which also say how to allow it. When it's skipped, none of its three checks runs at install time: that your Node.js version is one OpenRig supports (Node.js 22, 22.14.0 or newer, or 24), that the native SQLite module loads, and that it can open a database. To run them yourself after installing, use `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"`. It prints nothing when all three pass, and otherwise says what failed and how to fix it. `rig doctor` checks the Node.js version only.
 
-Choose the working account you already have: **Claude Code, Codex, or both**. Reuse an explicit choice; no second subscription is required. `rig setup --dry-run` previews the broader setup; applying `rig setup` checks both harnesses and installs a missing one, plus Herdr unless declined with `--no-herdr`. Pass the choice with `--providers claude` or `--providers codex` so the other reads not selected instead of failed. The one-command install above doesn't know the choice, so it installs and checks both; for one provider, go step by step and run `rig setup --providers <choice>`. On macOS, the installing agent offers Ghostty once. Setup leaves an existing cmux installation alone. It is optional for the [selected-provider path](docs/reference/getting-started.md#choose-your-providers).
+Choose the working account you already have: **Claude Code, Codex, or both**. Reuse an explicit choice; no second subscription is required. `rig setup --dry-run` previews the broader setup; applying `rig setup` checks both harnesses and installs a missing one, plus Herdr unless declined with `--no-herdr`. Pass the choice with `--providers claude` or `--providers codex` so the other reads not selected instead of failed, and pass it again when you rerun `rig setup` after a fix. The one-command install above takes the same choice: replace its final `sh` with `sh -s -- --providers claude` or `sh -s -- --providers codex`. Without a choice, it installs and checks both. On macOS, the installing agent offers Ghostty once. Setup leaves an existing cmux installation alone. It is optional for the [selected-provider path](docs/reference/getting-started.md#choose-your-providers).
 
 A team seat with no permission policy, per-seat choice or (for Codex) named profile launches with OpenRig's [team default](docs/reference/rig-spec.md#team-launch-defaults): Claude runs ordinary `rig` commands, project reads and common tests without prompting, while lifecycle commands such as `rig up` and `rig down` still ask; Codex also gets the OpenRig workspace and its pod's state directory as writable directories. Before launching, your agent recommends keeping that default, and offers to remember selected OpenRig commands in your native settings only if you want that, at personal project scope unless you explicitly choose user-wide sessions. It is not global YOLO or permission to invent work. On Yes, the agent [adds and verifies native rules](docs/reference/getting-started.md#have-your-agent-configure-permissions); No or no answer keeps the team default and leaves settings unchanged. An existing explicit choice is reused. Say “Undo the OpenRig command allowances added by this setup” to remove only its additions.
 
@@ -481,7 +482,7 @@ Hono HTTP daemon
 - **CLI**: Commands for both humans and agents to launch teams, inspect state, send messages, track tasks in the queue, and manage context.
 - **TUI**: Topology explorer, table and graph views, seat details, Specs, Projects, Terminals, Feed, and System. Navigate with the keyboard, mouse, or command bar.
 - **MCP**: Tools so agents can manage their own topology (`rig_up`, `rig_ps`, `rig_send`, `rig_chatroom_send`, etc.)
-- **Studio**: The web page OpenRig serves on your computer: your agents and their terminals, Needs you, Work, the Press, Sign-ins, and the Files, Writing and Terminal apps. Its source is in `packages/studio`. It runs its apps with the Studio SDK, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.6`) and shipped inside `@openrig/cli`.
+- **Studio**: The web page OpenRig serves on your computer: your agents and their terminals, Needs you, Work, the Press, Sign-ins, and the Files, Writing and Terminal apps (other apps it ships start off: `rig ui apps` lists them and `rig ui enable-app <id>` turns one on). Its source is in `packages/studio`. It runs its apps with the Studio SDK, built from the `@openrig/studio` npm package at the exact version OpenRig pins (`0.9.0-pre.6`) and shipped inside `@openrig/cli`.
 - **Runtimes**: Native Claude Code and Codex sessions, terminal nodes, and Pi and Oh My Pi via RPC runners. An Oh My Pi seat can also use its native terminal UI with `runtime: omp-tui`.
 
 ## Terminal UI and Workspaces

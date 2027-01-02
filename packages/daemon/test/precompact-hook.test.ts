@@ -187,11 +187,11 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
       OPENRIG_SEAT_PROJECT_DIR: project, CLAUDE_PROJECT_DIR: project };
   }
 
-  it("a seat whose launch grants the OpenRig home's packet folder gets its packet there, owner-only, and the hook names it", () => {
-    const packets = join(openrigHome, "run", "compaction-restore");
+  it("even an older launch's internal packet variable leaves new packets in the launch project, owner-only", () => {
     const project = join(tmpDir, "project");
+    const packets = join(project, ".openrig", "compaction", "packets");
     mkdirSync(project);
-    const { stdout, status } = runHook(openrigHome, true, seatEnv(project, packets));
+    const { stdout, status } = runHook(openrigHome, true, seatEnv(project, join(openrigHome, "run", "compaction-restore")));
     expect(status).toBe(0);
     const markerPath = pendingMarker(openrigHome);
     const marker = JSON.parse(readFileSync(markerPath, "utf8"));
@@ -199,7 +199,7 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     expect(existsSync(join(marker.outputDir, "restore-instructions.md"))).toBe(true);
     expect(statSync(packets).mode & 0o777).toBe(0o700);
     expect(statSync(marker.outputDir).mode & 0o777).toBe(0o700);
-    expect(existsSync(join(project, ".openrig"))).toBe(false);
+    expect(existsSync(join(openrigHome, "run", "compaction-restore"))).toBe(false);
     const message = JSON.parse(stdout).systemMessage as string;
     expect(message).toContain(`it writes under ${packets}`);
     expect(message).not.toContain("/tmp/claude-compaction-restore");
@@ -215,9 +215,12 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     expect(message).toContain(`"node '${script}' --json"`);
     expect(message).not.toContain("~/.claude/skills");
 
-    // A marker that doesn't name its packet: the bridge points at the same folder.
+    // A marker that doesn't name its packet (an older one, with no build behind it): the bridge points at the same folder. A marker
+    // that names a build is named by its job instead, and its folder comes from the claim.
     delete marker.outputDir;
+    delete marker.jobId;
     writeFileSync(markerPath, JSON.stringify(marker));
+    rmSync(markerPath.replace(/\.json$/, ".expected.json"), { force: true });
     const bridge = runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }, seatEnv(project, packets));
     expect(bridge.status).toBe(0);
     expect(JSON.parse(bridge.stdout.trim()).hookSpecificOutput.additionalContext).toContain(`Restore packet: ${packets}`);
@@ -320,7 +323,7 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     expect(bridgePayload.hookSpecificOutput.hookEventName).toBe("UserPromptSubmit");
     expect(bridgePayload.hookSpecificOutput.additionalContext).toContain("OpenRig compaction restore packet is available");
     expect(bridgePayload.hookSpecificOutput.additionalContext).toContain("informational context");
-    expect(bridgePayload.hookSpecificOutput.additionalContext).toContain(marker.outputDir);
+    expect(bridgePayload.hookSpecificOutput.additionalContext).toContain(`Restore packet: job ${marker.jobId}`);
     expect(bridgePayload.hookSpecificOutput.additionalContext).toContain("Read the queue before resuming.");
 
     const delivered = JSON.parse(readFileSync(markerPath, "utf8"));
@@ -559,7 +562,7 @@ setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, 
     const [sentinelPath, markerPath] = [sentinelFile(), markerFile()];
     const delivered = bridgeContext();
     expect(delivered).toContain("OpenRig compaction restore packet is available");
-    expect(delivered).toContain(join(tmpDir, "packets", "late-packet"));
+    expect(delivered).toContain(`Restore packet: job ${jobId}`);
     expect(readJson(markerPath)).toMatchObject({ jobId, deliveryCount: 1 });
     expect(existsSync(sentinelPath)).toBe(false);
   });
@@ -589,7 +592,7 @@ const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) 
     await vi.waitFor(() => expect(existsSync(resultPath)).toBe(true), { timeout: 15_000, interval: 100 });
     const delivered = bridgeContext();
     expect(delivered).toContain("OpenRig compaction restore packet is available");
-    expect(delivered).toContain(join(tmpDir, "packets", "late-packet"));
+    expect(delivered).toContain(`Restore packet: job ${jobId}`);
     expect(readJson(markerPath)).toMatchObject({ jobId, deliveryCount: 1 });
     expect(existsSync(sentinelPath)).toBe(false);
   });
@@ -626,7 +629,7 @@ if (first) { setTimeout(() => process.exit(1), 60000).unref(); /* never outlives
     // Even if A's marker lands over B's late, the bridge delivers B's packet from B's own result and puts B's marker back.
     const markerPath = markerFile();
     writeFileSync(markerPath, JSON.stringify(resultA.marker));
-    expect(bridgeContext()).toContain(join(tmpDir, "packets", "packet-b"));
+    expect(bridgeContext()).toContain(`Restore packet: job ${b.jobId}`);
     expect(readJson(markerPath)).toMatchObject({ jobId: b.jobId, deliveryCount: 1 });
     // And A's marker landing after B was delivered is no compaction's marker, so it's never delivered.
     writeFileSync(markerPath, JSON.stringify(resultA.marker));
@@ -911,26 +914,66 @@ fs.createReadStream = (target, ...args) => {
     });
     expect(bridge.status).toBe(0);
     expect(bridge.stdout.trim()).not.toBe("");
-    expect(bridgeContextOf(bridge.stdout)).toContain(`Restore packet: ${result.outputDir}`);
+    expect(bridgeContextOf(bridge.stdout)).toContain(`Restore packet: job ${result.jobId}`);
+    // No transcript to name: a failed claim must not send the agent to a rebuild that picks the newest transcript it finds.
+    expect(bridgeContextOf(bridge.stdout)).toContain("If the claim or its check can't run, don't look for the folder either: no transcript path is known for this session, so restore from your restore map and the instruction files you were given, and report the missing packet as a named gap.");
+    expect(bridgeContextOf(bridge.stdout)).not.toContain("rebuild from the Claude JSONL transcript");
     const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
     expect(marker.transcriptPath).toBeNull();
     expect(marker.sessionId).toBe("discovered-session");
   });
 
-  it("the bridge takes a claim before it hands over the path, and tells the agent how to release exactly that claim", async () => {
+  it("the notice holds nothing: it names the packet and the claim that hands its folder to the reader", async () => {
+    const retention = createRequire(import.meta.url)(join(dirname(BRIDGE_SCRIPT), "packet-retention.cjs")) as {
+      lookupPacket(input: { home: string; session: string; jobId: string; attemptId: string | null; occupant: string }): { ok: boolean; outputDir?: string; release?: string };
+    };
     expect(runHook(openrigHome).status).toBe(0);
     await vi.waitFor(() => expect(names("keep.json")).toHaveLength(1), { timeout: 15_000, interval: 100 });
     const bridge = runBridge(openrigHome, { hook_event_name: "UserPromptSubmit", session_id: "claude-session-1" });
     const context = bridgeContextOf(bridge.stdout);
     const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
-    expect(context).toContain(`Restore packet: ${marker.outputDir}`);
-    const [claimFile] = names("claim.");
-    expect(claimFile).toBeDefined();
-    const claim = JSON.parse(readFileSync(join(jobsDir(), claimFile!), "utf8"));
-    expect(claim).toMatchObject({ disposition: "open", reader: "bridge", jobId: marker.jobId, outputDir: marker.outputDir, occupant: "test-seat@kernel#claude-session-1" });
-    expect(marker.packetClaim).toMatchObject({ claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant });
-    expect(context).toContain("rig compaction-packets release");
-    for (const part of [claim.session, claim.jobId, claim.claimId, claim.attemptId, claim.occupant]) expect(context).toContain(`'${part}'`);
+    // The folder reaches the agent only through a claim, so a notice nobody acts on keeps nothing.
+    expect(context).not.toContain(marker.outputDir);
+    expect(context).toContain(`Restore packet: job ${marker.jobId}`);
+    expect(names("claim.")).toHaveLength(0);
+    expect(marker.packetClaim).toBeUndefined();
+    const session = names("result.json")[0]!.slice(0, -`.${marker.jobId}.result.json`.length);
+    const occupant = "test-seat@kernel#claude-session-1";
+    expect(context).toContain(`rig compaction-packets claim --session '${session}' --job '${marker.jobId}' --occupant '${occupant}' --attempt 'delivery-1'`);
+    // A claim that can't run (the daemon down, say) sends the reader to this compaction's own transcript.
+    expect(context).toContain(`If the claim or its check can't run, don't look for the folder either: rebuild from the Claude JSONL transcript with the claude-compaction-restore skill: ${marker.transcriptPath}.`);
+    // What the daemon's claim route does with those values: it holds this packet and hands over its folder and release command.
+    const held = retention.lookupPacket({ home: openrigHome, session, jobId: marker.jobId, attemptId: "delivery-1", occupant });
+    expect(held).toMatchObject({ ok: true, outputDir: marker.outputDir });
+    expect(held.release).toContain(`rig compaction-packets release --session '${session}' --job '${marker.jobId}'`);
+    expect(names("claim.")).toHaveLength(1);
+  });
+
+  it("a compaction nobody restores leaves no hold: once a newer packet exists, the count limit removes the older one", async () => {
+    const retention = createRequire(import.meta.url)(join(dirname(BRIDGE_SCRIPT), "packet-retention.cjs")) as {
+      apply(input: { home: string; limit: number }): { removed: Array<{ session: string; jobId: string }> };
+    };
+    const seat = { OPENRIG_SESSION_NAME: "seat-a@kernel" };
+    const markerOf = () => JSON.parse(readFileSync(join(openrigHome, "compaction", "restore-pending", "seat-a@kernel.json"), "utf8"));
+    expect(runHook(openrigHome, true, seat).status).toBe(0);
+    await vi.waitFor(() => expect(names("keep.json")).toHaveLength(1), { timeout: 15_000, interval: 100 });
+    const first = markerOf();
+    // The first prompt after each compaction gets the notice; no restore request follows either one.
+    const firstNotice = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }, seat).stdout);
+    expect(runHook(openrigHome, true, seat).status).toBe(0);
+    await vi.waitFor(() => {
+      const keeps = names("keep.json").map(file => JSON.parse(readFileSync(join(jobsDir(), file), "utf8")));
+      expect(keeps.some(old => old.jobId === first.jobId && typeof old.supersededBy === "string")).toBe(true);
+    }, { timeout: 15_000, interval: 50 });
+    const second = markerOf();
+    expect(second.jobId).not.toBe(first.jobId);
+    const secondNotice = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }, seat).stdout);
+    expect(retention.apply({ home: openrigHome, limit: 1 }).removed.map(r => r.jobId)).toEqual([first.jobId]);
+    expect(existsSync(first.outputDir)).toBe(false);
+    expect(existsSync(second.outputDir)).toBe(true);
+    expect(names("claim.")).toHaveLength(0);
+    expect(firstNotice).toContain(`Restore packet: job ${first.jobId}`);
+    expect(secondNotice).toContain(`Restore packet: job ${second.jobId}`);
   });
 
   it("a packet that cleanup already took is not handed over: the agent is sent to the transcript rebuild and no claim is made", async () => {
@@ -939,9 +982,12 @@ fs.createReadStream = (target, ...args) => {
     const marker = JSON.parse(readFileSync(pendingMarker(openrigHome), "utf8"));
     writeFileSync(join(jobsDir(), `${names("result.json")[0]!.replace(/\.result\.json$/, "")}.unavailable.json`), "{}\n");
     const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout);
-    expect(context).not.toContain(`Restore packet: ${marker.outputDir}`);
+    expect(context).not.toContain(marker.outputDir);
+    expect(context).not.toContain("compaction-packets claim");
     expect(context).toContain("cleanup already removed it");
-    expect(context).toContain("fall back to the JSONL restore");
+    // The rebuild is pointed at this compaction's own transcript, never left to pick the newest one it finds.
+    expect(marker.transcriptPath).toEqual(expect.any(String));
+    expect(context).toContain(`rebuild from the Claude JSONL transcript with the claude-compaction-restore skill: ${marker.transcriptPath}.`);
     expect(names("claim.")).toHaveLength(0);
   });
 
@@ -970,11 +1016,11 @@ fs.createReadStream = (target, ...args) => {
       const markerFile = join(openrigHome, "compaction", "restore-pending", `${seat}.json`);
       const marker = JSON.parse(readFileSync(markerFile, "utf8"));
       const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }, { OPENRIG_SESSION_NAME: seat }).stdout);
-      expect(context).toContain(`Restore packet: ${marker.outputDir}`);
+      expect(context).toContain(`Restore packet: job ${marker.jobId}`);
       expect(existsSync(join(marker.outputDir, "restore-instructions.md"))).toBe(true);
     }
-    expect(names("claim.")).toHaveLength(2);
-    // Both are now held: nothing more is removable, and neither session loses its packet.
+    // The notices held nothing, and each session's newest packet is kept as its latest: neither session loses its packet.
+    expect(names("claim.")).toHaveLength(0);
     expect(retention.apply({ home: openrigHome, limit: 1 }).removed).toEqual([]);
   });
 
@@ -984,7 +1030,8 @@ fs.createReadStream = (target, ...args) => {
     writeFileSync(join(dir, "test-seat@kernel.json"), `${JSON.stringify({ version: 1, sessionName: "test-seat@kernel", outputDir: "/tmp/manual-packet", deliveryCount: 0 })}\n`);
     const context = bridgeContextOf(runBridge(openrigHome, { hook_event_name: "UserPromptSubmit" }).stdout);
     expect(context).toContain("Restore packet: /tmp/manual-packet");
-    expect(context).not.toContain("compaction-packets release");
+    // Nothing to claim: a claim names a build's job, and this marker has none.
+    expect(context).not.toContain("compaction-packets claim");
     expect(names("claim.")).toHaveLength(0);
   });
 });

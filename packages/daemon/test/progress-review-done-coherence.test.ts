@@ -591,4 +591,37 @@ describe("VM-006 — Progress↔Review done coherence (union in buildAcceptance)
     expect(a.items.filter((i) => i.doneVia === "qa-verdict").length).toBeLessThanOrEqual(reviewVerifiedCount());
   });
 
+  it.each(["QA-CLEAR.MD", "Qa-Clear.Md"])(
+    "reads %s proof drops case-insensitively across Review and Progress while ignoring non-markdown files",
+    (fileName) => {
+      fs.renameSync(fileOf("proof/qa-PASS-shared-by-label.md"), fileOf(`proof/${fileName}`));
+      const blockingHeader = [
+        "---",
+        "slice: 03-shared-by-label",
+        "candidate_sha: deadbeef",
+        "artifact_type: qa",
+        "verdict: BLOCKING",
+        "---",
+        "ignored non-markdown file",
+      ].join("\n");
+      writeFileSync(fileOf("proof/zz-blocking.TXT"), blockingHeader);
+      writeFileSync(fileOf("proof/zz-blocking.MDX"), blockingHeader);
+
+      const gatherer = new ReviewGatherer({ db, indexer, gitRepoPath: null, now: () => "2026-07-11T00:00:00.000Z" });
+      const composed = gatherer.composeSlice(SLICE);
+      expect(composed).toBeTruthy();
+      expect(composed!.delivered.items).toHaveLength(6);
+      for (const item of composed!.delivered.items) expect(item.verified).toBe("verified");
+      expect(composed!.lineage.gateCells.find((g) => g.role === "qa")).toMatchObject({
+        state: "passing",
+        recordedToken: "PASS",
+        source: `proof/${fileName}`,
+      });
+
+      const a = acceptanceOf();
+      expect(a.doneItems).toBe(13);
+      expect(a.items.filter((i) => i.doneVia === "qa-verdict")).toHaveLength(6);
+    },
+  );
+
 });

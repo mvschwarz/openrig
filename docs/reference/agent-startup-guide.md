@@ -62,6 +62,34 @@ selection down once and presses Enter only after it reads the focus on "Yes". An
 set, a prompt drawn without a cursor or a focus that does not reach "Yes" gets no confirmation.
 A fresh launch still stops at the trust prompt for you to answer.
 
+## Claude's own notes folder
+
+When `permissions.blockWritesOutsideWorkingDirectories` is `true` in a user, project,
+local or launch settings source OpenRig already reads, OpenRig adds only this seat's
+`<topology.root>/rigs/<rig>/seats/<seat>` folder to the launch's
+`permissions.additionalDirectories` through `--settings`. This gives file access;
+it does not trust the folder or load its skills, commands or agents. Claude's
+permission mode and explicit deny rules still apply. With no known true value,
+OpenRig adds no folder and does not resolve or create it.
+
+Managed-only policy is not inspected: an administrator can list the notes folder
+in Claude's own `permissions.additionalDirectories` when that policy alone enables
+the block. `--bare` and `--safe-mode` receive no automatic folder.
+
+Each start, fork, resume and in-place restart prepares the destination seat's
+current folder. OpenRig rebuilds its addition from the saved original settings
+source, so a moved topology or an unsafe, symlinked folder drops the old automatic
+entry. Directories you authored stay. An unreadable source or a private staging
+failure leaves the original settings in place and reports the failure.
+If a private staged settings file loses its `.source` sidecar, OpenRig retains
+the staged file with a warning; its old automatic folder may still be granted.
+
+The launch notice names an actually added folder. `rig seat status <seat>` shows
+`Notes folder added at launch: ...`; `--json` records it under
+`permissions.lastLaunchArguments.claudeNotesFolder`. This records launch arguments,
+not proof that the running Claude enforces the access. A restart preview leaves
+that record unchanged.
+
 ## Continue a Codex fork whose child ID arrived late
 
 For a member with `session_source.mode: fork`, OpenRig waits for Codex's new
@@ -366,15 +394,28 @@ lifecycle/queue records. Add `--json` for structured output. `--fresh` is still 
 `--reason` is optional for the preview and required when executing. Pass `--stop` to preview the
 intended replacement of a live managed occupant. Adopted and unmanaged occupants remain blocked.
 
-The plan identifies the target, current occupant, stop requirements, blockers, startup counts,
+The plan identifies the target, current occupant, stop requirements, blockers, startup file checks and counts,
 and each sibling seat's unchanged effect. Siblings stay attached and untouched. Launch composes
 a new command through the runtime adapter using current settings; it does not replay a stored
 wrapper command. The seat's launch environment and managed executable selection still apply.
 The plan does not construct or display the launch command.
 
-A preview is a snapshot, not a reservation or a native-readiness check. Unreadable tmux produces
-`complete: false` and `launchable: null` (unknown), unless a known blocker already proves
-`launchable: false`. A successful preview exits 0, including blocked or incomplete plans; scripts
+A required startup file that would be delivered on a fresh start is checked for readability,
+including saved inherited rig, pod, member and culture files. A missing required file is a named
+blocker, as is a directory; an unreadable or non-regular source is named as unknown. Execution warns
+and proceeds for unknown sources; only a missing file or directory blocks it. Restore the file, or
+start the team from its current spec. Optional and inapplicable files retain delivery's
+existing rules. Execution repeats this check before stopping the current occupant, including
+at the guarded stop's effects; a later delivery failure is still possible if a file changes afterward.
+This does not recreate or migrate the stored startup recipe.
+The warning does not fix the existing delivery hang on a FIFO with no writer.
+The check inspects a source's type first and leaves known special sources unopened, so a preview does not
+release a pipe's waiting writer before delivery. An opened regular-file target is checked again for races.
+
+A preview is a snapshot, not a reservation or a native-readiness check. Unverifiable files produce
+`complete: false` and a warning but do not change launch eligibility: execution also warns and proceeds.
+Unknown tmux state produces `launchable: null` and `wouldStop: null`, unless a known blocker already proves
+`launchable: false` and `wouldStop: false`. A successful preview exits 0, including blocked or incomplete plans; scripts
 must inspect `launchable === true` before deciding to execute. Request failures still exit nonzero.
 Execution always resolves and checks the current state again. An older daemon without the preview
 endpoint refuses the request; the CLI never falls back to executing a launch.
@@ -525,7 +566,7 @@ running seat only through the action in the last column.
 
 | What | Saved for the next launch | What the running seat has | How the running seat gets it |
 |---|---|---|---|
-| Model | `rig seat set-model` | `rig ps --nodes` shows the configured model beside the last observed one, or `UNKNOWN (<reason>)` | The next managed resume or successor launch |
+| Model | `rig seat set-model` (`--clear` removes it: a fresh start that a restore makes then takes the spec's model, else the runtime's default; `rig seat launch --fresh` passes no model, so the runtime's default applies) | `rig ps --nodes` shows the configured model beside the last observed one, or `UNKNOWN (<reason>)` | The next managed resume or successor launch. A Claude resume, restore or restart that reuses the running launch's arguments keeps its own `--model`; with none, it carries the saved model, and with no saved model either, Claude's own resume choice applies. Its notes say which |
 | Reasoning effort | `rig seat set-effort` | `rig seat effort <seat>`: requested, saved, sent at launch, and what the session recorded, which is not verified until it takes a turn | Its next managed continuation; nothing restarts |
 | Permissions | `rig seat set-permissions` (`--mode`, `--rules`, or for Codex `--codex-permissions` or `--codex-profile`), shown by `rig seat status` | What it launched with; a status read doesn't prove the running process enforces the selection | Its next managed launch or resume ([per-seat permission mode](getting-started.md#per-seat-permission-mode)) |
 | Launch environment (`env:`) | `rig seat set-env <seat> KEY=VALUE` (`--unset KEY` removes the seat's declaration). The result includes rig defaults and any selected account home. A runtime can override individual values. | The environment it started with | Its next managed launch, restore or handover ([details](rig-spec.md#launch-environment)) |
@@ -925,12 +966,58 @@ configured, currently intended, registered and active tools, including the TUI/R
 
 **Terminal seats** (`builtin:terminal`) get no agent or profile layers and no startup proof.
 
+### Private Claude compaction files
+
+Exclude `.openrig/compaction` from build contexts, folder sync and archives unless you intend
+to share its contents. By default, the launch project's folder holds restore maps under `preparation/`,
+transcript extracts under `packets/`, copied restore instructions and full saved hook messages.
+These files can contain private text or credentials. Each compaction can add tens of MB,
+and the packets stay until they're removed. Seats sharing a launch project can read that project's restore material.
+
+The folder's `.gitignore` protects against ordinary Git tracking, not Docker build contexts,
+folder sync or archives. OpenRig does not edit your Docker, sync or archive exclusions.
+For a project at the root or nested below the copied folder, use the appropriate tool's rules:
+
+- **Docker:** add this line to `.dockerignore` at the build-context root:
+
+  ```text
+  **/.openrig/compaction
+  ```
+
+  A Dockerfile-specific ignore file takes precedence over the root file; add the rule there
+  when you use one. Check that later negation rules do not re-include the files.
+  See [Docker's ignore-file rules](https://docs.docker.com/build/concepts/context/#dockerignore-files).
+- **rsync:** exclude the directory and its descendants at any depth:
+
+  ```sh
+  rsync -a --exclude='.openrig/compaction' project/ destination/
+  ```
+
+  See [rsync's pattern-matching rules](https://download.samba.org/pub/rsync/rsync.1#PATTERN_MATCHING_RULES).
+- **GNU tar:** exclude the directory when creating an archive:
+
+  ```sh
+  tar --exclude='.openrig/compaction' -czf project.tar.gz -C project .
+  ```
+
+  GNU tar's exclusion patterns are unanchored by default, so this also excludes nested projects.
+  Other archive and sync tools have their own syntax; verify the resulting copy or archive.
+  See [GNU tar's exclusion rules](https://www.gnu.org/software/tar/manual/html_node/exclude.html).
+
+These rules cover project-local material, not a custom output/preparation root or the OpenRig-home
+fallback. Protect those locations separately, and check existing copies and archives separately.
+`--out` and a seat's own `OPENRIG_COMPACTION_OUT_ROOT` select a final packet root. A daemon-only
+`OPENRIG_COMPACTION_OUT_ROOT` is passed separately and used after the seat's value, **except when
+it equals the home default** (`<OpenRig home>/run/compaction-restore`): that value is treated as a
+legacy default even if explicitly configured, so project/home selection applies instead.
+
 ### Claude compaction preparation directory
 
 Managed Claude compaction asks the seat to write a restore map before `/compact`. By default,
 OpenRig uses `<cwd>/.openrig/compaction/preparation/`, falling back to its instance home when
 that directory cannot be prepared. A filesystem write check cannot establish whether Claude's
 file-edit permissions allow the seat to write there.
+See [private compaction files](#private-claude-compaction-files) for contents, storage costs and exclusions.
 
 If the launch workspace is denied by Claude's permissions, select an absolute preparation root:
 
@@ -964,6 +1051,53 @@ The compaction preparation and command-submission tests cover manual and automat
 long paths and instructions, settings changed during preparation, directory failures and
 late maps after cancellation or expiry. They use synthetic delivery and filesystem fixtures;
 they do not prove a live Claude session's permission choices or compaction behavior.
+
+### Claude restore audit delivery
+
+`policies.claude_compaction.post_restore_audit_mode` defaults to `separate`: the restore request is
+followed by the existing read-depth audit turn. To include the audit in the restore request instead:
+
+```sh
+rig config set policies.claude_compaction.post_restore_audit_mode with_restore
+```
+
+This instance-wide policy applies to new manual and automatic Claude compaction attempts. Each attempt
+retains its chosen mode through retries and daemon restarts; changing the setting does not change an
+in-flight attempt. The environment override is `OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE`.
+Reset the key, or set it to `separate`, to restore the default for new attempts.
+
+In `with_restore`, the first restore request asks for a short `RESTORED-…md` note beside that attempt's
+restore map. It replaces the skill's read-depth table with that note and omits the factory
+`post_restore_audit_instruction`, even if that default text was saved unchanged in config. Non-default
+custom instructions still apply and can require their own table. The held packet's release command
+remains in the restore request. Journal writes stay best-effort: a failed write does not withhold the
+restore. If no record can be saved, recovery after a daemon restart has the existing journal limitation.
+
+An unconfirmed restore submission remains held, even if the pane later reads ready. It may still be
+staged in the input box; readiness is not delivery proof. OpenRig records that uncertainty across a
+restart and pastes neither a second restore nor a separate audit. The operator inspects the pane
+before deciding whether to submit it, then cancels the managed attempt to release its hold.
+
+After delivery, combined completion uses the audit's normal presence/runtime checks and idle wait,
+including its draft policy and bounded unknown-activity allowance. An earlier idle hook cannot
+authorize combined completion; it reads pane readiness. After two failed unknown polls,
+the next poll may end the hold with unverified activity; it logs that caveat and records no usage
+receipt. Known work and real prompts still wait. Completion types nothing. Queue wakes and
+parked-owner reminders remain held until this check finishes; notes remain uptake evidence only.
+Usage otherwise requires an available sample newer than the restore request. As with the normal
+audit, an early idle reading can finish before the model starts; this is no proof of reading.
+Disabling automatic compaction holds completion for automatic attempts; an operator-started attempt
+remains allowed. An unresolved conversation identity holds either until the identity permits it or
+the attempt is cancelled. Existing context-threshold notices apply.
+The saved wait uses the existing audit phase, so rollback to an older daemon can send its legacy
+audit. Completed records are dropped as in separate mode, including after failed writes; no extra
+completion retry list is kept.
+
+Delivery does not prove uptake. OpenRig keeps its existing check for a note newer than the map in
+this attempt's folder, including after a restart, and reports unknown uptake if none appears. An older
+note never selects a mode or suppresses a request. As before, `--skip-map` without a completed map
+has no map-based uptake check. These paths are covered with synthetic transport and filesystem tests;
+they do not establish how a live Claude session follows the instruction.
 
 ### Codex compaction and sizing
 

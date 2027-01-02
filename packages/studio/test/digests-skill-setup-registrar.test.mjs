@@ -96,6 +96,21 @@ test("setup --workstream registers this Studio's journal beside another Studio's
   assert.equal(f.jobs().length, 3);
 });
 
+// The Studio setup acts for is the effective one, from --config or, without it, the one the environment names: another Studio's
+// journal reminder on this machine isn't this one's, however the Studio was chosen.
+test("setup --workstream without --config registers the effective Studio's journal beside another Studio's", t => {
+  const journal = (jobId, specYaml) => ({ jobId, policy: "periodic-reminder", state: "active", targetSession: lead, registeredBySession: "openrig-studio", specYaml });
+  const f = fixture(t, [journal("other-studio", 'message: "node /s/digests.mjs draft journal payments --config /other/studio-ui.json"')]);
+  const dir = path.dirname(f.config);
+  execFileSync(process.execPath, [script, "setup", "--studio", dir, "--spec-dir", path.join(dir, "specs"), "--folder", path.join(dir, "editions"),
+    "--register", "--workstream", "payments", "--lead", lead], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    // The fixture's Studio in both settings, so a developer's own OPENRIG_STUDIO_UI_DIR can't name another one.
+    env: { ...process.env, OPENRIG_STUDIO_UI_CONFIG: f.config, OPENRIG_STUDIO_UI_DIR: dir, OPENRIG_SESSION_NAME: lead, OPENRIG_NODE_ID: "lead-node", RIGGED_NODE_ID: "lead-node",
+      OPENRIG_OCCUPANT_GENERATION: "lead-generation", RIG_BIN: path.join(dir, "rig.mjs"), TEST_JOBS: path.join(dir, "jobs.json") } });
+  const mine = f.jobs().filter(j => j.jobId !== "other-studio" && /draft journal payments/.test(j.specYaml));
+  assert.equal(mine.length, 1, "the effective Studio gets its own reminder");
+});
+
 test("setup --workstream keeps the journal reminder it registered when the --config path needs quoting", t => {
   const f = fixture(t, [], `Sam's "Studio".json`);
   f.setup("--workstream", "payments", "--lead", lead);
@@ -143,4 +158,27 @@ test("stopped handover duties are replaced once; a live duty and its registrar s
   assert.equal(jobs.length, 4, "kept history plus one live post and front page");
   assert.ok(active.every(j => j.registeredBySession === "openrig-studio"));
   assert.match(active.find(j => j.specYaml.includes("draft front-page")).specYaml, /--tz America\/Los_Angeles/);
+});
+
+// #5194: a team's post id (and so its spec file's name) now names its rig. A reminder registered before that, for the writer's own pod
+// (its spec names only --pod, as every earlier install's does), is still that team's: re-running setup --register after the upgrade
+// matches it and registers nothing beside it. (The case sk91 worked through and proved on #5206.)
+test("setup --register after the upgrade keeps an own-rig post reminder from before it: nothing registered beside it", t => {
+  const before = { jobId: "post-before", policy: "periodic-reminder", state: "active", targetSession: lead, registeredBySession: lead, intervalSeconds: 86400,
+    specYaml: "message: \"Write today's post for workshop: node /s/digests.mjs draft post --pod workshop, write each line's sentence.\"" };
+  const f = fixture(t, [before]);
+  const out = f.setup("--pod", "workshop");
+  assert.equal(f.jobs().length, 1, `nothing registered beside the earlier reminder: ${out}`);
+  assert.equal(f.jobs()[0].jobId, "post-before");
+  f.setup("--pod", "workshop");
+  assert.equal(f.jobs().length, 1, "and a rerun keeps it so");
+});
+
+test("setup --register after the upgrade: an earlier post reminder for another pod isn't this team's, so this team's is registered", t => {
+  const other = { jobId: "post-other", policy: "periodic-reminder", state: "active", targetSession: lead, registeredBySession: lead, intervalSeconds: 86400,
+    specYaml: "message: \"Write today's post for workshop-x: node /s/digests.mjs draft post --pod workshop-x, write each line's sentence.\"" };
+  const f = fixture(t, [other]);
+  f.setup("--pod", "workshop");
+  assert.equal(f.jobs().length, 2, "this team's reminder registered beside the other pod's");
+  assert.match(f.jobs()[1].specYaml, /draft post --pod workshop\b(?!-)/);
 });

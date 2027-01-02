@@ -44,6 +44,7 @@ function makeSettingsResponse(overrides: Partial<{
   messageInline: string;
   messageFilePath: string;
   postRestoreAuditInstruction: string;
+  postRestoreAuditMode: string;
 }> = {}) {
   return {
     settings: {
@@ -81,6 +82,9 @@ function makeSettingsResponse(overrides: Partial<{
         value: overrides.postRestoreAuditInstruction ?? DEFAULT_AUDIT_INSTRUCTION,
         source: "default",
         defaultValue: DEFAULT_AUDIT_INSTRUCTION,
+      },
+      "policies.claude_compaction.post_restore_audit_mode": {
+        value: overrides.postRestoreAuditMode ?? "separate", source: "default", defaultValue: "separate",
       },
     },
   };
@@ -120,6 +124,7 @@ describe("ClaudeCompactionPolicyForm — slice 27", () => {
       messageInline: "stay calm",
       messageFilePath: "/tmp/m.txt",
       postRestoreAuditInstruction: "audit hard",
+      postRestoreAuditMode: "with_restore",
     })));
     render(createTestRouter({ component: () => <ClaudeCompactionPolicyForm />, path: "/" }));
 
@@ -132,6 +137,7 @@ describe("ClaudeCompactionPolicyForm — slice 27", () => {
     expect((screen.getByTestId("claude-compaction-message-inline") as HTMLTextAreaElement).value).toBe("stay calm");
     expect((screen.getByTestId("claude-compaction-message-file-path") as HTMLInputElement).value).toBe("/tmp/m.txt");
     expect((screen.getByTestId("claude-compaction-post-restore-audit-instruction") as HTMLTextAreaElement).value).toBe("audit hard");
+    expect(screen.getByTestId("claude-compaction-post-restore-audit-mode")).toMatchObject({ value: "with_restore" });
   });
 
   it("HG-9: submit POSTs each key to /api/config/:key with the user's value", async () => {
@@ -161,6 +167,7 @@ describe("ClaudeCompactionPolicyForm — slice 27", () => {
     fireEvent.change(screen.getByTestId("claude-compaction-post-restore-audit-instruction"), {
       target: { value: "Check every requested file." },
     });
+    fireEvent.change(screen.getByTestId("claude-compaction-post-restore-audit-mode"), { target: { value: "with_restore" } });
 
     expect((screen.getByTestId("claude-compaction-enabled") as HTMLInputElement).checked).toBe(true);
     expect((screen.getByTestId("claude-compaction-threshold") as HTMLInputElement).value).toBe("70");
@@ -168,7 +175,7 @@ describe("ClaudeCompactionPolicyForm — slice 27", () => {
     fireEvent.click(screen.getByTestId("claude-compaction-policy-submit"));
 
     await waitFor(() => {
-      expect(calls.filter((c) => c.init?.method === "POST").length).toBeGreaterThanOrEqual(7);
+      expect(calls.filter((c) => c.init?.method === "POST").length).toBe(8);
     });
 
     const postCalls = calls.filter((c) => c.init?.method === "POST");
@@ -183,6 +190,7 @@ describe("ClaudeCompactionPolicyForm — slice 27", () => {
       DEFAULT_EXTRA_INSTRUCTION_FILE_PATH,
     );
     expect(findKey("policies.claude_compaction.post_restore_audit_instruction")?.init?.body as string).toContain("Check every requested file.");
+    expect(findKey("policies.claude_compaction.post_restore_audit_mode")?.init?.body).toContain("with_restore");
 
     await waitFor(() => expect(screen.getByTestId("claude-compaction-policy-saved")).toBeDefined());
   });

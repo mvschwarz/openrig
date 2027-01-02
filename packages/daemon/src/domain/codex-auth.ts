@@ -21,7 +21,7 @@ function accountHome(): string {
   try { return userInfo().homedir ?? ""; } catch { return ""; }
 }
 import fs from "node:fs";
-import { windowsAuthFile } from "./windows-owned-text.js";
+import { windowsAuthFile, windowsLoginOwner } from "./windows-owned-text.js";
 import { createPrivateTextFile } from "./private-text-file.js";
 import { resolveCodexCommand } from "./windows-provider-command.js";
 import { readPlatformEnv } from "./platform-env.js";
@@ -136,6 +136,28 @@ function destReplaceable(p: string): boolean {
   return !st.isSymbolicLink() && st.isFile() && st.nlink === 1;
 }
 
+/** False for a dev/ino that a JavaScript number can't hold exactly, so it can't be compared on the handle. */
+function exactIdentity(expectSrc?: { dev: number | bigint; ino: number | bigint }): boolean {
+  return !expectSrc || ![expectSrc.dev, expectSrc.ino].some(value => typeof value === "number" && !Number.isSafeInteger(value));
+}
+
+/** copyOntoFresh for a login being saved; null when it's done. On Windows it also takes a login that the Administrators
+ *  group owns, as an elevated shell makes it, from such a shell of a member (#5798), and says why it refuses an owner. */
+function copyLogin(source: string, dest: string, expectSrc: { dev: number | bigint; ino: number | bigint }): { ok: false; reason: "not_owner" | "io_error"; detail?: string } | null {
+  if (process.platform !== "win32") return copyOntoFresh(source, dest, expectSrc) ? null : { ok: false, reason: "io_error" };
+  if (!exactIdentity(expectSrc)) return { ok: false, reason: "io_error" };
+  try { windowsAuthFile("auth-copy-login", source, dest, expectSrc); return null; } catch (error) {
+    const refused = windowsLoginOwner(error);
+    if (refused === null) return { ok: false, reason: "io_error" };
+    const { owner, user, administrators } = refused;
+    // icacls takes a SID, which is what an account without a name is shown as, only behind a *.
+    const command = `icacls "${source}" /setowner "${/^S-1-/.test(user) ? "*" : ""}${user}"`;
+    return { ok: false, reason: "not_owner", detail: `${source} belongs to ${owner}, not to this account (${user}). ` + (administrators
+      ? `A login that this group owns is saved only from an administrator shell. If the login is yours, run this again in one, or make this account the file's owner first: ${command}`
+      : `If it is ${owner}'s login, leave it and sign in with rig auth login. Only if it is yours, make this account the file's owner and try again: ${command}`) };
+  }
+}
+
 /** fd-first copy of `source` onto `dest` (OPR.0.4.3.23 secret-boundary B1 hardening). Closes the
  *  check-then-use gap that a path-based copy leaves open: an earlier lstat guard, then a copy that
  *  re-resolves the SOURCE PATH, can be redirected by an inode swap in the window (a crash, or a
@@ -162,7 +184,7 @@ export function copyOntoFresh(
   expectSrc?: { dev: number | bigint; ino: number | bigint },
 ): boolean {
   if (process.platform === "win32") {
-    if (expectSrc && [expectSrc.dev, expectSrc.ino].some(value => typeof value === "number" && !Number.isSafeInteger(value))) return false;
+    if (!exactIdentity(expectSrc)) return false;
     try { windowsAuthFile("auth-copy", source, dest, expectSrc); return true; } catch { return false; }
   }
   const tmp = `${dest}.tmp-${process.pid}`;
@@ -402,27 +424,34 @@ export type AuthSaveResult =
   /** `replaced`: a profile of that name was there before, and this save replaced it. `withoutLock`: it went ahead without
    *  the profile's lock, so another command saving the same profile may have been writing it too. */
   | { ok: true; name: string; path: string; mode: string; replaced: boolean; withoutLock?: true }
-  /** `store`: with no active auth.json, the home's cli_auth_credentials_store when it names another store than the file. */
-  | { ok: false; reason: "invalid_profile" | "not_configured" | "unsafe_path" | "io_error"; store?: string };
+  /** `store`: with no active auth.json, the home's cli_auth_credentials_store when it names another store than the file.
+   *  `detail`: for not_owner (Windows), who owns the login and how to fix it, in a sentence for the person. */
+  | { ok: false; reason: "invalid_profile" | "not_configured" | "unsafe_path" | "not_owner" | "io_error"; store?: string; detail?: string };
 
 /** Snapshot the active auth file into a named profile (0600 file in the 0700 profile dir). Byte-copy
  *  via copyFileSync — contents never enter JS memory; result reports name/path/mode only. This is the one write path for
  *  saved profiles, and it holds the profile's lock from its checks through the rename. A caller that needs the profile to
- *  be in some state says so with `expected`, which is checked under that lock: "absent" refuses a name that is taken. */
+ *  be in some state says so with `expected`, which is checked under that lock: "absent" refuses a name that is taken, and
+ *  a state seen earlier refuses a profile that has changed since. */
 export function authSave(paths: CodexAuthPaths, name: string): AuthSaveResult;
 export function authSave(paths: CodexAuthPaths, name: string, expected: "absent"): AuthSaveResult | { ok: false; reason: "name_taken" };
-export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent"): AuthSaveResult | { ok: false; reason: "name_taken" } {
+export function authSave(paths: CodexAuthPaths, name: string, expected: ProfileState | undefined): AuthSaveResult | { ok: false; reason: "profile_changed" };
+export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent" | ProfileState): AuthSaveResult | { ok: false; reason: "name_taken" | "profile_changed" } {
   if (!validateProfileName(name)) return { ok: false, reason: "invalid_profile" };
   const target = path.join(paths.profileDir, `${name}.json`);
-  const refused = (): { ok: false; reason: "name_taken" | "io_error" } | null => {
-    if (expected !== "absent") return null;
+  const refused = (): { ok: false; reason: "name_taken" | "profile_changed" | "io_error" } | null => {
+    if (expected === undefined) return null;
+    if (expected !== "absent") {
+      const now = profileState(target);
+      return now !== null && sameProfileState(now, expected) ? null : { ok: false, reason: "profile_changed" };
+    }
     try {
       return fs.lstatSync(target, { throwIfNoEntry: false }) ? { ok: false, reason: "name_taken" } : null;
     } catch {
       return { ok: false, reason: "io_error" };
     }
   };
-  // A taken name is refused even with no login to save. The check that decides is the one under the lock.
+  // A taken name or a changed profile is refused even with no login to save. The check that decides is the one under the lock.
   const early = refused();
   if (early) return early;
   const activeStat = sourceStat(paths.activeAuth);
@@ -460,7 +489,8 @@ export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent
     // save, never "not_configured": a provider switch goes ahead on that one, without a copy to undo with.
     const srcStat = sourceStat(paths.activeAuth);
     if (srcStat === null || !srcStat.isFile()) return { ok: false, reason: "io_error" };
-    if (!copyOntoFresh(paths.activeAuth, target, { dev: srcStat.dev, ino: srcStat.ino })) return { ok: false, reason: "io_error" };
+    const failed = copyLogin(paths.activeAuth, target, { dev: srcStat.dev, ino: srcStat.ino });
+    if (failed) return failed;
     return { ok: true, name, path: target, mode: "600", replaced, ...(locked ? {} : { withoutLock: true as const }) };
   });
 }
@@ -744,7 +774,7 @@ export type AuthLoginEvent =
   | { state: "heartbeat" }
   | { state: "signed_in" }
   /** An attempt an earlier run left, reconciled before this one signs in, so it's said before the code. */
-  | { state: "earlier_attempt"; name: string | null; outcome: AuthLoginOutcome; attemptDir?: string };
+  | { state: "earlier_attempt" } & EarlierAttempt;
 
 export type AuthLoginOutcome =
   | "saved"
@@ -756,12 +786,17 @@ export type AuthLoginOutcome =
   | "unknown"
   | "refused";
 
+interface EarlierAttempt { name: string | null; outcome: AuthLoginOutcome; attemptDir?: string; withoutLock?: true; detail?: string }
+
 export interface AuthLoginResult {
   outcome: AuthLoginOutcome;
   name: string;
   /** Saved: a profile of that name was there before, and the login replaced it. */
   replaced?: boolean;
   profilePath?: string;
+  /** Saved without the profile's lock (see AuthSaveResult): another command may still put its login there, so the attempt
+   *  home is kept. */
+  withoutLock?: true;
   /** The attempt home, kept for the person to decide about when the login was not saved but may hold a sign-in. */
   attemptDir?: string;
   /** The command that would activate the profile. Nothing is activated by the login. */
@@ -770,10 +805,12 @@ export interface AuthLoginResult {
   storeNote?: string;
   /** The returned outcome is an earlier attempt's, reconciled before a new sign-in would have started. */
   fromEarlierAttempt?: boolean;
-  /** Refused: the name or a path was unsafe. Failed: codex could not be started. */
-  reason?: "invalid_profile" | "unsafe_path" | "codex_unavailable";
+  /** Refused: the name or a path was unsafe. Failed: codex could not be started. Unknown: Windows gave the staged login to
+   *  an owner that authSave doesn't take; `detail` says whose it is and how to fix it. */
+  reason?: "invalid_profile" | "unsafe_path" | "codex_unavailable" | "not_owner";
+  detail?: string;
   /** Earlier attempts reconciled first, other than the one returned. */
-  earlierAttempts?: Array<{ name: string | null; outcome: AuthLoginOutcome; attemptDir?: string }>;
+  earlierAttempts?: EarlierAttempt[];
 }
 
 export interface AuthLoginOptions {
@@ -792,7 +829,7 @@ export interface AuthLoginOptions {
 }
 
 /** A profile file's state when a login started, to tell at import time whether something else changed it. */
-type ProfileState = { absent: true } | { dev: number; ino: number; size: number; mtimeMs: number; sha256: string };
+export type ProfileState = { absent: true } | { dev: number; ino: number; size: number; mtimeMs: number; sha256: string };
 
 /** attempt.json: what a later run needs to reconcile an attempt it finds left over. Holds no secret. */
 interface AttemptRecord {
@@ -811,7 +848,7 @@ interface CodexExit {
   started: boolean;
 }
 
-type Reconciled = Pick<AuthLoginResult, "outcome" | "replaced" | "profilePath" | "attemptDir">;
+type Reconciled = Pick<AuthLoginResult, "outcome" | "replaced" | "profilePath" | "attemptDir" | "withoutLock" | "reason" | "detail">;
 
 function replacesNote(name: string): string {
   return `This replaces the existing profile ${name}. Any provider account that refers to this profile by name will use the replacement when it next reads it.`;
@@ -908,12 +945,24 @@ function removeAttemptHome(attemptDir: string): boolean {
   return lstatSafe(attemptDir) === null;
 }
 
-/** The attempt's login and the profile hold the same bytes: authSave copies them unchanged, so that save happened. Only
- *  the hashes are compared; the copy is a new file, so its inode and times differ. */
-function alreadySaved(paths: CodexAuthPaths, attemptDir: string, name: string): boolean {
-  const staged = profileState(path.join(attemptDir, "auth.json"));
+/** The attempt's login (`staged`, its state) and the profile hold the same bytes: authSave copies them unchanged, so that
+ *  save happened. Only the hashes are compared; the copy is a new file, so its inode and times differ. */
+function alreadySaved(paths: CodexAuthPaths, staged: ProfileState | null, name: string): boolean {
   const saved = profileState(path.join(paths.profileDir, `${name}.json`));
   return staged !== null && saved !== null && !("absent" in staged) && !("absent" in saved) && staged.sha256 === saved.sha256;
+}
+
+/** Removes an attempt whose login the profile holds. Both happen under the profile's lock: while another command holds it,
+ *  that one may still replace the profile, and the attempt would be the only copy, so it's kept. */
+function removeSavedAttempt(
+  paths: CodexAuthPaths, attemptDir: string, staged: ProfileState | null, name: string,
+): "not_saved" | "removed" | "not_removed" | "kept_without_lock" {
+  if (!alreadySaved(paths, staged, name)) return "not_saved"; // nothing to wait for
+  return withProfileLock(path.join(paths.profileDir, `${name}.json`), (locked) => {
+    if (!locked) return "kept_without_lock";
+    if (!alreadySaved(paths, staged, name)) return "not_saved";
+    return removeAttemptHome(attemptDir) ? "removed" : "not_removed";
+  });
 }
 
 function dirIsEmpty(dir: string): boolean {
@@ -951,14 +1000,25 @@ function reconcileAttempt(
     return { outcome: exit.code === 0 ? "signed_in_not_saved" : "failed" };
   }
   if (name === null) return { outcome: "unknown", attemptDir };
-  if (start !== undefined) {
-    const now = profileState(path.join(paths.profileDir, `${name}.json`));
-    if (now === null || !sameProfileState(now, start)) return { outcome: "not_saved_profile_changed", attemptDir };
+  const staged = profileState(login);
+  const saved = authSave({ ...paths, activeAuth: login }, name, start);
+  // Another run may have saved this same login first, and may have removed the attempt since.
+  const elsewhere = saved.ok ? null : removeSavedAttempt(paths, attemptDir, staged, name);
+  if (!saved.ok && elsewhere === "not_saved") {
+    if (saved.reason === "not_owner") return { outcome: "unknown", attemptDir, reason: saved.reason, detail: saved.detail };
+    return { outcome: saved.reason === "profile_changed" ? "not_saved_profile_changed" : "unknown", attemptDir };
   }
-  const saved = authSave({ ...paths, activeAuth: login }, name);
-  if (!saved.ok) return { outcome: "unknown", attemptDir };
-  const done = { outcome: "saved" as const, replaced: saved.replaced, profilePath: saved.path };
-  return removeAttemptHome(attemptDir) ? done : { ...done, attemptDir };
+  const done = {
+    outcome: "saved" as const,
+    replaced: saved.ok ? saved.replaced : start !== undefined && !("absent" in start),
+    profilePath: path.join(paths.profileDir, `${name}.json`),
+  };
+  // Without the lock, the other command's login may still replace this one: the attempt then holds the only copy.
+  // The run that saved it may have removed the attempt already.
+  if ((saved.ok && saved.withoutLock) || elsewhere === "kept_without_lock") {
+    return { ...done, withoutLock: true, ...(lstatSafe(attemptDir) === null ? {} : { attemptDir }) };
+  }
+  return (elsewhere === null ? removeAttemptHome(attemptDir) : elsewhere === "removed") ? done : { ...done, attemptDir };
 }
 
 /** Attempts left by earlier runs, reconciled by the same rules. One that may still be signing in is left alone. */
@@ -976,9 +1036,11 @@ function reconcileLeftovers(paths: CodexAuthPaths, loginRoot: string): Array<Rec
     const attemptDir = path.join(loginRoot, entry.name);
     const record = readAttemptRecord(attemptDir);
     const name = validateProfileName(record?.name) ? record.name : null;
-    // An earlier save whose folder couldn't be removed (its login is already the profile, byte for byte), or that
-    // removal's empty remains: nothing left to report.
-    if ((name !== null && alreadySaved(paths, attemptDir, name)) || (record === null && dirIsEmpty(attemptDir))) {
+    // An earlier save whose folder was kept or couldn't be removed: its login is already the profile, byte for byte.
+    // Nothing to report. One kept because another command has the profile's lock is looked at again by a later run.
+    if (name !== null && removeSavedAttempt(paths, attemptDir, profileState(path.join(attemptDir, "auth.json")), name) !== "not_saved") continue;
+    // That removal's empty remains.
+    if (record === null && dirIsEmpty(attemptDir)) {
       removeAttemptHome(attemptDir);
       continue;
     }
@@ -1101,7 +1163,8 @@ export async function authLogin(paths: CodexAuthPaths, name: string, options: Au
   if (loginRoot === null) return result({ outcome: "refused" }, { reason: "unsafe_path" });
   const earlier = reconcileLeftovers(paths, loginRoot);
   const same = earlier.find((r) => r.name === name && r.outcome === "saved");
-  const others = earlier.filter((r) => r !== same).map(({ name: n, outcome, attemptDir }) => ({ name: n, outcome, ...(attemptDir ? { attemptDir } : {}) }));
+  const others = earlier.filter((r) => r !== same).map(({ name: n, outcome, attemptDir, withoutLock, detail }): EarlierAttempt => (
+    { name: n, outcome, ...(attemptDir ? { attemptDir } : {}), ...(withoutLock ? { withoutLock } : {}), ...(detail ? { detail } : {}) }));
   const earlierAttempts = others.length > 0 ? { earlierAttempts: others } : {};
   for (const other of others) emit({ state: "earlier_attempt", ...other });
   if (same) {

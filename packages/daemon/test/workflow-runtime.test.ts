@@ -594,3 +594,148 @@ describe("P19 A4 — default seat-liveness check (validator advisory is live in 
     }
   });
 });
+
+const POD_ORDER_SPEC = `workflow:
+  id: pod-rig-order
+  version: 1
+  objective: pod resolution across rig generations
+  entry:
+    role: worker
+  roles:
+    worker:
+      preferred_targets:
+        - "{pod}-worker@{rig}"
+  steps:
+    - id: act
+      actor_role: worker
+      allowed_exits:
+        - done
+  invariants:
+    allowed_exits:
+      - done
+`;
+
+describe("instantiate --pod rig resolution across rig generations", () => {
+  let db: Database.Database;
+  let runtime: WorkflowRuntime;
+  let tmp: string;
+  let specPath: string;
+
+  beforeEach(() => {
+    db = createAllMigrationsTestDb();
+    const bus = new EventBus(db);
+    const queueRepo = new QueueRepository(db, bus, { validateRig: () => true });
+    queueRepo.attachOutbox(new OutboxHandler(db));
+    runtime = new WorkflowRuntime({ db, eventBus: bus, queueRepo });
+    tmp = mkdtempSync(join(tmpdir(), "wf-pod-order-"));
+    specPath = join(tmp, "pod-order.yaml");
+    writeFileSync(specPath, POD_ORDER_SPEC);
+  });
+
+  afterEach(() => {
+    db.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("resolves --pod against the newest archived generation when no active rig shares the name", async () => {
+    db.prepare(`INSERT INTO rigs (id, name, created_at, archived_at) VALUES ('r-old', 'acme', '2026-01-01 00:00:00', '2026-01-01 01:00:00')`).run();
+    db.prepare(`INSERT INTO rigs (id, name, created_at, archived_at) VALUES ('r-new', 'acme', '2026-01-02 00:00:00', '2026-01-02 01:00:00')`).run();
+    db.prepare(`INSERT INTO pods (id, rig_id, label, namespace) VALUES ('p-old', 'r-old', 'Legacy', 'legacy'), ('p-new', 'r-new', 'Modern', 'modern')`).run();
+
+    const ok = await runtime.instantiate({
+      specPath,
+      rootObjective: "use newest archived rig",
+      createdBySession: "orch@acme",
+      targetRig: "acme",
+      targetPod: "modern",
+    });
+    expect(ok.instance.boundPod).toBe("modern");
+    const entry = db.prepare(`SELECT destination_session FROM queue_items WHERE qitem_id = ?`).get(ok.entryQitemId) as { destination_session: string };
+    expect(entry.destination_session).toBe("modern-worker@acme");
+
+    await expect(
+      runtime.instantiate({
+        specPath,
+        rootObjective: "older archived pod must not win",
+        createdBySession: "orch@acme",
+        targetRig: "acme",
+        targetPod: "legacy",
+      }),
+    ).rejects.toMatchObject({ code: "bound_pod_unknown" });
+  });
+
+  it("breaks equal created_at ties between archived generations by rowid DESC", async () => {
+    db.prepare(`INSERT INTO rigs (id, name, created_at, archived_at) VALUES ('r-first', 'acme', '2026-01-01 00:00:00', '2026-01-01 00:00:01')`).run();
+    db.prepare(`INSERT INTO rigs (id, name, created_at, archived_at) VALUES ('r-second', 'acme', '2026-01-01 00:00:00', '2026-01-01 00:00:02')`).run();
+    db.prepare(`INSERT INTO pods (id, rig_id, label, namespace) VALUES ('p-first', 'r-first', 'Legacy', 'legacy'), ('p-second', 'r-second', 'Modern', 'modern')`).run();
+
+    const ok = await runtime.instantiate({
+      specPath,
+      rootObjective: "rowid tie-break picks newer generation",
+      createdBySession: "orch@acme",
+      targetRig: "acme",
+      targetPod: "modern",
+    });
+    expect(ok.instance.boundPod).toBe("modern");
+
+    await expect(
+      runtime.instantiate({
+        specPath,
+        rootObjective: "older tied generation must not win",
+        createdBySession: "orch@acme",
+        targetRig: "acme",
+        targetPod: "legacy",
+      }),
+    ).rejects.toMatchObject({ code: "bound_pod_unknown" });
+  });
+
+  it("prefers an active rig over an archived same-name rig even if the archived rig has a later created_at", async () => {
+    db.prepare(`INSERT INTO rigs (id, name, created_at, archived_at) VALUES ('r-live', 'acme', '2026-01-01 00:00:00', NULL)`).run();
+    db.prepare(`INSERT INTO rigs (id, name, created_at, archived_at) VALUES ('r-arch', 'acme', '2026-01-05 00:00:00', '2026-01-05 01:00:00')`).run();
+    db.prepare(`INSERT INTO pods (id, rig_id, label, namespace) VALUES ('p-live', 'r-live', 'Live', 'live'), ('p-arch', 'r-arch', 'Archived', 'archived-only')`).run();
+
+    const ok = await runtime.instantiate({
+      specPath,
+      rootObjective: "active rig beats newer archived rig",
+      createdBySession: "orch@acme",
+      targetRig: "acme",
+      targetPod: "live",
+    });
+    expect(ok.instance.boundPod).toBe("live");
+
+    await expect(
+      runtime.instantiate({
+        specPath,
+        rootObjective: "archived-only pod must not shadow active rig",
+        createdBySession: "orch@acme",
+        targetRig: "acme",
+        targetPod: "archived-only",
+      }),
+    ).rejects.toMatchObject({ code: "bound_pod_unknown" });
+  });
+
+  it("keeps oldest-first order when two unarchived rigs share a name", async () => {
+    db.prepare(`INSERT INTO rigs (id, name, created_at, archived_at) VALUES ('r-old-live', 'acme', '2026-01-01 00:00:00', NULL)`).run();
+    db.prepare(`INSERT INTO rigs (id, name, created_at, archived_at) VALUES ('r-new-live', 'acme', '2026-01-02 00:00:00', NULL)`).run();
+    db.prepare(`INSERT INTO pods (id, rig_id, label, namespace) VALUES ('p-old', 'r-old-live', 'Legacy', 'legacy'), ('p-new', 'r-new-live', 'Modern', 'modern')`).run();
+
+    const ok = await runtime.instantiate({
+      specPath,
+      rootObjective: "older active rig stays preferred over newer unarchived namesake",
+      createdBySession: "orch@acme",
+      targetRig: "acme",
+      targetPod: "legacy",
+    });
+    expect(ok.instance.boundPod).toBe("legacy");
+
+    await expect(
+      runtime.instantiate({
+        specPath,
+        rootObjective: "newer unarchived namesake must not shadow older active rig",
+        createdBySession: "orch@acme",
+        targetRig: "acme",
+        targetPod: "modern",
+      }),
+    ).rejects.toMatchObject({ code: "bound_pod_unknown" });
+  });
+});

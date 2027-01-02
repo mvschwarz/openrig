@@ -23,9 +23,9 @@
  *  extending the map; the suites pin the prototype and the behavior.
  *
  *  opus and sonnet are measured via reporter-observed ids on Claude Code 2.1.355 (#5274): Opus 5.6
- *  and Sonnet 5.6. The table keeps one id per alias, so a seat on an older Claude Code that still
- *  resolves opus or sonnet to the 5.5 ids would now read as divergent: one entry per alias cannot
- *  represent both resolutions. haiku stays at Claude Code 2.1.322's `/model` picker value on the
+ *  and Sonnet 5.6. The table keeps one id per alias, and an older Claude Code can resolve opus or
+ *  sonnet to an earlier id, so CLAUDE_ALIAS_MEASURED_ON below says which version the id was seen on:
+ *  move the two together. haiku stays at Claude Code 2.1.322's `/model` picker value on the
  *  Anthropic API (test/fixtures/claude-model-2.1.322.txt): Haiku 5.5, pending measurement. Update
  *  them when Claude Code moves an alias. fable stays at claude-fable-5-1: Claude Code resolves it to Fable 5.1
  *  or Fable 5.2 depending on its version, and one entry can't follow both, so moving it would make a
@@ -41,6 +41,14 @@ export const CANONICAL_MODEL_PINS: Record<string, string> = Object.assign(
     sonnet: "claude-sonnet-5-6",
     haiku: "claude-haiku-5-5",
   },
+);
+
+/** The Claude Code version an alias's id above was measured on. What the alias meant on an older version isn't known, so
+ *  the divergence check doesn't judge a same-family answer from one. An alias missing here is compared on any version.
+ *  Null-prototype for the reason given above. */
+export const CLAUDE_ALIAS_MEASURED_ON: Record<string, string> = Object.assign(
+  Object.create(null) as Record<string, string>,
+  { opus: "2.1.355", best: "2.1.355", sonnet: "2.1.355" },
 );
 
 /** Claude Code selectors the map above leaves out because no one model id stands for them, with or

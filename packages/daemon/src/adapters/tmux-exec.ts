@@ -257,10 +257,8 @@ export const execArgvCommand: ArgvExecFn = async (asked, options): Promise<strin
       if(value===undefined)delete env[key];else env[key]=value;
     }
   }
-  const opts: ReturnType<typeof tmuxExecOptions> & { env: NodeJS.ProcessEnv; signal?: AbortSignal } = { ...tmuxExecOptions(), env };
+  const opts: ReturnType<typeof tmuxExecOptions> & { env: NodeJS.ProcessEnv; signal?: AbortSignal } = { ...tmuxExecOptions(), env, ...(options?.signal ? { signal: options.signal } : {}) };
   if (options?.timeoutMs !== undefined) opts.timeout = Math.max(1, Math.min(opts.timeout, options.timeoutMs));
-  // Ended early by its caller (the adapter's quick check got no answer): killed with the deadline's signal.
-  if (options?.signal) opts.signal = options.signal;
   const run = async (file: string | null) => {
     const command = process.platform === "win32" ? { file: file ?? bin, args } : tmuxServerStartCommand(mayStartTmuxServer(args) ? bin : file ?? bin, args);
     const result = command.file !== "/bin/sh" && !file

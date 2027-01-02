@@ -4,6 +4,11 @@
 // null (never guessed). Shared by the page and the host (the host reads the lead's own listed name with it).
 import { kernelNameOf, KERNEL_TEAM } from "./kernel-team.mjs";   // a kernel agent's name is Studio's own, never parsed
 const TEAM_LEAD = /^(.*\S)['’]s OpenRig team lead \(([^()\s]+)\)(?:; .*)?$/;
+/** A kernel seat as people know it, from its address, by the kernel's one mapping (kernel-team.mjs kernelNameOf): this computer's own
+ *  (pod-member@kernel) is "your Advisor"; another computer's (pod-member@kernel@location) is never "your", it reads "Advisor · location".
+ *  null for any other seat or one the kernel doesn't name. @param {unknown} address */
+export const kernelRole = (address) => { const name = kernelNameOf(address), loc = String(address ?? "").split("@")[2];
+  return !name ? null : loc ? `${name} · ${loc}` : `your ${name}`; };
 export const isTeamLeadLabel = (text) => typeof text === "string" && TEAM_LEAD.test(text);
 /** @type {[RegExp, (m: RegExpExecArray) => string, number?][]} */
 const SUFFIXES = [

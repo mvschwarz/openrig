@@ -1,5 +1,6 @@
-import { readClaudePermissionRules } from "../domain/claude-permission-rules.js";
+import { readClaudePermissionRules, readClaudeDenyInsteadOfPromptingForLaunch } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, readClaudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
+import { claudeDeniedMcpServersForLaunch, readClaudeDeniedMcpServersForLaunch } from "../domain/claude-denied-mcp-servers.js";
 import { readCodexMemberPermissions } from "../domain/codex-member-permissions.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 // Fork Primitive + Starter Agent Images v0 (PL-016) — daemon HTTP
@@ -90,7 +91,7 @@ interface ForkSourceShape {
   label: string | null;
 }
 
-function resolveForkSourceNode(db: Database.Database, sourceSession: string): ForkSourceShape | null {
+export function resolveForkSourceNode(db: Database.Database, sourceSession: string): ForkSourceShape | null {
   sourceSession = physicalSessionName(db, sourceSession);
   // SELECT n.* so an older DB missing codex_config_profile simply yields
   // undefined for that key rather than throwing.
@@ -118,6 +119,21 @@ function resolveForkSourceNode(db: Database.Database, sourceSession: string): Fo
 
 function redactResumeToken<T extends Pick<AgentImageEntry, "sourceResumeToken">>(entry: T): Omit<T, "sourceResumeToken"> & { sourceResumeToken: string } {
   return { ...entry, sourceResumeToken: "(redacted)" };
+}
+
+const AGENT_IMAGE_ERROR_STATUS: Record<AgentImageError["code"], 400 | 404 | 409 | 500> = {
+  image_not_found: 404,
+  manifest_missing: 404,
+  runtime_mismatch: 400,
+  manifest_invalid: 400,
+  manifest_parse_error: 400,
+  image_referenced: 409,
+  image_pinned: 409,
+  stats_write_failed: 500,
+};
+
+function agentImageErrorStatus(code: AgentImageError["code"]): 400 | 404 | 409 | 500 {
+  return Object.hasOwn(AGENT_IMAGE_ERROR_STATUS, code) ? AGENT_IMAGE_ERROR_STATUS[code] : 500;
 }
 
 export interface AgentImageRoutesDeps {
@@ -170,11 +186,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       });
     } catch (err) {
       if (err instanceof AgentImageError) {
-        const status = err.code === "image_not_found" ? 404
-          : err.code === "runtime_mismatch" ? 400
-          : err.code === "image_referenced" ? 409
-          : 500;
-        return c.json({ error: err.code, message: err.message, details: err.details ?? null }, status);
+        return c.json({ error: err.code, message: err.message, details: err.details ?? null }, agentImageErrorStatus(err.code));
       }
       return c.json({ error: "snapshot_failed", message: (err as Error).message }, 500);
     }
@@ -246,9 +258,14 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
     let sourceRules: ReturnType<typeof readClaudePermissionRules>;
     try { sourceRules = source.runtime === "claude-code" ? readClaudePermissionRules(db, source.nodeId) : undefined; }
     catch (error) { return c.json({ error: "permission_rules_unavailable", message: (error as Error).message }, 409); }
+    const promptHandlingWarnings: string[] = [];
+    const sourcePromptHandling = source.runtime === "claude-code"
+      ? readClaudeDenyInsteadOfPromptingForLaunch(db, source.nodeId, promptHandlingWarnings) : undefined;
     // A source block that can't be read is left out of the fork and named in the response.
     const { block: sourceAutoMode, warning: autoModeWarning } = claudeAutoModeForLaunch(
       source.runtime === "claude-code" ? readClaudeAutoModeForLaunch(db, source.nodeId) : undefined);
+    const { names: sourceDeniedMcpServers, warning: deniedMcpServersWarning } = claudeDeniedMcpServersForLaunch(
+      source.runtime === "claude-code" ? readClaudeDeniedMcpServersForLaunch(db, source.nodeId) : undefined);
     let sourceEnvelope: ReturnType<typeof readCodexMemberPermissions>;
     try { sourceEnvelope = source.runtime === "codex" ? readCodexMemberPermissions(db, source.nodeId) : undefined; }
     catch (error) { return c.json({ error: "permission_envelope_unavailable", message: (error as Error).message }, 409); }
@@ -274,11 +291,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
         keptImage = { id: cap.imageId, name: imageName, version, pinned: true };
       } catch (err) {
         if (err instanceof AgentImageError) {
-          const status = err.code === "image_not_found" ? 404
-            : err.code === "runtime_mismatch" ? 400
-            : err.code === "image_referenced" ? 409
-            : 500;
-          return c.json({ error: err.code, message: err.message, details: err.details ?? null }, status);
+          return c.json({ error: err.code, message: err.message, details: err.details ?? null }, agentImageErrorStatus(err.code));
         }
         return c.json({ error: "fork_snapshot_failed", message: (err as Error).message }, 500);
       }
@@ -313,7 +326,9 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(source.codexConfigProfile ? { codex_config_profile: source.codexConfigProfile } : {}),
       ...(source.permissionPolicy ? { permission_policy: source.permissionPolicy } : {}),
       ...(sourceRules === undefined ? {} : { claude_permissions: sourceRules }),
+      ...(sourcePromptHandling === undefined ? {} : { claude_deny_instead_of_prompting: sourcePromptHandling }),
       ...(sourceAutoMode === undefined ? {} : { claude_auto_mode: sourceAutoMode }),
+      ...(sourceDeniedMcpServers === undefined ? {} : { claude_denied_mcp_servers: sourceDeniedMcpServers }),
       // The source's current envelope, as an independent copy on the new member.
       ...(sourceEnvelope === undefined ? {} : { codex_permissions: sourceEnvelope }),
       // OPR.0.5.6.23 member (b): every node-carried optional rides the fork.
@@ -375,10 +390,13 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       return c.json({ ...outcome, ...(hint ? { errors: [...("errors" in outcome && Array.isArray(outcome.errors) ? outcome.errors : []), hint], hint } : {}), ...(keptImage ? { image: keptImage } : {}) }, status);
     }
     const { launchAdditions: carry, ...result } = outcome.result;
-    return c.json({ ok: true, result, ...(keptImage ? { image: keptImage } : {}),
+    return c.json({ ok: true, result: { ...result,
+      ...(promptHandlingWarnings.length ? { warnings: [...(result.warnings ?? []), ...promptHandlingWarnings] } : {}) },
+      ...(keptImage ? { image: keptImage } : {}),
       ...(carry ? { launchAdditions: carry.status } : {}),
       ...(carry?.omitted.length ? { launchAdditionsNote: `launch additions left out of the fork: ${carry.omitted.join("; ")}` } : {}),
       ...(autoModeWarning ? { claudeAutoModeNote: `claude_auto_mode left out of the fork: ${autoModeWarning}` } : {}),
+      ...(deniedMcpServersWarning ? { claudeDeniedMcpServersNote: `claude_denied_mcp_servers left out of the fork: ${deniedMcpServersWarning}` } : {}),
       ...(launchSettings?.processLimitsError
         ? { processLimitsNote: `process_limits left out of the fork: ${launchSettings.processLimitsError}` } : {}) }, 201);
   });
@@ -470,8 +488,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       lib.pin(id);
       return c.json({ ok: true, id, pinned: true });
     } catch (err) {
-      if (err instanceof AgentImageError && err.code === "image_not_found") {
-        return c.json({ error: err.code, message: err.message }, 404);
+      if (err instanceof AgentImageError) {
+        return c.json({ error: err.code, message: err.message }, agentImageErrorStatus(err.code));
       }
       return c.json({ error: "pin_failed", message: (err as Error).message }, 500);
     }
@@ -485,8 +503,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       lib.unpin(id);
       return c.json({ ok: true, id, pinned: false });
     } catch (err) {
-      if (err instanceof AgentImageError && err.code === "image_not_found") {
-        return c.json({ error: err.code, message: err.message }, 404);
+      if (err instanceof AgentImageError) {
+        return c.json({ error: err.code, message: err.message }, agentImageErrorStatus(err.code));
       }
       return c.json({ error: "unpin_failed", message: (err as Error).message }, 500);
     }

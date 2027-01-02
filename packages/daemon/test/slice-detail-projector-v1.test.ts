@@ -515,4 +515,26 @@ describe("qitem-render-driver B — projector acceptance rows share the composer
     const ticked = acceptance.items.find((i) => i.text === "the ticked promise")!;
     expect(ticked.done).toBe(true);
   });
+
+  it("emits doc.edited story events for uppercase and mixed-case .md files while ignoring non-markdown files", () => {
+    const dir = join(slicesRoot, "93-case-docs");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "README.md"), "---\nid: OPR.T.93\nstatus: active\n---\n# c\n");
+    writeFileSync(join(dir, "NOTES.MD"), "# Uppercase notes\n");
+    writeFileSync(join(dir, "Checklist.Md"), "# Mixed-case checklist\n");
+    writeFileSync(join(dir, "notes.TXT"), "plain text\n");
+    writeFileSync(join(dir, "extra.MDX"), "# mdx\n");
+    writeFileSync(join(dir, "diagram.png"), "png\n");
+
+    const slice = indexer.get("93-case-docs")!;
+    const docEdited = projector.project(slice).story.events
+      .filter((e) => e.kind === "doc.edited")
+      .map((e) => e.summary)
+      .sort();
+    expect(docEdited).toEqual([
+      "Doc edited: Checklist.Md",
+      "Doc edited: NOTES.MD",
+      "Doc edited: README.md",
+    ]);
+  });
 });

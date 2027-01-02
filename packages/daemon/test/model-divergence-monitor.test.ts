@@ -1,12 +1,11 @@
 // B8 / slice-07 A3 — the model-divergence detector + four-channel proclamation.
 // RED-first shape per the PRD: a pinned seat whose EFFECTIVE model differs boots fine AND all four
-// channels carry the proclamation (three deliveries + the named Slack deferral); silence on any
+// channels carry the proclamation (three seat deliveries + an alert row to the person); silence on any
 // channel is the failure. Cause-agnostic: nothing here inspects WHY the models differ.
 
 import { describe, it, expect, vi } from "vitest";
 import {
   ModelDivergenceMonitor,
-  SLACK_DEFERRAL_LINE,
   PENDING_VISIBILITY_POLLS,
   modelsMatch,
   formatProclamation,
@@ -30,6 +29,7 @@ const SEAT: PinnedSeat = {
 
 function makeMonitor(overrides?: Partial<ConstructorParameters<typeof ModelDivergenceMonitor>[0]>) {
   const sent: Array<{ target: string; message: string }> = [];
+  const told: Array<{ message: string; occurrenceId: string }> = [];
   const recorded: unknown[] = [];
   const monitor = new ModelDivergenceMonitor({
     listPinnedSeats: () => [SEAT],
@@ -38,11 +38,12 @@ function makeMonitor(overrides?: Partial<ConstructorParameters<typeof ModelDiver
     resolveOrchSeats: () => ["orch-lead@r", "orch-advisor@r"],
     resolveOperatorSeat: () => "operator-admin@kernel",
     resolveOversightSeat: () => "watch-lead@oversight",
+    notifyPerson: async (message, occurrenceId) => { told.push({ message, occurrenceId }); return { ok: true as const, target: "pat@external", qitemId: `qitem-model-divergence-${occurrenceId}` }; },
     recordProclamation: (p) => { recorded.push(p); },
     warn: () => {},
     ...overrides,
   });
-  return { monitor, sent, recorded };
+  return { monitor, sent, recorded, told };
 }
 
 describe("ModelDivergenceMonitor — ONE process census per pass (perf-process-census, row 20260825035200)", () => {
@@ -124,7 +125,7 @@ describe("ModelDivergenceMonitor — per-seat throw isolation (row 3f66664a, def
 
 describe("ModelDivergenceMonitor — the cause-agnostic comparison", () => {
   it("DIVERGENCE (the founder RED case): pinned != effective fires ONE proclamation with all four channels accounted for", async () => {
-    const { monitor, sent, recorded } = makeMonitor();
+    const { monitor, sent, recorded, told } = makeMonitor();
     const fired = await monitor.checkOnce();
 
     expect(fired).toHaveLength(1);
@@ -138,13 +139,15 @@ describe("ModelDivergenceMonitor — the cause-agnostic comparison", () => {
       expect(s.message).toContain("pinned=gpt-5.1-codex-mini");
       expect(s.message).toContain("effective=gpt-5.4-mini");
     }
-    // The Slack channel is present as its NAMED deferral (DS2: no shadow path, no silence).
-    const slack = p.channels.find((c) => c.channel === "slack")!;
-    expect(slack.status).toBe("deferred");
-    expect(slack.detail).toBe(SLACK_DEFERRAL_LINE);
+    // The person is told with one alert row, not a pretend "slack: deferred" channel.
+    expect(p.channels.some((c) => (c.channel as string) === "slack")).toBe(false);
+    expect(told).toEqual([{ message: sent[0]!.message, occurrenceId: p.occurrenceId }]);
+    expect(p.channels.find((c) => c.channel === "person")).toEqual({
+      channel: "person", target: "pat@external", status: "delivered", detail: `queue row qitem-model-divergence-${p.occurrenceId}`,
+    });
     // Every channel outcome is on the durable record.
     expect(recorded).toHaveLength(1);
-    expect(p.channels.filter((c) => c.status === "delivered")).toHaveLength(4);
+    expect(p.channels.filter((c) => c.status === "delivered")).toHaveLength(5);
   });
 
   it("every-occurrence at the GENERATION grain: one generation never re-proclaims; a NEW generation does", async () => {
@@ -180,14 +183,21 @@ describe("ModelDivergenceMonitor — the cause-agnostic comparison", () => {
       sendToSession: async () => ({ ok: false, error: "route down" }),
       resolveOperatorSeat: () => null,
       resolveOversightSeat: () => null,
+      notifyPerson: async () => ({ ok: false as const, target: null, error: "several people are registered and none is the default" }),
     });
     const [p] = await monitor.checkOnce();
     const byChannel = Object.fromEntries(p!.channels.map((c) => [c.channel + ":" + (c.target ?? "-"), c]));
     expect(byChannel["orchestrator:orch-lead@r"]).toMatchObject({ status: "failed", detail: "route down" });
     expect(byChannel["operator:-"]).toMatchObject({ status: "failed", detail: "no operator seat configured" });
     expect(byChannel["oversight:-"]).toMatchObject({ status: "deferred" });
-    expect(byChannel["slack:-"]).toMatchObject({ status: "deferred", detail: SLACK_DEFERRAL_LINE });
-    expect(p!.channels).toHaveLength(5); // 2 orch + operator + oversight + slack — all accounted for
+    expect(byChannel["person:-"]).toMatchObject({ status: "failed", detail: "several people are registered and none is the default" });
+    expect(p!.channels).toHaveLength(5); // 2 orch + operator + oversight + person — all accounted for
+  });
+
+  it("with no way to reach the person wired, the person channel is a named failure", async () => {
+    const { monitor } = makeMonitor({ notifyPerson: undefined });
+    const [p] = await monitor.checkOnce();
+    expect(p!.channels.find((c) => c.channel === "person")).toMatchObject({ status: "failed", detail: "no way to reach the person is wired" });
   });
 
   it("a proclamation-record failure warns and never blocks the deliveries", async () => {
@@ -435,6 +445,49 @@ describe("Claude selectors the table doesn't map read unknown (#4000)", () => {
     expect(await monitor.checkOnce()).toMatchObject([{ pinnedModel: "opus", effectiveModel: "claude-opus-4-8" }]);
   });
 
+  it.each([
+    ["opus", "claude-opus-5-5"], ["best", "claude-opus-5-5"], ["opus[1m]", "claude-opus-5-5"], ["sonnet", "claude-sonnet-5-5"],
+  ])("%s answered by %s on a Claude Code older than the table's measurement is unknown, then judged after an upgrade (#5274)", async (pinnedModel, model) => {
+    let clientVersion = "2.1.354";
+    const { monitor, sent, recorded } = makeMonitor({
+      listPinnedSeats: () => [claude(pinnedModel)],
+      readEffectiveModel: () => ({ ok: true, model, clientVersion }),
+    });
+    expect(await monitor.checkOnce()).toEqual([]);
+    expect(monitor.pendingSeats()).toEqual([{ key: "n1:gen-1", polls: 1, reason: "what this alias means on Claude Code 2.1.354 isn't known" }]);
+    expect(sent).toEqual([]);
+    expect(recorded).toEqual([]);
+    clientVersion = "2.1.355";
+    expect(await monitor.checkOnce()).toMatchObject([{ pinnedModel, effectiveModel: model }]);
+    expect(monitor.pendingSeats()).toEqual([]);
+  });
+
+  it.each([
+    ["the measured version", "opus", "claude-opus-5-5", "2.1.355"],
+    ["a newer patch", "opus", "claude-opus-5-5", "2.1.1000"],
+    ["a newer minor", "opus", "claude-opus-5-5", "2.2.0"],
+    ["an unknown version", "opus", "claude-opus-5-5", undefined],
+    ["a version that isn't a plain release", "opus", "claude-opus-5-5", "2.1.300-beta.1"],
+    ["another family on an older version", "opus", "claude-sonnet-5-5", "2.1.300"],
+    ["a full model id on an older version", "claude-opus-5-6", "claude-opus-5-5", "2.1.300"],
+    ["an alias with no measured version", "fable", "claude-fable-5-2", "2.1.300"],
+  ])("still proclaims on %s", async (_case, pinnedModel, model, clientVersion) => {
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [claude(pinnedModel)],
+      readEffectiveModel: () => ({ ok: true, model, clientVersion }),
+    });
+    expect(await monitor.checkOnce()).toMatchObject([{ pinnedModel, effectiveModel: model }]);
+  });
+
+  it("an older Claude Code that answers with the table's id still matches", async () => {
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [claude("opus")],
+      readEffectiveModel: () => ({ ok: true, model: "claude-opus-5-6", clientVersion: "2.1.300" }),
+    });
+    expect(await monitor.checkOnce()).toEqual([]);
+    expect(monitor.pendingSeats()).toEqual([]);
+  });
+
   it.each(["opus", "opusplan", "claude-opus-5-5"])("%s with no model observation from the current occupant is unknown, not a divergence", async (pinnedModel) => {
     const reason = "no model record from the current occupant yet";
     const { monitor, sent, recorded } = makeMonitor({
@@ -659,7 +712,8 @@ describe("ModelDivergenceMonitor — a restart doesn't proclaim an unchanged div
       },
       wasProclaimed: proclaimedInEventLog(db),
     };
-    const unreachable = { ...durable, sendToSession: async () => ({ ok: false, error: "no route" }) };
+    const unreachable = { ...durable, sendToSession: async () => ({ ok: false, error: "no route" }),
+      notifyPerson: async () => ({ ok: false as const, target: null, error: "no person is registered" }) };
     expect(await makeMonitor(unreachable).monitor.checkOnce()).toHaveLength(1);
     expect(await makeMonitor(unreachable).monitor.checkOnce()).toHaveLength(1); // nobody received it, so a restart alerts again
     expect(await makeMonitor(durable).monitor.checkOnce()).toHaveLength(1);     // delivered this time

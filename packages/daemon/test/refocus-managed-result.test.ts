@@ -54,8 +54,8 @@ printf '{}'
   };
   let compactEvent = 0;
   return { root, env, notes, transcript,
-    run: (event: string, prompt = "continue", extra: NodeJS.ProcessEnv = {}) => invoke(hook, {
-      hook_event_name: event, prompt, ...(event === "PostCompact" ? { event_id: `compact-${++compactEvent}` } : {}),
+    run: (event: string, prompt = "continue", extra: NodeJS.ProcessEnv = {}, input: object = {}) => invoke(hook, {
+      hook_event_name: event, prompt, ...(event === "PostCompact" ? { event_id: `compact-${++compactEvent}` } : {}), ...input,
     }, extra),
     prepare: (managed: boolean) => invoke(join(plugin, "skills/claude-compaction-restore/scripts/precompact-hook.mjs"), {
       hook_event_name: "PreCompact", trigger: "manual",
@@ -169,6 +169,15 @@ describe("managed refocus and trace results", () => {
     expect(f.calls()).toEqual([]);
   });
 
+  it("a sub-agent's PostCompact (it names its agent id) owes the seat no refocus; the seat's own does", () => {
+    const f = fixture();
+    const stateFile = join(f.root, "refocus/seat@test__occupant.json");
+    f.run("PostCompact", "continue", {}, { agent_id: "agent-1" });
+    expect(existsSync(stateFile) ? f.state().pendingOn : undefined).toBeUndefined();
+    f.run("PostCompact");
+    expect(f.state().pendingOn).toBe("PostCompact");
+  });
+
   it("retains real trace failures and resets the episode when the trace recovers", () => {
     const f = fixture();
     f.run("PostCompact");
@@ -206,6 +215,8 @@ describe("managed refocus and trace results", () => {
     const f = fixture();
     vi.stubEnv("OPENRIG_HOME", f.root);
     vi.stubEnv("OPENRIG_NO_KERNEL", "1");
+    // The account home by the shared rule reads HOME, so the test's home is set there too, not only in os.homedir().
+    vi.stubEnv("HOME", f.root);
     vi.spyOn(os, "homedir").mockReturnValue(f.root);
     if (failRouterSeed) {
       const original = PluginVendorService.prototype.ensureSkillGlobally;

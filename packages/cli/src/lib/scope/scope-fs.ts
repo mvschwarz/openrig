@@ -7,7 +7,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
-import { selectRigProject, rigFromSession } from "@openrig/daemon/project-catalog";
+import { selectRigProject, rigFromSession, projectMissionsRoot } from "@openrig/daemon/project-catalog";
+export { projectMissionsRoot } from "@openrig/daemon/project-catalog";
 import { ConfigStore } from "../../config-store.js";
 
 import type {
@@ -271,33 +272,6 @@ export function configuredMissionsRoot(configPath?: string): string | null {
   const configured = new ConfigStore(configPath).get("workspace.slices_root") as string;
   if (configured && fs.existsSync(configured) && fs.statSync(configured).isDirectory()) return configured;
   return null;
-}
-
-/**
- * The project's missions root: project.yaml's optional `missions.root` when it is a relative path inside the
- * project, else the conventional `missions`. Null when it resolves outside the project. Work positions and
- * mission creation both use it, so they agree on where a project's missions live.
- */
-export function projectMissionsRoot(
-  projectRoot: string,
-  projectManifest: Record<string, unknown> | null,
-  warnings: string[],
-): string | null {
-  let missionsRel = "missions";
-  const missions = projectManifest?.["missions"];
-  const root = missions !== null && typeof missions === "object" && !Array.isArray(missions)
-    ? (missions as Record<string, unknown>)["root"]
-    : undefined;
-  if (root !== undefined) {
-    if (typeof root === "string" && !path.isAbsolute(root) && !root.split(/[\\/]/).includes("..")) {
-      missionsRel = root;
-    } else {
-      warnings.push("project.yaml: optional missions.root must be a relative path inside the project; kept the conventional missions root");
-    }
-  }
-  const missionsRoot = path.resolve(projectRoot, missionsRel);
-  const rel = path.relative(projectRoot, missionsRoot);
-  return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`)) ? missionsRoot : null;
 }
 
 /** {@link projectMissionsRoot} for the project.yaml at `projectRoot`, when there is one. */

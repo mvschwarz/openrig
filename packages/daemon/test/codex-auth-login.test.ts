@@ -57,7 +57,10 @@ beforeEach(() => {
   paths = resolveCodexHome({ CODEX_HOME: home });
   setUp();
 });
-afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+afterEach(() => {
+  vi.restoreAllMocks();
+  fs.rmSync(root, { recursive: true, force: true });
+});
 
 const profile = (name = "work") => path.join(home, "auth-profiles", `${name}.json`);
 const modeOf = (p: string) => (fs.statSync(p).mode & 0o777).toString(8);
@@ -141,6 +144,118 @@ describe("authLogin", () => {
     expect(fs.existsSync(path.join(result.attemptDir!, "auth.json"))).toBe(true);
     expectNoLeak({ result, events });
     expectTargetUnchanged();
+  });
+
+  // Another command holding the profile's lock (#5262). Its time is ahead, so a slow run never takes it for a stale one.
+  function holdLock(): string {
+    const lock = `${profile()}.lock`;
+    fs.mkdirSync(lock, { recursive: true });
+    const ahead = new Date(Date.now() + 60_000);
+    fs.utimesSync(lock, ahead, ahead);
+    return lock;
+  }
+  /** That command's save, as authSave's own: a new file renamed over the profile. */
+  function otherSave(login: string): void {
+    fs.writeFileSync(`${profile()}.other`, login, { mode: 0o600 });
+    fs.renameSync(`${profile()}.other`, profile());
+  }
+  /** What that command does while the import waits for the lock, which is then released. */
+  function whileWaiting(lock: string, meanwhile: () => void) {
+    return vi.spyOn(Atomics, "wait").mockImplementationOnce(() => {
+      meanwhile();
+      fs.rmdirSync(lock);
+      return "timed-out";
+    });
+  }
+
+  it("doesn't replace a profile that another command writes while the import waits for its lock, and keeps the attempt (#5262)", async () => {
+    let waited: ReturnType<typeof whileWaiting> | undefined;
+    const { result } = await run("save", {
+      onProgress: (e) => { if (e.state === "signed_in") waited = whileWaiting(holdLock(), () => otherSave("other login")); },
+    });
+    expect(waited).toHaveBeenCalledTimes(1);
+    expect(result.outcome).toBe("not_saved_profile_changed");
+    expect(fs.readFileSync(profile(), "utf8")).toBe("other login");
+    expect(fs.readFileSync(path.join(result.attemptDir!, "auth.json"), "utf8")).toContain(SENTINEL);
+    expectNoLeak(result);
+  });
+
+  it("goes ahead when the lock stays held, says so and keeps the attempt, which holds the login if the other command then replaces it (#5262)", async () => {
+    let lock = "";
+    const { result } = await run("save", { onProgress: (e) => { if (e.state === "signed_in") lock = holdLock(); } });
+    expect(result).toMatchObject({ outcome: "saved", replaced: false, withoutLock: true });
+    expect(fs.readFileSync(profile(), "utf8")).toContain(SENTINEL);
+    const kept = path.join(result.attemptDir!, "auth.json");
+    expect(fs.readFileSync(kept, "utf8")).toContain(SENTINEL);
+
+    // A run while the other command still holds the lock: the profile has the login, but that command may yet replace it.
+    expect((await run("fail")).result.earlierAttempts).toBeUndefined();
+    expect(fs.existsSync(kept)).toBe(true);
+
+    otherSave("other login");
+    fs.rmdirSync(lock);
+    // The run that made the attempt has ended: its record names this test's own process, which is still alive.
+    const record = path.join(result.attemptDir!, "attempt.json");
+    fs.writeFileSync(record, JSON.stringify({ ...JSON.parse(fs.readFileSync(record, "utf8")), pid: null, codexPid: null }));
+    const next = await run("fail");
+    expect(next.result.earlierAttempts).toEqual([{ name: "work", outcome: "not_saved_profile_changed", attemptDir: result.attemptDir }]);
+    expect(fs.readFileSync(profile(), "utf8")).toBe("other login");
+    expect(fs.existsSync(kept)).toBe(true);
+  });
+
+  it("removes the attempt it kept, without a report, once the profile holds that login (#5262)", async () => {
+    let lock = "";
+    const { result } = await run("save", { onProgress: (e) => { if (e.state === "signed_in") lock = holdLock(); } });
+    expect(result.withoutLock).toBe(true);
+    fs.rmdirSync(lock);
+    const next = await run("fail");
+    expect(next.result.earlierAttempts).toBeUndefined();
+    expect(attempts()).toEqual([]);
+  });
+
+  it("reports a leftover saved when another run saves it and removes it first (#5262)", async () => {
+    const leftover = path.join(loginDir(), "earlier");
+    fs.mkdirSync(leftover, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(leftover, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z", profileStart: { absent: true } }));
+    fs.writeFileSync(path.join(leftover, "auth.json"), `{"leftover":"${SENTINEL}"}`, { mode: 0o600 });
+    const waited = whileWaiting(holdLock(), () => {
+      otherSave(`{"leftover":"${SENTINEL}"}`);
+      fs.rmSync(leftover, { recursive: true });
+    });
+    const { result } = await run("save");
+    expect(waited).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ outcome: "saved", replaced: false, fromEarlierAttempt: true });
+    expect(result.attemptDir).toBeUndefined();
+    expect(result.earlierAttempts).toBeUndefined();
+    expect(fs.existsSync(path.join(fakeDir, "args"))).toBe(false); // no new sign-in
+  });
+
+  it("keeps a leftover that another run saves first while a third command holds the lock (#5262)", async () => {
+    const leftover = path.join(loginDir(), "earlier");
+    fs.mkdirSync(leftover, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(leftover, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z", profileStart: { absent: true } }));
+    fs.writeFileSync(path.join(leftover, "auth.json"), `{"leftover":"${SENTINEL}"}`, { mode: 0o600 });
+    holdLock();
+    vi.spyOn(Atomics, "wait").mockImplementationOnce(() => { otherSave(`{"leftover":"${SENTINEL}"}`); return "timed-out"; });
+    const { result } = await run("save");
+    expect(result).toMatchObject({ outcome: "saved", withoutLock: true, attemptDir: leftover, fromEarlierAttempt: true });
+    expect(fs.existsSync(path.join(leftover, "auth.json"))).toBe(true);
+  });
+
+  it("names no kept folder when the run that saved it has removed that folder already (#5262)", async () => {
+    const leftover = path.join(loginDir(), "earlier");
+    fs.mkdirSync(leftover, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(leftover, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z", profileStart: { absent: true } }));
+    fs.writeFileSync(path.join(leftover, "auth.json"), `{"leftover":"${SENTINEL}"}`, { mode: 0o600 });
+    holdLock();
+    vi.spyOn(Atomics, "wait").mockImplementationOnce(() => {
+      otherSave(`{"leftover":"${SENTINEL}"}`);
+      fs.rmSync(leftover, { recursive: true });
+      return "timed-out";
+    });
+    const { result } = await run("save");
+    expect(result).toMatchObject({ outcome: "saved", withoutLock: true, fromEarlierAttempt: true });
+    expect(result.attemptDir).toBeUndefined();
   });
 
   it("reports signed in, not saved when codex exits 0 without writing auth.json", async () => {
@@ -232,13 +347,14 @@ describe("authLogin", () => {
   });
 
   it("a sign-out also removes the copy a login left behind, so the next login doesn't bring the profile back", async () => {
-    // Saved, but its folder couldn't be removed, and its run is over: the state a login that died there leaves.
-    const first = await run("pin");
+    const first = await run("save");
     expect(first.result.outcome).toBe("saved");
-    fs.chmodSync(loginDir(), 0o700);
-    const left = first.result.attemptDir!;
-    const record = JSON.parse(fs.readFileSync(path.join(left, "attempt.json"), "utf8")) as object;
-    fs.writeFileSync(path.join(left, "attempt.json"), JSON.stringify({ ...record, pid: 2 ** 22 + 12345, codexPid: 2 ** 22 + 12346 }));
+    // Recreate the state just after saving. A failed recursive removal can leave an empty folder.
+    const left = path.join(loginDir(), "interrupted");
+    fs.mkdirSync(left, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(left, "attempt.json"), JSON.stringify({ name: "work", startedAt: "2026-01-01T00:00:00.000Z",
+      deadline: "2026-01-01T00:16:00.000Z", pid: 2 ** 22 + 12345, codexPid: 2 ** 22 + 12346, profileStart: { absent: true } }), { mode: 0o600 });
+    fs.copyFileSync(profile(), path.join(left, "auth.json"));
     expect(fs.existsSync(path.join(left, "auth.json"))).toBe(true);
     const signedOut = authSignOut(paths, "work");
     expect(signedOut).toMatchObject({ removedProfiles: ["work"], removedStagedLogins: 1, notRemoved: [] });

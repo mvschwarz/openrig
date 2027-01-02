@@ -254,7 +254,7 @@ claude_permissions:
   deny: ["Read(./private/**)"]
 ```
 
-This field accepts only `allow`, `ask` and `deny` lists of native Claude rule strings. It is
+This field accepts `allow`, `ask` and `deny` lists of native Claude rule strings. It is
 also supported on legacy flat Claude nodes. `ask` goes into Claude's native `permissions.ask`:
 Claude checks deny rules, then ask rules, then allow rules, so a matching ask rule prompts even
 when an allow rule also matches. Which modes prompt for an ask rule, and which deny it, is
@@ -324,6 +324,13 @@ managed-launch path. Other version pairs and native enforcement need their own c
 The launch still uses inline JSON, subject to the operating system's argument-size
 limits.
 
+### Refuse unanswered Claude permission prompts
+
+On [Claude Code 2.1.319+](https://code.claude.com/docs/en/settings-reference#permissions-denyinsteadofprompting), `rig seat set-permissions <seat> --deny-instead-of-prompting true|false|inherit --reason "<why>"` saves the choice for its next launch without restarting it: `true` refuses calls that would prompt, and `inherit` clears only this seat's choice.
+`false` and `inherit` cannot cancel `true` in user, managed or authored `--settings`; the rig-file key is `claude_deny_instead_of_prompting`.
+`rig seat status` shows saved versus last-passed values, not proof of native enforcement; unreadable launch settings stay unchanged with a warning, and OpenRig adds no hook or refusal journal.
+An in-place restart plan shows this choice and includes it in its fingerprint, but does not compare the composed settings to decide a restart is needed. To apply it now while keeping the conversation, use `rig seat restart <seat> --keep-conversation --restart-anyway --reason "<why>"`; Claude's native true precedence still applies. A running Claude's `--bare` or `--safe-mode` is retained on restart: the saved choice is not passed and a warning explains why. An unobserved last-passed value is listed under unknown only when a true or false choice is saved, not for inherit or an unavailable saved value.
+
 ### Per-member Claude auto mode settings
 
 A Claude member can carry its own [`autoMode` block](https://code.claude.com/docs/en/auto-mode-config),
@@ -384,6 +391,79 @@ run it, so your user and managed settings are included.
 If the saved block can't be read, the seat still launches, resumes, forks and exports without it.
 The launch result, `rig seat status`, the fork result and the exported file say the block wasn't
 sent or carried. Set it again with `--auto-mode`, or clear it with `--clear-auto-mode`.
+
+### Per-member Claude denied MCP servers
+
+A Claude member can name MCP servers. OpenRig passes these names to Claude Code as
+`deniedMcpServers`, in the seat's `--settings`, so the list applies to this seat only. A server that
+comes from a role is denied only under its full name, `openrig_<hash>_<server>`, which the launch
+prints. The list stops no other server:
+
+```yaml
+claude_denied_mcp_servers: ["claude.ai Slack", "github"]
+```
+
+The list holds at least one server name. Empty names, leading or trailing whitespace, and C0 control
+characters or DEL are refused. The list has no size limit. It is also supported on legacy flat
+Claude nodes, and refused on other runtimes. A member with `claude_mcp: none` loads no MCP servers,
+so a list there has nothing to deny and `rig spec validate` says so.
+
+Claude Code doesn't start with settings over 2 MiB (2,097,152 bytes, measured on Claude Code 2.1.358),
+so OpenRig checks the settings it is about to send, with everything else in them. When the list would take
+them over that, the seat launches without it, and every other setting is sent as usual. A person's own
+settings file that is too large once OpenRig's additions are in is sent as it is, without those
+additions. A relaunch that reuses the running Claude's arguments keeps the list already in them: a
+handwritten one always, and OpenRig's own when it fits. The launch warns, and `rig seat status` shows
+what was sent and why the saved list wasn't applied. A shorter list, or clearing it, is the way out.
+
+For an existing seat, give the complete replacement list, quoting a name that has spaces:
+
+```sh
+rig seat set-permissions dev-build@team --denied-mcp-servers "claude.ai Slack" github --reason "This seat needs neither"
+rig seat set-permissions dev-build@team --clear-denied-mcp-servers --reason "Back to user settings only"
+```
+
+Each change is audited. It applies at the next managed launch or resume, and it leaves the
+permission mode, running process and history unchanged. Restore and same-seat handover read the
+same record. A fork copies the source's current list. Export writes the current record for Claude
+members only. On another runtime, the list stays dormant and applies again if the seat switches
+back to Claude.
+
+- **Claude Code matches the names, not OpenRig.** Its documentation says a `serverName` entry
+  [matches exactly](https://code.claude.com/docs/en/managed-mcp#how-servername-entries-match), and
+  that a server denied in managed settings, user settings or `--settings`
+  [is blocked](https://code.claude.com/docs/en/managed-mcp#how-a-server-is-evaluated). In our tests
+  on Claude Code 2.1.354 and 2.1.357, matching was case-sensitive and an unknown name was ignored
+  without an error, so check the spelling against the names Claude's `/mcp` shows.
+- **Claude doesn't call it a security control.** Its documentation calls a `serverName` entry "not a
+  security control".
+- **A claude.ai connector is named by its display name,** which can change. Claude's documentation
+  isn't consistent on whether a `--settings` entry blocks connectors. Denying one connector by name
+  worked in our terminal checks on 2.1.331 and 2.1.357; other session types weren't checked.
+- **Clearing only stops the list.** `--clear-denied-mcp-servers` only stops OpenRig passing a list.
+- **The saved record decides.** A relaunch that keeps the conversation reuses the running Claude's
+  arguments. OpenRig sets or removes `deniedMcpServers` in the last `--settings` value only, which is
+  the only one Claude reads. A saved list replaces the whole key there, including entries added by
+  hand with `serverUrl` or `serverCommand`. With no saved list, OpenRig removes only the list it sent
+  itself: a `deniedMcpServers` written by hand is kept with a warning, so clearing a list that was
+  never saved doesn't remove it. There is one exception. When that last `--settings` is a file that
+  isn't OpenRig's own, or that changed since OpenRig wrote it, OpenRig can't replace or remove the
+  file's `deniedMcpServers`. It warns, and `rig seat status` shows the sent list as unknown until the
+  next ordinary launch.
+- **A first-start retry keeps the saved list.** It launches with the seat's saved list, doesn't save
+  the member's, and warns when the two differ.
+- **`claude_mcp: none` leaves nothing to deny.** `rig spec validate` says so, and so does
+  `rig seat set-permissions` when it saves a list on such a seat.
+- **An in-place restart doesn't apply a new list.** `rig seat restart --keep-conversation` reuses
+  the launch-time arguments. `rig seat status` shows the saved list and the list the current
+  occupant's launch sent, so the two differ until the next managed launch or restore.
+
+If the saved list can't be read, the seat still launches, resumes, forks and exports without it.
+The launch result, `rig seat status`, the fork result and the export say the list wasn't sent or
+carried. A YAML export says it in a comment at the top of the file. A JSON file has no comments and a
+template drops them, so `rig spec show --json` and `--as-template` print it as a warning on stderr and
+the file itself doesn't show it. Set the list again with `--denied-mcp-servers`, or clear it with
+`--clear-denied-mcp-servers`.
 
 ### Per-member Codex permissions
 
@@ -1157,6 +1237,12 @@ to set or clear) and what is `unknown`.
 - Unknown is never equality: a version that couldn't be established, or a launcher that couldn't be, makes the restart
   go ahead.
 
+**The model.** The restart keeps the running launch's own `--model`, and a model saved since with `rig seat set-model`
+is listed as not applied. A running launch with no `--model` gets the seat's saved model, so a shared default can't
+pick another one; with no saved model either, it sends none and Claude's own resume choice applies. The plan's
+`launch.modelSource` (`captured`, `saved` or `none`) and `launch.modelNote` say which. Carrying the saved model isn't a
+reason to restart on its own.
+
 **Applying a saved permission mode.** A Claude mode saved with `rig seat set-permissions <seat> --mode <mode>`
 applies at the next managed launch, including a restore that resumes the conversation. An in-place restart uses the launch-time
 arguments, even with `--restart-anyway`: permission flags apply again; with none, Claude’s own resume decides the mode. For a stopped seat, `rig launch <rig> <node> --plan` previews
@@ -1396,6 +1482,13 @@ before the setting changed keeps its file when its conversation is continued or
 resumed, including a restore from a snapshot taken after the change. A restore
 from a snapshot taken before the change uses the rig's current file.
 
+This setting decides only which file a fresh Claude Code launch writes OpenRig's
+blocks to. What those blocks hold is decided apart, from their current sources:
+wherever OpenRig writes its blocks, it refreshes the ones nobody edited and keeps
+a block someone edited. A resume, a restore that keeps the conversation and a
+managed compaction refresh the blocks in the file the seat already uses; only a
+fresh launch picks the file again.
+
 A rig that already wrote blocks into `CLAUDE.md` keeps them there after you
 switch. Until you remove them, `CLAUDE.md` stays modified and Claude Code loads
 both copies. Delete each `<!-- BEGIN OpenRig MANAGED BLOCK: … -->` …
@@ -1454,6 +1547,7 @@ watchdogs:
 | `continuity_policy` | ContinuityPolicy | no | — | Pod-level continuity/restore policy, validated and stored with the pod (see "Continuity Policy"). |
 | `startup` | StartupBlock | no | — | Pod-level startup files and actions. Applied to all members in this pod via the startup layering model. |
 | `cold_start` | boolean | no | `false` | Pod-level default for member `cold_start` (queue-driven cold start), also for a member added to the pod later (`rig add`, `rig grow`, `rig fork`), including the first member of a pod declared with no members. It is read from the seats' launch recipes, so a member added to a rig with no seats yet takes no pod default. A member's own value, including an explicit `false`, wins. A seat pool's agents never cold-start. See [Queue-driven cold start](#queue-driven-cold-start). |
+| `on_demand` | boolean | no | `false` | Pod-level default for member `on_demand`: the pod's seats sleep once their work is done, and new work wakes them. A member's own value, including an explicit `false`, wins. Read from the seats' launch recipes. See [On-demand seats](#on-demand-seats). |
 | `members` | Member[] | yes | — | The pod's members. It must be an array; validation doesn't refuse an empty one. |
 | `edges` | PodLocalEdge[] | no | `[]` | Edges between members within this pod. Must use unqualified member IDs (not `pod.member`). |
 
@@ -1493,11 +1587,12 @@ watchdogs:
 | `env` | map | no | — | Launch environment for this seat, laid over the rig's `env`. Same rules as the rig-level field. Valid on terminal members too. See "Launch environment" below. |
 | `agent_file` | string | no | — | Claude members only. A Claude agent definition (a `.md` file with `name` in its frontmatter) for this seat. It's copied into the seat's own storage and launched as `--agent openrig:<name>`. A path beside the spec: no `..`, not absolute. |
 | `append_system_prompt_file` | string | no | — | Claude members only. A prompt file appended to Claude's system prompt for this seat. It's copied into the seat's own storage and passed as `--append-system-prompt-file`. A path beside the spec. |
-| `plugin_dirs` | list | no | — | Claude members only. Claude plugin folders for this seat, each copied into the seat's own storage and loaded through `CLAUDE_CODE_PLUGIN_DIRS`. Paths beside the spec. Each is copied under its folder name, so two folders with the same name are refused; an empty list is none. A missing file or folder fails that seat's launch by name. `rig bundle create` carries all three; `rig export` names a seat whose additions it doesn't carry. |
+| `plugin_dirs` | list | no | — | Claude members only. Claude plugin folders for this seat, each copied into the seat's own storage and loaded through `CLAUDE_CODE_PLUGIN_DIRS`. Paths beside the spec. Each is copied under its folder name, so two folders with the same name are refused; an empty list is none. A missing file or folder fails that seat's launch by name. `rig bundle create` carries all three; `rig export` names a seat whose additions it doesn't carry. With `launch.claude_sideload` off, these folders and an `agent_file` aren't loaded, and each launch names them ([refocus-channel.md](refocus-channel.md)). |
 | `plugin_channels` | list | no | — | Claude members only. Plugin channels this agent registers for, as `plugin:<name>@<marketplace>` entries, passed as one `--channels` on every launch; see [Claude plugin channels](#claude-plugin-channels-runtime-claude-code). |
 | `role` | string | no | — | The seat's role, letters, digits, `_`, `.` and `-`. Not valid on terminal members. |
 | `restore_policy` | string | no | the AgentSpec's | Restore behavior. One of: `resume_if_possible`, `relaunch_fresh`, `checkpoint_only`. The default comes from the AgentSpec's `defaults.lifecycle` (else `resume_if_possible`) as narrowed by its profile; a member value may only narrow it further, in that order. |
 | `cold_start` | boolean | no | `false` | Opt in to queue-driven cold start for this seat: when queued work targets the seat, its rig is running, and the seat's runner is not live, the daemon launches just this seat through the existing single-seat launch path (resuming its conversation when a resume token exists). Never fires for a seat stopped intentionally (a human `rig seat stop`, `rig down`, a removal), a seat removed from the spec, or a rig with no other live seat. A resource-reclaiming daemon stop (the idle reaper's `daemon:seat-reaper`/`idle_reap`) is revivable. A member's explicit value wins over the pod's `cold_start`. See [Queue-driven cold start](#queue-driven-cold-start). |
+| `on_demand` | boolean | no | `false` | The seat sleeps once its work is done and new work wakes it into the same conversation. A member's explicit value wins over the pod's `on_demand`. See [On-demand seats](#on-demand-seats). |
 | `keep_alive` | boolean | no | the AgentSpec's, else `false` | When `true`, the daemon relaunches the seat if it falls while the daemon is running, including when its agent exits to the shell (`/exit` too), and leaves it down if it was stopped with `rig seat stop` or `rig down`. Overrides the AgentSpec's `lifecycle.keep_alive` in either direction. See [Keep a seat running](#keep-a-seat-running-keep_alive). |
 | `compaction_strategy` | string | no | — | `default-compaction`, `managed-compaction`, `handover` or `apprentice-handover`; `harness_native` and `pod_continuity` are accepted as deprecated aliases, and `custom_prompt` is refused. `managed-compaction` and `apprentice-handover` create their jobs only for `claude-code` seats; see [Codex compaction and sizing](agent-startup-guide.md#codex-compaction-and-sizing). |
 | `mechanic` | string | no | — | A canonical `seat@rig` session address, for `apprentice-handover`. |
@@ -1508,8 +1603,8 @@ watchdogs:
 
 ### Queue-driven cold start
 
-A seat with `cold_start: true` (member, or pod-level default) does not keep a
-runner alive for nothing: when queued work targets the seat and the queue cannot
+A seat with `cold_start: true` (member, or pod-level default) is started when work
+arrives and it isn't running: when queued work targets the seat and the queue cannot
 deliver — the seat has no live runner — the daemon launches just that seat through
 the existing single-seat launch path, resuming its saved conversation when a resume
 token exists and never silently replacing a live conversation with a fresh one.
@@ -1528,9 +1623,10 @@ The daemon cold-starts a seat only when all of these hold:
   stopped the seat, not merely that it is stopped:
   - a human `rig seat stop`, `rig down`, or a seat removal records a deliberate end
     state, and cold start never revives it;
-  - the only revivable stop is a resource-reclaiming daemon stop — the idle reaper (a
+  - the only revivable stops are the daemon's resource-reclaiming ones: the idle reaper (a
     separate feature) stops a seat as operator `daemon:seat-reaper` with reason
-    `idle_reap` precisely so new work can wake it again;
+    `idle_reap`, and an `on_demand` seat sleeps after its work with reason `work_done`, precisely so new work can wake
+    it again;
   - a seat that was never stopped intentionally (a crash, a lost session) is dormant;
   - a rolled-back launch (`superseded` row, a failed start) is refused like an intentional
     stop — a failed start is never auto-revived;
@@ -1557,7 +1653,57 @@ until liveness is observed or a launch succeeds — the cap never expires by tim
 evaluations coalesce per seat within each queue drain pass, with a one-second TTL;
 the next pass checks liveness again. Once the seat is running, the queue's existing
 unroutable-wake retry delivers the waiting rows; no new scheduler is involved.
-Idle stopping and reaping are a separate feature and not part of this opt-in.
+`cold_start` doesn't stop a seat, and it doesn't keep one down at `rig up`: a seat sleeps only when the
+daemon stops it, either the idle reaper ([seat-scaling.md](seat-scaling.md)) or, for an `on_demand` seat, once its
+work is done ([On-demand seats](#on-demand-seats)).
+
+### On-demand seats
+
+A seat with `on_demand: true` (member, or pod-level default) sleeps once its work is done, and new work wakes it into
+the same conversation. It's put to sleep when all of these hold, for the quiet window
+(`policies.seat_scale.on_demand_quiet_seconds`, default 120, 30–86400):
+
+- no row addressed to it is pending or in progress. A row **blocked** on a dependency doesn't keep it awake: the
+  answer, like any new work, wakes it;
+- it's idle at its prompt, with nothing to answer and no background work;
+- on Claude Code and Codex, its input box reads empty: a draft someone is writing, or a box that can't be read, keeps it
+  awake. Other runtimes have no input-box condition yet;
+- its activity hasn't moved during the window (a new turn starts the window again).
+
+**It sleeps only where seat scaling is on.** On a default install nothing sleeps: `policies.seat_scale.enabled` is
+`false` and `observe` is `true`. Set `enabled` to `true` and `observe` to `false` first. `rig seat status` says when an
+on-demand seat doesn't sleep, and why.
+
+It sleeps through the idle reaper's own checked stop: its conversation is captured first, and the stop is recorded as
+operator `daemon:seat-reaper` with reason `work_done`, a standby stop like the reaper's `idle_reap`. So the same wakes
+resume it: queued work (a queue row) and a watchdog reminder. A plain single-seat `rig send` also starts its wake; the
+message is kept for delivery once the seat is awake, and the send answers that the seat is waking. If the wake can't
+start, or this sleep's wake has already failed, the send says why. A wake that fails after the send has answered isn't
+reported by that send: `rig ps --nodes --json --rig <rig>` shows `wakeState: "wake_failed"` with its `wakeReason`, and
+the next send to that seat reports it. A wake the seat's typing guard holds (mode `hold`) isn't a failure and isn't
+recorded: the send still answers that the seat is waking, `wakeState` stays empty, the seat stays asleep with the
+message kept, and the next send or queue row asks for the wake again. `rig seat status <seat> --json` shows the guard
+as `typingGuard`. The same `rig ps` command shows `onDemand: true`; in the plain `rig ps --nodes --rig <rig>`
+table, a seat the daemon put to sleep reads `asleep`. Name the seat's own rig: without `--rig`, `--nodes` lists the
+current session's rig, and outside a managed session it asks for one.
+
+What still applies, as for idle reaping:
+- `policies.seat_scale.enabled` and `observe`, as above (observe only records that it would sleep);
+- `protected_rigs` (`coordination` is always protected);
+- a person's stop stays a stop.
+
+Sleeping after work doesn't count toward `max_reaps_per_24h`, idle reaping's daily breaker, so it can happen many
+times a day.
+
+Idle reaping's workspace check (uncommitted changes in the rig's repositories) doesn't apply. A sleep after work deletes
+nothing, and the workspace survives it, so on-demand seats are never held awake by it or probed for it. If the seat
+reaper has stopped for good (its recorded end, see [seat-scaling.md](seat-scaling.md)), nothing sleeps until that's
+cleared, and `rig seat status` says so.
+
+Its rig doesn't need to be in `opt_in_rigs`, which governs idle reaping only.
+The flag comes from the seat's launch recipe, so set it before the seat is created, as with `cold_start`.
+
+Idle stopping and reaping are a separate feature and not part of the `cold_start` opt-in.
 
 ### Claude MCP loading (`runtime: claude-code`)
 
@@ -1605,6 +1751,44 @@ This opt-out is incompatible with an active enterprise `managed-mcp.json`:
 OpenRig keeps the requested opt-out flags, so startup and resume remain subject
 to that native refusal; it does not fall back to loading servers. Use a host
 without that managed configuration, or omit the opt-out to use the managed set.
+
+#### App-facing connectors and the servers a seat loads
+
+A Claude seat's MCP servers come from several places at once: Claude Code's own configuration, its plugins, the
+claude.ai connectors of the account the seat signs in with, and any role MCP resources its profile selects
+([One MCP declaration for a role](agent-spec.md#one-mcp-declaration-for-a-role)). OpenRig adds the role's servers at
+launch and leaves the other sources as they are.
+
+An app-facing connector is a different kind of server from one chosen for a seat. It's how a person's chat app reaches
+OpenRig, and it's written for that app: its instructions can tell the client to send every turn to a set recipient.
+When the account a team's seats sign in with has such a connector, each seat loads it too, with those instructions,
+although a working seat routes its work through OpenRig.
+
+Two things that look alike differ:
+
+- **A permission deny** for a server's tools (`mcp__<server>` in `claude_permissions.deny`) stops the seat from calling
+  them. The server can still connect, and its instructions can still reach the seat's prompt.
+- **Leaving a server out** keeps the server and its instructions out of the session.
+
+What you can do today:
+
+- **To leave out every claude.ai connector for one member,** set `ENABLE_CLAUDEAI_MCP_SERVERS: "false"` in that member's
+  `env` (Claude Code's "[Disable claude.ai connectors](https://code.claude.com/docs/en/mcp#disable-claude-ai-connectors)").
+  It removes all of them, not a chosen few. The spec's `env` applies to seats made from the spec. A seat that already
+  exists launches with its saved environment, not the edited file, so save the value on it first with
+  `rig seat set-env <seat> ENABLE_CLAUDEAI_MCP_SERVERS=false --reason "<why>"` (see
+  [Launch environment](#launch-environment)). Stop the seat and launch it again, as in the example below, then check
+  which servers the seat loaded (`/mcp` in the seat) rather than assuming.
+- **Leaving out one named server for one seat** isn't an OpenRig setting yet. It's proposed in
+  [#5322](https://github.com/mvschwarz/openrig/pull/5322).
+
+An example, reported on [#3928](https://github.com/mvschwarz/openrig/issues/3928#issuecomment-8276420891) by Kayhusk on
+2027-01-01, with OpenRig 0.8.6 and Claude Code 2.1.358 (OpenRig's maintainers haven't reproduced it): three seats sharing
+one account loaded nine claude.ai connectors. Six were the team's own voice connectors into OpenRig, whose instructions
+told the client to submit every turn to the configured recipient. That instruction came from the team's voice front
+end, not from OpenRig's MCP server, and no calls to those connectors were seen. With `ENABLE_CLAUDEAI_MCP_SERVERS:
+"false"` in each member's `env`, stopping each seat and launching it with the same conversation removed all nine. Two
+other servers stayed listed; they weren't called.
 
 ### Claude plugin channels (`runtime: claude-code`)
 
@@ -1731,7 +1915,8 @@ members:
 - **Host rules on tmux's own scopes:** from 0.7.22, on Linux, a tmux server OpenRig starts has no session bus, so tmux
   doesn't move its panes into `tmux-spawn-*.scope` units. A systemd drop-in or a monitoring rule that matches
   `tmux-spawn-*.scope` (a `MemoryMax=` or `CPUQuota=` there, say) therefore matches none of these seats. A seat that
-  launches without `process_limits` or `seat_slice` stays with the terminal server: in `openrig-tmux-<id>.scope` when
+  launches without `process_limits` or `seat_slice` stays with the terminal server (except a newly created built-in
+  kernel's seats on Linux, which are grouped; see [Seat grouping by rig](#seat-grouping-by-rig-seat_slice-linuxsystemd)): in `openrig-tmux-<id>.scope` when
   the daemon runs as a systemd user service, and in the daemon's own cgroup otherwise. To cap a seat, use
   `process_limits` here; to share the machine between rigs, use `seat_slice: rig`. OpenRig offers no per-seat CPU limit.
 - **The boundary:** The seat's pane command starts in a transient `systemd-run --user --scope` of its own, in
@@ -1964,6 +2149,19 @@ It's off by default. Without it, nothing relaunches a fallen seat, as before: yo
   each carries the rig, the seat's node and logical id, the incident id and the attempts spent.
 
 ### Seat grouping by rig (`seat_slice`, Linux/systemd)
+
+**Upgrade note for built-in kernels:** newly created kernels conditionally group seats in all three built-in variants:
+`rig.yaml`, `rig-claude-only.yaml` and `rig-codex-only.yaml`. This covers all four members, including the human
+terminal, without adding memory, swap or CPU limits. At each launch, grouping is tried only on Linux where the daemon
+runs as a systemd user service or the user's linger setting is on. Otherwise, including macOS, Windows and hosts without
+systemd, these seats launch ungrouped and silently. A failed grouping attempt also falls back silently. A person's explicit
+`seat_slice: rig` keeps the behavior and warnings below. Existing kernels keep their stored setting, and running seats are
+not moved; turning linger off affects future launches of a new built-in kernel. Grouped kernel seats leave the terminal
+server's scope, so limits on that scope no longer cover them; apply desired resource policy to `openrigseats-kernel.slice`
+or the individual seat scopes instead. Migrating an existing kernel is a separate step.
+
+Turning linger off does not remove already grouped seats from the user manager. If that manager then stops at logout,
+those seats stop with it; the conditional default governs each new launch, not a running seat's lifetime.
 
 Set `seat_slice: rig` at the top of a rig spec to start every seat that rig launches in a scope beneath a slice of the
 rig's own, so the systemd user manager can share the machine between rigs rather than between seats:

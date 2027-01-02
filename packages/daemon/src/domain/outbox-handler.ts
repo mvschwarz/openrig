@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { pinOutboxSeatOwner } from "./seat-address-identity.js";
 import type { ExpectedActivity, ExpectedConversation } from "./expected-conversation.js";
 import type { GuardTarget, WithheldPaste } from "./seat-delivery-guard.js";
 import type Database from "better-sqlite3";
@@ -31,6 +32,12 @@ export const COALESCED_INTO = "coalesced into ";
  *  DRAFT_HELD_PER_SENDER from one sender at a seat. Written only when the message is first held under this behaviour, so
  *  messages held before it, hold-mode messages and other held reasons stay as they were. */
 export const DRAFT_HELD_ELIGIBLE_TAG = "delivery:draft-eligible";
+/** A message kept for a standby seat's wake (standby-send.ts): typed once the seat runs, so it keeps its own outcome and is never
+ *  coalesced with the sender's other held messages. */
+export const STANDBY_WAKE_HELD_TAG = "standby-wake-held";
+/** A held message whose own paste the guard refused for good (withdrawDraftHeld): it won't be typed as it is. Only this
+ *  marks it; a message held for any other reason (a hold mode, restore custody, a drain) is typed later. */
+export const PASTE_REFUSED_TAG = "delivery:paste-refused";
 /** A plain message held, with the input clear, because an earlier one from the same sender is still held for a draft at
  *  this seat: it's typed after that one, in order (DraftAwareDelivery). */
 export const DRAFT_HELD_BEHIND_EARLIER = "draft_held_behind_earlier";
@@ -42,6 +49,9 @@ export const HELD_RETRY_NOT_ADMITTED = "held_retry_not_admitted";
  *  a draft known to be there), a drain, restore or mode change stopped it (`paused`), nothing eligible was left to try
  *  (`done`), or it didn't run (`skipped`: not idle, not draft-aware, or a pass already running). */
 export type DraftHeldPassEnd = "draft" | "unknown" | "paused" | "done" | "skipped";
+/** The held-message pass's end for kept-for-wake messages too: the seat is still asleep, a queue notification owed from
+ *  before goes first, or one stayed held (and so do the ones after it). */
+export type HeldPassEnd = DraftHeldPassEnd | "asleep" | "behind_queue" | "held";
 /** The draft-aware refusals that mean only "a draft is in the input", and the hold that keeps a sender's order behind one. */
 export const DRAFT_HELD_REASONS: ReadonlySet<string> = new Set(["draft_input_busy", "draft_input_unknown", "draft_input_changed", DRAFT_HELD_BEHIND_EARLIER]);
 /** How many draft-held messages one sender keeps at a seat, each with its own outcome. Past it, the sender's oldest is
@@ -607,6 +617,7 @@ export class OutboxHandler {
         );
     }
 
+    pinOutboxSeatOwner(this.db, id, input.destinationSession);
     return this.getByIdOrThrow(id);
   }
 
@@ -720,14 +731,14 @@ export class OutboxHandler {
 
   /** The sender's held messages at this seat, oldest first. */
   private heldFrom(senderSession: string, nodeId: string): string[] {
-    // A draft-held message keeps its own outcome: it never takes another's place, and none takes its place. A handoff's notice that a scrub
+    // A draft-held message, and one kept for a standby seat's wake, keeps its own outcome: it never takes another's place, and none takes its place. A handoff's notice that a scrub
     // blanked is the same: the queue writes it again from its record, so no send folds it or is folded into it (#4419).
     return (this.db.prepare(`SELECT outbox_id FROM outbox_entries
       WHERE delivery_state='retained' AND sender_session=? AND json_extract(guard_binding,'$.nodeId')=?
-        AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)
+        AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value IN (?,?))
         AND NOT (outbox_id LIKE 'wake-intent-claim-overridden-%' AND body='')
       ORDER BY ts_dispatched,rowid`)
-      .all(senderSession, nodeId, DRAFT_HELD_ELIGIBLE_TAG) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
+      .all(senderSession, nodeId, DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
   }
 
   /** #2430: the held messages coalesced into this one, oldest first. */
@@ -782,6 +793,13 @@ export class OutboxHandler {
 
   /** #48: a queue wake the draft-aware guard held goes back to pending for one more guarded attempt, which re-checks the
    *  input and holds it again if it still can't go. Only a held entry moves; any other state is left as it is. */
+  /** Wake on a send: a message kept for a sleeping seat follows the same seat to its woken pane. Only a held entry, and
+   *  only to a binding for the same node, moves. */
+  rebindHeld(outboxId: string, binding: NonNullable<OutboxEntry["guardBinding"]>): boolean {
+    return this.db.prepare(`UPDATE outbox_entries SET guard_binding = ? WHERE outbox_id = ? AND delivery_state = 'retained'
+      AND json_extract(guard_binding, '$.nodeId') = ?`).run(JSON.stringify(binding), outboxId, binding.nodeId).changes === 1;
+  }
+
   reopenHeld(outboxId: string): boolean {
     return this.db.prepare("UPDATE outbox_entries SET delivery_state='pending' WHERE outbox_id=? AND delivery_state='retained'")
       .run(outboxId).changes === 1;
@@ -810,12 +828,16 @@ export class OutboxHandler {
     return rows.some(({ outbox_id }) => !ids.includes(outbox_id) && JSON.stringify(this.getById(outbox_id)?.guardBinding) === exact);
   }
 
-  /** A held message that can't be typed as it is (its own paste was refused) is no longer owed to a clearing draft: it
-   *  keeps its custody and result, and later work stops waiting behind it. */
-  withdrawDraftHeld(outboxId: string): void {
-    this.db.prepare(`UPDATE outbox_entries SET tags=(SELECT json_group_array(value) FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value != ?)
-      WHERE outbox_id=? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)`)
-      .run(DRAFT_HELD_ELIGIBLE_TAG, outboxId, DRAFT_HELD_ELIGIBLE_TAG);
+  /** A held message that can't be typed as it is (its own paste was refused) is no longer owed to a clearing draft, nor
+   *  to its seat's wake: it keeps its custody and result (rig seat held-messages shows why it wasn't typed), and later work
+   *  stops waiting behind it. */
+  withdrawDraftHeld(outboxId: string, opts: { pasteRefused?: boolean } = {}): void {
+    this.db.prepare(`UPDATE outbox_entries SET tags=(SELECT json_group_array(value) FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value NOT IN (?, ?))
+      WHERE outbox_id=? AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value IN (?, ?))`)
+      .run(DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG, outboxId, DRAFT_HELD_ELIGIBLE_TAG, STANDBY_WAKE_HELD_TAG);
+    // Said explicitly, only for the guard's own-paste refusal, so a retry can tell it from a message that's only waiting.
+    if (opts.pasteRefused) this.db.prepare(`UPDATE outbox_entries SET tags=json_insert(COALESCE(tags,'[]'),'$[#]',?) WHERE outbox_id=?
+      AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)`).run(PASTE_REFUSED_TAG, outboxId, PASTE_REFUSED_TAG);
   }
 
   /** The seats with draft-held messages, each with its newest one's dispatch time: what the periodic offer reads once per
@@ -927,6 +949,18 @@ export class OutboxHandler {
       return entry;
     }
     return this.getByIdOrThrow(outboxId);
+  }
+
+  /** Move only an unstarted retry to its current recipient. Address and owner commit together, including when
+   * a caller wraps this in a larger delivery transaction. In-flight and uncertain custody is never redirected. */
+  retargetUnstarted(outboxId: string, destinationSession: string): boolean {
+    return this.db.transaction(() => {
+      const result = this.db.prepare(`UPDATE outbox_entries SET destination_session=?
+        WHERE outbox_id=? AND delivery_state IN ('pending','failed')`).run(destinationSession, outboxId);
+      if (result.changes !== 1) return false;
+      pinOutboxSeatOwner(this.db, outboxId, destinationSession);
+      return true;
+    })();
   }
 
   /**
@@ -1152,10 +1186,36 @@ export function standingWithheldPaste(db: Database.Database, nodeId: string, ses
   }
 }
 
-/** The line a seat's new occupant is told when its seat holds messages (#2431): a started seat, a handover successor and a
- *  runtime-switch successor alike. Held messages are never replayed; null when there are none or no held-message store. */
+/** A launched seat's line (#2431), told when it starts with messages waiting. Messages kept while it slept (wake on a
+ *  send) are typed once it runs, in send order, so they're counted as that, whether still kept or already being typed.
+ *  Any other held message isn't replayed, and keeps the line below. Null when there are none or no held-message store. */
+export function launchHeldMessagesNotice(db: Database.Database, nodeId: string, seat: string): string | null {
+  let kept = 0, held = 0;
+  try {
+    const row = db.prepare(`SELECT
+        sum(CASE WHEN tagged AND delivery_state IN ('retained','pending','sending') THEN 1 ELSE 0 END) AS kept,
+        sum(CASE WHEN NOT tagged AND delivery_state = 'retained' THEN 1 ELSE 0 END) AS held
+      FROM (SELECT delivery_state, EXISTS (SELECT 1 FROM json_each(COALESCE(tags,'[]')) WHERE value = ?) AS tagged
+        FROM outbox_entries WHERE json_extract(guard_binding,'$.nodeId') = ?)`).get(STANDBY_WAKE_HELD_TAG, nodeId) as { kept: number | null; held: number | null };
+    kept = row.kept ?? 0; held = row.held ?? 0;
+  } catch { /* no held-message store: nothing to tell */ }
+  const parts = [
+    kept === 1 ? "1 message kept while this seat slept is next to be typed; if it isn't typed, it stays kept."
+      : kept ? `${kept} messages kept while this seat slept are next to be typed, in the order sent; any not typed stay kept.` : null,
+    held ? heldSentence(held, seat) : null,
+  ].filter((part): part is string => part !== null);
+  return parts.length ? parts.join(" ") : null;
+}
+
+function heldSentence(count: number, seat: string): string {
+  return `${count} held message${count === 1 ? " was" : "s were"} kept for this seat and not delivered: read ${count === 1 ? "it" : "them"} with rig seat held-messages ${seat}.`;
+}
+
+/** The line a seat's new occupant is told when its seat holds messages (#2431): a handover successor and a runtime-switch
+ *  successor (a launch says what it types: launchHeldMessagesNotice). Held messages are never replayed here; null when
+ *  there are none or no held-message store. */
 export function heldMessagesNotice(db: Database.Database, nodeId: string, seat: string): string | null {
   let count = 0;
   try { count = new OutboxHandler(db).retentionUsage(nodeId).count; } catch { /* no held-message store: nothing to tell */ }
-  return count ? `${count} held message${count === 1 ? " was" : "s were"} kept for this seat and not delivered: read ${count === 1 ? "it" : "them"} with rig seat held-messages ${seat}.` : null;
+  return count ? heldSentence(count, seat) : null;
 }

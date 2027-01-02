@@ -833,3 +833,25 @@ it("#3192 review: an over-limit family falls back alone; the families before and
   expect(creates.every((id) => resumedIds.has(id))).toBe(true);
   expect(t.service.list()).toHaveLength(3 + creates.length);
 });
+
+it("includes uppercase and mixed-case .md proof artifacts in passive ceremony context while ignoring non-markdown files", async () => {
+  const t = await setup();
+  const upperProof = join(t.slice, "proof", "QA-OUTCOME.MD");
+  const mixedProof = join(t.slice, "proof", "Followup.Md");
+  writeFileSync(upperProof, "# Uppercase proof\nVerified end-to-end.");
+  writeFileSync(mixedProof, "# Mixed-case proof\nFollow-up check.");
+  writeFileSync(join(t.slice, "proof", "capture.PNG"), "png");
+  writeFileSync(join(t.slice, "proof", "notes.TXT"), "text");
+  writeFileSync(join(t.slice, "proof", "extra.MDX"), "mdx");
+
+  const first = t.projection.list().records[0]!;
+  const proofContext = first.ceremony!.context.filter((r) => r.role === "proof artifact to inspect, not accepted-outcome count");
+  expect(proofContext.map((r) => ({ path: r.path, state: r.state })).sort((a, b) => a.path.localeCompare(b.path))).toEqual(
+    [
+      { path: mixedProof, state: "available" },
+      { path: t.proof, state: "available" },
+      { path: upperProof, state: "available" },
+    ].sort((a, b) => a.path.localeCompare(b.path)),
+  );
+  expect(first.ceremony!.context.some((r) => /\.(?:PNG|TXT|MDX)$/i.test(r.path))).toBe(false);
+});

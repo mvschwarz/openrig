@@ -1,4 +1,5 @@
 import { modelObservation, formatModelObservation, type ModelObservation } from "../lib/model-observation.js";
+import { adoptedExitedText, exitedRecoveryText } from "../lib/exited-recovery.js";
 import { turnResultLine } from "../lib/turn-results.js";
 import type { RecentTurnResults } from "@openrig/daemon/health-detectors";
 import { formatCheckIn } from "../lib/check-in.js";
@@ -12,11 +13,12 @@ import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleD
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, selectableHostEntries, reverseViaLocalDaemon, hostDisplayTarget, hostRequestHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "../host-registry.js";
-import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote, VIA_HOST_ENV, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure } from "../cross-host-cli-helpers.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
-import { formatSeatActivity as formatActivity } from "../lib/seat-activity.js";
+import { formatSeatActivity as formatActivity, usageLimitResetState, withUsageLimitReset, type UsageLimitFields } from "../lib/seat-activity.js";
 import type { AggregatedPayload, PerHostStatus } from "../lib/hosts/fanout-contract.js";
+import { isSeatRigState, seatRigLine, type SeatRigState } from "../lib/seat-rig-cli.js";
 
 interface PsEntry {
   rigId: string;
@@ -29,6 +31,9 @@ interface PsEntry {
    *  window. Sourced from the daemon's SeatActivityService; NEVER derived
    *  from queue/assignment state. */
   activeCount?: number;
+  /** #99: running seats held at their usage limit, and how many of `activeCount` they are. */
+  usageLimitCount?: number;
+  activeAtUsageLimitCount?: number;
   /** Slice 17 — subset of nodes with at least one pending, in-progress,
    *  or blocked qitem assigned. Sourced from queue_items; NEVER derived
    *  from tmux output. */
@@ -76,6 +81,11 @@ export interface NodeEntry {
   sessionStatus: string | null;
   intentionallyStopped?: boolean;
   standbyStopped?: true;
+  onDemand?: true;
+  wakeState?: "waking" | "waiting_for_capacity" | "wake_failed";
+  wakeReason?: string;
+  wakeStartedAt?: string;
+  lastWokeAt?: string;
   keepAlive?: boolean;
   keepAliveIncident?: { attempts: number; exhausted: boolean; lastError: string | null; lastAttemptAt: string | null };
   startupStatus: "pending" | "ready" | "attention_required" | "failed" | null;
@@ -102,13 +112,19 @@ export interface NodeEntry {
     display: string;
     needsInput: { count: number; reason: string | null };
     decidedBy: string | null;
+    /** #99: the usage limit the activity oracle holds, its stated reset and where that reset stands. */
+    usageLimit?: (UsageLimitFields & { rung?: string }) | null;
   } | null;
   identityVerdict?: { verdict?: string; reason?: string | null; observedAt?: string | null; evidence?: { observedCommand?: string | null } | null } | null;
   /** The daemon's reading beside the lifecycle: the current identity check saw a shell in the foreground and didn't verify
    *  the seat's agent. Absent otherwise. */
-  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string; adopted?: true };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversationUnverified?: { since: string; detail: string };
+  /** A running agent seat's rig command against the daemon's (stale, broken, current or unknown). Missing on an older
+   *  daemon and for a seat that isn't a running agent. */
+  seatRig?: SeatRigState;
   /** The registry's recorded session status, kept when the served sessionStatus is corrected. */
   storedSessionStatus?: string | null;
   /** A community harness's seat: its label, maintainer and declared limits. */
@@ -153,6 +169,7 @@ export interface NodeEntry {
   // older daemons may not emit it.
   contextUsage?: {
     source?: string | null;
+    reporter?: "harness" | null;
     availability: "known" | "unknown";
     usedPercentage: number | null;
     configuredBudget?: { tokens: number; usedPercentage: number | null; source: string } | null;
@@ -241,6 +258,8 @@ const ALLOWED_RIG_FIELDS = new Set([
   "nodeCount",
   "runningCount",
   "activeCount",
+  "usageLimitCount",
+  "activeAtUsageLimitCount",
   "hasWorkCount",
   "status",
   "lifecycleState",
@@ -267,6 +286,11 @@ const ALLOWED_NODE_FIELDS = new Set([
   "sessionStatus",
   "intentionallyStopped",
   "standbyStopped",
+  "onDemand",
+  "wakeState",
+  "wakeReason",
+  "wakeStartedAt",
+  "lastWokeAt",
   "keepAlive",
   "keepAliveIncident",
   "startupStatus",
@@ -297,6 +321,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "identityVerdict",
   "agentSummary",
   "label",
+  "seatRig",
 ]);
 
 interface PsCliOptions {
@@ -501,17 +526,18 @@ function parsePsControls(opts: PsCliOptions): ParsedPsControls | { error: string
     parsedFilter = result;
   }
 
-  // PL-012: context usage is sampled per node, not on the rig summary.
+  // Context usage and agent activity are per-node signals. Remote --active is forwarded.
   // Preserve the rig-tier output contract, but make the unsupported scope
   // visible instead of silently implying that the filter was applied.
   const nodeOnlyFilterNotice = parsedFilter &&
-    (parsedFilter.key === "contextUsage.percent" || parsedFilter.key === "contextUsage.state") &&
+    (parsedFilter.key === "contextUsage.percent" || parsedFilter.key === "contextUsage.state" ||
+      (parsedFilter.key === "agentActivity.state" && !opts.active)) &&
     !opts.nodes
     ? `Notice: --filter ${parsedFilter.key} is node-level and was not applied at the rig tier; use --nodes to apply it.`
     : undefined;
 
   const limit = opts.limit !== undefined ? Number(opts.limit) : null;
-  if (limit !== null && (!Number.isInteger(limit) || limit < 0)) {
+  if (limit !== null && (opts.limit?.trim() === "" || !Number.isInteger(limit) || limit < 0)) {
     return { error: `--limit must be a non-negative integer; got '${opts.limit}'` };
   }
 
@@ -680,7 +706,14 @@ function selectFanOutFields(entries: Array<Record<string, unknown>>, fields: str
   });
 }
 
+/** The full table's notes: its selected diagnostic, with a served held limit's reset after it. */
+function fullNotesWithLimit(n: NodeEntry, notes: string): string {
+  return n.activityState?.usageLimit ? withUsageLimitReset(notes, n.activityState.usageLimit) : notes;
+}
+
 function hasCurrentUsageLimit(node: NodeEntry): boolean {
+  // The oracle's held limit (any runtime, Claude's included), else Codex's current at_limit hook as before.
+  if (node.activityState?.usageLimit) return true;
   const activity = node.agentActivity;
   return activity?.state === "unknown" && activity.reason === "usage_limit"
     && activity.rawEvent === "at_limit" && activity.evidenceSource === "runtime_hook"
@@ -729,20 +762,68 @@ function livenessLine(seat: string, node: NodeEntry): string {
  *  (the daemon's agentLiveness), a stored shell observation; delivery checks the target again and applies its runtime's own
  *  policy. Not known stopped: the agent can run behind a wrapper. */
 function agentNotVerified(node: NodeEntry): boolean {
-  return node.agentLiveness?.state === "not_verified";
+  return node.agentLiveness?.state === "not_verified" || node.agentLiveness?.state === "exited";
 }
 
-function agentLivenessLine(seat: string, node: NodeEntry): string {
-  const { command, observedAt } = node.agentLiveness!;
+function agentLivenessLine(seat: string, node: NodeEntry, remoteHost?: string): string {
+  const liveness = node.agentLiveness!;
+  const { command, observedAt } = liveness;
+  if (liveness.state === "exited") {
+    // An adopted seat (origin=claimed) refuses rig seat stop, so it gets rig unclaim, as rig seat status gives it.
+    return `Liveness (${seat}): recorded running, agent exited: the pane holds an idle ${command} with nothing running in it (identity `
+      + `check at ${observedAt}). ${liveness.adopted ? adoptedExitedText(seat, remoteHost)
+        : exitedRecoveryText({ seat, rig: node.rigName, logicalId: node.logicalId, host: remoteHost })}`;
+  }
   return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
     + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `
     + `wrapper; rig capture ${seat} shows the pane.`;
 }
 
-/** #4443: startup reads ready from the pane, while the conversation the seat was asked to resume isn't proven. */
+/** The registered host a nodes read comes from, when it isn't this machine's daemon: this machine's id for it, and how this
+ *  machine reaches it. Only through an SSH entry can `rig seat restart --host` run a restart there (run-on-host.ts). */
+export interface NodesHost { id: string; transport: "ssh" | "http" }
+
+/** A remote seat's restart step, made right for running on this machine, once, before every view (the table's lines,
+ *  --json, --full, --fields seatRig and --all-hosts). Read through an SSH entry, it gains `--host <id>`, so it reaches
+ *  that host's daemon rather than this machine's. Read through any other entry, which `rig seat restart --host` can't use,
+ *  it names the host to run it on. A step that isn't a restart command, and every seat read from this machine's daemon,
+ *  is kept as served. */
+export function withSeatRigHost(nodes: NodeEntry[], host?: NodesHost): NodeEntry[] {
+  if (!host) return nodes;
+  return nodes.map((n) => {
+    const rig = n.seatRig;
+    if (!isSeatRigState(rig) || (rig.state !== "stale" && rig.state !== "broken") || !rig.nextStep.startsWith("rig seat restart ")) return n;
+    const nextStep = host.transport === "ssh" ? `${rig.nextStep} --host ${shellQuote(host.id)}` : `On host ${host.id}, run: ${rig.nextStep}`;
+    return { ...n, seatRig: { ...rig, nextStep } };
+  });
+}
+
+/** The lines under the nodes table for running seats whose rig command isn't the daemon's: one per stale or broken seat
+ *  (its rig and the daemon's, with versions and paths, and the next step), and, only beside those (an upgrade is under
+ *  way), one counting the seats whose rig command the daemon couldn't tell from their launch records. The JSON keeps every
+ *  unknown seat's state. A seat the daemon serves no `seatRig` for gets no line. Each step is printed as given: a remote
+ *  seat's was made right for this machine before every view (withSeatRigHost). `hostId`: the registered host the nodes
+ *  were read from, when it isn't this machine's daemon; the unknown line then names it, as rig doctor reads its own
+ *  machine's seats. */
+export function seatRigLines(nodes: NodeEntry[], hostId?: string): string[] {
+  const lines: string[] = [];
+  let unknown = 0;
+  for (const n of nodes) {
+    if (!isSeatRigState(n.seatRig)) continue;
+    if (n.seatRig.state === "unknown") { unknown += 1; continue; }
+    const line = seatRigLine(n.canonicalSessionName ?? n.logicalId, n.seatRig);
+    if (line) lines.push(line);
+  }
+  if (unknown > 0 && lines.length > 0) {
+    lines.push(`Rig command: unknown for ${unknown} running seat${unknown === 1 ? "" : "s"} (rig ps reads only what a seat's launch recorded); rig doctor${hostId ? ` on host ${hostId}` : ""} reads ${unknown === 1 ? "it" : "them"} live.`);
+  }
+  return lines;
+}
+
+/** #4443: the seat runs, while the conversation it was asked to resume isn't proven. */
 function conversationUnverifiedPsLine(seat: string, unverified: { since: string; detail: string }): string {
-  return `Conversation (${seat}): unverified since ${unverified.since}: the runtime is ready, but the conversation it was `
-    + `asked to resume isn't proven. A later match in Codex's own records marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
+  return `Conversation (${seat}): unverified since ${unverified.since}: the seat is running, but the conversation it was `
+    + `asked to resume isn't proven. A later proof of that conversation marks it verified.${unverified.detail ? ` Startup said: ${unverified.detail}` : ""}`;
 }
 
 // OPR.0.4.0.34 — the compact orch field set (PRD FR-4). Carries the
@@ -879,6 +960,12 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       agentActivity: keepDiagnostics || hasCurrentUsageLimit(n)
         ? { state: n.agentActivity?.state ?? "unknown", reason: n.agentActivity?.reason }
         : { state: n.agentActivity?.state ?? "unknown" },
+      // #99: the held usage limit, when seen and its stated reset, as the activity word says it.
+      ...(n.activityState?.usageLimit ? { usageLimit: {
+        observedAt: n.activityState.usageLimit.observedAt,
+        resetsAt: n.activityState.usageLimit.resetsAt,
+        reset: usageLimitResetState(n.activityState.usageLimit),
+      } } : {}),
       // Work counts. Compact keeps the base pending-only key plus the active
       // total needed for honest rendering; exact state siblings remain on
       // --full and explicit --fields.
@@ -895,6 +982,8 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     };
     if (n.intentionallyStopped !== undefined) compact.intentionallyStopped = n.intentionallyStopped;
     if (n.standbyStopped) compact.standbyStopped = true;
+    if (n.onDemand) compact.onDemand = true;
+    for (const key of ["wakeState", "wakeReason", "wakeStartedAt", "lastWokeAt"] as const) if (n[key]) compact[key] = n[key];
     if (n.keepAlive !== undefined) compact.keepAlive = n.keepAlive;
     if (n.keepAliveIncident) {
       const { attempts, exhausted, lastAttemptAt } = n.keepAliveIncident;
@@ -914,6 +1003,9 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
     if (n.agentLiveness) compact.agentLiveness = n.agentLiveness;
     // #4443: the unproven conversation and its receipt, beside a ready startup.
     if (n.conversationUnverified) compact.conversationUnverified = n.conversationUnverified;
+    // A seat whose rig command is stale, broken or unknown, as served (a remote seat's restart step made right for this
+    // machine: withSeatRigHost); a current one stays on --full and --fields seatRig.
+    if (n.seatRig && n.seatRig.state !== "current") compact.seatRig = n.seatRig;
     // held/attention reason (short) when present.
     if (n.heldReason) compact.heldReason = n.heldReason;
     if (n.startedWithoutRequired?.length) compact.startedWithoutRequired = n.startedWithoutRequired;
@@ -969,7 +1061,7 @@ const IDENTITY_SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "tcsh", "c
 function identityContradiction(n: NodeEntry): "shell" | "otherRuntime" | "proofFailed" | null {
   const verdict = n.identityVerdict;
   const command = verdict?.evidence?.observedCommand?.trim().toLowerCase();
-  if (verdict?.verdict !== "mismatch" || verdict.reason !== "process_identity_mismatch" || !command) return null;
+  if (verdict?.verdict !== "mismatch" || (verdict.reason !== "process_identity_mismatch" && verdict.reason !== "agent_exited_to_shell") || !command) return null;
   if (IDENTITY_SHELLS.has(command)) return "shell";
   // The identity check's own order: the seat's runtime matches first, then the other runtime contradicts it.
   if (n.runtime === "claude-code" && !command.includes("claude") && command.includes("codex")) return "otherRuntime";
@@ -1031,6 +1123,13 @@ function abbrevRigLifecycle(state: PsEntry["lifecycleState"] | undefined): strin
   if (state === "attention_required") return "att";
   if (state === "not_answering") return "not answering";
   return "—";
+}
+
+/** A seat the daemon put to sleep (the idle reaper, or an on_demand seat after its work) reads asleep, not detached or
+ *  recoverable: new work wakes it into the same conversation. Anything else keeps its lifecycle code; unknown stays unknown. */
+function nodeLifecycleCell(n: NodeEntry): string {
+  if (n.standbyStopped && n.sessionStatus !== "running") return "asleep";
+  return abbrevNodeLifecycle(n.lifecycleState);
 }
 
 // Compact per-node lifecycle codes for the nodes table.
@@ -1129,12 +1228,15 @@ per-node with hostId-stamped projected rows.
 
 --active/--running narrow to agentActivity.state=running. NODE-TIER ONLY: requires --nodes
 (rig-summary rows carry no per-node activity). Cannot combine with --filter.
+A seat held at its usage limit reads unknown (usage_limit), never running, so --active leaves it
+out. The rig-level activeCount counts seats producing terminal output; activeAtUsageLimitCount says
+how many of those are held at their limit (the ACTIVE column shows "(N at limit)").
 
 --filter accepts: status, lifecycleState, name-prefix, name, agentActivity.state,
 contextUsage.percent, contextUsage.state (with --nodes). Other keys are rejected.
 
 --fields accepts (rig-level): rigId, name, rigName, nodeCount, runningCount,
-activeCount, hasWorkCount, attentionCount, status, lifecycleState, uptime,
+activeCount, usageLimitCount, activeAtUsageLimitCount, hasWorkCount, attentionCount, status, lifecycleState, uptime,
 latestSnapshot.
 --fields accepts (node-level, with --nodes): rigId, rigName, logicalId, podId,
 podNamespace, hostSelfId, canonicalSessionName, nodeKind, runtime, configuredAccount, communityHarness, launchWrapper, model, sessionStatus,
@@ -1276,7 +1378,10 @@ Exit codes:
         return;
       }
       if (opts.nodes) {
-        await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, undefined, scopedToSessionRig, status.backgroundWork);
+        // Run over SSH for `rig ps --nodes --host <id>` on another machine, it names that caller's id for this one, an SSH entry.
+        const viaHost = readOpenRigEnv(VIA_HOST_ENV);
+        await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, undefined, scopedToSessionRig, status.backgroundWork,
+          viaHost ? { id: viaHost, transport: "ssh" } : undefined);
         return;
       }
 
@@ -1428,7 +1533,8 @@ Exit codes:
         e.isArchived ? `${e.rigName ?? e.name} *` : (e.rigName ?? e.name),
         String(e.nodeCount),
         String(e.runningCount),
-        e.activeCount !== undefined ? String(e.activeCount) : "—",
+        // #99: terminal output from a seat held at its usage limit isn't work: the cell says how many of them are.
+        e.activeCount !== undefined ? `${e.activeCount}${e.activeAtUsageLimitCount ? ` (${e.activeAtUsageLimitCount} at limit)` : ""}` : "—",
         e.hasWorkCount !== undefined ? String(e.hasWorkCount) : "—",
         e.attentionCount !== undefined ? (e.attentionCount > 0 ? `▲${e.attentionCount}` : "0") : "—",
         e.status === "not_answering" ? "not answering" : e.status,
@@ -1446,8 +1552,9 @@ Exit codes:
       } else {
         for (let i = 0; i < widths.length; i++) widths[i] = widths[i]! - RIG_COLUMN_SEPARATOR.length;
       }
-      // STATUS and LIFECYCLE are never cut: "not answering" is wider than their usual values.
-      for (const i of [headers.indexOf("STATUS"), headers.indexOf("LIFECYCLE")]) {
+      // STATUS and LIFECYCLE are never cut: "not answering" is wider than their usual values. Nor is ACTIVE, whose
+      // "(N at limit)" says that some of that output is from seats held at their usage limit (#99).
+      for (const i of [headers.indexOf("STATUS"), headers.indexOf("LIFECYCLE"), headers.indexOf("ACTIVE")]) {
         for (const row of rows) widths[i] = Math.max(widths[i]!, stringWidth(row[i]!));
       }
       console.log(padRigRow(headers, widths));
@@ -1524,8 +1631,9 @@ async function handleNodes(
   requestOptions?: Parameters<DaemonClient["get"]>[1],
   scopedToSessionRig?: boolean,
   backgroundWork?: DaemonStatus["backgroundWork"],
-  /** The registered host these nodes come from, when it isn't this machine's daemon. */
-  remoteHost?: string,
+  /** The registered host these nodes come from, when it isn't this machine's daemon; run over SSH for `rig ps --nodes --host
+   *  <id>` on another machine, that caller's id for this one (VIA_HOST_ENV), an SSH entry. */
+  remoteHost?: NodesHost,
 ): Promise<void> {
   const rigRes = await client.get<PsEntry[]>(psApiPath(opts), requestOptions);
   if (classifyHttpFailedStep(rigRes.status) !== "none") {
@@ -1584,8 +1692,9 @@ async function handleNodes(
   // #5275: a kernel Claude seat whose sign-in failed while the kernel's sign-in is unconfirmed shows that failure and its fresh
   // launch, not a recorded startup error that says to continue it, in every view below (--json included).
   const { withKernelSignInRecovery } = await import("../seat-attention.js");
-  const signIn = await withKernelSignInRecovery(client, allNodes, requestOptions, remoteHost);
-  let narrowed = signIn.nodes;
+  const signIn = await withKernelSignInRecovery(client, allNodes, requestOptions, remoteHost?.id);
+  // A remote seat's restart step, made right for this machine before any view below, --json included.
+  let narrowed = withSeatRigHost(signIn.nodes, remoteHost);
   if (opts.rig) narrowed = narrowed.filter((n) => n.rigName === opts.rig);
   if (opts.session) narrowed = narrowed.filter((n) => n.canonicalSessionName === opts.session);
 
@@ -1697,16 +1806,19 @@ async function handleNodes(
       // reason is shown whole, as the activity reason always was: it's what a person reads to know what to answer.
       const reason = missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.needsAttention !== false || hasCurrentUsageLimit(n)
         ? (n.needsAttention === true && servesQuestion(n) ? questionReason(n) ?? "reason unavailable"
+          // A kept resume that couldn't be proven reads as what it is, not as its raw launch error.
+          : n.conversationUnverified ? "conversation unverified"
           : n.latestError ? truncate(n.latestError, 40) : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 40)
           : n.agentActivity?.reason ?? "—")
         : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—");
       console.log(padCompactNodeRow(
         n.rigName,
         n.canonicalSessionName ?? "—",
-        abbrevNodeLifecycle(n.lifecycleState),
+        nodeLifecycleCell(n),
         formatActivity(n),
         formatHasWork(n.hasAssignedWork, n.assignedWorkCount ?? n.pendingWorkCount),
-        reason,
+        // #99: a held limit's reset beside whatever reason the row gives (a provider failure, a question), or alone.
+        n.activityState?.usageLimit ? withUsageLimitReset(reason, n.activityState.usageLimit) : reason,
         n.needsAttention === undefined ? "?" : n.needsAttention ? "yes" : "no",
       ));
     }
@@ -1728,16 +1840,19 @@ async function handleNodes(
         terminalNotAnswering(n) ? NOT_ANSWERING_CELL : n.sessionStatus ?? "—",
         n.startupStatus ?? "—",
         n.oriented ?? "—",
-        abbrevNodeLifecycle(n.lifecycleState),
+        nodeLifecycleCell(n),
         formatTerminalActive(n.terminalActive),
         formatHasWork(n.hasAssignedWork, n.assignedWorkCount ?? n.pendingWorkCount),
         formatActivity(n),
         formatContextUsage(n.contextUsage),
         n.restoreOutcome,
-        missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
+        // #99: the diagnostic the column selects, with a held limit's reset after it (as the compact table does), or alone.
+        fullNotesWithLimit(n, missingSessionGuidance(n) ?? (terminalNotAnswering(n) ? "not answering" : n.conversationUnverified ? "conversation unverified"
+          : n.latestError ? truncate(n.latestError, 30) : n.heldReason ? `held: ${truncate(n.heldReason, 25)}`
           : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 30)
           : n.inputHolds ? truncate(n.inputHolds, 30)
-          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—"),
+          : n.activityState?.usageLimit && (n.agentActivity?.reason === "provider_auth_error" || n.agentActivity?.reason === "provider_billing_error") ? n.agentActivity.reason
+          : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? "agent not verified" : n.conversationUnverified ? "conversation unverified" : "—")),
         n.runtime === "claude-code" ? n.configuredAccount ?? "unknown" : "—",
       ));
     }
@@ -1775,7 +1890,8 @@ async function handleNodes(
       }
     }
     if (n.contextUsage?.source === "runner_reported") {
-      console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (runner-reported); sample ${n.contextUsage.sampledAt ?? "unknown"}`);
+      const label = n.contextUsage.reporter === "harness" ? "harness-reported" : "runner-reported";
+      console.log(`Context (${n.canonicalSessionName ?? n.logicalId}): ${formatContextUsage(n.contextUsage)} (${label}); sample ${n.contextUsage.sampledAt ?? "unknown"}`);
     }
   }
   // Keep an actionable startup continuation outside the table's clipped cells.
@@ -1792,7 +1908,7 @@ async function handleNodes(
   for (const n of humanList as NodeEntry[]) {
     if (terminalNotAnswering(n)) console.log(notAnsweringLine(n.canonicalSessionName ?? n.logicalId, n));
     if (livenessUnconfirmed(n)) console.log(livenessLine(n.canonicalSessionName ?? n.logicalId, n));
-    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n));
+    if (agentNotVerified(n)) console.log(agentLivenessLine(n.canonicalSessionName ?? n.logicalId, n, remoteHost?.id));
     if (n.conversationUnverified) console.log(conversationUnverifiedPsLine(n.canonicalSessionName ?? n.logicalId, n.conversationUnverified));
     if (!n.intentionallyStopped && n.identityVerdict?.verdict === "pane_missing"
       && ["session_missing", "pane_pid_gone", "pane_exited"].includes(n.identityVerdict.reason ?? "")) {
@@ -1805,6 +1921,7 @@ async function handleNodes(
       }
     }
   }
+  for (const line of seatRigLines(humanList as NodeEntry[], remoteHost?.id)) console.log(line);
   if (humanTruncated) {
     const remaining = filtered.length - HUMAN_NODE_BUDGET;
     console.log(`... and ${remaining} more node${remaining === 1 ? "" : "s"} (truncated at ${HUMAN_NODE_BUDGET}).`);
@@ -1949,7 +2066,9 @@ async function runCrossHostPs(
   if (opts.includeArchived) argv.push("--include-archived");
   if (opts.json) argv.push("--json");
 
-  const result = await runner(host, argv);
+  // The remote rig ps prints the listing there: it's told this caller's id for that host, an SSH entry, so a restart step it
+  // gives (its lines and its JSON) ends in --host <id>, which runs it there from here.
+  const result = await runner(host, argv, { viaHost: host.id });
   // A remote `rig ps --nodes` that exits 3 read only some rigs and printed them (with --json, skippedRigs names the
   // rest): forward that partial result and keep exit 3, as a local partial read does. Keyed on the exit code, since its
   // stderr warnings can look like an unreachable daemon. Every other failure keeps the cross-host error.
@@ -2011,7 +2130,7 @@ async function runHttpPs(
       return;
     }
     if (opts.nodes) {
-      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect }, undefined, undefined, host.id);
+      await handleNodes(client, opts, parsedFilter, limit, fields, useEnvelope, { headers, redirect }, undefined, undefined, { id: host.id, transport: host.transport });
       return;
     }
 
@@ -2182,8 +2301,9 @@ async function runFanOutPs(
         // --full (the invariant's last rung; validated as -A-only upstream).
         const rigs = Array.isArray(res.data) ? (res.data as PsEntry[]) : [];
         const nodes: NodeEntry[] = [];
+        const nodesQuery = opts.json && shaping.fields && !shaping.fields.includes("modelObservation") ? "?model=false" : "";
         for (const rig of rigs) {
-          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes`, { headers, redirect });
+          const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, { headers, redirect });
           if (classifyHttpFailedStep(nodesRes.status) !== "none") {
             return { host: id, ok: false, failedStep: classifyHttpFailedStep(nodesRes.status), error: `HTTP ${nodesRes.status} fetching nodes for rig ${rig.rigName ?? rig.name}` };
           }
@@ -2195,9 +2315,10 @@ async function runFanOutPs(
           })));
         }
         // #5275: a host's kernel seat whose sign-in failed reads as rig ps shows it on that host, from that host's kernel status, and
-        // its recovery says to run it on that host.
+        // its recovery says to run it on that host. So does a stale or broken seat's restart step.
         const { withKernelSignInRecovery } = await import("../seat-attention.js");
-        return { host: id, ok: true, failedStep: "none", data: (await withKernelSignInRecovery(client, nodes, { headers, redirect }, id)).nodes };
+        const signedIn = (await withKernelSignInRecovery(client, nodes, { headers, redirect }, id)).nodes;
+        return { host: id, ok: true, failedStep: "none", data: withSeatRigHost(signedIn, { id, transport: httpHost.transport }) };
       } catch (err) {
         return { host: id, ok: false, failedStep: classifyHttpError(err), error: (err as Error).message };
       }

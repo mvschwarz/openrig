@@ -44,7 +44,7 @@ in the case named:
 | `selfHostId`, `selfHostIdSource` | After the boot reconcile has set this host's id. |
 | `eventLoop` | When the event-loop monitor runs: `lagMeanMs`, `lagP99Ms`, `utilization` (0 to 1), `lastTickAgeMs`, `healthy` and `recent`. `lagMeanMs`, `lagP99Ms` (event-loop delay, in ms) and `utilization` accumulate over the monitor's run, from when the daemon started it; `recent` is the last few minutes (below). `utilization` is event-loop utilization, the share of time the loop was busy, not CPU use. If the monitor is stopped and started again, the utilization baseline resets at the start but the delay histogram isn't reset. `lastTickAgeMs` is the time since the monitor's last tick (it ticks every 250 ms) at the moment of the read, so it grows while the loop is blocked. `healthy` means `lagMeanMs` is under 250 and `lastTickAgeMs` is under 1,000; it doesn't read `recent`. So `healthy` combines the delay average over the monitor's run with the age of its latest tick, and doesn't summarize the recent window. A completed stall can coexist with `healthy: true`, while a high average can keep it `false` after ticks resume. To see recent completed gaps, read `recent.maxGapMs`, with `observedMs` and `warmingUp` for how much of the window was seen. `recent` describes the last 600 seconds from the monitor's own 250 ms ticks, and reading it resets nothing and doesn't change what another poller sees. `windowMs` is 600000; `ageMs` is how long the monitor has run, up to `windowMs`; `warmingUp` is `true` until it has run that long; `observedMs` is how much of the window was seen, from the tick intervals that lie wholly inside it, so it is below `windowMs` after a start or restart. `maxGapMs` is the longest finished interval between ticks that ended inside the window, at its full length (it can exceed `windowMs`), and `recent.utilization` is the busy share over the observed part. Both are `null`, not 0, when there is nothing to report. A block that hasn't ended yet is in neither (`lastTickAgeMs` shows it); it becomes a gap when the loop ticks again. While the loop is blocked `/healthz` can't answer, so `recent` helps only the next poll that gets through. |
 | `routeTimings` | With `eventLoop`, for the routes the recorder names only: `GET /api/ps`, `GET /api/rigs`, `GET /api/rigs/summary`, `GET /api/rigs/:id/graph` and `GET /api/rigs/:id/nodes`. For each, `lastMs` is the duration of the last observed request, and `maxMs` and `count` accumulate since the daemon started. A route with no request yet has no entry. |
-| `slowOperations` | When the slow-operation recorder runs. |
+| `slowOperations` | When the slow-operation recorder runs: `healthy` (with `reason` and `site` once degraded), and `maxBytes` and `backups`, the log size and rotated-file count this recorder applied when the daemon started (see [the log's size](inventory-request-diagnostics.md#how-much-the-log-keeps)). |
 | `bind` | The bind plan: `mode` (`explicit` or `default`), `hosts` (the addresses bound), `tailscaleDetected`, and `ignoredRoutingHost` when a routing value was ignored. |
 | `listeners` | The daemon's HTTP sockets as bound, each with `address` and `port`. The guest activity listener isn't included. |
 | `stuckSweep`, `wakeLadder` | The heartbeats of the stuck sweep and the wake ladder, when they run. In `stuckSweep`, `findingsRouted` counts the findings created since the daemon started (an open finding a later pass finds again is not counted again), `findingsOpen` is how many finding rows were still open after the last pass, and `lastOutcome` is `findings` when the last pass created, found again or closed one, with no failed create, no finding left without a route and no task left for a later pass (otherwise it's `failed` or `partial`, as below). A complete pass with none of those actions is `clean`. Since 0.7.31 a pass with no failed create is `partial` when it left findings without a route (`findingsUndelivered`) or left tasks for later passes under `queue.stuck_sweep_max_rows_per_pass` (default 200; 0 means no cap), and `candidatesDeferred` counts the tasks left for later passes. The cap bounds the tasks a pass routes findings for: the pass still reads every task and records the overdue ones, except a task whose seat's delivery is held by an active [delivery drain](#per-rig-delivery-drain), which it skips. |
@@ -535,11 +535,14 @@ resolved first, so when the registry can't be read, any address it could resolve
 `member@rig`, since a person's id can be spelled that way) comes back unknown, even if a seat or hosted member has that name. That
 answer, and an address none of them has, comes back with `route: null`, every capability `unknown`, and the reason.
 
-Each typed send also records what happened to it, in the daemon's `transport.delivery_evidence` event, as
+A typed send's result is kept in the daemon's `transport.delivery_evidence` event, as
 `outcome: { fact, reporter, route }`. `fact` is `accepted` (typed and submitted, with `renderVerified: true` when
 the screen showed it), `held`, `not-delivered`, `failed-effect-unknown` or `unknown`. A prompt answer typed without Enter on a send that
 succeeded is `unknown`: whether the prompt took it isn't known; if the send failed after typing, it's
-`failed-effect-unknown`. `reporter` says who established it.
+`failed-effect-unknown`. `reporter` says who established it. For a message whose last undelivered result is still
+remembered, an unchanged retry reuses that delivery-evidence record. Changed results and sends that reach the input are
+recorded as before. The daemon remembers at most 5,000 messages; a restart or removal from this memory makes the next
+retry write a new record.
 None of them means the member read the work: picking it up is a claim on the row.
 
 What reads these declarations:
@@ -610,6 +613,33 @@ Detail reads remain separate; clients need not fetch every body just to label co
   earlier session's record identity and size, under the terminal bearer token. Add `&sinceBytes=<n>` (`0` from the
   start) for up to 8 MiB of its bytes from that offset; while the answer says `truncated`, ask again 8 MiB further on.
   Each page is decoded on its own, so a character split by a page boundary reads as a replacement character.
+- **A bounded page of a record:** add `&untilBytes=<m>` beside `sinceBytes` on `generation-record`,
+  `generation-record-expected` or `generation-record-session` to read only the bytes from `sinceBytes` up to (not
+  including) `untilBytes`, or to the record's end if it's shorter, still at most 8 MiB. Use it to read one page back
+  from a known offset without carrying the rest of the record. The answer then has `untilBytes`: the offset just past
+  the bytes served, so `truncated: true` means the 8 MiB cap stopped short of your bound and the next page starts there.
+  An `untilBytes` that isn't a whole number greater than `sinceBytes`, or comes without `sinceBytes`, returns 400
+  `invalid_until_bytes`. A daemon from before this option ignores the parameter and answers to the end of the record,
+  without `untilBytes`, so check for the field instead of probing the version.
+- **Leaving bulky lines out of a record read:** add `&omit=<type>[,<type>...]` beside `sinceBytes` (up to 8 types,
+  each a record line's top-level `type`, such as `file-history-snapshot` or `attachment` in a Claude Code record) to have
+  each whole line of those types served as one short marker line:
+  `{"type":"openrig.omitted","omittedType":"<type>","bytes":<n>}`, where `<n>` is the left-out line's length in bytes
+  without its newline, which is kept. Count a marker line as `<n>` bytes (or pad it back to `<n>`) and every record
+  offset stays exact. The window, the 8 MiB cap and `untilBytes` still count record bytes; only what crosses the wire
+  shrinks. The first segment of a read that starts mid-record and a last line with no newline yet are served as they are.
+  The answer then has `omit`, the types left out. A malformed value, or one without `sinceBytes`, returns 400
+  `invalid_omit`. A daemon from before this option ignores the parameter and serves every line, without `omit`.
+- **Finding a literal in a record:** add `&find=<text>` beside `sinceBytes` (and optionally `untilBytes`) on the same three
+  routes to scan the record's raw bytes from its end (or `untilBytes`) back toward `sinceBytes` for lines holding the literal,
+  ASCII letters matched either case, newest first. Each scan is bounded: at most 60 lines, about 2 s, and 4 MiB of lines in one
+  answer. The answer echoes `find` (so a caller can tell a daemon that scans from one that served a suffix) and carries `hits`,
+  `scannedFrom` and `done`, plus `scannedAt`, the time of the line where the scan stopped, when one is dated. Each hit is
+  `{ offset, bytes, line }`; a line longer than 256 KiB comes back as `{ offset, bytes, head, long: true }`, with its first
+  4 KiB. While `done` is false, ask again with `untilBytes=<scannedFrom>` to scan on. `find` must be 1-256 characters with no
+  line break, needs `sinceBytes`, and can't be combined with `omit` (400 `invalid_find`). At most two scans run at once; a
+  third that finds no slot within about 10 s returns 503 `find_busy`. A daemon from before this option ignores `find` and
+  serves bytes instead, without echoing it.
 - **A seat's new work:** since 0.7.31, `GET /api/queue/wait?seat=<session>&since=<cursor>&waitSeconds=<0-50>` returns
   the seat's new pending work without claiming it, as `rig queue wait` does. A `waitSeconds` that isn't a whole number from 0 to 50
   returns `invalid_wait_seconds`, and a `since` that isn't empty or a whole number returns `invalid_since` (an empty one counts as none).
@@ -660,6 +690,19 @@ Detail reads remain separate; clients need not fetch every body just to label co
   An unknown state returns 400 `state_invalid` and a bad `limit` 400 `limit_invalid`, each with the reason in
   `message`, and an `after` that names no job returns 404 `job_not_found`. `rig watchdog list` asks for active jobs this
   way, and `--state` and `--target` pass through.
+- **Pausing a watchdog job:** `POST /api/watchdog/:job_id/pause` takes `{ until?, timezone?, forSeconds?, reason? }`:
+  `until` is an ISO time with an offset, or `HH:MM` resolved in `timezone` (default UTC); `forSeconds` is a duration from
+  now; give at most one, and none pauses with no end. Any other key, or a non-empty body that isn't valid JSON, is 400 `field_unknown` (an empty body is `{}`), a bad time 400
+  `until_invalid`, a past one 400 `until_passed`; a stopped or terminal job is 409 `job_stopped` / `job_terminal`. The
+  job stays `active` with `pausedAt`, `pausedUntil` and `pauseReason` set, and the answer is `{ job, alreadyPaused,
+  pausedUntil, nextDueAt, role, effect }`. `POST /api/watchdog/:job_id/resume` (body `{}`) answers `{ job, resumed, nextDueAt,
+  dueNow, effect }`; the schedule restarts from the resume, so the job next fires one interval later and the runs it
+  missed are not replayed, except that a wake already marked on it wakes its owner once at the next pass. `POST /api/watchdog/pause` and `/resume` take `{ rig }` or `{ session }` (exactly one, else
+  400 `selector_invalid`) instead of a job id: pause answers `{ selector, matched, pausedUntil, paused, skipped }`
+  (each skipped job names why it was left running), resume answers `{ selector, matched, resumed, stillPaused }` (paused jobs the selector wouldn't have paused, left paused). A paused job's
+  `GET /api/watchdog/:job_id/status` carries `pause`. `watchdog.job_paused` and `watchdog.job_resumed` (`trigger`
+  `operator` or `until`) arrive on `/api/watchdog/sse`. A per-rig delivery drain differs: it holds every job for the
+  rig and they fire when it ends, while a pause skips the missed runs.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
 - **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take

@@ -440,7 +440,9 @@ describe("real queue transaction and retained delivery",()=>{
     expect(f.outbox.heldForNode("a").total).toBe(101);expect(f.outbox.getById(`wake-intent-${created.qitemId}`)!.body).toContain(created.qitemId);
     expect(f.writes).toEqual([]);f.db.close();
   });
-  it("pending coalesced members retain individual frozen bodies and refuse a changed occupant",async()=>{
+  // A wake never sent follows its seat to the current occupant (same node and session): it's typed there once, not refused.
+  // One already attempted for the earlier occupant isn't replayed: it stays bound to that occupant and is refused.
+  it("pending coalesced members retain individual frozen bodies; a never-sent wake follows a changed occupant, an attempted one doesn't",async()=>{
     const f=queueFixture();const ids:string[]=[];
     for(let i=0;i<2;i++) {
       const item=await f.repo.create({sourceSession:"sender@test",destinationSession:"worker@test",body:`work${i}`,nudge:false});
@@ -453,10 +455,18 @@ describe("real queue transaction and retained delivery",()=>{
     expect(f.outbox.heldForNode("a").total).toBe(2);expect(f.writes).toEqual([]);
     const item=await f.repo.create({sourceSession:"sender@test",destinationSession:"sibling@test",body:"old generation",nudge:false});
     f.repo.stageWakeIntent(item.qitemId,"sender@test","sibling@test",null,true);
+    const tried=await f.repo.create({sourceSession:"sender@test",destinationSession:"sibling@test",body:"tried before",nudge:false});
+    f.repo.stageWakeIntent(tried.qitemId,"sender@test","sibling@test",null,true);
+    f.db.prepare("UPDATE outbox_entries SET delivery_state='failed' WHERE outbox_id=?").run(`wake-intent-${tried.qitemId}`);
     f.db.prepare("INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('gb2','b',2,'new','fresh')").run();
     await f.repo.drainPendingWakeIntents();
-    expect(f.outbox.getById(`wake-intent-${item.qitemId}`)!.deliveryState).toBe("failed");
-    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).toContain("identity changed");expect(f.writes).toEqual([]);f.db.close();
+    // Typed into the new occupant's pane once; this fixture's pane can't confirm it landed, so it reads sent, unconfirmed.
+    expect(f.outbox.getById(`wake-intent-${item.qitemId}`)!).toMatchObject({deliveryState:"indeterminate",guardBinding:{nodeId:"b",session:"sibling@test",pane:"%2",occupant:"new"}});
+    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).not.toMatch(/identity changed/);
+    expect(f.writes.filter(w=>w.startsWith("tmux paste-buffer -t '%2'")).length).toBe(1);
+    expect(f.outbox.getById(`wake-intent-${tried.qitemId}`)!).toMatchObject({deliveryState:"failed",guardBinding:{occupant:"g2"}});
+    expect(f.repo.getById(tried.qitemId)!.lastNudgeResult).toContain("identity changed");
+    expect(f.writes.filter(w=>w.startsWith("tmux send-keys")).length).toBe(1);f.db.close();
   });
 });
 
