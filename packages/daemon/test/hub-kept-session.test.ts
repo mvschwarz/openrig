@@ -261,3 +261,21 @@ it("carried messages: both of the hub's shapes, none from an error, and a malfor
   expect(carriedMessagesOf({ structuredContent: { messages: "none" } })).toEqual([]);
   expect(carriedMessagesOf({})).toEqual([]);
 });
+
+it("the hub's real show answer: the person's note and every note-only transition beside the item are read", async () => {
+  const connect = keptHubConnect();
+  const tr = (transitionId: string, state: string, note: string | null, actorConnection: string | null = "conpersondana") =>
+    ({ transitionId, qitemId: "hub-1", ts: `2026-06-01T10:00:0${transitionId.slice(-1)}.000Z`, state, transitionNote: note, actorSession: "person-dana@n-net", actorConnection });
+  const answer = { viewer: { seat: "dev-impl@lab" }, item: { qitemId: "hub-1", sourceSession: "dev-impl@lab", destinationSession: "person-dana@n-net", state: "pending" },
+    personNote: { by: "Dana", at: "2026-06-01T10:00:03.000Z", text: "Second." },
+    transitions: [tr("t1", "pending", "Created.", "conseat"), tr("t2", "pending", "First."), tr("t3", "pending", "Second."), tr("t4", "in-progress", "Picked up.", "conseat")] };
+  fixture.result = { content: [{ type: "text", text: JSON.stringify(answer) }] };
+  const hub = await connect("https://hub.example/n/a/mcp", "tok");
+  const shown = await hub.show("hub-1");
+  expect(shown.personNote).toEqual({ by: "Dana", at: "2026-06-01T10:00:03.000Z", text: "Second." });
+  // The first transition is the create, and the last changes state: neither is a note.
+  expect(shown.notes).toEqual([
+    { id: "t2", at: "2026-06-01T10:00:02.000Z", by: "person-dana@n-net", byConnection: "conpersondana", text: "First." },
+    { id: "t3", at: "2026-06-01T10:00:03.000Z", by: "person-dana@n-net", byConnection: "conpersondana", text: "Second." }]);
+  await connect.closeAll();
+});

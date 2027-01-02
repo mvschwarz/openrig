@@ -55,7 +55,12 @@ export interface HubItem {
   /** rig_queue_show's and rig_queue_list's, on an open request this participant asked: the latest note a person wrote on it, by the
    *  team's name for them. The hub also hands it to the asker once as a direct message; this is its durable copy. */
   personNote?: HubPersonNote | null;
+  /** rig_queue_show's: every note written on the item without a change of state (a person's note is one), oldest first, each by its
+   *  transition's id. The hub hands a person's note to the asker once as a message; these are its durable copies, all of them. */
+  notes?: HubNote[];
 }
+
+export interface HubNote { id: string; at: string; by: string; byConnection: string | null; text: string }
 
 export interface HubPersonNote { by: string; at: string; text: string }
 /** A direct message the hub handed over with a tool result (marked shown there as it did): its id, the sender by the team's name,
@@ -478,11 +483,26 @@ const personNoteOf = (value: unknown): HubPersonNote | null => {
   return n && typeof n.text === "string" && n.text.trim() && typeof n.by === "string"
     ? { by: n.by, at: typeof n.at === "string" ? n.at : "", text: n.text } : null;
 };
+/** The notes in a show's transitions: a transition with a note whose state is the one before it (a note-only transition, as the hub
+ *  writes a person's note). One without an id is left out: a note is delivered by its id, never guessed at. */
+const notesOf = (value: unknown): HubNote[] => {
+  if (!Array.isArray(value)) return [];
+  const out: HubNote[] = [];
+  let prior: string | null = null;
+  for (const t of value as Array<Record<string, unknown>>) {
+    const state = typeof t?.state === "string" ? t.state : null;
+    const text = typeof t?.transitionNote === "string" ? t.transitionNote.trim() : "";
+    if (prior !== null && state === prior && text && typeof t.transitionId === "string" && t.transitionId)
+      out.push({ id: t.transitionId, at: typeof t.ts === "string" ? t.ts : "", by: typeof t.actorSession === "string" ? t.actorSession : "",
+        byConnection: typeof t.actorConnection === "string" && t.actorConnection ? t.actorConnection : null, text });
+    if (state) prior = state;
+  }
+  return out;
+};
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
   return {
-    ...(row.personNote !== undefined ? { personNote: personNoteOf(row.personNote) } : {}),
     qitemId: row.qitemId,
     sourceSession: String(row.sourceSession ?? ""),
     destinationSession: String(row.destinationSession ?? ""),
@@ -585,7 +605,10 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
     show: async (qitemId) => {
       const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
       const files = hubAttachments(shown?.attachments), holder = holderPickupOf(shown?.holderPickup);
+      // The person's note and the transitions sit beside the item in the hub's answer, not inside it.
+      const note = personNoteOf(shown?.personNote ?? (shown?.item as Record<string, unknown> | undefined)?.personNote), notes = notesOf(shown?.transitions);
       return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}),
+        ...(note ? { personNote: note } : {}), ...(notes.length ? { notes } : {}),
         ...(holder ? { holderPickup: holder } : {}),
         ...(typeof shown?.answeredByPersonId === "string" && shown.answeredByPersonId ? { answeredByPersonId: shown.answeredByPersonId } : {}),
         ...(typeof shown?.answeredBy === "string" && shown.answeredBy.trim() ? { answeredBy: shown.answeredBy.trim() } : {}) };
