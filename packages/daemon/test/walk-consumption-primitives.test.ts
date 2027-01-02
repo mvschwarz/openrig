@@ -307,7 +307,7 @@ describe("SessionTransport submitOnly — the guarded bare-Enter retry", () => {
     const sendKeys = vi.fn(async () => ({ ok: true as const }));
     const transport = makeTransport(mockTmux({
       sendKeys,
-      capturePaneContent: async () => `❯ [Pasted text #5 +1 lines]${pieceTail()}\n\n────────────────────────────────────────\n  ⏵⏵ accept edits on`,
+      capturePaneContent: async () => `❯ [Pasted text #5 +1 line]${pieceTail()}\n\n────────────────────────────────────────\n  ⏵⏵ accept edits on`,
     }));
     const res = await transport.send("dev-impl@my-rig", "", {
       submitOnly: true, expectedStagedText: PIECE_2(), expectedStagedLineCount: PIECE_2().split("\n").length,
@@ -344,6 +344,19 @@ describe("SessionTransport submitOnly — the guarded bare-Enter retry", () => {
     return { transport, sendKeys };
   }
   const submitOpts = () => ({ submitOnly: true as const, expectedStagedText: PIECE_2(), expectedStagedLineCount: PIECE_2().split("\n").length });
+
+  it("accepts the singular +1 line label when the visible tail starts after the first line break (#2429)", async () => {
+    const tail = "this tail stays visible in the input box beside the collapsed paste label";
+    const sendKeys = vi.fn(async () => ({ ok: true as const }));
+    const transport = makeTransport(mockTmux({
+      sendKeys,
+      capturePaneContent: async () => `❯ [Pasted text #5 +1 line]${tail}\n\n────────────────────────────────────────\n  ⏵⏵ accept edits on`,
+    }));
+    const text = `${"x".repeat(900)}\n${tail}`;
+    const res = await transport.send("dev-impl@my-rig", "", { submitOnly: true, expectedStagedText: text, expectedStagedLineCount: 2 });
+    expect(res.ok, JSON.stringify(res)).toBe(true);
+    expect(sendKeys).toHaveBeenCalledTimes(1);
+  });
 
   it("R6 — the exact boundary (+139) accepts once", async () => {
     const { transport, sendKeys } = submitTail(139);

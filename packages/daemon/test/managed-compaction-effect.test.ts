@@ -63,7 +63,7 @@ it.each([false, true])("managed compaction reaches the precompact effect (compac
     };
     if (planted) {
       expect(() => assertEffect()).toThrow("precompact effect missing");
-      expect(mirrored).toEqual(["[Pasted text #1 +1 lines]"]);
+      expect(mirrored).toEqual(["[Pasted text #1 +1 line]"]);
       expect(existsSync(marker)).toBe(false);
     } else {
       expect(submitted[0]!.length).toBeLessThanOrEqual(600);

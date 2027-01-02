@@ -1818,7 +1818,7 @@ export function hasExpectedStagedText(pane: string | null, expected: string, run
       //   SANITY    — the segment-count sum must not exceed the piece's own line count
       //               (small slack), and with NO residual anchor must reach at least 60% of
       //               it — a bare unrelated placeholder cannot masquerade as this piece.
-      const placeholderRe = /\[Pasted text #\d+ \+(\d+) lines\]/g;
+      const placeholderRe = /\[Pasted text #\d+ \+(\d+) lines?\]/g;
       const regionFlat = region.replace(/\s+/g, " ");
       const counts = [...regionFlat.matchAll(placeholderRe)].map((m) => Number(m[1]));
       if (counts.length === 0) {

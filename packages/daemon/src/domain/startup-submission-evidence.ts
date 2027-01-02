@@ -140,8 +140,8 @@ export function inspectStartupStagedText(pane: string | null, expected: string, 
 
 // Claude 2.1.289 shows a long bracketed paste as this label until it is submitted; +M is the number of
 // newlines in the pasted text (8 of 8 pastes in retained native runs). Matched on the normalized body. A paste with no
-// newline (a single line over 800 characters in 2.1.326) shows no count: `[Pasted text #N]` (#2429).
-export const COLLAPSED_PASTE = /^\[Pastedtext#\d+(?:\+(\d+)lines)?\]$/;
+// newline (a single line over 800 characters in 2.1.326) shows no count: `[Pasted text #N]`; one newline shows `+1 line`, singular (#2429).
+export const COLLAPSED_PASTE = /^\[Pastedtext#\d+(?:\+(\d+)lines?)?\]$/;
 
 export const STARTUP_UNCONFIRMED_REASON = {
   staged: "the prompt still looked staged in the input box",

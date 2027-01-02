@@ -197,8 +197,8 @@ export interface ComposerInput {
 }
 
 // Claude Code adds the line count only when the paste has line breaks: a single line over its collapse threshold
-// (800 characters in 2.1.326) shows as `[Pasted text #N]` (#2429).
-export const COMPOSER_COLLAPSED_PASTE_PATTERN = /^\[Pasted text #\d+(?: \+(\d+) lines)?\]$/;
+// (800 characters in 2.1.326) shows as `[Pasted text #N]`, and one line break as `+1 line`, singular (#2429).
+export const COMPOSER_COLLAPSED_PASTE_PATTERN = /^\[Pasted text #\d+(?: \+(\d+) lines?)?\]$/;
 
 /** Preserve characters and spaces within rows. Only a real line break, a full
  * terminal row, or a word that cannot fit may explain a rendered row boundary.

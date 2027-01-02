@@ -455,7 +455,7 @@ describe("current draft-aware delivery through the real transport", () => {
     vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
       const body = f.bodies[f.guard.target(name).nodeId];
       if (body === text) {
-        return frame(readsAfterPaste++ === 0 ? "" : breaks > 0 ? `[Pasted text #1 +${breaks} lines]` : "[Pasted text #1]");
+        return frame(readsAfterPaste++ === 0 ? "" : breaks > 0 ? `[Pasted text #1 +${breaks} line${breaks === 1 ? "" : "s"}]` : "[Pasted text #1]");
       }
       return body == null ? null : frame(body);
     });
@@ -2690,6 +2690,17 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
     expect(f.bodies.a).toBe("");
   });
 
+  // A scheduler reminder is its header line plus the message, so a one-paragraph reminder has exactly one line break.
+  it("submits its own one-paragraph reminder collapsed to [Pasted text #1 +1 line]", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    const text = `[OpenRig watchdog scheduler · policy: periodic-reminder · job: j]\n${"x".repeat(900)}`;
+    collapsedUnder(f, text, "[Pasted text #1 +1 line]");
+    const result = await f.send("collapsed-one-break", text, { verify: false });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, sent: true });
+    expect(f.submissions).toEqual([text]);
+    expect(f.bodies.a).toBe("");
+  });
+
   // The label carries only its paste ID, so one drawn after notePasted's read could be a person's replacement single
   // line: it is held, as on main, while a counted label drawn late is still recognized (the delayed-label test above).
   it("holds a count-less label first drawn after notePasted's read, with no Enter", async () => {
@@ -2730,7 +2741,8 @@ describe("#2429: the guard's own paste after Claude Code collapses it", () => {
   });
 
   it.each([["a single-line label for a multi-line paste", "one\ntwo\nthree", "[Pasted text #1]"],
-    ["a counted label for a single-line paste", `reminder: ${"x".repeat(1190)}`, "[Pasted text #1 +2 lines]"]])(
+    ["a counted label for a single-line paste", `reminder: ${"x".repeat(1190)}`, "[Pasted text #1 +2 lines]"],
+    ["a singular label for a paste with two line breaks", "one\ntwo\nthree", "[Pasted text #1 +1 line]"]])(
     "does not submit %s", async (_case, text, label) => {
       const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
       collapsedUnder(f, text, label);

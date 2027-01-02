@@ -458,6 +458,22 @@ describe("rig walk — per-piece consumption verification (RED-first, mechanics-
     expect(enterRetries).toHaveLength(2); // exactly one Enter per staged piece
   });
 
+  it("reads Claude Code's singular [Pasted text #N +1 line] label as staged and asks for one guarded Enter (#2429)", async () => {
+    const w: ScriptedWorld = { record: { generationId: "g1", content: "" }, pane: "", sends: [], gets: [] };
+    w.sendBehavior = (b) => {
+      if (b["text"] !== undefined) {
+        w.pane = "❯ [Pasted text #1 +1 line]";
+        return { status: 200, data: { ok: true } };
+      }
+      w.record.content += userRec(String(b["expectedStagedText"])) + "\n" + closureRec + "\n";
+      w.pane = "❯ \n";
+      return { status: 200, data: { ok: true, submitOnly: true } };
+    };
+    const { exitCode } = await captureLogs(() => makeCmd(consumptionDeps(w)).parseAsync(walkArgs));
+    expect(exitCode).toBeUndefined();
+    expect(w.sends.filter((s) => s.path === "/api/transport/send" && s.body["submitOnly"] === true)).toHaveLength(2); // one per piece
+  });
+
   it.each([
     [{ reason: "submit_failed", inputPhase: "attempted", error: "reply lost" }, "unconfirmed"],
     [{ reason: "submit_failed", error: "old daemon" }, "unconfirmed"],
