@@ -241,17 +241,22 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       // A request's file is read only inside the daemon's shared roots (files.allowlist), as an answer's is.
       filesAllowlist: () => (c.get("filesAllowlist" as never) as AllowlistRoot[] | undefined) ?? [] };
   };
+  // A read's answers can carry direct messages the hub then counts as shown: with the queue at hand they're delivered at once.
+  const carriedDeps = (c: Context) => {
+    const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    return queueRepo ? { db: db(c), queueRepo } : {};
+  };
   router.get("/bindings/:id/peers", async (c) => {
     try {
       const target = bound(c);
-      return c.json(await listNetworkPeers({ home, connect: opts?.hubConnect }, target));
+      return c.json(await listNetworkPeers({ home, connect: opts?.hubConnect, ...carriedDeps(c) }, target));
     } catch (error) { return refused(c, error); }
   });
   // Who has filed a report on the network, in one hub read (Studio's first-pass line pairs it with its own roster's chats). Read-only.
   router.get("/bindings/:id/reports", async (c) => {
     try {
       const target = bound(c);
-      return c.json(await listNetworkReports({ home, connect: opts?.hubConnect }, target));
+      return c.json(await listNetworkReports({ home, connect: opts?.hubConnect, ...carriedDeps(c) }, target));
     } catch (error) { return refused(c, error); }
   });
   router.post("/bindings/:id/requests", async (c) => {
