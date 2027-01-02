@@ -22,7 +22,7 @@ describe("Codex's theme picker", () => {
     expect(currentCodexThemePicker(theme)).toBe("Select Syntax Theme");
     expect(classifyPaneActivity(theme, { runtime: "codex" })).toMatchObject({ state: "attention", reason: "selection_prompt" });
   });
-  it("is read by the check just before Enter too (a picker opened while the wake was typed)", () => {
+  it("is read by the check just before Enter, where that check runs (a seat that wasn't idle, or after OpenRig's own earlier text)", () => {
     expect(classifyPaneActivity(theme, { runtime: "codex", currentClaudeDialogueOnly: true }).reason).toBe("selection_prompt");
   });
   it("still recognizes it once text was typed into its filter", () => {
