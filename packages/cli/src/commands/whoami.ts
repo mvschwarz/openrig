@@ -5,7 +5,7 @@ import { Command } from "commander";
 import { readOwnHostName, resolveEffectiveHost } from "../host-selection.js";
 import { execSync } from "node:child_process";
 import { DaemonClient, remoteDaemonClient } from "../client.js";
-import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, fetchSelfHostIdentity } from "../daemon-lifecycle.js";
+import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, fetchSelfHostIdentity, statusGuardMessage } from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
@@ -356,13 +356,18 @@ left out. --all-peers lists every one (today's compact output).`)
       }
       const status = await getDaemonStatus(deps.lifecycleDeps);
       if (status.state !== "running" || status.healthy === false) {
-        const partial = buildPartialWhoamiResult(source);
+        // Another home's daemon at this home's address isn't asked: the partial identity says whose it is.
+        const partial: Record<string, unknown> = { ...buildPartialWhoamiResult(source), ...(status.otherHome ? { otherHome: status.otherHome } : {}) };
         if (opts.json) {
           console.log(JSON.stringify(partial, null, 2));
           return;
         }
         const identity = partial.identity as Record<string, string | null>;
-        console.log("daemon unreachable — topology and peer info unavailable.");
+        if (status.otherHome) {
+          const whose = statusGuardMessage(status);
+          console.log(`${whose.fact} Topology and peer info unavailable.`);
+          console.log(`  ${whose.action}`);
+        } else console.log("daemon unreachable — topology and peer info unavailable.");
         console.log(`Node ID:    ${identity.nodeId ?? "—"}`);
         console.log(`Session:    ${identity.sessionName ?? "—"}`);
         console.log(`Resolved:   partial via ${String(partial.resolvedBy).replace(/_/g, " ")}`);
