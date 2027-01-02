@@ -21,6 +21,7 @@ import {
   ranWith,
   readEarlierHomeUnknown,
   readEarlierRegistration,
+  readIsEnabled,
   SECRET_NAME,
   readLaunchctlPrint,
   readStartupRegistration,
@@ -283,13 +284,29 @@ async function launchdUnloaded(exec: StartupProbeDeps["exec"], target: string, w
   }
 }
 
+/** Whether a failed `disable --now` still left the unit gone and stopped. For a linked unit that's already stopped,
+ *  systemd removes its links, reloads, then has no unit to stop (exit 5, "not loaded"). Only the manager's own reads
+ *  settle it: nothing enabled under the name, and no process running. */
+async function removedWhileStopped(exec: StartupProbeDeps["exec"], unit: string, disabled: ProbeRun): Promise<boolean> {
+  if (disabled.failure || disabled.code !== 5 || !disabled.stderr.includes(`Unit ${unit} not loaded`)) return false;
+  if (readIsEnabled(await exec("systemctl", ["--user", "is-enabled", unit])).state !== "not-found") return false;
+  const shown = await exec("systemctl", ["--user", "show", unit, "-p", "ActiveState", "-p", "MainPID"]);
+  if (shown.failure || shown.code !== 0) return false;
+  const properties = readSystemctlShow(shown.stdout);
+  return /^(inactive|failed)$/.test(properties.get("ActiveState") ?? "") && properties.get("MainPID") === "0";
+}
+
 /** Turns off a registration under the fixed name the earlier samples used, for this home, so it doesn't also start the
  *  daemon at login. Its file is the person's: it stays. Throws with what's left when launchd still has it loaded or a step
  *  failed: disabling future loads doesn't unload a job that's loaded now. */
 async function turnOffEarlier(ctx: Pick<StartupControlDeps, "probe" | "out">, earlier: StartupRegistration): Promise<void> {
   const { exec } = ctx.probe;
   if (earlier.manager === "systemd") {
-    await runOrThrow(exec, "systemctl", ["--user", "disable", "--now", earlier.name!]);
+    const args = ["--user", "disable", "--now", earlier.name!];
+    const disabled = await exec("systemctl", args, { timeoutMs: 30_000 });
+    if ((disabled.failure || disabled.code !== 0) && !(await removedWhileStopped(exec, earlier.name!, disabled))) {
+      throw new Error(ranWith(disabled, `systemctl ${args.join(" ")}`));
+    }
   } else {
     const target = `gui/${ctx.probe.uid}/${earlier.name}`;
     const bootout = await exec("launchctl", ["bootout", target], { timeoutMs: 30_000 });
