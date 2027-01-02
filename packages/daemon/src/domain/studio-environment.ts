@@ -171,13 +171,14 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
   for (const key of ["signOut", "invite"] as const) {
     if (raw[key] === undefined) continue;
     const link = doorLink(raw[key]);
-    // An https URL written without its // ("https:host/…") parses, yet a browser reads it as a path on the Studio: the page and the
-    // host drop it. A file that has one started Studio before, so it's dropped here too, with a warning, rather than keeping Studio off.
-    if (!link && unwrittenHttps(raw[key])) {
-      log(`[studio] environment file ${file}: warning: the ${key} ${JSON.stringify(raw[key])} isn't written as an https URL ("https://…"), so it's dropped`);
+    // A link the page can't use (http://, javascript:, relative, "https:host/…" without its //, a user name, spaces, too long, not a
+    // string) is dropped with a warning, and Studio starts: the page and the host leave a bad door link out too, so an optional link is
+    // never a reason to keep a whole Studio off behind its door.
+    if (!link) {
+      const shown = (() => { try { return JSON.stringify(raw[key]) ?? String(raw[key]); } catch { return String(raw[key]); } })();
+      log(`[studio] environment file ${file}: warning: the ${key} ${shown.length > 120 ? `${shown.slice(0, 117)}...` : shown} isn't a path on the Studio's own address ("/…") or an https URL ("https://…"), so it's dropped`);
       continue;
     }
-    if (!link) throw off(`has a ${key} that isn't a path on the Studio's own address ("/…") or an https URL`);
     env[key] = link;
   }
   if (raw.doorTimeoutMs !== undefined) {
@@ -243,12 +244,6 @@ export function doorLink(v: unknown): string | null {
   // Written as an https URL ("https://…"): "https:host/…" parses, yet a browser reads it as a path on the Studio.
   if (!/^https:\/\//i.test(v)) return null;
   try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password ? v : null; } catch { return null; }
-}
-
-/** An https URL with no user name or password that isn't written as one: "https:host/…" or "https:/host/…" (doorLink refuses it). */
-function unwrittenHttps(v: unknown): boolean {
-  if (typeof v !== "string" || !/^https:/i.test(v) || /^https:\/\//i.test(v) || v.length > 2048 || /[\u0000-\u0020\u007f\\]/.test(v)) return false;
-  try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password; } catch { return false; }
 }
 
 /** An https URL with no user name or password in it. */
