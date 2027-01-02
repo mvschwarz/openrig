@@ -105,15 +105,16 @@ choose how much is kept:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `daemon.slow_operations_max_bytes` (`OPENRIG_SLOW_OPERATIONS_MAX_BYTES`) | `1048576` (1 MiB) | The size a file rotates past, in bytes. |
-| `daemon.slow_operations_backups` (`OPENRIG_SLOW_OPERATIONS_BACKUPS`) | `3` | How many rotated files are kept beside the live one. |
+| `daemon.slow_operations_backups` (`OPENRIG_SLOW_OPERATIONS_BACKUPS`) | `3` | How many rotated files are kept beside the live one, from 1 to 1000. |
 
-Each is a whole number from 1 to 9007199254740991. `rig config set` refuses anything else and says
-what to write. Both are read once when the daemon starts, so a saved change applies at the next
+`max_bytes` is a whole number from 1 to 9007199254740991 and `backups` one from 1 to 1000.
+`rig config set` refuses anything else and says what to write. Both are read once when the daemon starts, so a saved change applies at the next
 daemon restart, and `rig config set` says so when a daemon is running. `rig config get` shows the
 saved value and its source, and `/healthz` `slowOperations.maxBytes` and `.backups` show what the
 running daemon uses. If a value in `config.json` or the environment isn't valid when the daemon
-starts, that value falls back to its default with a notice on the daemon's stderr, and the other
-value is still applied. The daemon still starts, and the log stays bounded.
+starts, such as a backup count over 1000, that value falls back to its default with a notice on
+the daemon's stderr (it isn't clamped to the nearest allowed value), and the other value is still
+applied. The daemon still starts, and the log stays bounded.
 
 Disk use is about `(backups + 1) x max_bytes`. For example, 8 MiB with 6 backups is about 56 MiB,
 not 48, because the live file counts too. A file passes `max_bytes` only when one record is larger

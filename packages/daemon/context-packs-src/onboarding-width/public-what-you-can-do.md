@@ -1534,7 +1534,7 @@ version, from checking the environment to a useful report to the OpenRig team.
   `nodes.inventory.terminal_work`). These nodes records are written after a slow call completes; a
   missing record doesn't rule out unfinished work or work outside those steps.
   The log rotates past 1 MiB and keeps 3 rotated files by default; to keep more history, set
-  `rig config set daemon.slow_operations_max_bytes <bytes>` and `rig config set daemon.slow_operations_backups <n>`
+  `rig config set daemon.slow_operations_max_bytes <bytes>` and `rig config set daemon.slow_operations_backups <1-1000>`
   and restart the daemon. Disk use is about (backups + 1) x max_bytes, and how long that covers depends on traffic.
   Starting the daemon with `OPENRIG_MUTATION_TRACE=1` in its environment (off by default; no
   `rig config` key) also records state-changing requests to its main port there: the method,

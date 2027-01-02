@@ -107,7 +107,8 @@ Keys:
                          allowed_hosts, allowed_origins (comma lists: extra names and browser origins the daemon accepts,
                          read at startup; OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set)
                          slow_operations_max_bytes, slow_operations_backups (logs/slow-operations.jsonl rotates past
-                         max_bytes and keeps that many rotated files; defaults 1048576 and 3, whole numbers from 1;
+                         max_bytes and keeps that many rotated files; defaults 1048576 and 3, whole numbers from 1
+                         (backups at most 1000);
                          read at daemon start, so restart the daemon to apply; disk use is about (backups + 1) x max_bytes)
                          daemon.host is configuration, not a listener list. See rig daemon status.
   db.path

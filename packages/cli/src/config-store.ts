@@ -516,7 +516,7 @@ export const VALID_KEYS = [
   "daemon.allowed_hosts",
   "daemon.allowed_origins",
   // The slow-operation log's size before it rotates and how many rotated files it keeps (logs/slow-operations.jsonl, .1,
-  // .2, ...). Read once when the daemon starts; defaults 1048576 bytes and 3. Twins of the daemon keys.
+  // .2, ...). Read once when the daemon starts; defaults 1048576 bytes and 3 (at most 1000). Twins of the daemon keys.
   "daemon.slow_operations_max_bytes",
   "daemon.slow_operations_backups",
   // OPR.0.4.6.MH1 FR-1 — the persisted host-selection pointer (the
@@ -1245,11 +1245,11 @@ function positiveIntegerConstraint(key: string) {
   };
 }
 
-/** A whole number from 1 to Number.MAX_SAFE_INTEGER; the message names the unit and the default, so a refused set says what to write. */
-function positiveSafeIntegerConstraint(key: string, unit: string, defaultValue: number) {
+/** A whole number from 1 to max (Number.MAX_SAFE_INTEGER unless given); the message names the unit, range and default, so a refused set says what to write. */
+function positiveSafeIntegerConstraint(key: string, unit: string, defaultValue: number, max = Number.MAX_SAFE_INTEGER) {
   return (raw: string, coerced: string | number | boolean): void => {
-    if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isSafeInteger(coerced) || coerced < 1) {
-      throw new Error(`Invalid value for ${key}: must be a whole number of ${unit} from 1 to ${Number.MAX_SAFE_INTEGER} (default ${defaultValue}), got "${raw}"`);
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isSafeInteger(coerced) || coerced < 1 || coerced > max) {
+      throw new Error(`Invalid value for ${key}: must be a whole number of ${unit} from 1 to ${max} (default ${defaultValue}), got "${raw}"`);
     }
   };
 }
@@ -1359,7 +1359,8 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "daemon.allowed_hosts": (raw) => { const p = allowedListProblem("daemon.allowed_hosts", raw); if (p) throw new Error(p); },
   "daemon.allowed_origins": (raw) => { const p = allowedListProblem("daemon.allowed_origins", raw); if (p) throw new Error(p); },
   "daemon.slow_operations_max_bytes": positiveSafeIntegerConstraint("daemon.slow_operations_max_bytes", "bytes", 1048576),
-  "daemon.slow_operations_backups": positiveSafeIntegerConstraint("daemon.slow_operations_backups", "rotated files", 3),
+  // At most 1000: each rotation walks every kept file's number, so the count bounds that work (the recorder's own cap too).
+  "daemon.slow_operations_backups": positiveSafeIntegerConstraint("daemon.slow_operations_backups", "rotated files", 3, 1000),
   "runtime.readiness_timeout_seconds": (raw, coerced) => {
     if (!/^\d+$/.test(raw.trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 1 || coerced > 600) {
       throw new Error(`Invalid value for runtime.readiness_timeout_seconds: must be an integer in [1, 600], got "${raw}"`);
@@ -2105,6 +2106,12 @@ export class ConfigStore {
         return { value: coerceAndValidate(key, envVal, workspaceRoot), source: "env", defaultValue };
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
+        // The slow-operation log's two settings: a value that isn't valid takes that value's default, not the saved one
+        // (twin of the daemon store; the recorder's contract: a bad value falls back to its default, never clamped).
+        if (key === "daemon.slow_operations_max_bytes" || key === "daemon.slow_operations_backups") {
+          process.stderr.write(`[openrig-config] env override for ${key} rejected: ${reason}; using the default ${defaultValue}\n`);
+          return { value: defaultValue, source: "default", defaultValue };
+        }
         process.stderr.write(
           `[openrig-config] env override for ${key} rejected: ${reason}; falling back to file/default\n`,
         );

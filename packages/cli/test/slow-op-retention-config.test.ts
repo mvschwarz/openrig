@@ -51,6 +51,12 @@ describe("rig config: slow-operation log retention", () => {
     process.exitCode = undefined;
     const out = errors.mock.calls.map((call) => call.join(" ")).join("\n");
     expect(out).toContain(`Invalid value for ${MAX}: must be a whole number of bytes from 1 to 9007199254740991 (default 1048576), got "0"`);
+    process.exitCode = undefined;
+    await configCommand(file, { probeDaemonRunning: async () => false }).parseAsync(["node", "rig", "set", BACKUPS, "1001"]);
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    expect(errors.mock.calls.map((call) => call.join(" ")).join("\n"))
+      .toContain(`Invalid value for ${BACKUPS}: must be a whole number of rotated files from 1 to 1000 (default 3), got "1001"`);
     expect(fs.existsSync(file)).toBe(false);
   });
 
@@ -63,6 +69,14 @@ describe("rig config: slow-operation log retention", () => {
     const store = new ConfigStore(file);
     expect(store.resolveWithSource(MAX)).toMatchObject({ value: 1048576, source: "default" });
     expect(store.resolveWithSource(BACKUPS)).toMatchObject({ value: 6, source: "file" });
+    fs.writeFileSync(file, JSON.stringify({ daemon: { slowOperationsMaxBytes: 8388608, slowOperationsBackups: 1001 } }));
+    expect(new ConfigStore(file).resolveWithSource(BACKUPS)).toMatchObject({ value: 3, source: "default" });
+    expect(new ConfigStore(file).resolveWithSource(MAX)).toMatchObject({ value: 8388608, source: "file" });
+    // A bad environment value takes the default, not the saved one.
+    fs.writeFileSync(file, JSON.stringify({ daemon: { slowOperationsMaxBytes: 2097152, slowOperationsBackups: 5 } }));
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_BACKUPS", "1001");
+    expect(new ConfigStore(file).resolveWithSource(BACKUPS)).toMatchObject({ value: 3, source: "default" });
+    expect(new ConfigStore(file).resolveWithSource(MAX)).toMatchObject({ value: 2097152, source: "file" });
   });
 
   it("lists both keys in the help, with their defaults, the restart and the disk use", () => {
@@ -72,6 +86,7 @@ describe("rig config: slow-operation log retention", () => {
     cmd.outputHelp();
     expect(text).toContain("slow_operations_max_bytes, slow_operations_backups");
     expect(text).toContain("defaults 1048576 and 3");
+    expect(text).toContain("(backups at most 1000)");
     expect(text).toContain("restart the daemon to apply");
     expect(text).toContain("(backups + 1) x max_bytes");
   });

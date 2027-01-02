@@ -45,7 +45,8 @@ describe("slow-operation log retention settings", () => {
     expect(store.resolveOne(BACKUPS)).toMatchObject({ value: SLOW_OPERATION_ROTATION_COUNT, source: "default", defaultValue: 3 });
     expect(readSlowOpRetention(store)).toEqual({ maxBytes: 1048576, rotationCount: 3 });
     expect(describeSettingKey(MAX)).toMatchObject({ writeRoute: true, type: "integer", range: { min: 1 } });
-    expect(describeSettingKey(BACKUPS)).toMatchObject({ writeRoute: true, type: "integer", range: { min: 1 } });
+    expect(describeSettingKey(BACKUPS)).toMatchObject({ writeRoute: true, type: "integer", range: { min: 1, max: 1000 } });
+    expect(describeSettingKey(MAX).range).not.toHaveProperty("max");
   });
 
   it("saves whole numbers from 1 and refuses anything else with what to write", () => {
@@ -56,8 +57,11 @@ describe("slow-operation log retention settings", () => {
     store.set(BACKUPS, "6");
     expect(store.resolveOne(MAX)).toMatchObject({ value: 8388608, source: "file" });
     expect(store.resolveOne(BACKUPS)).toMatchObject({ value: 6, source: "file" });
-    store.set(BACKUPS, String(Number.MAX_SAFE_INTEGER));
-    expect(store.resolveOne(BACKUPS).value).toBe(Number.MAX_SAFE_INTEGER);
+    store.set(MAX, String(Number.MAX_SAFE_INTEGER));
+    expect(store.resolveOne(MAX).value).toBe(Number.MAX_SAFE_INTEGER);
+    store.set(MAX, "8388608");
+    store.set(BACKUPS, "1000");
+    expect(store.resolveOne(BACKUPS).value).toBe(1000);
     // Text that isn't a number is refused by the store's number check first ("expected a number").
     for (const bad of ["abc"]) {
       expect(() => store.set(MAX, bad), bad).toThrow(`Invalid value for ${MAX}: expected a number, got "${bad}"`);
@@ -67,10 +71,13 @@ describe("slow-operation log retention settings", () => {
       expect(() => store.set(MAX, bad), bad).toThrow(
         `Invalid value for ${MAX}: must be a whole number of bytes from 1 to 9007199254740991 (default 1048576)`);
       expect(() => store.set(BACKUPS, bad), bad).toThrow(
-        `Invalid value for ${BACKUPS}: must be a whole number of rotated files from 1 to 9007199254740991 (default 3)`);
+        `Invalid value for ${BACKUPS}: must be a whole number of rotated files from 1 to 1000 (default 3)`);
     }
+    // The range: backups at most 1000; the size keeps the safe-integer bound.
+    expect(() => store.set(BACKUPS, "1001")).toThrow(
+      `Invalid value for ${BACKUPS}: must be a whole number of rotated files from 1 to 1000 (default 3), got "1001"`);
     // A refused set leaves the saved values alone.
-    expect(readSlowOpRetention(store)).toEqual({ maxBytes: 8388608, rotationCount: Number.MAX_SAFE_INTEGER });
+    expect(readSlowOpRetention(store)).toEqual({ maxBytes: 8388608, rotationCount: 1000 });
   });
 
   it("falls back per value at start: a bad saved size takes its default and a good backup count is kept", () => {
@@ -81,22 +88,67 @@ describe("slow-operation log retention settings", () => {
       const store = storeWith({ daemon: { slowOperationsMaxBytes: bad, slowOperationsBackups: 6 } });
       expect(readSlowOpRetention(store), String(bad)).toEqual({ maxBytes: 1048576, rotationCount: 6 });
     }
-    const store = storeWith({ daemon: { slowOperationsMaxBytes: 8388608, slowOperationsBackups: 0 } });
-    expect(readSlowOpRetention(store)).toEqual({ maxBytes: 8388608, rotationCount: 3 });
+    for (const bad of [0, 1001, 1.5]) {
+      const store = storeWith({ daemon: { slowOperationsMaxBytes: 8388608, slowOperationsBackups: bad } });
+      // Not clamped: over 1000 falls back to the default 3, not to 1000.
+      expect(readSlowOpRetention(store), String(bad)).toEqual({ maxBytes: 8388608, rotationCount: 3 });
+    }
     const notices = stderr.mock.calls.map((call) => String(call[0])).join("");
     expect(notices).toContain(`file value for ${MAX} rejected`);
     expect(notices).toContain(`file value for ${BACKUPS} rejected`);
     expect(notices).toContain("falling back to default");
   });
 
-  it("reads the environment first, and a bad environment value falls back to the file with a notice", () => {
+  it("reads the environment first, and a bad environment value takes its default, not the saved value", () => {
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     const store = storeWith({ daemon: { slowOperationsMaxBytes: 2097152, slowOperationsBackups: 5 } });
     vi.stubEnv("OPENRIG_SLOW_OPERATIONS_MAX_BYTES", "4194304");
     vi.stubEnv("OPENRIG_SLOW_OPERATIONS_BACKUPS", "zero");
     expect(store.resolveOne(MAX)).toMatchObject({ value: 4194304, source: "env" });
-    expect(readSlowOpRetention(store)).toEqual({ maxBytes: 4194304, rotationCount: 5 });
-    expect(stderr.mock.calls.map((call) => String(call[0])).join("")).toContain(`env override for ${BACKUPS} rejected`);
+    expect(store.resolveOne(BACKUPS)).toMatchObject({ value: 3, source: "default", defaultValue: 3 });
+    expect(readSlowOpRetention(store)).toEqual({ maxBytes: 4194304, rotationCount: 3 });
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_MAX_BYTES", "0");
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_BACKUPS", "6");
+    expect(readSlowOpRetention(store)).toEqual({ maxBytes: 1048576, rotationCount: 6 });
+    const notices = stderr.mock.calls.map((call) => String(call[0])).join("");
+    expect(notices).toContain(`env override for ${BACKUPS} rejected`);
+    expect(notices).toContain("; using the default 3");
+    expect(notices).toContain(`env override for ${MAX} rejected`);
+    expect(notices).toContain("; using the default 1048576");
+  });
+
+  it("OPENRIG_SLOW_OPERATIONS_BACKUPS=1001 over a saved 5 runs with 3 and keeps the saved size, through settings, startup's read, the recorder and /healthz", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const store = storeWith({ daemon: { slowOperationsMaxBytes: 2097152, slowOperationsBackups: 5 } });
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_MAX_BYTES", "");
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_BACKUPS", "1001");
+    expect(store.resolveOne(BACKUPS)).toMatchObject({ value: 3, source: "default" });
+    expect(store.resolveOne(MAX)).toMatchObject({ value: 2097152, source: "file" });
+    expect(stderr.mock.calls.map((call) => String(call[0])).join("")).toContain(
+      `[openrig-settings] env override for ${BACKUPS} rejected: Invalid value for ${BACKUPS}: must be a whole number of rotated files from 1 to 1000 (default 3), got "1001"; using the default 3`);
+    // Startup's own read (startup.ts: ...readSlowOpRetention(new SettingsStore())) into the recorder it builds.
+    const retention = readSlowOpRetention(store);
+    expect(retention).toEqual({ maxBytes: 2097152, rotationCount: 3 });
+    const recorder = new SlowOpRecorder({ logPath: path.join(tempDir(), "slow-operations.jsonl"), ...retention });
+    const oldNoKernel = process.env.OPENRIG_NO_KERNEL;
+    process.env.OPENRIG_NO_KERNEL = "1";
+    const { createDaemon } = await import("../src/startup.js");
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => { throw new Error(`unexpected startup fetch: ${String(input)}`); };
+    const daemon = await createDaemon({ dbPath: ":memory:", tmuxExec: async () => "", cmuxExec: async () => "", slowOpRecorder: recorder } as never)
+      .finally(() => { globalThis.fetch = originalFetch; });
+    try {
+      const health = await (await daemon.app.request("/healthz")).json() as { slowOperations?: unknown };
+      expect(health.slowOperations).toEqual({ healthy: true, maxBytes: 2097152, backups: 3 });
+    } finally {
+      daemon.eventLoopMonitor.stop();
+      daemon.db.close();
+      if (oldNoKernel === undefined) delete process.env.OPENRIG_NO_KERNEL;
+      else process.env.OPENRIG_NO_KERNEL = oldNoKernel;
+      await recorder.close();
+    }
+    // And the recorder's own check holds the same line if a value ever reaches it unchecked.
+    expect(resolveSlowOpRetention({ maxBytes: 2097152, rotationCount: 1001 }, () => {})).toEqual({ maxBytes: 2097152, rotationCount: 3 });
   });
 
   it("a settings read that fails outright leaves that value to the recorder's default and keeps the other", () => {
@@ -127,7 +179,13 @@ describe("SlowOpRecorder retention at construction", () => {
     }
     expect(notices).toHaveLength(16);
     expect(notices[0]).toBe(`[slow-operation] ${MAX} 0 is not a whole number from 1 to 9007199254740991; using the default 1048576`);
-    expect(notices[1]).toBe(`[slow-operation] ${BACKUPS} 0 is not a whole number from 1 to 9007199254740991; using the default 3`);
+    expect(notices[1]).toBe(`[slow-operation] ${BACKUPS} 0 is not a whole number from 1 to 1000; using the default 3`);
+    // The backup count's range is 1..1000, not clamped; the size's upper bound is the safe-integer limit.
+    notices.length = 0;
+    expect(resolveSlowOpRetention({ maxBytes: 1001, rotationCount: 1001 }, notice)).toEqual({ maxBytes: 1001, rotationCount: 3 });
+    expect(resolveSlowOpRetention({ maxBytes: Number.MAX_SAFE_INTEGER, rotationCount: 1000 }, notice))
+      .toEqual({ maxBytes: Number.MAX_SAFE_INTEGER, rotationCount: 1000 });
+    expect(notices).toEqual([`[slow-operation] ${BACKUPS} 1001 is not a whole number from 1 to 1000; using the default 3`]);
   });
 
   it("reports the size and backups it uses in its health snapshot, and rotates with them", async () => {

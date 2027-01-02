@@ -6,6 +6,8 @@ import type { Context, MiddlewareHandler } from "hono";
 export const SLOW_OPERATION_THRESHOLD_MS = 250;
 export const SLOW_OPERATION_ROTATION_BYTES = 1024 * 1024;
 export const SLOW_OPERATION_ROTATION_COUNT = 3;
+/** The most rotated files a recorder keeps: each rotation walks every kept file's number, so this bounds that work. */
+export const SLOW_OPERATION_MAX_ROTATION_COUNT = 1000;
 export const SLOW_OPERATION_LOG_BASENAME = "slow-operations.jsonl";
 
 export interface SlowOperationSnapshot {
@@ -19,23 +21,25 @@ export interface SlowOperationSnapshot {
 }
 
 /**
- * The size and backup count a recorder uses. Each value must be a whole number from 1 to Number.MAX_SAFE_INTEGER; an
- * absent one takes its default quietly, and one that isn't valid takes its default with a notice, while the other value
- * is kept. The recorder never refuses to start over these and never logs without a bound.
+ * The size and backup count a recorder uses. The size must be a whole number from 1 to Number.MAX_SAFE_INTEGER and the
+ * backup count one from 1 to SLOW_OPERATION_MAX_ROTATION_COUNT. An absent value takes its default quietly; one that isn't
+ * valid takes its default with a notice (never clamped), while the other value is kept. The recorder never refuses to
+ * start over these and never logs without a bound.
  */
 export function resolveSlowOpRetention(
   requested: { maxBytes?: unknown; rotationCount?: unknown },
   notice: (message: string) => void = (message) => console.error(message),
 ): { maxBytes: number; rotationCount: number } {
-  const pick = (name: string, value: unknown, fallback: number): number => {
+  const pick = (name: string, value: unknown, fallback: number, max: number): number => {
     if (value === undefined) return fallback;
-    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1) return value;
-    notice(`[slow-operation] ${name} ${String(value)} is not a whole number from 1 to ${Number.MAX_SAFE_INTEGER}; using the default ${fallback}`);
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= max) return value;
+    notice(`[slow-operation] ${name} ${String(value)} is not a whole number from 1 to ${max}; using the default ${fallback}`);
     return fallback;
   };
   return {
-    maxBytes: pick("daemon.slow_operations_max_bytes", requested.maxBytes, SLOW_OPERATION_ROTATION_BYTES),
-    rotationCount: pick("daemon.slow_operations_backups", requested.rotationCount, SLOW_OPERATION_ROTATION_COUNT),
+    maxBytes: pick("daemon.slow_operations_max_bytes", requested.maxBytes, SLOW_OPERATION_ROTATION_BYTES, Number.MAX_SAFE_INTEGER),
+    rotationCount: pick("daemon.slow_operations_backups", requested.rotationCount, SLOW_OPERATION_ROTATION_COUNT,
+      SLOW_OPERATION_MAX_ROTATION_COUNT),
   };
 }
 
