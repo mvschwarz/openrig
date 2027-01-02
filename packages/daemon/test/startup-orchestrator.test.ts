@@ -35,6 +35,8 @@ import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { SEAT_SKILLS_BOOTSTRAP_LINE, describeSkillRouterFootprint, ensureSeatSkillPlugin, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { managedBlockRecords } from "../src/domain/managed-block-records.js";
 import { prepareSeatLaunchAdditions, recordConversationPrompt, systemPromptPendingNote } from "../src/domain/seat-launch-additions.js";
+import { tellRestoredSeat } from "../src/domain/seat-freshness.js";
+import { readNodeStartupSnapshot } from "../src/domain/restore-guidance.js";
 import * as nodeFs from "node:fs";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
@@ -1574,6 +1576,64 @@ describe("StartupOrchestrator", () => {
       const missing = await createOrchestrator().startNode(makeInput(own.seed, { adapter: again.adapter }));
       expect(again.seen[0]!.launchAdditions?.appendSystemPromptFile).toBeUndefined();
       expect(missing.warnings?.some((w) => w.includes("seat_launch_addition_missing: ") && w.includes("system-prompt.md"))).toBe(true);
+    });
+  });
+
+  // seat-freshness: a Codex seat's exact restore says what OpenRig changed for it since its conversation began. What the
+  // conversation began with is what its fresh launch gave it, so a restore with nothing changed says nothing.
+  describe("a Codex seat's new conversation, then its exact restore", () => {
+    let savedHome: string | undefined;
+    const temps: string[] = [];
+    const temp = (name: string) => { const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), name)); temps.push(dir); return dir; };
+    beforeEach(() => { savedHome = process.env["OPENRIG_HOME"]; process.env["OPENRIG_HOME"] = temp("codex-freshness-home-"); });
+    afterEach(() => {
+      if (savedHome === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = savedHome;
+      for (const dir of temps.splice(0)) nodeFs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    /** A Codex seat whose saved startup merges SOP.md, launched fresh; `restore` is `rig up --existing`: the resume's
+     *  launch, then the notice the restore sends once the seat resumed. */
+    async function freshCodexSeat() {
+      const spec = temp("codex-freshness-spec-"), cwd = temp("codex-freshness-work-");
+      nodeFs.writeFileSync(nodePath.join(spec, "SOP.md"), "How work flows here.");
+      const rig = rigRepo.createRig("codex-freshness");
+      const node = rigRepo.addNode(rig.id, "impl", { runtime: "codex", cwd });
+      const session = sessionRegistry.registerSession(node.id, "impl@codex-freshness");
+      sessionRegistry.updateStatus(session.id, "running");
+      const files: ResolvedStartupFile[] = [{ path: "SOP.md", absolutePath: nodePath.join(spec, "SOP.md"), ownerRoot: spec,
+        deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] }];
+      const launch = (resumeToken?: string) => createOrchestrator().startNode(makeInput({ rigId: rig.id, nodeId: node.id, sessionId: session.id }, {
+        adapter: mockAdapter({ runtime: "codex", launchHarness: vi.fn(async () => ({ ok: true as const, resumeToken: "thread-1", resumeType: "codex_id" })) }),
+        binding: { ...makeBinding(), nodeId: node.id, cwd }, resolvedStartupFiles: files,
+        ...(resumeToken ? { resumeToken, resumeType: "codex_id", isRestore: true } : {}),
+      }));
+      expect((await launch()).ok).toBe(true);
+      const restore = async () => {
+        expect((await launch("thread-1")).ok).toBe(true);
+        const create = vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+        const told = await tellRestoredSeat({ create, records: managedBlockRecords(db) }, { rigId: rig.id, nodeId: node.id, logicalId: "impl",
+          runtime: "codex", sessionName: "impl@codex-freshness", startupCtx: readNodeStartupSnapshot(db, node.id), cwd });
+        return { told, create, body: create.mock.calls[0]?.[0].body };
+      };
+      return { spec, restore };
+    }
+
+    it("its first exact restore with nothing changed since the conversation began sends no notice", async () => {
+      const seat = await freshCodexSeat();
+      const first = await seat.restore();
+      expect(first.told, `a notice was sent although nothing changed:\n${first.body}`).toBe("unchanged");
+      expect(first.create).not.toHaveBeenCalled();
+    });
+
+    it("a block that changed since the conversation began is told once, by name", async () => {
+      const seat = await freshCodexSeat();
+      nodeFs.writeFileSync(nodePath.join(seat.spec, "SOP.md"), "How work flows here, after an upgrade.");
+      const first = await seat.restore();
+      expect(first.told).toBe("sent");
+      expect(first.body).toContain("OpenRig's current blocks for this seat are in");
+      expect(first.body, "the notice doesn't name the block that changed").toContain("Blocks that changed: SOP.md.");
+      const second = await seat.restore();
+      expect(second.told, `the same change was told again:\n${second.body}`).toBe("unchanged");
     });
   });
 

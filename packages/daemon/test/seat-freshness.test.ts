@@ -13,7 +13,7 @@ import { ensureSeatSkillPlugin, followSeatSkills, recordSeatSkillWrite, seatSkil
 import { setDaemonRigCliForTest } from "../src/domain/seat-rig-cli.js";
 import { seatRigLinkPath } from "../src/domain/seat-launch-environment.js";
 import {
-  SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, markSeatFreshnessTold, noticeSeatFreshness, seatFreshnessBeforeCompaction,
+  SEAT_FRESHNESS_LINE, SEAT_FRESHNESS_TAG, codexSeatBlocksPath, codexSeatConversationStarted, markSeatFreshnessTold, noticeSeatFreshness, seatFreshnessBeforeCompaction,
   seatFreshnessDelivered, seatFreshnessLines, seatFreshnessRecordPath, tellRestoredSeat, writeCodexSeatBlocks,
 } from "../src/domain/seat-freshness.js";
 import type { NodeStartupSnapshot } from "../src/domain/types.js";
@@ -492,6 +492,108 @@ describe("tellRestoredSeat: two exact resumes after one upgrade tell what change
     expect(fs.readFileSync(file, "utf8")).not.toContain(MANAGED_BLOCK_START("openrig-seat-skills.md"));
     await tellRestoredSeat({ create }, { ...seat, seatSkillsLineYes: true });
     expect(fs.readFileSync(file, "utf8")).toContain(MANAGED_BLOCK_START("openrig-seat-skills.md"));
+  });
+});
+
+describe("codexSeatConversationStarted: a Codex seat is told only what changed since its conversation began", () => {
+  /** A Codex seat whose saved startup merges SOP.md and RULES.md, as a launch records it. */
+  function codexSeat() {
+    const db = createFullTestDb();
+    const root = tmp(), spec = path.join(root, "spec"), cwd = path.join(root, "work");
+    fs.mkdirSync(spec); fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(spec, "SOP.md"), "sop v1");
+    fs.writeFileSync(path.join(spec, "RULES.md"), "rules v1");
+    const rigRepo = new RigRepository(db);
+    const rig = rigRepo.createRig("team");
+    const node = rigRepo.addNode(rig.id, "impl", { role: "impl", runtime: "codex", cwd });
+    const startupCtx = startupWithSop(spec, "codex", ["SOP.md", "RULES.md"]);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'codex')")
+      .run(node.id, JSON.stringify(startupCtx.resolvedStartupFiles));
+    const seat = { rigId: rig.id, nodeId: node.id, logicalId: "impl", runtime: "codex", sessionName: "impl@team", startupCtx, cwd };
+    const started = () => codexSeatConversationStarted({ db }, { nodeId: node.id, cwd, seatSkillsLineYes: false });
+    return { db, spec, seat, started };
+  }
+  const creating = () => vi.fn(async (_row: { body: string }) => ({ qitemId: "q" }));
+
+  it("the first restore with nothing changed sends nothing; a block changed later is told once, by name", async () => {
+    const { db, spec, seat, started } = codexSeat();
+    try {
+      started();
+      const create = creating();
+      expect(await tellRestoredSeat({ create }, seat)).toBe("unchanged");
+      expect(create).not.toHaveBeenCalled();
+      fs.writeFileSync(path.join(spec, "RULES.md"), "rules v2");
+      expect(await tellRestoredSeat({ create }, seat)).toBe("sent");
+      const body = create.mock.calls[0]![0].body;
+      expect(body.startsWith(SEAT_FRESHNESS_LINE)).toBe(true);
+      expect(body).toContain("where it differs from your start instructions, follow the file. Blocks that changed: RULES.md.");
+      expect(await tellRestoredSeat({ create }, seat)).toBe("unchanged");
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally { db.close(); }
+  });
+
+  it("a fresh relaunch records what its new conversation starts with, so blocks it began with aren't news", async () => {
+    const { db, spec, seat, started } = codexSeat();
+    try {
+      started();
+      fs.writeFileSync(path.join(spec, "SOP.md"), "sop v2");
+      started();
+      const create = creating();
+      expect(await tellRestoredSeat({ create }, seat)).toBe("unchanged");
+      expect(create).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("a new conversation isn't held to what an earlier one was told: blocks back at that text are news to it", async () => {
+    const { db, spec, seat, started } = codexSeat();
+    try {
+      started();
+      fs.writeFileSync(path.join(spec, "SOP.md"), "sop v2");
+      const create = creating();
+      expect(await tellRestoredSeat({ create }, seat)).toBe("sent");
+      // A later release moves SOP.md on and the seat is relaunched fresh; then the release is rolled back.
+      fs.writeFileSync(path.join(spec, "SOP.md"), "sop v3");
+      started();
+      fs.writeFileSync(path.join(spec, "SOP.md"), "sop v2");
+      expect(await tellRestoredSeat({ create }, seat)).toBe("sent");
+      expect(create.mock.calls[1]![0].body).toContain("Blocks that changed: SOP.md.");
+    } finally { db.close(); }
+  });
+
+  it("a notice whose row couldn't be created is told at the next restore, naming no block, since what the seat has is unknown", async () => {
+    const { db, spec, seat, started } = codexSeat();
+    try {
+      started();
+      fs.writeFileSync(path.join(spec, "SOP.md"), "sop v2");
+      expect(await tellRestoredSeat({ create: vi.fn(async () => { throw new Error("queue unavailable"); }) }, seat)).toBe("failed");
+      const create = creating();
+      expect(await tellRestoredSeat({ create }, seat)).toBe("sent");
+      const body = create.mock.calls[0]![0].body;
+      expect(body).toContain("OpenRig's current blocks for this seat are in");
+      expect(body).not.toContain("Blocks that changed");
+    } finally { db.close(); }
+  });
+
+  it("without a record of what its conversation started with (a seat launched before this), the first restore tells the file once", async () => {
+    const { db, seat } = codexSeat();
+    try {
+      const create = creating();
+      expect(await tellRestoredSeat({ create }, seat)).toBe("sent");
+      const body = create.mock.calls[0]![0].body;
+      expect(body).toContain("OpenRig's current blocks for this seat are in");
+      expect(body).not.toContain("Blocks that changed");
+      expect(await tellRestoredSeat({ create }, seat)).toBe("unchanged");
+    } finally { db.close(); }
+  });
+
+  it("the file's line is keyed by the file and what it holds, not by the blocks it names", async () => {
+    const paths = { root: path.join(tmp(), "seat") };
+    const create = creating();
+    const named = seatFreshnessLines({ codexBlocksFile: "/f.md", codexBlocksChanged: ["SOP.md", "RULES.md"] }, "s@r");
+    expect(named.join("\n")).toContain("follow the file. Blocks that changed: SOP.md, RULES.md.");
+    expect(await noticeSeatFreshness({ lines: named, key: "a", destinationSession: "s@r", paths, create })).toBe("sent");
+    expect(await noticeSeatFreshness({ lines: seatFreshnessLines({ codexBlocksFile: "/f.md" }, "s@r"), key: "a", destinationSession: "s@r", paths, create })).toBe("unchanged");
+    expect(await noticeSeatFreshness({ lines: seatFreshnessLines({ codexBlocksFile: "/f.md" }, "s@r"), key: "b", destinationSession: "s@r", paths, create })).toBe("sent");
   });
 });
 
