@@ -23,6 +23,8 @@ export const DELIVERY_DEFERRAL_ARMED_PREFIX = "delivery-deferral-armed";
 export const DELIVERY_DEFERRAL_FIRED_PREFIX = "delivery-deferral-fired";
 /** #5234: a permission-alert delay that ended with nothing posted, because the prompt was answered first. */
 export const DELIVERY_DEFERRAL_DROPPED_PREFIX = "delivery-deferral-dropped";
+/** Recorded once when a deferral's schedule fields can't be parsed and it falls back to firing now. */
+export const DELIVERY_DEFERRAL_SCHEDULE_UNREADABLE_PREFIX = "delivery-deferral-schedule-unreadable";
 /** The deferral kind a person's permission-alert delay records in its spec and armed note. */
 export const PERMISSION_ALERT_DELAY_KIND = "permission-alert-delay";
 const PERMISSION_ALERT_ANSWERED_REASON = "permission-alert delay ended: the prompt was answered, so nothing was posted";
@@ -72,7 +74,8 @@ interface DeferralContext {
   qitemId: string;
   entityId: string;
   minutes: number;
-  armedAt: string;
+  armedAt: string | null;
+  scheduleUnreadable: boolean;
   notificationKey: string;
   kind: string | null;
   occupants: string[];
@@ -146,6 +149,14 @@ export interface FireDeliveryDeferralInput {
   now?: Date;
 }
 
+function decodeOccupant(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function parseContext(specYaml: string): DeferralContext | null {
   const grab = (k: string): string | null => {
     const m = specYaml.match(new RegExp(`${k}:\\s*"?([^"\\n]+)"?`));
@@ -153,12 +164,36 @@ function parseContext(specYaml: string): DeferralContext | null {
   };
   const qitemId = grab("qitemId");
   const entityId = grab("entityId");
-  const minutes = grab("minutes");
-  const armedAt = grab("armedAt");
   const notificationKey = grab("notificationKey");
-  if (!qitemId || !entityId || !minutes || !armedAt || !notificationKey) return null;
-  const occupants = (grab("occupants") ?? "").split(",").filter(Boolean).map((o) => decodeURIComponent(o));
-  return { qitemId, entityId, minutes: Number(minutes), armedAt, notificationKey, kind: grab("kind"), occupants };
+  if (!qitemId || !entityId || !notificationKey) return null;
+
+  const minutesText = grab("minutes")?.trim() ?? "";
+  const parsedMinutes = minutesText ? Number(minutesText) : Number.NaN;
+  const armedAt = grab("armedAt");
+  const armedAtMs = armedAt ? Date.parse(armedAt) : Number.NaN;
+  const fireAtMs = armedAtMs + parsedMinutes * 60_000;
+  const scheduleUnreadable = !Number.isFinite(parsedMinutes)
+    || !Number.isFinite(armedAtMs)
+    || !Number.isFinite(new Date(fireAtMs).getTime());
+  const occupants = (grab("occupants") ?? "").split(",").filter(Boolean).map(decodeOccupant);
+  return {
+    qitemId,
+    entityId,
+    minutes: scheduleUnreadable ? 0 : parsedMinutes,
+    armedAt: scheduleUnreadable ? null : armedAt,
+    scheduleUnreadable,
+    notificationKey,
+    kind: grab("kind"),
+    occupants,
+  };
+}
+
+function recordedUnreadableDueAt(notes: readonly string[], prefix: string): number | null {
+  const note = notes.find((n) => n.startsWith(prefix));
+  if (!note) return null;
+  const dueToken = note.split(/\s+/).find((part) => part.startsWith("due_at="))?.slice("due_at=".length);
+  const parsed = dueToken ? Date.parse(dueToken) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 /** Fire the deferral iff due — v3 (dual-rebind repair, R1 76a8cfd1 + R2
@@ -183,9 +218,9 @@ export async function fireDeliveryDeferralIfDue(input: FireDeliveryDeferralInput
     return { fired: false };
   }
   const now = input.now ?? new Date();
-  const fireAt = Date.parse(ctx.armedAt) + ctx.minutes * 60_000;
   const delay = ctx.kind === PERMISSION_ALERT_DELAY_KIND;
-  if (!delay && now.getTime() < fireAt) return { fired: false };
+  let fireAt = ctx.scheduleUnreadable ? now.getTime() : Date.parse(ctx.armedAt!) + ctx.minutes * 60_000;
+  if (!delay && !ctx.scheduleUnreadable && now.getTime() < fireAt) return { fired: false };
 
   const transitions = input.queueRepo.listTransitions(ctx.qitemId);
   const notes = transitions.map((t) => t.transitionNote ?? "");
@@ -209,6 +244,26 @@ export async function fireDeliveryDeferralIfDue(input: FireDeliveryDeferralInput
     }
     input.jobsRepo.markTerminal(input.jobId, "delivery-deferral fired (receipt observed)");
     return { fired: true };
+  }
+
+  if (ctx.scheduleUnreadable) {
+    const scheduleNotePrefix = `${DELIVERY_DEFERRAL_SCHEDULE_UNREADABLE_PREFIX} job_id=${input.jobId} `;
+    const recordedDueAt = recordedUnreadableDueAt(notes, scheduleNotePrefix);
+    if (recordedDueAt !== null) {
+      fireAt = recordedDueAt;
+    } else if (!notes.some((n) => n.startsWith(scheduleNotePrefix))) {
+      // Anchor due_at on the row once so retries (5-minute minimum on permission-alert delays) stay deterministic across ticks and restarts.
+      input.queueRepo.update({
+        qitemId: ctx.qitemId,
+        actorSession: "daemon@kernel",
+        transitionNote: [
+          DELIVERY_DEFERRAL_SCHEDULE_UNREADABLE_PREFIX,
+          `job_id=${input.jobId}`,
+          `notification_key=${ctx.notificationKey}`,
+          `due_at=${now.toISOString()}`,
+        ].join(" "),
+      });
+    }
   }
 
   if (delay) return fireDelayedPermissionAlert(input, ctx, transitions, now, fireAt);
