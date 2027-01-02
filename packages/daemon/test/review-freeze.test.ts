@@ -68,7 +68,7 @@ describe("POST /api/review/freeze", () => {
       id: `OPR.T.${name}`,
       intent: "Founder words.",
       prd: { miniReqs: ["one thing"], proofContract: ["a screenshot"] },
-      approvedBy: "founder-delegate@host",
+      approvedBy: "approver@host",
       approvedAt: NOW,
     });
     insertApproveAudit(`OPR.T.${name}`);
