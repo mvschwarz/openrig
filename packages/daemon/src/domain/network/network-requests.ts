@@ -2281,7 +2281,8 @@ export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db"
           && !here(noteItemId(hubId, n.id)));
         return first >= 0 && missing.every((n) => notes.indexOf(n) > first) ? "waits" : "copy";
       });
-      if (brought === "brought") { read++; continue; }
+      // A note on the request that couldn't be written keeps it owed, whether this message's note came, waits or goes as it is.
+      if (brought === "brought") { if (notesFailed) markOwed(target.receipt); read++; continue; }
       if (brought === "waits") { waited++; owe(target.receipt, message); continue; }
       // The request's other notes stay owed whatever becomes of this message's own copy (its going through doesn't stand for them), so a
       // request settled here is read again and they still come.

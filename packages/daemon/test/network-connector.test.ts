@@ -7633,6 +7633,29 @@ describe("network connector", () => {
         expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-carry-order'").get()).toEqual({ settled: 1, outcome: "local_closed" });
       });
 
+      // Red before: the message's note came by its transition and was counted brought, so the later note that failed was never marked owed,
+      // and on a request closed here nothing read it again.
+      it("on a request closed here, a note the read brought while a later one failed: the later note stays owed and comes, each once, and the request settles again", async () => {
+        const b = bind(), X = await closedHere(b, "req-brought-closed");
+        note(X, DANA, "First: which branch?");
+        note(X, DANA, "Second: never mind, main.");
+        const create = repo.create.bind(repo);
+        let once = true;
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (once && input.summary?.includes("Second: never mind, main.")) { once = false; throw new Error("disk full"); }
+          return create(input);
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        carry = [copyOf(X, "Dana", notes.get(X)![0]!.at, "First: which branch?")];
+        await pass(b.id);
+        await pass(b.id);
+        await pass(b.id);
+        spy.mockRestore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: First: which branch?", "Dana noted on your network request: Second: never mind, main."]);
+        expect(noteLines("req-brought-closed")).toEqual(["Dana, on the network: First: which branch?", "Dana, on the network: Second: never mind, main."]);
+        expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-brought-closed'").get()).toEqual({ settled: 1, outcome: "local_closed" });
+      });
+
       // Red before: the queue erased a delivered note's item (retention that deletes rows, or an erasure by id) while its request stayed
       // open; each pass tried to write that id again, the queue refused it every time, and the notes after it never came.
       it("a delivered note whose item the queue erased, on a request still open, isn't written again, and the notes after it still come", async () => {
