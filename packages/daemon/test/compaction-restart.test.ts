@@ -899,6 +899,23 @@ describe('#4909: a seat latched by a restore above its threshold re-arms once it
   expect(e.rearmAutomaticThreshold(seat)).toBe(true);
   f.advance(1000);expect(await e.maybeAutoCompact(sample(f,90))).toEqual({triggered:true});
  });
+
+ it('a restore that carries its audit (with_restore) re-arms on the same growth',async()=>{
+  const f=fixture();f.policy.thresholdPercent=38;f.policy.postRestoreAuditMode='with_restore';
+  const e=f.daemon();await e.maybeAutoCompact(sample(f,95));completeMap(e);await e.maybeAutoCompact(sample(f,95));
+  expect(compacts(f)).toHaveLength(1);
+  const old=sample(f,95);
+  for(let i=0;i<3;i++)await e.maybeAutoCompact(old);
+  expect(restores(f)).toHaveLength(1);expect(audits(f)).toHaveLength(0);
+  expect((await stateOf(e)).automaticThresholdLatch).toMatchObject({reason:'waiting_for_reading'});
+  f.advance(1000);
+  expect(await e.maybeAutoCompact(sample(f,56))).toEqual({triggered:false,reason:'post_restore_cooldown'});
+  f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT);
+  expect(await e.maybeAutoCompact(sample(f,65))).toEqual(latched);
+  f.advance(1000);
+  expect(await e.maybeAutoCompact(sample(f,66))).toEqual({triggered:true});
+  expect(prepPrompts(f)).toHaveLength(2);
+ });
 });
 
 it('#4839: a restart after the restore audit keeps the post-restore cooldown: a high sample prepares no new compaction until it has run',async()=>{
