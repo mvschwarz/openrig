@@ -7,7 +7,8 @@ consume ANOTHER tree's source — a false-green generator, not an inconvenience.
 ## What actually happens
 
 A per-worktree install creates `node_modules/@openrig/<pkg>` as a RELATIVE symlink
-(`-> ../../packages/<pkg>`). Relative links resolve against the directory they live in, so:
+(`-> ../../packages/<dir>`, e.g. `@openrig/daemon -> ../../packages/daemon`, `@openrig/studio-ui -> ../../packages/studio`).
+Relative links resolve against the directory they live in, so:
 
 | setup | `@openrig/daemon` resolves to | verdict |
 |---|---|---|

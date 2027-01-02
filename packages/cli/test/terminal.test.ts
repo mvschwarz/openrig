@@ -319,6 +319,30 @@ describe("rig terminal CLI", () => {
     expect(call!.path).toContain("provider=herdr");
   });
 
+  it("status --json passes the daemon's seat pin report through unchanged", async () => {
+    const payload = {
+      providers: [{ name: "herdr", status: "ok", liveness: "alive" }],
+      following: [],
+      pins: [{
+        session: "seat@rig",
+        window: "@1",
+        pin: { width: 160, height: 50 },
+        tile: { width: 100, height: 29 },
+        tiles: { writable: 1, readOnly: 0 },
+        focusFitted: false,
+        state: "drift",
+      }],
+      handFixed: 2,
+    };
+    const { deps, calls } = makeDeps({ routes: { "GET /api/terminal/status": { status: 200, data: payload } } });
+    const program = createProgram({ terminalDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "terminal", "status", "--json"]);
+    expect(calls).toEqual([{ method: "GET", path: "/api/terminal/status" }]);
+    expect(JSON.parse(logs[0]!)).toEqual(payload);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it.each([
     { label: "--session work", argv: ["--session", "work"], code: "unsupported_terminal_session" },
     { label: "--provider tmux", argv: ["--provider", "tmux"], code: "close_unsupported" },

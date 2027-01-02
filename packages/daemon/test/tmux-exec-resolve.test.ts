@@ -181,7 +181,11 @@ describe.skipIf(process.platform === "win32")("tmux binary resolution", { timeou
 
   it("runs each command at most once after a spawn error, as often as the shell transport, and never again after tmux itself failed", async () => {
     const broken = dir("once-broken"), counted = dir("once-counted"), log = path.join(root, "once.log");
-    const runs = () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : [];
+    // The argv transport fences a key write on its client (a load-buffer its client reads, then the write): a run is
+    // counted by the write it carries.
+    const fence = /^load-buffer -b openrig_fence_\S+ \S+ ; delete-buffer -b openrig_fence_\S+ ; /;
+    const lines = () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : [];
+    const runs = () => lines().map((line) => line.replace(fence, ""));
     fs.writeFileSync(path.join(broken, "tmux"), `#!${path.join(root, "missing-interpreter")}\n`, { mode: 0o755 });
     fs.writeFileSync(path.join(counted, "tmux"), `#!/bin/sh\necho "$*" >> "${log}"\n[ "$1" = fail ] && { echo "tmux failed" >&2; exit 1; }\necho ok\n`, { mode: 0o755 });
     vi.stubEnv("PATH", `${broken}:${counted}:/usr/bin:/bin`);
@@ -201,6 +205,7 @@ describe.skipIf(process.platform === "win32")("tmux binary resolution", { timeou
     const before = runs().length;
     expect(await execArgvCommand(["tmux", "send-keys", "after-gone"])).toBe("ok\n");
     expect(runs().slice(before)).toEqual(["send-keys after-gone"]);
+    expect(lines().at(-1)).toMatch(fence);
 
     // tmux ran and failed: never run again.
     vi.stubEnv("PATH", `${counted}:/usr/bin:/bin`);

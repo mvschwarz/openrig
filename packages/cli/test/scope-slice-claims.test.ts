@@ -441,4 +441,268 @@ describe("public slice creation ordinal claims", () => {
     }
     expect(successful([await create("retry")])[0]!.id).toBe("OPR.0.3.2.2");
   });
+
+  // A sibling's authored ID need not match its folder number.
+  function sibling(folder: string, id: string, missionDir: string = mission) {
+    const dir = path.join(missionDir, folder);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "README.md"), `---\nid: ${id}\n---\n# sibling\n`);
+  }
+
+  it.each(["slices", "closed"])("an ID ahead of its folder number under %s/ is not reused", async (bucket) => {
+    sibling(`${bucket}/02-ahead`, "OPR.0.3.2.3");
+    const slice = successful([await create("next")])[0]!;
+    expect(slice.name).toBe("04-next");
+    expect(slice.id).toBe("OPR.0.3.2.4");
+  });
+
+  it("creates running at once all pass an ID ahead of its folder number", async () => {
+    sibling("slices/02-ahead", "OPR.0.3.2.4");
+    const results = await Promise.all(Array.from({ length: 4 }, (_, index) => create(`at-once-${index}`)));
+    const slices = successful(results);
+    expect(slices.map((slice) => slice.id).sort())
+      .toEqual(["OPR.0.3.2.5", "OPR.0.3.2.6", "OPR.0.3.2.7", "OPR.0.3.2.8"]);
+    for (const slice of slices) expect(Number(slice.name.split("-")[0])).toBe(Number(slice.id.split(".").pop()));
+  }, batchesTimeout(1));
+
+  it("the number at the end of any recorded ID counts, whatever its prefix", async () => {
+    sibling("slices/02-moved-in", "OPR.0.3.9.40");
+    const slice = successful([await create("next")])[0]!;
+    expect(slice).toMatchObject({ name: "41-next", id: "OPR.0.3.2.41" });
+  });
+
+  it.each([
+    ["ten digits", "1234567890"],
+    ["past the safe integers", "9007199254740992"],
+    ["too long for a number", "9".repeat(400)],
+  ])("an ID ending in %s is not counted as a slice number", async (_length, tail) => {
+    sibling("slices/02-long", `OPR.0.3.2.${tail}`);
+    const slice = successful([await create("next")])[0]!;
+    expect(slice).toMatchObject({ name: "03-next", id: "OPR.0.3.2.3" });
+  });
+
+  it("a new ID steps over a longer number that a sibling already records", async () => {
+    sibling("slices/02-nine-digits", "OPR.0.3.2.999999999");
+    sibling("slices/03-ten-digits", "OPR.0.3.2.1000000000");
+    sibling("slices/04-the-one-after", "OPR.0.3.2.1000000001");
+    const slice = successful([await create("next")])[0]!;
+    expect(slice).toMatchObject({ name: "1000000002-next", id: "OPR.0.3.2.1000000002" });
+  });
+
+  it("stops with an error instead of looping when no safe number is left", async () => {
+    sibling("slices/9007199254740991-long", "OPR.0.3.2.9007199254740992");
+    const result = await create("next");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout + result.stderr).toContain("No safe slice number is left");
+  });
+
+  it("never numbers a slice past the safe integers, with no recorded ID in the way", async () => {
+    sibling("slices/9007199254740991-long", "OPR.0.3.2.9007199254740991");
+    const result = await create("next");
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout + result.stderr).toContain("No safe slice number is left");
+  });
+
+  it("a create that loses its claim reads recorded IDs again", async () => {
+    // Just before this creator claims 02, another one takes 02 and records an ID that ends in 3.
+    const winner = path.join(mission, "slices", "02-winner");
+    const injected = path.join(root, "lose-first-claim.mjs");
+    fs.writeFileSync(injected, `
+      import fs from "node:fs";
+      const original = fs.openSync.bind(fs);
+      let lost = false;
+      fs.openSync = (file, flags, mode) => {
+        if (!lost && flags === "wx" && String(file).endsWith(".nn-02")) {
+          lost = true;
+          fs.closeSync(original(file, "wx"));
+          fs.mkdirSync(${JSON.stringify(winner)});
+          fs.writeFileSync(${JSON.stringify(path.join(winner, "README.md"))}, "---\\nid: OPR.0.3.2.3\\n---\\n# winner\\n");
+        }
+        return original(file, flags, mode);
+      };
+    `);
+    const slice = successful([await create("loser", [], injected)])[0]!;
+    expect(slice).toMatchObject({ name: "04-loser", id: "OPR.0.3.2.4" });
+    expect(fs.existsSync(winner)).toBe(true);
+  });
+
+  // The orderings of creates that share a number. The stale claim, repair and incomplete-scaffold
+  // tests above cover a create that dies after its claim.
+
+  /** A preload for one creator: each `body` runs once inside it, just before it claims that number. */
+  function beforeClaim(name: string, bodies: Record<string, string>) {
+    const file = path.join(root, `${name}.mjs`);
+    fs.writeFileSync(file, `
+      import fs from "node:fs";
+      import { execFileSync } from "node:child_process";
+      const original = fs.openSync.bind(fs);
+      const pending = new Map([
+        ${Object.entries(bodies).map(([nn, body]) => `[".nn-${nn}", () => { ${body} }]`).join(",\n")}
+      ]);
+      fs.openSync = (file, flags, mode) => {
+        for (const [marker, body] of pending) {
+          if (flags === "wx" && String(file).endsWith(marker)) { pending.delete(marker); body(); }
+        }
+        return original(file, flags, mode);
+      };
+    `);
+    return file;
+  }
+
+  /** Preload source that runs a whole competing create, from its count to its membership. */
+  function competingCreate(slug: string) {
+    const args = [
+      fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+      "scope", "slice", "create", "release-0.3.2", slug, "--workspace", workspace, "--json",
+    ];
+    return `execFileSync(process.execPath, ${JSON.stringify(args)}, { env: ${JSON.stringify(ownedEnv)}, timeout: 30000 });`;
+  }
+
+  /** Preload source that records `id` on the existing slice, as a hand edit would. */
+  function recordId(id: string) {
+    const readme = path.join(mission, "slices", "01-existing", "README.md");
+    return `fs.writeFileSync(${JSON.stringify(readme)}, ${JSON.stringify(`---\nid: ${id}\n---\n# existing slice\n`)});`;
+  }
+
+  it.each([
+    ["nothing else changes", null, ["OPR.0.3.2.2", "OPR.0.3.2.3"]],
+    ["an ID is then recorded ahead", "OPR.0.3.2.3", ["OPR.0.3.2.2", "OPR.0.3.2.4"]],
+    ["their number is then recorded as an ID", "OPR.0.3.2.2", ["OPR.0.3.2.3", "OPR.0.3.2.4"]],
+  ])("two creates at once that counted the same number, where %s", async (_case, recorded, expected) => {
+    const go = path.join(root, "go");
+    const slugs = ["first", "second"];
+    const counted = slugs.map((slug) => path.join(root, `counted-${slug}`));
+    // Both processes wait at their first claim, so both hold a count of 02 when the test lets them go.
+    const held = slugs.map((slug, index) => beforeClaim(`held-${slug}`, {
+      "02": `
+        fs.writeFileSync(${JSON.stringify(counted[index])}, "");
+        const pause = new Int32Array(new SharedArrayBuffer(4));
+        const end = Date.now() + 30000;
+        while (!fs.existsSync(${JSON.stringify(go)})) {
+          if (Date.now() > end) throw new Error("never released");
+          Atomics.wait(pause, 0, 0, 10);
+        }
+      `,
+    }));
+    const running = Promise.all(slugs.map((slug, index) => create(slug, [], held[index])));
+    const end = Date.now() + 30_000;
+    while (!counted.every((file) => fs.existsSync(file)) && Date.now() < end) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const bothCounted = counted.every((file) => fs.existsSync(file));
+    if (recorded !== null) sibling("slices/01-existing", recorded);
+    fs.writeFileSync(go, "");
+    const results = await running;
+    expect(bothCounted).toBe(true);
+    expect(successful(results).map((slice) => slice.id).sort()).toEqual(expected);
+  }, batchesTimeout(1));
+
+  it("a create that loses its claim twice keeps counting", async () => {
+    const injected = beforeClaim("lose-twice", { "02": competingCreate("taker-a"), "03": competingCreate("taker-b") });
+    const slice = successful([await create("loser", [], injected)])[0]!;
+    expect(slice).toMatchObject({ name: "04-loser", id: "OPR.0.3.2.4" });
+  }, batchesTimeout(1));
+
+  it("a create that claims its number after another took a higher one keeps its own", async () => {
+    const injected = beforeClaim("other-ahead", { "02": `${recordId("OPR.0.3.2.5")} ${competingCreate("other")}` });
+    const slice = successful([await create("next", [], injected)])[0]!;
+    expect(slice).toMatchObject({ name: "02-next", id: "OPR.0.3.2.2" });
+    expect(readFrontmatter(path.join(mission, "slices", "06-other", "SPEC.md")).id).toBe("OPR.0.3.2.6");
+  }, batchesTimeout(1));
+
+  it("an ID recorded between the count and the claim is not given out again", async () => {
+    const injected = beforeClaim("recorded-late", { "02": recordId("OPR.0.3.2.2") });
+    const slice = successful([await create("next", [], injected)])[0]!;
+    expect(slice).toMatchObject({ name: "03-next", id: "OPR.0.3.2.3" });
+    // The claim on 02 stays, so that number is not handed out later either.
+    expect(fs.existsSync(path.join(mission, "slices", ".nn-02"))).toBe(true);
+  });
+
+  it.each(["slices", "closed"])("a folder that takes the number under %s/ between the count and the claim is passed", async (bucket) => {
+    const byHand = path.join(mission, bucket, "02-by-hand");
+    const injected = beforeClaim("folder-late", { "02": `fs.mkdirSync(${JSON.stringify(byHand)}, { recursive: true });` });
+    const slice = successful([await create("next", [], injected)])[0]!;
+    expect(slice).toMatchObject({ name: "03-next", id: "OPR.0.3.2.3" });
+  });
+
+  it("a number freed between the count and the claim changes nothing", async () => {
+    const existing = path.join(mission, "slices", "01-existing");
+    const injected = beforeClaim("freed", { "02": `fs.rmSync(${JSON.stringify(existing)}, { recursive: true });` });
+    const slice = successful([await create("next", [], injected)])[0]!;
+    expect(slice).toMatchObject({ name: "02-next", id: "OPR.0.3.2.2" });
+  });
+
+  it("a create that dies between the count and the claim takes no number", async () => {
+    const injected = beforeClaim("dies", { "02": "process.exit(7);" });
+    expect((await create("dies", [], injected)).exitCode).toBe(7);
+    expect(fs.existsSync(path.join(mission, "slices", ".nn-02"))).toBe(false);
+    const slice = successful([await create("next")])[0]!;
+    expect(slice).toMatchObject({ name: "02-next", id: "OPR.0.3.2.2" });
+  });
+
+  it.each([
+    ["before its folder check", false],
+    ["between its folder and manifest checks", true],
+  ])("a create with the same slug that finishes %s does not get this one refused", async (_point, afterCheck) => {
+    const ref = "slices/01-existing/slice.yaml";
+    fs.writeFileSync(path.join(mission, ref), "kind: slice\n");
+    fs.writeFileSync(path.join(mission, "mission.yaml"), YAML.stringify({
+      kind: "mission", composition: { slices: [{ ref, order: 10, active: false }] },
+    }));
+    const injected = path.join(root, "same-slug.mjs");
+    fs.writeFileSync(injected, `
+      import fs from "node:fs";
+      import { execFileSync } from "node:child_process";
+      const original = fs.existsSync.bind(fs);
+      let done = false;
+      fs.existsSync = (file) => {
+        if (done || String(file) !== ${JSON.stringify(path.join(mission, "slices", "02-same"))}) return original(file);
+        done = true;
+        const before = original(file);
+        ${competingCreate("same")}
+        return ${afterCheck ? "before" : "original(file)"};
+      };
+    `);
+    const slice = successful([await create("same", [], injected)])[0]!;
+    expect(slice).toMatchObject({ name: "03-same", id: "OPR.0.3.2.3" });
+    expect(readFrontmatter(path.join(mission, "slices", "02-same", "SPEC.md")).id).toBe("OPR.0.3.2.2");
+  }, batchesTimeout(1));
+
+  function cli(args: string[]) {
+    return JSON.parse(execFileSync(process.execPath, [
+      fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+      "scope", ...args, "--workspace", workspace, "--json",
+    ], { env: ownedEnv, encoding: "utf8", timeout: CREATE_LIMIT_MS }));
+  }
+
+  it("a second slice gets a free ID after the first one's ID is edited ahead (issue 5525 steps)", () => {
+    cli(["mission", "create", "demo"]);
+    const first = cli(["slice", "create", "demo", "first"]).slice;
+    expect(first.name).toBe("01-first");
+    expect(first.id).toMatch(/\.1$/);
+    const spec = path.join(workspace, "missions", "demo", "slices", "01-first", "SPEC.md");
+    const edited = first.id.replace(/\.1$/, ".2");
+    fs.writeFileSync(spec, fs.readFileSync(spec, "utf8").replace(first.id, edited));
+    expect(readFrontmatter(spec).id).toBe(edited);
+    const second = cli(["slice", "create", "demo", "second"]).slice;
+    expect(second.id).toBe(first.id.replace(/\.1$/, ".3"));
+    expect(second.name).toBe("03-second");
+  });
+
+  it.each([
+    ["move", "moved"],
+    ["ship", "shipped"],
+  ])("a %s into a mission with an ID ahead of its folder number does not reuse it", (verb, result) => {
+    const destination = path.join(workspace, "missions", "release-0.3.3");
+    fs.mkdirSync(destination, { recursive: true });
+    fs.writeFileSync(path.join(destination, "README.md"), "---\nid: OPR.0.3.3\n---\n# destination\n");
+    sibling("slices/01-ahead", "OPR.0.3.3.2", destination);
+    execFileSync("git", ["-C", root, "add", "internal-docs"], { env: ownedEnv });
+    execFileSync("git", [
+      "-C", root, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base",
+    ], { env: ownedEnv });
+    const output = cli(["slice", verb, "01-existing", "release-0.3.3", "--mission", "release-0.3.2"]);
+    expect(output[result].to).toMatchObject({ name: "03-existing", id: "OPR.0.3.3.3" });
+    expect(readFrontmatter(path.join(destination, "slices", "03-existing", "README.md")).id).toBe("OPR.0.3.3.3");
+  });
 });

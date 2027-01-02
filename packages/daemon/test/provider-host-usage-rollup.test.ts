@@ -162,6 +162,161 @@ describe("S-A host-level usage rollup (pure)", () => {
     expect(r.unknownReason).toBeTruthy();
   });
 
+  describe("#5537: only current, readable readings decide the claude row", () => {
+    const YESTERDAY = "2026-08-04T00:00:00.000Z";
+    const PASSED = "2026-08-04T23:59:00.000Z";
+    const claude = (...signals: ProviderSignal[]) => rowFor(rollupHostUsage({ signals, codexProfilesPresent: false, now: NOW }), "claude");
+    const atLimit = codexEventRow({ provider: "claude", accountRef: undefined, seatSession: "a@r" });
+
+    it.each([-5, 250, NaN, Infinity])("a used percentage of %s is unknown and names the value; the provider's own limit event still counts", (used) => {
+      const r = claude(claudeRow("a@r", used));
+      expect(r.state).toBe("explicit_unknown");
+      expect(r.unknownReason).toBe(`unreadable_reading: a@r's five_hour window reported ${used}, not a percentage from 0 to 100`);
+      expect(r.windows).toEqual([expect.objectContaining({ usedPercent: used, asOf: NOW, seatSession: "a@r" })]);
+      expect(claude(claudeRow("a@r", used), atLimit).state).toBe("limited");
+    });
+
+    it("0 and 100 are readings: 0 is ok, 100 is limited", () => {
+      expect(claude(claudeRow("a@r", 0)).state).toBe("ok");
+      expect(claude(claudeRow("a@r", 100))).toMatchObject({ state: "limited", resetsAt: RESETS });
+    });
+
+    it("an unreadable reading beside a current one leaves the current one to decide", () => {
+      expect(claude(claudeRow("a@r", 250), claudeRow("b@r", 85)).state).toBe("nearing");
+    });
+
+    it("a reset time that can't be read is unknown below 100%; at 100% the row is limited with no lift time", () => {
+      for (const used of [40, 99]) {
+        const r = claude(claudeRow("a@r", used, { resetsAt: "soon" }));
+        expect(r.state).toBe("explicit_unknown");
+        expect(r.unknownReason).toBe(`unreadable_reading: a@r's five_hour window reported a reset time that can't be read: "soon"`);
+      }
+      const limited = claude(claudeRow("a@r", 100, { resetsAt: "soon" }));
+      expect(limited.state).toBe("limited");
+      expect(limited).not.toHaveProperty("resetsAt");
+      expect(claude(claudeRow("a@r", 10, { resetsAt: undefined })).state).toBe("ok");
+    });
+
+    it("a 100% whose reset can't be read decides only while it is current: an old one is unknown", () => {
+      const r = claude(claudeRow("a@r", 100, { resetsAt: "soon", asOf: YESTERDAY }));
+      expect(r.state).toBe("explicit_unknown");
+      expect(r.unknownReason).toBe(`stale_reading: a@r's five_hour window was last read at ${YESTERDAY}`);
+    });
+
+    it("an old 10% is unknown, not ok, and stays visible with its time", () => {
+      const r = claude(claudeRow("a@r", 10, { asOf: YESTERDAY }));
+      expect(r.state).toBe("explicit_unknown");
+      expect(r.unknownReason).toBe(`stale_reading: a@r's five_hour window was last read at ${YESTERDAY}`);
+      expect(r.windows).toEqual([expect.objectContaining({ usedPercent: 10, asOf: YESTERDAY })]);
+    });
+
+    it("a reading is current until its own staleAfter; without one, for 15 minutes", () => {
+      const ago = (minutes: number) => new Date(Date.parse(NOW) - minutes * 60_000).toISOString();
+      expect(claude(claudeRow("a@r", 10, { asOf: ago(15) })).state).toBe("ok");
+      expect(claude(claudeRow("a@r", 10, { asOf: ago(16) })).state).toBe("explicit_unknown");
+      expect(claude(claudeRow("a@r", 10, { asOf: ago(60), staleAfter: ago(-1) })).state).toBe("ok");
+      expect(claude(claudeRow("a@r", 10, { asOf: ago(2), staleAfter: ago(1) })).state).toBe("explicit_unknown");
+    });
+
+    it("a reading whose reset has passed is unknown, also at 100%", () => {
+      for (const used of [10, 100]) {
+        const r = claude(claudeRow("a@r", used, { resetsAt: PASSED }));
+        expect(r.state).toBe("explicit_unknown");
+        expect(r.unknownReason).toBe(`stale_reading: a@r's five_hour window reset at ${PASSED} and was last read at ${NOW}`);
+      }
+    });
+
+    it("an old 100% stays limited until its reset, unless a current reading of the same window says otherwise", () => {
+      const old = claudeRow("a@r", 100, { asOf: YESTERDAY });
+      expect(claude(old)).toMatchObject({ state: "limited", resetsAt: RESETS });
+      expect(claude(old, claudeRow("b@r", 20)).state).toBe("ok");
+      expect(claude({ ...old, resetsAt: PASSED }).state).toBe("explicit_unknown");
+      expect(claude({ ...old, resetsAt: undefined }).state).toBe("explicit_unknown");
+    });
+
+    it("an old weekly 100% holds the row beside a current five-hour 20%", () => {
+      const weeklyReset = "2026-08-07T00:00:00.000Z";
+      const old = claudeRow("a@r", 100, { window: "weekly", resetsAt: weeklyReset, asOf: YESTERDAY });
+      expect(claude(old, claudeRow("a@r", 20))).toMatchObject({ state: "limited", resetsAt: weeklyReset });
+    });
+
+    const weekly = (used: number, over: Partial<ProviderSignal> = {}) => claudeRow("a@r", used, { window: "weekly", ...over });
+
+    it("a limited row gives no lift time while another window may be exhausted with a reset nobody knows", () => {
+      const five = claudeRow("a@r", 100);
+      for (const other of [
+        weekly(100, { resetsAt: "unknown" }),
+        weekly(100, { resetsAt: "unknown", asOf: YESTERDAY }),
+        weekly(100, { resetsAt: undefined, asOf: YESTERDAY }),
+        weekly(250),
+      ]) {
+        const r = claude(five, other);
+        expect(r.state).toBe("limited");
+        expect(r).not.toHaveProperty("resetsAt");
+      }
+    });
+
+    it("another window keeps the lift time when it isn't at its limit, has reset, or has a current reading", () => {
+      const five = claudeRow("a@r", 100);
+      for (const others of [
+        [weekly(30, { resetsAt: "unknown" })],
+        [weekly(100, { resetsAt: PASSED })],
+        [weekly(250, { resetsAt: PASSED })],
+        [weekly(250), { ...weekly(20), seatSession: "b@r" }],
+      ]) {
+        expect(claude(five, ...others)).toMatchObject({ state: "limited", resetsAt: RESETS });
+      }
+    });
+
+    it("a weekly 100% whose reset can't be read limits the row beside a lower window", () => {
+      const r = claude(claudeRow("a@r", 20), weekly(100, { resetsAt: "unknown" }));
+      expect(r.state).toBe("limited");
+      expect(r).not.toHaveProperty("resetsAt");
+    });
+
+    it("the row isn't ok while a window it was given has no usable reading; nearing and limited still hold", () => {
+      const cases: Array<[ProviderSignal, string]> = [
+        [weekly(250), "unreadable_reading: a@r's weekly window reported 250, not a percentage from 0 to 100"],
+        [weekly(30, { resetsAt: "unknown" }), `unreadable_reading: a@r's weekly window reported a reset time that can't be read: "unknown"`],
+        [weekly(30, { asOf: YESTERDAY }), `stale_reading: a@r's weekly window was last read at ${YESTERDAY}`],
+        [weekly(30, { resetsAt: PASSED }), `stale_reading: a@r's weekly window reset at ${PASSED} and was last read at ${NOW}`],
+        [weekly(100, { resetsAt: undefined, asOf: YESTERDAY }), `stale_reading: a@r's weekly window was last read at ${YESTERDAY}`],
+      ];
+      for (const [other, unknownReason] of cases) {
+        expect(claude(claudeRow("a@r", 20), other)).toMatchObject({ state: "explicit_unknown", unknownReason });
+        expect(claude(claudeRow("a@r", 85), other).state).toBe("nearing");
+        expect(claude(claudeRow("a@r", 20), other, atLimit).state).toBe("limited");
+        // Another seat's current reading of that window decides it.
+        expect(claude(claudeRow("a@r", 20), other, { ...weekly(20), seatSession: "b@r" }).state).toBe("ok");
+      }
+    });
+
+    it("of two windows without a usable reading, the unreadable one is named before the old one", () => {
+      const old = claudeRow("a@r", 30, { window: "monthly", asOf: YESTERDAY });
+      expect(claude(claudeRow("a@r", 20), old, weekly(250)).unknownReason).toBe("unreadable_reading: a@r's weekly window reported 250, not a percentage from 0 to 100");
+    });
+
+    it("missing, stale, unreadable and conflicting each give their own reason", () => {
+      const reasons = [
+        claude(claudeRow("a@r", undefined)),
+        claude(claudeRow("a@r", 10, { asOf: YESTERDAY })),
+        claude(claudeRow("a@r", 250)),
+        claude(claudeRow("a@r", 10), claudeRow("b@r", 10, { resetsAt: "2026-08-05T04:00:00.000Z" })),
+      ].map((r) => { expect(r.state).toBe("explicit_unknown"); return r.unknownReason!; });
+      expect(reasons[0]).toBe("statusline_cache_absent");
+      expect(reasons[1]).toMatch(/^stale_reading: /);
+      expect(reasons[2]).toMatch(/^unreadable_reading: /);
+      expect(reasons[3]).toMatch(/conflict/i);
+    });
+
+    it("an old reading with another reset is no conflict beside a current one", () => {
+      const r = claude(claudeRow("a@r", 30), claudeRow("b@r", 90, { asOf: YESTERDAY, resetsAt: "2026-08-05T06:30:00.000Z" }));
+      expect(r.state).toBe("ok");
+      expect(r.anomalies).toEqual([]);
+      expect(r.windows).toHaveLength(2);
+    });
+  });
+
   it("codex: a FRESH at-limit event → limited (exhaustion evidence; resets_at absent is honest)", () => {
     const rows = rollupHostUsage({
       signals: [codexEventRow()],

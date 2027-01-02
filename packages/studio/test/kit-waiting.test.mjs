@@ -43,3 +43,36 @@ test("the slow places use it: Work, Agents (the list, a machine's group, a conve
   assert.match(read("agents/machine-seat.mjs"), /reading: `Reading \$\{who\.agent\}'s conversation on \$\{who\.machineName \?\? who\.machine\}…`/, "another machine's: named");
   for (const p of ["needs/index.mjs", "files/index.mjs", "accounts/index.mjs"]) assert.match(read(p), /trusted\(waiting\(/, p);
 });
+
+// The kit's 1.35.3 fix, as the kit's home Studio has it: a busy Add a location card has room for one line, so the waiting mark's 15 s line
+// (.or-wait-long) is left out there instead of spilling out of the card; the moving mark still says it's checking.
+test("Add a location's busy card leaves the waiting mark's 15 s line out (it can't fit the card's one line)", () => {
+  const studio = fs.readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  assert.match(studio, /\.ad-act \.or-wait-long\{display:none\}/);
+});
+
+// The kit's keyboard state (1.36.0): while an on-screen keyboard is up on a phone the bottom bar isn't drawn, so Studio's frame drops the room
+// it keeps for that bar too, and the page (a conversation's box) gets the space back. With the bar showing, the room stays.
+// Checked as the cascade has it, not by one selector's spelling: a page rule on ::part(frame) beats the kit's own shadow rule whatever its
+// specificity, so with the keyboard up no studio.css rule that matches the frame may set its bottom padding (the kit's gap then stands).
+test("on a phone, Studio's frame keeps the bottom bar's room only while the bar is drawn, not while the keyboard is up", () => {
+  const studio = fs.readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  // Every studio.css rule that sets the frame's bottom padding, with the attributes its selector needs and refuses.
+  const rules = [];
+  for (const [, sels, body] of studio.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const decl = [...body.matchAll(/(?:^|;)\s*(padding-bottom|padding|padding-block|padding-block-end)\s*:\s*([^;]+)/g)];
+    if (!decl.length) continue;
+    for (const sel of sels.split(",").map((x) => x.trim()).filter((x) => x.includes("::part(frame)"))) {
+      const m = /^#studio > openrig-shell((?:\[[a-z-]+\]|:not\(\[[a-z-]+\]\))*)::part\(frame\)$/.exec(sel);
+      assert.ok(m, `a frame padding rule this test can read: ${sel}`);
+      const need = [...m[1].matchAll(/(?<!not\()\[([a-z-]+)\]/g)].map((x) => x[1]), refuse = [...m[1].matchAll(/:not\(\[([a-z-]+)\]\)/g)].map((x) => x[1]);
+      rules.push({ sel, need, refuse, value: decl.at(-1)[2].trim(), spec: need.length + refuse.length });
+    }
+  }
+  // The winner for one state of the shell's attributes: the most specific matching rule, then the later one; none means the kit's own rule.
+  const effective = (attrs) => rules.filter((r) => r.need.every((a) => attrs.includes(a)) && !r.refuse.some((a) => attrs.includes(a)))
+    .reduce((w, r) => (!w || r.spec >= w.spec ? r : w), null)?.value ?? "the kit's own";
+  assert.equal(effective(["narrow"]), "calc(72px + env(safe-area-inset-bottom, 0px))", "the bar showing: its room stays");
+  assert.equal(effective(["narrow", "keyboard"]), "the kit's own", "the keyboard up: nothing in studio.css sets the frame's bottom padding");
+  assert.equal(effective([]), "0", "wide: no bottom padding, as before");
+});

@@ -1,10 +1,11 @@
-import { selectedCorePluginDir, pluginPathsOf } from "./claude-core-plugin-env.js";
+import { claudeSideloadEnabled, selectedCorePluginDir, pluginPathsOf } from "./claude-core-plugin-env.js";
+import { conversationRecordLine, type PiRestoreForecast } from "./pi-conversation-record.js";
 import type { DesiredClaudeActivityHooks } from "./desired-claude-activity-hooks.js";
 import { deriveRelayEvents, parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
 import { claudeActivityRelayPath } from "./claude-activity-hooks.js";
 import { existsSync, accessSync, constants } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { getCompatibleOpenRigPath } from "../openrig-compat.js";
+import { getCompatibleOpenRigPath, userHome } from "../openrig-compat.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry } from "./builtin-startup-files.js";
 import { SEAT_STARTUP_BLOCKERS, validatePreRestore } from "./restore-preconditions.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
@@ -252,15 +253,18 @@ export interface RestoreCheckDeps {
       notRestoredNodeIds?: string[] }
     | { unavailable: string; poolState?: ReturnType<typeof readRestorePoolState>; stoppedBeforeStart?: ReadonlySet<string> };
   /** #5224: whether a tokenless seat's latest occupant is a built-in Pi one whose own launch named a session file Pi has
-   *  written (pi-written-conversation.ts), which restore resumes. Absent, such a seat stops as restore's rule says. */
-  writtenPiConversation?: (node: NodeInventoryEntry) => boolean;
+   *  written (pi-written-conversation.ts), which restore resumes, and otherwise what its conversation record says
+   *  (pi-conversation-record.ts). Absent, such a seat stops as restore's rule says. */
+  writtenPiConversation?: (node: NodeInventoryEntry) => PiRestoreForecast;
   /** Probe daemon health: returns { healthy: boolean; evidence: string } */
   probeDaemonHealth: () => { healthy: boolean; evidence: string };
   /** Filesystem probes */
   exists: (path: string) => boolean;
   /** Read a declaration/config file. Kept injectable so restore-check remains testable and source-safe. */
   readFile: (path: string) => string;
-  /** Shared-docs root for rig spec path resolution. */
+  /** The rig spec path recorded by the rig's latest spec launch; null when no launch recorded one. */
+  getRecordedSpecSource?: (rigId: string) => string | null;
+  /** Shared-docs root for rig spec path resolution, used when no launch spec is recorded. */
   substrateRoot?: string;
   /** Read-only probe of the daemon SQLite queue store. */
   probeQueueStore?: () => QueueStoreProbeResult;
@@ -341,6 +345,8 @@ export class RestoreCheckService {
       ]);
     }
     checks.push(daemonCheck);
+    // #3245: one read of launch.claude_sideload for the whole check.
+    const claudeSideload = claudeSideloadEnabled();
     checks.push(this.checkStateDirWritable());
     const hostInfraCheck = this.checkHostInfraDeclaration();
     checks.push(hostInfraCheck.check);
@@ -467,7 +473,7 @@ export class RestoreCheckService {
           rigChecks.push(queueCheck);
         }
         if (!opts.noHooks) {
-          const hooksCheck = this.checkHooks(node);
+          const hooksCheck = this.checkHooks(node, claudeSideload);
           checks.push(hooksCheck);
           rigChecks.push(hooksCheck);
         }
@@ -969,13 +975,15 @@ export class RestoreCheckService {
   /** What restore does with a seat that isn't running and ready: leaves it as it is, brings it back (saved startup context,
    *  or a resume), can't be told because restore's inputs couldn't be read, or none of these (null). */
   private restoreFate(node: NodeInventoryEntry, roster: Set<string> | null | undefined, inputsUnknown: boolean):
-    { leaves: string } | { brings: string } | { unknown: string } | null {
+    { leaves: string } | { brings: string } | { unknown: string } | { record: string } | null {
     const leaves = this.restoreLeaves(node, roster);
     if (leaves) return { leaves };
     if (inputsUnknown) return { unknown: "restore's inputs couldn't be read, so what restore does with this seat is unknown" };
     if (restoreStopsWithoutResumeToken(node)) {
       // #5224, as restore does: a built-in Pi occupant whose own launch named a session file Pi has written resumes it.
-      return this.deps.writtenPiConversation?.(node) ? { brings: "restore resumes the session file Pi wrote for it, though no resume token was recorded" } : null;
+      const pi = this.deps.writtenPiConversation?.(node);
+      if (pi?.written) return { brings: "restore resumes the session file Pi wrote for it, though no resume token was recorded" };
+      return pi?.record ? { record: conversationRecordLine(pi.record) } : null;
     }
     if (node.nodeId && this.deps.getStartupContext(node.nodeId).status === "ok") return { brings: "restore brings it back from its saved startup context" };
     if (seatResumes(node)) return { brings: "restore tries its saved conversation" };
@@ -1061,7 +1069,8 @@ export class RestoreCheckService {
       return {
         check,
         status: "red",
-        evidence: `Seat not running/ready: sessionStatus=${node.sessionStatus ?? "unknown"} startupStatus=${node.startupStatus ?? "unknown"}${latestError}`,
+        evidence: `Seat not running/ready: sessionStatus=${node.sessionStatus ?? "unknown"} startupStatus=${node.startupStatus ?? "unknown"}${latestError}`
+          + (fate && "record" in fate ? `. ${fate.record}` : ""),
         remediation: "Restore or relaunch the seat, then rerun rig restore-check",
         remediationSafe: false,
       };
@@ -1144,7 +1153,7 @@ export class RestoreCheckService {
         // #5224, as restore does: a tokenless built-in Pi seat whose own launch named a session file Pi has written resumes
         // that file the same way, with no saved startup plan either. Only where restore takes that path, under the resume
         // policy, as restoreFate reads it (restoreStopsWithoutResumeToken).
-        const writtenFile = restoreStopsWithoutResumeToken(node) && !!this.deps.writtenPiConversation?.(node);
+        const writtenFile = restoreStopsWithoutResumeToken(node) && !!this.deps.writtenPiConversation?.(node).written;
         if ((seatResumes(node) || writtenFile) && notRestored?.has(node.nodeId)) {
           return {
             check: {
@@ -1290,7 +1299,7 @@ export class RestoreCheckService {
     };
   }
 
-  private checkHooks(node: NodeInventoryEntry): CheckEntry {
+  private checkHooks(node: NodeInventoryEntry, sideload: boolean): CheckEntry {
     const session = node.canonicalSessionName ?? node.logicalId;
 
     if (node.nodeKind !== "agent") {
@@ -1318,7 +1327,7 @@ export class RestoreCheckService {
     if (startup?.status === "ok" && !startup.projectionEntries.some((entry) => (
       entry.category === "runtime_resource" && entry.resourceType === "claude_activity_hooks"
     ))) {
-      return this.checkOtherHookChannels(node, startup);
+      return this.checkOtherHookChannels(node, startup, sideload);
     }
     if (startup?.status === "ok") {
       if (!node.cwd) {
@@ -1376,7 +1385,7 @@ export class RestoreCheckService {
       }
       const missingEvents = events.filter((event) => !this.hasActivityRelayHook(settings, event, relayPath));
       if (missingEvents.length === 0) {
-        const plugin = this.inspectCorePlugin(startup.projectionEntries);
+        const plugin = this.inspectCorePlugin(startup.projectionEntries, sideload);
         return {
           check: `seat.${session}.hooks`, status: plugin?.status ?? "green",
           evidence: `Selected Claude activity hooks are projected in ${settingsPath}, with relay present at ${relayPath}; hook execution is not verified${plugin ? `; ${plugin.evidence}` : ""}`,
@@ -1408,7 +1417,9 @@ export class RestoreCheckService {
     return (this.deps.getClaudeActivityHookEvents?.() ?? []).filter(event => !optional.has(event));
   }
 
-  private inspectCorePlugin(entries: StartupContextProjectionEntry[]): { status: "green" | "yellow"; evidence: string } | null {
+  private inspectCorePlugin(entries: StartupContextProjectionEntry[], sideload: boolean): { status: "green" | "yellow"; evidence: string } | null {
+    // #3245: with launch.claude_sideload off a restore doesn't load the plugin, so it isn't one of the seat's hook channels.
+    if (!sideload) return null;
     // A plugin selected under the OpenRig home is read in this instance's home, as restore will launch it.
     const dir = selectedCorePluginDir(pluginPathsOf(entries.map(entry => ({
       category: entry.category ?? "", absolutePath: entry.absolutePath, resourcePath: entry.resourcePath, sourcePath: entry.sourcePath,
@@ -1432,9 +1443,9 @@ export class RestoreCheckService {
     }
   }
 
-  private checkOtherHookChannels(node: NodeInventoryEntry, startup: Extract<StartupContextProbeResult, { status: "ok" }>): CheckEntry {
+  private checkOtherHookChannels(node: NodeInventoryEntry, startup: Extract<StartupContextProbeResult, { status: "ok" }>, sideload: boolean): CheckEntry {
     const check = `seat.${node.canonicalSessionName ?? node.logicalId}.hooks`;
-    const plugin = this.inspectCorePlugin(startup.projectionEntries);
+    const plugin = this.inspectCorePlugin(startup.projectionEntries, sideload);
     if (plugin) {
       if (!node.cwd) return { check, status: "yellow", evidence: `${plugin.evidence}; seat cwd unavailable for hook-disable inspection`, remediation: "" };
       const settingsPath = join(node.cwd, ".claude", "settings.local.json");
@@ -1493,8 +1504,23 @@ export class RestoreCheckService {
   }
 
   private checkSpecPresent(rig: { rigId: string; name: string }): CheckEntry {
+    // #5271: the spec the rig was launched from, when a launch recorded one. A relative path can't be
+    // resolved after the fact, so it counts as no record.
+    const source = this.deps.getRecordedSpecSource?.(rig.rigId);
+    if (source && isAbsolute(source)) {
+      const check = `rig.${rig.name}.spec-present`;
+      return this.deps.exists(source)
+        ? { check, status: "green", evidence: `Launch spec present at ${source}`, remediation: "" }
+        : {
+            check, status: "yellow",
+            evidence: `Launch spec missing: this rig was launched from ${source}, which does not exist`,
+            remediation: `Put the rig spec back at ${source}`,
+            remediationSafe: false,
+          };
+    }
+
     // OPR.0.3.2.14 — subpath scrubbed (internal-team layout → generic placeholder).
-    const substrateRoot = this.deps.substrateRoot ?? join(process.env["HOME"] ?? "~", ".openrig", "shared-docs");
+    const substrateRoot = this.deps.substrateRoot ?? join(userHome(), ".openrig", "shared-docs");
     const rigRoot = join(substrateRoot, "rigs", rig.name);
     const rigYaml = join(rigRoot, "rig.yaml");
 

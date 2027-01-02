@@ -110,6 +110,42 @@ describe("MissionControlWriteContract (PL-005 Phase A; atomic 7-verb)", () => {
     expect(queueRepo.getById(qitemId)?.closureReason).toBe("canceled");
   });
 
+  // The asker hears a drop: a row to the request's source saying it was canceled and why, as a conversation's close goes back
+  // to the seat that asked. Not when the asker drops its own request; and a notice that can't be written leaves the drop standing.
+  const noticesTo = (session: string) => (db.prepare("SELECT qitem_id, source_session, summary, body FROM queue_items WHERE destination_session = ? AND summary LIKE 'Canceled:%'")
+    .all(session) as Array<{ qitem_id: string; source_session: string; summary: string; body: string }>);
+
+  it("drop tells the asker it was canceled, with the reason, in a row to them", async () => {
+    const qitemId = await seedQitem();
+    const result = await writeContract.act({ verb: "drop", qitemId, actorSession: "human@r", reason: "stale work" });
+    const [notice] = noticesTo("src@rig");
+    expect(notice).toBeDefined();
+    expect(notice!.summary).toBe("Canceled: test summary (FR-4 human-routed fixture)");
+    expect(notice!.body).toContain("canceled by human@r: stale work");
+    expect(notice!.body).toContain(`In reply to: ${qitemId}`);
+    // This harness attaches no wake path, so the notice is written but not woken, and the result says so.
+    expect(result).toMatchObject({ notifyAttempted: true, notifyResult: `asker-notice-not-woken:${notice!.qitem_id}: no wake path is attached` });
+  });
+
+  it("drop by the asker itself tells no one", async () => {
+    const qitemId = await seedQitem();
+    const result = await writeContract.act({ verb: "drop", qitemId, actorSession: "src@rig", reason: "not needed" });
+    expect(noticesTo("src@rig")).toEqual([]);
+    expect(result).toMatchObject({ notifyAttempted: false, notifyResult: null });
+  });
+
+  it("a notice that can't be written leaves the drop standing, says so on the dropped row, and never says the asker was told", async () => {
+    const strict = new QueueRepository(db, bus, { validateRig: () => true, canRecordDestination: (s) => s !== "src@rig" });
+    const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: strict, actionLog });
+    const qitemId = await seedQitem();
+    const result = await contract.act({ verb: "drop", qitemId, actorSession: "human@r", reason: "stale work" });
+    expect(strict.getById(qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(noticesTo("src@rig")).toEqual([]);
+    expect(result.notifyResult).toMatch(/^failed:/);
+    const notes = db.prepare("SELECT transition_note FROM queue_transitions WHERE qitem_id = ?").all(qitemId) as Array<{ transition_note: string }>;
+    expect(notes.some((n) => /couldn't tell src@rig it was canceled/.test(n.transition_note))).toBe(true);
+  });
+
   it("handoff is atomic 4-step: source closes + destination created + audit + event in same transaction", async () => {
     const qitemId = await seedQitem();
     const result = await writeContract.act({
@@ -156,6 +192,40 @@ describe("MissionControlWriteContract (PL-005 Phase A; atomic 7-verb)", () => {
     const list = actionLog.listForQitem(qitemId);
     expect(list[0]?.actionVerb).toBe("annotate");
     expect(list[0]?.annotation).toBe("operator note");
+  });
+
+  // What a person did with a card that teaches what to bring them (Needs you notes): "more like this", "fewer like this", Later, a
+  // Decline with its reason, Already done. One audit record each, from any surface (Studio today, the network's Needs you later). It
+  // changes nothing on the row, and a card already closed (answered, declined, done another way) still takes it.
+  it("feedback records the person's signal and words on the card, changes nothing, and works on a closed card", async () => {
+    const qitemId = await seedQitem();
+    const before = queueRepo.getById(qitemId)?.state;
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "fewer", annotation: "routine PR edits don't need me" });
+    expect(queueRepo.getById(qitemId)?.state).toBe(before);
+    await writeContract.act({ verb: "approve", qitemId, actorSession: "maya@external" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "already-done" });
+    const list = actionLog.listForQitem(qitemId).filter((a) => a.actionVerb === "feedback");
+    expect(list.map((a) => [a.auditNotes?.signal, a.annotation ?? null]).sort()).toEqual([["already-done", null], ["fewer", "routine PR edits don't need me"]]);
+  });
+
+  // A second tap of the same signal on the same card (a reload shows the pair again) is the same signal, not twice the evidence.
+  it("feedback records one signal of a kind per person and card; another kind, or another person, is its own", async () => {
+    const qitemId = await seedQitem();
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "fewer" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "fewer", annotation: "again" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal: "more" });
+    await writeContract.act({ verb: "feedback", qitemId, actorSession: "rosa@external", signal: "fewer" });
+    const list = actionLog.listForQitem(qitemId).filter((a) => a.actionVerb === "feedback");
+    expect(list.map((a) => [a.actorSession, a.auditNotes?.signal]).sort()).toEqual([["maya@external", "fewer"], ["maya@external", "more"], ["rosa@external", "fewer"]]);
+  });
+
+  it("feedback takes only a known signal, and never a card that doesn't exist", async () => {
+    const qitemId = await seedQitem();
+    for (const signal of [undefined, "loud", ""]) {
+      await expect(writeContract.act({ verb: "feedback", qitemId, actorSession: "maya@external", signal } as never)).rejects.toMatchObject({ code: "signal_required" });
+    }
+    await expect(writeContract.act({ verb: "feedback", qitemId: "qitem-missing", actorSession: "maya@external", signal: "more" })).rejects.toMatchObject({ code: "qitem_not_found" });
+    expect(actionLog.listForQitem(qitemId)).toEqual([]);
   });
 
   it("annotate rejects unknown qitem instead of creating a ghost audit row", async () => {

@@ -19,7 +19,12 @@ export interface ComposeServiceStatus {
   state: string;
   status: string;
   health: string | null;
+  /** Set when Docker didn't say whether the container is a replica of the service or a one-off of `docker compose run`. */
+  kind?: "unknown";
 }
+
+/** The label Compose gives each of its containers: `True` for one started by `docker compose run`. */
+const ONE_OFF_LABEL = "com.docker.compose.oneoff";
 
 export interface ComposeStatusResult {
   ok: boolean;
@@ -31,6 +36,22 @@ export interface ComposeLogsResult {
   ok: boolean;
   output: string;
   error?: string;
+}
+
+/**
+ * Byte ceiling for a logs response. The shared shell executor carries the tmux
+ * capture bound (64 MiB), which is far more than a logs read should buffer and
+ * serialize; 1 MiB is the former exec default this API effectively had.
+ */
+export const COMPOSE_LOGS_MAX_BYTES = 1024 * 1024;
+
+/** Keep only the last `maxBytes` of captured output, on a UTF-8 boundary. */
+function capOutputBytes(output: string, maxBytes: number): string {
+  const bytes = Buffer.from(output, "utf8");
+  if (bytes.length <= maxBytes) return output;
+  let start = bytes.length - maxBytes;
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+  return bytes.subarray(start).toString("utf8");
 }
 
 /** Shell-quote a string using single quotes (POSIX-safe). */
@@ -47,11 +68,11 @@ function formatExecError(err: unknown): string {
     const stderr = typeof execErr.stderr === "string"
       ? execErr.stderr.trim()
       : "";
-    const details = [stdout, stderr].filter(Boolean).join("\n");
-    if (details && !err.message.includes(details)) {
-      return `${err.message}\n${details}`;
-    }
-    return err.message;
+    const details = capOutputBytes([stdout, stderr].filter(Boolean).join("\n"), COMPOSE_LOGS_MAX_BYTES);
+    const combined = details && !err.message.includes(details) ? `${err.message}\n${details}` : err.message;
+    // Cap by UTF-8 bytes unconditionally: string length is UTF-16 units, so a
+    // multibyte message below the length limit can still exceed the byte ceiling.
+    return capOutputBytes(combined, COMPOSE_LOGS_MAX_BYTES);
   }
   return String(err);
 }
@@ -153,23 +174,30 @@ export class ComposeServicesAdapter {
     }
   }
 
-  /** Get service statuses via docker compose ps --format json. */
+  /** Include containers that exited before the first status check. `--all` also lists the one-off containers of
+   *  `docker compose run`, which are no replicas of the service: those are left out. A row whose kind can't be read
+   *  stays in, marked as unknown. */
   async status(opts: {
     composeFile: string;
     projectName: string;
     profiles?: string[];
   }): Promise<ComposeStatusResult> {
     const args = this.baseArgs(opts.composeFile, opts.projectName, opts.profiles);
-    const cmd = `docker compose ${args} ps --format json 2>&1`;
+    const cmd = `docker compose ${args} ps --format json --all 2>&1`;
     try {
       const output = await this.exec(cmd);
       const parseInput = this.extractComposePsPayload(output);
-      const services = this.parseComposePs(parseInput);
+      const rows = this.parseComposePs(parseInput);
       // `[]` is how array-format Compose releases report a project with no containers.
-      if (parseInput !== "" && services.length === 0 && !/^\[\s*\]$/.test(parseInput)) {
+      if (parseInput !== "" && rows.length === 0 && !/^\[\s*\]$/.test(parseInput)) {
         return { ok: false, services: [], error: "docker compose ps returned unparseable JSON output" };
       }
-      return { ok: true, services };
+      const oneOff = await this.readOneOff(rows);
+      return {
+        ok: true,
+        services: rows.filter((row) => oneOff.get(row) !== true)
+          .map((row) => ({ ...this.mapServiceStatus(row), ...(oneOff.has(row) ? {} : { kind: "unknown" as const }) })),
+      };
     } catch (err) {
       return { ok: false, services: [], error: formatExecError(err) };
     }
@@ -189,7 +217,7 @@ export class ComposeServicesAdapter {
     const cmd = `docker compose ${args} logs${tailArg}${serviceArg} 2>&1`;
     try {
       const output = await this.exec(cmd);
-      return { ok: true, output };
+      return { ok: true, output: capOutputBytes(output, COMPOSE_LOGS_MAX_BYTES) };
     } catch (err) {
       return { ok: false, output: "", error: formatExecError(err) };
     }
@@ -346,29 +374,49 @@ export class ComposeServicesAdapter {
   }
 
   /** Parse docker compose ps --format json. Handles both one-object-per-line and JSON array formats. */
-  private parseComposePs(output: string): ComposeServiceStatus[] {
+  private parseComposePs(output: string): Array<Record<string, unknown>> {
     const trimmed = output.trim();
     if (!trimmed) return [];
 
     // Try JSON array first
     if (trimmed.startsWith("[")) {
       try {
-        const arr = JSON.parse(trimmed) as Array<Record<string, unknown>>;
-        return arr.map((obj) => this.mapServiceStatus(obj));
+        return JSON.parse(trimmed) as Array<Record<string, unknown>>;
       } catch { /* fall through to line-by-line */ }
     }
 
     // One JSON object per line
-    const results: ComposeServiceStatus[] = [];
+    const results: Array<Record<string, unknown>> = [];
     for (const line of trimmed.split("\n")) {
       const l = line.trim();
       if (!l || !l.startsWith("{")) continue;
       try {
-        const obj = JSON.parse(l) as Record<string, unknown>;
-        results.push(this.mapServiceStatus(obj));
+        results.push(JSON.parse(l) as Record<string, unknown>);
       } catch { /* skip malformed lines */ }
     }
     return results;
+  }
+
+  /** Whether each `docker compose ps` row is a one-off container of `docker compose run`. Older Compose releases leave the
+   *  labels out of the rows; for those rows the containers are asked. A row with no answer is missing from the map. */
+  private async readOneOff(rows: Array<Record<string, unknown>>): Promise<Map<Record<string, unknown>, boolean>> {
+    const oneOff = new Map<Record<string, unknown>, boolean>();
+    const unlabelled = new Map<string, Record<string, unknown>>();
+    for (const row of rows) {
+      if (typeof row["Labels"] === "string") oneOff.set(row, row["Labels"].split(",").includes(`${ONE_OFF_LABEL}=True`));
+      else if (typeof row["ID"] === "string" && row["ID"]) unlabelled.set(row["ID"], row);
+    }
+    if (unlabelled.size === 0) return oneOff;
+
+    const format = `{{.Id}} oneoff={{index .Config.Labels "${ONE_OFF_LABEL}"}}`;
+    try {
+      const output = await this.exec(`docker inspect --type container --format ${sq(format)} ${[...unlabelled.keys()].map(sq).join(" ")} 2>&1`);
+      for (const [, id, value] of output.matchAll(/^([0-9a-f]+) oneoff=(True|False)\s*$/gm)) {
+        const row = unlabelled.get(id!);
+        if (row) oneOff.set(row, value === "True");
+      }
+    } catch { /* the rows stay unknown */ }
+    return oneOff;
   }
 
   private mapServiceStatus(obj: Record<string, unknown>): ComposeServiceStatus {
@@ -376,7 +424,7 @@ export class ComposeServicesAdapter {
       name: String(obj["Service"] ?? obj["Name"] ?? ""),
       state: String(obj["State"] ?? ""),
       status: String(obj["Status"] ?? ""),
-      health: typeof obj["Health"] === "string" ? obj["Health"] : null,
+      health: typeof obj["Health"] === "string" && obj["Health"] ? obj["Health"] : null,
     };
   }
 }

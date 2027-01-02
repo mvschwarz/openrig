@@ -406,6 +406,8 @@ describe("the daemon log", () => {
   it("says how many messages lost their text, or until when the first window keeps it, and nothing otherwise", () => {
     expect(sendLogRetentionLine({ sendLogScrubbed: 3, sendLogKeptUntil: null }, 90))
       .toMatch(/^\[queue-retention\] Removed the text of 3 completed sent message\(s\) older than 90 days; .*rig queue outbox-list --rig <rig> --limit -1 --json.*retention\.send_log_text_days 0/);
+    expect(sendLogRetentionLine({ sendLogScrubbed: 3, sendLogKeptUntil: null }, 90))
+      .toMatch(/on this machine, once for each rig, .*--json > <rig>-messages\.json` \(a message sent to another machine is in that machine's log\)/);
     expect(sendLogRetentionLine({ sendLogScrubbed: 0, sendLogKeptUntil: "2026-12-29T04:00:00.000Z" }, 90))
       .toMatch(/keep their text until 2026-12-29T04:00:00\.000Z, the end of the first archive window\. Before then, save messages/);
     expect(sendLogRetentionLine({ sendLogScrubbed: 0, sendLogKeptUntil: "unknown" }, 90)).toMatch(/no recorded start date/);

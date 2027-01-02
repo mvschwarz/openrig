@@ -4,6 +4,7 @@ import {
   deriveUsageLimitPools,
   reactiveEventSignal,
 } from "../src/domain/provider/provider-signals.js";
+import { rollupHostUsage } from "../src/domain/provider/host-usage-rollup.js";
 import type { ProviderSignal } from "../src/domain/provider/provider-types.js";
 
 // Slice-04 (OPR.0.5.0.4) — signals[] normalization, the §1 contract's honesty rules
@@ -164,6 +165,25 @@ describe("S16 usage-limit pool derivation", () => {
       signals: [claudeMeter("dev-a@rig", "2026-08-28T13:00:00.000Z"), claudeMeter("dev-b@rig", "2026-08-28T14:00:00.000Z"), claudeLimit()],
     })).toEqual([
       { poolKey: "claude:seat:dev-a@rig", provider: "claude", seatSessions: ["dev-a@rig"], expiresAt: "2026-08-28T12:04:00.000Z", source: "config-fallback" },
+    ]);
+  });
+
+  it("#5537: an old reading with another reset still splits the pool, though the host row no longer counts it", () => {
+    const old = { ...claudeMeter("dev-b@rig", "2026-08-28T14:00:00.000Z"), asOf: "2026-08-28T08:00:00.000Z", staleAfter: "2026-08-28T08:10:00.000Z" };
+    const meters = [claudeMeter("dev-a@rig", "2026-08-28T13:00:00.000Z"), old];
+    expect(rollupHostUsage({ signals: meters, codexProfilesPresent: false, now: NOW.toISOString() })).toEqual([
+      expect.objectContaining({ provider: "claude", state: "ok", anomalies: [] }),
+    ]);
+    expect(deriveUsageLimitPools({ now: NOW, fallbackSeconds: 300, bindings: [], signals: [...meters, claudeLimit()] })).toEqual([
+      { poolKey: "claude:seat:dev-a@rig", provider: "claude", seatSessions: ["dev-a@rig"], expiresAt: "2026-08-28T12:04:00.000Z", source: "config-fallback" },
+    ]);
+  });
+
+  it("#5537: a reading of 250% gives the same pool as before, though the host row reads it as unknown", () => {
+    const signals = [{ ...claudeMeter("dev-a@rig", "2026-08-28T13:00:00.000Z"), usedPercent: 250 }];
+    expect(rollupHostUsage({ signals, codexProfilesPresent: false, now: NOW.toISOString() })[0]!.state).toBe("explicit_unknown");
+    expect(deriveUsageLimitPools({ now: NOW, fallbackSeconds: 300, bindings: [], signals })).toEqual([
+      { poolKey: "claude:local", provider: "claude", seatSessions: ["dev-a@rig"], expiresAt: "2026-08-28T13:00:00.000Z", source: "provider-reset" },
     ]);
   });
 

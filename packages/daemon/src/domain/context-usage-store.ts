@@ -1,6 +1,8 @@
 import type { AgentActivityStore } from "./agent-activity-store.js";
 import { settleClaudeCompactionAfter } from "./compaction-observations.js";
 import { physicalSessionName } from "./session-registry.js";
+import { ActivityGrantStore } from "./activity-grants.js";
+import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import Database from "better-sqlite3";
 import { join } from "node:path";
 import os from "node:os";
@@ -512,12 +514,22 @@ export class ContextUsageStore {
     // Preserve all existing built-in collectors.
     if (!seat || !seat.runtime || ["claude-code", "codex", "omp", "omp-tui", "terminal", "stub"].includes(seat.runtime)) return null;
     if (seat.session_name !== sessionName) return this.unknownUsage("session_mismatch");
+    const grants = new ActivityGrantStore(this.db);
+    // An active grant of either scope already proves this node is authorized to report; a preset edited to
+    // context_reports since that grant was issued doesn't retroactively revoke it (that applies on the next
+    // launch, via revokeUnoptedContextGrants). Only a genuinely missing grant falls back to the current preset.
+    if (!grants.activeForNode(nodeId)) {
+      const preset = loadCommunityHarnessPreset(seat.runtime);
+      if (preset.ok && preset.preset.contextReports) return this.unknownUsage("credential_unavailable");
+    }
     const read = this.runnerObservations.getRunnerObservation(nodeId, "context", { freshnessMs: FRESHNESS_THRESHOLD_MS, runtime: seat.runtime });
     if (!read.report) return this.unknownUsage(read.reason === "stale" || read.reason === "session_mismatch" ? read.reason : "no_data");
     const report = read.report, context = report.observations.context!;
+    const reporter = grants.get(report.grantId)?.scope === "context_report" ? "harness" as const : undefined;
     const percent = context.usedPercentage ?? (context.usedTokens !== undefined && context.windowTokens !== undefined
       ? context.usedTokens / context.windowTokens * 100 : null);
     return { ...this.unknownUsage("window_capacity_unknown"),
+      ...(reporter ? { reporter } : {}),
       availability: percent === null ? "unknown" : "known",
       reason: percent === null ? (context.windowTokens === undefined ? "window_capacity_unknown" : "no_data") : null,
       source: "runner_reported", usedPercentage: percent, remainingPercentage: percent === null ? null : 100 - percent,

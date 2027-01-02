@@ -6,7 +6,7 @@ import { createServer, type Server } from "node:http";
 import { readdirSync, readFileSync } from "node:fs";
 import { createProgram } from "../src/index.js";
 import { gatewayCommand, daemonQueueRows, type HumanRowsLookup } from "../src/commands/gateway.js";
-import { humansDir, addHumanFragment, loadHumanRegistry } from "@openrig/daemon/gateway-human-registry";
+import { humansDir, addHumanFragment, loadHumanRegistry, setHumanField, setTextRoute } from "@openrig/daemon/gateway-human-registry";
 import { parse as parseYaml } from "yaml";
 
 // OPR.0.5.5.12 — `rig gateway human list|show|set|remove` verb wiring. Same harness as the
@@ -211,6 +211,48 @@ describe("rig gateway human lifecycle verbs (S12)", () => {
     expect(out.record.deliveryReadiness).toMatchObject({ state: "ready", ready: true });
   });
 
+  describe("show: the text route's lines", () => {
+    const times = { joinedAt: null, verifiedAt: null, lastTextAt: null, lastAcceptedAt: null, bridgeReachable: "not measured" };
+    const addRoute = () => {
+      const bound = setHumanField("mike", "binding.1", `relay:phone-text:file:${join(home, "relay.env")}:secondary:handle=mike-phone`, home);
+      expect(bound.ok, bound.ok ? "" : bound.error).toBe(true);
+      const routed = setTextRoute("mike", "text-route", "phone-text", home);
+      expect(routed.ok, routed.ok ? "" : routed.error).toBe(true);
+    };
+    /** `human show mike` in words, with the daemon's text route report injected. */
+    const show = async (textRoute: Record<string, unknown>) => {
+      logSpy.mockClear();
+      const p = createProgram({ gatewayDeps: { humanReadiness: async (id) => ({ ...(await ready()), ...(id === "mike" ? { textRoute: textRoute as never } : {}) }) } });
+      p.exitOverride();
+      await p.parseAsync(["node", "rig", "gateway", "human", "show", "mike"]);
+      expect(process.exitCode).toBeUndefined();
+      return logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    };
+
+    it("with no route, and after text-route none, prints the not-configured line", async () => {
+      // Failure: no text-route line at all, so nothing names not-configured, a documented state.
+      expect(await show({ state: "not-configured", ...times })).toContain("  text-route: none state=not-configured");
+      addRoute();
+      const routed = await show({ state: "awaiting-join", ...times });
+      expect(routed).toContain("  text-route: phone-text filter=urgent-only content=summary state=awaiting-join");
+      expect(routed).not.toContain("state=not-configured");
+      expect(setTextRoute("mike", "text-route", "none", home).ok).toBe(true);
+      expect(await show({ state: "not-configured", ...times })).toContain("  text-route: none state=not-configured");
+    });
+
+    it("says unknown for a time the daemon couldn't read, never not yet or none, and keeps the words for one it read", async () => {
+      addRoute();
+      const unread = await show({ state: "indeterminate", problem: "the route's record couldn't be read (database is locked)", recordUnread: "database is locked", ...times });
+      // Failure: "joined not yet … last text none", which claims what nobody could read.
+      expect(unread).toContain("  text-route-history: joined unknown, verified unknown, last text unknown, last accepted by the bridge unknown (accepted is custody, not arrival)");
+      // Paused comes first, and a record it couldn't read is still unknown, beside a time it did read.
+      const paused = await show({ state: "paused", recordUnread: "database is locked", ...times, joinedAt: "2026-01-02T03:04:05.000Z" });
+      expect(paused).toContain("text-route-history: joined 2026-01-02T03:04:05.000Z, verified unknown, last text unknown, last accepted by the bridge unknown");
+      // Control: a record that was read says not yet and none.
+      expect(await show({ state: "awaiting-join", ...times })).toContain("text-route-history: joined not yet, verified not yet, last text none, last accepted by the bridge none");
+    });
+  });
+
   it("set delivery-class lands in the fragment (verified at source, not from the echo)", async () => {
     const p = program();
     p.exitOverride();
@@ -302,6 +344,52 @@ describe("rig gateway human lifecycle verbs (S12)", () => {
       expect(ana.connectorBindings).toEqual([]);
       expect(ana.prefs.deliveryClass).toBe("A");
     }
+  });
+
+  it("set permission-alert-delay (#5234) stores the minutes, show prints them, a bad value is refused, and unset posts at once again", async () => {
+    seedSecondHuman("dana");
+    const run = async (...args: string[]) => {
+      const p = program();
+      p.exitOverride();
+      try { await p.parseAsync(["node", "rig", "gateway", "human", ...args]); } catch { /* exitCode path */ }
+    };
+    const printed = () => logSpy.mock.calls.map((c) => String(c[0])).join("\n");
+    const delayOf = () => {
+      const loaded = loadHumanRegistry(home);
+      return loaded.ok ? loaded.entities.find((e) => e.entityId === "dana")!.prefs.permissionAlertDelayMinutes : loaded.error;
+    };
+    await run("set", "dana", "permission-alert-delay", "10");
+    expect(process.exitCode).toBeUndefined();
+    expect(delayOf()).toBe(10);
+    logSpy.mockClear();
+    await run("show", "dana");
+    expect(printed()).toContain("permission-alert-delay: 10 minute(s) (authored)");
+    logSpy.mockClear();
+    await run("show", "dana", "--json");
+    const out = JSON.parse(logSpy.mock.calls.at(-1)![0] as string) as { record: { prefs: { permissionAlertDelayMinutes: unknown } } };
+    expect(out.record.prefs.permissionAlertDelayMinutes).toEqual({ value: 10, source: "authored" });
+    // No upper limit: 90 is stored; 0 and a fraction are refused and leave it in place.
+    await run("set", "dana", "permission-alert-delay", "90");
+    expect(process.exitCode).toBeUndefined();
+    expect(delayOf()).toBe(90);
+    for (const bad of ["0", "1.5"]) {
+      errSpy.mockClear();
+      await run("set", "dana", "permission-alert-delay", bad);
+      expect(process.exitCode, bad).toBe(1);
+      expect(errSpy.mock.calls.map((c) => String(c[0])).join("\n"), bad).toContain("1 or more");
+      expect(delayOf(), bad).toBe(90);
+      process.exitCode = undefined;
+    }
+    await run("set", "dana", "permission-alert-delay", "unset");
+    expect(process.exitCode).toBeUndefined();
+    expect(delayOf()).toBeUndefined();
+    logSpy.mockClear();
+    await run("show", "dana");
+    expect(printed()).toContain("permission-alert-delay: none, posts at once (default)");
+    // The set verb's help names the field and what it does.
+    const gw = program().commands.find((c) => c.name() === "gateway")!;
+    const set = gw.commands.find((c) => c.name() === "human")!.commands.find((c) => c.name() === "set")!;
+    expect(set.description()).toContain("permission-alert-delay (whole minutes, 1 or more");
   });
 
   it("set with a bad enum exits 1 and names the allowed set", async () => {

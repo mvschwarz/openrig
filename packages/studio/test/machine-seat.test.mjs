@@ -33,14 +33,14 @@ test("the page: Conversation is the same conversation() as a local agent's, Work
   const fn = page.slice(page.indexOf("export async function machineAgent("), page.indexOf("\n}\n", page.indexOf("export async function machineAgent(")));
   // One Conversation: the local conversation(), its reads and send through home's Core; the gap line and the command where
   // that machine's OpenRig can't serve it.
-  assert.match(fn, /if \(tab === "conv"\) \{[\s\S]*?if \(!probe \|\| probe\.ok === false \|\| probe\.supported !== true \|\| typeof ui\?\.conversation !== "function"\) \{ gap\(\); return; \}[\s\S]*?return ui\.conversation\(slot, \{ \.\.\.a, id: route\.agent, seat \}, route, ctx, signal, \{ canSend: false, api: pairedConversationApi\(ctx, who, \{ onSession \}\), request \}\);/,
+  assert.match(fn, /if \(tab === "conv"\) \{[\s\S]*?if \(!probe \|\| probe\.ok === false \|\| probe\.supported !== true \|\| typeof ui\?\.conversation !== "function"\) \{ gap\(\); return; \}[\s\S]*?return ui\.conversation\(slot, \{ \.\.\.a, id: route\.agent, seat \}, route, ctx, signal, \{ api: pairedConversationApi\(ctx, who, \{ onSession \}\), request \}\);/,
     "the same Conversation as a local agent's, else the gap line and the command");
   assert.doesNotMatch(fn, /drawSeatTalk|drawPairedCurrent/, "no separate log card or Talk form");
   assert.match(fn, /if \(tab === "work"\) return drawSeatWork\(el\.querySelector\("\[data-seat-work-slot\]"\), who, ctx, signal\);/);
   const seat = fs.readFileSync(new URL("../web/places/agents/machine-seat.mjs", import.meta.url), "utf8");
   assert.match(seat, /ctx\.href\(\{ needs: \{ open: keyOf\(i\) \} \}\)/, "each item opens in Needs you, where its actions are");
   assert.match(seat, /drawSeatItems\(el\.querySelector\("\[data-seat-items-slot\]"\), who, ctx, signal\);/, "Needs you under Work; asking is the Conversation's queue request");
-  assert.deepEqual([...seat.matchAll(/method: "POST"/g)].length, 2, "an action, a Talk send (the Ask is the chat box's request, machines.mjs)");
+  assert.deepEqual([...seat.matchAll(/method: "POST"/g)].length, 3, "an action, a Talk send, a picture saved with a message (the Ask is the chat box's request, machines.mjs)");
   assert.match(fn, /ctx\.api\(`\/api\/places\/machineask\/\$\{encodeURIComponent\(machine\)\}`, \{ method: "POST", body: \{ seat, text \} \}\)/);
   assert.doesNotMatch(seat, /function drawAsk\(/, "no dead Ask form");
   assert.match(seat, /const base = \(machine, seat\) => `\/api\/places\/machinequeue\//);
@@ -105,11 +105,19 @@ test("Talk's words: delivered (then the reply is read); unknown keeps the words 
     assert.deepEqual([t.words, t.keepText, t.holdButton], ["We couldn't confirm it was sent. Check lead's work before asking again.", true, true], JSON.stringify(r));
   }
   assert.equal(talkWords({ ok: false, outcome: "unknown", sentLine: "Sent: x" }, w).poll, true, "a maybe still reads the reply, which may show it arrived");
+  assert.deepEqual(talkWords({ ok: false, outcome: "queued" }, w), { words: "lead is waiting for an answer on Build box, so nothing was typed. Your message is kept in its queue instead, so sending it again would add it twice.", keepText: false, poll: false });
   assert.equal(talkWords({ ok: false, outcome: "auth" }, w).words, "Talk can't reach lead from this Studio. Open Build box's own Studio to talk to it.");
   assert.equal(talkWords({ ok: false, outcome: "ssh" }, w).words, TWORDS.noReach("lead", "Build box"));
   assert.equal(talkWords({ ok: false, outcome: "older" }, w).words, "Talk needs a newer OpenRig on this machine. Open Build box's own Studio to talk to lead.", "never ask the seat Talk can't reach");
   assert.equal(talkWords({ ok: false, outcome: "unavailable" }, w).words, "Build box couldn't be reached just now. Nothing was sent.");
   assert.equal(talkWords({ ok: false, outcome: "refused" }, w).words, SWORDS.failed);
+  // Held by the agent's typing guard there: never "Delivered", never "failed". Waiting for its own input: it goes by itself, the box clears.
+  assert.deepEqual(talkWords({ ok: false, outcome: "held", waits: true, code: "draft_input_busy" }, w), { words: "lead's terminal input on Build box is busy, so this is waiting. It goes once the input is clear and activity settles.", keepText: false, poll: false });
+  // Not known to be a half-typed message: OpenRig couldn't read its input (or Core named no reason), or it waits behind an earlier one.
+  for (const code of ["draft_input_unknown", undefined]) assert.equal(talkWords({ ok: false, outcome: "held", waits: true, code }, w).words, "OpenRig couldn't confirm lead's input on Build box is free, so this is waiting. It goes once it is.", String(code));
+  assert.equal(talkWords({ ok: false, outcome: "held", waits: true, code: "draft_held_behind_earlier" }, w).words, "An earlier message to lead on Build box is still waiting, so this one waits too. It goes after that one.");
+  const kept = talkWords({ ok: false, outcome: "held", waits: false }, w);
+  assert.deepEqual([kept.keepText, kept.poll], [true, false]); assert.match(kept.words, /won't type it by itself/);
 });
 
 test("Resolve only where Core settles it; a closed row takes no action; each refusal says what's true", () => {
@@ -217,7 +225,7 @@ test("typing off: Talk's refusal and the page's line say what's possible and whe
 test("the page reads the server's typing word: the Conversation sends only when it's on; Work points to the chat box's request", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/machine-seat.mjs", import.meta.url), "utf8");
   assert.match(src, /ctx\.api\(`\$\{talk\}\?only=typing`, o\)/, "the Conversation reads it with its first read");
-  assert.match(src, /if \(t\) \{ canSend = t\.typing === "on"; if \(typeof t\.typedAs === "string"\) typedAs = t\.typedAs; \}/);
+  assert.match(src, /if \(t && \(t\.typing === "on" \|\| t\.typing === "off"\)\) canSend = t\.typing === "on";/);
   // Work's own Ask box is gone; it points to the chat box's "Send as a queue request" (the same machineask send, machines.mjs).
   assert.match(src, /data-seat-ask-pointer/); assert.doesNotMatch(src, /<form class="card" data-seat-ask/);
 });
@@ -284,12 +292,17 @@ test("pairedConversationApi read: its current session through home's Core, the p
   assert.equal(api.pathLinks, false, "its paths are on its machine, never links here");
   assert.equal(api.latest, null, "no cheap change check there: the page re-reads on its plain clock");
 
-  for (const typing of ["off", "unknown"]) {
-    const off = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, { ok: true, typing }]]), pairedWho);
-    assert.equal((await off.read({})).canSend, false, typing);
+  {
+    const off = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, { ok: true, typing: "off" }]]), pairedWho);
+    const offRead = await off.read({});
+    assert.equal(offRead.canSend, false, "off: request-only");
+    // Why it's request-only goes with the read, so the locked box can say it (its machine doesn't let Studio type).
+    assert.equal(offRead.typing, "off"); assert.equal(typeof offRead.machine, "string");
+    const unknown = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, { ok: true, typing: "unknown" }]]), pairedWho);
+    assert.equal("canSend" in await unknown.read({}), false, "unknown: left unknown, so Send stays open (fail open)");
   }
   const unread = pairedConversationApi(pairedCtx([[/\/current$/, current], [/only=typing/, new Error("down")]]), pairedWho);
-  assert.equal((await unread.read({})).canSend, false, "a typing word that can't be read: no Send");
+  assert.equal("canSend" in await unread.read({}), false, "a typing word that can't be read: unknown, never 'off'");
   assert.deepEqual((await pairedConversationApi(pairedCtx([[/\/current$/, { ok: true, none: true }], [/only=typing/, { typing: "on" }]]), pairedWho).read({})),
     { canSend: true, messages: [] }, "nothing recorded yet: an empty conversation, not a failure");
 });
@@ -297,7 +310,7 @@ test("pairedConversationApi read: its current session through home's Core, the p
 test("pairedConversationApi read: a failed /current read is the Conversation's failure line", async () => {
   const typing = [/only=typing/, { typing: "on" }];
   assert.deepEqual(await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, why: "Build VM refused the read." }], typing]), pairedWho).read({}),
-    { ok: false, why: "Build VM refused the read." }, "the server's own words");
+    { ok: false, why: "Build VM refused the read." }, "the server's own words (a failed read never decides Send: it fails open)");
   for (const a of [null, new Error("down"), { ok: false }]) {
     assert.deepEqual(await pairedConversationApi(pairedCtx([[/\/current$/, a], typing]), pairedWho).read({}),
       { ok: false, why: TWORDS.currentCant("work-builder", "Build VM") }, String(a?.message ?? JSON.stringify(a)));
@@ -428,4 +441,70 @@ test("another machine's agent: a send typed at this computer by someone else rea
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "avery@example.com").byName, AT_THIS_COMPUTER);
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, null).byName, AT_THIS_COMPUTER, "typedAs unknown: still never the address");
   assert.equal(sentBy({ from: "me", text: `From human@host, through Studio:\nHi.${TALK_TAIL}` }, "human@host").byName, undefined, "the viewer's own: no label");
+});
+
+test("a locked request box's tooltip says why: its machine doesn't let Studio type, or can't be checked; else none", async () => {
+  const { requestOnlyHint, CWORDS } = await import("../web/places/agents/index.mjs");
+  assert.equal(requestOnlyHint("off", "lead", "Build VM"), CWORDS.requestOnlyOff("lead", "Build VM"));
+  assert.match(requestOnlyHint("off", "lead", "Build VM"), /^Build VM doesn't let Studio type to its agents, so this goes as a queue request\. lead picks it up/);
+  assert.match(requestOnlyHint("unknown", "lead", "Build VM"), /^Studio can't check Build VM right now, so this goes as a queue request\./);
+  assert.equal(requestOnlyHint(null, "lead", "Build VM"), "", "not locked for a reason: no tooltip");
+});
+
+test("a Talk send held on that machine for the agent's half-typed message is the held bubble, never Not sent with Retry (a retry would be typed too)", async () => {
+  const sendWith = async (a) => pairedConversationApi(pairedCtx([[/\/talk$/, a]]), pairedWho).send({ text: "hi", about: null });
+  const waits = await sendWith({ ok: false, outcome: "held", waits: true, code: "draft_input_busy" });
+  assert.deepEqual([waits.ok, waits.held, waits.waits, waits.heldId, waits.code], [false, true, true, undefined, "draft_input_busy"], "no held id: another machine's held message can't be cancelled from here");
+  assert.match(waits.why, /terminal input on .* is busy/);
+  assert.match(waits.heldLine, /terminal input on .* is busy/, "the held bubble's line names the machine");
+  const unknown = await sendWith({ ok: false, outcome: "held", waits: true, code: "draft_input_unknown" });
+  assert.equal(unknown.code, "draft_input_unknown", "the reason reaches the held bubble"); assert.doesNotMatch(unknown.why, /half-typed/);
+  const notReplayed = await sendWith({ ok: false, outcome: "held", waits: false });
+  assert.deepEqual([notReplayed.ok, notReplayed.held], [false, undefined], "held for anything else: nothing replays it, so it's Not sent, with Retry");
+});
+
+// A paired agent's read that never reached this Studio (status 0, a restart to add an
+// app) or that a gateway answered for (unreached) says so, as a local agent's does, so the Conversation's line stays blank under the band.
+test("pairedConversationApi read: a no-answer or an unreached answer is forwarded as one; another failure keeps its words only", async () => {
+  const { readLine } = await import("../web/places/agents/index.mjs");
+  const typing = [/only=typing/, { typing: "on" }];
+  const down = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, status: 0, why: "This machine isn't answering." }], typing]), pairedWho).read({});
+  assert.deepEqual(down, { ok: false, why: "This machine isn't answering.", status: 0, unreached: false });
+  assert.equal(readLine(down), "", "the band says it; the line doesn't");
+  const gw = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, status: 502, unreached: true, why: "Studio isn't answering." }], typing]), pairedWho).read({});
+  assert.deepEqual([gw.status, gw.unreached, readLine(gw)], [502, true, ""]);
+  const refused = await pairedConversationApi(pairedCtx([[/\/current$/, { ok: false, status: 409, why: "Build VM refused the read." }], typing]), pairedWho).read({});
+  assert.deepEqual(refused, { ok: false, why: "Build VM refused the read." }, "a paired machine that answered, and refused: its reason, as before");
+  assert.equal(readLine(refused), "The conversation couldn't be read: Build VM refused the read.");
+});
+
+test("a paired conversation read too slow for the link passes box-chat's code on, and names its machine for the page's words", async () => {
+  const ctx = { api: async (/** @type {string} */ p) => (/\/current$/.test(p) ? { ok: false, why: "The link to that machine is too slow to read this conversation just now. Trying again…", error: "conversation_too_slow" } : { ok: true, typing: "off" }) };
+  const api = pairedConversationApi(ctx, { machine: "studio-mac", seat: "lead@team", agent: "lead", machineName: "Studio Mac" });
+  const r = await api.read({});
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "conversation_too_slow");
+  assert.equal(api.machineName, "Studio Mac");
+});
+
+test("pairedConversationApi older and later keep a page's unconfirmed mark, so it's shown and never counts as read", async () => {
+  const page = { ok: true, unconfirmed: true, messages: [{ from: "agent", text: "Somewhere back" }] };
+  const api = pairedConversationApi(pairedCtx([[/\/current\?/, page]]), pairedWho);
+  const back = await api.older({ before: 5000 }, {}), fwd = await api.later({ forward: 2000, forwardUntil: 9000 }, {});
+  assert.equal(back.unconfirmed, true); assert.equal(fwd.unconfirmed, true);
+  assert.deepEqual(back.messages, page.messages); assert.deepEqual(fwd.messages, page.messages);
+  const plain = pairedConversationApi(pairedCtx([[/\/current\?/, { ok: true, messages: [] }]]), pairedWho);
+  assert.equal((await plain.older({ before: 5000 }, {})).unconfirmed, undefined, "a confirmed page carries no mark");
+});
+
+test("another machine's typing check: only on or off decides; no answer (or unknown) leaves it unknown, so Send stays open", async () => {
+  const who = { machine: "m1", seat: "lead@team", agent: "lead" };
+  const api = (typing) => pairedConversationApi({ api: async (p) => (p.includes("/talk?only=typing") ? typing : { ok: true, messages: [] }) }, who);
+  assert.equal("canSend" in await api(null).read({}), false, "no answer: unknown");
+  assert.equal("canSend" in await api({ ok: false, why: "x" }).read({}), false, "a failed check: unknown");
+  assert.equal("canSend" in await api({ ok: true, typing: "unknown" }).read({}), false, "the machine can't tell: unknown");
+  assert.equal((await api({ ok: true, typing: "off" }).read({})).canSend, false, "off: request-only");
+  assert.equal((await api({ ok: true, typing: "on" }).read({})).canSend, true);
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(r\.ok !== false && typeof r\.canSend === "boolean"\) canSend = r\.canSend;/, "the composer changes Send only on a yes or a no");
 });

@@ -76,3 +76,13 @@ test("pipeBody: a whole body is written and ended; a body that errors destroys t
   await pipeBody(broken, body);
   assert.deepEqual([broken.chunks.join(""), broken.ended, broken.destroyed], ["a", false, true], "the timeout's TimeoutError, as on the crashed host, is caught");
 });
+
+// A browser that left before the bytes began (a seek abandoned while that machine's answer started): its close has already fired, so
+// the read is cancelled at once, never left running unread.
+test("pipeBody: a browser already gone is never written to, and the read it would have taken is cancelled", async () => {
+  let cancelled = false;
+  const gone = { destroyed: true, chunks: [], write: (c) => gone.chunks.push(c), end: () => {}, destroy: () => {}, once: () => {}, off: () => {} };
+  const body = new ReadableStream({ pull(c) { c.enqueue(new TextEncoder().encode("x")); }, cancel() { cancelled = true; } });
+  await pipeBody(gone, body);
+  assert.equal(cancelled, true, "the read is cancelled"); assert.equal(gone.chunks.length, 0);
+});

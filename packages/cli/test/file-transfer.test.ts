@@ -163,6 +163,17 @@ describe("parseFilePathArg — the explicit-or-local grammar", () => {
 // ── the deny wall (FR-4) ────────────────────────────────────────────────────
 
 describe("checkLocalPath — resolve-then-recheck deny wall", () => {
+  // "~" is the same home the deny wall uses (the shared rule), so an empty HOME can't turn ~/.ssh into a path the wall
+  // doesn't recognise.
+  it("expands ~ with the same home the deny wall uses, so ~/.ssh is refused when HOME is empty", () => {
+    const saved = process.env.HOME;
+    try {
+      process.env.HOME = "";
+      for (const segment of DENIED_SEGMENTS) expect(checkLocalPath(`~/${segment}/artifact.md`).ok, segment).toBe(false);
+      expect(checkLocalPath("~").ok).toBe(true);
+    } finally { if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved; }
+  });
+
   it.skipIf(process.platform !== "win32")("parses Windows drive, UNC and backslash operands as local", () => {
     const registered = (id: string) => id === "C";
     for (const operand of ["C:\\work\\a.md", "c:a.md", "\\\\server\\share\\a.md", ".\\a.md", "..\\a.md"]) {

@@ -101,6 +101,31 @@ describe("external-nudge accounting (gateway-owned, never tmux)", () => {
     expect(successor.lastNudgeResult ?? "").toMatch(/^gateway-owned/);
   });
 
+  it("names the registered person's primary connector: a relay and its bridge for a relay primary, Slack for a Slack primary", async () => {
+    const person = (entityId: string, binding: { kind: string; connectorRef: string; secretsRef: string }) => ({
+      entityId, class: "human" as const, displayName: entityId, address: `${entityId}@external`,
+      connectorBindings: [{ ...binding, role: "primary" as const, handle: `${entityId}-handle` }], prefs: { deliveryClass: "A" as const },
+    });
+    const people = [person("pat", { kind: "relay", connectorRef: "main-relay", secretsRef: "file:/tmp/main-relay.env" }),
+      person("sam", { kind: "slack", connectorRef: "main", secretsRef: "vault://slack/sam" })];
+    // Its own database, so the shared repository (which reads no registry) never drains these wakes.
+    const ownDb = createAllMigrationsTestDb();
+    const named = new QueueRepository(ownDb, new EventBus(ownDb), { transport: { send: async () => ({ ok: true, verified: true }) }, loadHumanRegistry: () => ({ ok: true, entities: people }) });
+    named.attachOutbox(new OutboxHandler(ownDb));
+    const wake = async (to: string) => {
+      const item = await named.create({ sourceSession: "lead@rig", destinationSession: to, body: "an ask", summary: "An ask in plain language" });
+      await vi.waitFor(() => expect(named.getById(item.qitemId)!.lastNudgeResult).not.toBeNull());
+      return named.getById(item.qitemId)!.lastNudgeResult!;
+    };
+    // Failure: "(Slack connector)" for pat, whose row goes to a relay's bridge.
+    const relay = await wake("pat@external");
+    expect(relay).toContain("delivery rides the gateway subsystem (relay connector 'main-relay', which hands it to that relay's bridge)");
+    expect(relay).not.toContain("Slack");
+    // Control: a Slack primary keeps its words.
+    expect(await wake("sam@external")).toContain("delivery rides the gateway subsystem (Slack connector)");
+    ownDb.close();
+  });
+
   it("CONTROL: an ordinary agent destination still nudges through tmux transport exactly as before", async () => {
     const item = await repo.create({
       sourceSession: "alice@rig",

@@ -214,7 +214,7 @@ test("the address: search, filters and reading round-trip on every shape, a link
 test("the sidebar: the search box and the Kind / Workstream / Author menus in step 1's slot, each item with its count; a chosen filter can be cleared", () => {
   const f = find(cfgOf(FIX), "ws=booking");
   const bar = toHtml(findBarTpl({ ws: "booking" }, f.counts, { hrefFor: homeHref, seats: null }));
-  assert.match(bar, /<input type="search" data-pq placeholder="Search titles, text, an author or a workstream"/);
+  assert.match(bar, /<input type="search" data-pq placeholder="Search the Press"/);
   assert.match(bar, /<summary class="or-chip">Kind<span class="press-caret"/);
   assert.match(bar, /<summary class="or-chip on">Booking<\/summary>/, "the chosen workstream names itself");
   assert.match(bar, /<a class="press-fclear" href="\/home" aria-label="Clear Workstream">×<\/a>/);
@@ -235,7 +235,7 @@ test("the filtered spine: the matching days only, by day; a post under its journ
   assert.match(h, /<p class="press-fsum" role="status">Booking only · 1 journal, 3 posts<\/p>/);
   assert.match(h, /<b>Thu 3 Dec<\/b><span class="or-tree-sub"> · today<\/span>/);
   assert.match(h, /href="\/home\/2026-12-03\/journals\/booking\?ws=booking"/, "links keep the filter");
-  assert.match(h, /Booking journal<\/span><span class="or-tree-count">3<\/span>/);
+  assert.match(h, /Booking<\/span><span class="or-tree-count">3<\/span>/);
   assert.match(h, /aria-current="page"[^>]*>.*Checkout is two steps now/s);
   assert.doesNotMatch(h, /Payments journal|Front page|Wed 2 Dec/, "only what matches");
   const q = find(cfgOf(FIX), "q=sundays");
@@ -538,4 +538,24 @@ test("an evening post the next morning's journal drew on: listed once, on its ow
   const posts = indexPress(cfgOf(root), { fresh: 0 }).entries.filter((e) => e.slug === "rig-ops");
   assert.deepEqual(posts.map((e) => [e.date, e.ws, e.journals.map((j) => j.slug)]), [[Y, ["shop-ops"], ["shop-ops"]]], "once, on its own day, tied to the morning's journal");
   assert.ok(JSON.stringify(findPress(cfgOf(root), filtersOf(new URLSearchParams("ws=shop-ops&kind=post")))).includes("rig-ops"), "the workstream filter finds it");
+});
+
+// ---- a workstream's journals (web/places/home/streams.mjs reads the search's results) ----
+test("a workstream's journals: nine in an older month are all found, though the spine folds that month with no pieces", async () => {
+  const { foundPieces } = await import("../web/places/home/streams.mjs");
+  const root = copy(), press = path.join(root, "project", "press");
+  for (let d = 1; d <= 9; d++) {
+    const date = `2026-10-0${d}`, dir = path.join(press, date, "journals"); fs.mkdirSync(dir, { recursive: true });
+    const head = { kind: "journal", date, author: "booking-lead@harbor", title: `Booking, ${date}`, summary: "A quiet day.", workstream: "booking", drewOn: [], at: `${date}T06:10:00-08:00` };
+    fs.writeFileSync(path.join(dir, "booking.html"), `<!doctype html><html><head><script type="application/openrig-press+json">${JSON.stringify(head)}</script></head><body><h1>${head.title}</h1></body></html>`);
+  }
+  const f = find(cfgOf(root), "ws=booking&kind=journal&limit=30");
+  const october = f.groups.find((g) => g.key === "2026-10");
+  assert.ok(october?.folded, "the spine folds October");
+  assert.equal(october.days.flatMap((d) => d.pieces ?? []).length, 0, "and carries none of its pieces: the old read found nothing there");
+  const got = foundPieces(f);
+  assert.equal(got.length, f.total, "every journal the search counted is read");
+  assert.equal(got.filter((x) => x.date.startsWith("2026-10")).length, 9);
+  assert.equal(got[0].date, "2026-12-03", "newest first: the workstream's newest journal leads");
+  assert.equal(foundPieces({ ok: false }), null, "a failed search is unknown, never empty");
 });

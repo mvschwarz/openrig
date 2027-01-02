@@ -1166,7 +1166,8 @@ describe("a queue-only seat and the parked-owner reminder (#3076)", () => {
       const deliver = makeWatchdogDeliver({ sessionTransport: { send: async (session: string) => { typed.push(session); return { ok: true }; } },
         isQueueOnlySeat: () => true,
         createQueueRow: async (row: { qitemId: string }) => { rows.push(row.qitemId); return { qitemId: row.qitemId, state: "pending" }; } } as never);
-      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: new EventBus(db), additionalPolicies: [policy], deliver });
+      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: new EventBus(db), additionalPolicies: [policy],
+        deliver, resolveTargetGeneration: () => "gen-1" });
       await engine.evaluate(jobs.getByIdOrThrow(job.jobId));
       expect(typed).toEqual([]);
       expect(rows).toEqual([]);

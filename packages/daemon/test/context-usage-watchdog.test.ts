@@ -14,7 +14,7 @@ import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.j
 import { WatchdogPolicyEngine, parseWatchdogSpec } from "../src/domain/watchdog-policy-engine.js";
 import { WatchdogScheduler } from "../src/domain/watchdog-scheduler.js";
 import { watchdogRoutes } from "../src/routes/watchdog.js";
-import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { resolveAddressedOccupantGeneration, resolveGuardTarget, watchdogTargetNameCarried } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -861,8 +861,8 @@ describe("context-usage-threshold watchdog on a name two seat generations share"
     const sessions = new SessionRegistry(db);
     const engine = new WatchdogPolicyEngine({ jobsRepo: repo, historyLog: history, eventBus: new EventBus(db),
       deliver: async (request) => { deliveries.push(request); return { status: "ok" as const }; },
-      resolveTargetGeneration: (s) => resolveGuardTarget(db, s)?.occupant ?? null,
-      targetNameCarried: (s) => sessions.carriesSessionName(s) });
+      resolveTargetGeneration: (s) => resolveAddressedOccupantGeneration(db, sessions, s),
+      targetNameCarried: (s) => watchdogTargetNameCarried(db, sessions, s) });
     const job = repo.register({ policy: "context-usage-threshold",
       specYaml: "policy: context-usage-threshold\ngenerated_by: continuity-policy-materializer\ncontinuity_mode: managed-compaction\n"
         + "target:\n  session: dev-impl@seat-rig\nmessage: Context threshold crossed.\n",

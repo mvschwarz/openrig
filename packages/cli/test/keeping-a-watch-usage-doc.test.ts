@@ -89,7 +89,10 @@ describe("keeping-a-watch: the usage warning", () => {
     const c = await host("c", { codex: { email: "other@example.com" } });
     const off = await host("off", { usageWindows: false });
     const failing = await host("failing");
-    const claude = await host("claude", { samples: [
+    // #5537: the harness has no token probe, so this host's Claude row carries the probe's paid-use fact by hand.
+    const claudeCredits = { observedAt: NOW, freshness: "fresh", creditAvailability: "available", availabilityReason: "the provider reports overage allowed (overageStatus: allowed)" };
+    const claude = await host("claude", { rewrite: (p, b) => (p === "/api/provider/status"
+      ? { ...(b as object), usage: (b as { usage: Array<Record<string, unknown>> }).usage.map((r) => (r["provider"] === "claude" ? { ...r, claudeCredits } : r)) } : b), samples: [
       { seatSession: "seat-1@r", window: "five_hour", usedPercent: 85, resetsAt: "2026-10-14T02:00:00.000Z", sampledAt: "2026-10-13T23:25:00.000Z" },
       { seatSession: "seat-2@r", window: "five_hour", usedPercent: 30, resetsAt: "2026-10-14T04:00:00.000Z", sampledAt: "2026-10-13T23:24:00.000Z" },
       { seatSession: "seat-1@r", window: "weekly", usedPercent: 40, resetsAt: "2026-10-20T00:00:00.000Z", sampledAt: "2026-10-13T23:25:00.000Z" },

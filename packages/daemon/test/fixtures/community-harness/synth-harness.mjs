@@ -13,8 +13,9 @@ if (process.env.OPENRIG_FIRST_INPUT) {
 }
 const rl = createInterface({ input: process.stdin });
 let asking = false;
-// `rig send` wraps a message in a short envelope (sender lines, a separator, a reply hint). Those lines aren't input.
-const envelope = /^(From:|To:|Sent:|---|↩ Reply:)/;
+// `rig send` wraps a message in a short envelope (sender lines, a separator, a reply line). Those lines aren't input.
+// Every reply line starts with "↩", whatever it says (a plain shell's names its return route, or why there's none).
+const envelope = /^(From:|To:|Sent:|---|↩)/;
 rl.on("line", (line) => {
   const text = line.trim();
   if (!text || envelope.test(text)) return;

@@ -68,6 +68,30 @@ describe("selected Claude credential usage", () => {
     ]));
   });
 
+  it.each([
+    ["allowed", "available", "the provider reports overage allowed (overageStatus: allowed)"],
+    ["allowed_warning", "available", "the provider reports overage allowed (overageStatus: allowed_warning)"],
+    ["rejected", "unavailable", "the provider reports overage rejected (overageStatus: rejected)"],
+    [undefined, "unknown", "overageStatus not reported"],
+  ])("#5537: overageStatus %s on a fresh reading serves paid use as %s, and changes no window", async (overageStatus, creditAvailability, availabilityReason) => {
+    const { overageStatus: _o, ...info } = EVENT.rate_limit_info;
+    // isUsingOverage says the opposite throughout: nothing is read from it.
+    const event = { ...EVENT, rate_limit_info: { ...info, isUsingOverage: creditAvailability !== "available", ...(overageStatus ? { overageStatus } : {}) } };
+    const cache = new ClaudeTokenUsage({ read: async () => ({ ok: true, observedAt: NOW, ...parseClaudeTokenUsage(JSON.stringify(event))! }), now: () => NOW });
+    await cache.refresh(A);
+    const [row] = cache.project(NOW);
+    expect(row!.claudeCredits).toEqual({ observedAt: NOW, freshness: "fresh", creditAvailability, availabilityReason });
+    expect(row!.windows.map((w) => [w.window, w.level])).toEqual([["five_hour", "ok"], ["seven_day", "nearing"]]);
+  });
+
+  it("#5537: an old reading's overageStatus is never current", async () => {
+    const cache = new ClaudeTokenUsage({ read: async () => answer(), now: () => NOW });
+    await cache.refresh(A);
+    const later = new Date(Date.parse(NOW) + 16 * 60_000).toISOString();
+    expect(cache.project(later)[0]!.claudeCredits).toMatchObject({ observedAt: NOW, freshness: "stale", creditAvailability: "unknown",
+      availabilityReason: "not a current reading (observed 16 min ago (fresh for 15 min))" });
+  });
+
   it.each(["", "not json", JSON.stringify({ type: "result", is_error: true }), JSON.stringify({ type: "rate_limit_event", rate_limit_info: [] })])("keeps missing or malformed usage unknown (%j)", raw => {
     expect(parseClaudeTokenUsage(raw)).toBeNull();
   });
@@ -120,9 +144,57 @@ describe("selected Claude credential usage", () => {
       five_hour: { utilization: 2, resetsAt: "bad" }, seven_day_sonnet: { utilization: 0.4, resetsAt: 1793196000 },
     } } }))!;
     expect(parsed.windows).toEqual(expect.arrayContaining([
-      expect.objectContaining({ window: "five_hour", usedPercent: null, resetsAt: null }),
+      expect.objectContaining({ window: "five_hour", usedPercent: 200, resetsAt: null }),
       expect.objectContaining({ window: "seven_day_sonnet", usedPercent: 40, durationMins: null }),
     ]));
+  });
+
+  it.each([
+    [2, 200, "reported 200, not a percentage from 0 to 100"],
+    [-0.05, -5, "reported -5, not a percentage from 0 to 100"],
+    ["odd-usage-text", null, "reported a percentage that isn't a number"],
+    [null, null, "no usage reported for this window"],
+  ])("#5537: a utilization of %j is unknown with its own reason through the real parser, also after a restart", async (utilization, usedPercent, levelReason) => {
+    const event = (status: string) => JSON.stringify({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: { five_hour: { utilization, status, resetsAt: 1792822200 } } } });
+    const first = async (status: string) => {
+      const store = new ProviderAccountReadingsStore<ClaudeTokenIdentity>(db(), "claude");
+      const cache = new ClaudeTokenUsage({ read: async () => ({ ok: true, observedAt: NOW, ...parseClaudeTokenUsage(event(status))! }), store, now: () => NOW });
+      await cache.refresh(A);
+      return [cache, new ClaudeTokenUsage({ read: vi.fn(), store, now: () => NOW })].map((c) => c.project(NOW)[0]!.windows.find((w) => w.window === "five_hour")!);
+    };
+    for (const w of await first("allowed")) {
+      expect(w).toMatchObject({ usedPercent, remainingPercent: null, level: "unknown", levelReason });
+      expect(JSON.stringify(w)).not.toContain("odd-usage-text");
+    }
+    for (const w of await first("rejected")) expect(w.level).toBe("exhausted");
+  });
+
+  it("#5537: a fraction just outside 0 to 1 isn't rounded into a reading", () => {
+    for (const utilization of [-0.00001, 1.00001]) {
+      const [w] = parseClaudeTokenUsage(JSON.stringify({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: { five_hour: { utilization } } } }))!.windows;
+      expect(w!.usedPercent! < 0 || w!.usedPercent! > 100).toBe(true);
+    }
+  });
+
+  it("#5537: a reported reset that can't be read makes its window unknown, now and after a restart, and its text isn't kept; 100% and the provider's rejection still count", async () => {
+    const parsed = parseClaudeTokenUsage(JSON.stringify({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: {
+      five_hour: { utilization: 0.1, resetsAt: "odd-reset-text" }, seven_day: { utilization: 0.1 },
+      seven_day_sonnet: { utilization: 0.1, resetsAt: -1, status: "rejected" },
+      seven_day_opus: { utilization: 1, resetsAt: "odd-reset-text" },
+    } } }))!;
+    const store = new ProviderAccountReadingsStore<ClaudeTokenIdentity>(db(), "claude");
+    const cache = new ClaudeTokenUsage({ read: async () => ({ ok: true, observedAt: NOW, ...parsed }), store, now: () => NOW });
+    await cache.refresh(A);
+    const rows = [cache.project(NOW)[0]!, new ClaudeTokenUsage({ read: vi.fn(), store, now: () => NOW }).project(NOW)[0]!];
+    for (const row of rows) {
+      expect(row.windows).toEqual(expect.arrayContaining([
+        expect.objectContaining({ window: "five_hour", usedPercent: 10, resetsAt: null, level: "unknown", levelReason: "reported a reset time that can't be read" }),
+        expect.objectContaining({ window: "seven_day", usedPercent: 10, resetsAt: null, level: "ok" }),
+        expect.objectContaining({ window: "seven_day_sonnet", level: "exhausted" }),
+        expect.objectContaining({ window: "seven_day_opus", usedPercent: 100, resetsAt: null, level: "exhausted", levelReason: "at the limit; reported a reset time that can't be read" }),
+      ]));
+      expect(JSON.stringify(row)).not.toContain("odd-reset-text");
+    }
   });
 
   it("a failed or expired credential produces no raw error or fabricated usage", async () => {
