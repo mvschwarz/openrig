@@ -192,6 +192,18 @@ describe("reading the environment file", () => {
     expect(base).not.toHaveProperty("signOut"); expect(base).not.toHaveProperty("invite");
   });
 
+  it("a dropped link's warning never carries its user name or password: they're masked", async () => {
+    const { doorFile, write } = setup();
+    for (const bad of ["https://user:pass@studio.example.test/out", "https:user:pass@studio.example.test/out", "http://ada:s3cret@people.example.test/i", "https://user:pa@ss@studio.example.test/out"]) {
+      const lines: string[] = [];
+      await readStudioEnvironment(write({ door: doorFile, signOut: bad }), { log: (line: string) => lines.push(line) });
+      const said = lines.find((l) => l.includes("warning: the signOut")) ?? "";
+      expect(said, bad).toContain("dropped");
+      for (const secret of ["pass", "pa@ss", "s3cret", "user:", "ada:"]) expect(said, bad).not.toContain(secret);
+      expect(said, bad).toContain("***@");
+    }
+  });
+
   it("a signOut or invite the page can't use is dropped with a warning naming the field and the rule, and Studio still starts", async () => {
     // The page and the host leave a bad door link out, so an optional link is never a reason to keep a whole Studio off behind its door.
     const { doorFile, write } = setup();

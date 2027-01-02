@@ -164,7 +164,9 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
     // string) is dropped with a warning, and Studio starts: the page and the host leave a bad door link out too, so an optional link is
     // never a reason to keep a whole Studio off behind its door.
     if (!link) {
-      const shown = (() => { try { return JSON.stringify(raw[key]) ?? String(raw[key]); } catch { return String(raw[key]); } })();
+      // The value as written, with any user name and password masked ("//user:pass@" and "https:user:pass@" become "***@"): logs get pasted.
+      const shown = (() => { try { return JSON.stringify(raw[key]) ?? String(raw[key]); } catch { return String(raw[key]); } })()
+        .replace(/^("?[a-z][a-z0-9+.-]*:(?:\/\/)?)[^/?#"]*@/i, "$1***@");
       log(`[studio] environment file ${file}: warning: the ${key} ${shown.length > 120 ? `${shown.slice(0, 117)}...` : shown} isn't a path on the Studio's own address ("/…") or an https URL ("https://…"), so it's dropped`);
       continue;
     }
