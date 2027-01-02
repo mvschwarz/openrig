@@ -1566,7 +1566,8 @@ describe("Up CLI", () => {
         expect(posts[0]!.sourceRef).toBe(existing ? "first-project" : "/builtin/starter/rig.yaml");
         if (existing) expect(requests.some((url) => url.startsWith("/api/specs/library"))).toBe(false);
         else expect(posts[0]!.cwdOverride).toBe(process.cwd());
-        if (archived.length) expect(result.logs.join("\n")).toContain(`rig unarchive ${archived[0]!.id}, then rig up ${archived[0]!.name} --existing.`);
+        // This launch makes a second team of that name, so the way back names the archived one by its id.
+        if (archived.length) expect(result.logs.join("\n")).toContain(`To bring the archived one back too: rig unarchive ${archived[0]!.id}, then restore it by its id (rig snapshot list ${archived[0]!.id}, then rig restore <snapshotId> --rig ${archived[0]!.id}); rig up ${archived[0]!.name} --existing would now find two.`);
         expect(result.logs.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))).toHaveLength(1);
       }
     } finally {

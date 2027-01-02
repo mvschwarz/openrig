@@ -266,7 +266,7 @@ upRoutes.post("/", async (c) => {
       if (library && names.every((n) => rigRepo.findUnarchivedRigsByName(n).length === 0)) {
         const archived = rigName !== undefined ? [] : names.flatMap((n) => rigRepo.findRigsByName(n).map((r) => ({ name: n, id: r.id })));
         libraryNotes = archived.map(({ name, id }) =>
-          `Note: an archived rig named "${name}" exists (${id}); this launches the library's ${library.entry.name} fresh. To bring the archived one back instead: rig unarchive ${id}, then rig up ${name} --existing.`);
+          `Note: an archived rig named "${name}" exists (${id}); this launches the library's ${library.entry.name} fresh. To bring the archived one back too: rig unarchive ${id}, then restore it by its id (rig snapshot list ${id}, then rig restore <snapshotId> --rig ${id}); rig up ${name} --existing would now find two.`);
         // A built-in spec's seats work in the caller's directory, which rig up supplies; a client with none names one.
         if (library.entry.sourceType === "builtin" && !cwdOverride) {
           return c.json({

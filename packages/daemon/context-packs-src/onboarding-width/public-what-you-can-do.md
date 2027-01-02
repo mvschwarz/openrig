@@ -2924,7 +2924,9 @@ your circumstances is configuration, and the ones that are not, another agent ca
   has an **Open in ▾** menu with **Herdr on <computer>**; they open the Herdr app there. From another
   computer, only this computer's page has **Open in Herdr**, a link that opens the team's Herdr
   session in a browser tab at `/team/`; it needs `ttyd` and Herdr on the computer that runs OpenRig,
-  and a Herdr session someone has already started there. Since
+  and a Herdr session someone has already started there. Through an SSH-forwarded port, the page is
+  asked for at `localhost` with nothing proxying it, so Studio treats it as the computer that runs
+  OpenRig: its buttons open the Herdr app on that computer, not a `/team/` tab in your browser. Since
   0.8.1 Home's Ask goes to the kernel's Advisor when it's listed and isn't offline, else to the team's
   lead; Home becomes ready on the page already open; an agent stopped by a provider's usage limit says
   when it resumes; and the session viewer opens Codex sessions too. Studio listens only on this

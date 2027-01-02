@@ -955,7 +955,8 @@ Observed operator nuance for `--verify`:
 - `Sent to ...` + `Verified: no` + `Delivery: rendered-unconfirmed` = the message landed; capture could not re-prove it. Don't blind-retry — check reply / `rig capture` / transcript before sending again.
 - `Sent to ...` + `Verified: no` + `Delivery: failed` = send-transport failure.
 - `Typed into ..., unconfirmed` = a Claude seat may not have taken it. It can be in the input box, taken without a report, or lost. Check with `rig capture <session>` before any resend.
-- no `Sent to ...` or `Typed into ...` line, or a hard error = send failure.
+- `Kept as queue row <qitemId> for <session>; not typed.` = not a failure, and not delivered yet: the send stopped at a prompt before anything was typed, and the queue delivers the row at the seat's next turn (exit 0, also with `--verify`).
+- no `Sent to ...`, `Typed into ...` or `Kept as queue row ...` line, or a hard error = send failure.
 
 When you get `Verified: no`, do not immediately retry blindly. First check one of:
 - a direct reply from the target
