@@ -1048,7 +1048,7 @@ test("History: a card answered on the network is in the answering person's Histo
   const w = askCore(t); await w.settle();   // this Studio copied a card the "ask" way (History only then reads Core's copies)
   t.after(() => { _resetAgents(); _resetNeedsCache(); });
   const copy = { qitemId: mirrorIdOf(A, 1), state: "done", sourceSession: BOUND, destinationSession: BOUND, summary: "To your person via network hub: Which opening day?", tags: ["network-direction:outbound", "network-peer:your person"], tsUpdated: AT };
-  const history = async (/** @type {any} */ row, /** @type {any} */ viewer) => {
+  const history = async (/** @type {any} */ row, /** @type {any} */ viewer, /** @type {string} */ q = "") => {
     const { answers, ...listRow } = row;
     const daemon = async (/** @type {string} */ p) => { const u = new URL(p, "http://d");
       if (u.pathname === "/api/rigs") return { status: 200, body: [] };
@@ -1064,7 +1064,7 @@ test("History: a card answered on the network is in the answering person's Histo
     /** @type {any} */ (daemon).get = daemon; /** @type {any} */ (daemon).post = async () => ({ status: 500, body: null });
     const r = { code: 0, body: /** @type {any} */ (null) };
     _resetNeedsCache();
-    await needsPlace({ method: "GET", url: "http://x/api/places/needs/items?layer=decided", headers: {} }, {}, { path: "items", viewer, daemon,
+    await needsPlace({ method: "GET", url: `http://x/api/places/needs/items?layer=decided${q}`, headers: {} }, {}, { path: "items", viewer, daemon,
       cfg: { ...w.cfg, daemon: "http://f-mirror", daemonId: "daemon-mirror-01", roots: { work: w.cfg.dataDir } },
       json: (/** @type {any} */ _r, /** @type {number} */ c, /** @type {any} */ b) => { r.code = c; r.body = b; return true; }, readBody: async () => "{}" });
     assert.equal(r.code, 200); return r.body.items;
@@ -1089,6 +1089,11 @@ test("History: a card answered on the network is in the answering person's Histo
   assert.equal(recordedAnswerAttribution(own2[0]), "For Rosa Owner · answered on the network by Pat Doe", "not Rosa's own answer, and not someone");
   assert.notEqual(own2[0].ask.recorded.by?.kind, "you");
   assert.deepEqual((await history(byPat, sam)).map((/** @type {any} */ i) => i.id), []);
+  // History's window holds for them too: a card answered on the network 30 days ago isn't in Sam's default 14 days, and is with "all".
+  const old = new Date(Date.now() - 30 * 86_400_000).toISOString();
+  const bySamLong = { ...answeredRow(netRelay("sam@external", "Sam Lee")), tsCreated: old, tsUpdated: old };
+  assert.deepEqual((await history(bySamLong, sam)).map((/** @type {any} */ i) => i.id), [], "outside the default window");
+  assert.deepEqual((await history(bySamLong, sam, "&window=all")).map((/** @type {any} */ i) => i.id), [A], "in it once the window is all");
 });
 
 // A new box's first questions come during setup, before its team has joined the network (once, two cards failed just before

@@ -1008,7 +1008,8 @@ export async function handle(req, res, args) {
       let own; try { own = await daemon(`/api/queue/list?${new URLSearchParams({ sourceSession: me, tag: "human-answer", sort: "updated", limit: String(HISTORY_MAX), ...since })}`); } catch { own = null; }
       const ownRows = own?.status === 200 && Array.isArray(own.body) ? own.body.filter((r) => r?.sourceSession === me && Array.isArray(r.tags) && r.tags.includes("human-answer")) : [];
       if (own && own.status !== 200) extra = { ...extra, answeredForUnread: true };
-      const cands = [...new Set([...ownRows.map((r) => (typeof r.replyTo === "string" && r.replyTo) || (r.tags.find((t) => typeof t === "string" && t.startsWith("reply-to:")) ?? "").slice(9)),
+      const fromAnswers = new Set(ownRows.map((r) => (typeof r.replyTo === "string" && r.replyTo) || (r.tags.find((t) => typeof t === "string" && t.startsWith("reply-to:")) ?? "").slice(9)));
+      const cands = [...new Set([...fromAnswers,
         // And the box cards answered in the network's Needs you: Core records that answer on the card itself, as a relay (no answer row of
         // the person's own to find it by). Found from this Studio's own record of the cards it copied the "ask" way; each is kept below only
         // when Core's recorded answer is this person's, never from Studio's own record of who answered.
@@ -1018,6 +1019,9 @@ export async function handle(req, res, args) {
       const forOthers = [];
       const consider = (row) => {
         if (row.state !== "done" || row.destinationSession === me) return;
+        // History's window: the answer rows' read is windowed already, so a card found from one is in it; a card found only from this
+        // Studio's own copies (askCopies keeps cards of every age, answered on the network) is kept to the window by its own last change.
+        if (since.updatedSince && !fromAnswers.has(row.qitemId) && String(row.tsUpdated ?? "") < since.updatedSince) return;
         const last = Array.isArray(row.answers) ? row.answers.at(-1) : null;
         if (last?.by !== me) return;   // someone answered after this person: not theirs to show as decided
         const it = c.item(row); if (it?.ask?.recorded) forOthers.push({ ...it, stream: c.stream(it.workstream), answeredFor: classify(row.destinationSession, c.who) });
