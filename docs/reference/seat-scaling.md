@@ -34,15 +34,16 @@ resets that seat's idle clock.
 | Rig opted in, not protected | `opt_in_rigs` includes the rig; `protected_rigs` does not; `coordination` is always protected | skip permanently |
 | Clean workspace | for the rig's declared repositories or knowledge path and each seat's own working directory: `git status --porcelain` empty **and** no commits ahead of the upstream | a dirty or unreadable declared path defers the rig; a seat's own path defers that seat |
 
-Two more checks run at the stop itself rather than across the threshold:
+Two more checks run on each pass, not across the threshold:
 
 - **Empty input box.** On a runtime whose input box OpenRig can read (Claude Code and Codex), the box must read
   positively empty before the resume capture, again just before the stop, and again before each stop effect. Text (a
   person's draft) or a box that can't be read keeps the seat up, whatever its typing protection, with decision
   `input-not-empty`; it's read again on the next pass. Other runtimes have no input-box check yet.
-- **The seat's guard allows it.** If the seat's typing protection or draft-aware lifecycle refuses the stop, or the
-  guard's target changed or can't be read, the seat stays up with decision `guard-holds`. That is a refusal, not a
-  failed pass, so it never counts toward the breaker.
+- **The seat's guard allows it.** Each pass runs under the seat's lifecycle lease. If the seat's typing protection or
+  draft-aware lifecycle refuses it, or the guard's target changed or can't be read, the seat stays up with decision
+  `guard-holds`, and its idle time starts over. That is a refusal, not a failed pass, so it never counts toward the
+  breaker.
 
 The rig's declared repositories and knowledge path are shared guards: one dirty
 or unreadable declared path holds back every seat in that rig. A seat's own working directory

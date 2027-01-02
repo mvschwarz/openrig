@@ -1814,6 +1814,8 @@ async function handleNodes(
           // A kept resume that couldn't be proven reads as what it is, not as its raw launch error.
           : n.conversationUnverified ? "conversation unverified"
           : n.latestError ? truncate(n.latestError, 40) : n.startedWithoutRequired?.length ? truncate(startedWithoutLine(n.startedWithoutRequired), 40)
+          // An agent proven exited into its shell: its attention is that (a launch that failed says its error above instead).
+          : n.agentLiveness?.state === "exited" ? "agent exited"
           : n.agentActivity?.reason ?? "—")
         : livenessUnconfirmed(n) ? "liveness unconfirmed" : agentNotVerified(n) ? (n.agentLiveness?.state === "exited" ? "agent exited" : "agent not verified") : n.conversationUnverified ? "conversation unverified" : "—");
       console.log(padCompactNodeRow(

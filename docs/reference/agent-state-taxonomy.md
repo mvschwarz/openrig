@@ -23,7 +23,8 @@ Only the activity axis is served today. The session and resumability values are 
 `activity-taxonomy.ts` but no surface reads them: `rig ps --nodes --full` shows the raw session
 STATUS, both node views show a LIFECYCLE of `running`, `detached`, `recoverable` or `attention_required` (`run`, `det`, `rec`,
 `att`), or `asleep` for a seat the daemon put to sleep (the idle reaper, or an `on_demand` seat after its work) that isn't
-running: queued work wakes it into the same conversation. `asleep` is read from the seat's standby record, not a
+running: queued work, a `rig send` to that seat, a watchdog reminder or `rig launch` wakes it into the same conversation
+(see seat-scaling.md). `asleep` is read from the seat's standby record, not a
 `lifecycleState` value; JSON shows it as `standbyStopped: true`. Node inventory serves `occupantLifecycle` (`active`, `retiring`, `retired`,
 `context_walled`, `compacted`, `crashed`, `unknown`). Node inventory's `sessionStatus` is the
 recorded session status, with two observed corrections: a running session whose pane is verified

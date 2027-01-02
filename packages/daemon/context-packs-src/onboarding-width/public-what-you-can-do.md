@@ -1206,9 +1206,10 @@ not have to tear one down to change it, and you rarely have to start from nothin
   (not yet run with Hermes itself, and a very large packet isn't measured, so check the successor's
   pane); Hermes takes its first startup turn through a query file; and a community seat's fresh
   launch finds its harness past a newer session that lost it. A community seat whose agent exited to
-  its shell still reads `run` as its lifecycle, and a send to it is refused. Since 0.7.26
-  `rig ps --nodes` and `rig seat status` add `agent not verified` once its startup is over and
-  OpenRig's identity check has seen the shell; `rig capture` shows the pane.
+  its shell refuses a send. Once its startup is over and OpenRig's identity check has seen the shell, `rig ps --nodes`
+  and `rig seat status` say `agent not verified` (a community seat never reads `exited`: that proof is for the built-in
+  runtimes). While the check can't yet prove the runner gone, its lifecycle still reads `run`; once it proves the runner's
+  bare shell, it reads `attention_required`. `rig capture` shows the pane.
   `passes_model: true` sends the declared model as `OPENRIG_MODEL`; it does not establish the
   effective model. Cursor and Hermes examples leave model passing off pending native qualification.
   `docs/reference/community-harness-presets.md` is the contract: what a community harness gets from

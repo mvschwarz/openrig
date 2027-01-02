@@ -355,7 +355,6 @@ Examples:
   rig send --pod dev "message to the whole dev pod"
   rig send --rig my-rig "message to the whole rig"
   rig send dev-impl@my-rig "safe proof prompt" --wait-for-idle 30 --verify
-  rig send dev-impl@my-rig "Stop and read the spec." --force
   rig send dev-impl@my-rig "message" --json
   rig send --host remote-dev dev-impl@my-rig "remote message" --verify
   rig send dev-impl@my-rig@vps-b "host-qualified target sugar (suffix must be a registered host id)"

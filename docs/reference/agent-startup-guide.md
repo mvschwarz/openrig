@@ -976,7 +976,7 @@ and the packets stay until they're removed. Seats sharing a launch project can r
 
 Leave `.openrig/uploads` out of build contexts, folder sync and archives too. Pictures pasted or uploaded to a seat
 (from Studio, for example) are saved there, in the seat's working folder, one file per picture, and they can be private
-screenshots. They stay until you remove them.
+screenshots. The folder keeps the newest 50: when a new picture would pass that, the oldest goes.
 
 Each folder's `.gitignore` protects against ordinary Git tracking, not Docker build contexts,
 folder sync or archives. OpenRig does not edit your Docker, sync or archive exclusions.

@@ -39,7 +39,7 @@ active, and never registers a second one.
 To turn it off on this computer, stop that reminder with no reason, and it stays off, across restarts too:
 
 ```bash
-rig watchdog list            # find the needs-notes reminder's job id
+rig watchdog list --full     # the needs-notes reminder is the periodic-reminder whose spec names the needs-notes skill
 rig watchdog stop <jobId>
 ```
 

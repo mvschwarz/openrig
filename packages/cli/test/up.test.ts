@@ -1566,7 +1566,7 @@ describe("Up CLI", () => {
         expect(posts[0]!.sourceRef).toBe(existing ? "first-project" : "/builtin/starter/rig.yaml");
         if (existing) expect(requests.some((url) => url.startsWith("/api/specs/library"))).toBe(false);
         else expect(posts[0]!.cwdOverride).toBe(process.cwd());
-        if (archived.length) expect(result.logs.join("\n")).toContain(`rig unarchive ${archived[0]!.id}, then rig up ${archived[0]!.name}`);
+        if (archived.length) expect(result.logs.join("\n")).toContain(`rig unarchive ${archived[0]!.id}, then rig up ${archived[0]!.name} --existing.`);
         expect(result.logs.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))).toHaveLength(1);
       }
     } finally {

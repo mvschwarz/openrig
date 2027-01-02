@@ -188,8 +188,9 @@ unaccepted address, a bound terminal seat, and OpenRig's own machinery
 take one. If neither can be used, it goes to the registered person (the human `workspace.operator_seat_name` selects,
 or the one registered or default person; see `rig gateway participants`), and says why. Only when no person can be
 resolved, or the person's address isn't one the queue takes, does it stay with the original seat, saying why. A finding
-whose seat is confirmed missing (or, for a claim finding, stopped, waiting for input or signed out) falls through to the
-registered person the same way when the operator agent, the operator seat and the row's creator can't take it either.
+whose seat is confirmed missing or signed out of its provider (or, for a claim finding, stopped or waiting for input) falls
+through to the registered person the same way when the operator agent, the operator seat and the row's creator can't take it
+either. A claim finding first tries the claim's parent route, which knows the work.
 When this failed-wake route sends the finding back to a creator who is a person (their answer or ask waits on a live
 agent seat that couldn't take a wake), it reaches them as a notice from OpenRig: an update (`humanIntent: update`) from
 `stuck-sweep@system` at the person's own address, titled with the seat it waits for, saying nothing in it is theirs to

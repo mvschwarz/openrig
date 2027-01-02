@@ -461,7 +461,7 @@ wait expires, check rig ps before deciding what to do next.
           const names = launchingUnderNewName ? [] : [...new Set([source, resolvedName])];
           for (const name of names) {
             for (const id of await archivedOnly(name)) {
-              console.error(`Note: an archived rig named "${name}" exists (${id}); this launches the library's ${entry.name} fresh. To bring the archived one back instead: rig unarchive ${id}, then rig up ${name}.`);
+              console.error(`Note: an archived rig named "${name}" exists (${id}); this launches the library's ${entry.name} fresh. To bring the archived one back instead: rig unarchive ${id}, then rig up ${name} --existing.`);
             }
           }
         } catch (resolveErr) {

@@ -324,7 +324,8 @@ result or JSON outcome to see what happened.
 A held send immediately returns `outcome: "retained"`, `sent: false`, its exact
 reason and the saved attempt's `outboxIds`. No automatic
 retry is scheduled, except for a message held only for a draft (see "Messages held
-for a draft" below) and a message kept for a seat's wake: kept while its seat wakes, or,
+for a draft" below), a plain handed-back message held for `tmux_unavailable` or `target_needs_input` on a
+draft-aware seat, which is typed once when that clears (below), and a message kept for a seat's wake: kept while its seat wakes, or,
 once the seat is awake, kept behind messages kept earlier (`kept_in_order`). OpenRig tries
 to deliver those in order once the seat runs: check `rig seat held-messages <seat>` before resending. A held message isn't delivered, so `rig send` exits 1 for it,
 as `rig walk` stops on it (earlier versions exited 0). The exit status is all that

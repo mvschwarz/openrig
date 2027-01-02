@@ -26,7 +26,9 @@ below `rig` (including groups and the hidden `restore apply` and `exec connector
 **1,797 explicitly registered option objects**, including the root version
 option. Aliases do not add command objects; short and long spellings of one option do not add option
 objects. Commander-generated help is additional. These counts were taken from `createProgram()` at
-`99c84f13`, not from a deployed release. The snapshot covers the `exec`, `environment`
+`99c84f13`, not from a deployed release. Rows added since, checked against main at `72e6d45a`
+(`seat rename`, `network invite`, the `studio` group, `watchdog fulfill`, `workspace register`, the `gateway text-bridge`
+and `human notes`/`signals` rows, and `queue tag`'s flags), aren't in these counts; the counts weren't taken again. The snapshot covers the `exec`, `environment`
 and `network` families, the `roster` and `telemetry` rows, `host edit`, `host remove`,
 `terminal attach`, the `terminal open --all` and `terminal close --all` flags, the herdr-app
 provider's `terminal close` row and `--app-home` options, and `scope slice close --in-place`;
