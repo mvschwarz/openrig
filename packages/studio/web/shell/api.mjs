@@ -3,7 +3,8 @@
 // The `unreachable: true` answer (the network couldn't be reached) used to be dropped here, so the composer said "Not sent: The network isn't
 // reachable right now." instead of the designed "Not sent. <network> can't be reached right now. Your message is still here, so try again."
 // (the host answered 409 with unreachable:true; the page never saw it).
-// An error answer keeps the host's `waiting: true` (a send refused while the seat waits on a choice in its terminal): it
+// An error answer keeps a sleeping agent's refusal (asleep, cantWake, update and what it was about, for its queue request) and a
+// maybe-filed request's unknown. It keeps the host's `waiting: true` (a send refused while the seat waits on a choice in its terminal): it
 // was dropped here, so neither the agent page nor a Needs you card ever said where to answer it.
 // An error answer keeps the host's short machine `reason` (e.g. People's "Add me" 409 reason "someone": another tab set someone up
 // first). It was dropped here, so a page could only branch on a stub's reason, never the real one.
@@ -28,12 +29,25 @@ export async function api(path, init = {}) {
   const unreached = GATEWAY_DOWN.has(res.status) && !studioAnswer;
   noteReach(unreached ? 0 : res.status);
   const terminalUnavailable = body?.code === 4503 && /^\/api\/studio\/machines\/[^/]+\/agents\/[^/]+\/terminal$/.test(path);
-  if (!res.ok) return { ok: false, status: res.status, ...(unreached ? { unreached: true } : {}), ...(terminalUnavailable ? { code: 4503 } : typeof body?.code === "string" && /^[a-z_]{1,40}$/.test(body.code) ? { code: body.code } : {}), ...(typeof body?.outcome === "string" ? { outcome: body.outcome } : {}), ...(body?.terminal === true ? { terminal: true } : {}), ...(body?.waiting === true ? { waiting: true } : {}), ...(body?.unreachable === true ? { unreachable: true } : {}), ...(typeof body?.kind === "string" && /^[a-z_]{1,40}$/.test(body.kind) ? { kind: body.kind } : {}), ...(typeof body?.reason === "string" && /^[a-z_-]{1,40}$/.test(body.reason) ? { reason: body.reason } : {}),
+  if (!res.ok) return { ok: false, status: res.status, ...(unreached ? { unreached: true } : {}), ...(terminalUnavailable ? { code: 4503 } : typeof body?.code === "string" && /^[a-z_]{1,40}$/.test(body.code) ? { code: body.code } : {}), ...(typeof body?.outcome === "string" ? { outcome: body.outcome } : {}), ...(body?.terminal === true ? { terminal: true } : {}), ...(body?.waiting === true ? { waiting: true } : {}), ...(body?.asleep === true ? { asleep: true } : {}), ...(body?.cantWake === true ? { cantWake: true } : {}), ...(body?.update === true ? { update: true } : {}), ...(body?.asleep === true && typeof body?.about === "string" && body.about.length <= 4000 ? { about: body.about } : {}), ...(body?.unknown === true ? { unknown: true } : {}), ...(body?.unreachable === true ? { unreachable: true } : {}), ...(typeof body?.kind === "string" && /^[a-z_]{1,40}$/.test(body.kind) ? { kind: body.kind } : {}), ...(typeof body?.reason === "string" && /^[a-z_-]{1,40}$/.test(body.reason) ? { reason: body.reason } : {}),
     // A refused write's own account of the item as it is now: Needs you's 409 'changed' carries the closed item (so the page can tell this
     // answer having landed from someone else's), where it was already answered, what happened next on another machine, and whether part
     // of a multi-part answer was taken. Dropping them made every such answer read "isn't waiting on you any more".
     ...(isObj(body?.item) ? { item: body.item } : {}), ...(isObj(body?.already) ? { already: body.already } : {}), ...(isObj(body?.next) ? { next: body.next } : {}),
     ...(body?.partlySent === true ? { partlySent: true } : {}),
+    // A send the agent's typing guard holds (the host's 409 held): whether Core types it by itself once the agent's input clears, and the
+    // held message's id for Cancel. The held route's answers: it already went, it was let go, a request that may have been filed. Dropped
+    // here, the page never showed the held bubble.
+    ...(body?.held === true ? { held: true } : {}), ...(body?.waits === true ? { waits: true } : {}),
+    ...(typeof body?.heldId === "string" && /^guard-send-[A-Za-z0-9-]{8,80}$/.test(body.heldId) ? { heldId: body.heldId } : {}),
+    ...(body?.went === true ? { went: true } : {}), ...(body?.retired === true ? { retired: true } : {}), ...(body?.unknown === true ? { unknown: true } : {}),
+    // Why it's held (Core's reason code: a half-typed message, an input OpenRig couldn't read, behind an earlier one), and a Cancel that found
+    // it already sent as a queue request (converted) or already taken off (taken).
+    ...(body?.held === true && typeof body?.code === "string" && /^[a-z_]{1,60}$/.test(body.code) ? { code: body.code } : {}),
+    ...(body?.converted === true ? { converted: true } : {}), ...(body?.taken === true ? { taken: true } : {}),
+    ...(body?.onWay === true ? { onWay: true } : {}),
+    // The line a held message carried before its words (an item, file or proposal it's about), so a queue request keeps it.
+    ...(body?.held === true && typeof body?.about === "string" && body.about.length <= 4000 ? { about: body.about } : {}),
     // A retry that finds its answer already in (Needs you's 409 for a closed item holding it) carries the first send's receipt: where the answer
     // went, and how. Dropped here, the card lost its "Sent to … to judge." line.
     ...(typeof body?.sentTo === "string" ? { sentTo: body.sentTo } : {}), ...(body?.passedOn === true ? { passedOn: true } : {}),
@@ -43,6 +57,9 @@ export async function api(path, init = {}) {
     ...(body?.unconfirmed === true ? { unconfirmed: true } : {}), ...(body?.stale === true ? { stale: true } : {}),
     // A retried Accept on a context repair: Core's outcome (Fixed, Not fixed yet, Not applied). Dropped here, the card read a plain "Answered".
     ...(isObj(body?.repair) ? { repair: body.repair } : {}),
+    // A preview's open that can't go ahead (not set up, not reachable from here, its worktree gone): the preview's own card, and whether it
+    // opens from where the page is (with the command that shares it, on the tailnet). Dropped here, the page only said "no such preview".
+    ...(isObj(body?.preview) ? { preview: body.preview } : {}), ...(isObj(body?.here) ? { here: body.here } : {}),
     // A pick that reached a seat's permission prompt after it ended (Needs you's 409 'ended'): the seat whose terminal may still take it, so
     // the line links it. Dropped here, the page said "answer in its terminal." with no link.
     ...(typeof body?.terminalOf === "string" && /^[^\s@/]{1,128}@[^\s@/]{1,128}$/.test(body.terminalOf) ? { terminalOf: body.terminalOf } : {}),

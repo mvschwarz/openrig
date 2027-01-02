@@ -31,6 +31,22 @@ function stripBinary(text) {
 }
 // Where packets go without --out (the PreCompact hook gives none, so this is the one place it's decided). The folder is
 // created owner-only by writeOutputs:
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
+
 // 1. OPENRIG_COMPACTION_OUT_ROOT, the seat's explicit root;
 // 2. OPENRIG_COMPACTION_PACKET_ROOT, the daemon's root, except a home-default value, even if explicitly configured;
 // 3. the launch project's ignored .openrig/compaction/packets, readable with Claude's working-directory read block;
@@ -46,7 +62,7 @@ function defaultOutRoot(env = process.env) {
 }
 
 function homeOutRoot(env = process.env) {
-  return path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(os.homedir(), ".openrig"), "run", "compaction-restore");
+  return path.join(openrigHomeOf(env), "run", "compaction-restore");
 }
 
 function daemonOutRoot(env = process.env) {

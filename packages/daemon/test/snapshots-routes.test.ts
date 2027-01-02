@@ -338,7 +338,7 @@ describe("Restore routes", () => {
     expect(res.status).toBe(500);
   });
 
-  it("POST running rig restore with live tmux sessions -> 409", async () => {
+  it("POST running rig restore with live tmux sessions starts an attempt that leaves them as they are (no 409)", async () => {
     // Use a custom app with hasSession=true to simulate genuinely live tmux
     const db2 = createFullTestDb();
     const tmux = mockTmuxAdapter();
@@ -352,9 +352,10 @@ describe("Restore routes", () => {
     const snap = setup.snapshotCapture.captureSnapshot(rig.id, "manual");
 
     const res = await setup.app.request(`/api/rigs/${rig.id}/restore/${snap.id}`, { method: "POST" });
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(202);
     const body = await res.json();
-    expect(body.code).toBe("rig_not_stopped");
+    expect(body).toMatchObject({ ok: true, status: "started" });
+    expect(tmux.createSession).not.toHaveBeenCalled();
     db2.close();
   });
 

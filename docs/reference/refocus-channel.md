@@ -55,6 +55,9 @@ Codex seat runs there, whether or not it selected the plugin (Codex loads the in
 A seat with its own `CODEX_HOME` holds only that home, and a seat whose session or processes can't be read counts as running.
 The running process's home is used: changing its next-launch home does not move the running session. If that home can't
 be read, the warning names the seat and its unreadable home; it holds the upgrade until the process exits or its home can be read.
+Such a seat holds every Codex home being upgraded, even if it runs in another one.
+`rig seat restart <seat> --keep-conversation --reason "<why>"` reads that home the same way, so it helps only once OpenRig can read it again; until then the restart refuses and stops
+nothing, and the upgrade waits until that Codex exits.
 Seats started there meanwhile start with the installed version. The daemon log names the seats holding it
 (`codex core plugin deferred: …`) at each daemon start and each Codex start that waits, and a launch or a
 `rig seat restart` that waits lists them in its own warnings too. The upgrade installs at the next Codex start in that home with no other Codex seat running: a fresh launch, a
@@ -65,6 +68,26 @@ The Codex
 column above then applies only to a Codex seat whose plugin selection includes openrig-core: every Codex hook command
 exits 0 before running anything unless OpenRig gave that seat `OPENRIG_SEAT_PROJECT_DIR` and an explicit
 `OPENRIG_NODE`.
+
+**Under managed `disableSideloadFlags`.** Claude Code refuses `CLAUDE_CODE_PLUGIN_DIRS` at startup when its managed settings
+set `disableSideloadFlags`, so a Claude seat that gets it (any seat with `openrig-core`, its own skill plugin or a
+`plugin_dirs` entry) doesn't start. `rig config set launch.claude_sideload false` (default `true`) launches
+Claude seats without the variable on every path above. Such a seat doesn't load `openrig-core`, so these hooks don't run
+there, and its activity reports come only from the `claude_activity_hooks` copy in its `settings.local.json`, when its
+profile selects `claude_activity_hooks`; otherwise it reports no activity. Its skills,
+`openrig-core`'s included, are sent once it's ready as a list of files to read, as a Codex seat's are, and that list tells
+the agent `openrig-core`'s hooks don't run when the seat selected it; no list is sent at
+launch when it keeps none, and a native resume sends none (its result names where the list is). Its router lists the same
+files and says it is a file to read, not an installed skill. `rig skill loadout --seat <seat> --apply` sends a changed list
+to the running seat, an empty one included. Each launch's `--settings` allows reading that list, the seat's own skills and
+`openrig-core`'s, beside the restore reads, and nothing else; a relaunch that keeps the running Claude's arguments adds
+those reads with `--allowedTools`. A plugin-backed `agent_file`, `plugin_dirs` and a
+`CLAUDE_CODE_PLUGIN_DIRS` in the seat's `env:` are left out, and a relaunch that keeps the running Claude's arguments (a
+token-only `rig provider switch`, `rig seat restart <seat> --keep-conversation`) leaves out their `--agent openrig:<name>`,
+`--plugin-dir` and `--plugin-url`. Each launch names what the seat asked for and didn't get. When
+Claude's refusal is on the pane and the machine's managed settings file (`/etc/claude-code/managed-settings.json`, or
+`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS) sets `disableSideloadFlags`, the launch's reason
+suggests the setting. OpenRig changes nothing else, and retries nothing.
 
 Claude's additional firing signal is **transcript growth** — not turns (one turn
 can burn 200k tokens across fifty tool calls) and not wall-clock (the failure is

@@ -6,13 +6,14 @@
 // Where the state comes from (Core's contract):
 //  - asleep: Core's standbyStopped, the idle reaper's stop of the seat's exact latest session, which the next work resumes. Never a guess:
 //    not from a failed request, an unknown state, an exit, a person's own stop, or a hub claim (a connector taking an item is delivery, not awake).
-//  - waking, waiting_for_capacity, wake_failed: Core's lifecycle word (lifecycleState), with its reason and the wake's times.
+//  - waking, waiting_for_capacity, wake_failed: Core's wake beside standbyStopped (wakeState, wakeReason: standby-send.ts SeatWake), with the
+//    wake's times; an older Core's lifecycle word (lifecycleState, lifecycleReason) where it has no wake fields.
 //  - awake is Core's existing running state: no sleep state at all.
 // A whole machine asleep (a Hosted machine) and a person's own Asleep mode are other meanings and never read here.
 // FIELDS is the one place Core's fields are read.
 
 /** Core's fields, by meaning. */
-export const FIELDS = Object.freeze({ lifecycle: "lifecycleState", reason: "lifecycleReason", lastWokeAt: "lastWokeAt", wakeStartedAt: "wakeStartedAt" });
+export const FIELDS = Object.freeze({ wake: "wakeState", wakeReason: "wakeReason", lifecycle: "lifecycleState", reason: "lifecycleReason", lastWokeAt: "lastWokeAt", wakeStartedAt: "wakeStartedAt" });
 /** The sleep states, by meaning. */
 export const SEAT_SLEEP_STATES = Object.freeze(["asleep", "waking", "waiting_for_capacity", "wake_failed"]);
 const FROM_LIFECYCLE = new Set(["waking", "waiting_for_capacity", "wake_failed"]);
@@ -63,11 +64,14 @@ const isoOf = (/** @type {unknown} */ v) => (typeof v === "string" && v && Numbe
 export function seatSleepOf(entry) {
   if (!entry || typeof entry !== "object") return null;
   const life = entry[FIELDS.lifecycle];
+  // Core's wake first (its own field beside standbyStopped); an older Core's lifecycle word where there's none.
+  const wake = typeof entry[FIELDS.wake] === "string" && FROM_LIFECYCLE.has(entry[FIELDS.wake]) ? entry[FIELDS.wake] : typeof life === "string" && FROM_LIFECYCLE.has(life) ? life : null;
   const running = RUNNING.has(entry.sessionStatus) || RUNNING.has(entry.state) || life === "running";
   /** @type {any} */
-  const state = typeof life === "string" && FROM_LIFECYCLE.has(life) ? life : !running && entry.standbyStopped === true ? "asleep" : null;
+  const state = wake ?? (!running && entry.standbyStopped === true ? "asleep" : null);
   if (!state) return null;
-  const reason = typeof entry[FIELDS.reason] === "string" && entry[FIELDS.reason].trim() ? entry[FIELDS.reason].trim().slice(0, 300) : null;
+  const said = (/** @type {unknown} */ v) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 300) : null);
+  const reason = said(entry[FIELDS.wakeReason]) ?? said(entry[FIELDS.reason]);
   return { state, reason, lastWokeAt: isoOf(entry[FIELDS.lastWokeAt]), wakeStartedAt: isoOf(entry[FIELDS.wakeStartedAt]) };
 }
 

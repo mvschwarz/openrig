@@ -58,7 +58,7 @@ export function candidates({ roots = {}, seatDirs = [] } = {}, repo = "", { read
 const commitIn = (dir, rev, run) => run(dir, ["cat-file", "-e", `${rev}^{commit}`], { max: 1024, ms: 3000 });
 
 const realOf = (d) => { try { return fs.realpathSync(d); } catch { return path.resolve(d); } };
-const within = (child, parent) => { const rel = path.relative(parent, child); return rel === "" || (!!rel && !rel.startsWith("..") && !path.isAbsolute(rel)); };
+const within = (child, parent) => { const rel = path.relative(parent, child); return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)); };
 /**
  * The first folder that holds the commits (base too, when there is one): { dir }, or { dir: null, timedOut } when none does. timedOut says a
  * folder couldn't be checked in time, so "it isn't here" isn't known. allowed(top, dir) says whether a checkout's top-level may be read:

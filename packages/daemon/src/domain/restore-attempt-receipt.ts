@@ -1,7 +1,9 @@
 import type Database from "better-sqlite3";
 import type {
   RestoreExcludedNode,
+  RestoreLeftInPlaceNode,
   RestoreNodeResult,
+  RestoreNotStartedNode,
   RestoreResult,
   RestoreRigResult,
   RestoreSnapshotSelection,
@@ -20,12 +22,20 @@ export interface RestoreAttemptReceipt {
   reconciliations: Array<{
     nodeId: string;
     from: "failed" | "attention_required";
-    to: "operator_recovered";
+    /** `resumed`: a later proof of an unproven resume, not an operator recovery. */
+    to: "operator_recovered" | "resumed";
     evidence: unknown;
     seq: number;
     createdAt: string;
   }>;
   currentNodes: RestoreNodeResult[];
+  /** Seats the restore left in place (their session was live): their own outcome, outside `currentNodes` and the unresolved
+   *  seats, so never read as failed. */
+  leftInPlace: RestoreLeftInPlaceNode[];
+  /** Seats the restore left down without starting (they changed under their lease), each with why: their own record,
+   *  outside `currentNodes`, not a failure with no outcome, but not restored either: still unresolved, and the rig isn't
+   *  read as fully restored while one is. An attempt recorded before this field has none. */
+  notStarted: RestoreNotStartedNode[];
   unresolvedIntendedSeats: RestoreNodeResult[];
   currentIntendedSetVerdict: RestoreRigResult;
 }
@@ -79,21 +89,27 @@ export function deriveRestoreAttemptReceipt(
       "SELECT seq, rig_id, type, payload, created_at FROM events WHERE rig_id = ? AND type = 'restore.outcome_reconciled' AND json_extract(payload, '$.attemptId') = ? ORDER BY seq",
     ).all(rigId, attemptId) as EventRow[];
     const reconciliations = reconciliationRows.flatMap((row) => {
-      const event = JSON.parse(row.payload) as { nodeId: string; from: "failed" | "attention_required"; to: "operator_recovered"; evidence: unknown };
+      const event = JSON.parse(row.payload) as { nodeId: string; from: "failed" | "attention_required"; to: "operator_recovered" | "resumed"; evidence: unknown };
       return intendedIds.has(event.nodeId) ? [{ ...event, seq: row.seq, createdAt: row.created_at }] : [];
     });
-    const recovered = new Set(reconciliations.map((event) => event.nodeId));
+    // Each node takes its own reconciliation's outcome: an operator recovery, or a later proof's resumed.
+    const reconciledTo = new Map(reconciliations.map((event) => [event.nodeId, event.to === "resumed" ? "resumed" as const : "operator_recovered" as const]));
     // #3395: a seat pool agent the restore kept down (drained) has no outcome on purpose; it is not an unrecorded failure.
     // Restore matches it by logical id, as it launches seats, so the receipt does too.
     const keptDown = new Set((originalResult.keptDown ?? []).map((node) => node.logicalId));
-    const currentNodes = intendedRoster.filter((intended) => !keptDown.has(intended.logicalId)).map((intended) => {
+    // A seat left in place (its session was live) has no node result on purpose too: its own outcome, not a failure.
+    const leftInPlace = originalResult.leftInPlace ?? [];
+    const notStarted = originalResult.notStarted ?? [];
+    const untouched = new Set([...keptDown, ...leftInPlace.map((node) => node.logicalId), ...notStarted.map((node) => node.logicalId)]);
+    const currentNodes = intendedRoster.filter((intended) => !untouched.has(intended.logicalId)).map((intended) => {
       const node = originalByNode.get(intended.nodeId) ?? {
         nodeId: intended.nodeId,
         logicalId: intended.logicalId,
         status: "failed" as const,
         error: "No restore outcome was recorded for this intended seat.",
       };
-      return recovered.has(node.nodeId) ? { ...node, status: "operator_recovered" as const } : { ...node };
+      const to = reconciledTo.get(node.nodeId);
+      return to ? { ...node, status: to } : { ...node };
     });
     const unresolvedIntendedSeats = currentNodes.filter((node) => (
       node.status === "failed" || node.status === "attention_required" || node.status === "awaiting-decision"
@@ -108,10 +124,14 @@ export function deriveRestoreAttemptReceipt(
       originalResult,
       reconciliations,
       currentNodes,
+      leftInPlace,
+      notStarted,
       unresolvedIntendedSeats,
-      // Every intended seat kept down leaves no node to roll up (the empty rollup is `failed`): the attempt's own verdict
-      // stands, a restore that launched nothing on purpose or one that failed before any seat (a service boot).
-      currentIntendedSetVerdict: currentNodes.length === 0 && keptDown.size > 0 ? originalResult.rigResult
+      // Every intended seat kept down, left in place or not started leaves no node to roll up (the empty rollup is `failed`):
+      // the attempt's own verdict stands, a restore that launched nothing on purpose or one that failed before any seat (a
+      // service boot). A seat not started keeps the rest from reading whole.
+      currentIntendedSetVerdict: currentNodes.length === 0 && untouched.size > 0 ? originalResult.rigResult
+        : notStarted.length > 0 && rollupRestoreRigResult(currentNodes) === "fully_restored" ? "partially_restored"
         : rollupRestoreRigResult(currentNodes),
     };
   } catch (error) {

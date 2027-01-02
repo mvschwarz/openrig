@@ -234,10 +234,13 @@ unseen — which makes messages the one delivery channel that never gets skipped
   of being added to it. When Enter still doesn't submit it, on a Claude Code or Codex seat, the next
   send isn't typed onto it: it returns `target_needs_input` with `sent: false`. Look with
   `rig capture <seat>` and press Enter in that pane before sending again.
-  **Each send records one `transport.delivery_evidence` event**, best effort: what was admitted, what
+  **A send's `transport.delivery_evidence` record** says, best effort, what was admitted, what
   reached the input, what the screen check showed, and for which occupant. Read it as what was known
   about the delivery, not proof the agent read it; where the input landed can read unknown, and a
-  missing record doesn't show there was no send.
+  missing record doesn't show there was no send. For a message whose last undelivered result is still
+  remembered, an unchanged retry reuses that delivery-evidence record. Changed results and sends that
+  reach the input are recorded as before. The daemon remembers at most 5,000 messages; a restart or
+  removal from this memory makes the next retry write a new record.
   Since 0.7.16 a direct send that finds no receiver keeps the message in your outbox: the CLI
   prints "Recorded, not delivered" and `rig walk` stops there. It reached no seat's terminal (the
   Destination status line says why: no such seat or rig, an archived rig, a hosted member, or a
@@ -550,7 +553,10 @@ not be complete. Check the queue and the slice, not only what the agent remember
   `rig queue transitions` shows the latest five, and `rig whoami --json` bounds its peer list; `--full` (or `--all-peers`) prints
   everything. Since 0.7.18 `rig queue tag <id> --add <tag>` adds tags to a row that already
   exists, in any state, without changing its state, claim or closure; an added `project:`,
-  `mission:` or `slice:` tag reaches the scope views like a create-time tag.
+  `mission:` or `slice:` tag reaches the scope views like a create-time tag. `--remove <filing tag>` with `--add`
+  corrects where the row is filed on that same row, in one write; only `project:`, `mission:` and `slice:` tags can be removed.
+  A correction that also passes `--expect-filing <id>` (the `filingTransitionId` from the `rig queue show` you decided on) writes
+  nothing after any filing change since, even one back to the same tags; without it, only a removed tag that's already gone is caught.
   Since 0.7.28 `rig queue create --blocked-on <blocker> --wake-after <duration>` creates a row
   already parked on a named blocker, with a timer that wakes it. Not for a host that receives rows
   by pull: such a create is refused (`pull_park_unsupported`) and nothing is staged, so create it
@@ -1860,7 +1866,10 @@ version, from checking the environment to a useful report to the OpenRig team.
   settings, added to user and managed settings; `--clear-auto-mode` clears it, and `claude_auto_mode` on
   the member declares it. Without `"$defaults"`, a list may replace Claude's built-in entries for that
   section, unless another scope (user or managed settings) keeps `"$defaults"` there; OpenRig warns
-  but doesn't add it, and `claude auto-mode config` shows the effective lists. `--codex-permissions <file>` gives one Codex seat its own
+  but doesn't add it, and `claude auto-mode config` shows the effective lists. `--denied-mcp-servers <names...>` lists MCP
+  server names for one Claude seat, such as `"claude.ai Slack"`, and OpenRig passes these names to
+  Claude Code as `deniedMcpServers`; `--clear-denied-mcp-servers` clears the list, and
+  `claude_denied_mcp_servers` on the member declares it. `--codex-permissions <file>` gives one Codex seat its own
   sandbox and approval settings (`sandbox`, `approval`, and for `workspace-write` also
   `network_access`, `writable_roots`, `exclude_tmpdir_env_var` and `exclude_slash_tmp`), passed as
   flags on every managed launch, resume, restore and handover; `codex_permissions` on the member

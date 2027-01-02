@@ -89,7 +89,7 @@ export interface RouterLinePreview {
 export interface SetupDeps {
   /** Whether this run's output is a terminal a person reads (default process.stdout.isTTY). */
   isTTY?: boolean;
-  exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) => string;
+  exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; forceKill?: boolean }) => string;
   readFile: (path: string) => string | null;
   writeFile: (path: string, content: string) => void;
   exists: (path: string) => boolean;
@@ -310,10 +310,12 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
 
 export function defaultDeps(): SetupDeps {
   return {
-    exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) =>
+    exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; forceKill?: boolean }) =>
       execSync(cmd, {
         encoding: "utf-8",
         timeout: opts?.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+        // An interactive shell ignores the timeout's default SIGTERM (the Claude check's new terminal): it asks to be killed outright.
+        ...(opts?.forceKill ? { killSignal: "SIGKILL" as const } : {}),
         ...(opts?.env ? { env: opts.env } : {}),
         stdio: ["pipe", "pipe", "pipe"],
       }),
@@ -1166,13 +1168,72 @@ export function goldenPathNextSteps(): string[] {
 }
 
 /** The installing agent's reminder: the end of the golden path, and again as setup's very last lines, after the router
- * line and the permission menu, because an agent may read only the end of setup's output (`rig setup | tail -40`). */
+ * line and the permission menu (and the person's closing lines, when setup can't tell who reads), because an agent may read
+ * only the end of setup's output (`rig setup | tail -40`). */
 export function installingAgentReminderLines(): string[] {
   return [
     "  Installing agent: the person's own setup steps, else the rigs skill's step 2, are your path, not the manual one.",
     "  Its handover: find operator.agent's canonicalSessionName with rig ps --nodes --rig kernel --json, then rig queue create --destination <it> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
     "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
+}
+
+/** A provider is ready when this run found it installed and signed in. */
+function providerReady(steps: readonly SetupStep[], provider: SetupProvider): boolean {
+  const has = (id: string, statuses: readonly SetupStep["status"][]) => steps.some((step) => step.id === id && statuses.includes(step.status));
+  return has(`${provider}_install`, ["pass", "applied"]) && has(`${provider}_auth`, ["pass"]);
+}
+
+/** With no --providers, the one provider a run found ready when the other isn't: that's the person's single-provider route. */
+function onlyReadyProvider(steps: readonly SetupStep[]): SetupProvider | undefined {
+  const ready = (["claude", "codex"] as const).filter((provider) => providerReady(steps, provider));
+  return ready.length === 1 ? ready[0] : undefined;
+}
+
+const otherProvider = (provider: SetupProvider): SetupProvider => (provider === "claude" ? "codex" : "claude");
+
+/** The provider choice, said before the steps when none was given, so the route comes before a failure of the provider the
+ *  person may not use: when only one was found ready, that one, with the command that keeps their other choices. */
+function providerChoiceLines(reader: "agent" | "person" | "unknown", choices: SetupChoices, onlyReady: SetupProvider | undefined): string[] {
+  const person = reader === "person";
+  if (onlyReady) {
+    const [ready, other] = [PROVIDER_LABELS[onlyReady], PROVIDER_LABELS[otherProvider(onlyReady)]];
+    return [
+      `Providers: setup checked both Claude Code and Codex. ${ready} is ready and ${other} isn't. If ${person ? "you use" : "the person uses"} only ${ready},`,
+      `  run ${setupAgain({ ...choices, providers: [onlyReady] }, "").trimEnd()}: ${other} then reads not selected instead of failed.`,
+    ];
+  }
+  return [
+    person ? "Providers: setup installs and checks both Claude Code and Codex. If you use only one, pass it,"
+      : "Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,",
+    `  for example ${setupAgain({ ...choices, providers: ["claude"] }, "").trimEnd()}; the other then reads not selected instead of failed.`,
+  ];
+}
+
+/** As shipped, starter has a Claude Code builder and a Codex reviewer: with one provider, the Operator adapts it. */
+function starterAdaptationLine(provider: SetupProvider): string {
+  const seat = provider === "claude" ? "reviewer" : "builder";
+  return `Then, for a first team, ask your Operator in Studio to adapt starter to ${PROVIDER_LABELS[provider]}: as shipped, starter's ${seat} `
+    + `runs on ${PROVIDER_LABELS[otherProvider(provider)]}, so rig up starter alone would stop at it.`;
+}
+
+/** The person's ending: the outcome, each item still open with its Fix (listed in full above, under "Some steps need
+ *  attention"), and on a ready setup their next step, last. Each item is its first line only, so a long diagnostic can't
+ *  push the installing agent's reminder out of the tail when both are printed. A run with no --providers that found only
+ *  one provider ready leads with that provider's route; a setup for one provider ends with how to get a first team for it. */
+function setupClosingLines(ready: boolean, dryRun: boolean, open: Array<{ name: string; message: string; fix?: string }>,
+  route: { onlyReady?: SetupProvider; single?: SetupProvider; again?: string } = {}): string[] {
+  if (dryRun) return ["Plan only: no setup changes were made. Next: run the same command without --dry-run to apply it."];
+  const firstLine = (text: string) => text.split("\n", 1)[0]!;
+  const items = open.map((item) => `  ${item.name}: ${firstLine(item.fix ?? item.message)}`);
+  if (!ready && route.onlyReady && route.again) {
+    const [readyOne, other] = [PROVIDER_LABELS[route.onlyReady], PROVIDER_LABELS[otherProvider(route.onlyReady)]];
+    return [`Setup isn't complete. ${readyOne} is ready and ${other} isn't: if you use only ${readyOne}, run ${route.again}, `
+      + `and ${other} then reads not selected instead of failed.`, "Still to fix (details above):", ...items];
+  }
+  if (!ready) return ["Setup isn't complete. Still to fix (details above):", ...items];
+  return ["Setup complete.", ...(items.length ? ["Also worth fixing (details above):", ...items] : []), SETUP_PERSON_NEXT,
+    ...(route.single ? [starterAdaptationLine(route.single)] : [])];
 }
 
 /**
@@ -1324,25 +1385,27 @@ tmux scrollback:
         return;
       }
 
+      // Who reads this (setupReader): a person by hand gets none of the installing agent's lines, and ends on its one next step.
+      const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
+      const choices: SetupChoices = { full: opts.full, herdr: opts.herdr, ghostty: opts.ghostty, providers, policy: opts.policy, spec: opts.spec,
+        ...(opts.dryRun && routerLine ? { routerLine: routerLine as "yes" | "no" } : {}) };
+      // With no --providers, setup checked both: which one only was ready decides the person's route.
+      const onlyReady = !providers && !opts.dryRun ? onlyReadyProvider(result.steps) : undefined;
+
       console.log(`\nProfile: ${result.profile}`);
       console.log(`Platform: ${result.platform}\n`);
+      // The provider choice first, before the steps: a person who uses one provider meets their route before the other's failure.
+      if (!providers) {
+        for (const line of providerChoiceLines(reader, choices, onlyReady)) console.log(line);
+        console.log("");
+      }
       console.log("OpenRig may modify runtime config in these locations:");
       for (const item of result.runtimeConfig) {
         console.log(`  - [${item.scope}] ${item.runtime} ${item.path} — ${item.purpose}`);
       }
       console.log("  - Note: already-running adopted sessions may need restart to pick up runtime config changes.\n");
 
-      // Who reads this (setupReader): a person by hand gets none of the installing agent's lines, and ends on its one next step.
-      const reader = setupReader(deps.env ?? process.env, deps.isTTY ?? process.stdout.isTTY);
-      const choices: SetupChoices = { full: opts.full, herdr: opts.herdr, ghostty: opts.ghostty, providers, policy: opts.policy, spec: opts.spec,
-        ...(opts.dryRun && routerLine ? { routerLine: routerLine as "yes" | "no" } : {}) };
       for (const line of result.steps.map((step) => (reader === "person" ? forPerson(step, choices) : step)).flatMap(setupStepLines)) console.log(line);
-      if (!providers) {
-        console.log(reader === "person"
-          ? "\n  Providers: setup installs and checks both Claude Code and Codex. If you use only one, pass it,"
-          : "\n  Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,");
-        console.log(`  for example ${setupAgain({ ...choices, providers: ["claude"] }, "").trimEnd()}; the other then reads not selected instead of failed.`);
-      }
 
       // OPR.0.3.3.04.2 (AC-1): the canonical ordered golden path. `rig setup` is
       // the primary surface for the new-operator sequence (status/doctor only
@@ -1402,8 +1465,16 @@ tmux scrollback:
         console.log("");
         for (const line of permissionPolicyMenuLines()) console.log(line);
       }
-      // The person's next step: their whole ending by hand, and beside the agent's lines when setup can't tell who reads.
-      if (!opts.guided && reader !== "agent") console.log(`\n${SETUP_PERSON_NEXT}`);
+      // The person's ending: the outcome, what's still open with its Fix, and their next step. It's their whole ending by hand,
+      // and sits beside the agent's lines when setup can't tell who reads.
+      if (!opts.guided && reader !== "agent") {
+        const open = [...result.steps.filter(step => step.status === "fail").map(step => ({ name: step.id, message: step.message, fix: step.fixHint })),
+          ...doctorAttention];
+        console.log("");
+        const single = providers?.length === 1 ? providers[0] : undefined;
+        const route = { onlyReady, single, ...(onlyReady ? { again: setupAgain({ ...choices, providers: [onlyReady] }, "").trimEnd() } : {}) };
+        for (const line of setupClosingLines(result.ready, opts.dryRun === true, open, route)) console.log(line);
+      }
       // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
       if (!opts.guided && reader !== "person") {
         console.log("");

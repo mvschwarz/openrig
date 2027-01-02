@@ -24,11 +24,12 @@ const PRE_INPUT_REFUSALS = new Set(["draft_input_busy", "draft_input_unknown", "
   "transport_unavailable", "session_missing", "tmux_unavailable"]);
 
 /** Only an already-held retry can regain custody after these confirmed pre-input refusals. Ordinary sends keep their
- *  existing refusal mapping; an attempted or uncertain write must never become eligible for automatic delivery. */
+ *  existing refusal mapping; an attempted or uncertain write must never become eligible for automatic delivery.
+ *  `seat_asleep`: the seat was put to sleep while the retry waited for it to be idle, with nothing written. */
 export function confirmedUnwrittenRetry(result: SendResult, inputWritten = false): boolean {
   return !result.ok && result.sent === false && result.inputPhase === "not_reached" && !inputWritten
     && (PRE_INPUT_REFUSALS.has(result.reason ?? "") || ["guard_target_changed", "caller_cancelled", "delivery_in_progress",
-      "mid_work", "send_failed", "pane_in_mode", "typing_guard_enabled", "native_input_pending", "expected_identity_mismatch", "expected_identity_unavailable", "expected_activity_superseded"].includes(result.reason ?? ""));
+      "mid_work", "send_failed", "pane_in_mode", "typing_guard_enabled", "native_input_pending", "expected_identity_mismatch", "expected_identity_unavailable", "expected_activity_superseded", "seat_asleep"].includes(result.reason ?? ""));
 }
 
 export interface GuardedDeliverySummary {
@@ -51,6 +52,12 @@ type Deliver = (session: string, text: string, opts: SendOpts) => Promise<SendRe
 /** Applicability needs the intended queue row and recipient, not a saved delivery receipt. */
 /** A handoff's notice to the holder (the queue's own prefix for it). */
 const KEPT_NOTICE_PREFIX = `${WAKE_INTENT_PREFIX}claim-overridden-`;
+/** Why a plain message its hook bridge handed back typed nothing, and when it's typed instead, for the refusals that hold it
+ *  for the held-message pass (#5722): the seat's tmux server didn't answer, or the seat is at a prompt or dialog. */
+const HANDED_BACK_HELD = new Map([
+  ["tmux_unavailable", "the seat's tmux server didn't answer, so nothing was typed. It's typed once tmux answers and the input is clear"],
+  ["target_needs_input", "the seat is at a prompt or dialog, so nothing was typed. It's typed once the prompt is gone and the input is clear"],
+]);
 export type QueueWakeFacts = Pick<OutboxEntry, "outboxId" | "auditPointer" | "destinationSession">;
 
 export class DraftAwareDelivery {
@@ -340,12 +347,19 @@ export class DraftAwareDelivery {
     // asks the sender to send it differently: typing it later would only meet the same refusal, so it's held as before.
     // A refusal of this message's own paste: it can't be typed as it is, so a held one stops being owed to the draft.
     const ownPasteRefused = noWrite && !!result.inputReadFailure?.reason.startsWith("paste_");
-    const draftHeld = noWrite && opts.expectedActivity === undefined && plainMessage(opts) && DRAFT_HELD_REASONS.has(result.reason ?? "")
+    // A plain message its hook bridge handed back for typing, which typed nothing because the seat's tmux server didn't answer
+    // or the seat is at a prompt or dialog: its sender already has the bridge's receipt, so it's held as for a draft and typed
+    // once, by the held-message pass, with every check. Without draft-aware delivery, the bridge's sweep keeps it with the
+    // bridge instead (#5722).
+    const handedBack = noWrite && opts.hookBridgeFallback?.plain ? HANDED_BACK_HELD.get(result.reason ?? "") : undefined;
+    const draftHeld = noWrite && opts.expectedActivity === undefined && plainMessage(opts) && (DRAFT_HELD_REASONS.has(result.reason ?? "") || !!handedBack)
       && !result.inputReadFailure?.reason.startsWith("paste_")
       && !!target.nodeId && this.outbox.fitsWithoutCoalescing(target.nodeId, text);
     if (noWrite) result = { ...result, ok: true, sent: false, verified: false, outcome: "retained",
       warning: ownPasteRefused
         ? "Held, not delivered: this message can't be typed as it is (the error says why). Send it again changed; this one won't be typed later."
+        : draftHeld && handedBack
+        ? `Held, not delivered yet: ${handedBack}, while draft-aware delivery stays on, after any earlier held message; nothing else is replayed.`
         : draftHeld && result.reason === DRAFT_HELD_BEHIND_EARLIER
         ? "Held, not delivered yet: an earlier message of yours is held for this seat's draft. This one is typed right after it once the input is clear, while draft-aware delivery stays on; nothing else is replayed."
         : draftHeld

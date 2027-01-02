@@ -372,7 +372,7 @@ describe("refocus on Claude stays within the hook field", () => {
 
 describe("the compaction restore bridge stays within the hook field", () => {
   const ACK = "restored from packet at <path>; resumed at step <X>";
-  const claim = { session: "dev-impl_bound-rig", jobId: "job-1", claimId: "claim-1", attemptId: "delivery-1", occupant: "dev-impl@bound-rig#s1" };
+  const packet = { session: "dev-impl_bound-rig", jobId: "job-1", attemptId: "delivery-1", occupant: "dev-impl@bound-rig#s1" };
 
   function writeMarker(home: string, data: Record<string, unknown>): string {
     const file = join(home, "compaction", "restore-pending", `${SEAT}.json`);
@@ -461,17 +461,36 @@ describe("the compaction restore bridge stays within the hook field", () => {
     expectWithinCap(context(run), run.stdout);
   });
 
-  it("puts the packet release line before the operator text, so a cut can't reach it", ({ onTestFinished }) => {
+  it("puts the packet claim line before the operator text, so a cut can't reach it", ({ onTestFinished }) => {
     const dir = tempDir(onTestFinished, "bridge-bound-");
-    const short = bridge.buildRestoreContext({ data: { outputDir: "/packets/p1", postCompactInstruction: "Read your map first." }, claim }).split("\n");
-    expect(short.findIndex((line: string) => line.startsWith("When the restore and its audit are done, release this packet:")))
+    const short = bridge.buildRestoreContext({ data: { outputDir: "/packets/p1", postCompactInstruction: "Read your map first." }, packet }).split("\n");
+    expect(short.findIndex((line: string) => line.includes("rig compaction-packets claim --session 'dev-impl_bound-rig' --job 'job-1'")))
       .toBe(short.length - 2);
     expect(short.at(-1)).toBe("Operator post-compaction context: Read your map first.");
-    const long = bridge.buildRestoreContext({ data: { outputDir: "/packets/p1", postCompactInstruction: `${"y".repeat(CAP * 2)} OPERATOR END` }, claim });
+    expect(short.join("\n")).not.toContain("/packets/p1");
+    const long = bridge.buildRestoreContext({ data: { outputDir: "/packets/p1", postCompactInstruction: `${"y".repeat(CAP * 2)} OPERATOR END` }, packet });
     const bounded = bridge.boundRestoreContext(long, { filePath: join(dir, `${SEAT}.json`) });
     expectWithinCap(bounded.text);
-    expect(bounded.text).toContain("release this packet: rig compaction-packets release --session ");
+    expect(bounded.text).toContain("rig compaction-packets claim --session ");
     expect(bounded.text).not.toContain("OPERATOR END");
+  });
+
+  it("follows a refused claim as printed, and sends a claim that can't run to this compaction's own transcript, or without one to no rebuild that could pick another session's", () => {
+    const named = bridge.buildRestoreContext({ data: { outputDir: "/packets/p1", transcriptPath: "/t/own.jsonl" }, packet });
+    // The request's own hold or refusal comes first; only then the claim, as a command the agent can run as written.
+    expect(named).toContain("If OpenRig's restore request names a packet it holds for you, or says the packet is not available, follow the request: it says which source comes first. Otherwise hold this packet before you read it: rig compaction-packets claim --session 'dev-impl_bound-rig' --job 'job-1' --occupant 'dev-impl@bound-rig#s1' --attempt 'delivery-1' prints its folder");
+    // A claim that ran and refused has checked the transcript itself: its answer wins over the marker's path.
+    expect(named).toContain("If the claim refuses the packet, don't look for the folder: do what it prints (the transcript it names, or a partial recovery). If the claim or its check can't run");
+    expect(named).toContain("If the claim or its check can't run, don't look for the folder either: rebuild from the Claude JSONL transcript with the claude-compaction-restore skill: /t/own.jsonl.");
+    const gap = "no transcript path is known for this session, so restore from your restore map and the instruction files you were given, and report the missing packet as a named gap.";
+    const unnamed = bridge.buildRestoreContext({ data: { outputDir: "/packets/p1", transcriptPath: null }, packet });
+    expect(unnamed).toContain(`If the claim or its check can't run, don't look for the folder either: ${gap}`);
+    const refused = bridge.buildRestoreContext({ data: { outputDir: "/packets/p1", transcriptPath: null }, packet: { refused: "unavailable" } });
+    expect(refused).toContain(`Reason: cleanup already removed it. When OpenRig asks you to restore, ${gap}`);
+    for (const text of [unnamed, refused]) {
+      expect(text).not.toContain("rebuild from the Claude JSONL transcript");
+      expect(text).not.toContain("fall back to the JSONL restore");
+    }
   });
 
   it("says the text could not be saved, without asking for a later read, and still delivers once", async ({ onTestFinished }) => {

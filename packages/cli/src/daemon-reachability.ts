@@ -73,7 +73,8 @@ export function getOfflineHelpPath(): string | undefined {
  *  pending start, whose `startPending` is set only on a refused probe), when this
  *  machine blocked the health probe, or when a live sibling home suggests the request would reach
  *  another home's daemon. A daemon that is alive but busy (its health check slow, failing or
- *  reporting a starved loop) gets the request, under its normal timeout. */
+ *  reporting a starved loop) gets the request, under its normal timeout, and so does another home's daemon that answered at
+ *  this home's address (getDaemonUrl says whose it is). */
 export function daemonMayAnswer(status: DaemonStatus): boolean {
   if (status.state === "stopped" || status.state === "stale") return false;
   if (status.probeErrorCode === "ECONNREFUSED" || status.startPending || status.pidUnseen) return false;
@@ -85,10 +86,11 @@ export function daemonMayAnswer(status: DaemonStatus): boolean {
  *  stale record). For an unverified status, as before this check existed, when another home's daemon is
  *  live (an independent home elsewhere, this one's own endpoint possibly free);
  *  preflight and the start's own state and listener checks then decide. Not for an explicit HOME-MOVED
- *  marker, and not for a daemon of this home that is alive but too busy to answer (it gets the request). */
+ *  marker, not for a daemon of this home that is alive but too busy to answer (it gets the request), and not when another
+ *  home's daemon holds this home's address (a start there could only fail: the guard says how to start this home's own). */
 export function shouldAutoStartDaemon(status: DaemonStatus): boolean {
   if (status.state === "stopped" || status.state === "stale") return true;
-  if (status.state !== "unverified") return false;
+  if (status.state !== "unverified" || status.otherHome) return false;
   if (isBlockedConnectionCode(status.probeErrorCode)) return !status.explicitRemote && !status.siblingHint?.moved;
   if (status.siblingHint) return !status.siblingHint.moved;
   return false;

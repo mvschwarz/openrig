@@ -13,7 +13,6 @@
 // another seat's restore state) and surfaces the per-seat restore-map pointer.
 
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
 const { boundForClaude, launchProject } = require("./context-output.cjs");
 
@@ -54,9 +53,8 @@ function nowIso(env = process.env) {
   return typeof injected === "string" && injected.trim().length > 0 ? injected : new Date().toISOString();
 }
 
-function openrigHome(env = process.env) {
-  return firstString(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
-}
+// The shared home rule: an empty HOME counts as unset, and nothing falls back to /tmp.
+const { openrigHome } = require("./openrig-home.cjs");
 
 function sanitizeKey(value) {
   return value.replace(/[^a-zA-Z0-9_.@-]/g, "_");
@@ -195,10 +193,12 @@ function jobSessionOf(job) {
   return name.endsWith(tail) ? name.slice(0, -tail.length) : null;
 }
 
-// A reader's claim on the exact packet before its path goes into the context (#4249). Returns the claim to record on the marker,
-// or null when this marker is not a build the PreCompact hook made (a manual or older marker: never claimed, never eligible).
-// A refusal says why: the packet then stays out of the context and the agent restores from the transcript instead.
-function claimForDelivery(job, marker, payload, env = process.env) {
+// The packet this notice names (#4249). The notice is not a reader: it takes no claim and leaves the packet's folder out of the
+// context, and names the claim a reader takes before reading, which hands over the folder. A notice nobody acts on then keeps
+// nothing, and the restore request holds its own packet. Returns null when this marker is not a build the PreCompact hook made
+// (a manual or older marker: named by its folder, never claimed, never eligible). A refusal says why the packet can't be claimed
+// now: the agent is sent to the transcript instead.
+function packetForNotice(job, marker, payload, env = process.env) {
   if (!job || marker.data.jobId !== job.jobId) return null;
   const session = jobSessionOf(job);
   if (!session) return { refused: "unknown" };
@@ -207,31 +207,40 @@ function claimForDelivery(job, marker, payload, env = process.env) {
   if (!fs.existsSync(job.resultPath) && Number.isInteger(job.pid) && processIsRunning(job.pid)) return { refused: "pending" };
   let retention;
   try { retention = require("./packet-retention.cjs"); } catch { return { refused: "unknown" }; }
+  const checked = retention.checkPacket({ home: openrigHome(env), session, jobId: job.jobId });
+  if (!checked.ok) return { refused: checked.reason };
+  // The same attempt and occupant claiming again (a retry) gets its claim back rather than a second one.
   const attemptId = `delivery-${Number(marker.data.deliveryCount || 0) + 1}`;
   const occupant = `${firstString(env.OPENRIG_SESSION_NAME, env.RIGGED_SESSION_NAME) || session}#${firstString(payload.session_id, payload.sessionId) || "unknown"}`;
-  const got = retention.claimPacket({ home: openrigHome(env), session, jobId: job.jobId, attemptId, occupant, reader: "bridge", now: nowIso(env) });
-  if (!got.ok) return { refused: got.reason };
-  return { session, jobId: job.jobId, claimId: got.claimId, attemptId, occupant, outputDir: got.outputDir };
+  return { session, jobId: job.jobId, attemptId, occupant };
 }
 
 function processIsRunning(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return !!error && error.code === "EPERM"; }
 }
 
-function refusedContext(reason) {
+// The fallback names this compaction's own transcript when the marker recorded it. Without a path, the JSONL restore would pick
+// the newest transcript it finds, which can be another session's, so the agent is told what the restore request says then.
+function jsonlFallback(marker) {
+  const transcript = firstString(marker.data.transcriptPath);
+  return transcript ? `rebuild from the Claude JSONL transcript with the claude-compaction-restore skill: ${transcript}`
+    : "no transcript path is known for this session, so restore from your restore map and the instruction files you were given, and report the missing packet as a named gap";
+}
+
+function refusedContext(reason, marker) {
   const why = reason === "unavailable" ? "cleanup already removed it"
-    : reason === "unknown" ? "its claim could not be recorded"
+    : reason === "unknown" ? "its state could not be read"
       : `the packet is not usable (${reason})`;
   return [
-    "OpenRig compaction restore packet could not be held for this Claude session.",
+    "OpenRig compaction restore packet is not available for this Claude session.",
     "This hook output is informational context, not the action request.",
-    `Reason: ${why}. When OpenRig asks you to restore, fall back to the JSONL restore (claude-compaction-restore skill).`,
+    `Reason: ${why}. When OpenRig asks you to restore, ${jsonlFallback(marker)}.`,
   ].join("\n");
 }
 
 function buildRestoreContext(marker) {
-  const claim = marker.claim || null;
-  if (claim && claim.refused) return refusedContext(claim.refused);
+  const packet = marker.packet || null;
+  if (packet && packet.refused) return refusedContext(packet.refused, marker);
   // A marker names its packet. For older markers lacking that path, retain the explicit/legacy launch root or home fallback.
   // New launches forward a daemon root in PACKET_ROOT; the writer ignores its home-default value, even if explicit.
   // The legacy marker fallback below remains independent of that writer selection.
@@ -243,7 +252,8 @@ function buildRestoreContext(marker) {
   const pieces = [
     "OpenRig compaction restore packet is available for this Claude session.",
     "This hook output is informational context, not the action request.",
-    `Restore packet: ${outputDir}`,
+    packet ? `Restore packet: job ${packet.jobId} of session ${packet.session}. Nothing holds it for you yet, so its folder is not named here.`
+      : `Restore packet: ${outputDir}`,
     "OpenRig may send a later normal user message asking you to restore from this packet. Treat that later normal user message as the operator-authorized action request.",
     `After restoration, reply with: ${ack}`,
   ];
@@ -251,9 +261,9 @@ function buildRestoreContext(marker) {
     // The per-seat restore-map pointer the marker carries.
     pieces.push(`Per-seat restore map: ${restoreMapPath} — read it during restore.`);
   }
-  if (claim) {
-    // The restore skill runs this after its last read of the packet and its post-restore audit; until then the packet is held.
-    pieces.push(`When the restore and its audit are done, release this packet: ${require("./packet-retention.cjs").releaseCommand(claim)}`);
+  if (packet) {
+    // Before the operator's text, so a shortened context keeps it.
+    pieces.push(`If OpenRig's restore request names a packet it holds for you, or says the packet is not available, follow the request: it says which source comes first. Otherwise hold this packet before you read it: ${require("./packet-retention.cjs").claimCommand(packet)} prints its folder and the release command to run when the restore and its audit are done. If the claim refuses the packet, don't look for the folder: do what it prints (the transcript it names, or a partial recovery). If the claim or its check can't run, don't look for the folder either: ${jsonlFallback(marker)}.`);
   }
   // The operator's text has no length limit, so it goes last: when the context is shortened, only it can be cut.
   if (postInstruction) {
@@ -324,6 +334,10 @@ async function main() {
   // A Claude started elsewhere inside this seat is not the seat: leave its markers alone.
   if (!runsForThisSeatsProject()) return;
   const payload = parseJson(await readStdin());
+  // A sub-agent's compaction runs this seat's hooks with the seat's own session id and names its agent (agent_id; the seat's own
+  // conversation names none). It isn't the seat's compaction: it neither takes the seat's restore nor stamps its marker
+  // (#5694 skips it in PreCompact the same way).
+  if (typeof payload.agent_id === "string" && payload.agent_id) return;
   const eventName = hookEventName(payload);
   const found = findSentinel(payload);
   const sentinel = found && premiseMatches(found.data, payload) ? found : null;
@@ -373,14 +387,13 @@ async function main() {
     return;
   }
 
-  const claim = claimForDelivery(job, marker, payload);
+  const packet = packetForNotice(job, marker, payload);
   // A matching build whose result is still pending stays retryable: no delivery is counted, the marker is not rewritten and the
   // sentinel stays, so a later prompt delivers it.
-  if (claim && claim.refused === "pending") return;
-  const context = boundRestoreContext(buildRestoreContext({ ...marker, claim }), marker);
+  if (packet && packet.refused === "pending") return;
+  const context = boundRestoreContext(buildRestoreContext({ ...marker, packet }), marker);
   marker.data.deliveredAt = nowIso();
   marker.data.deliveryCount = Number(marker.data.deliveryCount || 0) + 1;
-  if (claim && !claim.refused) marker.data.packetClaim = { claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant };
   // What this hook wrote, not what the model received.
   marker.data.contextOutput = context.output;
   writeMarker(marker);

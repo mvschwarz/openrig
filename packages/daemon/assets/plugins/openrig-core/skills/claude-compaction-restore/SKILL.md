@@ -235,10 +235,20 @@ is not a restore request.
    the gap and ask its owner to resolve it. Keep the action that source governs pending, and continue the work it doesn't.
 6. **Use the packet and the JSONL as lookups**, not as reading lists: go to a specific line range when a
    specific question needs it. The packet's `restore-instructions.md` and `touched-files.md` help find
-   things the map does not cover.
-7. **If there is no map** (the preparation turn did not happen), fall back to the packet: read
-   `restore-instructions.md`, then the most recent unique narrative, tail first, within the budget; and say in
-   your report that you restored without a map.
+   things the map does not cover. Hold the packet before your first lookup in it, here or in step 7. If the restore
+   request says the packet is not available, do what it says instead: don't claim or read the packet. A restore request
+   that names a held packet holds it for you. Otherwise run the `rig compaction-packets claim ...` the hook context
+   gave. With only a restore-pending marker that has a `jobId`, run `rig compaction-packets claim --session <the
+   marker's file name without .json> --job <its jobId> --occupant <your seat>`. A marker without a `jobId` can't be
+   claimed: read the folder it names as before. If the claim refuses the packet, don't read it: rebuild from the
+   transcript the claim names, or report a partial recovery when it names none. If the claim or its check can't run,
+   don't read the packet either: rebuild from your own transcript (the marker's `transcriptPath`), and if there is
+   none, restore from your map and instruction files and report the missing packet as a named gap.
+7. **If there is no map** (the preparation turn did not happen), take the sources in the order the restore request
+   gives; it can put the transcript rebuild ahead of an earlier packet it holds as a lookup only. When it gives none
+   and step 6 lets you read the packet, fall back to the packet: read `restore-instructions.md`, then the most recent
+   unique narrative, tail first, within the budget. Otherwise use the source step 6 names and report the missing
+   packet. Either way, say in your report that you restored without a map.
 8. Reply with the sentence the restore request asks for, normally
    `restored from packet at <path>; resumed at step <X>`, naming the map you used. When no packet exists, give
    the map's path as `<path>` and say that you restored from the map.
@@ -267,8 +277,11 @@ The audit message asks for a read-depth table and tells you not to conserve toke
    - the connections you could not rebuild, and where you would look;
    - the next authorized step and who authorizes it. If a hold you verified as live covers it, wait on that; do the unaffected work.
 
-4. **Release the packet you were holding.** The restore request, and the hook context before it, may hold the
-   packet for you and give a `rig compaction-packets release ...` command (one per hold). Run each, after the audit
+4. **Release the packet you were holding.** The restore request may hold the packet for you and give a
+   `rig compaction-packets release ...` command. The hook context before it holds nothing: it names the packet and a
+   `rig compaction-packets claim ...` command, which holds it and prints its folder and release command. Use that only
+   when the request holds no packet for you and doesn't say the packet is unavailable, and before you read it (step 6
+   says how to claim from the restore-pending marker alone). Run each release (one per hold), after the audit
    and after your last lookup in the packet, never earlier: a released packet can be removed by an operator's
    packet limit. Run it exactly as given; it is bound to your attempt and occupant, and another seat's hold is not yours to
    release. If a release fails or you cannot run it, say so in the reconnect note and go on: an unreleased

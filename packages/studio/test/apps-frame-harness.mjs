@@ -37,8 +37,12 @@ function node(doc, tag) {
   return n;
 }
 /** An iframe the place made: its title and address, hidden or shown, and its own window. */
+// src is a property that counts its writes (srcWrites): assigning src, even the same address, navigates a real frame, so a kept frame
+// that's shown again must see none (a reload would lose the app's state). loads counts load listeners, which a reload doesn't change.
 function frameEl(title, src) {
-  const f = { tagName: "IFRAME", title, src, hidden: false, style: {}, isConnected: false, parentElement: null, contentWindow: fakeWin(new URL(src, ORIGIN).href), loads: 0,
+  let at = src;
+  const f = { tagName: "IFRAME", title, get src() { return at; }, set src(v) { f.srcWrites++; at = v; }, srcWrites: 0,
+    hidden: false, style: {}, isConnected: false, parentElement: null, contentWindow: fakeWin(new URL(src, ORIGIN).href), loads: 0,
     addEventListener(t) { if (t === "load") f.loads++; },
     remove() { const p = f.parentElement; if (p) p.children = p.children.filter((x) => x !== f); f.parentElement = null; f.isConnected = false; } };
   return f;

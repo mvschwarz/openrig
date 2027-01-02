@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { SeatActivityService } from "../src/domain/seat-activity-service.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { CODEX_ACTIVITY_RUNG_INVENTORY } from "../src/domain/activity-taxonomy.js";
+import { connectedSeatFacts } from "../src/domain/network/seat-state.js";
 import { classifyPromptAfterRefusal } from "../src/domain/queue-wake-ladder.js";
 
 // Recorded Codex screens: two native choice prompts (directory trust on 0.156.1, the update prompt on 0.160.0), a complete
@@ -68,6 +69,10 @@ describe("a Codex choice prompt read from the structural frame (#2515)", () => {
       await f.tick();
       expect(f.state()).toMatchObject({ needsInput: { count: 0, reason: null }, needsInputEvidence: { rung: "needs-input-chrome" } });
       expect(f.verdict(refusedAt)).toBe("clear");
+      const clearAt = f.state().needsInputEvidence!.observedAt;
+      f.advance(1);
+      expect(connectedSeatFacts({ stopped: false, activity: f.state() }, new Date(f.at())))
+        .toMatchObject({ prompt: null, observedAt: clearAt });
       // The clear is observed at the capture's start: a refusal after it isn't cleared by it.
       expect(f.verdict(new Date(Date.parse(f.at()) + 1).toISOString())).toBe("unknown");
     });
@@ -81,6 +86,7 @@ describe("a Codex choice prompt read from the structural frame (#2515)", () => {
       await f.tick();
       expect(f.state().needsInputEvidence).toBeNull();
       expect(f.verdict(refusedAt)).toBe("unknown");
+      expect(connectedSeatFacts({ stopped: false, activity: f.state() }, new Date(f.at()))).toBeNull();
     });
 
   it("a frame captured before the seat's current inventory isn't used (it may be another occupant's screen)", async () => {

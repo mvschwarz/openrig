@@ -73,7 +73,10 @@ describe("forwarded queue response outcomes reach the CLI", () => {
       "--summary", "proof", "--host", "edge", "--no-nudge", "--json",
     ]);
     const response = JSON.parse(String(output.mock.calls[0]?.[0]));
-    const stderr = errors.mock.calls.map((call) => call.join(" ")).join("\n");
+    // The local daemon fixture's /healthz names no host id: the first command to use it warns that whose it is couldn't be
+    // told (once per process), which isn't this test's subject.
+    const stderr = errors.mock.calls.map((call) => call.join(" "))
+      .filter((line) => !line.startsWith("Warning: This OpenRig home has no daemon record")).join("\n");
     expect(requests).toHaveLength(1);
     const id = requests[0]!.body.qitemId;
     expect(typeof id).toBe("string");

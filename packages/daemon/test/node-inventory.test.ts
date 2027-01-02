@@ -142,7 +142,7 @@ describe("Node Inventory Projection", () => {
     expect(store.recordGeneration(generation, { ...observeClaudePermission(""), statusLineDecision: added })).toBe(true);
     expect(read()).toEqual(added);
     const unknown = { decision: "unknown", reason: "private_staging_failed", collectorAdded: false } as const;
-    expect(store.updateCurrentStatusLineDecision("node-1", generation, unknown)).toBe(true);
+    expect(store.updateCurrentClaudeSettings("node-1", generation, { statusLineDecision: unknown })).toBe(true);
     expect(read()).toEqual(unknown);
     expect(store.recordGeneration(generation, observeClaudePermission(""))).toBe(true);
     expect(read()).toBeUndefined();

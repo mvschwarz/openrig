@@ -246,6 +246,44 @@ test("the hub can't be read after a good read: the last good read's agents, stal
   assert.deepEqual(never.agents, []); assert.equal(never.stale, undefined);
 });
 
+test("agents: the hub's own agentId is the agent's id (the network's Studio keys it the same), kept across a rename; a send finds it by that id", async () => {
+  const HUB_ID = "Ab3xQ9zK2mN7pR4sT8vW1y";
+  const named = (label, session = ANSWERER) => ({ ...TEAM, seats: TEAM.seats.map((s) => (s.session === ANSWERER ? { ...entry(session, label), connection: "con_answerer", agentId: HUB_ID } : s)) });
+  const c = fakeCore({ team: named("qa-answerer") }), n = createCoreNetwork({}, c.deps);
+  const a = (await n.agents()).agents.find((x) => x.name === "qa-answerer");
+  assert.equal(a.id, HUB_ID, "the hub's id, as given");
+  assert.ok((await n.agents()).agents.filter((x) => x.name !== "qa-answerer").every((x) => x.id !== HUB_ID && /^[A-Za-z0-9_-]{22}$/.test(x.id)), "members without one keep this Studio's own opaque id");
+  const r = await n.send(HUB_ID, { text: "Summarize the open invoices." });
+  assert.equal(r.ok, true);
+  assert.equal(c.calls.find(([x]) => x === "POST")[2].peer, ANSWERER, "the id names its exact seat");
+  // Renamed (a new address, the same connection and hub id): the same id, now at its new address.
+  c.state.team = named("invoice-reader", "invoice-reader@desk@host-1a2b3c4d");
+  const n2 = createCoreNetwork({}, c.deps), b = (await n2.agents()).agents.find((x) => x.name === "invoice-reader");
+  assert.equal(b.id, HUB_ID); assert.equal(b.address, "invoice-reader@desk@host-1a2b3c4d");
+  // Anything but 22 letters and digits isn't the hub's id: this Studio's own opaque id instead, never the value as given.
+  for (const bad of ["con_answerer", "Ab3xQ9zK2mN7pR4sT8vW1y-", "Ab3x-9zK2mN7pR4sT8vW1y", 42]) {
+    c.state.team = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === ANSWERER ? { ...s, connection: "con_answerer", agentId: bad } : s)) };
+    const x = (await createCoreNetwork({}, c.deps).agents()).agents.find((y) => y.name === "qa-answerer");
+    assert.notEqual(x.id, bad); assert.notEqual(x.id, HUB_ID); assert.match(x.id, /^[A-Za-z0-9_-]{22}$/);
+  }
+});
+
+test("a hub id also carries the previous browser-storage id, by connection or legacy address, without making it a send alias", async () => {
+  for (const connection of ["con_answerer", null]) {
+    const old = { ...TEAM, seats: [entry(ANSWERER, "Reader", { connection })] };
+    const c = fakeCore({ team: old });
+    const prior = (await createCoreNetwork({}, c.deps).agents()).agents[0].id;
+    c.state.team = { ...old, seats: [{ ...old.seats[0], agentId: "Ab3xQ9zK2mN7pR4sT8vW1y" }] };
+    const n = createCoreNetwork({}, c.deps), a = (await n.agents()).agents[0];
+    assert.equal(a.legacyId, prior, "the exact id this browser used before the upgrade");
+    assert.notEqual(a.id, prior);
+    assert.equal((await n.send(prior, { text: "Do not send by a storage id." })).ok, false);
+    assert.equal(c.calls.some(([method]) => method === "POST"), false);
+    assert.ok(!JSON.stringify(a).includes("con_answerer"), "no raw connection id is exposed");
+    assert.equal((await createCoreNetwork({}, fakeCore({ team: old }).deps).agents()).agents[0].legacyId, undefined);
+  }
+});
+
 test("send: Core's network request through the binding, the exact seat, a minted id; unknown retried once with the same id; refusals say so", async () => {
   const c = fakeCore(), n = createCoreNetwork({}, c.deps);
   const id = (await n.agents()).agents.find((a) => a.name === "qa-answerer").id;
@@ -309,6 +347,24 @@ async function serveCore(t, core, over = {}) {
   const base = `http://127.0.0.1:${s.address().port}`;
   return (p, init = {}) => fetch(base + p, { ...init, headers: { ...(init.method === "POST" ? { "content-type": "application/json", origin: base } : {}) } });
 }
+
+test("host: browser-storage recovery id crosses the real HTTP projection without exposing raw connections", async (t) => {
+  const team = { ...TEAM, seats: [entry(ANSWERER, "Reader", { connection: "con_answerer" })] }, c = fakeCore({ team });
+  const prior = (await createCoreNetwork({}, c.deps).agents()).agents[0].id;
+  c.state.team = { ...team, seats: [{ ...team.seats[0], agentId: "Ab3xQ9zK2mN7pR4sT8vW1y" }] };
+  const cfg = { ...CFG }, network = createCoreNetwork({}, c.deps);
+  const host = await createHost(cfg, { network, fetchImpl: async () => new Response("{}", { status: 404 }) });
+  const server = http.createServer(host); await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close()); cfg.port = server.address().port;
+  const result = await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/network`)).json();
+  assert.equal(result.agents[0].legacyId, prior, "the page can actually read the recovery id");
+  assert.equal(result.agents[0].id, "Ab3xQ9zK2mN7pR4sT8vW1y");
+  assert.ok(!JSON.stringify(result).includes("con_answerer"));
+  const { projectNetworkAgents } = await import("../server/host.mjs");
+  for (const legacyId of ["con_raw", "connection_012345678901234567890123", prior + "/", result.agents[0].id]) {
+    assert.equal(projectNetworkAgents([{ id: result.agents[0].id, legacyId }])[0].legacyId, undefined);
+  }
+});
 
 test("host: no network key loads the Core module; the page gets the network's id, sentAs and agents; a send goes through the one gated write", async (t) => {
   const core = fakeCore({ rows: [] }), get = await serveCore(t, core);
@@ -1293,4 +1349,20 @@ test("a kernel member whose network label is its seat with whose it is reads its
   assert.deepEqual([A, O].map((x) => n.nameFor(x)), ["Advisor · Back office", "Night shift"]);
   // Whose it is still comes from the label, never from the name.
   assert.equal(r.agents.find((a) => a.address === A)?.label, "advisor-lead (the network owner's agent)");
+});
+
+test("send with a picture: one hub attachment beside the words; a Core that doesn't send it is told apart; one it can't send stops the request", async () => {
+  const PIC = { name: "screen.png", mimeType: "image/png", data: "iVBORw0KGgo=" };
+  const withFiles = fakeCore({ post: (_p, b) => ({ status: 201, body: { localQitemId: b.requestId, state: "sent", attachments: [{ id: "att-1", name: "screen.png", mimeType: "image/png", size: 8 }] } }) });
+  const n = createCoreNetwork({}, withFiles.deps), id = (await n.agents()).agents[1].id;
+  const r = await n.send(id, { text: "What's wrong here?", picture: PIC });
+  assert.equal(r.ok, true); assert.equal(r.pictureNotSent, undefined);
+  const [, , b] = withFiles.calls.find(([x]) => x === "POST");
+  assert.deepEqual(b.attachments, [PIC], "one attachment, as given");
+  const older = fakeCore(), on = createCoreNetwork({}, older.deps);
+  assert.equal((await on.send((await on.agents()).agents[1].id, { text: "Hi", picture: PIC })).pictureNotSent, true, "sent without attachments listed: the words only");
+  assert.equal((await on.send((await on.agents()).agents[1].id, { text: "Hi" })).pictureNotSent, undefined, "no picture: nothing to say");
+  const stop = fakeCore({ post: () => ({ status: 400, body: { error: "file_not_sent" } }) }), sn = createCoreNetwork({}, stop.deps);
+  const s = await sn.send((await sn.agents()).agents[1].id, { text: "Hi", picture: PIC });
+  assert.equal(s.ok, false); assert.match(s.why, /picture couldn't go/);
 });

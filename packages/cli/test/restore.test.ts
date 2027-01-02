@@ -148,6 +148,41 @@ describe("Restore CLI (L3)", () => {
     }
   });
 
+  // A seat left in place reads as its own outcome in restore status, never as failed or unresolved.
+  it.each([false, true])("status names a seat left in place as left in place, not failed (JSON=%s)", async json => {
+    const leftInPlace = [{ nodeId: "n1", logicalId: "lead", sessionName: "lead@fixture", reason: "its session is live, so restore left it as it is" }];
+    routeResponse = { status: 200, body: { ok: true, attemptId: 43, intendedRoster: [{ logicalId: "lead" }, { logicalId: "worker" }],
+      originalResult: { rigResult: "fully_restored", nodes: [{ logicalId: "worker", status: "resumed" }], leftInPlace, warnings: [] },
+      leftInPlace, currentIntendedSetVerdict: "fully_restored", unresolvedIntendedSeats: [] } };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "restore", "status", "43", "--rig", "rig-1", ...(json ? ["--json"] : [])]));
+    expect(exitCode).toBeUndefined();
+    if (json) expect(JSON.parse(logs.join("\n")).leftInPlace).toEqual(leftInPlace);
+    else {
+      const out = logs.join("\n");
+      expect(out).toContain("  lead: left in place — its session is live, so restore left it as it is (lead@fixture)");
+      expect(out).toContain("left in place: 1; unresolved: 0");
+      expect(out).not.toMatch(/lead: failed/);
+    }
+  });
+
+  // A seat left down without a start reads as not started, with why, and counts as unresolved, never as failed.
+  it.each([
+    ["ended", "not started — its session ended while the restore was starting; restore the rig again to bring it back"],
+    ["probe_failed", "not started — its liveness couldn't be checked; check it with rig ps, then restore the rig again"],
+    ["guard_refused", "not started — its liveness couldn't be checked and its delivery guard wouldn't let restore write to it; check it with rig ps, then restore the rig again"],
+  ] as const)("status names a seat not started (%s) with why, as unresolved, not failed", async (reason, words) => {
+    const notStarted = [{ nodeId: "n1", logicalId: "lead", reason }];
+    routeResponse = { status: 200, body: { ok: true, attemptId: 44, intendedRoster: [{ logicalId: "lead" }, { logicalId: "worker" }],
+      originalResult: { rigResult: "partially_restored", nodes: [{ logicalId: "worker", status: "resumed" }], notStarted, warnings: [] },
+      notStarted, currentIntendedSetVerdict: "partially_restored", unresolvedIntendedSeats: [] } };
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "restore", "status", "44", "--rig", "rig-1"]));
+    expect(exitCode).toBeUndefined();
+    const out = logs.join("\n");
+    expect(out).toContain(`  lead: ${words}`);
+    expect(out).toContain("unresolved: 1");
+    expect(out).not.toMatch(/lead: failed/);
+  });
+
   it("#729: restore status renders the original and current intended-set verdicts", async () => {
     routeResponse = {
       status: 200,

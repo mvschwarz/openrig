@@ -194,7 +194,7 @@ test("the page: Show earlier messages above the earlier session and the paired t
   assert.match(fold, /got = r\.messages; olderFrom = Number\.isSafeInteger\(r\.olderFrom\) \? r\.olderFrom : undefined; gen = typeof r\.generation === "string" \? r\.generation : "";/);
   assert.match(fold, /olderPage\(\(page\) => api\.earlier\(prev\.id, \{ signal \}, page\), \{ before: olderFrom, \.\.\.\(gen \? \{ generation: gen \} : \{\}\) \}\)/);
   assert.match(fold, /const box = earlierEl\.querySelector\("\[data-earlier-msgs\]"\), fromEnd = box \? box\.scrollHeight - box\.scrollTop : 0;\s*got = \[\.\.\.\(p\.messages \?\? \[\]\), \.\.\.\(got \?\? \[\]\)\]; olderFrom = p\.olderFrom; paint\(\);\s*if \(box\) box\.scrollTop = box\.scrollHeight - fromEnd;/, "prepended, the reader stays put");
-  assert.match(fold, /<div class="v2a-earlier-msgs" data-earlier-msgs>\$\{olderBar\(\)\}\$\{unsureGot \? [^\n]*?: nothing\}\$\{got\.map\(row\)\}<\/div>/, "the button sits above its messages (an unconfirmed page between, said so)");
+  assert.match(fold, /<div class="v2a-earlier-msgs" data-earlier-msgs>\$\{olderBar\(\)\}\$\{unsureGot \? [^\n]*?: nothing\}\$\{earlierTpl\(got\)\}<\/div>/, "the button sits above its messages (an unconfirmed page between, said so)");
   assert.match(fold, /if \(!p\.ok\) \{ \[olderErr, olderRetry\] = olderWords\(p\); paint\(\); return; \}/);
   // The paired thread: its read's olderFrom keeps the pages above in step; they draw above the window; Send matching keeps to the window.
   const draw = src.slice(src.indexOf("const draw = async ({ local = false } = {}) => {"), src.indexOf("const send = async (text, fromBox, again = null) => {"));

@@ -143,3 +143,21 @@ describe("rig seat decide-permission on a seat's own Claude Code prompt", () => 
     expect(logs).toEqual(["Decided: allow. Allowed once: conversation-0123456789ab@kernel relayed this as the person's answer (unconfirmed: OpenRig didn't get this answer from them). conversation-0123456789ab@kernel reports they said: \"yes\" The seat's prompt gets it when its hook reads it, unless it was answered in the terminal first."]);
   });
 });
+
+
+describe("rig seat set-permissions --deny-instead-of-prompting", () => {
+  it.each([["true", true], ["false", false], ["inherit", null]] as const)("posts %s as a native Boolean/null without a lifecycle call", async (text, value) => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const program = makeCommand({ status: 200, data: { ok: true, changed: true, effect: "future launches only" } }, calls);
+    const result = await captureLogs(() => program.parseAsync(["node", "rig", "seat", "set-permissions", "dev-runner@perm-rig", "--deny-instead-of-prompting", text, "--reason", "unattended"]).then(() => {}));
+    expect(calls).toEqual([{path:"/api/seat/set-permissions/dev-runner%40perm-rig",body:{denyInsteadOfPrompting:value,reason:"unattended"}}]);
+    expect(result.exitCode).toBeUndefined();
+    expect(result.logs.join(" ")).toContain(text);
+  });
+  it.each([["invalid"], ["true", "--mode", "inherit"]])("refuses invalid/combined choices before sending %s", async (...extra) => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const program = makeCommand({ status: 200, data: {} }, calls);
+    const result = await captureLogs(() => program.parseAsync(["node", "rig", "seat", "set-permissions", "dev-runner@perm-rig", "--deny-instead-of-prompting", ...extra, "--reason", "test"]).then(() => {}));
+    expect(calls).toEqual([]); expect(result.exitCode).toBe(1);
+  });
+});
