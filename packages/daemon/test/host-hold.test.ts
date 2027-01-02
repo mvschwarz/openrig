@@ -464,6 +464,39 @@ describe("delivery while the machine holds", () => {
     expect(drains.holds("dev1-impl@r01")).toBe(false);
   });
 
+  it("holds a current local seat under a legacy or adopted name too, as the daemon wires it; people and the kernel never", async () => {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("r01");
+    const node = rigs.addNode(rig.id, "captain", { role: "worker", runtime: "claude-code" });
+    sessions.registerSession(node.id, "r07-captain");   // a legacy name, not member@rig
+    const kernel = rigs.createRig("kernel");
+    const advisor = rigs.addNode(kernel.id, "advisor-lead", { role: "worker", runtime: "claude-code" });
+    sessions.registerSession(advisor.id, "r09-advisor");
+    fs.writeFileSync(file, "");
+    const hold = new HostHoldFile(file, () => 0, 60_000);
+    await hold.refresh();
+    const drains = new RigDeliveryDrainStore(db);
+    drains.attachHostHold(session => hold.holdsSession(session, s => drains.rigNameForSession(s)), () => hold.current() !== null);
+    expect(drains.holds("r07-captain")).toBe(true);
+    expect(drains.holds("dev1-impl@r01")).toBe(true);
+    expect(drains.holds("r09-advisor")).toBe(false);
+    expect(drains.holds("advisor-lead@kernel")).toBe(false);
+    expect(drains.holds("human@host")).toBe(false);
+  });
+
+  it("says when it lifts, once per lift, so waiting work is offered again then", async () => {
+    const hold = new HostHoldFile(file, () => 0, 60_000);
+    const lifted = vi.fn();
+    hold.onClear(lifted);
+    await hold.refresh();                      // none to begin with: nothing lifted
+    fs.writeFileSync(file, ""); await hold.refresh();
+    expect(lifted).not.toHaveBeenCalled();
+    fs.rmSync(file); await hold.refresh();
+    expect(lifted).toHaveBeenCalledTimes(1);
+    await hold.refresh();
+    expect(lifted).toHaveBeenCalledTimes(1);   // none again isn't another lift
+  });
+
   it("fails open when the hold can't be read", () => {
     const drains = new RigDeliveryDrainStore(db);
     vi.spyOn(console, "error").mockImplementation(() => {});

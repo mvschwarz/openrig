@@ -695,7 +695,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // Read once before anything launches or delivers, so a machine that starts held is held from its first launch.
   if (hostHold.path) { await hostHold.refresh(); hostHold.start(); }
   if (hostHold.path) {
-    queueRepoInstance.deliveryDrains.attachHostHold(session => hostHold.holdsSession(session), () => hostHold.current() !== null);
+    const drains = queueRepoInstance.deliveryDrains;
+    drains.attachHostHold(session => hostHold.holdsSession(session, s => drains.rigNameForSession(s)), () => hostHold.current() !== null);
+    // Owed work is offered again once the hold lifts, as at a drain's END: the wake notices that waited go out now.
+    hostHold.onClear(() => {
+      void queueRepoInstance.drainPendingWakeIntents({ eligible: entry => entry.deliveryState === "pending" })
+        .catch(error => console.warn(`Host hold lifted: wake pass failed: ${error instanceof Error ? error.name : typeof error}`));
+    });
   }
   // W1 (transactional closure): ONE OutboxHandler shared between the deps slot
   // (sender-side audit surface) and the queue repo's durable wake-intent

@@ -2740,6 +2740,7 @@ export class SeatLifecycleService {
       sessionName: canonicalSessionName,
       cwd: node.cwd ?? undefined,
       occupantKind: "fresh",
+      hostHoldAsked: true,   // asked before the stop above: once the old session is gone, its replacement goes ahead
     });
     if (!launch.ok) {
       // #3253: a launch refused for the seat's limit (its check failed after the plan passed) keeps its code.

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { spawn } from "node:child_process";
-import { sessionRigOf } from "./session-name.js";
+import { isHumanSeatSessionRef, sessionRigOf } from "./session-name.js";
 
 /**
  * A hold the machine itself asks for, when it is running out of room: while the file named by
@@ -107,6 +107,7 @@ export class HostHoldFile {
   /** Watchers stopped (the daemon's call settled, or the daemon stopping) whose process hasn't exited yet: each still counts
    *  against one at a time, until its exit. */
   private stopping: Watcher[] = [];
+  private readonly clearListeners: Array<() => void> = [];
   private nextWatchAt = 0;
   private watchDelay: number;
   constructor(readonly path: string | null, private readonly now: () => number = () => Date.now(),
@@ -182,7 +183,14 @@ export class HostHoldFile {
     if (this.pending) return this.pending;
     const path = this.path;
     this.pending = this.boundedRead(path)
-      .then((hold) => { this.cached = { at: this.now(), hold }; return hold; })
+      .then((hold) => {
+        const was = this.cached?.hold ?? null;
+        this.cached = { at: this.now(), hold };
+        if (was !== null && hold === null) {
+          for (const listener of this.clearListeners) { try { listener(); } catch { /* one listener never stops another */ } }
+        }
+        return hold;
+      })
       .finally(() => { this.pending = null; });
     return this.pending;
   }
@@ -243,10 +251,18 @@ export class HostHoldFile {
   }
 
   /** Whether automatic delivery to this session waits. The kernel's seats, and addresses that aren't a rig's seat
-   *  (people), are never held. */
-  holdsSession(session: string): boolean {
-    const rig = sessionRigOf(session);
+   *  (people), are never held. `rigOf` names the session's rig: the daemon passes its own resolver, so a current local
+   *  seat under a legacy or adopted name is found too; without one, only a member@rig name is. */
+  holdsSession(session: string, rigOf: (session: string) => string | null | undefined = sessionRigOf): boolean {
+    if (isHumanSeatSessionRef(session)) return false;
+    const rig = rigOf(session);
     return !!rig && rig !== "kernel" && this.current() !== null;
+  }
+
+  /** Runs `listener` each time the hold lifts (a held answer, "can't tell" included, followed by none), so work that
+   *  waited is offered again then, not at some later pass. */
+  onClear(listener: () => void): void {
+    this.clearListeners.push(listener);
   }
 }
 

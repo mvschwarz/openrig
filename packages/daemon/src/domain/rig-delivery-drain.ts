@@ -40,6 +40,16 @@ export class RigDeliveryDrainStore {
     const rows = this.db.prepare("SELECT id FROM rigs WHERE name=? AND archived_at IS NULL").all(name) as { id: string }[];
     return rows.length === 1 ? rows[0]!.id : null;
   }
+  /** The rig name of a session: its seat's rig when the name resolves to a current seat (legacy and adopted names
+   *  included), else the rig a member@rig name says. */
+  rigNameForSession(session: string): string | null {
+    const nodeId = resolveSessionNodeId(this.db, session);
+    if (nodeId) {
+      const row = this.db.prepare("SELECT r.name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id=?").get(nodeId) as { name: string } | undefined;
+      if (row) return row.name;
+    }
+    return sessionRigOf(session) ?? null;
+  }
   isReviewJob(jobId: string): boolean {
     return this.available && !!this.db.prepare("SELECT 1 FROM rig_delivery_drains WHERE review_job_id=? AND ended_at IS NULL").get(jobId);
   }

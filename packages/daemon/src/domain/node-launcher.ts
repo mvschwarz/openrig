@@ -84,6 +84,9 @@ interface LaunchOpts {
   /** #3253: how the new session treats the seat's process limit it can't apply (default "fresh": refused). A restore or
    *  resume passes "recovery": it goes ahead without the limit, with a structured warning. */
   processLimitsMode?: import("../adapters/tmux.js").ProcessLimitsMode;
+  /** The caller asked the machine's hold (hostHoldRefusal) before anything it stopped or cleaned: a hold that turned on
+   *  since then doesn't stop the replacement, which would leave the seat with nothing running. */
+  hostHoldAsked?: boolean;
   /** A launch from a spec: create the member's declared working folder when it isn't there yet, before the terminal
    *  starts in it. A restore or relaunch leaves this unset, so a saved folder missing on this machine isn't recreated. */
   createCwd?: boolean;
@@ -237,7 +240,7 @@ export class NodeLauncher {
     }
     // A machine out of room starts no new agent. The kernel (the Advisor and the Operator) still starts, and a restore
     // or resume brings back an agent that was already there.
-    const hold = opts?.processLimitsMode !== "recovery" ? this.hostHoldRefusal(rig.rig.name) : null;
+    const hold = opts?.processLimitsMode !== "recovery" && !opts?.hostHoldAsked ? this.hostHoldRefusal(rig.rig.name) : null;
     if (hold) return hold;
     const selectedRegistrationAllowed = () => !opts?.expectedNodeId || (
       !!this.rigRepo.getRig(rigId)?.nodes.some(current => current.id === node.id && current.logicalId === logicalId)
