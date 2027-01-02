@@ -1645,8 +1645,9 @@ For anything that watches the daemon, and for a script that starts it with
   Without `--json`, the command prints that check's message on stderr and exits 1,
   with nothing on stdout. Four commands check the daemon their own way and print
   `Daemon is not running. Start it with: rig daemon start` on stderr, with nothing
-  on stdout, even with `--json`: `rig compact`, `rig compact-plan`,
-  `rig compaction-packets` and `rig context compose`. They also exit 1. A hint that `OPENRIG_HOME` may point at the wrong home
+  on stdout: `rig compact`, `rig compact-plan` and `rig compaction-packets` (the
+  first three even with `--json`) and `rig context compose` (which has no `--json`).
+  They also exit 1. A hint that `OPENRIG_HOME` may point at the wrong home
   goes to stderr either way. Branch on `code`, and on the exit status: a missing result is not an empty
   fleet, and a timeout isn't proof the daemon is down.
 - **A request that never reached the daemon is sent again.** By default the CLI
