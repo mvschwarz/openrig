@@ -1,7 +1,7 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { WatchdogDeps } from "../src/commands/watchdog.js";
 import { runProgram } from "../src/cli-error.js";
 import { createProgram } from "../src/index.js";
@@ -73,11 +73,41 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
   let errors: string[];
 
   beforeEach(() => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    vi.stubEnv("RIGGED_SESSION_NAME", "");
     logs = [];
     errors = [];
     vi.spyOn(console, "log").mockImplementation((...a) => logs.push(a.join(" ")));
     vi.spyOn(console, "error").mockImplementation((...a) => errors.push(a.join(" ")));
     process.exitCode = undefined;
+  });
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("defaults to the seat rig, including jobs registered there for another rig, even with an older daemon", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
+    const jobs = [
+      { jobId: "incoming", state: "active", targetSession: "maker@alpha", registeredBySession: "ops@beta" },
+      { jobId: "outgoing", state: "active", targetSession: "maker@beta", registeredBySession: "ops@alpha" },
+      { jobId: "other", state: "active", targetSession: "maker@beta", registeredBySession: "ops@beta" },
+    ];
+    const { deps, calls } = makeDeps({ routes: { "GET /api/watchdog/list?state=active&rig=alpha": { status: 200, data: jobs } } });
+    await createProgram({ watchdogDeps: deps }).parseAsync(["node", "rig", "watchdog", "list", "--full", "--json"]);
+    expect(calls[0]?.path).toBe("/api/watchdog/list?state=active&rig=alpha");
+    expect(JSON.parse(logs.at(-1)!).map((job: { jobId: string }) => job.jobId)).toEqual(["incoming", "outgoing"]);
+    expect(errors.join("\n")).toMatch(/alpha.*--all-rigs/);
+  });
+
+  it.each([
+    { flags: ["-A"], query: "state=active" },
+    { flags: ["--all-rigs"], query: "state=active" },
+    { flags: ["--target", "maker@beta"], query: "state=active&target=maker%40beta" },
+    { flags: ["--all-rigs", "--rig", "beta", "--target", "maker@beta"], query: "state=active&target=maker%40beta&rig=beta" },
+  ])("honors explicit watchdog selectors $flags", async ({ flags, query }) => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
+    const { deps, calls } = makeDeps({ routes: { [`GET /api/watchdog/list?${query}`]: { status: 200, data: [] } } });
+    await createProgram({ watchdogDeps: deps }).parseAsync(["node", "rig", "watchdog", "list", ...flags]);
+    expect(calls[0]?.path).toBe(`/api/watchdog/list?${query}`);
   });
 
   it("watchdog is registered with all v1 subcommands", () => {

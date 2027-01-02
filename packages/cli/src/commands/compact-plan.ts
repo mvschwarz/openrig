@@ -4,6 +4,7 @@ import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
 import { realDeps } from "./daemon.js";
+import { labelReadRigScope, readRigScope } from "../read-rig-scope.js";
 
 export interface CompactPlanDeps {
   lifecycleDeps: LifecycleDeps;
@@ -592,6 +593,7 @@ export function compactPlanCommand(depsOverride?: CompactPlanDeps): Command {
 Examples:
   rig compact-plan                    Show a read-only Claude compaction triage plan
   rig compact-plan --rig openrig-pm   Plan one rig only
+  rig compact-plan --all-rigs        Plan all rigs, including from a managed seat
   rig compact-plan --refresh          Re-sample context before planning
   rig compact-plan --json             JSON output for agents`);
 
@@ -600,10 +602,11 @@ Examples:
   cmd
     .option("--json", "JSON output for agents")
     .option("--rig <name>", "Plan one rig only")
+    .option("-A, --all-rigs", "Plan all rigs (default: current rig in a managed seat)")
     .option("--refresh", "Re-sample context usage before planning")
     .option("--threshold-tokens <n>", "Estimated used-token threshold for Claude compact-plan candidates")
     .option("--threshold-percent <0-100>", "Used-percent threshold when context window size is missing")
-    .action(async (opts: { json?: boolean; rig?: string; refresh?: boolean; thresholdTokens?: string; thresholdPercent?: string }) => {
+    .action(async (opts: { json?: boolean; rig?: string; allRigs?: boolean; refresh?: boolean; thresholdTokens?: string; thresholdPercent?: string }) => {
       const deps = getDepsF();
       const thresholds = parseThresholdOptions(opts);
       if (!thresholds.ok) {
@@ -652,7 +655,14 @@ Examples:
           throw new Error("Rig inventory is not an array");
         }
         const rigs = psResult.data;
-        const targetRigs = opts.rig ? rigs.filter((rig) => rig.name === opts.rig) : rigs;
+        let rig = readRigScope(opts);
+        let targetRigs = rig !== undefined ? rigs.filter((entry) => entry.name === rig) : rigs;
+
+        if (rig !== undefined && opts.rig === undefined && targetRigs.length === 0) {
+          console.error(`Inferred rig "${rig}" not found; showing the full plan for all rigs.`);
+          rig = undefined;
+          targetRigs = rigs;
+        }
 
         if (opts.rig && targetRigs.length === 0) {
           console.error(`Rig "${opts.rig}" not found. List rigs with: rig ps`);
@@ -704,8 +714,9 @@ Examples:
         }
 
         const plan = buildPlan(allNodes, thresholds.value, incompleteRigs, automaticCompaction);
+        const output = labelReadRigScope(plan, rig, opts.json ?? false);
         if (opts.json) {
-          console.log(JSON.stringify(plan, null, 2));
+          console.log(JSON.stringify(output, null, 2));
         } else {
           printHuman(plan);
         }

@@ -928,9 +928,9 @@ export class WatchdogJobsRepository {
     return rows.map(rowToJob);
   }
 
-  /** Filters by state, target and policy in SQL and orders by registration time, then job id.
+  /** Filters by state, target, rig (target OR registrant) and policy in SQL and orders by registration time, then job id.
    * `after` continues after that job; `nextAfter` is the last returned id if more jobs match, otherwise null. */
-  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; policy?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
+  listPage(opts: { states?: readonly WatchdogJobState[]; target?: string; rig?: string; policy?: string; limit?: number; after?: string }): { jobs: WatchdogJob[]; nextAfter: string | null } {
     const where: string[] = [];
     const args: unknown[] = [];
     if (opts.states && opts.states.length > 0) {
@@ -940,6 +940,11 @@ export class WatchdogJobsRepository {
     if (opts.target !== undefined) {
       where.push("target_session = ?");
       args.push(opts.target);
+    }
+    if (opts.rig !== undefined) {
+      // Compare the literal rig leg, with no LIKE wildcards or case folding.
+      where.push("((instr(target_session, '@') > 0 AND substr(target_session, instr(target_session, '@') + 1) = ?) OR (instr(registered_by_session, '@') > 0 AND substr(registered_by_session, instr(registered_by_session, '@') + 1) = ?))");
+      args.push(opts.rig, opts.rig);
     }
     if (opts.policy !== undefined) {
       where.push("policy = ?");

@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Command } from "commander";
+import { labelReadRigScope, readRigScope } from "../read-rig-scope.js";
+import { sessionRigOf } from "../session-name.js";
 import { DaemonClient } from "../client.js";
 import { positiveIntArg, wakeDurationSeconds } from "../cli-error.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
@@ -336,16 +338,19 @@ The returned job id can be attached to a deliberate park with: rig queue block <
     .option("--limit <n>", "Result limit (default: 100 unless --full or --policy is set)", positiveIntArg)
     .option("--state <states>", "Only jobs in these states (active, stopped, terminal; comma-separated), chosen by the daemon")
     .option("--target <session>", "Only jobs that target this session, chosen by the daemon")
+    .option("--rig <name>", "Jobs targeted at or registered by this rig (default: current rig, unless --target is given)")
+    .option("-A, --all-rigs", "Show jobs across all rigs")
     .option("--policy <name>", "Only jobs with this exact policy name, chosen by the daemon")
     .option("--json", "JSON output for agents (compact unless --full)")
     .addHelpText("after", `
 Default: active jobs, compact fields, at most 100 records.
 Use --all for stopped/terminal history and --full for spec fields such as pool ceilings.
-The daemon applies --state, --target and --policy; the default asks it for active jobs.
+The daemon applies --state, --target, --rig and --policy; the default asks it for active jobs in the current rig.
+--target skips the inferred rig; an explicit --rig always wins over --all-rigs and combines with --target.
 With --policy, every matching job is shown unless you set --limit. Use --full to include specYaml.
-The pre-0.5.8 complete array remains available with: rig watchdog list --all --full
-The HTTP API also pages: GET /api/watchdog/list?state=<states>&target=<session>&policy=<name>&limit=<n>&after=<jobId> returns { jobs, nextAfter }.`)
-    .action(async (opts: { all?: boolean; full?: boolean; limit?: number; state?: string; target?: string; policy?: string; json?: boolean }) => {
+The pre-0.5.8 complete array remains available with: rig watchdog list --all-rigs --all --full
+The HTTP API also pages: GET /api/watchdog/list?state=<states>&target=<session>&rig=<name>&policy=<name>&limit=<n>&after=<jobId> returns { jobs, nextAfter }.`)
+    .action(async (opts: { all?: boolean; full?: boolean; limit?: number; state?: string; target?: string; rig?: string; allRigs?: boolean; policy?: string; json?: boolean }) => {
       // The default asks for active jobs; --all with no filter keeps the complete array.
       // Keep local filtering for older daemons that ignore some or all filters.
       const states = opts.state ?? (opts.all ? undefined : "active");
@@ -359,11 +364,13 @@ The HTTP API also pages: GET /api/watchdog/list?state=<states>&target=<session>&
         return;
       }
       const stateFilter = wanted !== undefined && wanted.length > 0 ? wanted : undefined;
+      const rig = readRigScope(opts, opts.target === undefined);
       const deps = getDeps();
       await withClient(deps, async (client) => {
         const query = new URLSearchParams();
         if (states !== undefined) query.set("state", states);
         if (opts.target !== undefined) query.set("target", opts.target);
+        if (rig !== undefined) query.set("rig", rig);
         if (opts.policy !== undefined) query.set("policy", opts.policy);
         const qs = query.toString();
         const res = await client.get<unknown>(`/api/watchdog/list${qs ? `?${qs}` : ""}`);
@@ -375,6 +382,9 @@ The HTTP API also pages: GET /api/watchdog/list?state=<states>&target=<session>&
         const matching = page.filter((job) => isRecord(job)
           && (stateFilter === undefined || stateFilter.includes(String(job.state)))
           && (opts.target === undefined || job.targetSession === opts.target)
+          && (rig === undefined
+            || (typeof job.targetSession === "string" && sessionRigOf(job.targetSession) === rig)
+            || (typeof job.registeredBySession === "string" && sessionRigOf(job.registeredBySession) === rig))
           && (opts.policy === undefined || job.policy === opts.policy));
         // Limit after local filtering so the CLI can still prioritize actionable jobs.
         const limit = opts.limit ?? (opts.full || opts.policy !== undefined ? undefined : 100);
@@ -396,7 +406,7 @@ The HTTP API also pages: GET /api/watchdog/list?state=<states>&target=<session>&
         const body = opts.full
           ? bounded
           : bounded.map((job) => isRecord(job) ? compactWatchdogJob(job) : job);
-        printResult(opts.json ?? false, body, res.status);
+        printResult(opts.json ?? false, labelReadRigScope(body, rig, opts.json ?? false), res.status);
       });
     });
 

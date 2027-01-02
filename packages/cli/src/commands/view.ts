@@ -3,6 +3,7 @@ import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
+import { labelReadRigScope, readRigScope } from "../read-rig-scope.js";
 
 /**
  * `rig view` — coordination primitive L5 (view) commands (PL-004 Phase B).
@@ -61,14 +62,16 @@ export function viewCommand(depsOverride?: ViewDeps): Command {
       "Run a view (built-in or custom). Built-in views: recently-active, founder, pod-load, escalations, held, activity, pickup",
     )
     .option("--rig <rig>", "Filter by rig name (matches destination_session OR source_session @<rig>)")
+    .option("-A, --all-rigs", "Show all rigs (default: current rig for activity, recently-active, pod-load, held and pickup)")
     .option("--limit <n>", "Result row limit", "100")
     .option("--mission <id>", "Mission scope for the execution view (defaults to the newest release-* mission)")
     .option("--project <name>", "Project scope for the execution view")
     .option("--json", "JSON output for agents")
-    .action(async (viewName: string, opts: { rig?: string; limit: string; mission?: string; project?: string; json?: boolean }) => {
+    .action(async (viewName: string, opts: { rig?: string; allRigs?: boolean; limit: string; mission?: string; project?: string; json?: boolean }) => {
       const deps = getDeps();
       const params = new URLSearchParams();
-      if (opts.rig) params.set("rig", opts.rig);
+      const rig = readRigScope(opts, ["activity", "recently-active", "pod-load", "held", "pickup"].includes(viewName));
+      if (rig !== undefined) params.set("rig", rig);
       if (opts.limit) params.set("limit", opts.limit);
       if (opts.mission) params.set("mission", opts.mission);
       if (opts.project) params.set("project", opts.project);
@@ -76,7 +79,7 @@ export function viewCommand(depsOverride?: ViewDeps): Command {
       await withClient(deps, async (client) => {
         const path = `/api/views/${encodeURIComponent(viewName)}${query ? `?${query}` : ""}`;
         const res = await client.get<unknown>(path);
-        printResult(opts.json ?? false, res.data, res.status);
+        printResult(opts.json ?? false, res.status < 400 ? labelReadRigScope(res.data, rig, opts.json ?? false) : res.data, res.status);
       });
     });
 

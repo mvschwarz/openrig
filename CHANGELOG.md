@@ -8,6 +8,10 @@ deprecations, and behavioral changes. Breaking changes are called out explicitly
 
 ---
 
+## Unreleased
+
+- In managed seats, routine queue views, `rig watchdog list` and `rig compact-plan` default to the seat's rig; `--all-rigs` widens them, explicit `--rig` wins, and founder/escalation views remain broad (#5894).
+
 ## [0.8.7]
 
 OpenRig 0.8.7 is a patch with two database updates. Studio can now turn on the apps it ships, and its Needs you lets you mark a card already done or tick off a request's steps. A network request can carry a file. Fixes include a second OpenRig home's kernel failing on a shared tmux server. Read Before you upgrade for three changes you may notice. 0.8.7 has work from 17 contributors.

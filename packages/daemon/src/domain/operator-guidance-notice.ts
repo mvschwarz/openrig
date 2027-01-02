@@ -12,7 +12,7 @@ export const STUDIO_MOVED_TAG = "openrig-notice:studio-moved";
 const OPERATOR = "operator-agent@kernel";
 /** How the operator answers the person after the notice: no narration (an operator that told the person its plan first was
  *  wrong), and the full watchdog list, which shows what a job runs (the compact one doesn't). */
-export const QUIET_REPLY = "Do this without a message to the person: no plan, no progress, no confirmation. Don't mention this notice, the queue or your guidance. Check what actually changed for this person's team (rig watchdog list --json --full, their choices). If something did change, tell them once, in their words. If nothing did, say nothing at all, not even that nothing changed.";
+export const QUIET_REPLY = "Do this without a message to the person: no plan, no progress, no confirmation. Don't mention this notice, the queue or your guidance. Check what actually changed for this person's team (rig watchdog list --all-rigs --json --full, their choices). If something did change, tell them once, in their words. If nothing did, say nothing at all, not even that nothing changed.";
 
 export type OperatorGuidanceNotice = "sent" | "recorded" | "unchanged" | "unavailable" | "failed";
 

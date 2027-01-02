@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { ViewDeps } from "../src/commands/view.js";
 import { createProgram } from "../src/index.js";
 
@@ -43,11 +43,44 @@ describe("rig view CLI (PL-004 Phase B)", () => {
   let errors: string[];
 
   beforeEach(() => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    vi.stubEnv("RIGGED_SESSION_NAME", "");
     logs = [];
     errors = [];
     vi.spyOn(console, "log").mockImplementation((...a) => logs.push(a.join(" ")));
     vi.spyOn(console, "error").mockImplementation((...a) => errors.push(a.join(" ")));
     process.exitCode = undefined;
+  });
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each(["activity", "recently-active", "pod-load", "held", "pickup"])("defaults %s to the seat's rig and labels object JSON", async (view) => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
+    const { deps, calls } = makeDeps({ routes: {
+      [`GET /api/views/${view}?rig=alpha&limit=100`]: { status: 200, data: { rows: [] } },
+    } });
+    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", view, "--json"]);
+    expect(calls[0]?.path).toBe(`/api/views/${view}?rig=alpha&limit=100`);
+    expect(JSON.parse(logs.at(-1)!)).toMatchObject({ rows: [], scope: { rig: "alpha", widenWith: "--all-rigs" } });
+  });
+
+  it.each(["founder", "escalations", "custom", "execution"])("keeps %s broad in a managed seat", async (view) => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
+    const { deps, calls } = makeDeps();
+    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", view]);
+    expect(calls[0]?.path).toBe(`/api/views/${view}?limit=100`);
+    expect(errors).toEqual([]);
+  });
+
+  it("widens with -A, but an explicit rig wins and array output labels scope on stderr", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "maker@alpha");
+    const { deps, calls } = makeDeps();
+    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", "held", "-A"]);
+    expect(calls[0]?.path).toBe("/api/views/held?limit=100");
+    await createProgram({ viewDeps: deps }).parseAsync(["node", "rig", "view", "show", "held", "--all-rigs", "--rig", "beta", "--json"]);
+    expect(calls[1]?.path).toBe("/api/views/held?rig=beta&limit=100");
+    expect(JSON.parse(logs.at(-1)!)).toEqual([]);
+    expect(errors.join("\n")).toMatch(/beta.*--all-rigs/);
   });
 
   it("view is registered with list/show/register subcommands", () => {
