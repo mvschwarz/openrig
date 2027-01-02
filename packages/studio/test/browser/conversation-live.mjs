@@ -357,24 +357,24 @@ window.harness.run = async () => {
   const req = () => document.querySelector("#send [data-as-request]"), sendBtn = () => document.querySelector("#send button[type=submit]");
   H.messages = [msg(1)]; H.canSend = false; h.leave(); _forgetConversations(); await h.open({ request });
   check("typing off: the box and Send are usable", !h.ta().disabled && !sendBtn().disabled, `${h.ta().disabled} ${sendBtn().disabled}`);
-  check("typing off: 'Send as a queue request' is ticked and locked, and the hint says why", req()?.checked && req()?.disabled && document.querySelector("#send .v2a-chint")?.textContent === "Answers show in Work", document.querySelector("#send .v2a-chint")?.textContent);
+  check("typing off: 'Send as a queue request' is ticked and locked, and the hint says why", req()?.checked && req()?.getAttribute("aria-disabled") === "true" && document.querySelector("#send .v2a-chint")?.textContent === "Answers show in Work", document.querySelector("#send .v2a-chint")?.textContent);
   const sentBeforeReq = H.sent.length; h.ta().value = "Please look at the label"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
   check("typing off: Send goes as a request, never into the conversation", H.requests.at(-1) === "Please look at the label" && H.sent.length === sentBeforeReq && h.ta().value === "", `${JSON.stringify(H.requests)} ${H.sent.length - sentBeforeReq}`);
-  check("typing off: still ticked and locked after a send", req()?.checked && req()?.disabled);
+  check("typing off: still ticked and locked after a send", req()?.checked && req()?.getAttribute("aria-disabled") === "true");
   // Send fails open. A caller that doesn't know yet (another machine's page passes no canSend): while the first read is out the box is never
   // request-only, and Send works, as a plain message; only a successful read saying the agent can't take one makes it request-only. A read
   // that fails never turns Send off or drops a submit.
   { let release = () => {}; H.canSend = true; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
     const readsB = H.reads, opening = h.open({ request, canSend: undefined }); await h.wait(60);
     const sentB = H.sent.length, reqB = H.requests.length; h.ta().value = "quick words"; h.ta().dispatchEvent(new Event("input")); sendBtn()?.click(); await h.wait(60);
-    check("while it's read: unticked, and Send sends the words as a message, never a request", H.reads > readsB && !!req() && !req().checked && !req().disabled && H.sent.at(-1) === "quick words" && H.sent.length === sentB + 1 && H.requests.length === reqB && h.ta().value === "", `reads ${H.reads - readsB} ${req()?.checked} ${H.sent.length - sentB} ${H.requests.length - reqB} ${h.ta().value}`);
+    check("while it's read: unticked, and Send sends the words as a message, never a request", H.reads > readsB && !!req() && !req().checked && req().getAttribute("aria-disabled") !== "true" && H.sent.at(-1) === "quick words" && H.sent.length === sentB + 1 && H.requests.length === reqB && h.ta().value === "", `reads ${H.reads - readsB} ${req()?.checked} ${H.sent.length - sentB} ${H.requests.length - reqB} ${h.ta().value}`);
     H.holdAll = null; release(); await opening; await h.wait(60);
     check("once read (it takes messages): still unticked, and Send is free", !req().checked && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
   { let release = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
     const opening = h.open({ request, canSend: undefined }); await h.wait(60);
     check("a caller that doesn't know: unticked and Send on while it reads", !!req() && !req().checked && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`);
     H.holdAll = null; release(); await opening; await h.wait(60);
-    check("only a read saying it can't take a message makes the box request-only", req()?.checked && req()?.disabled && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
+    check("only a read saying it can't take a message makes the box request-only", req()?.checked && req()?.getAttribute("aria-disabled") === "true" && sendBtn()?.disabled === false, `${req()?.checked} ${sendBtn()?.disabled}`); }
   // A send before the first read (CodeRabbit J228S on #5767): its bubble shows Sending… under the loading line with the box cleared, and the
   // first read still applies when it lands (here: the agent takes only requests), with no poll needed.
   { let release = () => {}, answer = () => {}; H.canSend = false; h.leave(); _forgetConversations(); await h.wait(30); H.holdAll = new Promise((r) => { release = r; });
@@ -383,7 +383,7 @@ window.harness.run = async () => {
     const bubble = [...h.cv().querySelectorAll("[data-pending]")].find((n) => n.textContent.includes("early words 5767"));
     check("sent before the first read: its bubble shows Sending…, and the box is cleared", !!bubble && bubble.textContent.includes("Sending…") && h.ta().value === "", `${bubble?.textContent} | ${h.ta().value}`);
     const readsB = H.reads; H.holdAll = null; release(); await h.wait(80);
-    check("the first read still applies: request-only, with no further read", req()?.checked && req()?.disabled && H.reads === readsB, `${req()?.checked} ${req()?.disabled} reads +${H.reads - readsB}`);
+    check("the first read still applies: request-only, with no further read", req()?.checked && req()?.getAttribute("aria-disabled") === "true" && H.reads === readsB, `${req()?.checked} ${req()?.getAttribute("aria-disabled")} reads +${H.reads - readsB}`);
     answer(); await opening; await h.wait(60); H.messages = H.messages.filter((m) => m.text !== "early words 5767"); }
   // A message refused before the read said request-only: its button sends exactly those words as one request, never natively again, and
   // never over what was typed since.
@@ -421,7 +421,7 @@ window.harness.run = async () => {
     check("a read that fails: the words go as a message, never dropped", H.sent.at(-1) === "still goes" && H.sent.length === sentB + 1 && H.requests.length === reqB, `${H.sent.length - sentB} ${H.requests.length - reqB}`);
     H.fail = false; }
   H.canSend = true; h.leave(); _forgetConversations(); await h.open({ request });
-  check("typing on: 'Send as a queue request' is there, unticked and free", !!req() && !req().checked && !req().disabled);
+  check("typing on: 'Send as a queue request' is there, unticked and free", !!req() && !req().checked && req().getAttribute("aria-disabled") !== "true");
   const reqBefore = H.requests.length; h.ta().value = "plain hello"; h.ta().dispatchEvent(new Event("input")); sendBtn().click(); await h.wait(50);
   check("typing on: a plain Send goes to the conversation", H.sent.at(-1) === "plain hello" && H.requests.length === reqBefore, `${H.sent.at(-1)} ${H.requests.length - reqBefore}`);
   // An unknown outcome: the words stay and Send stays off until they're edited (no double send).

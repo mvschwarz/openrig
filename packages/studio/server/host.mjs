@@ -1478,6 +1478,9 @@ const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.re
 export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, removeHuman: removeHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null, previews: previewsOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
+  // The machines place's kept names and each machine's last good agents, from <dataDir> at the start, so after a restart a slow machine's
+  // agents show as last seen before anything reads the place itself (a conversation opened first reads the same module).
+  try { machinesPlace.useDataDir?.(cfg.dataDir); } catch { /* kept for this run only */ }
   // This Studio has no sign-in: "desk" is its only mode. A config that names another one never gets here (loadConfig refuses it);
   // a host built without loadConfig refuses the same way.
   if (cfg.frontDoor !== undefined && cfg.frontDoor !== null && cfg.frontDoor !== "desk") throw new Error(`${NO_SIGNIN} (frontDoor is ${JSON.stringify(cfg.frontDoor)})`);
@@ -1554,10 +1557,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const bearer = p.startsWith("/api/terminal/") ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     try {
       const r = await fetchImpl(cfg.daemon + p, { headers: { accept: "application/json", ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, signal: AbortSignal.timeout(timeoutMs) });
-      const out = { status: r.status, body: await r.json().catch(() => null) };
+      // A body that stalls until the wait runs out is a timeout too (the status came, the body didn't), never a status with no body; a body
+      // that isn't JSON stays a null body.
+      let body = null;
+      try { body = await r.json(); } catch (e) { if (/** @type {any} */ (e)?.name === "TimeoutError") return { status: 503, body: null, timedOut: true }; }
+      const out = { status: r.status, body };
       if (p === "/api/network/bindings" && out.status === 200) lastBindings = { at: now(), r: out };
       return out;
-    } catch { return { status: 503, body: null }; }
+      // No answer: its own wait ran out (timedOut: a slow machine, never an unreachable one) or the fetch failed (refused, DNS).
+    } catch (e) { return { status: 503, body: null, ...(/** @type {any} */ (e)?.name === "TimeoutError" ? { timedOut: true } : {}) }; }
   };
   // Live's reads beside the stream (live.mjs): what's usual (cached), bounded pages of the log, and where the viewer left off.
   // The seen point's writer makes its own folder (as the apps archive's does): nothing else is sure to have, with a bearer or the network
@@ -3078,8 +3086,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
-        const lostRigs = reads[at]?.body?.unreadRigs;
-        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) { if (excusable(m.id)) excused.push(m.id); else remoteUnread = true; }
+        // A read cut short of agents or rigs (recovery.mjs machineRead's cut, a rig that couldn't be read among them) didn't see every agent:
+        // unread, never a sure 0. A services-only cut is a whole agent count.
+        if (!got.machine || got.machine.stale || got.cut) { if (excusable(m.id)) excused.push(m.id); else remoteUnread = true; }
       });
       const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });

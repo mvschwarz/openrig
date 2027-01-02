@@ -61,6 +61,8 @@ export interface NativeModelObservation {
   source: "claude-assistant-response" | "codex-turn-context" | "codex-world-state" | "pi-assistant-response";
   /** Native record time, not file mtime or the time this reader ran. */
   observedAt: string | null;
+  /** The Claude Code version that wrote the record, when the record names a plain release version. */
+  clientVersion?: string;
 }
 
 function recordTime(value: unknown): string | null {
@@ -77,9 +79,10 @@ export function readClaudeModelObservation(transcriptPath: string): NativeModelO
     const line = lines[i]!;
     if (!line.includes('"assistant"') || !line.includes('"model"')) continue;
     try {
-      const obj = JSON.parse(line) as { type?: unknown; timestamp?: unknown; message?: { role?: unknown; model?: unknown } };
+      const obj = JSON.parse(line) as { type?: unknown; timestamp?: unknown; version?: unknown; message?: { role?: unknown; model?: unknown } };
       if (obj.message?.role === "assistant" && typeof obj.message.model === "string" && obj.message.model.length > 0 && obj.message.model !== "<synthetic>") {
-        return { model: obj.message.model, source: "claude-assistant-response", observedAt: recordTime(obj.timestamp) };
+        const clientVersion = typeof obj.version === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(obj.version) ? obj.version : null;
+        return { model: obj.message.model, source: "claude-assistant-response", observedAt: recordTime(obj.timestamp), ...(clientVersion ? { clientVersion } : {}) };
       }
     } catch {
       /* corrupt line — keep scanning */

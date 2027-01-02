@@ -1149,9 +1149,18 @@ export const CWORDS = Object.freeze({
   requestSending: "Sending…",
   requestSent: (/** @type {string} */ name) => `Added to ${name}'s queue.`,
   requestFailed: "Not sent. Try again.",
-  // An agent this Studio doesn't type into: the box still takes words, and they can only go as a request.
+  // An agent this Studio doesn't type into: the box still takes words, and they can only go as a request. Why, where it's known, is the
+  // locked checkbox's tooltip: typing into it is off here (protected), or its machine can't be checked right now.
   requestOnly: (/** @type {string} */ _name) => "Answers show in Work",
+  // The locked box's tooltip: why it's a queue request, for an agent on another machine.
+  requestOnlyOff: (/** @type {string} */ agent, /** @type {string} */ machine) => `${machine} doesn't let Studio type to its agents, so this goes as a queue request. ${agent} picks it up the next time it checks its work.`,
+  requestOnlyUnchecked: (/** @type {string} */ agent, /** @type {string} */ machine) => `Studio can't check ${machine} right now, so this goes as a queue request. ${agent} picks it up the next time it checks its work.`,
 });
+/** The locked "Send as a queue request" box's tooltip (a tooltip on the checkbox only, no new text on the page): why it's
+ *  request-only where the read says (typing "off": this Studio doesn't type into it; "unknown": its machine can't be checked right now),
+ *  else where the answers show. @param {string | null | undefined} typing @param {string} name */
+export const requestOnlyHint = (typing, name, machine = "its machine") => (typing === "off" ? CWORDS.requestOnlyOff(name, machine) : typing === "unknown" ? CWORDS.requestOnlyUnchecked(name, machine) : "");
+let tipSeq = 0;   // each composer's tooltip its own id
 export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // The thread keeps itself current (its own poll). A shell redraw would rebuild it at the end, under a person reading back (#5340).
   ctx.live?.();
@@ -1187,7 +1196,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     plainMs: /** @type {number | undefined} */ (undefined), reading: /** @type {string | undefined} */ (undefined), ...(opts.api ?? {}) };
   render(html`${v2 && !about ? html`<div class="v2a-earlier" id="earlier"></div><div class="v2a-search" id="csearch"></div>` : nothing}<div class=${`conv-b${v2 ? " v2a-thread" : ""}`} id="cv"></div><div class=${`composer${v2 ? " v2a-composer" : ""}`} style=${v2 ? nothing : "padding:12px 24px 16px"} id="cmp">${aboutBar(about, a, ctx)}<form class=${v2 ? "box v2a-cbox" : "box"} id="send">${api.picture ? html`<div data-pics-slot></div>` : nothing}<textarea data-kept-draft name="text" maxlength=${api.maxText ?? 4000} rows="1" placeholder=${`Message ${a.name}${about ? " about " + what : ""}…`} aria-label=${`Message ${a.name}`} disabled></textarea>${
     // The chat box: one rounded box, its bar inside: the request option where there is one, how to send, then Send.
-    v2 ? html`<div class="v2a-cbar">${api.picture ? html`<button type="button" class="or-btn ghost small v2a-picbtn" title=${PIC_WORDS.pickTitle} data-pic-pick>${PIC_WORDS.picture}</button><input type="file" accept="image/*" multiple hidden data-pic-input>` : nothing}${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}</label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
+    v2 ? html`<div class="v2a-cbar">${api.picture ? html`<button type="button" class="or-btn ghost small v2a-picbtn" title=${PIC_WORDS.pickTitle} data-pic-pick>${PIC_WORDS.picture}</button><input type="file" accept="image/*" multiple hidden data-pic-input>` : nothing}${opts.request ? html`<label class="v2a-asreq" title=${opts.request.hint ?? ""}><input type="checkbox" data-as-request> ${CWORDS.asRequest}<span class="v2a-asreq-tip" role="tooltip" id=${`v2a-asreq-tip-${++tipSeq}`}></span></label>` : nothing}<span class="v2a-chint" title="Shift+Enter for a new line">${CWORDS.enterHint}</span><button class="or-btn primary small" type="submit" disabled>Send</button></div>`
     : html`<button class="btn pri" type="submit" disabled>Send</button>`}</form>${about ? html`<span class="sub">Your message carries ${about.folder ? "the proposal's folder" : what}, so ${a.name} can look it up and answer here.</span>` : nothing}<span class="sub" id="read-status" role="status"></span><span class="sub" id="sent" role="status"></span></div>`, root);
   if (v2 && globalThis.document) { const off = installCopy(root); signal.addEventListener("abort", off, { once: true }); }   // the ask cards' ref chips
   const cv = root.querySelector("#cv"), cmp = root.querySelector("#cmp");
@@ -1235,6 +1244,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // never takes it away. So the box is never request-only before that answer: a quick typer's words went as a queue request while the
   // page read, ticked, then unticked.
   let canSend = opts.canSend !== false, previous = null, drawId = 0, shown = /** @type {any[]} */ ([]);
+  let typing = /** @type {string | null} */ (null), typingMachine = "";   // why it can't be typed into, when its read says (a paired agent: "off"), and its machine
   // The first conversation read has answered (or failed): only then is canSend this agent's own, so an arriving ask waits for it rather than
   // taking the request route on the page's starting canSend (CodeRabbit 5031633570).
   let readSettled = false;
@@ -1259,7 +1269,15 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // An agent this Studio can't type into, where the box can send a request (another machine's): the box stays usable and "Send as a
     // request" is ticked and locked, so the words can only go that way (Work's Ask was the way in, and it's gone).
     const req = /** @type {HTMLInputElement | null} */ (form.querySelector("[data-as-request]")), onlyRequest = !canSend && !!req;
-    if (req && req.disabled !== onlyRequest) { req.disabled = onlyRequest; req.checked = onlyRequest; }
+    // Locked: ticked and unchangeable, yet focusable (aria-disabled, not disabled), so its tooltip shows on hover and keyboard focus and is
+    // its accessible description. Why it's locked is the tooltip only, nothing new on the page; none when it isn't locked.
+    if (req && (req.getAttribute("aria-disabled") === "true") !== onlyRequest) {
+      if (onlyRequest) req.setAttribute("aria-disabled", "true"); else req.removeAttribute("aria-disabled");
+      req.checked = onlyRequest;
+    }
+    const tip = /** @type {HTMLElement | null} */ (form.querySelector(".v2a-asreq-tip")), why = onlyRequest ? requestOnlyHint(typing, a.name, typingMachine || undefined) : "";
+    if (tip && tip.textContent !== why) tip.textContent = why;
+    if (req && tip) { if (why) req.setAttribute("aria-describedby", tip.id); else req.removeAttribute("aria-describedby"); }
     const hint = form.querySelector(".v2a-chint"); if (hint) hint.textContent = onlyRequest ? CWORDS.requestOnly(a.name) : CWORDS.enterHint;
     form.text.disabled = !canSend && !onlyRequest;
     form.querySelector("button[type=submit]").disabled = (!canSend && !onlyRequest) || state.pending || requestHeld() || savingPics;
@@ -1849,6 +1867,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (!local) slowSince = r?.ok === false && r.error === "conversation_too_slow" ? (slowSince ?? Date.now()) : null;
     // Only a read that says yes or no decides; one that can't tell (another machine's typing check unanswered) leaves Send as it is.
     if (r.ok !== false && typeof r.canSend === "boolean") canSend = r.canSend;
+    // Why it can't be typed into, where the read says (the locked box's tooltip): only "off" locks it now, since an unknown leaves Send on.
+    if (!local && r.ok !== false) { typing = r.typing === "off" ? "off" : null; typingMachine = typeof r.machine === "string" ? r.machine : ""; }
     if (!local) readSettled = true;
     if (!local) {
     // box-chat's can't-confirm answer (terminal:true) is already a whole sentence, so no prefix, and it points at the agent's
@@ -2059,6 +2079,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // Ticked "Send as a queue request" (another machine's agent): the words go as a tracked request (its answer shows in Work), not
   // into the conversation. A send that isn't confirmed says so and keeps the words.
   const asRequest = /** @type {HTMLInputElement | null} */ (form.querySelector("[data-as-request]"));
+  // A locked box (aria-disabled) can be focused, never unticked.
+  asRequest?.addEventListener("click", (e) => { if (asRequest.getAttribute("aria-disabled") === "true") e.preventDefault(); });
   const sendRequest = async (/** @type {string} */ text) => {
     if (!text || !opts.request) return;
     // Conversation reads repaint the status too: keep a request's answer in the same state as ordinary sends.
@@ -2083,7 +2105,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // Its outcome goes back to the caller even when the view has closed: an accepted request still clears the failed bubble it came from,
     // so a return can't offer the same words again.
     if (signal.aborted) return r;
-    if (r?.ok && asRequest && !asRequest.disabled) asRequest.checked = false;
+    if (r?.ok && asRequest && asRequest.getAttribute("aria-disabled") !== "true") asRequest.checked = false;
     if (mine) out.textContent = words;
     controls();
     return r;
