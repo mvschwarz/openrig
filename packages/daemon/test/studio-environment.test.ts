@@ -192,9 +192,22 @@ describe("reading the environment file", () => {
     expect(base).not.toHaveProperty("signOut"); expect(base).not.toHaveProperty("invite");
     for (const key of ["signOut", "invite"]) {
       for (const bad of ["", "//elsewhere.example.test/out", "http://studio.example.test/out", "javascript:alert(1)", "relative/out", "/a b",
-        "/a\\b", "https://user:pass@studio.example.test/out", "/x\u0000", 42, null, { url: "/out" }, `/${"x".repeat(2048)}`,
-        "https:people.example.test/out", "https:/people.example.test/out"])
+        "/a\\b", "https://user:pass@studio.example.test/out", "/x\u0000", 42, null, { url: "/out" }, `/${"x".repeat(2048)}`])
         await refused(write({ door: doorFile, [key]: bad }), `a ${key} that isn't a path`);
+    }
+  });
+
+  it("an https link written without its // ('https:host/...'): dropped with a warning naming the field, and Studio still starts", async () => {
+    const { doorFile, write } = setup();
+    // It parses as https, yet a browser reads it as a path on the Studio's own address: the page and the host drop it. A file that
+    // has one started Studio before (with a link that went nowhere), so it isn't a reason to keep Studio off now.
+    for (const key of ["signOut", "invite"]) {
+      for (const bad of ["https:people.example.test/out", "https:/people.example.test/out"]) {
+        const lines: string[] = [];
+        const env = await readStudioEnvironment(write({ door: doorFile, [key]: bad }), { log: (line: string) => lines.push(line) });
+        expect(env).not.toHaveProperty(key);
+        expect(lines.some((l) => l.includes(`warning: the ${key}`) && l.includes("https://") && l.includes("dropped"))).toBe(true);
+      }
     }
   });
 
