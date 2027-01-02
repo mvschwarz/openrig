@@ -229,6 +229,16 @@ export class SeatIdentityStore {
     }
   }
 
+  /** Drop the node's verdict when it names this pane: a native psmux switch gives the successor the address its
+   *  predecessor's verdict names, so what that verdict saw there was the predecessor's process. */
+  forgetPane(nodeId: string, pane: string): void {
+    try {
+      this.db.prepare("DELETE FROM seat_identity_verdicts WHERE node_id = ? AND registered_pane = ?").run(nodeId, pane);
+    } catch {
+      // Table absent — nothing to forget.
+    }
+  }
+
   /** Drop verdicts for nodes no longer in the live set (memory/table hygiene). */
   pruneExcept(liveNodeIds: string[]): void {
     try {

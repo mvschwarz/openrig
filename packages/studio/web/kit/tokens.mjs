@@ -135,10 +135,14 @@ export const TOKENS_CSS = `/* OpenRig UI kit: THE token file (kit/tokens.css). A
      series; the green tag ring. Faint (--or-faint, --or-idle) is for dots and rules only, never text: no text is dimmer than
      --or-placeholder. */
   --or-chip-on: #2c2b26; --or-mark: #ffb84d; --or-idle: #5d5b55; --or-ready: #8fb2d6; --or-selected: #262622; --or-selected-ring: #3d3d36; --or-popover: #1d1d1a;
+  /* A text field's border: at least 3:1 (WCAG 1.4.11) on base, panel and raised. Buttons and .or-select keep the
+     control ring; a plain select in .or-form is a form field, so it takes this one. */
+  --or-field-ring: #6d6b62; --or-field-edge: inset 0 0 0 1px var(--or-field-ring);
   --or-control-ring-open: #4a4a42; --or-guide: #23231f; --or-tile-ring-on: #6d6b62; --or-meter-track: #2c2c28; --or-chart-2: #8fb8de;
   --or-ok-ring: #3d5a2e;
-  /* Type: sans-serif only (no serif anywhere in the app); labels, table heads, tags and the terminal in mono capitals. */
-  --or-sans: "Helvetica Neue", Helvetica, Arial, sans-serif; --or-mono: "SF Mono", Menlo, monospace; --or-serif: var(--or-sans);
+  /* Type: sans-serif only (no serif anywhere in the app); labels, table heads, tags and the terminal in mono capitals.
+     -apple-system: without it an iPhone draws ↗ and ▶ as emoji tiles (1.35.2). */
+  --or-sans: "Helvetica Neue", Helvetica, Arial, -apple-system, sans-serif; --or-mono: "SF Mono", Menlo, monospace; --or-serif: var(--or-sans);
   --or-display-size: 24px; --or-display-lh: 32px; --or-display-weight: 500; --or-display-track: 0;
   --or-title-size: 24px;   --or-title-lh: 32px;   --or-title-weight: 500;   --or-title-track: 0;      /* page title */
   --or-agent-title-size: 22px; --or-agent-title-lh: 28px;                                               /* an agent's name on its page */
@@ -170,6 +174,13 @@ export const TOKENS_CSS = `/* OpenRig UI kit: THE token file (kit/tokens.css). A
   --bg: var(--or-base); --panel: var(--or-panel); --ink: var(--or-text); --muted: var(--or-muted); --line: var(--or-line);
   --accent: var(--or-signal); --accent-ink: var(--or-on-signal); --link: var(--or-connect);
   --warn: var(--or-signal); --warn-bg: var(--or-signal-tint); --bad: var(--or-danger);
+  /* More contrast, when the system asks for it: quiet lines reach the field ring's 3:1, field borders and quiet text go up a step.
+     Nested so it stays inside the app scope. */
+  @media (prefers-contrast: more) {
+    --or-line: #6d6b62; --or-card-ring: #6d6b62; --or-row-line: #6d6b62; --or-control-ring: #6d6b62;
+    --or-field-ring: #9d9a91; --or-control-ring-open: #9d9a91; --or-selected-ring: #9d9a91; --or-tile-ring-on: #9d9a91;
+    --or-muted: #c9c6bd; --or-dim: #b1b3aa; --or-placeholder: #b1b3aa;
+  }
 }
 /* Icons (kit/icons.mjs, <or-icon>): Lucide's line set drawn in the text colour (currentColor, so ink unless the words around it are muted
    or orange) at this stroke. The rule sits every icon on the text's baseline and keeps it from shrinking in a flex row. */

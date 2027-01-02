@@ -93,7 +93,7 @@ function projectionCopyDirectory(entry: ProjectionEntry, runtime: string, bindin
   }
   if (entry.category === "runtime_resource") {
     const merged = runtime === "claude-code"
-      ? ["claude_settings_fragment", "claude_mcp_fragment", "claude_activity_hooks"] : ["codex_config_fragment"];
+      ? ["claude_settings_fragment", "claude_mcp_fragment", "claude_activity_hooks"] : ["codex_config_fragment", "codex_tool_hooks"];
     if (merged.includes(entry.resourceType ?? "")) return null;
     return resourceDirectoryPath(path.join(binding.cwd, runtime === "claude-code" ? ".claude" : ".agents", "extensions"), entry.effectiveId);
   }

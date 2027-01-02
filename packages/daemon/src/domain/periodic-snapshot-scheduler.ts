@@ -44,7 +44,7 @@ export class PeriodicSnapshotScheduler {
     }
     this.timer = setInterval(() => {
       if (this.running) return;
-      void this.tick();
+      this.runScheduledTick();
     }, intervalMs);
     this.timer.unref();
   }
@@ -57,13 +57,21 @@ export class PeriodicSnapshotScheduler {
         this.scheduleLongInterval(intervalMs, remainingMs - delayMs);
         return;
       }
-      if (!this.running) void this.tick();
+      if (!this.running) this.runScheduledTick();
       // A synchronous tick may stop or restart scheduling through a subscriber.
       // Never let that retired callback replace the current timer.
       if (this.timer === timer) this.scheduleLongInterval(intervalMs, intervalMs);
     }, delayMs);
     this.timer = timer;
     timer.unref();
+  }
+
+  /** Both timers start a tick this way: a failed tick is reported here and the next scheduled one runs as usual. A
+   *  direct tick() call still rejects to its caller. */
+  private runScheduledTick(): void {
+    void this.tick().catch((error) => {
+      console.error("[periodic-snapshot] tick failed", error);
+    });
   }
 
   stop(): void {

@@ -13,9 +13,9 @@ describe("aliasModelPinAdvisory — names the canonical id for an alias pin", ()
   });
 
   it.each([
-    ["opus", "claude-opus-5-5"],
-    ["best", "claude-opus-5-5"],
-    ["sonnet", "claude-sonnet-5-5"],
+    ["opus", "claude-opus-5-6"],
+    ["best", "claude-opus-5-6"],
+    ["sonnet", "claude-sonnet-5-6"],
     ["haiku", "claude-haiku-5-5"],
   ])("names the canonical id for the %s alias (#4000)", (alias, canonical) => {
     expect(aliasModelPinAdvisory(alias, "x")).toContain(`"${canonical}"`);

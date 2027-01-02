@@ -47,13 +47,29 @@ const REQUEST_TIMEOUT_MS = 5000;
 
 const first = (...values) => values.find((v) => typeof v === "string" && v.length > 0) || "";
 
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
+
 function endpoint(env = process.env) {
   let baseUrl = first(env.OPENRIG_URL, env.RIGGED_URL);
   let token = first(env.OPENRIG_ACTIVITY_HOOK_TOKEN, env.RIGGED_ACTIVITY_HOOK_TOKEN);
   if (!baseUrl && first(env.OPENRIG_PORT)) baseUrl = `http://${first(env.OPENRIG_HOST) || "127.0.0.1"}:${env.OPENRIG_PORT}`;
   if (!baseUrl || !token) {
     try {
-      const home = first(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
+      const home = openrigHomeOf(env);
       const parsed = JSON.parse(fs.readFileSync(path.join(home, "activity-endpoint.json"), "utf8"));
       if (!baseUrl && typeof parsed.baseUrl === "string") baseUrl = parsed.baseUrl;
       if (!token && typeof parsed.token === "string") token = parsed.token;
@@ -425,7 +441,7 @@ function findRig({ env = process.env, projectDir = first(env.CLAUDE_PROJECT_DIR)
  *  home's daemon. Null when there's no record, or the files it names are gone. */
 function recordedRig({ env = process.env } = {}) {
   try {
-    const home = first(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(first(env.HOME, env.USERPROFILE) || os.homedir(), ".openrig");
+    const home = openrigHomeOf(env);
     const command = JSON.parse(fs.readFileSync(path.join(home, "activity-endpoint.json"), "utf8")).rigCommand;
     if (!Array.isArray(command) || command.length < 2 || !command.every((part) => typeof part === "string" && path.isAbsolute(part))) return null;
     return runnable(command[0]) && fs.statSync(command[1]).isFile() ? command : null;

@@ -42,7 +42,7 @@ export const MTWORDS = Object.freeze({
 });
 
 /** The words for a relay close, whether Reconnect is offered, whether to try once quietly first (quiet: the broker race, which a fresh
- *  connect fixes), and whether Core said the agent's session is gone (stopped: the page then reads it as Offline); null for any other close
+ *  connect fixes), and whether Core said the agent's session is gone (stopped: the page then reads it as Stopped); null for any other close
  *  (Studio's own handling stays). */
 export function relayClose(/** @type {number} */ code, /** @type {{ machine: string, agent: string, reason?: string }} */ { machine, agent, reason = "" }) {
   const c = RELAY_CLOSE;

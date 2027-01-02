@@ -2,13 +2,15 @@
 // The shell draws the top bar, the tool strip, each place's sidebar frame («, », ⌘B, click the current place again, the phone's
 // full-screen sidebar), the right-hand viewer, and routes paths to places. A place draws only inside its two slots.
 import { createScrolls, createBackRestore } from "./scrolls.mjs";
+import { placeStore } from "./place-store.mjs";
 import { backOf, backWords } from "./back.mjs";
 import { PLACES } from "./registry.mjs";
 import { esc } from "./html.mjs";
 import { api } from "./api.mjs";
 import { peopleOutcome } from "./people.mjs";
 import { swrCache, busyTyping } from "./cache.mjs";
-import { updateWatch, onReach, UPDATE_WORDS, reloadKeepingTyped, resumeCarry } from "./update.mjs";
+import { updateWatch, onReach, UPDATE_WORDS, TURN_ON_WORDS, TURNING_FRESH_MS, turningOf, bandOf, watchAdded, reloadKeepingTyped, resumeCarry } from "./update.mjs";
+import { liveClient } from "../live.mjs";
 import "../kit/or-icon.mjs";   // <or-icon>: the rail's icons, by name from the UI kit's registry
 import "./openrig-shell.mjs";
 import { wipBand, installWip } from "./wip.mjs";   // the work-in-progress line until launch (one switch there)  // <openrig-shell>: the one Studio shell's frame (header, switcher, tool strip, sidebar, drawer, phone bar)
@@ -16,13 +18,18 @@ import "../kit/drawer.mjs";     // <or-drawer>: the one drawer (beside for readi
 import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
 import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { titleSync } from "./title.mjs";   // the Needs-you count in the tab title and the opt-in app-icon badge
+import { needsWatch } from "./needs-watch.mjs";
+import { needsAlerts } from "./needs-alerts.mjs";
+import { needsPollMs } from "../places/needs/index.mjs";
 
 const app = document.getElementById("studio");
 // info comes from the host (server-side identity); me is null until and unless the host says who is signed in.
-const S = { col: false, sideless: false, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity };
+const S = { col: false, sideless: false, held: null, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity, iconBadgeWhy: "", needsAlertsWhy: "" };
 // Taps feel instant: every place reads through one shared stale-while-revalidate cache (./cache.mjs), so a
 // place it has seen draws at once from its last good answer, and a changed answer redraws the view, unless the person is typing there.
 let redrawSoon = null;
+let viewerAt = 0;   // the title read's view of who is viewing: bumped on every viewer change, so a read the previous viewer started commits nothing
 const cache = swrCache(api, { onChange: (path) => {
   if (!S.read?.seen.has(path) || redrawSoon) return;
   // Never under the person's hands: not while they type or hold a draft, nor once they've touched the view since it drew.
@@ -36,6 +43,7 @@ import { makeRouter } from "./router.mjs";
 import { waiting } from "../kit/waiting.mjs";   // the kit's one waiting mark: any page or sidebar slow to draw shows it
 import { machineName } from "./machine-name.mjs";
 import { column } from "./column.mjs";
+import { reportOwnerZone } from "./owner-zone.mjs";
 const R = makeRouter(PLACES, location.origin);
 const placeOf = R.placeOf;
 export const parse = () => R.parse(location.href);
@@ -73,21 +81,22 @@ export function go(to, { replace = false } = {}) {
   // An in-place swap of the address (Needs you's ref becoming its card's own) keeps "← Back to <piece>" (web/shell/back.mjs).
   const kept = replace ? backOf(location.search) : null;
   if (kept && !next.searchParams.has("back") && !/^\/home(?:\/|$)/.test(next.pathname)) next.searchParams.set("back", kept);
+  // The hash stays: an app's deep link (/apps/herdr#rig=pm&seat=…) is read from it by the Apps place.
   const was = location.pathname + location.search;
-  history[replace ? "replaceState" : "pushState"](null, "", next.pathname + next.search);
+  history[replace ? "replaceState" : "pushState"](null, "", next.pathname + next.search + next.hash);
   const n = parse();
   // Only the reading changed (a card opened in the drawer, or the drawer closed): the page stays as it is; only the drawer is drawn.
   // The same address again is a page asking to be drawn again (a terminal's Type or Watch, a Reconnect, a retry), so it is.
   if (S.page && S.page === pageOf(location.href) && location.pathname + location.search !== was) { drawDrawer(shell(), n.peek); return; }
-  // Switching to another place opens its sidebar (design, "Default").
-  if (n.place.id !== cur.place.id) S.col = false;
+  // Switching to another place opens its sidebar (design, "Default"); a fold held for a side-by-side view stays with the place it was on.
+  if (n.place.id !== cur.place.id) { S.col = false; S.held = null; }
   render();
   if (!n.peek) app.querySelector(".vmain")?.focus({ preventScroll: true });
 }
 
 // ---------- the ctx every place gets ----------
 function ctxFor(place, read = S.read ?? cache.reader()) {
-  const ns = `studio:${place.id}:`;
+  const at = viewerAt;   // the ctx belongs to the viewer it was built for
   return {
     api: read, go, href,
     /** This view keeps itself current; background changes never redraw it (it's redrawn by navigation only). */
@@ -97,19 +106,29 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     get me() { return S.info.me; },
     // Who signed in, as the account menu shows them ({ email, name? }; null on a Studio with no sign-in): People's "(you)" card.
     get viewer() { return S.info.viewer ?? null; },
+    // The sign-in door in front of this Studio (its info carries a Sign out): it serves the sign-in routes, so People invites in place and
+    // lists who can open it. Core on its own has none (local only). access: the viewer's role at the door ("owner", "collaborator", ...).
+    get behindDoor() { return !!S.info.signOut; },
+    // A door of the host's own (info.door: Core configured with a door's server hooks): it decides who is admitted, but serves none of
+    // the sign-in door's routes, so People neither lists nor invites through it; it only never says "anyone can open it".
+    get ownDoor() { return !!S.info.door; },
+    get access() { return typeof S.info.access === "string" ? S.info.access : ""; },
     // The chosen person's id (the You menu; null until one is chosen). Anything kept per person keys on this, never on the owner's name.
     get person() { return S.info.person?.id ?? null; },
     get lead() { return S.info.lead; },
-    // The team's saved time zone (studio-ui.json owner.timeZone): its daily schedule follows it. null when none was saved.
+    // The team's saved time zone (studio-ui.json owner.timeZone, else the one a browser recorded): its daily schedule follows it. null when none.
     get teamZone() { return typeof S.info.teamZone === "string" ? S.info.teamZone : null; },
     get workspace() { return workspaceName(); },
+    // The workspace as configured (a name or a folder path): the stable key for what this browser keeps per workspace (pins, drafts, open
+    // rows). Never shown; the shown name above can change its wording without moving what's kept.
+    get workspaceKey() { return String(S.info.workspace || ""); },
     // What this Studio has set up, from the host's info (network): a place skips a read the Studio can't answer, so nothing 404s.
     has: (k) => S.info?.[k] === true,
-    store: {
-      get: (k, d = null) => { try { const v = sessionStorage.getItem(ns + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-      set: (k, v) => { try { sessionStorage.setItem(ns + k, JSON.stringify(v)); } catch { /* private mode: view state only */ } },
-    },
-    badge: (n) => { S.badges[place.id] = n; drawStrip(); },
+    store: placeStore(place.id),
+    badge: (n) => { if (viewerAt !== at) return; S.badges[place.id] = n; drawStrip(); },   // a view mounted for a previous viewer writes nothing into the next one's strip
+    // The shared Needs-you watch: the place rides it instead of its own loop. null-free at call time by construction —
+    // it is created at module load, before any place mounts.
+    get needsWatch() { return needsW; },
     // openrig.ai's pages for this Studio (frame.mjs siteLinks): Account, Plan & billing, Invite people, a hosted machine; "" when unknown.
     get cloud() { return siteLinks(S.info, deskOf()); },
   };
@@ -124,7 +143,10 @@ const icon = (name) => `<span class="g"><or-icon name="${esc(name)}" size="20"><
 // A machine page: an added machine's own page, inside its primary Studio. The chooser leads back.
 const MACHINE = Object.freeze({ name: machineName, back: "Back to your Studio" });   // a name with the word "machine" in it stays as is
 // This machine's name: the setup copy in studio-ui.json.
-const workspaceName = () => S.info.workspace || "";
+/** The workspace as a person reads it: a name, never a server path. A workspace configured as a folder ("/home/hosted/work") reads by that
+ *  folder's name in words ("Work"). */
+const workspaceName = () => { const w = String(S.info.workspace || ""); if (!w.startsWith("/")) return w;
+  const last = w.replace(/\/+$/, "").split("/").filter(Boolean).at(-1) ?? ""; const words = last.replace(/[-_]+/g, " ").trim(); return words ? words[0].toUpperCase() + words.slice(1) : ""; };
 const hereName = () => (S.info.machinePage?.studio ? MACHINE.name(workspaceName() || "This") : workspaceName() || WORDS.thisMachine);
 // No "Ask your lead" in the header: its button and ⌘K are gone; a lead is asked from its own Conversation.
 // Your mode: At my desk, the one that's live; Away is coming soon.
@@ -201,7 +223,9 @@ function headerNodes() {
   const shown = mp ? { ...links, account: "" } : links;
   return placesNodes() + helpHtml(links.help)
     + accountHtml({ email: viewerEmail(), name: S.info.me?.name ?? "", links: shown,
-      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp });
+      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp,
+      iconBadge: { supported: title.supported, on: title.isOn(), why: S.iconBadgeWhy },
+      needsAlerts: { supported: alerts.supported, on: alerts.isOn(), why: S.needsAlertsWhy } });
 }
 /** Replace the shell's children that carry one of these slots; the rest (tools, sidebar, page, drawer) are left as they are. */
 function setSlots(slots, html) {
@@ -233,27 +257,124 @@ function drawHeader() {
     (dest ?? sh.shadowRoot?.querySelector('[part="switcher-button"]'))?.focus({ preventScroll: true });
   }
 }
+/** The account menu's icon switch after a choice: updated in place where it stands - a header redraw rebuilds
+ *  header-actions, which would close the very menu the person just used. */
+function refreshIconBadgeSwitch() {
+  const input = shell()?.querySelector("input[data-icon-badge]");
+  if (!input) { drawHeader(); return; }   // no switch drawn (unsupported, or the header has yet to draw): a redraw is safe there
+  input.checked = title.isOn();
+  const label = input.closest("label");
+  const note = label?.parentElement?.querySelector(':scope > .st-mnote[data-icon-badge-note]') ?? null;
+  if (S.iconBadgeWhy) {
+    const p = note ?? document.createElement("p");
+    p.className = "st-mnote"; p.dataset.iconBadgeNote = ""; p.textContent = S.iconBadgeWhy;
+    if (!note) label?.after(p);
+  } else note?.remove();
+}
+/** The desktop-alerts switch after a choice: the same in-place rule as the icon switch above. */
+function refreshNeedsAlertsSwitch() {
+  const input = shell()?.querySelector("input[data-needs-alerts]");
+  if (!input) { drawHeader(); return; }   // no switch drawn (unsupported, or the header has yet to draw): a redraw is safe there
+  input.checked = alerts.isOn();
+  const label = input.closest("label");
+  const note = label?.parentElement?.querySelector(':scope > .st-mnote[data-needs-alerts-note]') ?? null;
+  if (S.needsAlertsWhy) {
+    const p = note ?? document.createElement("p");
+    p.className = "st-mnote"; p.dataset.needsAlertsNote = ""; p.textContent = S.needsAlertsWhy;
+    if (!note) label?.after(p);
+  } else note?.remove();
+}
+let stripShell = null, stripMarkup = null;
 function drawStrip() {
   const cur = parse().place.id, sh = shell();
+  const html = toolsHtml(shownPlaces(), cur, S.badges, icon);
+  // The same strip isn't drawn again, but the title and the icon still take its value (the page's own title may have changed).
+  if (stripShell === sh && stripMarkup === html) { title.apply(S.badges.needs); return; }
+  // A count can change while a keyboard reader is on an icon: keep focus on the same place, as drawHeader does.
+  const active = document.activeElement;
+  const focused = active?.parentNode === sh && active.getAttribute("slot") === "tools" ? active.dataset.place : null;
   for (const el of [...sh.querySelectorAll(':scope > [slot="tools"]')]) el.remove();
-  sh.querySelector(":scope > [slot=sidebar]")?.insertAdjacentHTML("beforebegin", toolsHtml(shownPlaces(), cur, S.badges, icon));
+  sh.querySelector(":scope > [slot=sidebar]")?.insertAdjacentHTML("beforebegin", html);
+  stripShell = sh; stripMarkup = html;
+  if (focused) sh.querySelector(`:scope > [slot=tools][data-place="${focused}"]`)?.focus({ preventScroll: true });
+  title.apply(S.badges.needs);   // the title and the icon take the same value the strip just drew, whatever wrote it
 }
+// The title's Needs-you prefix (title.mjs): one more reader of the same badge read the strip uses, woken by the live stream's queue
+// events (the place's own floor, so a burst is one fetch) and by the person's return to the tab — a hidden tab still hears the
+// stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset.
+// The one Needs-badge read both readers share: the title's refresh and the 30 s loop await the same in-flight promise
+// instead of racing (a cached hit can never supersede the forced-fresh read, and a render's cancellation can never kill
+// the loop's read — the flight's signal is its own, a read's lifetime tied to no render). One flight at a time; a caller
+// arriving while one is out joins it. The flight still goes through the shared cache as a forced-fresh reader: fresh
+// bypasses hits but the answer lands via keep(), so the shell's gated loop reads the same fresh value; this publisher is the revalidator.
+let needsFlight = null;
+const needsBadge = () => {
+  if (needsFlight) return needsFlight;
+  const at = viewerAt;   // the flight belongs to the viewer it started under: a change mid-read discards the result
+  const p = shownPlaces().find((x) => x.id === "needs");
+  if (!p?.badge) return Promise.resolve(null);
+  needsFlight = Promise.resolve(p.badge(ctxFor(p, cache.reader({ fresh: true })), new AbortController().signal)).then((n) => {
+    if (viewerAt !== at) return undefined;   // a read the previous viewer started commits nothing
+    if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); }   // drawStrip's title.apply keeps the one publisher
+    title.markRead();
+    return n;
+  }).finally(() => { needsFlight = null; });
+  return needsFlight;
+};
+const title = titleSync({ read: needsBadge, live: liveClient(globalThis) });
+// The shared Needs-you watch: the items read and its two triggers (the live stream's queue events under the place's
+// own floor, and the poll floor — the only way other machines' items appear) lifted out of the place. One read per trigger feeds
+// the place when mounted and the alerts when armed, and refreshes the badge through titleSync's own read (through
+// needsBadge, so the badge stays one fetch). A live event can reach both this watch and titleSync with its own floor.
+// While alerts are off the place's behaviour is exactly today's (the watch pauses
+// while hidden); while they are on it reads wherever the person is, hidden included.
+const needsRead = () => {
+  const p = shownPlaces().find((x) => x.id === "needs");
+  if (!p) return Promise.resolve(null);   // not a place this viewer may see (a machine page): no Needs items read
+  const c = ctxFor(p, cache.reader());
+  return c.api("/api/places/needs/items", { fresh: true });
+};
+const needsW = needsWatch({
+  live: liveClient(globalThis),
+  read: needsRead,
+  onBadge: () => { void title.refresh(); },
+  pollMs: needsPollMs,
+});
+// The alert delivery: the person's opt-in switch, one Notification per new viewer-owned item, and the seen set that
+// makes it one per item across tabs. Quiet exactly while the person is on the Needs place, the tab visible and the window
+// focused; a click focuses Studio and opens the card.
+const alerts = needsAlerts({
+  watch: needsW,
+  read: needsRead,
+  go: (h) => go(h),
+  openHref: (k) => href({ needs: { open: k } }),   // the same href the place's own open-card links take (ctx.href({ needs: { open } }))
+  viewer: () => S.info.person?.id ?? null,
+  isOnNeeds: () => parse().place?.id === "needs",
+  writes: () => cache.gen(),   // the same write generation the shared cache uses: a watch response predating the person's own write is discarded here too
+});
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
 // It reads a file (Files) or any kind a place declares in peekKinds (knowledge, decisions, results). Its head is
 // 'KIND · name' ('LEARNED.md · Testing', 'DECIDED', 'result.md'), then Open in Files or Open full, and ✕; Esc closes it.
 // A kind's place returns its head from peek() ({ kind, name, filesHref?, fullHref? }).
 // A place's link is used only when it's this app's own path (/...) or https: never another scheme.
 const safeHref = (u) => (typeof u === "string" && (/^\/(?!\/)/.test(u) || /^https:\/\//.test(u)) ? u : "");
-const viewerHead = (h) => `<b class="vhk" id="viewer-title" style="font-weight:500;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h.kind ? `<span class="lab" style="margin-right:6px">${esc(h.kind)}</span>` : ""}${esc(h.name ?? "")}</b>`
+// A place's head may name what the drawer goes back to (back: an app's name): on a phone, where the drawer is a sheet over that page, the way
+// back reads "‹ <name>" in place of the small ✕ (the kit's own close, data-drawer-close).
+const viewerHead = (h) => (typeof h.back === "string" && h.back ? `<button class="or-drawer-back vback" type="button" data-drawer-close>‹ ${esc(h.back)}</button>` : "")
+  + `<b class="vhk" id="viewer-title" style="font-weight:500;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h.kind ? `<span class="lab" style="margin-right:6px">${esc(h.kind)}</span>` : ""}${esc(h.name ?? "")}</b>`
   + `<span class="row">${safeHref(h.filesHref) ? `<a class="btn ghost sm" href="${esc(safeHref(h.filesHref))}">Open in Files</a>` : safeHref(h.fullHref) ? `<a class="btn ghost sm" href="${esc(safeHref(h.fullHref))}">Open full</a>` : ""}<button class="ic" type="button" id="vx" aria-label="Close the viewer">✕</button></span>`;
 /** The reading drawer for this address's peek (or none), drawn on its own: opening or closing a reading changes only the address's peek,
  *  so it never redraws the page or reads the sidebar again (closing the drawer reloaded the sidebar). Its reads have their own
  *  abort, so a page redraw doesn't stop a reading half way. @param {any} sh @param {any} peek */
 function drawDrawer(sh, peek) {
+  col.fold(sideBySide(peek));   // a side-by-side view (an agent's chat beside an app) has the sidebar's room while it's open
   // The same reading, open or still being read, is left alone: a page redraw (the cache's background refresh comes every few seconds) never
   // stops a slow file's read half way, so it can't stay empty.
+  // A side-by-side view belongs to the page beside it too: the same chat beside another app is drawn again, so its return label names
+  // the app under it now.
+  const besidePage = sideBySide(peek) ? location.pathname : "";
   const k = peekKey(peek), cur = sh.querySelector(":scope > or-drawer");
-  if (peek && cur?.isOpen && cur.dataset.peek === k && S.peekKey === k) return;
+  if (peek && cur?.isOpen && cur.dataset.peek === k && S.peekKey === k && (cur.dataset.page ?? "") === besidePage) return;
   S.peekKey = k;
   S.peekCtrl?.abort(); S.peekCtrl = new AbortController(); const signal = S.peekCtrl.signal;
   // A reading that fails says so in the drawer, as a page's part does (render's guard).
@@ -262,7 +383,7 @@ function drawDrawer(sh, peek) {
   // The same reading already open stays as it is (a redraw, the cache's background refresh among them, replayed its opening, so
   // it seemed to open twice): it's read again only if its read hadn't finished when this redraw stopped it.
   const key = peekKey(peek), old = sh.querySelector(":scope > or-drawer");
-  const same = !!peek && !!old?.isOpen && old.dataset.peek === key;
+  const same = !!peek && !!old?.isOpen && old.dataset.peek === key && (old.dataset.page ?? "") === besidePage;
   if (!same) {
     if (old?.isOpen && !peek) { S.closingDrawer = true; old.close(); S.closingDrawer = false; }
     old?.remove();
@@ -270,7 +391,7 @@ function drawDrawer(sh, peek) {
   }
   if (peek) {
     const dr = sh.querySelector(":scope > or-drawer"), vb = app.querySelector("#viewer-body"), owner = R.peekPlace(peek.file ? "file" : peek.kind);
-    dr.dataset.peek = key;
+    dr.dataset.peek = key; dr.dataset.page = besidePage;
     // A kind's place returns its head; the shell draws it (one drawer, one header) once the body knows what it is.
     if (owner && !(same && dr.dataset.loaded === key)) { dr.dataset.loaded = ""; guard(Promise.resolve(owner.peek?.(vb, peek, ctxFor(owner), signal)).then((h) => {
       if (signal.aborted) return;
@@ -282,6 +403,9 @@ function drawDrawer(sh, peek) {
 }
 /** The page an address shows, without the reading open beside it (its peek). @param {string} href */
 const pageOf = (href) => { const u = new URL(href, location.origin); u.searchParams.delete("peek"); u.searchParams.sort(); return u.pathname + u.search; };
+/** A side-by-side view: a kind its place lists in sideBySide (an agent's chat beside an app). It sits beside the page, not over it: the
+ *  sidebar folds for its room while it's open, and only its ✕ or Esc closes it, never a click on the page. @param {any} peek */
+const sideBySide = (peek) => !!peek?.kind && !peek.file && !!R.peekPlace(peek.kind)?.sideBySide?.includes?.(peek.kind);
 /** One reading's identity: the same file, or the same kind and ref, is the same reading. @param {any} peek */
 const peekKey = (peek) => (!peek ? "" : peek.file ? `file:${peek.file.root}:${peek.file.path}` : `${peek.kind}:${peek.ref ?? ""}`);
 function drawerHtml(peek) {
@@ -316,10 +440,7 @@ function shell() {
   app.innerHTML = `<openrig-shell product="${PRODUCT}" home-href="/home" tools-label="${WORDS.sections}" switcher-label="${WORDS.switcher}" places-label="${WORDS.places}" no-network-label="${WORDS.noNetwork}" place-name="${esc(hereName())}">`
     + `<div slot="sidebar" class="vside"></div>${wipBand()}${updateBand()}<div class="vmain" tabindex="-1"></div>${drawerHtml(null)}</openrig-shell>`;
   sh = app.querySelector(":scope > openrig-shell");
-  // The icon-only strip's label shows beside its icon (studio.css): placed from the link, on hover or keyboard focus.
-  const tip = (/** @type {Event} */ e) => { const a = /** @type {HTMLElement | null} */ (/** @type {Element} */ (e.target)?.closest?.("[slot=tools]") ?? null); if (!a) return;
-    const r = a.getBoundingClientRect(); a.style.setProperty("--tip-x", `${Math.round(r.right + 8)}px`); a.style.setProperty("--tip-y", `${Math.round(r.top + r.height / 2)}px`); };
-  sh.addEventListener("pointerover", tip); sh.addEventListener("focusin", tip);
+  // The icon-only strip's label beside its icon is the kit shell's own (1.33.0).
   drawHeader(); drawExposed();   // an exposure read before the shell existed is drawn now
   return sh;
 }
@@ -347,15 +468,39 @@ const onInfo = (/** @type {any} */ next) => {
 };
 const upd = updateWatch({ readInfo: () => api("/api/studio/info"), visible: () => document.visibilityState !== "hidden", onInfo });
 onReach((status) => upd.noteAnswer(status));
+// A turn-on restarting Studio (Apps' Turn on, or an agent's rig ui enable-app): Core says so on its event stream a moment before Studio
+// stops, heard here on the page's one live client, so the band says "Studio is restarting to add <app>" rather than "isn't answering".
+// Back, once Apps lists it, the band offers it ("<app> is on." Open), until it's opened or dismissed; a page already on it never shows that.
+const turnOn = { turning: /** @type {{ id: string, name: string, at: number } | null} */ (null), added: /** @type {{ id: string, name: string } | null} */ (null),
+  expires: /** @type {any} */ (null) };
+const onAppPage = (/** @type {string} */ id) => location.pathname === `/apps/${encodeURIComponent(id)}`;
+liveClient(window)?.listen((m) => {
+  for (const e of m.events ?? []) {
+    const t = turningOf(e); if (!t) continue;
+    turnOn.turning = { ...t, at: Date.now() }; turnOn.added = null;
+    // While Studio stays away the watcher says nothing more, so the band redraws itself when the restart's words go stale (bandOf's
+    // TURNING_FRESH_MS), one timer for the turn-on now tracked.
+    clearTimeout(turnOn.expires); turnOn.expires = setTimeout(drawUpdate, TURNING_FRESH_MS);
+    upd.expectAway(); drawUpdate();
+  }
+});
 // "updated" promises typed words only when the version a Reload goes to says it puts them back (upd.carries); "away" never offers Reload.
-const updatedWords = () => (upd.carries ? UPDATE_WORDS.updated : UPDATE_WORDS.updatedNoCarry);
-const updateBand = () => (upd.state === "ok" ? "" : `<div class="or-notice ${upd.state === "updated" ? "accent" : "warn"} band upd" role="status"><p>${esc(upd.state === "updated" ? updatedWords() : UPDATE_WORDS.away)}</p>${upd.state === "updated" ? `<button class="or-btn small" type="button" data-update-reload>${esc(UPDATE_WORDS.reload)}</button>` : ""}</div>`);
+const updateBand = () => { const b = bandOf({ state: upd.state, carries: upd.carries, turning: turnOn.turning, added: turnOn.added, now: Date.now() }); return !b ? ""
+  : `<div class="or-notice ${b.tone} band upd" role="status"><p>${esc(b.text)}</p>${b.reload ? `<button class="or-btn small" type="button" data-update-reload>${esc(UPDATE_WORDS.reload)}</button>` : ""}${
+    b.open ? `<a class="or-btn small" href="/apps/${encodeURIComponent(b.open.id)}" data-turned-open>${esc(TURN_ON_WORDS.open(b.open.name))}</a><button class="or-btn small ghost" type="button" data-turned-dismiss>${esc(TURN_ON_WORDS.dismiss)}</button>` : ""}</div>`; };
 function drawUpdate() {
   const sh = app.querySelector(":scope > openrig-shell"); if (!sh) return;
   sh.querySelector(":scope > .upd")?.remove();
-  if (upd.state !== "ok") sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", updateBand());
+  const band = updateBand(); if (band) sh.querySelector(":scope > .vmain")?.insertAdjacentHTML("beforebegin", band);
 }
-upd.events.addEventListener("change", drawUpdate);
+upd.events.addEventListener("change", () => {
+  // Back after a turn-on's restart: offered only once Apps lists it (a turn-on that failed offers nothing; the Apps row or the agent says
+  // why). Not listed yet, Apps is asked again a few times (watchAdded); still not, the restart's words stay for the next time it's away.
+  const t = turnOn.turning;
+  if (upd.state === "ok" && t) void watchAdded({ t, current: (x) => turnOn.turning === x && upd.state === "ok", list: () => api("/api/studio/apps"),
+    done: (x) => { turnOn.turning = null; turnOn.added = onAppPage(x.id) ? null : { id: x.id, name: x.name }; drawUpdate(); } });
+  drawUpdate();
+});
 installWip();
 
 // The sidebar column (column.mjs): the person's collapse choice (S.col) and the route's own "no sidebar" (S.sideless, ctx.sideless).
@@ -366,6 +511,10 @@ export async function render({ soft = false } = {}) {
   // A place this Studio doesn't show isn't reachable by its URL either: it opens Home instead.
   if (!shownPlaces().includes(place)) { history.replaceState(null, "", landing()); return render(); }
   S.ctrl?.abort(); S.ctrl = new AbortController(); const signal = S.ctrl.signal;
+  // The turn-on band's app opened by any route (Apps opens it itself after its own Turn on): its offer is done.
+  if (turnOn.added && onAppPage(turnOn.added.id)) { turnOn.added = null; drawUpdate(); }
+  // A turn-on's restart isn't over because a page asked for the app's URL (an answer from before the restart is ok too): it ends only once
+  // Apps lists the app (watchAdded's done), which then skips the offer for a page already on it.
   const t0 = performance.now();
   // A redraw keeps where the person was scrolled.
   const scrolls = soft ? [...app.querySelectorAll(".vmain, .vside")].map((el) => el.scrollTop) : null;
@@ -425,7 +574,11 @@ export async function render({ soft = false } = {}) {
   // changed badge never redraws the page.
   if (soft || performance.now() - S.badgesAt < 30_000) return;
   S.badgesAt = performance.now();
-  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (!signal.aborted && n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
+  const at = viewerAt;   // the pass belongs to the viewer it ran under: no badge completion may land in the next viewer's strip
+  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) {
+    if (p.id === "needs") { void needsBadge().catch(() => {}); continue; }   // the shared flight: its own signal, its own viewer guard, its own markRead
+    Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (signal.aborted || viewerAt !== at) return; if (n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
+  }
 }
 
 // ---------- events ----------
@@ -439,10 +592,12 @@ function toggleSidebar(trigger) {
 }
 // The drawer closed itself (✕, Esc, its Close): the address leaves the peek, as ✕ always did.
 // A plain click anywhere outside the reading drawer closes it, as its ✕ and Esc do. A link, a button or a field does its own
-// thing (another card opens its own reading in the drawer; a link goes where it goes), so a click on one is left alone.
+// thing (another card opens its own reading in the drawer; a link goes where it goes), so a click on one is left alone. A side-by-side view
+// (sideBySide: an agent's chat beside an app) isn't a popover: drawing a mark on the app or clicking its header leaves it open.
 export const closesDrawer = (/** @type {any} */ t) => !!t?.closest && !t.closest("or-drawer") && !t.closest('a[href], button, input, select, textarea, summary, label, [role="button"], [contenteditable]');
 document.addEventListener("click", (e) => {
-  if (!parse().peek || e.defaultPrevented || e.button !== 0 || !closesDrawer(e.target)) return;
+  const peek = parse().peek;
+  if (!peek || sideBySide(peek) || e.defaultPrevented || e.button !== 0 || !closesDrawer(e.target)) return;
   go(withPeek(null), { replace: true });
 });
 document.addEventListener("or-drawer-close", (e) => { if (!S.closingDrawer && e.target?.id === "viewer" && parse().peek) go(withPeek(null), { replace: true }); });
@@ -450,10 +605,22 @@ document.addEventListener("or-drawer-close", (e) => { if (!S.closingDrawer && e.
 // People's "Add me" made this browser's person (the host set the Viewing as pick): read who's viewing again for the header and badges, in
 // place, never a remount (People keeps its own line that says so).
 document.addEventListener("studio-person-changed", async () => {
-  cache.reset(); S.badges = {}; S.badgesAt = -Infinity;
+  cache.reset(); S.badges = {}; S.badgesAt = -Infinity; viewerAt++; title.reset(); alerts.reset();
   S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed();
 });
 document.addEventListener("toggle", (e) => { if (e.target?.matches?.("[data-account-menu]") && e.target.open && S.info.choosable) { loadPeople(); drawYouMenu(); } }, true);
+// The icon-badge switch: one change, the one moment a permission may be asked (where the platform needs one); refused, it goes
+// back off and the menu says why.
+document.addEventListener("change", (e) => {
+  const t = e.target?.closest?.("[data-icon-badge]"); if (!t || !app.contains(t)) return;
+  void title.setIconOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { S.iconBadgeWhy = r.ok ? "" : (r.why ?? ""); refreshIconBadgeSwitch(); });
+});
+// The desktop-alerts switch: the same shape — the one permission ask is at turn-on; refused or unsupported, it
+// stays off with the why and the menu re-renders the unchecked box.
+document.addEventListener("change", (e) => {
+  const t = e.target?.closest?.("[data-needs-alerts]"); if (!t || !app.contains(t)) return;
+  void alerts.setOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { if (r.superseded) return; S.needsAlertsWhy = r.ok ? "" : (r.why ?? ""); refreshNeedsAlertsSwitch(); });
+});
 document.addEventListener("click", (e) => {
   const t = e.target.closest("a,button"); if (!t || !app.contains(t)) return;
   if (t.dataset.updateReload !== undefined) {   // the update band's: carry only into a version that puts the words back
@@ -464,6 +631,8 @@ document.addEventListener("click", (e) => {
     });
     return;
   }
+  // The turn-on band's Open (a link, followed below) and Dismiss: either way it's done.
+  if (t.dataset.turnedOpen !== undefined || t.dataset.turnedDismiss !== undefined) { turnOn.added = null; drawUpdate(); if (t.dataset.turnedDismiss !== undefined) return; }
   if (t.dataset.sidebar) { toggleSidebar(t); return; }
   if (t.id === "vx") { go(withPeek(null), { replace: true }); return; }
   if (t.dataset.peopleRetry) { loadPeople(); drawYouMenu(); return; }
@@ -471,14 +640,16 @@ document.addEventListener("click", (e) => {
     api("/api/studio/person", { method: "POST", body: { person: t.dataset.personDefault ? null : t.dataset.person } }).then(async (r) => {
       if (r.ok === false) { const m = app.querySelector("#peoplemsg"); if (m) m.textContent = r.why; return; }
       cache.reset();   // another person's view: nothing read for the last one is reused
-      S.badges = {}; S.badgesAt = -Infinity;
+      S.badges = {}; S.badgesAt = -Infinity; title.reset(); viewerAt++; alerts.reset();
       S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed(); render();
     }); return;
   }
   if (t.tagName === "A" && t.dataset.place && t.getAttribute("slot") === "tools" && parse().place.id === t.dataset.place) { e.preventDefault(); toggleSidebar(t); return; }
   // A link whose own handler already took the click (a document card opening its reading in the drawer, peekDoc) isn't followed as well
   // (the card opened the drawer and then the page went to Files, so the drawer came up empty and the sidebar reloaded).
-  if (t.tagName === "A" && !e.defaultPrevented) {
+  // A chooser entry that opens another network (data-network-link) is a whole page of its own: the browser goes there, never this page's
+  // in-place route, so the host serves that network.
+  if (t.tagName === "A" && !e.defaultPrevented && t.dataset.networkLink === undefined) {
     const h = t.getAttribute("href") ?? "";
     if (h.startsWith("/") && !h.startsWith("//") && !h.startsWith("/api/") && !h.startsWith("/.openrig/") && !t.target && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); go(h); }
   }
@@ -499,6 +670,14 @@ addEventListener("pagehide", saveScroll);
 // Who and where: the host's own answer (workspace name, the lead, the resolved person). Missing: neutral words, never invented.
 S.info = await api("/api/studio/info").then((r) => (r.ok === false ? S.info : r)).catch(() => S.info); drawExposed();
 upd.start(S.info);   // the version this page's code came with
+// A Studio that knows no owner's zone yet (its config names none) takes this browser's, once: its Press then follows the person's day.
+let ownerZoneReady = false;
+await reportOwnerZone(S.info, { post: api, onZone: (timeZone) => {
+  S.info.teamZone = timeZone; delete S.info.ownerZoneKnown;
+  cache.reset();   // no Press answer from before the write stands in for the owner's new day
+  if (ownerZoneReady && parse().place.id === "home" && !S.touched && !S.live && !busyTyping(app.querySelector(".vmain"), document.activeElement)) render({ soft: true }).catch(() => {});
+} }).catch(() => {});
+ownerZoneReady = true;
 // Studio opens on Home. /?s=<app> is the SDK project-app server's return from its sign-in round trip: Apps,
 // with that app open.
 if (location.pathname === "/") {

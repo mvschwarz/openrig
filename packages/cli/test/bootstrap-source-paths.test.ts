@@ -180,6 +180,20 @@ describe("bootstrap source paths respect the daemon target", () => {
     });
   }
 
+  it.each([
+    { args: ["--plan"], route: "/api/bootstrap/plan" },
+    { args: ["--yes"], route: "/api/bootstrap/apply" },
+  ])("bootstrap $args resolves an extensionless Windows-style path before HTTP, not as a library name", async ({ args, route }) => {
+    // On a POSIX host the backslash is part of the file name; on Windows it separates a folder, so create that folder first.
+    const file = path.join(callerDir, "specs\\rig");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "name: caller\n");
+    await run("bootstrap", "specs\\rig", args);
+    expect(requests).toEqual([{ url: route, sourceRef: file, content: "name: caller\n" }]);
+    expect(catalogReads).toBe(0);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it.each([[false, false], [false, true], [true, false], [true, true]])
     ("preserves catalog source paths (explicit URL=%s, plan=%s)", async (explicitUrl, plan) => {
       if (explicitUrl) vi.stubEnv("OPENRIG_URL", daemonUrl);

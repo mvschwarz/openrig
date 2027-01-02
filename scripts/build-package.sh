@@ -120,6 +120,13 @@ node --input-type=module -e '
 ' "$STUDIO_DIR" "$CLI_DIR/studio"
 printf '%s\n' "$STAMP_COMMIT" > "$CLI_DIR/studio/server/ui-commit.txt"
 node "$REPO_ROOT/scripts/build-studio-release.mjs" --out "$CLI_DIR/daemon/assets/studio" --core-version "$STAMP_SEMVER"
+# The pinned SDK's building-studio-apps skill joins the packaged openrig-core plugin, copied from the SDK just generated, so it
+# can't drift from the pin: the Operator (Studio's "New app") and any agent with the plugin have it, and startup seeds it into
+# the global skill roots beside openrig-skills. Without it an agent asked for an app builds a plain page.
+STUDIO_APPS_SKILL="$CLI_DIR/daemon/assets/studio/sdk/skills/building-studio-apps"
+[ -f "$STUDIO_APPS_SKILL/SKILL.md" ] || { echo "build-package: the pinned Studio SDK has no skills/building-studio-apps" >&2; exit 1; }
+rm -rf "$CLI_DIR/daemon/assets/plugins/openrig-core/skills/building-studio-apps"
+cp -R "$STUDIO_APPS_SKILL" "$CLI_DIR/daemon/assets/plugins/openrig-core/skills/building-studio-apps"
 SUBSTANCE_SURFACE_ROOTS+=("studio")
 
 if [ -d "$DAEMON_DIR/specs" ]; then

@@ -35,7 +35,12 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
   unchanged. Read it first: if it's your own earlier attempt at this request, it's already sent, so follow it. Choose a
   new id only for a different request.
 - **If a create fails with `qitem_id_reuse`** ("… is already taken"), the id belongs to another item. Choose a new id and
-  send it again.
+  send it again. When its message says this id was already sent from here another way (through the network, to a host
+  that answered with its item, or staged for one), it's this same request: read it where the message says, and use a new
+  id only for a different request.
+- **If a create's answer carries a `possible_duplicate` advisory,** it names work this may duplicate: an item already
+  there under its id, or an earlier push of this id to a host, whose outcome isn't known. Whether this request was sent
+  is its `state` and message. Tell your person, and don't send it again under a new id.
 
 ## Following a request
 
@@ -46,6 +51,78 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
   is outside what your connection reaches, say so: a handoff isn't an answer.
 - **Say how the recipient picks requests up** when the team list says (when its person asks it, or on its check-in
   schedule). When the list doesn't say, it's unknown: don't promise a time.
+
+## Waiting for answers in one conversation
+
+An authenticated local HTTP connection with a seat can group new questions using
+`rig_queue_create` with `answerConversation: { id: "call-unique-id", position: 0 }`.
+Append the next question at position 1, then 2, and so on. Each still has its own
+`qitemId`; retry with the same question id, conversation id and position. A retry
+neither duplicates the question nor moves it. Membership is stored with the question;
+the next append position survives retention deleting some or all earlier members.
+The same conversation name under a different principal or seat names a separate set.
+
+Call `rig_queue_show` with `conversationId` instead of `qitemId`, and optionally a
+positive `waitSeconds`. It returns the next unconfirmed answer in question order as
+soon as that answer is ready. A does not wait for B; an early B remains behind A.
+Another concurrent HTTP create can append a question while the wait is open.
+`rig_queue_wait` is still the seat's work inbox, not this answer stream.
+
+An `outcome: "answer"` includes the queue `item` and a stable `answerId`. Deduplicate
+by that id before presenting it. On the next call, pass the ids the client confirms
+it received/presented in `confirmedAnswerIds`. Until confirmed, retrying returns the
+same answer unless the question is reopened and answered again: that correction has
+a new id. For a late-answer opted-in question, the answer contains only words supplied
+by the selected lead's verified close; a close without new words stays `attention`.
+Earlier fallback or other-actor outcomes do not become the lead's answer.
+While the question's metadata is retained, any previously offered id
+remains confirmable, including on final stop;
+confirming it advances that question. Read the question directly to inspect a later
+correction after confirmation. Reading alone does not consume an answer.
+
+`waiting`, `attention`, `empty`, `timeout`, `interrupted` and `stopped` are not answers. A final
+non-answer (including erased answer content) returns an `attentionId`. Explicitly
+acknowledge it with `confirmedAttentionIds` to advance to B. This does not acknowledge
+an answer or follow a successor; a handed-off item can be followed separately with
+`qitemId` within the connection's permissions. A blocked question has no acknowledgeable
+id because it may still be answered. Reopening invalidates an unconfirmed final
+non-answer's token; an already accepted acknowledgement remains idempotent.
+
+At an orderly call end, use `conversationId`, `stop: true`, and any final
+`confirmedAnswerIds` and `confirmedAttentionIds`. A positive wait that times out,
+cancellation, disconnect, or rejection after a wait ceiling is lowered also stops
+that conversation permanently. `attention` and `empty` do not stop it;
+`waitSeconds: 0` reads immediately and is not a timeout.
+Graceful daemon shutdown returns `interrupted` when a positive wait has no answer
+yet. It does not stop the conversation or arm recovery; retry the same id after
+the daemon returns. An available answer still takes precedence over interruption.
+Every unconfirmed question opted into `lateAnswer: true` is then
+armed through the existing native late-answer path, including an already answered
+B waiting behind A. A create arriving after the stop is armed too. Late answers
+require the grant's registered person and an explicit local lead destination.
+Questions without that opt-in remain readable but have no promised follow-up.
+Each read accepts its answer and attention confirmations together. Explicit stop
+accepts its final confirmations and records recovery in one transaction: a refused
+or failed stop leaves those confirmations unapplied. Do not re-send confirmations
+already accepted by an earlier read after their question metadata has been erased.
+Committed receipts wake overlapping conversation reads. Receipt and stop wakeups
+are internal transient notifications, excluded from the global event feed and replay.
+Automatic timeout/disconnect recovery can stop without stale receipts; durable
+confirmations still decide which retained questions need follow-up.
+
+A returned `followUps` array names each eligible question and whether its stop was
+`recorded` or `unconfirmed`. If retention erased a question's earlier follow-up,
+the stop preserves that erasure and reports that member as `unconfirmed`, while
+committing recovery for the other members. Unrelated database failures still fail
+the whole stop. A failed stop request reports `followUp: "unconfirmed"`;
+do not rely on those follow-ups. Disconnect failures are also logged by the HTTP
+adapter because it can no longer return a response. `recorded` means native recovery
+intent is saved, not that the person has received an update. Confirmation lost before
+it is recorded can cause an answer to be presented again through recovery.
+A stopped conversation stays stopped; use a new id for the next call. The question
+records and confirmations survive a daemon restart. Whether a particular voice app
+can issue a concurrent create while its tool call is open needs qualification in
+that app; HTTP server support alone does not establish that.
 
 ## Answering what's addressed to you
 
@@ -72,7 +149,8 @@ this update recorded a timer (`parkTimerRecorded`). An attached app checks its i
 | `destination_not_found` ("No seat here is named …") or `destination_ambiguous` | the address isn't exactly one seat the list shows | use an address exactly as listed, or ask your person which |
 | `out_of_scope` | your connection's grant doesn't reach it | say so |
 | `createWarning`: `qitem_body_not_saved` | the id was an earlier request's; nothing new was sent | read the returned item; follow it if it's the same request, and use a new id only for a different request |
-| `qitem_id_reuse` | the id is taken by another item | choose a new id and send again |
+| `qitem_id_reuse` | the id is taken by another item, or this request was already sent from here another way (the message says where) | choose a new id and send again; if it was already sent, read it where the message says instead |
+| `possible_duplicate` in a create's `advisories` | it names work this may duplicate; whether this request was sent is its `state` and message | tell your person; don't send it again under a new id |
 | `fair_use_retry_later` | a limit on new work held this create back, and this call wrote nothing | retry after `retryAfterSeconds` with the same id; work you already have continues. With `earlierAttempt: "unknown"`, an earlier try with this id may have landed: `rig_queue_show` it first |
 | a timeout, or an error after sending | the create's outcome is unknown | `rig_queue_show` that id first; retry only with the same id |
 | `requestsAdvisory` on a create | the recipient takes no requests, or whether it does is unknown | tell your person, and send it to someone else if they want |

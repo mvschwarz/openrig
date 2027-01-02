@@ -8,7 +8,7 @@ import { listProjects, selectedProject, projectReadResponse, projectMission, wor
 // Data path: README frontmatter locks + proof/ C1 drops — never PROGRESS.md for counts.
 import { Hono } from "hono";
 import { proofSourceObservation } from "../domain/proof/source-watch.js";
-import { createProofPolicyRead, readMissionReadiness } from "../domain/proof/judgments.js";
+import { createProofPolicyRead, proofFs, readMissionReadiness } from "../domain/proof/judgments.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { SliceIndexer } from "../domain/slices/slice-indexer.js";
@@ -20,6 +20,7 @@ import { readSdlcSelection, type SdlcSelectionRead } from "../domain/workflow-gu
 import type { ContextPackLibraryService } from "../domain/context-packs/context-pack-library-service.js";
 
 const realFs: ScopeFsDeps = {
+  hashFile: proofFs.hashFile,
   readBytes: p => { try { return fs.readFileSync(p); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; } },
   exists: (p) => fs.existsSync(p),
   readFile: (p) => { try { return fs.readFileSync(p, "utf-8"); } catch { return null; } },

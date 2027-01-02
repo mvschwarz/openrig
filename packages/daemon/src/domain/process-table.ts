@@ -7,7 +7,7 @@ import { readWindowsProcessesStrict } from "./windows-process-table.js";
 
 const execFileAsync = promisify(execFile);
 
-/** One OS process, as `ps -Ao pid,ppid,pgid,tpgid,ucomm,lstart,command` prints it in the C locale. */
+/** One OS process, as `ps -Ao pid,ppid,pgid,tpgid,stat,ucomm,lstart,command` prints it in the C locale. */
 export interface ProcessTableRow {
   pid: number;
   ppid: number;
@@ -17,6 +17,8 @@ export interface ProcessTableRow {
   platform?: "win32";
   /** An observed Windows PID/parent with unreadable runtime identity; not an omitted process. */
   identityReadable?: false;
+  /** Such a Windows row whose process had exited right after the listing. */
+  ended?: true;
   executablePath?: string;
   executableName: string;
   /** lstart, in local time: the identity half of pid + start time. */
@@ -24,8 +26,7 @@ export interface ProcessTableRow {
   command: string;
   /** Exact argv for Codex and foreground processes from this same /proc sample; null when unreadable or malformed. */
   argv?: string[] | null;
-  /** The run state's letter from the same /proc stat line (`Z` is a zombie, proc_pid_stat(5) field 3). Absent where it
-   *  wasn't read: `ps` on other platforms isn't asked for it. */
+  /** The run state's letter from the same /proc stat line or ps stat column (`Z` is a zombie). */
   state?: string;
 }
 
@@ -70,6 +71,28 @@ export function readProcessTableCensusNow(): Promise<ProcessTableCensus> {
     : readPsTable().then(rows => ({ rows, permissionHiddenPids: [] }));
 }
 
+/** Whether /proc is mounted with hidepid, which can leave another user's processes out of a census altogether, so
+ *  their absence proves nothing. False off Linux; true when the mount table can't be read. */
+export async function procHidesProcesses(mountinfo = "/proc/self/mountinfo", platform: NodeJS.Platform = process.platform): Promise<boolean> {
+  if (platform !== "linux") return false;
+  let text: string;
+  try { text = await fs.promises.readFile(mountinfo, "utf8"); } catch { return true; }
+  return text.split("\n").some((line) => {
+    const [mount = "", sb] = line.split(" - ");
+    if (!sb || mount.split(" ")[4] !== "/proc") return false;
+    const hidepid = /(?:^|,)hidepid=([^,]+)/.exec(sb.split(" ")[2] ?? "")?.[1];
+    return hidepid !== undefined && hidepid !== "0" && hidepid !== "off";
+  });
+}
+
+/** A census that begins now and can show every process: none hidden from this user and no hidepid on /proc. Null
+ *  otherwise, for a caller that uses a process's absence as evidence. */
+export async function readCompleteProcessCensusNow(): Promise<ProcessTableCensus | null> {
+  if (await procHidesProcesses()) return null;
+  const census = await readProcessTableCensusNow();
+  return census.permissionHiddenPids.length === 0 ? census : null;
+}
+
 /** A process's children as Linux lists them, read now: every owner's, including those /proc's hidepid=2 leaves out of
  *  a census. Null where there's no such list (another platform, or a kernel without it). */
 export function readProcessChildrenNow(pid: number): Promise<number[] | null> {
@@ -104,11 +127,11 @@ export function setProcRootForTest(root = "/proc"): void {
   procRoot = root;
 }
 
-const PS_ROW = /^(\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(.+?)\s+(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/;
+const PS_ROW = /^(\d+)\s+(\d+)\s+(-?\d+)\s+(-?\d+)\s+(\S+)\s+(.+?)\s+(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/;
 
 async function readPsTable(): Promise<ProcessTableRow[]> {
   // lstart is locale-formatted; the child-only C locale keeps the English date the parser expects.
-  const { stdout } = await execFileAsync("ps", ["-Ao", "pid,ppid,pgid,tpgid,ucomm,lstart,command"], { encoding: "utf-8", maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } });
+  const { stdout } = await execFileAsync("ps", ["-Ao", "pid,ppid,pgid,tpgid,stat,ucomm,lstart,command"], { encoding: "utf-8", maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } });
   return stdout.split("\n").slice(1).flatMap((line) => {
     // ucomm may contain spaces on every platform: macOS app helpers (`Slack Helper`), and on
     // Linux task names set by prctl(PR_SET_NAME) or process.title (`tmux: server`,
@@ -116,7 +139,7 @@ async function readPsTable(): Promise<ProcessTableRow[]> {
     // ucomm (16 bytes at most) is too short to contain such a date, so matching ucomm lazily
     // up to the first date is exact.
     const match = line.trim().match(PS_ROW);
-    return match ? [{ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), tpgid: Number(match[4]), executableName: match[5]!, startedAt: match[6]!, command: match[7]! }] : [];
+    return match ? [{ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), tpgid: Number(match[4]), state: match[5]![0], executableName: match[6]!, startedAt: match[7]!, command: match[8]! }] : [];
   });
 }
 

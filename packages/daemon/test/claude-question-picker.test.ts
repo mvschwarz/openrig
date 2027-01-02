@@ -197,8 +197,10 @@ describe("ordinary transport under current and historical questions", () => {
         if (hook.event) expect(store.recordHookEvent({ runtime: "claude-code", sessionName: name,
           hookEvent: hook.event, generation, occurredAt: new Date(now.getTime() - hook.age).toISOString(),
         }).ok).toBe(true);
-        const paste = vi.fn(async () => ({ ok: true as const })), enter = vi.fn(async () => ({ ok: true as const }));
         const capture = vi.fn(async () => content);
+        let readsBeforePaste: number | null = null;
+        const paste = vi.fn(async () => { readsBeforePaste = capture.mock.calls.length; return { ok: true as const }; });
+        const enter = vi.fn(async () => ({ ok: true as const }));
         const adapter = { hasSession: async () => true, probeSession: async () => ({ state: "present" as const }),
           getPaneCommand: async () => "claude", getPanePid: async () => null, listPanes: async () => [],
           hasSessionEnv: async () => false, capturePaneContent: capture, sendText: paste, sendKeys: enter,
@@ -223,7 +225,11 @@ describe("ordinary transport under current and historical questions", () => {
         expect(paste).toHaveBeenCalledTimes(sent ? 1 : 0);
         expect(enter).toHaveBeenCalledTimes(sent ? 1 : 0);
         if (!sent) expect(result.reason).toBe("target_needs_input");
-        expect(capture).toHaveBeenCalledTimes(freshDialogCheck ? 1 : hook.name.startsWith("fresh_") ? 0 : 1);
+        const reads = capture.mock.calls.length, before = readsBeforePaste ?? reads;
+        expect(before).toBe(freshDialogCheck ? 1 : hook.name.startsWith("fresh_") ? 0 : 1);
+        // A sent message to a seat its readiness check didn't read idle reads the screen once more just before its Enter,
+        // for a dialog drawn meanwhile (claude-dialog-before-enter.test.ts); none of these screens has a current one.
+        expect(reads - before).toBeLessThanOrEqual(sent ? 1 : 0);
       } finally { db.close(); }
     });
   }

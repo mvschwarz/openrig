@@ -21,3 +21,11 @@ test("a 409 'changed' keeps its item, already and next; a partly sent answer say
   const bad = await api("/x", { method: "POST", body: {} });
   assert.deepEqual([bad.item, bad.next, bad.already], [undefined, undefined, undefined]);
 });
+
+test("a retried Accept's 409 keeps its repair receipt, so the card says what Core did; anything not an object is dropped", async () => {
+  const repair = { id: "0123456789abcdef", outcome: "refused", code: "changed", file: "CLAUDE.md", why: "x" };
+  answer(409, { ok: false, outcome: "changed", why: "This is done now.", sentTo: null, repair });
+  assert.deepEqual((await api("/api/places/needs/answer", { method: "POST", body: {} })).repair, repair);
+  answer(409, { ok: false, outcome: "changed", why: "x", repair: "fixed" });
+  assert.equal((await api("/x", { method: "POST", body: {} })).repair, undefined);
+});

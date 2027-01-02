@@ -65,10 +65,10 @@ const lockChildren: Array<{ kill(signal?: NodeJS.Signals): boolean; exitCode: nu
 afterEach(() => { for (const child of lockChildren.splice(0)) if (child.exitCode === null) child.kill("SIGKILL"); });
 
 /** One finished, published packet build for a session, as the finisher leaves it: a result file and a packet folder of five files. */
-function publishPacket(session: string, opts: { ok?: boolean; published?: boolean; keep?: boolean; summary?: boolean; summarySession?: string; transcriptPath?: string; transcript?: { sessionId?: string; plain?: boolean; padTo?: number; snakeCase?: boolean }; noSessionId?: boolean; coverage?: { fromByte: number; bytes: number }; without?: string[]; jobId?: string; markerLacksSessionId?: boolean } = {}): { jobId: string; dir: string } {
+function publishPacket(session: string, opts: { ok?: boolean; published?: boolean; keep?: boolean; summary?: boolean; summarySession?: string; transcriptPath?: string; transcript?: { sessionId?: string; plain?: boolean; padTo?: number; snakeCase?: boolean }; noSessionId?: boolean; coverage?: { fromByte: number; bytes: number }; without?: string[]; jobId?: string; markerLacksSessionId?: boolean } = {}, packetRoot = rootDir()): { jobId: string; dir: string } {
   stamp += 1;
   const jobId = opts.jobId ?? `job-${session}-${stamp}`;
-  const dir = join(rootDir(), `${session}-${String(stamp).padStart(4, "0")}`);
+  const dir = join(packetRoot, `${session}-${String(stamp).padStart(4, "0")}`);
   mkdirSync(dir, { recursive: true });
   // The files the writer publishes before its completion file (restore-from-jsonl.mjs, writeOutputs).
   for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) if (!opts.without?.includes(f)) writeFileSync(join(dir, f), `${f} of ${jobId}\n`.repeat(20));
@@ -101,6 +101,24 @@ const claim = (session: string, jobId: string, extra: Partial<ClaimInput> = {}):
 const keptReasons = (p: Preview, session: string, jobId: string) => p.sessions[session]?.kept.filter((k) => k.jobId === jobId).map((k) => k.reason) ?? [];
 
 describe("retention is opt-in and shows its work before it changes anything", () => {
+  it("claims, releases and limits project-local packets for two seats without removing another seat's held or latest packet", () => {
+    const local = join(home, "launch", ".openrig", "compaction", "packets");
+    const a = publishPacket("s1", {}, local);
+    const b = publishPacket("s2", {}, local);
+    publishPacket("s1", {}, local);
+    const latest = publishPacket("s2", {}, local);
+    const hold = claim("s1", a.jobId);
+    if (!hold.ok) throw new Error(hold.reason);
+    expect(hold.outputDir).toBe(a.dir);
+    expect(retention.preview({ home, limit: 1 }).roots).toEqual([local]);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([{ session: "s2", jobId: b.jobId }]);
+    expect(readFileSync(join(a.dir, "restore-instructions.md"), "utf8")).toContain(a.jobId);
+    expect(readFileSync(join(latest.dir, "restore-instructions.md"), "utf8")).toContain(latest.jobId);
+    expect(retention.releaseClaim({ home, session: "s1", jobId: a.jobId, claimId: hold.claimId, attemptId: "attempt-1", occupant: "s1#gen1" }).ok).toBe(true);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([{ session: "s1", jobId: a.jobId }]);
+    expect(existsSync(a.dir)).toBe(false);
+    expect(existsSync(latest.dir)).toBe(true);
+  });
   it("with no limit set, preview says it is off and apply removes nothing", () => {
     const a = publishPacket("s1"); publishPacket("s1"); publishPacket("s1");
     expect(retention.preview({ home }).enabled).toBe(false);
@@ -119,6 +137,61 @@ describe("retention is opt-in and shows its work before it changes anything", ()
     expect(preview.eligibleBytes).toBeGreaterThan(0);
     expect(keptReasons(preview, "s1", a3.jobId)).toContain("latest-usable");
     expect(readdirSync(rootDir())).toHaveLength(3);
+  });
+
+  it("lists packet jobs a bounded number of times when previewing many packets", () => {
+    const oldest = publishPacket("s1");
+    publishPacket("s1");
+    publishPacket("team.agent", { jobId: "job-team-one" });
+    publishPacket("team.agent", { jobId: "job-team-two" });
+    claim("s1", oldest.jobId);
+    const readdir = nodeFs.readdirSync;
+    let jobsReads = 0;
+    const spy = vi.spyOn(nodeFs, "readdirSync").mockImplementation((...args) => {
+      if (args[0] === jobsDir()) jobsReads += 1;
+      return readdir(...args);
+    });
+    try {
+      const preview = retention.preview({ home, limit: 1 });
+      expect(keptReasons(preview, "s1", oldest.jobId)).toContain("open-claim");
+      expect(preview.sessions["team.agent"].eligible).toHaveLength(1);
+      expect(jobsReads).toBeLessThanOrEqual(2);
+    } finally { spy.mockRestore(); }
+  });
+
+  it("keeps packets when the shared claim listing cannot be read", () => {
+    const oldest = publishPacket("s1");
+    publishPacket("s1");
+    const readdir = nodeFs.readdirSync;
+    let jobsReads = 0;
+    const spy = vi.spyOn(nodeFs, "readdirSync").mockImplementation((...args) => {
+      if (args[0] === jobsDir() && ++jobsReads === 2) throw Object.assign(new Error("unreadable"), { code: "EACCES" });
+      return readdir(...args);
+    });
+    try {
+      const preview = retention.preview({ home, limit: 1 });
+      expect(preview.sessions.s1.eligible).toEqual([]);
+      expect(keptReasons(preview, "s1", oldest.jobId)).toContain("claims-unreadable");
+    } finally { spy.mockRestore(); }
+  });
+
+  it.each(["", ".bad_id", ".x.claim.y"])("keeps a packet with malformed claim filename suffix %j", (suffix) => {
+    const oldest = publishPacket("s1", { jobId: "job-1" });
+    publishPacket("s1");
+    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}.claim${suffix}.json`), "{}\n");
+    const preview = retention.preview({ home, limit: 1 });
+    expect(preview.sessions.s1.eligible).toEqual([]);
+    expect(keptReasons(preview, "s1", oldest.jobId)).toContain("claim-unrecognized");
+  });
+
+  it("ignores claim-like filenames for another packet or without a JSON suffix", () => {
+    const oldest = publishPacket("s1");
+    publishPacket("s1");
+    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}-other.claim.json`), "{}\n");
+    writeFileSync(join(jobsDir(), `s1.${oldest.jobId}.claim.note.txt`), "{}\n");
+    const preview = retention.preview({ home, limit: 1 });
+    expect(preview.sessions.s1.eligible.map((packet) => packet.jobId)).toEqual([oldest.jobId]);
+    expect(keptReasons(preview, "s1", oldest.jobId)).toEqual([]);
   });
 });
 

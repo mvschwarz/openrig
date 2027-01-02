@@ -240,6 +240,7 @@ describe("#3385: no codex plugin add for a Codex home while a seat runs the inst
     expect(w.adds()).toEqual([]);
     expect(cached(w.daemonHome)).toEqual([OLDER]);
     expect(w.waits()[0]).toContain("Couldn't tell whether dev-a@r is running there, so it counts as running.");
+    expect(w.waits()[0]).not.toContain("another Codex home");
   });
 
   // A pane tmux kept after its process exited (remain-on-exit) still names that pid, which is no longer in the process table:
@@ -264,7 +265,9 @@ describe("#3385: no codex plugin add for a Codex home while a seat runs the inst
       readHomes: () => { if (failure === "throws") throw new Error("process launch unavailable"); return new Map(); } });
     await w.adapter.ensureCodexCorePluginAtBoot(true);
     expect(w.adds()).toEqual([]);
-    expect(w.waits()[0]).toContain("dev-a@r (Codex home unreadable)");
+    expect(w.waits()[0]).toContain("Couldn't tell whether dev-a@r (Codex home unreadable) is running there, so it counts as running.");
+    // #5254: the seat can be in another home and team, so the wait names what may clear it.
+    expect(w.waits()[0]).toContain("dev-a@r may run in another Codex home and still holds this install until OpenRig can read its home or that Codex exits. rig seat restart <seat> --keep-conversation --reason \"<why>\" reads the home the same way, so it refuses and stops nothing until that home can be read.");
     // Its own home declaration cannot prove where the still-running process is.
     w.rows.splice(1, 1);
     await w.adapter.ensureCodexCorePluginAtBoot(true);
@@ -386,13 +389,46 @@ describe("#3385: what installs a waiting upgrade", () => {
     expect(cached(w.daemonHome)).toEqual([VERSION]);
   });
 
-  it("a resume, a restart and an unselected seat's fresh launch never make a first install", async () => {
+  it.each([false, true])("a resume, a restart and an unselected seat's fresh launch never make a first install (leftover cache: %s)", async (leftover) => {
     const w = world({ installed: false, seats: [{ nodeId: "a", session: "a@r", pane: "shell" }] });
+    if (leftover) fs.mkdirSync(path.join(cacheRoot(w.daemonHome), OLDER), { recursive: true });
     expect((await w.launch("a", "conv-a")).ok).toBe(true);
     expect(await w.adapter.upgradeCorePluginForResume("a", w.daemonHome)).toBeUndefined();
     expect((await w.launch("a")).ok).toBe(true);
     expect(w.calls).toEqual([]);
-    expect(cached(w.daemonHome)).toEqual([]);
+    expect(cached(w.daemonHome)).toEqual(leftover ? [OLDER] : []);
+  });
+
+  it.each<[string, (pluginsDir: string) => string]>([
+    ["no plugin or marketplace entry", () => ""],
+    ["no plugin entry", (dir) => `[marketplaces.openrig]\nsource = ${JSON.stringify(dir)}\n`],
+    ["no marketplace entry", () => '[plugins."openrig-core@openrig"]\nenabled = true\n'],
+    ["the plugin disabled", (dir) => `[marketplaces.openrig]\nsource = ${JSON.stringify(dir)}\n\n[plugins."openrig-core@openrig"]\nenabled = false\n`],
+    ["another marketplace source", (dir) => `[marketplaces.openrig]\nsource = ${JSON.stringify(path.join(dir, "other"))}\n\n[plugins."openrig-core@openrig"]\nenabled = true\n`],
+  ])("#5255: an old cache with %s leaves no upgrade waiting", async (_label, registration) => {
+    const w = world();
+    const config = path.join(w.daemonHome, "config.toml");
+    fs.writeFileSync(config, `# The person's settings and spacing stay as written.\nmodel = "gpt-5"\n\n${registration(w.pluginsDir)}`);
+    const before = fs.readFileSync(config);
+
+    expect(await w.adapter.ensureCodexCorePlugin(w.daemonHome, { upgradeOnly: true })).toEqual({
+      outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home",
+    });
+    expect(w.calls).toEqual([]);
+    expect(cached(w.daemonHome)).toEqual([OLDER]);
+    expect(fs.readFileSync(config)).toEqual(before);
+    expect(parse(fs.readFileSync(config, "utf8"))).not.toHaveProperty("hooks");
+    expect(fs.existsSync(path.join(w.daemonHome, ".openrig-core-hook-trust.json"))).toBe(false);
+  });
+
+  it("#5255: a selected seat still installs over an old cache after its config entry was removed", async () => {
+    const w = world({ seats: [{ nodeId: "a", session: "a@r", pane: "shell", selected: true }] });
+    const config = path.join(w.daemonHome, "config.toml");
+    fs.writeFileSync(config, "");
+    expect((await w.launch("a")).ok).toBe(true);
+    expect(w.adds()).toHaveLength(1);
+    expect(cached(w.daemonHome)).toEqual([VERSION]);
+    expect(parse(fs.readFileSync(config, "utf8"))).toMatchObject({ plugins: { "openrig-core@openrig": { enabled: true } } });
   });
 
   it("an unselected seat's fresh launch completes a waiting upgrade, since it runs the installed plugin too", async () => {

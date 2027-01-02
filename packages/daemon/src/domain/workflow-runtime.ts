@@ -2,6 +2,7 @@ import { physicalSessionName } from "./session-registry.js";
 import { createHash } from "node:crypto";
 import { workflowRunSummary } from "./workflow-run-title.js";
 import { readWorkflowGuidance, type GuidanceInput } from "./workflow-guidance.js";
+import type { ProofSubjectRead } from "./proof/judgments.js";
 import { exceptionConfigurationSource, inspectExceptionReadiness, type ExceptionReadiness } from "./workflow-exception-readiness.js";
 import { inspectGraph, recoverGraphOperation, reviseGraph } from "./workflow-reconciliation.js";
 import { lifecycleObligations, requiredLifecycleSteps, type LifecycleObligation } from "./lifecycle-obligations.js";
@@ -47,6 +48,7 @@ import {
   type ProjectStepInput,
   type ProjectStepResult,
   workflowHumanGateGuidance,
+  readWorkflowProofSubject,
 } from "./workflow-projector.js";
 import { loadHostRegistry } from "./hosts/hosts-registry-reader.js";
 import type { HostRegistryLookupFn } from "./workflow-validator.js";
@@ -61,6 +63,7 @@ import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 import { disarmAllWorkflowKeepalives, disarmWorkflowKeepalive, ensureWorkflowKeepaliveArmed } from "./workflow-keepalive-arming.js";
 import { evaluateStepDeadline, type WorkflowDeadlineVerdict } from "./workflow-deadline.js";
 import {
+  resolveWorkflowRigId,
   rigDeclaresRole,
   rigMemberExists,
   roleResolutionContext,
@@ -606,7 +609,10 @@ export class WorkflowRuntime {
       if (!boundRig || !boundPod.trim()) {
         throw new WorkflowProjectorError("bound_pod_invalid", "A valid --pod requires a bound rig.", { targetPod: boundPod, boundRig });
       }
-      const pod = this.db.prepare(`SELECT id FROM pods WHERE rig_id = (SELECT id FROM rigs WHERE name = ? ORDER BY archived_at IS NOT NULL, created_at LIMIT 1) AND namespace = ?`).get(boundRig, boundPod);
+      const boundRigId = resolveWorkflowRigId(this.db, boundRig);
+      const pod = boundRigId
+        ? this.db.prepare(`SELECT id FROM pods WHERE rig_id = ? AND namespace = ?`).get(boundRigId, boundPod)
+        : undefined;
       if (!pod) throw new WorkflowProjectorError("bound_pod_unknown", `Pod '${boundPod}' is not registered on rig '${boundRig}'.`, { targetPod: boundPod, boundRig });
     }
     specRow = bindRowToRig(specRow, boundRig, boundPod);
@@ -1076,6 +1082,7 @@ export class WorkflowRuntime {
       dependsOn: string[];
       gate: WorkflowStepSpec["gate"] | null;
       acceptance: WorkflowStepSpec["acceptance"] | null;
+      proofSubject?: ProofSubjectRead;
       receiptRequired: boolean;
       deadline: WorkflowDeadlineVerdict;
       waiting: import("./queue-waiting.js").WaitingView | null;
@@ -1086,7 +1093,8 @@ export class WorkflowRuntime {
   } {
     const instance = this.instanceStore.getByIdOrThrow(instanceId);
     const unknowns: string[] = [];
-    const spec = this.specCache.getForInstance(instance)?.spec;
+    const specRow = this.specCache.getForInstance(instance);
+    const spec = specRow?.spec;
     const frontier = instance.currentFrontier.map((packetId) => {
       const binding = this.instanceStore.getFrontierBinding(instanceId, packetId);
       const packet = this.queueRepo.getById(packetId);
@@ -1105,6 +1113,8 @@ export class WorkflowRuntime {
         dependsOn: step?.depends_on ?? [],
         gate: step?.gate ?? null,
         acceptance: step?.acceptance ?? null,
+        ...(step && specRow && step.acceptance?.proof_subject
+          ? { proofSubject: readWorkflowProofSubject(step, instance, specRow.sourcePath) } : {}),
         receiptRequired: stepId !== null && requiredLifecycleSteps(instance.lifecycleBinding).includes(stepId),
         deadline: evaluateStepDeadline(
           { ...instance, currentFrontier: [packetId], currentStepId: stepId },

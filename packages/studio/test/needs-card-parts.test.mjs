@@ -98,3 +98,23 @@ test("a long card not written in parts is clipped at about ten lines, and the cl
   await needs.main(f, { layer: "current", stream: "all", open: short.id }, needsCtx([short]), signal);
   assert.doesNotMatch(f.innerHTML, /class="why clip"/, "1,100 characters read whole (it used to clip at 600)");
 }));
+
+// The card says what Decide saves: with no reach to name, the switch is off and disabled and a line says this answer only, and why.
+test("a Standing card that can't name a reach says the answer is saved for this question only, with the switch off", () => withGlobals(async () => {
+  const unread = { ok: true, names: {}, reaches: [], area: null, unread: true };
+  const standing = (it) => ({ ...it, ask: { ...it.ask, proposal: { title: "Fridge checks", kind: "standing" } } });
+  const cases = [
+    [standing({ ...ask("noarea", CARD), from: { kind: "person", name: "Maya", address: "maya@external" } }), null, /Saved for this answer only: this question isn(?:'|&#39;)t tied to a project or mission/],
+    [standing(ask("unread", CARD)), unread, /Saved for this answer only: where it would apply couldn(?:'|&#39;)t be read just now\./],
+  ];
+  for (const [item, names, words] of cases) {
+    const base = needsCtx([item]), e = el();
+    const ctx = { ...base, api: async (url) => (url.startsWith("/api/places/decisions/names") ? names : base.api(url)) };
+    await needs.main(e, { layer: "current", stream: "all", open: item.id }, ctx, signal);
+    for (let n = 0; n < 5 && !/data-donce/.test(e.innerHTML); n++) await new Promise((r) => setImmediate(r));
+    const h = e.innerHTML;
+    assert.match(h, words, item.id);
+    assert.match(h, new RegExp(`<input type="checkbox" role="switch" data-dkind="${item.id}"[^>]*disabled`), `${item.id}: the switch can't be turned on`);
+    assert.doesNotMatch(h, /data-dapplies/, `${item.id}: no Applies to line`);
+  }
+}));

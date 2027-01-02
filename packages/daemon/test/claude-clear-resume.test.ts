@@ -130,6 +130,37 @@ describe("Claude current conversation at shutdown", () => {
     expect(vi.mocked(f.tmux.getPanePid).mock.calls.every(([target]) => target === "%1")).toBe(true);
   });
 
+  // A capture asked for its proof's process reports the Claude process it read the session id
+  // from, and the start time of the pane's own process (its shell) that process runs under.
+  it("reports the Claude process and the pane shell's start time when asked for its proof's process", async () => {
+    const f = multiplePaneFixture();
+    const seen: { pid?: number; startedAt?: string; shellStartedAt?: string } = {};
+    expect(await f.refresher.captureClaudeSessionId(f.name, { nodeId: f.node.id, seen })).toBe(newId);
+    expect(seen).toEqual({ pid: 901, startedAt, shellStartedAt: startedAt });
+  });
+
+  // The shell's start comes from the same two verified observations as the Claude process (their
+  // pane-root row), never from a later read that could pair this process's proof with another process's pane.
+  it("takes the pane shell's start from the verified observations themselves, with no later process read", async () => {
+    const f = multiplePaneFixture();
+    const shellStart = "2019-06-01T00:00:00Z";
+    f.rows[0] = { ...f.rows[0]!, startedAt: shellStart };
+    const seen: { pid?: number; startedAt?: string; shellStartedAt?: string } = {};
+    const reads = f.listClaudeProcesses.mock.calls.length;
+    expect(await f.refresher.captureClaudeSessionId(f.name, { nodeId: f.node.id, seen })).toBe(newId);
+    expect(seen).toEqual({ pid: 901, startedAt, shellStartedAt: shellStart });
+    expect(f.listClaudeProcesses.mock.calls.length - reads).toBe(2);
+  });
+
+  it("a Claude child replaced between the two observations gives no proof, so nothing can settle", async () => {
+    const f = multiplePaneFixture();
+    const replaced = [f.rows[0]!, { ...f.rows[1]!, pid: 902, startedAt: "2020-01-01T02:00:00Z" }];
+    f.listClaudeProcesses.mockResolvedValueOnce(f.rows).mockResolvedValueOnce(replaced as never);
+    const seen: { pid?: number; startedAt?: string; shellStartedAt?: string } = {};
+    expect(await f.refresher.captureClaudeSessionId(f.name, { nodeId: f.node.id, seen })).toBeUndefined();
+    expect(seen).toEqual({});
+  });
+
   it("does not replace a missing bound pane with the session's active pane", async () => {
     const f = multiplePaneFixture();
     vi.mocked(f.tmux.getPanePid).mockImplementation(async target => target === "%1" ? null : 910);

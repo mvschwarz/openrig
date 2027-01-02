@@ -17,6 +17,7 @@
 // derive sites the ruling asked us to share.
 
 import { resumeTypeForRuntime, validateResumeToken, type ResumeType } from "./resume-token-validation.js";
+import { ClaudeProcessReplacedError } from "./native-process-lineage.js";
 
 export interface ResumeTokenCaptureDeps {
   contextUsageStore?: {
@@ -56,8 +57,10 @@ export type ResumeTokenDeriveResult =
 /**
  * A Claude sidecar outlives the process that wrote it (#421: a seat that keeps a user's own status
  * line never refreshes it). A sample taken before the pane's current Claude process started can
- * only come from an earlier process, so its session id is not this process's. True only when both
- * times are known; unknown never reads as stale.
+ * only come from an earlier process, so its session id is not this process's. True when both
+ * times are known and the sample is earlier, or when the pane's Claude process was replaced while its start time was
+ * read (the sample can't be shown to be the current process's; the next stable read decides). A start time that
+ * can't be read otherwise never reads as stale.
  */
 export async function isClaudeSidecarFromEarlierProcess(
   sampledAt: unknown,
@@ -68,7 +71,7 @@ export async function isClaudeSidecarFromEarlierProcess(
   const sampled = Date.parse(sampledAt);
   if (Number.isNaN(sampled)) return false;
   let startedAt: string | null;
-  try { startedAt = await claudeProcessStartedAt(sessionName); } catch { return false; }
+  try { startedAt = await claudeProcessStartedAt(sessionName); } catch (err) { return err instanceof ClaudeProcessReplacedError; }
   // `ps` lstart is local time to the second, so a sample from the current process is never earlier.
   const started = startedAt ? Date.parse(startedAt) : Number.NaN;
   return !Number.isNaN(started) && sampled < started;

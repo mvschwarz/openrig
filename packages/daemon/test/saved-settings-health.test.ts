@@ -206,12 +206,29 @@ describe("saved model and effort health finding", () => {
   it("compares a Claude alias through the model table, and leaves a selector with no fixed id unjudged", async () => {
     const { node } = seat("claude-code", { model: "opus" });
     launched("claude-code", []);
-    model = ran("claude-opus-5-5");
+    model = ran("claude-opus-5-6");
     expect(await findings()).toEqual([]);
 
     db.prepare("UPDATE nodes SET model = 'opusplan' WHERE id = ?").run(node.id);
     model = ran("claude-sonnet-5-5");
     expect(await findings()).toEqual([]);
+  });
+
+  it("doesn't judge an alias by what an older Claude Code resolved it to (#5274)", async () => {
+    seat("claude-code", { model: "opus" });
+    launched("claude-code", []);
+    model = { ...ran("claude-opus-5-5"), clientVersion: "2.1.354" };
+    expect(await findings()).toEqual([]);
+
+    model = { ...ran("claude-sonnet-5-5"), clientVersion: "2.1.354" };
+    expect(await findings()).toHaveLength(1);
+  });
+
+  it("raises a finding for the same answer on the version the alias was measured on", async () => {
+    seat("claude-code", { model: "opus" });
+    launched("claude-code", []);
+    model = { ...ran("claude-opus-5-5"), clientVersion: "2.1.355" };
+    expect(await findings()).toHaveLength(1);
   });
 
   it("keeps a finding while the same process can't be read, and drops it when the seat stops", async () => {

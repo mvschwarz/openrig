@@ -9,6 +9,7 @@ import { createDb } from "../src/db/connection.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { annotateInputBox } from "../src/domain/session-transport.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { stepWallClock } from "./helpers/wall-step.js";
 
 const FIXTURES = join(import.meta.dirname, "fixtures/input-box");
 const frame = (name: string): string[] => readFileSync(join(FIXTURES, name), "utf8").replace(/\n$/, "").split("\n");
@@ -300,6 +301,7 @@ describe("rig capture reports the input box for agent seats only, leaving the pa
         getSessionMeta: () => ({ runtime, attachmentType: "tmux", nodeId: "n1", pane: "%1", occupant: null, resumeToken: null }),
         absenceProbeTarget: () => null,
         now: () => new Date(),
+        monotonicNow: () => performance.now(),
         recordSessionMissingVerdict: () => {},
         reconcileStartupReadiness: async () => {},
       });
@@ -315,6 +317,17 @@ describe("rig capture reports the input box for agent seats only, leaving the pa
     expect(capturePaneContent).toHaveBeenCalledWith("seat@rig", 0, { escapeSequences: true });
     const shell = await make("terminal").capture("seat@rig", { inputBox: true });
     expect(shell).toEqual({ ok: true, sessionName: "seat@rig", content: "plain 20", lines: 20 });
+  });
+
+  it("a wall-clock step during one seat's read doesn't spend the budget the next seat shares", async () => {
+    const wall = stepWallClock();
+    try {
+      const { make } = await makeTransport(async (row) => { wall.step(); return cursorAt(2, row); });
+      const inputBoxBudget = { remainingMs: 1_000 };
+      for (const seat of ["s1@rig", "s2@rig"]) {
+        expect(await make("claude-code").capture(seat, { inputBox: true, inputBoxBudget })).toMatchObject({ inputBox: { status: "likely-suggestion" } });
+      }
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("a caller that doesn't ask (the preview routes, attention recovery) gets main's result with no extra reads", async () => {
@@ -399,6 +412,7 @@ describe("rig capture reports the input box for agent seats only, leaving the pa
       getSessionMeta: () => ({ runtime: "claude-code", attachmentType: "tmux", nodeId: "n1", pane: "%1", occupant: null, resumeToken: null }),
       absenceProbeTarget: () => null,
       now: () => new Date(),
+      monotonicNow: () => performance.now(),
       recordSessionMissingVerdict: () => {},
       reconcileStartupReadiness: async () => {},
       resolveSessions: async () => ({ ok: true, sessions: seats.map((sessionName) => ({ sessionName })) }),

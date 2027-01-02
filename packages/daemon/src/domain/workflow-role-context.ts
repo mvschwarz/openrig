@@ -43,6 +43,18 @@ export interface RoleResolutionContext {
   candidatesForRig: () => RoleSeatCandidateFacts[] | null;
 }
 
+/** Resolve a rig name to its active rig, or to the newest archived generation when no active rig has that name. */
+export function resolveWorkflowRigId(db: Database.Database, rigName: string): string | null {
+  const active = db
+    .prepare(`SELECT id FROM rigs WHERE name = ? AND archived_at IS NULL ORDER BY created_at LIMIT 1`)
+    .get(rigName) as { id: string } | undefined;
+  if (active) return active.id;
+  const archived = db
+    .prepare(`SELECT id FROM rigs WHERE name = ? AND archived_at IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1`)
+    .get(rigName) as { id: string } | undefined;
+  return archived?.id ?? null;
+}
+
 /**
  * Build the (lazy) resolution context for a bound instance.
  * Returns undefined for unbound instances so call sites can thread
@@ -58,11 +70,9 @@ export function roleResolutionContext(
   return {
     boundRig,
     candidatesForRig: () => {
-      const rig = db
-        .prepare(`SELECT id FROM rigs WHERE name = ? ORDER BY archived_at IS NOT NULL, created_at LIMIT 1`)
-        .get(boundRig) as { id: string } | undefined;
-      if (!rig) return null;
-      const entries = attachTerminalActivityAndWork(getNodeInventory(db, rig.id), { db });
+      const rigId = resolveWorkflowRigId(db, boundRig);
+      if (!rigId) return null;
+      const entries = attachTerminalActivityAndWork(getNodeInventory(db, rigId), { db });
       return entries.filter((e) => !boundPod || e.podNamespace === boundPod).map((e) => ({
         logicalId: e.logicalId,
         role: e.role,
@@ -109,14 +119,16 @@ export function rigDeclaresRole(
   role: string,
   boundPod?: string | null,
 ): boolean {
+  const rigId = resolveWorkflowRigId(db, boundRig);
+  if (!rigId) return false;
   const row = db
     .prepare(
       `SELECT COUNT(*) as c FROM nodes n
-         JOIN rigs r ON r.id = n.rig_id
          LEFT JOIN pods p ON p.id = n.pod_id
-        WHERE r.name = ? AND n.role = ? AND (? IS NULL OR (p.namespace = ? AND r.id = (SELECT id FROM rigs WHERE name = r.name ORDER BY archived_at IS NOT NULL, created_at LIMIT 1)))`,
+        WHERE n.rig_id = ? AND n.role = ?
+          AND (? IS NULL OR p.namespace = ?)`,
     )
-    .get(boundRig, role, boundPod ?? null, boundPod ?? null) as { c: number };
+    .get(rigId, role, boundPod ?? null, boundPod ?? null) as { c: number };
   return row.c > 0;
 }
 
@@ -142,11 +154,9 @@ export function rigMemberExists(
   rigName: string,
   sessionRef: string,
 ): boolean {
-  const rig = db
-    .prepare(`SELECT id FROM rigs WHERE name = ? ORDER BY archived_at IS NOT NULL, created_at LIMIT 1`)
-    .get(rigName) as { id: string } | undefined;
-  if (!rig) return false;
-  return getNodeInventory(db, rig.id).some(
+  const rigId = resolveWorkflowRigId(db, rigName);
+  if (!rigId) return false;
+  return getNodeInventory(db, rigId).some(
     (e) => deriveCanonicalFromEntry(e) === sessionRef,
   );
 }

@@ -511,8 +511,14 @@ rig seat clear-attention <session> --json
 ```
 
 `--reason <text>` can acknowledge startup-status and subset-restore attention.
-It does not bypass full-restore continuity checks or an active pane-identity
-mismatch/missing-pane check; those run first. Successful identity re-verification
+Full-restore continuity checks and an active pane-identity mismatch/missing-pane
+check run first. When the full-restore check can't settle the outcome (an
+unreadable process list, an older runner, a timeout), `--reason` acknowledges
+that attempt's attention for the current occupant and prints what stays
+unproven; the outcome is unchanged and nothing records the conversation as
+resumed. It does not bypass a pane-identity mismatch, and a newer occupant,
+changed binding or token, or a restore that includes the seat while it was
+checked is not acknowledged. Successful identity re-verification
 can also clear coexisting startup or subset-restore attention. If neither earlier
 path clears attention, omitting `--reason` requires activity or send evidence.
 Startup and restore clears write their corresponding audit events; an identity-only
@@ -1061,9 +1067,10 @@ Product-native switching of agent auth profiles from the CLI. The runtime is a *
 rig auth status --runtime codex          # presence / mode / parseability / login-state (never prints token contents)
 rig auth list --runtime codex            # saved profiles
 rig auth save <profile> --runtime codex  # snapshot the auth FILE (mode-guarded), never echoes contents
+rig auth login <profile> [--codex-home <home>] [--host <id>]  # sign in in a fresh home of its own; passes on only the link + code from Codex; saves that login as the profile; activates nothing
 rig auth switch <profile> --runtime codex
 rig auth validate <profile> --runtime codex
-rig auth sign-out --runtime codex [--profile <p>] [--codex-home <home>]  # remove that login's matching auth.json and auth-profiles/*.json from one home (not the OS keyring; can end incomplete, exit 1); revokes nothing at OpenAI
+rig auth sign-out --runtime codex [--profile <p>] [--codex-home <home>]  # remove that login's matching auth.json, auth-profiles/*.json and auth-login/*/auth.json from one home (not the OS keyring; can end incomplete, exit 1); revokes nothing at OpenAI
 rig auth seats … --runtime codex         # seat -> profile registry (metadata only; NOT proof of a live account)
 ```
 
@@ -1095,9 +1102,14 @@ For a Codex seat on Linux or macOS. The login must already be saved in the Codex
 instead of improvising. Moving a seat to another home is a different change (`--account-home <path>` starts a fresh
 successor there with a handover). A Claude seat moves differently; see the next section.
 
-1. **Save each login once, in that home:** `CODEX_HOME=<home> codex login` (the person signs in), then
-   `rig auth save <name> --codex-home <home>`. `rig auth list --codex-home <home>` lists them. On another machine, sign in
-   there, then save from here with `--host <its SSH entry> --codex-home <home>`: the login stays on that machine. Then run
+1. **Save each login once, in that home:** `rig auth login <name> --codex-home <home>` shows a link and a one-time code
+   for the person to sign in with, in a fresh home of its own, and saves only that login as the profile: the home's
+   active login and its running seats stay as they are. On another machine, add `--host <its SSH entry>`: the login and
+   Codex's own output stay there, and what comes back is the link, the code and the result (that machine's home, account
+   name, profile path and outcome). A login already active in a home, kept in its `auth.json` file, can be saved as it
+   is with `rig auth save <name> --codex-home <home>` (with `--host` too); one kept only in the OS keyring can't, so sign
+   in with `rig auth login` instead. `rig auth list --codex-home <home>` lists them (with `--host <its SSH entry>` for
+   another machine). Then run
    steps 2 to 4 on that machine, with its own `rig`: `rig provider precheck` and `rig provider switch` act on the daemon
    `rig` talks to and take no `--host`, so run from here they neither check nor move a seat there. A save replaces a
    profile of the same name and says so (`replaced_profile`).
@@ -1201,7 +1213,14 @@ moves alone with `rig provider switch --seat` (above).
    - Check you can read each subscription's usage, and name any you can't.
 2. **Read before deciding.**
    - Use `rig provider status --all-hosts --json` (add `--refresh` for fresh native readings). Each allowance has
-     its windows, reset times and when it was observed, and when it was last observed exhausted.
+     its windows, reset times and when it was observed, and when it was last observed exhausted. Usage windows are
+     off by default (`rig config set provider.usage_windows true`), and `--refresh` reads each machine's daemon login
+     (its Codex login's windows and its Claude login's identity), not every saved profile.
+   - **The display doesn't hold anything:** usage windows show the allowance. What parks a seat's pending row at its limit
+     is a limit signal in its pool. A Claude seat shares a pool with the other Claude seats on the same declared
+     home, or `claude:local` when none is declared (unless their windows conflict); a Codex seat shares one with the
+     seats bound to the same account. The `usage-limit suppressed` note names the pool and its blocker row. Only a
+     Claude seat's stated reset moves its retry to that time.
    - **One allowance seen on two machines is one allowance:** never add its headroom twice.
    - **A stale reading** is usable only with its age recorded, or after a refresh.
    - **An unknown or unavailable reading is never observed room.**
@@ -1547,7 +1566,7 @@ rig package validate <path>
 rig package plan <path> [--target <dir>] [--runtime <runtime>] [--role <name>]
 rig package install <path> [--target <dir>] [--runtime <runtime>] [--role <name>] [--allow-merge]
 rig package list
-rig package rollback <installId>
+rig package rollback <installId> [--discard-edits]
 ```
 
 ## Discovery and Topology Mutation
