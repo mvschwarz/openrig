@@ -74,7 +74,14 @@ describe("our own collapsed startup paste", () => {
     const line = `a single-line prompt ${"x".repeat(900)}`;
     expect(startupOwnCollapsedPaste(composer("[Pasted text #1]"), line)).toBe(true);
     expect(startupOwnCollapsedPaste(composer("[Pasted text #1]", "paste again to expand  12% until auto-compact"), line)).toBe(true);
-    expect(startupOwnCollapsedPaste(composer("[Pasted text #1 +1 lines]"), line)).toBe(false);
+    expect(startupOwnCollapsedPaste(composer("[Pasted text #1 +1 line]"), line)).toBe(false);
+  });
+
+  // Claude Code writes the singular for one newline (#2429).
+  it("recognizes the singular label of a paste with one newline, and only for such a prompt", () => {
+    const oneBreak = `first line\n${"x".repeat(900)}`;
+    expect(startupOwnCollapsedPaste(composer("[Pasted text #1 +1 line]"), oneBreak)).toBe(true);
+    expect(startupOwnCollapsedPaste(composer("[Pasted text #1 +1 line]"), prompt)).toBe(false);
   });
 
   it("counts a trailing newline, as Claude does", () => {

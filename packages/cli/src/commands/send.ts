@@ -1020,7 +1020,7 @@ async function detectStagedAtPrompt(
   // binds to the same bytes the submit guard would verify. An unrelated
   // placeholder (someone else's staged content) is UNVERIFIABLE — never
   // staged-as-this-send, and the guarded submit must never fire on it.
-  const placeholder = inputRegionRaw.match(/\[Pasted text #\d+ \+(\d+) lines\]/);
+  const placeholder = inputRegionRaw.match(/\[Pasted text #\d+ \+(\d+) lines?\]/);
   if (placeholder) {
     const extra = Number(placeholder[1]);
     const binds = identity.expectedLines > 1 && Math.abs(extra - identity.expectedLines) <= 2;

@@ -173,6 +173,8 @@ describe("Send CLI", () => {
             // does NOT match this send's identity (+100 lines vs a 1-line payload)
             // — someone else's staged content; unverifiable, never this send.
             "unrelated-paste-session": "❯ [Pasted text #7 +100 lines]\n  ⏵⏵ accept edits on (shift+tab to cycle)",
+            // One line break: Claude Code labels the paste with the singular `line` (#2429).
+            "singular-paste-session": "❯ [Pasted text #7 +1 line]\n  ⏵⏵ accept edits on (shift+tab to cycle)",
             // #79: Codex 0.153 renders the composer prompt as `»`; the shared glyph set
             // must read it exactly like `❯`/`›`.
             "codex153-session": "» hello there\n  ⏵⏵ accept edits on (shift+tab to cycle)",
@@ -198,7 +200,7 @@ describe("Send CLI", () => {
             res.destroy();
             return;
           }
-          if (parsed.session === "staged-session" || parsed.session === "consumed-session" || parsed.session === "stale-scroll-session" || parsed.session === "unrelated-paste-session" || parsed.session === "codex153-session") {
+          if (parsed.session === "staged-session" || parsed.session === "consumed-session" || parsed.session === "stale-scroll-session" || parsed.session === "unrelated-paste-session" || parsed.session === "singular-paste-session" || parsed.session === "codex153-session") {
             // S3 RED fixture: the TRANSPORT believes it delivered (its verify
             // is measured-unreliable in exactly this direction) — the staged
             // truth is visible only by pane effect.
@@ -1990,6 +1992,16 @@ describe("Send CLI", () => {
       // the report points at the submit path, never a re-send
       expect(output).toMatch(/submit|Enter/i);
       expect(output).not.toMatch(/re-?send|send again/i);
+    });
+
+    // Only the CLI's request is checked here: with a lone counted label on screen, the real daemon answers staged_mismatch
+    // and presses nothing, as for `+N lines`.
+    it("requests one guarded Enter for the singular [Pasted text #N +1 line] label of its own two-line message (#2429)", async () => {
+      await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "send", "singular-paste-session", "first line\nsecond line", "--raw", "--verify"]);
+      });
+      expect(sendBodies.filter((b) => b["submitOnly"])).toHaveLength(1);
+      expect(sendBodies.filter((b) => !b["submitOnly"])).toHaveLength(1);
     });
 
     // ── Wave-1 fix round 1 (r2 BLOCKING row 91b29490) ──

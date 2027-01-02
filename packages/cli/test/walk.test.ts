@@ -458,6 +458,22 @@ describe("rig walk — per-piece consumption verification (RED-first, mechanics-
     expect(enterRetries).toHaveLength(2); // exactly one Enter per staged piece
   });
 
+  // With a lone counted label on screen the daemon refuses the Enter, as for `+N lines`; the CLI must still ask once.
+  it("requests one guarded Enter for Claude Code's singular [Pasted text #N +1 line] label and reports the daemon's refusal (#2429)", async () => {
+    const w: ScriptedWorld = { record: { generationId: "g1", content: "" }, pane: "", sends: [], gets: [] };
+    w.sendBehavior = (b) => {
+      if (b["text"] !== undefined) {
+        w.pane = "❯ [Pasted text #1 +1 line]";
+        return { status: 200, data: { ok: true } };
+      }
+      return { status: 409, data: { ok: false, reason: "staged_mismatch", inputPhase: "not_reached", sent: false, error: "changed" } };
+    };
+    const { errLogs, exitCode } = await captureLogs(() => makeCmd(consumptionDeps(w)).parseAsync(walkArgs));
+    expect(exitCode).toBe(1);
+    expect(w.sends.filter((s) => s.path === "/api/transport/send" && s.body["submitOnly"] === true)).toHaveLength(1);
+    expect(errLogs.join("\n")).toMatch(/refused/i);
+  });
+
   it.each([
     [{ reason: "submit_failed", inputPhase: "attempted", error: "reply lost" }, "unconfirmed"],
     [{ reason: "submit_failed", error: "old daemon" }, "unconfirmed"],

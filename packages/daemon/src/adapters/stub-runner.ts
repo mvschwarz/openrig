@@ -200,7 +200,7 @@ export function submitStubInput(line: string, io: Pick<StubRunnerIO, "mirrorLine
     io.fireCompaction(line.slice("/compact".length).trim());
     return "compaction";
   }
-  io.mirrorLine(line.length > pasteCollapseChars ? "[Pasted text #1 +1 lines]" : line);
+  io.mirrorLine(line.length > pasteCollapseChars ? "[Pasted text #1 +1 line]" : line);
   return "message";
 }
 

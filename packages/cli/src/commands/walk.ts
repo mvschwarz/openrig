@@ -294,7 +294,7 @@ initial record is explicitly reported as unverified delivery.`)
               // lines]", never their content — the real specimen's shape).
               const stagedEvidence = cap.status === 200 && (
                 normalize(pane).includes(head.slice(0, 24)) ||
-                /\[Pasted text #\d+ \+\d+ lines\]/.test(pane)
+                /\[Pasted text #\d+ \+\d+ lines?\]/.test(pane)
               );
               if (stagedEvidence) {
                 let enter: { status: number; data: Record<string, unknown> };
