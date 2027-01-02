@@ -244,7 +244,28 @@ window.harness.run = async () => {
   H.sent = []; press("F6", 117);
   check("Type: F6 moves the focus to the Type button, and nothing goes to the agent", document.activeElement === main().querySelector('[data-wm="type"]') && H.sent.length === 0,
     `${document.activeElement?.outerHTML.slice(0, 80)} sent ${H.sent.join()}`);
-  store.delete("termMode");
+  // Text that comes without a key press (dictation, an emoji picker): with screen reader mode on, xterm drops it (#5709). Sent once, and what
+  // a key or an IME enters isn't sent again.
+  const input = () => main().querySelector(".xterm-helper-textarea"), fire = (/** @type {Event} */ e) => input().dispatchEvent(e);
+  const inserted = (data) => { input().value += data; fire(new InputEvent("input", { data, inputType: "insertText", bubbles: true, composed: true })); };
+  const lift = (key, keyCode) => fire(new KeyboardEvent("keyup", { key, keyCode, bubbles: true }));
+  const sentText = async () => { await sleep(30); return H.sent.splice(0).map((f) => { const m = JSON.parse(f); return m.text ?? `<${m.keys}>`; }).join(); };
+  for (const on of [false, true]) {
+    forget(); if (on) localStorage.setItem("studio:harness:agents:screenReader", "true");
+    const mode = `screen reader mode ${on ? "on" : "off"}`;
+    await open(); await until(inTerminal, 2000); H.sent = [];
+    inserted("👍"); const alone = await sentText();
+    check(`Type, ${mode}: text entered without a key press goes to the agent once`, alone === "👍", alone);
+    press("y", 89); if (on) inserted("y"); lift("y", 89); inserted("es"); const typed = await sentText();   // with it off, xterm cancels the key, so no input event follows
+    check(`Type, ${mode}: a typed key goes once, and so does what's dictated after it`, typed === "y,es", typed);
+  }
+  press("Control", 17, { ctrlKey: true }); press("Meta", 91, { ctrlKey: true, metaKey: true }); press(" ", 32, { ctrlKey: true, metaKey: true }); inserted("🎉");
+  const picked = await sentText(); check("Type, screen reader mode on: a picker opened by a shortcut still held enters its choice", picked === "🎉", picked);
+  lift("Meta", 91); fire(new CompositionEvent("compositionstart")); input().value += "に"; fire(new CompositionEvent("compositionend", { data: "に" })); inserted("x");
+  const composed = await sentText(); check("Type, screen reader mode on: an IME's text, and what follows it at once, go once", composed === "にx", composed);
+  press("F6", 117); input().focus(); inserted("back"); const back = await sentText();
+  check("Type, screen reader mode on: text entered after F6 and back goes to the agent", back === "back", back);
+  forget(); store.delete("termMode");
   ctrl?.abort(); main().replaceChildren();
   return out;
 };

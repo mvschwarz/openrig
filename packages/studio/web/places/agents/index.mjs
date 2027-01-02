@@ -32,7 +32,7 @@ import { termConnection, frameFor } from "./term-socket.mjs";
 import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
 import { base64Of, sendablePicture, picturesOf, picturePaths, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords, insertPastedText } from "./pictures.mjs";   // pictures sent with a message
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
-import { announceOutput } from "./screen-reader.mjs";
+import { announceOutput, sendInsertedText } from "./screen-reader.mjs";
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { toldView } from "./told.mjs";   // the What it was told tab
@@ -2551,6 +2551,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         if (e.type === "keydown") { e.preventDefault(); el.querySelector('[data-wm="type"]').focus(); }
         return false;
       });
+      sendInsertedText(term);
     }
     // xterm draws each row a whole number of pixels tall, so the drawn screen can come out taller than the fit's estimate (on a real
     // box, 1280x720: 15.25 px drew 18 px rows, 432 px in a 401 px box, and Claude Code's prompt row fell out of view). So measure what was
