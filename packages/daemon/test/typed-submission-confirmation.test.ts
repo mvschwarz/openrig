@@ -320,7 +320,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const s = seat({ reports: false, otherHook: true });
     const result = await send(s, "hello there");
     expect(s.calls).toEqual(["paste:hello there", "enter"]);
-    expect(result).toMatchObject({ ok: true, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed" });
+    expect(result).toMatchObject({ ok: true, submission: "unconfirmed", submissionStaged: false, verified: false, outcome: "rendered-unconfirmed" });
     expect(result.warning).toContain("its input box reads empty, but Claude didn't report taking it");
   });
 
