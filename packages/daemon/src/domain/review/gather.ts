@@ -41,6 +41,7 @@ import { readProofArtifacts } from "./proof-io.js";
 import { evaluateStepDeadline } from "../workflow-deadline.js";
 import type { AgentActivityStore } from "../agent-activity-store.js";
 import { resolveNodeFileVia } from "../scope/node-file.js";
+import { readParentScope } from "../scope/mission-parent.js";
 
 export interface ReviewGathererDeps {
   db: Database.Database;
@@ -180,7 +181,8 @@ export class ReviewGatherer {
 
   private composeMissionInBatch(mission: string): ComposedMissionReview | null {
     const slices = this.indexer.list().filter((s) => s.missionId === mission);
-    if (slices.length === 0 && !this.missionDirExists(mission)) return null;
+    const missionDir = this.resolveMissionDir(mission, slices);
+    if (slices.length === 0 && !missionDir) return null;
     const nowIso = this.now();
     // The ledger's recorded-verdict green rides beside each composed review
     // (FR-7): the gatherer holds the artifacts, so it derives the mission-
@@ -195,9 +197,9 @@ export class ReviewGatherer {
         };
       })
       .filter((s): s is MissionSliceEntry => s !== null);
-    const missionMeta = this.readMissionMeta(mission);
+    const missionMeta = this.readMissionMeta(mission, missionDir);
     return composeMissionReview({
-      readiness: readMissionReadiness(path.join(this.indexer.slicesRoot, mission)),
+      readiness: readMissionReadiness(missionDir ?? path.join(this.indexer.slicesRoot, mission)),
       mission: { name: mission, id: missionMeta.id, title: missionMeta.title, intent: missionMeta.intent },
       slices: composed,
       missionAttention: this.attentionForTag(`mission:${mission}`, `slice:`),
@@ -246,7 +248,7 @@ export class ReviewGatherer {
     }
     const mission = scope.slice("mission:".length);
     const slices = this.indexer.list().filter((s) => s.missionId === mission);
-    if (slices.length === 0 && !this.missionDirExists(mission)) return null;
+    if (slices.length === 0 && !this.resolveMissionDir(mission, slices)) return null;
     // C3 (pm ruling i): mission-tag-DIRECT membership — `mission:X`-tagged
     // active work counts even when its slice tag isn't indexed, so a
     // dir-exists/zero-indexed mission no longer composes a confident-empty
@@ -335,15 +337,78 @@ export class ReviewGatherer {
     }
   }
 
-  private missionDirExists(mission: string): boolean {
-    // The indexer knows slices; a slice-less mission still composes (empty board).
-    return this.indexer.list().some((s) => s.missionId === mission);
+  private isDirectory(absPath: string): boolean {
+    try {
+      return fs.statSync(absPath).isDirectory();
+    } catch {
+      return false;
+    }
   }
 
-  private readMissionMeta(mission: string): { id: string | null; title: string; intent: string | null; missionDir: string | null } {
-    const anySlice = this.indexer.list().find((s) => s.missionId === mission);
-    if (anySlice) {
-      const missionDir = path.dirname(path.dirname(anySlice.slicePath));
+  private isFile(absPath: string): boolean {
+    try {
+      return fs.statSync(absPath).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  private isMissionDirectory(dir: string, rootPhysicalPath: string): boolean {
+    if (
+      this.isDirectory(path.join(dir, "slices")) ||
+      this.isFile(path.join(dir, "mission.yaml"))
+    ) {
+      return true;
+    }
+    if (this.isFile(path.join(dir, "slice.yaml"))) return false;
+    if (this.isFile(path.join(dir, "MISSION_BRIEF.md"))) return true;
+    try {
+      return readParentScope(rootPhysicalPath, { onInvalid: () => {} }).some(
+        (node) => node.kind === "mission" && node.path === dir && node.parent !== null,
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Resolve a mission's directory from its indexed slices or, for a slice-less
+   *  mission, directly under the indexer's resolved physical roots. */
+  private resolveMissionDir(
+    mission: string,
+    slices?: ReadonlyArray<{ missionId: string | null; slicePath: string }>,
+  ): string | null {
+    const anySlice = slices ? slices[0] : this.indexer.list().find((s) => s.missionId === mission);
+    if (anySlice) return path.dirname(path.dirname(anySlice.slicePath));
+    if (!this.indexer.isReady()) return null;
+    if (this.indexer.missionId && this.indexer.missionId !== mission) return null;
+    if (!mission || mission === "." || mission === ".." || mission.includes("/") || mission.includes("\\") || mission.includes("\0")) {
+      return null;
+    }
+    const seenPhysicalRoots = new Set<string>();
+    for (const root of this.indexer.configuredRootResolutions()) {
+      if (root.status !== "ok" || !root.physicalPath) continue;
+      if (seenPhysicalRoots.has(root.physicalPath)) continue;
+      seenPhysicalRoots.add(root.physicalPath);
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(root.physicalPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const entry = entries.find((e) => e.name === mission && e.isDirectory());
+      if (!entry) continue;
+      const candidate = path.join(root.physicalPath, entry.name);
+      if (this.isMissionDirectory(candidate, root.physicalPath)) return candidate;
+    }
+    return null;
+  }
+
+  private readMissionMeta(
+    mission: string,
+    resolvedMissionDir?: string | null,
+  ): { id: string | null; title: string; intent: string | null; missionDir: string | null } {
+    const missionDir = resolvedMissionDir !== undefined ? resolvedMissionDir : this.resolveMissionDir(mission);
+    if (missionDir) {
       const readme = resolveNodeFileVia(missionDir, (p) => this.readFile(p))?.content ?? null;
       const fm = this.parseFrontmatter(readme);
       // FR-8: the brief's "What & why" projects VERBATIM as the intent opener.
