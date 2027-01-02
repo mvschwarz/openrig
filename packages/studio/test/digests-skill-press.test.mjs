@@ -65,6 +65,19 @@ test("a finished post renders as Markdown with only the Press fields, and Studio
   assert.deepEqual(n.piece.needs, ["ND-0141"]); assert.match(n.piece.body, /\[The pricing call\]\(\/needs\?ref=ND-0141\)/);
 });
 
+test("a draft's date, author or workstream can't add front-matter keys of its own", { skip }, () => {
+  const at = new Date(`${DAY}T06:00:00Z`);
+  const parsed = (d) => press.parsePiece(`${DAY}/posts/app-team.md`, renderPost(d, { press, at }), null);
+  // A newline in the author would otherwise start a new "key: value" line: an extra needs list, a forged author.
+  assert.equal(parsed(draft({ author: "builder@demo\nneeds: [ND-0001]" })).ok, false, "a newline in the author is not a header key");
+  assert.equal(parsed(draft({ date: `${DAY}\nneeds: [ND-0001]` })).ok, false, "a newline in the date is not a header key");
+  assert.equal(parsed(draft({ lines: [{ who: "builder@demo", workstream: "launch\nneeds: [ND-0001]", what: "Built checkout." }] })).ok, false, "a newline in the workstream is not a header key");
+  // The legitimate values still parse to themselves.
+  const ok = parsed(draft());
+  assert.equal(ok.ok, true, JSON.stringify(ok.reasons));
+  assert.deepEqual([ok.piece.date, ok.piece.author, ok.piece.workstream], [DAY, "builder@demo", "launch"]);
+});
+
 test("a post with no title or no sentence isn't ready, with every reason", () => {
   const why = postGaps(draft({ title: " ", lines: [{ what: "" }] }));
   assert.equal(why.length, 2);
