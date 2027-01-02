@@ -29,7 +29,7 @@ import { type HubCarriedMessage, connectMcpHub, keptHubConnect, HubError, hubAtt
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, closedOnHubWords, forgetHubHolds, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
-import { listNetworkPeers, listNetworkReports, REPORTS_READ, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
+import { deliverCarriedMessages, listNetworkPeers, listNetworkReports, REPORTS_READ, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
 import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
@@ -6691,8 +6691,10 @@ describe("network connector", () => {
       const unreadable = new Set<string>();
       // What a read hands over with its own answer (the hub's carried messages ride every result), and a read held until released.
       const handsOver = new Map<string, () => HubCarriedMessage[]>(), held = new Map<string, Promise<void>>();
+      // A read whose answer is taken, then held on its way (once): its snapshot is older than what the hub holds by the time it lands.
+      const late = new Map<string, Promise<void>>(), waiting = new Set<string>();
       beforeEach(() => {
-        notes.clear(); carry = []; teamReads = 0; teamFails = 0; teamHangs = false; unreadable.clear(); handsOver.clear(); held.clear();
+        notes.clear(); carry = []; teamReads = 0; teamFails = 0; teamHangs = false; unreadable.clear(); handsOver.clear(); held.clear(); late.clear(); waiting.clear();
         deps.connect = async (url, token, signal) => {
           const session = await hub.connect(url, token, signal);
           const mine = carry; carry = [];
@@ -6705,6 +6707,8 @@ describe("network connector", () => {
               const people = ns.filter((n) => n.byConnection === DANA || n.byConnection === LEE);
               const last = people.at(-1);
               mine.push(...(handsOver.get(id)?.() ?? []));
+              const gate = late.get(id);
+              if (gate) { late.delete(id); waiting.add(id); await gate; waiting.delete(id); }
               return { ...it, ...(ns.length ? { notes: ns } : {}), ...(last ? { personNote: { by: last.byConnection === DANA ? "Dana" : "Lee", at: last.at, text: last.text } } : {}) };
             },
             team: async (rig?: string) => {
@@ -7392,6 +7396,63 @@ describe("network connector", () => {
         expect(danaSaid()).toEqual(["Dana noted on your network request: One more thing."]);
         expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-owed-ended'").get()).toEqual({ settled: 1, outcome: "done" });
         expect(repo.getById("req-owed-ended")).toMatchObject({ state: "done", resolution: "Fine." });
+      });
+
+      const until = async (ready: () => boolean) => { for (let i = 0; i < 400 && !ready(); i++) await new Promise((r) => setTimeout(r, 5)); expect(ready()).toBe(true); };
+      const release = () => { let open!: () => void; return { gate: new Promise<void>((r) => { open = r; }), open: () => open() }; };
+
+      // Red before: the pass had listed its receipts before the note was owed, so it reached X with no mark, settled it closed here
+      // without a read, and the note was spent.
+      it("a note owed on a request while a pass is busy with another one is read by that pass, not retired by it", async () => {
+        const b = bind();
+        await send(b.id, "req-first"); await send(b.id, "req-behind");
+        const Y = networkHubRequestId(b, "req-first"), X = networkHubRequestId(b, "req-behind");
+        close(b, "req-behind");
+        const y = release(); late.set(Y, y.gate);
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const running = pass(b.id);
+        await until(() => waiting.has(Y));
+        // While the pass waits on Y: a person's note on X, whose carried copy a route's read brings, and whose writes fail now.
+        note(X, DANA, "Check the totals.");
+        const writes = failingWrites();
+        carry = [copyOf(X, "Dana", lastAt(X), "Check the totals.")];
+        await listNetworkPeers(deps, bindings.get(b.id)!);
+        expect(writes.state.failed).toBeGreaterThanOrEqual(2);
+        writes.state.failing = false;
+        y.open();
+        await running;
+        await pass(b.id);
+        writes.restore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Check the totals."]);
+        expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-behind'").get()).toEqual({ settled: 1, outcome: "local_closed" });
+      });
+
+      // Red before: the second note's owed mark found the first one's and kept nothing, and the older read then delivered the first
+      // note and settled the request.
+      it("a second note owed while the owed request's own read is on its way keeps it owed: both arrive, each once", async () => {
+        const b = bind(), X = await closedHere(b, "req-two-owed");
+        note(X, DANA, "First: the totals.");
+        const writes = failingWrites();
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        carry = [copyOf(X, "Dana", lastAt(X), "First: the totals.")];
+        await listNetworkPeers(deps, bindings.get(b.id)!);
+        writes.state.failing = false;
+        // The pass reads X's notes (the first only), and its answer is held on its way.
+        const x = release(); late.set(X, x.gate);
+        const running = pass(b.id);
+        await until(() => waiting.has(X));
+        note(X, DANA, "Second: the dates.");
+        writes.state.failing = true;
+        carry = [copyOf(X, "Dana", lastAt(X), "Second: the dates.")];
+        await listNetworkPeers(deps, bindings.get(b.id)!);
+        writes.state.failing = false;
+        x.open();
+        await running;
+        await pass(b.id);
+        await pass(b.id);
+        writes.restore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: First: the totals.", "Dana noted on your network request: Second: the dates."]);
+        expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-two-owed'").get()).toEqual({ settled: 1, outcome: "local_closed" });
       });
 
       // Red before: the latest person's note was matched by time and words alone, so Dana's note (the first alike) was cached as Lee's.
@@ -10679,6 +10740,35 @@ describe("network connector", () => {
         warn.mockRestore();
         const notesHere = db.prepare("SELECT qitem_id FROM queue_items WHERE qitem_id LIKE 'qitem-netnote-%'").all().map((r: any) => repo.getById(r.qitem_id)!);
         expect(notesHere.map((i) => [i.destinationSession, i.summary])).toEqual([[NEW, "Dana noted on your network request: Use the new template."]]);
+      });
+
+      // Red before: the note's seat came from the request as read before the hub answered, so a carry meanwhile still left it at the old seat.
+      it.each(["answers", "doesn't answer (the message goes as it is)"] as const)("a note whose read is on its way when the binding is carried, with no continuation, reaches the new seat once: the read %s", async (how) => {
+        const { held, oldNode, lab } = await heldSeat();
+        const hubId = "qitem-netout-unanswered";
+        await repo.create({ qitemId: "req-unanswered", sourceSession: OLD, destinationSession: OPENRIG_SENDER, body: "Review the release notes", nudge: false });
+        const at = new Date().toISOString();
+        db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256, created_at, hub_created_at)
+          VALUES ('req-unanswered', ?, ?, ?, ?, ?, ?, ?, ?, 'sha', ?, ?)`).run(held.id, oldNode, MCP, `${OLD}@${HOST}`, HELD, PEER, PEER_CONNECTION, hubId, at, at);
+        hub.add(hubId, "Review the release notes", PEER, PEER_CONNECTION);
+        const words = "Use the new template.";
+        // The carried read, under way when the seat's rename is carried: its answer lands after the carry.
+        const read: HubConnect = async (url, token, signal) => {
+          const session = await hub.connect(url, token, signal);
+          return { ...session, show: async (id: string) => {
+            relaunchRenamed(lab, oldNode);
+            expect((await carry(NEW, held.id)).status).toBe(200);
+            if (how !== "answers") throw new HubError("unavailable", "The hub didn't answer.");
+            const it = await session.show(id);
+            return { ...it, notes: [{ id: "tr-during-carry", at, by: "dana@n-net", byConnection: "con_dana", text: words }], personNote: { by: "Dana", at, text: words } };
+          } };
+        };
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await deliverCarriedMessages({ ...deps, connect: read }, held, [{ id: "msg-during-carry", from: "Dana", text: `A note on your request "Review the release notes": ${words}`, thread: hubId, at }], "tok-held");
+        warn.mockRestore();
+        const items = db.prepare("SELECT qitem_id FROM queue_items WHERE qitem_id LIKE 'qitem-netnote-%' OR qitem_id LIKE 'qitem-netmsg-%'").all().map((r: any) => repo.getById(r.qitem_id)!);
+        expect(items.map((i) => i.destinationSession)).toEqual([NEW]);
+        expect(items[0]!.summary).toBe(`Dana noted on your network request: ${words}`);
       });
 
       // The second: the new seat hands the wait on, deliberately, while the read that brings the note waits on the hub.

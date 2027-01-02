@@ -87,11 +87,18 @@ const REQUEST_LIMIT = 50;
 const HUB_FINAL = new Set(["done", "canceled", "denied", "failed"]);
 const LOCAL_CLOSED = new Set(["done", "canceled", "denied", "failed", "handed-off"]);
 /** A request's receipt whose notes a carried message brought but couldn't be delivered here: reconcile reads the request's notes again
- *  before it settles, whatever happens to its local item meanwhile. One opened again after it settled keeps its outcome after a colon
- *  (`notes_owed:done`), given back when it settles again. */
+ *  before it settles, whatever happens to its local item meanwhile. Each note owed writes a new mark (`notes_owed@<mark>`), so a read that
+ *  began before it can't settle it (settle compares). One opened again after it settled keeps its outcome after a colon
+ *  (`notes_owed@<mark>:done`), given back when it settles again. */
 const NOTES_OWED = "notes_owed";
-const owedOutcome = (outcome: string | null): string | null | undefined =>
-  outcome === NOTES_OWED ? null : outcome?.startsWith(`${NOTES_OWED}:`) ? outcome.slice(NOTES_OWED.length + 1) : undefined;
+let owedMarks = 0;
+const owedMark = (outcome: string | null | undefined): string =>
+  `${NOTES_OWED}@${Date.now().toString(36)}.${(++owedMarks).toString(36)}${outcome && outcome !== "local_closed" ? `:${outcome}` : ""}`;
+function owedOutcome(outcome: string | null): string | null | undefined {
+  if (outcome !== NOTES_OWED && !outcome?.startsWith(`${NOTES_OWED}@`) && !outcome?.startsWith(`${NOTES_OWED}:`)) return undefined;
+  const colon = outcome.indexOf(":");
+  return colon < 0 ? null : outcome.slice(colon + 1);
+}
 /** How many local handoffs a local item's chain is followed through, for its result and its turn to report. */
 export const FINAL_ITEM_HOPS = 20;
 
@@ -1350,10 +1357,17 @@ function settleNeverSentMirror(deps: NetworkRequestDeps, receipt: RequestRow, no
   return true;
 }
 
+/** Settles a request's receipt, only as the caller read it: a note owed on it since (a carried message's delivery that failed while this
+ *  was being decided) keeps it unsettled and owed, with this outcome kept to give back, so the next pass reads its notes first. */
 function settle(deps: NetworkRequestDeps, receipt: RequestRow, outcome: string, now: () => Date, lastError: string | null = null): void {
   releaseDeadContinuation(deps, receipt, outcome === "unknown" ? lastError ?? "The request cannot be reconciled here." : undefined);
-  deps.db.prepare("UPDATE network_requests SET settled_at = ?, outcome = ?, last_error = ? WHERE local_qitem_id = ?")
-    .run(now().toISOString(), outcome, lastError, receipt.local_qitem_id);
+  const done = deps.db.prepare("UPDATE network_requests SET settled_at = ?, outcome = ?, last_error = ? WHERE local_qitem_id = ? AND outcome IS ?")
+    .run(now().toISOString(), outcome, lastError, receipt.local_qitem_id, receipt.outcome).changes;
+  if (done) return;
+  const row = deps.db.prepare("SELECT settled_at, outcome FROM network_requests WHERE local_qitem_id = ?").get(receipt.local_qitem_id) as Pick<RequestRow, "settled_at" | "outcome"> | undefined;
+  if (!row || row.settled_at || owedOutcome(row.outcome) === undefined) return;
+  deps.db.prepare("UPDATE network_requests SET outcome = ?, last_error = COALESCE(?, last_error) WHERE local_qitem_id = ? AND settled_at IS NULL AND outcome IS ?")
+    .run(owedMark(owedOutcome(row.outcome) ?? outcome), lastError, receipt.local_qitem_id, row.outcome);
 }
 
 /** A request's last error, said by the binding that holds it: an attempt whose binding no longer holds the request (a replacement
@@ -1647,8 +1661,11 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
   }
   const open = deps.db.prepare(`SELECT * FROM network_requests WHERE binding_id = ? AND settled_at IS NULL
     ORDER BY COALESCE(checked_at, ''), created_at LIMIT ?`).all(binding.id, REQUEST_LIMIT) as RequestRow[];
-  for (const receipt of open) {
+  for (const listed of open) {
     if (!live()) break;
+    // As it is now: a note owed on it since the list was read (a carried message's delivery that failed meanwhile) is read in this pass.
+    const receipt = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ? AND binding_id = ? AND settled_at IS NULL").get(listed.local_qitem_id, binding.id) as RequestRow | undefined;
+    if (!receipt) continue;
     // Every request read takes its turn, held ones included, so a backlog of held ones never fills the batch: each is moved
     // to the back of the line here before anything else is decided.
     deps.db.prepare("UPDATE network_requests SET checked_at = ? WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
@@ -2027,7 +2044,9 @@ function noteRecipient(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, bindi
   const wait = continuation(deps, target.receipt);
   const end = wait ? handoffChain(deps.queueRepo, wait).at(-1)! : null;
   if (end && !LOCAL_CLOSED.has(end.state) && end.destinationSession !== OPENRIG_SENDER) return end.destinationSession;
-  return currentSession(deps.db, target.receipt.node_id || binding.nodeId) ?? target.local.sourceSession;
+  // The request's node as it is now, not as read before the hub answered: a carry meanwhile moves it to the new node.
+  const node = (deps.db.prepare("SELECT node_id FROM network_requests WHERE local_qitem_id = ?").get(target.receipt.local_qitem_id) as { node_id: string } | undefined)?.node_id;
+  return currentSession(deps.db, node || target.receipt.node_id || binding.nodeId) ?? target.local.sourceSession;
 }
 
 /** Brings a person's note (or any direct message the hub handed this binding) to the seat it's for: a note on the seat's own
@@ -2108,13 +2127,14 @@ export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db"
     try {
       const row = deps.db.prepare("SELECT settled_at, outcome, mirror_of FROM network_requests WHERE local_qitem_id = ?").get(receipt.local_qitem_id) as
         Pick<RequestRow, "settled_at" | "outcome" | "mirror_of"> | undefined;
-      if (row && owedOutcome(row.outcome) !== undefined && !row.settled_at) return;
       const local = row ? deps.queueRepo.getById(receipt.local_qitem_id) : null;
+      // A new mark each time, an unsettled one already owed included: a read already under way, which may not hold this note, can't settle it.
       const changed = !row ? 0
-        : !row.settled_at ? deps.db.prepare("UPDATE network_requests SET outcome = ? WHERE local_qitem_id = ? AND settled_at IS NULL AND outcome IS NULL").run(NOTES_OWED, receipt.local_qitem_id).changes
+        : !row.settled_at ? (row.outcome === null || owedOutcome(row.outcome) !== undefined
+          ? deps.db.prepare("UPDATE network_requests SET outcome = ? WHERE local_qitem_id = ? AND settled_at IS NULL AND outcome IS ?").run(owedMark(owedOutcome(row.outcome)), receipt.local_qitem_id, row.outcome).changes : 0)
         : !row.mirror_of && row.outcome !== "refused" && local && LOCAL_CLOSED.has(local.state)
           ? deps.db.prepare("UPDATE network_requests SET settled_at = NULL, outcome = ? WHERE local_qitem_id = ? AND settled_at IS NOT NULL AND outcome IS ?")
-            .run(row.outcome && row.outcome !== "local_closed" ? `${NOTES_OWED}:${row.outcome}` : NOTES_OWED, receipt.local_qitem_id, row.outcome).changes
+            .run(owedMark(row.outcome), receipt.local_qitem_id, row.outcome).changes
           : 0;
       if (!changed) leaveCarried(binding.id, [message]);
     } catch (error) {
