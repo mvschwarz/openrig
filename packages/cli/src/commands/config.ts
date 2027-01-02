@@ -3,6 +3,7 @@ import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSe
 import { initWorkspaceCommand } from "./config-init-workspace.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
+import { markNeedsNoDaemon } from "../selected-home.js";
 
 /** The settings `rig daemon startup on` writes into the unit or agent (daemon-startup.ts): a daemon the OS manager starts
  *  takes them from there, not from config.json. */
@@ -154,7 +155,9 @@ Keys:
   policies.idle_gate_qitem.scan_interval_seconds
   policies.idle_gate_qitem.active_wake_interval_seconds
   policies.seat_scale.*  enabled, observe, idle_threshold_minutes (60–525600, default 240),
-                         max_reaps_per_24h (1–10000, default 12), protected_rigs, opt_in_rigs
+                         max_reaps_per_24h (1–10000, default 12), protected_rigs, opt_in_rigs,
+                         on_demand_quiet_seconds (30–86400, default 120: how long an on_demand seat
+                         waits after its work before it sleeps)
                          (the idle-seat reaper's opt-in policy; off by default)
   snapshots.periodic.*   enabled, interval_seconds, retention_keep
   queue.*                pickup_stall_threshold_minutes (S04 pickup-receipt stall threshold),
@@ -200,6 +203,10 @@ Keys:
                          functions or aliases may be absent. On omits that override; it doesn't force login shells,
                          and a login file that sets PATH outright can then hide rig. Applies at each seat's next
                          launch; a restart in place keeps the running choice.
+  launch.claude_sideload  Claude seats load OpenRig's plugin folders through CLAUDE_CODE_PLUGIN_DIRS (default on).
+                         Turn it off for a Claude login whose managed settings set disableSideloadFlags: seats then
+                         start without those folders, get their skills as a list of files to read, sent at startup,
+                         and each launch names what it couldn't deliver. Applies at each seat's next launch.
   terminal.inherit_tmux_environment  inherit stored tmux global values for new agents and successors (default off)
                          POSIX launches otherwise start from daemon + seat environment, preserving shell startup.
                          Turn on for custom setups that intentionally rely on tmux globals. Running agents are unchanged.
@@ -372,7 +379,8 @@ Precedence: CLI flag > environment variable > config file > default`)
       }
     });
 
-  cmd.addCommand(getCmd);
+  // `config get` only reads the store, so it runs for a selected home that names no daemon; `config set` probes one.
+  cmd.addCommand(markNeedsNoDaemon(getCmd));
   cmd.addCommand(setCmd);
   cmd.addCommand(resetCmd);
   cmd.addCommand(initWorkspaceCommand(configPath));

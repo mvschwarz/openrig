@@ -531,7 +531,7 @@ export class PsmuxAdapter extends TmuxAdapter {
 
   /** Launch through a private script the pane's own shell (PowerShell, cmd or a POSIX shell) reads and removes. */
   protected override async sendShellCommandUnchecked(target: string, command: string, beforeInput: (() => void) | undefined,
-    _options: TmuxShellCommandOptions, observedPane: string): Promise<TmuxResult> {
+    options: TmuxShellCommandOptions, observedPane: string): Promise<TmuxResult> {
     const paneShell = pathBaseName(await this.getPaneCommand(observedPane) ?? "").toLowerCase().replace(/\.exe$/, "").replace(/^-/, "");
     const posix = ["bash", "sh", "dash", "zsh", "ksh"].includes(paneShell);
     if (!["pwsh", "powershell", "cmd"].includes(paneShell) && !posix) {
@@ -554,6 +554,9 @@ export class PsmuxAdapter extends TmuxAdapter {
       const exit = paneShell === "cmd" || posix ? "if ($?) { exit $LASTEXITCODE }; exit 1\n" : "";
       await this.fileOps.writeFile(script, `Remove-Item -LiteralPath ${powershellQuote(script)}\n${command}\n${exit}`, { mode: 0o600, flag: "wx" });
       created = true;
+      // The exact line about to be typed, reported as the base adapter does, so a caller can tell this launch's own echo
+      // from a frame the pane kept from before it.
+      options.onInvocation?.(invocation);
       const prompt = await this.launchPrompt(observedPane);
       const text = await this.guardedInput(target, (pane, check) => this.sendTextUnchecked(pane, invocation,
         () => { check(); beforeInput?.(); }, paneShell !== "cmd"));

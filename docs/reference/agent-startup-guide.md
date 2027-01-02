@@ -62,6 +62,34 @@ selection down once and presses Enter only after it reads the focus on "Yes". An
 set, a prompt drawn without a cursor or a focus that does not reach "Yes" gets no confirmation.
 A fresh launch still stops at the trust prompt for you to answer.
 
+## Claude's own notes folder
+
+When `permissions.blockWritesOutsideWorkingDirectories` is `true` in a user, project,
+local or launch settings source OpenRig already reads, OpenRig adds only this seat's
+`<topology.root>/rigs/<rig>/seats/<seat>` folder to the launch's
+`permissions.additionalDirectories` through `--settings`. This gives file access;
+it does not trust the folder or load its skills, commands or agents. Claude's
+permission mode and explicit deny rules still apply. With no known true value,
+OpenRig adds no folder and does not resolve or create it.
+
+Managed-only policy is not inspected: an administrator can list the notes folder
+in Claude's own `permissions.additionalDirectories` when that policy alone enables
+the block. `--bare` and `--safe-mode` receive no automatic folder.
+
+Each start, fork, resume and in-place restart prepares the destination seat's
+current folder. OpenRig rebuilds its addition from the saved original settings
+source, so a moved topology or an unsafe, symlinked folder drops the old automatic
+entry. Directories you authored stay. An unreadable source or a private staging
+failure leaves the original settings in place and reports the failure.
+If a private staged settings file loses its `.source` sidecar, OpenRig retains
+the staged file with a warning; its old automatic folder may still be granted.
+
+The launch notice names an actually added folder. `rig seat status <seat>` shows
+`Notes folder added at launch: ...`; `--json` records it under
+`permissions.lastLaunchArguments.claudeNotesFolder`. This records launch arguments,
+not proof that the running Claude enforces the access. A restart preview leaves
+that record unchanged.
+
 ## Continue a Codex fork whose child ID arrived late
 
 For a member with `session_source.mode: fork`, OpenRig waits for Codex's new
@@ -1023,6 +1051,53 @@ The compaction preparation and command-submission tests cover manual and automat
 long paths and instructions, settings changed during preparation, directory failures and
 late maps after cancellation or expiry. They use synthetic delivery and filesystem fixtures;
 they do not prove a live Claude session's permission choices or compaction behavior.
+
+### Claude restore audit delivery
+
+`policies.claude_compaction.post_restore_audit_mode` defaults to `separate`: the restore request is
+followed by the existing read-depth audit turn. To include the audit in the restore request instead:
+
+```sh
+rig config set policies.claude_compaction.post_restore_audit_mode with_restore
+```
+
+This instance-wide policy applies to new manual and automatic Claude compaction attempts. Each attempt
+retains its chosen mode through retries and daemon restarts; changing the setting does not change an
+in-flight attempt. The environment override is `OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE`.
+Reset the key, or set it to `separate`, to restore the default for new attempts.
+
+In `with_restore`, the first restore request asks for a short `RESTORED-…md` note beside that attempt's
+restore map. It replaces the skill's read-depth table with that note and omits the factory
+`post_restore_audit_instruction`, even if that default text was saved unchanged in config. Non-default
+custom instructions still apply and can require their own table. The held packet's release command
+remains in the restore request. Journal writes stay best-effort: a failed write does not withhold the
+restore. If no record can be saved, recovery after a daemon restart has the existing journal limitation.
+
+An unconfirmed restore submission remains held, even if the pane later reads ready. It may still be
+staged in the input box; readiness is not delivery proof. OpenRig records that uncertainty across a
+restart and pastes neither a second restore nor a separate audit. The operator inspects the pane
+before deciding whether to submit it, then cancels the managed attempt to release its hold.
+
+After delivery, combined completion uses the audit's normal presence/runtime checks and idle wait,
+including its draft policy and bounded unknown-activity allowance. An earlier idle hook cannot
+authorize combined completion; it reads pane readiness. After two failed unknown polls,
+the next poll may end the hold with unverified activity; it logs that caveat and records no usage
+receipt. Known work and real prompts still wait. Completion types nothing. Queue wakes and
+parked-owner reminders remain held until this check finishes; notes remain uptake evidence only.
+Usage otherwise requires an available sample newer than the restore request. As with the normal
+audit, an early idle reading can finish before the model starts; this is no proof of reading.
+Disabling automatic compaction holds completion for automatic attempts; an operator-started attempt
+remains allowed. An unresolved conversation identity holds either until the identity permits it or
+the attempt is cancelled. Existing context-threshold notices apply.
+The saved wait uses the existing audit phase, so rollback to an older daemon can send its legacy
+audit. Completed records are dropped as in separate mode, including after failed writes; no extra
+completion retry list is kept.
+
+Delivery does not prove uptake. OpenRig keeps its existing check for a note newer than the map in
+this attempt's folder, including after a restart, and reports unknown uptake if none appears. An older
+note never selects a mode or suppresses a request. As before, `--skip-map` without a completed map
+has no map-based uptake check. These paths are covered with synthetic transport and filesystem tests;
+they do not establish how a live Claude session follows the instruction.
 
 ### Codex compaction and sizing
 

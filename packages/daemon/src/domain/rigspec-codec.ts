@@ -154,6 +154,7 @@ export class RigSpecCodec {
       if (pod.startup) p["startup"] = serializeStartupBlock(pod.startup);
       // #2829 slice 1: the pod-level cold-start default round-trips too.
       if (pod.coldStart !== undefined) p["cold_start"] = pod.coldStart;
+      if (pod.onDemand !== undefined) p["on_demand"] = pod.onDemand;
 
       p["members"] = pod.members.map((m) => {
         const member: Record<string, unknown> = {
@@ -174,6 +175,8 @@ export class RigSpecCodec {
         if (m.permissionPolicy) member["permission_policy"] = m.permissionPolicy;
         if (m.claudePermissions !== undefined) member["claude_permissions"] = m.claudePermissions;
         if (m.claudeAutoMode !== undefined) member["claude_auto_mode"] = m.claudeAutoMode;
+        if (m.claudeDenyInsteadOfPrompting !== undefined) member["claude_deny_instead_of_prompting"] = m.claudeDenyInsteadOfPrompting;
+        if (m.claudeDeniedMcpServers !== undefined) member["claude_denied_mcp_servers"] = m.claudeDeniedMcpServers;
         if (m.claudeTokenRef) member["claude_token"] = { label: m.claudeTokenRef.label, file: m.claudeTokenRef.tokenFile };
         if (m.claudeMcp !== undefined) member["claude_mcp"] = m.claudeMcp;
         if (m.codexPermissions !== undefined) member["codex_permissions"] = m.codexPermissions;
@@ -206,6 +209,7 @@ export class RigSpecCodec {
         }
         // #2829 slice 1: the cold-start opt-in round-trips with the rest of the member.
         if (m.coldStart !== undefined) member["cold_start"] = m.coldStart;
+        if (m.onDemand !== undefined) member["on_demand"] = m.onDemand;
         return member;
       });
 
@@ -270,6 +274,8 @@ export class LegacyRigSpecCodec {
         if (node.advisor != null) n["advisor"] = node.advisor;
         if (node.claudePermissions !== undefined) n["claude_permissions"] = node.claudePermissions;
         if (node.claudeAutoMode !== undefined) n["claude_auto_mode"] = node.claudeAutoMode;
+        if (node.claudeDenyInsteadOfPrompting !== undefined) n["claude_deny_instead_of_prompting"] = node.claudeDenyInsteadOfPrompting;
+        if (node.claudeDeniedMcpServers !== undefined) n["claude_denied_mcp_servers"] = node.claudeDeniedMcpServers;
         if (node.claudeTokenRef) n["claude_token"] = { label: node.claudeTokenRef.label, file: node.claudeTokenRef.tokenFile };
         if (node.claudeMcp !== undefined) n["claude_mcp"] = node.claudeMcp;
         if (node.codexPermissions !== undefined) n["codex_permissions"] = node.codexPermissions;

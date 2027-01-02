@@ -21,7 +21,8 @@
 //
 // ## Attributes
 //   place-name       The current network's (or place's) name, shown on the chooser.
-//   place-state      The chooser dot: "ok" (green), "wait" (amber), "bad" (red), "idle" (grey), "off" or "none" (a hollow ring). Unset:
+//   place-state      The chooser dot: "ok" (green), "wait" (amber), "bad" (red), "idle" (grey), "off" or "none" (a hollow ring),
+//                    "hidden" (no dot at all, and no space for one: a place that isn't one network, such as a list of them; 1.38.2). Unset:
 //                    the place-kind colour (1.7.x). "idle" (last known) also greys the name (1.16.1).
 //   no-network       Present: the chooser says there is no network (a self-hosted machine with none): the words of `no-network-label`
 //                    (default "No network") and a hollow dot. place-name is ignored while it's set. With places slotted (e.g. "Create a
@@ -51,9 +52,20 @@
 //                    the window at normal zoom), or (1.36.2) while a text field of this page has focus on a touch screen. The bottom bar
 //                    isn't drawn meanwhile. Read it; don't set it.
 //   has-tools, has-sidebar  Reflected state: whether those regions have anything in them. Read them; don't set them.
+//   topline          Present (1.40.0): the header is one "where you are" line: the mark (no product name), slot "crumbs-lead" and a "›",
+//                    the chooser, slot "crumbs"; at the right, slot "from" before Help. Narrow: only a slotted [data-back] crumb ("‹ <parent>")
+//                    and the current one ([aria-current]; else the chooser), each at least 40px tall; "crumbs-lead" and "from" aren't shown.
+//   has-lead, has-crumbs, has-deep, has-from  Reflected state (1.40.0): whether those parts have anything (has-deep: a crumb that isn't
+//                    a back link or a separator). Read them; don't set them.
 //
 // ## Slots
 //   brand            Replaces the shell's own O mark and product name, top left. Leave it empty for the app header.
+//   crumbs-lead      (1.40.0, with topline) Before the chooser: the level above the network (e.g. an <a> "My networks").
+//   crumbs           (1.40.0, with topline) After the chooser: the levels below it, outermost first, as <a>/<button> items with
+//                    <span class="ors-sl">›</span> between them; the current one carries aria-current="page"; one [data-back] <a> ("‹") is
+//                    the narrow back link (hidden wide).
+//   from             (1.40.0, with topline) At the right, before Help: where the page is looked at from (e.g. "on openrig.ai", or a
+//                    "Viewing from <b>machine</b> ⌄" button and its menu). Wide only; narrow, put it in the chooser's list.
 //   help             Top right, before the actions (e.g. a Help link). Wide only. A slotted <a> takes the header's link look.
 //   header-actions   Top right, last (e.g. the account button: the kit's .or-avatar).
 //   places           The chooser's list: the consumer's links (networks, never machines). Each top-level slotted <a>/<button> is styled as
@@ -114,7 +126,7 @@
 //     <h2 slot="places">Your networks</h2>
 //     <a slot="places" href="/" aria-current="page">Example network</a>
 //     <hr slot="places">
-//     <a slot="places" href="https://network.example/">All networks</a>
+//     <a slot="places" href="https://network.example/">My networks</a>
 //     <a slot="tools" href="/" ><or-icon name="home" size="20"></or-icon><span>Home</span></a>
 //     <a slot="tools" href="/agents" aria-current="page"><or-icon name="agents" size="20"></or-icon><span>Agents</span></a>
 //     <a slot="tools" href="/needs"><or-icon name="needs-you" size="20"></or-icon><span>Needs you</span><span class="or-badge">2</span></a>
@@ -183,6 +195,7 @@ const CSS = `
 /* 1.16.1: "idle" is a network shown as last known (the site out of reach): its name takes the muted ink too, not only the dot. */
 :host([place-state="idle"]) .ors-label { color: var(--_muted); }
 :host([place-state="off"]), :host([place-state="none"]), :host([no-network]) { --_dot: transparent; --_dot-ring: var(--_ph); }
+:host([place-state="hidden"]) .ors-dot { display: none; }
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 :focus { outline: none; }
@@ -283,6 +296,38 @@ const CSS = `
 :host([narrow][rail-open]) .ors-scrim { display: block; position: absolute; inset: 0; z-index: 4; background: transparent; cursor: default; }
 :host([narrow]) .ors-main { padding: 0 var(--_gutter); }
 .ors-switch { position: relative; min-width: 0; }
+/* The top line (1.40.0, [topline]): one row, left = what you're looking at, right = where from. The last part never shortens; the
+   middle ones do first. Narrow: only the slotted [data-back] ("‹ <parent>") and the current part ([aria-current]), each >= 40px. */
+.ors-line { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 0 1 auto; }
+.ors-lead, .ors-crumbs { display: none; align-items: center; gap: 8px; min-width: 0; }
+:host([topline][has-lead]) .ors-lead, :host([topline][has-crumbs]) .ors-crumbs { display: flex; }
+.ors-sl, .ors-crumbs ::slotted(.ors-sl) { color: var(--_text2); flex: none; }
+.ors-lead ::slotted(a), .ors-crumbs ::slotted(a), .ors-crumbs ::slotted(button) { color: var(--_text2); text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; font: inherit; font-size: 15px; background: none; border: 0; padding: 0; cursor: pointer; }
+.ors-lead ::slotted(a:hover), .ors-crumbs ::slotted(a:hover), .ors-crumbs ::slotted(button:hover) { color: var(--_text); }
+/* Only the network's name and the last part shorten (INVENTORY "Long titles"): the levels between keep their words; the current one
+   ends in "…" when the line is full. */
+.ors-crumbs ::slotted(a:not([aria-current]):not([data-back])) { flex: 0 0.05 auto; min-width: 0; }   /* gives way only when nothing else can */
+.ors-lead { flex: none; }   /* the lead keeps its words */
+:host([topline]) .ors-line .ors-switch { flex: 0 1 auto; min-width: 6ch; }   /* the network's name shortens */
+.ors-crumbs ::slotted([aria-current]) { color: var(--_text); font-weight: 500; flex: 0 1 auto; min-width: 0; max-width: none; }
+.ors-crumbs ::slotted([data-back]) { display: none; }
+:host([topline]) .ors-product { display: none; }
+:host([topline][has-crumbs]) .ors-sw .ors-label { color: var(--_text2); }
+.ors-from { display: none; align-items: center; }
+:host([topline][has-from]) .ors-from { display: flex; }
+.ors-from ::slotted(*) { font-size: 14px; color: var(--_text2); white-space: nowrap; }
+:host([topline][narrow]) .ors-lead, :host([topline][narrow]) .ors-from { display: none; }
+:host([topline][narrow][has-deep]) .ors-switch { display: none; }
+:host([topline][narrow]) .ors-crumbs ::slotted(:not([aria-current]):not([data-back])) { display: none; }
+:host([topline][narrow]) .ors-crumbs ::slotted([data-back]) { display: inline-flex; }
+:host([topline][narrow]) .ors-crumbs { order: -1; }   /* "‹ <parent>" comes first, before the chooser or the current level */
+:host([topline][narrow]) .ors-crumbs ::slotted(a), :host([topline][narrow]) .ors-crumbs ::slotted(button), :host([topline][narrow]) .ors-sw { min-height: 40px; display: inline-flex; align-items: center; }
+:host([topline][narrow]) .ors-crumbs ::slotted([aria-current]) { max-width: none; flex: 0 1 auto; }
+/* On a phone the line takes the room left of the header actions and shortens inside it, never running under them. */
+:host([topline][narrow]) .ors-line { flex: 1 1 auto; overflow: hidden; }
+:host([topline][narrow]) .ors-crumbs { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+/* The current part is a block there, so its words can end in "…" (an inline-flex box can't). */
+:host([topline][narrow]) .ors-crumbs ::slotted([aria-current]) { display: inline-block; line-height: 40px; }
 /* Narrow: the list hangs from the header, not the chooser, inside the gutters, so it never runs off the screen at phone width. */
 :host([narrow]) .ors-head { position: relative; }
 /* 1.35.4: an iPhone held upright reports no top safe-area inset, so Safari draws the page under the status bar and text runs behind the clock.
@@ -383,7 +428,7 @@ const Base = globalThis.HTMLElement ?? class {};
 export class OpenRigShell extends Base {
   static get observedAttributes() {
     return ["place-name", "place-kind", "place-label", "place-state", "no-network", "no-network-label", "product", "home-href", "home-label",
-      "rail-label", "tools-label", "more-label", "switcher-label", "places-label", "menu-label", "breakpoint", "narrow-menu", "narrow-headless", "places-open", "rail-open", "more-open", "tool-labels"];
+      "rail-label", "tools-label", "more-label", "switcher-label", "places-label", "menu-label", "breakpoint", "narrow-menu", "narrow-headless", "places-open", "rail-open", "more-open", "tool-labels", "topline"];
   }
 
   constructor() {
@@ -407,12 +452,18 @@ export class OpenRigShell extends Base {
     // action menus only (the WAI-ARIA disclosure-navigation pattern). The open place carries aria-current.
     $.places = h("nav", { class: "ors-places ors-list", id: `${id}-places`, part: "places", hidden: true, "aria-label": "Networks" }, $.placesSlot);
     $.switch = h("div", { class: "ors-switch", part: "switcher" }, $.sw, $.plain, $.places);
+    // The top line (1.40.0, attribute `topline`): what you're looking at, left to right: "crumbs-lead" (e.g. My networks), the chooser
+    // (the network), then "crumbs" (the levels below it). "from" sits at the right: where you're looking from. Each is the consumer's.
+    $.leadSlot = h("slot", { name: "crumbs-lead" }); $.crumbsSlot = h("slot", { name: "crumbs" }); $.fromSlot = h("slot", { name: "from" });
+    $.lead = h("span", { class: "ors-lead", part: "crumbs-lead" }, $.leadSlot, h("span", { class: "ors-sl", "aria-hidden": "true" }, "›"));
+    $.crumbs = h("span", { class: "ors-crumbs", part: "crumbs" }, $.crumbsSlot);
+    $.line = h("div", { class: "ors-line", part: "line" }, $.lead, $.switch, $.crumbs);
     // The header: the mark and product, the chooser (where you are, at every width), then Help and the account button.
     $.header = h("header", { class: "ors-head ors-wrap", part: "header" },
       $.menu,
       h("div", { class: "ors-brand", part: "brand" }, h("slot", { name: "brand" }, $.home)),
-      $.switch,
-      ($.actions = h("div", { class: "ors-actions", part: "actions" }, h("div", { class: "ors-help", part: "help" }, h("slot", { name: "help" })), h("slot", { name: "header-actions" }))));
+      $.line,
+      ($.actions = h("div", { class: "ors-actions", part: "actions" }, h("div", { class: "ors-from", part: "from" }, $.fromSlot), h("div", { class: "ors-help", part: "help" }, h("slot", { name: "help" })), h("slot", { name: "header-actions" }))));
     $.bandText = h("span", {});
     $.band = h("p", { class: "ors-band", part: "band", hidden: true }, h("span", { class: "ors-dot", "aria-hidden": "true" }), $.bandText);
     // The tool strip: the place's sections; narrow, the bottom bar with More for the rest.
@@ -469,6 +520,7 @@ export class OpenRigShell extends Base {
     $.foot.addEventListener("click", (e) => { if (e.composedPath().some(ACTIVATES)) { this._intent(e, "rail"); if (this.hasAttribute("narrow") && this.hasAttribute("rail-open")) this.toggleRail(false); } });
     $.switch.addEventListener("focusout", (e) => { if (this.placesOpen && e.relatedTarget && !this._contains(e.relatedTarget)) this.closePlaces("outside"); });
     $.placesSlot.addEventListener("slotchange", () => this._syncSwitcher());
+    for (const sl of [$.leadSlot, $.crumbsSlot, $.fromSlot]) sl.addEventListener("slotchange", () => this._syncLine());
   }
 
   connectedCallback() {
@@ -511,6 +563,7 @@ export class OpenRigShell extends Base {
     if (name === "more-open") return this._applyMore();
     if (name === "breakpoint") return this._measure(this._width);
     if (name === "tool-labels") this._focusedTip();
+    if (name === "topline") return this._placeSwitch();   // the chooser moves into the line, or back to the header
     if (name === "narrow-menu" || name === "narrow-headless") {
       this._syncMenu(); this._placeSwitch();
       if (now === null && this.hasAttribute("rail-open") && !this._railFolds()) this.removeAttribute("rail-open");
@@ -543,8 +596,10 @@ export class OpenRigShell extends Base {
   // narrow-headless: the chooser lives at the top of the folded sidebar while the header isn't drawn, and back in the header otherwise.
   _placeSwitch() {
     const $ = this._el, inSide = this.hasAttribute("narrow") && this.hasAttribute("narrow-headless");
-    if (inSide && $.switch.parentNode !== $.side) $.side.prepend($.switch);
-    else if (!inSide && $.switch.parentNode !== $.header) $.header.insertBefore($.switch, $.actions);
+    if (inSide) { if ($.switch.parentNode !== $.side) $.side.prepend($.switch); return; }
+    // With the top line (1.40.0) the chooser is its part between the lead and the levels ("My networks › <network> › Work"), else the header's.
+    const line = this.hasAttribute("topline"), home = line ? $.line : $.header, before = line ? $.crumbs : $.actions;
+    if ($.switch.parentNode !== home || $.switch.nextSibling !== before) home.insertBefore($.switch, before);
   }
   // The visual viewport: its height for the page (--ors-vvh), and whether a keyboard is up (keyboard). Zoomed in, the viewport is short
   // too, so only a normal zoom counts.
@@ -590,6 +645,13 @@ export class OpenRigShell extends Base {
   // sections go behind More (data-ors-more on the consumer's own node, cleared when wide or no longer past the bar).
   _tools() { return this._el.toolsSlot.assignedNodes({ flatten: true }).filter((n) => n.nodeType === 1 && !n.hasAttribute("hidden")); }
   _overflow() { return this.hasAttribute("narrow") ? this._tools().slice(this._tools().length > BAR + 1 ? BAR : BAR + 1) : []; }
+  // The top line's parts: whether each has anything (has-lead, has-crumbs, has-from), so an empty part and its "›" take no room.
+  _syncLine() {
+    const $ = this._el, any = (/** @type {HTMLSlotElement} */ sl) => sl.assignedNodes({ flatten: true }).some((n) => n.nodeType === 1 && !(/** @type {Element} */ (n)).hasAttribute("hidden"));
+    this.toggleAttribute("has-lead", any($.leadSlot)); this.toggleAttribute("has-crumbs", any($.crumbsSlot)); this.toggleAttribute("has-from", any($.fromSlot));
+    // has-deep: a level below the chooser (not only a back link or a separator): narrow, it replaces the chooser as the current part.
+    this.toggleAttribute("has-deep", $.crumbsSlot.assignedNodes({ flatten: true }).some((n) => n.nodeType === 1 && !(/** @type {Element} */ (n)).hasAttribute("hidden") && !(/** @type {Element} */ (n)).hasAttribute("data-back") && !(/** @type {Element} */ (n)).classList.contains("ors-sl")));
+  }
   _syncRegions() {
     const $ = this._el, tools = this._tools();
     const side = [$.sidebarSlot, $.railSlot].some((sl) => sl.assignedNodes({ flatten: true }).some((n) => n.nodeType === 1)) || !!this.getAttribute("place-label");

@@ -2,14 +2,18 @@
 // The spec here declares a Claude model on its profile and Codex defaults, so each direction shows which applies and
 // which is dropped (P5: a default declared for the source runtime doesn't reach the target).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
 import nodePath from "node:path";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { planRuntimeSwitchMaterials, type SwitchRuntime } from "../src/domain/runtime-switch-materials.js";
-import { seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { reconcileSkillLoadout, resolveSkillLoadout } from "../src/domain/skill-catalog.js";
+import { reconcileAppOwner } from "../src/domain/seat-skill-apply.js";
+import { AppAgentStore, appSkillsOf } from "../src/domain/studio-app-skills.js";
 import { seatSkillsPointerStartupFile } from "../src/domain/rigspec-instantiator.js";
 import { runningBuiltinAssetsRoot } from "../src/domain/builtin-startup-files.js";
 import type { ParsedStartupContext } from "../src/domain/seat-lifecycle-service.js";
@@ -92,7 +96,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
   });
 
   const plan = (node: Node, from: SwitchRuntime, to: SwitchRuntime, explicit: { model?: string; effort?: string } = {}) =>
-    planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: to, explicit,
+    planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: to, explicit,
       saved: savedContext(node, from), openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
 
   it("Codex to Claude Code: the spec's Claude model applies; its Codex effort and the seat's Codex settings are dropped, and the plan says so", () => {
@@ -108,6 +112,35 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
     expect(materials.resolvedSpec?.name).toBe("impl");
   });
 
+  // #3245: a catalog whose path runs through a link isn't read through it, so the successor's first turn doesn't carry it.
+  it.each([true, false])("a Claude target with launch.claude_sideload off sends its skill list in the first turn, unless its path is a link out (%s)", async (linked) => {
+    const node = seat("codex");
+    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: false, runtime: "claude-code",
+      explicit: {}, saved: savedContext(node, "codex"), openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
+    const target = seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, home);
+    // The adapter, stubbed here, projects the seat's skills; one is already in its storage.
+    mkdirSync(nodePath.join(target.skillsRoot, "review"), { recursive: true });
+    writeFileSync(nodePath.join(target.skillsRoot, "review", "SKILL.md"), "---\nname: review\ndescription: Use when reviewing.\n---\n# Review\n");
+    const outside = nodePath.join(tmp, "outside.md");
+    if (linked) {
+      writeFileSync(outside, "not the seat's to send\n");
+      mkdirSync(target.root, { recursive: true });
+      symlinkSync(outside, target.catalogPath);
+    }
+    const adapter = { project: async () => ({ projected: [], skipped: [], failed: [], warnings: [] }), deliverStartup: async () => ({ delivered: 0, failed: [] }) };
+    const notes = await materials.prepare({ nodeId: node.id, cwd: node.cwd, tmuxSession: "openrig-switch-staged", ...materials.bindingAdditions() } as NodeBinding, adapter as never);
+    if (linked) {
+      expect(notes).toContain(`seat_catalog_refused: ${target.catalogPath} is not inside this seat's storage (a link on the way); nothing was written there`);
+      expect(materials.firstTurn).not.toContain("not the seat's to send");
+      expect(materials.firstTurn).not.toContain("openrig-seat-skills.md");
+    } else {
+      expect(materials.firstTurn).toContain("--- Seat material: openrig-seat-skills.md ---");
+      expect(materials.firstTurn).toContain("These are files to read, not Claude Code skills");
+    }
+    // Sent in this switch only: a later start or resume follows the setting its own launch reads, not a saved catalog.
+    expect(materials.files.map((file) => file.absolutePath)).not.toContain(target.catalogPath);
+  });
+
   it("Claude Code to Codex: the spec's Codex defaults apply, and its Claude model is dropped and named", () => {
     const materials = plan(seat("claude-code"), "claude-code", "codex");
     expect(materials.settings.model).toEqual({ value: "gpt-5.5", source: "agent_spec" });
@@ -121,7 +154,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
     const node = seat("claude-code");
     const toCommunity = plan(node, "claude-code", "agy");
     expect(toCommunity.firstTurn).toContain(pointer);
-    const back = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "codex", explicit: {},
+    const back = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: "codex", explicit: {},
       saved: { ...savedContext(node, "claude-code"), startupActions: toCommunity.actions }, openrigHome: home,
       resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
     expect(back.firstTurn).not.toContain(pointer);
@@ -232,7 +265,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       ? { ...file, absolutePath: nodePath.join(old, "guidance", "openrig-seat-skills.md"), ownerRoot: old } : file);
     saved.resolvedStartupFiles.push({ path: "CULTURE-default.md", absolutePath: nodePath.join(old, "guidance", "CULTURE-default.md"), ownerRoot: old,
       deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] });
-    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "claude-code", explicit: {},
+    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: "claude-code", explicit: {},
       saved, openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
     const paths = materials.files.map((file) => file.absolutePath);
     expect(paths.filter((path) => path.startsWith(old))).toEqual([]);
@@ -260,6 +293,95 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
     // One in the Claude seat's own storage is a conflict the preview reports, not something overwritten silently.
     edited(seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, home).skillsRoot);
     expect(skillClass()).toBe("hash_conflict");
+  });
+
+  // An app's skill copy in the target runtime's storage whose source moved or went: its owner is refreshed or cleared before the seat's
+  // own skills, so the seat's reconcile never carries the missing copy forward and stops the switch.
+  it.each([["no longer this seat's", false], ["still this seat's, moved", true]] as const)("an app copy whose source went (%s) doesn't stop a switch", async (_, assigned) => {
+    const node = seat("codex"), studio = nodePath.join(tmp, "studio"), app = nodePath.join(studio, "extensions", "apps", "sketch");
+    const skill = (dir: string) => {
+      mkdirSync(nodePath.join(app, dir, "drawing-in-sketch"), { recursive: true });
+      writeFileSync(nodePath.join(app, dir, "drawing-in-sketch", "SKILL.md"), "---\nname: drawing-in-sketch\ndescription: Use when drawing.\n---\n\nbody\n");
+      writeFileSync(nodePath.join(app, "app.json"), JSON.stringify({ id: "sketch", version: "1", skills: [`${dir}/drawing-in-sketch`] }));
+    };
+    skill("skills");
+    const target = seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, home), location = seatSkillLocation(target, "claude-code");
+    const base = resolveSkillLoadout({ catalogRoot: nodePath.join(tmp, "no-catalog"), topologySkills: [], projectSkills: [] });
+    if (!base.ok) throw new Error("catalog");
+    expect(reconcileAppOwner(base.loadout, "sketch", appSkillsOf(studio, "sketch")!.entries, "claude-code", node.cwd!, location).ok).toBe(true);
+    rmSync(nodePath.join(app, "skills"), { recursive: true, force: true });
+    rmSync(nodePath.join(target.skillsRoot, "drawing-in-sketch"), { recursive: true, force: true });
+    if (assigned) { skill("skills-2"); new AppAgentStore(db).set("sketch", { rigId, logicalId: "dev.impl" }, "Rosa"); }
+    const studioDir = process.env["OPENRIG_STUDIO_DIR"];
+    process.env["OPENRIG_STUDIO_DIR"] = studio;
+    try {
+      await expect(plan(node, "codex", "claude-code").prepare({} as never, { project: async () => { throw new Error("stop here"); } } as never)).rejects.toThrow("stop here");
+    } finally { if (studioDir === undefined) delete process.env["OPENRIG_STUDIO_DIR"]; else process.env["OPENRIG_STUDIO_DIR"] = studioDir; }
+    const owners = JSON.parse(readFileSync(target.manifestPath, "utf8")).topologySelections;
+    expect(owners["app:sketch"]).toEqual(assigned ? ["drawing-in-sketch"] : undefined);
+    expect(existsSync(nodePath.join(target.skillsRoot, "drawing-in-sketch", "SKILL.md"))).toBe(assigned);
+  });
+
+  // The seat's own skills and an app's, on a switch to storage the seat hasn't used on this runtime yet (the app first, as at a launch).
+  describe("the seat's own skills and its apps' on the target runtime", () => {
+    const studioOf = () => nodePath.join(tmp, "studio");
+    const app = (id: string, skill: string, words: string) => {
+      const dir = nodePath.join(studioOf(), "extensions", "apps", id);
+      mkdirSync(nodePath.join(dir, "skills", skill), { recursive: true });
+      writeFileSync(nodePath.join(dir, "skills", skill, "SKILL.md"), `---\nname: ${skill}\ndescription: ${words}\n---\n\nbody\n`);
+      writeFileSync(nodePath.join(dir, "app.json"), JSON.stringify({ id, version: "1", skills: [`skills/${skill}`] }));
+      return dir;
+    };
+    const prepare = async (node: Node) => {
+      const studioDir = process.env["OPENRIG_STUDIO_DIR"];
+      process.env["OPENRIG_STUDIO_DIR"] = studioOf();
+      try {
+        await expect(planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: "claude-code", explicit: {},
+          saved: savedContext(node, "codex"), openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(catalog, "skills") } }).prepare({} as never, { project: async () => { throw new Error("stop here"); } } as never)).rejects.toThrow("stop here");
+      } finally { if (studioDir === undefined) delete process.env["OPENRIG_STUDIO_DIR"]; else process.env["OPENRIG_STUDIO_DIR"] = studioDir; }
+    };
+    const target = () => seatSkillPaths({ rigId, logicalId: "dev.impl", runtime: "claude-code" }, home);
+    // A skill catalog (committed, as the catalog reads it) with one skill, guide, that the spec's profile selects beside its own review.
+    let catalog = "";
+    beforeEach(() => {
+      catalog = nodePath.join(tmp, "catalog");
+      mkdirSync(nodePath.join(catalog, "skills", "guide"), { recursive: true });
+      writeFileSync(nodePath.join(catalog, "skills", "catalog.yaml"), "schema: openrig.skill-catalog/v1\nsystem:\n  []\n");
+      writeFileSync(nodePath.join(catalog, "skills", "guide", "SKILL.md"), "---\nname: guide\ndescription: The catalog's guide.\n---\n\nbody\n");
+      const git = (...args: string[]) => execFileSync("git", ["-C", catalog, ...args], { encoding: "utf8" });
+      git("init", "-q"); git("config", "user.email", "test@openrig.invalid"); git("config", "user.name", "OpenRig Test"); git("add", "."); git("commit", "-qm", "fixture");
+      writeFileSync(nodePath.join(agentDir, "agent.yaml"), AGENT_YAML.replace("skills: [review]", "skills: [review, guide]"));
+    });
+
+    it("an app's skill named like one the seat's profile selects is skipped, even on fresh storage: the seat's stays, under the seat alone", async () => {
+      const node = seat("codex");
+      app("sketch", "guide", "The app's own guide.");
+      new AppAgentStore(db).set("sketch", { rigId, logicalId: "dev.impl" }, "Rosa");
+      await prepare(node);
+      const owners = JSON.parse(readFileSync(target().manifestPath, "utf8")).topologySelections;
+      expect(owners["app:sketch"]).toBeUndefined();
+      expect(owners["dev-impl@seat-rig"]).toEqual(["guide"]);
+      expect(readFileSync(nodePath.join(target().skillsRoot, "guide", "SKILL.md"), "utf8")).toContain("The catalog's guide.");
+    });
+
+    it("an app that failed on a seat copy whose source moved is given its skills once the seat's own reconcile repairs that copy", async () => {
+      const node = seat("codex"), location = seatSkillLocation(target(), "claude-code");
+      // The seat's guide, recorded in the target storage from a source that has since moved, its copy there gone.
+      const old = app("old", "guide", "An older guide.");
+      const base = resolveSkillLoadout({ catalogRoot: nodePath.join(tmp, "no-catalog"), topologySkills: [], projectSkills: [] });
+      if (!base.ok) throw new Error("catalog");
+      expect(reconcileSkillLoadout({ loadout: { ...base.loadout, entries: [...base.loadout.entries, ...appSkillsOf(studioOf(), "old")!.entries.map((e) => ({ ...e, selectedBy: ["topology" as const] }))] },
+        runtime: "claude-code", cwd: node.cwd!, apply: true, topologyOwner: "dev-impl@seat-rig", location }).ok).toBe(true);
+      rmSync(old, { recursive: true, force: true });
+      rmSync(nodePath.join(target().skillsRoot, "guide"), { recursive: true, force: true });
+      app("sketch", "drawing-in-sketch", "Use when drawing.");
+      new AppAgentStore(db).set("sketch", { rigId, logicalId: "dev.impl" }, "Rosa");
+      await prepare(node);
+      const owners = JSON.parse(readFileSync(target().manifestPath, "utf8")).topologySelections;
+      expect(owners["app:sketch"]).toEqual(["drawing-in-sketch"]);
+      expect(existsSync(nodePath.join(target().skillsRoot, "drawing-in-sketch", "SKILL.md"))).toBe(true);
+      expect(readFileSync(nodePath.join(target().skillsRoot, "guide", "SKILL.md"), "utf8")).toContain("The catalog's guide.");
+    });
   });
 
   it("a spec that isn't where the seat's last launch read it is reported before anything stops", () => {
@@ -294,7 +416,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       return saved;
     };
     const planFrom = (node: Node, from: SwitchRuntime) =>
-      planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "claude-code", explicit: {},
+      planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: "claude-code", explicit: {},
         saved: contextless(node, from), openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
 
     it("resolves an absolute remainder without a recorded rig root", () => {
@@ -330,7 +452,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       writeFileSync(nodePath.join(project, "agents", "impl", "agent.yaml"), "name: impl\nversion: \"1.0.0\"\nstartup:\n  files: []\n  actions: []\n");
       const node = seat("codex");
       node.cwd = project;
-      const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig",
+      const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true,
         runtime: "claude-code", explicit: {}, saved: contextless(node, "codex"), rigRoot: nodePath.join(tmp, "rig"),
         openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
       // The recorded root's spec wins; the project copy never stands in.
@@ -344,7 +466,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
   it("queues no send_text startup material for a community harness target", () => {
     const node = seat("codex");
     const saved = savedContext(node, "codex");
-    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig",
+    const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true,
       runtime: "cursor", explicit: {}, saved, openrigHome: home,
       resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
     expect(materials.firstTurn).toContain("Identity:");
@@ -378,7 +500,7 @@ describe("a runtime switch plans the successor from the seat's own agent spec", 
       writeFileSync(culture, "Team culture, revised.\n");
       const saved = savedContext(node, "codex");
       saved.resolvedStartupFiles.push({ path: "culture.md", absolutePath: culture, ownerRoot: agentDir, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start", "restore"] });
-      const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", runtime: "claude-code",
+      const materials = planRuntimeSwitchMaterials({ db, node, rigName: "seat-rig", canonicalSession: "dev-impl@seat-rig", claudeSideload: true, runtime: "claude-code",
         explicit: {}, saved, openrigHome: home, resolution: { homedir: tmp, skillsRoot: nodePath.join(tmp, "no-catalog") } });
       const project = nodePath.join(tmp, "project");
       const guidance = nodePath.join(project, "CLAUDE.md");

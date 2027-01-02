@@ -7,7 +7,7 @@ import { ConfigStore } from "../config-store.js";
 import { mcpPresenceFilePath, readPresence } from "../mcp-presence.js";
 import { CHECK_IN_DISPLAY } from "@openrig/daemon/connection-contract";
 import { formatCheckIn } from "../lib/check-in.js";
-import { getDaemonStatus, getDaemonUrl } from "../daemon-lifecycle.js";
+import { getDaemonStatus, getDaemonUrl, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { DaemonClient } from "../client.js";
 import { realDeps } from "./daemon.js";
 import { parseRoster, readRosters, rosterTeamName, teamPhrase, type Roster, type RosterMember, type RosterWake } from "@openrig/daemon/rosters";
@@ -29,12 +29,17 @@ export interface RosterInventory {
 }
 
 /** Each hosted member's check-in status, from the local daemon. Null when the daemon isn't running or doesn't answer
- *  (an older daemon has no such read): every hosted member's status then reads unknown. */
-export async function readHostedCheckIns(): Promise<RosterInventory["checkIns"]> {
+ *  (an older daemon has no such read): every hosted member's status then reads unknown. Another home's daemon answering
+ *  at this home's address is read too, as the rest of roster reads it: getDaemonUrl says whose it is, and the answer
+ *  names its own host, which each member is matched against. */
+export async function readHostedCheckIns(
+  lifecycleDeps: LifecycleDeps = realDeps(),
+  clientFor: (url: string) => Pick<DaemonClient, "get"> = (url) => new DaemonClient(url),
+): Promise<RosterInventory["checkIns"]> {
   try {
-    const status = await getDaemonStatus(realDeps());
-    if (status.state !== "running") return null;
-    const res = await new DaemonClient(getDaemonUrl(status)).get<unknown>("/api/queue/hosted-members");
+    const status = await getDaemonStatus(lifecycleDeps);
+    if (status.state !== "running" && !status.otherHome) return null;
+    const res = await clientFor(getDaemonUrl(status)).get<unknown>("/api/queue/hosted-members");
     return res.status < 400 && object(res.data) && Array.isArray(res.data.members)
       ? { hostId: text(res.data.hostId), members: res.data.members.filter(object) } : null;
   } catch {

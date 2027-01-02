@@ -467,6 +467,21 @@ describe("NodeLauncher", () => {
         + `it's left from an earlier run (from before the home's database was reset, say). It was left running. ${lookAndStop}`);
     });
 
+    it("this seat's own earlier session, kept with its pane by a stop or a wake that didn't finish: says so, and how to start the seat", async () => {
+      const { rig, node } = seedRigWithNode();
+      const earlier = sessionRegistry.registerSession(node.id, "r01-dev1-impl");
+      sessionRegistry.updateStatus(earlier.id, "exited");
+      const tmux = { ...mockTmuxAdapter({ createSession: async () => ({ ok: false as const, code: "duplicate_session",
+        message: "duplicate session: r01-dev1-impl\n" }) }), getSessionEnv: async () => path.join(homes, "b") } as unknown as TmuxAdapter;
+      const result = await createLauncher(tmux, { OPENRIG_HOME: path.join(homes, "b") }).launchNode(rig.id, "dev1-impl");
+      if (result.ok) throw new Error("the launch should have failed");
+      expect(result.message).toBe(`tmux session "r01-dev1-impl" already exists on this daemon's tmux server: it's this seat's own `
+        + "earlier session, kept with its pane by a stop or by a wake that didn't finish, so a new one can't start beside it. "
+        + `Look at it with \`${tmuxAttachCommand("r01-dev1-impl")}\`; to start the seat again, stop it with `
+        + `\`tmux -S /tmp/tmux-${process.getuid!()}/default kill-session -t '=r01-dev1-impl:'\`, then launch the seat again.`);
+      expect(result.message).not.toContain("database was reset");
+    });
+
     it.each([
       ["names no home", () => undefined],
       ["names a home that isn't here (one since moved)", () => path.join(homes, "moved-away")],

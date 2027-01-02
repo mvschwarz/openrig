@@ -421,15 +421,17 @@ files:
   // OPR.0.5.3.7 R1 — the pull verb: `get` serves the assembled bundle for an agent, over the same
   // assembler path as preview, but WITHOUT the operator preview framing.
   it("get serves the assembled bundle bytes for agent pull (no operator preview framing)", async () => {
-    const { logs, exitCode } = await captureLogs(async () => {
-      await makeCmd().parseAsync(["node", "rig", "context", "get", "smoke"]);
-    });
-    const out = logs.join("\n");
-    expect(out).toContain("# OpenRig Context Pack: smoke v1"); // the bundle content itself
-    expect(out).toContain("Smoke body");
-    expect(out).not.toContain("# Preview:"); // no operator framing on the pull verb
-    expect(out).not.toContain("# Bundle:");
-    expect(exitCode).toBeUndefined();
+    const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    try {
+      const { logs, exitCode } = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "context", "get", "smoke"]);
+      });
+      expect(logs).toEqual([]);
+      expect(write.mock.calls.map(([chunk]) => String(chunk)).join("")).toBe(FIXTURE_PREVIEW.bundleText);
+      expect(exitCode).toBeUndefined();
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it("get --json returns the structured bundle wire", async () => {

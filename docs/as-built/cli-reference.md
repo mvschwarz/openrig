@@ -76,7 +76,7 @@ recovery cockpit; it is not automatically a reason to exit before rendering.
 | Define/start rigs and seats | `rig spec`, `rig agent`, `rig up`, `rig create`, `rig grow`, `rig seat continue`; [RigSpec](../reference/rig-spec.md) and [AgentSpec](../reference/agent-spec.md). |
 | Snapshot, restore, or hand over | `rig snapshot`, `rig restore`, `rig restore-check`, `rig restore-packet`, `rig handover`; [lifecycle source map](architecture/lifecycle-snapshot-restore.md). |
 | Find owned work or communicate | `rig queue`, `rig send`, `rig stream`, `rig chatroom`, `rig walk`; [coordination source map](architecture/coordination-primitive.md). |
-| Work with projects, missions, slices, and proof | `rig scope`, `rig proof`, `rig workflow`; [project workspace](../reference/project-workspace.md) and [SDLC conventions](../reference/sdlc-conventions.md). |
+| Work with projects, missions, slices, and proof | `rig scope`, `rig proof`, `rig workflow`; [project workspace](../reference/project-workspace.md), [SDLC conventions](../reference/sdlc-conventions.md) and [workflow specs](../reference/workflow-specs.md). |
 | Read/project context and skills | `rig context`, `rig skill`, `rig package`; [context source map](architecture/plugin-agent-image-context-pack.md). |
 | Connect another host or human channel | `rig host`, `rig gateway`, `rig slack`; [Slack setup](../reference/slack-app-setup.md). |
 | Check, share, or start a rig bundle | `rig bundle check`, `rig bundle`, `rig up <GitHub folder link>`; [packaging source map](architecture/packaging-bootstrap-bundles.md). |
@@ -166,7 +166,20 @@ Root: `rig`; declared option: `-V, --version`.
 | `rig daemon status` | — | — |
 | `rig daemon restart` | — | — |
 | `rig daemon startup` | `[on\|off]` | `--print` |
+| `rig daemon rig-links` | — | `--point-to <path>`<br>`--json` |
 | `rig daemon logs` | — | `--follow` |
+
+A seat launch puts a folder first on the seat's PATH, holding one `rig` link to the CLI that launched it
+(`$OPENRIG_HOME/run/seat-bin/<folder>/rig`). When the daemon starts, it points the links OpenRig made in its home at its
+own CLI, so a seat kept running across an upgrade to an install in another folder runs that CLI at its next `rig` call.
+A link counts as OpenRig's only when its folder is named for where it leads, or the home's record
+(`run/seat-bin-links.json`) says OpenRig pointed it there. A folder holding anything besides `rig`, a `rig` that isn't a
+link, or a link something else changed is left as it is and named in `daemon.log`. Windows folders hold scripts, not
+links, and are left alone. `rig daemon rig-links` lists where each link leads, with no daemon needed; `--point-to` points
+the links OpenRig made at another installed OpenRig CLI (its package folder or rig entry file) and exits 1 when one
+couldn't be pointed. Run it with the daemon stopped before starting a release that doesn't point the links itself
+(0.8.5 or earlier), so that release's launches find their own link, and before removing the current release, whose
+`rig` has this command.
 
 ### status
 
@@ -276,6 +289,7 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
   `groups`, `warnings` and `participantFile`. `default` with no argument prints the current default and its source
   (`chosen` or `only-person`), or `null` with the reason. See `docs/reference/gateway-participants.md`.
 - `human set <entityId> slack-subscription <value>` — sets the person's Slack subscription: `every-ask` (the default) posts every ask to them to Slack; `urgent-only` posts only asks created with `--alert`, and other asks wait on Steering and the TUI; `unset` removes the authored subscription so the default applies. `human show` prints the value with its origin, `authored` or `default` (`slack-subscription: every-ask (default)`); `--json` carries it as `record.slackSubscription` `{ value, source }`.
+- `human set <entityId> permission-alert-delay <minutes|unset>` — when a seat stops at a permission prompt, adds a minimum wait of that many minutes (a whole number, 1 or more) before OpenRig's alert posts to this person, and posts nothing if the prompt is answered first. The longer of this setting and any existing delivery deferral applies: an away escalation with the built-in 30-minute deferral still waits 30 minutes with a setting of 10. The alert still reaches agents at once. `unset` (the default) removes only this extra minimum; existing deferrals still apply. `human show` prints `permission-alert-delay: 10 minute(s) (authored)` or `none, posts at once (default)`; `--json` carries it as `record.prefs.permissionAlertDelayMinutes` `{ value, source }` (`value` is null when unset). See `docs/reference/slack-app-setup.md`.
 - `human set <entityId> binding.<n> <spec|unset>` — replaces `binding.<n>` with a full `kind:connectorRef:secretsRef:role[:handle=<id>]` spec, or removes that slot when `<value>` is `unset`. Removing a binding keeps the person, their preferences, their other bindings and their open questions, and prints `remainingBindings` (with their shifted `binding.<n>` slot indexes; the primary's slot shifts down too when a lower-index secondary is removed) plus `note`. No replacement `primary` is chosen silently: unsetting a `primary` while secondary bindings remain is refused, teaching how to replace the primary slot in place, promote an existing secondary binding (first save that binding's full spec from `rig gateway human show <entityId> --json`, then unset that secondary slot, then find the primary's current slot in `remainingBindings` or `rig gateway human show <entityId> --json` and set it to the saved spec with role `primary` — promotion replaces the former primary binding, and its connector reference and inbound handle are not retained as a secondary), or unset the secondary slots first using their current slot indexes from `remainingBindings` or `rig gateway human show <entityId>` and finish at `binding.0` when removing every binding. Removing the last binding makes the current delivery episode inactive so new missing-post findings stop (an already-open recovery item for an undelivered notice may remain, and the current delivery-outcome display may disappear while historical receipt notes remain); it does not answer, close or cancel open questions, cancel or reroute already-prepared deliveries, or retract anything a bridge has already accepted.
 
 ### parked
@@ -419,10 +433,10 @@ terminal then closed is the stop's own result: the session count and any warning
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig host` | — | — |
-| `rig host add` | — | `--id <id>` **required**<br>`--host-id <hostId>`<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--json` |
+| `rig host add` | — | `--id <id>` **required**<br>`--host-id <hostId>`<br>`--transport <transport>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--bearer-env <name>`<br>`--bearer-file <path>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--queue-pull-as <name>`<br>`--remote-home <path>`<br>`--remote-cli <path>`<br>`--remote-url <url>`<br>`--notes <text>`<br>`--json` |
 | `rig host select <id>` | — | `--json` |
 | `rig host rename <name>` | — | `--json` |
-| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--notes <text>`<br>`--typing-off <seats>`<br>`--json` |
+| `rig host edit <id>` | — | `--host-id <hostId>`<br>`--target <target>`<br>`--user <user>`<br>`--url <url>`<br>`--headers-file <path>`<br>`--queue-delivery <mode>`<br>`--queue-pull`<br>`--no-queue-pull`<br>`--queue-pull-as <name>`<br>`--remote-home <path>`<br>`--remote-cli <path>`<br>`--remote-url <url>`<br>`--notes <text>`<br>`--typing-off <seats>`<br>`--json` |
 | `rig host remove <id>` | — | `--json` |
 | `rig host pair <url>` | — | `--id <id>`<br>`--timeout <seconds>`<br>`--human <address>`<br>`--headers-file <path>`<br>`--json` |
 | `rig host dial-home [address]` | — | `--attempt <id>`<br>`--status`<br>`--remove`<br>`--headers-file <path>`<br>`--bearer <token>`<br>`--json` |
@@ -1226,6 +1240,10 @@ for input and receipt examples, rollback, and snapshot behavior.
 |---|---|---|
 | `rig restore-check` | — | `--json`<br>`--full`<br>`--ready`<br>`--rig <name>`<br>`--no-queue`<br>`--no-hooks` |
 
+For a stopped Pi seat that restore would stop for lack of a resume token, `rig restore-check` and the restore preview
+(`rig up <rig> --existing --plan`) end their text with `Conversation record: unused.`, `used.` or `unknown.` The line
+reports what the seat's runner recorded when it last stopped. It changes no verdict and nothing restore does.
+
 ### restore-packet
 
 | Invocation | Aliases | Declared options |
@@ -1326,7 +1344,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 - The restore packets the PreCompact hook leaves under the packet root. Nothing here runs on its own, and OpenRig never removes a packet by default: `apply` takes an explicit per-session count and there is no standing setting.
 - `preview` shows, per session, what the limit would remove (count, and bytes by file size, not disk space freed) and which packet folders were covered. Default output aggregates kept reasons by count and omits packet job IDs; use `--json` for per-packet reasons and eligible job IDs. It removes nothing. Without `--limit` it says the limit is off.
 - `apply` checks each packet again under its own lock before it removes it, marks it unavailable first, and skips a packet a restore has taken a hold on since the preview. The recheck needs as many newer physical packet folders as the limit, each still complete (all writer files and a valid completion summary are present and readable). Shared canonical folders are kept and count once. An unreadable result or keep record protects every packet of that session; an unreadable claim record protects only its packet. Always kept: the newest published packet per session, packets held by a restore, builds still running, failed or incomplete builds, manual exports and anything whose session is unclear. A session whose kept folders exceed the limit is reported as over it; nothing held or protected is removed to meet the number.
-- A restore takes a hold on the packet it is handed (the bridge hook and the daemon's restore request both do), and the restore skill ends it with `release` after its audit and its last lookup in the packet. `release` is bound to the packet, the attempt and the occupant the hold was taken for; any other identity is refused and the hold stays open. A hold nobody released only keeps the packet.
+- A restore takes a hold on the packet it is handed: the daemon's restore request does, and so does `claim`. The bridge hook's notice takes none. It names the packet's job and session and the `claim` to run before reading it, so the notice alone leaves no hold. The restore skill ends each hold with `release` after its audit and its last lookup in the packet. `release` is bound to the packet, the attempt and the occupant the hold was taken for; any other identity is refused and the hold stays open. A hold nobody released only keeps the packet.
 - Each lookup without an attempt ID takes a distinct claim. Supplying the same explicit attempt, occupant and reader reuses an open claim for retries. A release whose claim is not found cannot confirm that a hold remains open or that the packet is protected.
 - Packets without a keep reason (made before this feature, or whose build did not publish) are never selected.
 
@@ -1357,7 +1375,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat clear-attention <session>` | — | `--reason <text>`<br>`--json` |
 | `rig seat set-terminal-policy <seat>` | — | `--preset <preset>` **required**<br>`--helper <addresses...>`<br>`--rig-default`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json`<br>`--peer-compaction <decision>`<br>`--peer-model <decision>`<br>`--self-compaction <decision>`<br>`--self-model <decision>`<br>`--openrig-compaction <decision>`<br>`--openrig-model <decision>` |
 | `rig seat move-work <source>` | — | `--to <destination>` **required**<br>`--dry-run`<br>`--plan <file>`<br>`--strict`<br>`--move-id <id>`<br>`--reason <text>`<br>`--operator <address>`<br>`--json` |
-| `rig seat set-permissions <seat>` | — | `--mode <mode>`<br>`--rules <file>`<br>`--auto-mode <file>`<br>`--clear-auto-mode`<br>`--codex-permissions <file>`<br>`--codex-profile <name>`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
+| `rig seat set-permissions <seat>` | — | `--mode <mode>`<br>`--rules <file>`<br>`--auto-mode <file>`<br>`--deny-instead-of-prompting <true\|false\|inherit>`<br>`--clear-auto-mode`<br>`--denied-mcp-servers <names...>`<br>`--clear-denied-mcp-servers`<br>`--codex-permissions <file>`<br>`--codex-profile <name>`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-effort <seat>` | — | `--effort <level>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-statusline-throttle <seat>` | — | `--seconds <n>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-env <seat> [assignments...]` | — | `--unset <name>` (repeatable)<br>`--expect <KEY=VALUE>` (repeatable, compare-and-set)<br>`--expect-absent <KEY>` (repeatable, compare-and-set)<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |

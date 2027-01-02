@@ -74,6 +74,18 @@ it("scrubbing evidence also scrubs its recorded root names and the close's own s
     .toEqual({ evidence_ref: null, evidence_ref_roots: null, close_evidence_ref: null, close_evidence_ref_roots: null });
 });
 
+it("a filing correction's event copies of the tags it removed and added go with the tags when the row is scrubbed", async () => {
+  await row("refiled", A, B);
+  repo.addTags({ qitemId: "refiled", actorSession: B, tags: ["mission:secret-refiled-new-mission"], remove: ["mission:secret-refiled-mission"] });
+  expect(payloads()).toContain("secret-refiled-new-mission");
+  await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "refiled", action: "scrub" }] }, apply: true, nowIso: NOW });
+  const events = (db.prepare("SELECT payload FROM events WHERE json_extract(payload, '$.qitemId') = 'refiled'").all() as Array<{ payload: string }>)
+    .map((e) => JSON.parse(e.payload) as Record<string, unknown>);
+  expect(events.some((e) => e.type === "queue.updated")).toBe(true);
+  for (const e of events) for (const key of ["tagsRemoved", "tagsAdded"]) expect(e, `${e.type} ${key}`).not.toHaveProperty(key);
+  expect(everything()).not.toContain("secret-refiled");
+});
+
 /** Every value in every table, so a check can say no copy of a secret is left anywhere. */
 function everything(): string {
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name);

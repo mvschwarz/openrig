@@ -113,7 +113,7 @@ function validateLevel(field: string, value: unknown): asserts value is OwnerNot
 
 /** `reading`: a channel-map entry field written by a newer OpenRig is ignored (and reported by
  *  staticReadiness and the gateway log) rather than failing the connector after a downgrade. */
-function validateConfig(cfg: SlackConnectorConfig, opts: { reading?: boolean } = {}): void {
+export function validateConfig(cfg: SlackConnectorConfig, opts: { reading?: boolean } = {}): void {
   validateLevel("minimumLevelThatPosts", cfg.minimumLevelThatPosts);
   validateLevel("minimumLevelThatInterrupts", cfg.minimumLevelThatInterrupts);
   validateChannelMap(cfg, { allowUnknownFields: opts.reading });
@@ -134,7 +134,7 @@ export function configPathFor(home?: string): string {
 export interface SlackConfigProblem { path: string; message: string }
 
 class SlackConfigFileError extends Error {
-  constructor(readonly problem: SlackConfigProblem, fix = "") { super(problem.message + fix); }
+  constructor(readonly problem: SlackConfigProblem, fix = "", cause?: unknown) { super(problem.message + fix, { cause }); }
 }
 
 /** For a caller that saves what it loads. Only an absent file means the defaults. A file that can't be read or parsed
@@ -146,14 +146,14 @@ export function loadConfig(home?: string): SlackConnectorConfig {
     text = fs.readFileSync(p, "utf8");
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ...DEFAULT_CONFIG };
-    throw new SlackConfigFileError({ path: p, message: `Slack config file at ${p} can't be read: ${(e as Error).message}` }, ". Make it readable.");
+    throw new SlackConfigFileError({ path: p, message: `Slack config file at ${p} can't be read: ${(e as Error).message}` }, ". Make it readable.", e);
   }
   let raw: Partial<SlackConnectorConfig> & { alertTag?: unknown };
   try {
     raw = JSON.parse(text);
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("it must hold a JSON object");
   } catch (e) {
-    throw new SlackConfigFileError({ path: p, message: `Slack config file at ${p} is malformed: ${(e as Error).message.replace(/\s+/g, " ")}` }, ". Fix the JSON by hand.");
+    throw new SlackConfigFileError({ path: p, message: `Slack config file at ${p} is malformed: ${(e as Error).message.replace(/\s+/g, " ")}` }, ". Fix the JSON by hand.", e);
   }
   const { alertTag: _retiredAlertTag, ...supported } = raw;
   const cfg = { ...DEFAULT_CONFIG, ...supported };

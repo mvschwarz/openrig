@@ -57,7 +57,7 @@ test("the earlier session is its own list above the thread, read once per open; 
   assert.match(fn, /if \(!s \|\| s\.ok === false\) \{ render\(html`<p class="sub" role="status" data-earlier-cant>\$\{SESSION_WORDS\.cant\(a\.name\)\}/, "a failed sessions read is said, with Try again");
   assert.match(fn, /api\.earlier\(prev\.id, \{ signal \}\)/, "by the id Core listed for this agent");
   assert.match(src, /earlier: \([^)]*\) => ctx\.api\(`\$\{base\}\/earlier\?session=\$\{encA\(id\)\}\$\{pageQuery\(page\) \? `&\$\{pageQuery\(page\)\}` : ""\}`, o\)/, "a local agent's: Studio's own earlier route (and a page back's query)");
-  assert.match(fn, /got\.map\(row\)/);
+  assert.match(fn, /earlierTpl\(got\)/); assert.match(fn, /e\.m \? row\(e\.m\)/, "each message still its usual row, inside the same folds as the thread");
   assert.doesNotMatch(fn, /state\.echoes|echoCount|shown/, "never touches the send matching");
 });
 
@@ -66,7 +66,7 @@ test("'No conversation yet' gives way to the Conversation once recorded, keeping
   assert.match(page, /onConversation: \(\) => \{[^\n]*if \(tab === "conv" && el\.querySelector\("\[data-conv-why\]"\)\) ctx\.go\(location\.pathname \+ location\.search, \{ replace: true \}\); \}/,
     "on the Conversation tab, the recorded conversation redraws the page (it stayed 'No conversation yet' until a reload)");
   const fn = src.slice(src.indexOf("export function firstSend("), src.indexOf("export async function conversation("));
-  assert.match(fn, /draftKey = "draft:" \+ JSON\.stringify\(\[a\.id, ""\]\)/, "the full composer's kept draft (conversation()'s key with no item)");
+  assert.match(fn, /key = JSON\.stringify\(\[a\.id, ""\]\), drafts = kept\(ctx\), draftKey = "draft:" \+ key/, "the full composer's kept draft (conversation()'s key with no item)");
   assert.match(src.slice(src.indexOf("export async function conversation(")), /const key = JSON\.stringify\(\[a\.id, about\?\.item \?\? \(about \?/, "same key shape on the other side");
   assert.match(fn, /box\.value = drafts\.get\(draftKey, ""\);/, "the words come back");
   assert.match(fn, /box\.value = ""; drafts\.set\(draftKey, ""\);/, "a delivered send clears the kept draft too");
@@ -78,7 +78,7 @@ test("Restart in About: Core's forecast first; 'Keep it running' then 'Start a n
   assert.equal(RWORDS.cantResume("lead"), "lead's conversation can't be picked up, so restarting starts a new session.");
   assert.deepEqual([RWORDS.keepRunning, RWORDS.startNew], ["Keep it running", "Start a new session"]);
   assert.match(page, /return p\?\.ok === true && \(p\.intended === "awaiting-decision" \|\| p\.intended === "fresh-primed"\);/, "only Core's forecast of no resume");
-  assert.match(page, /ask = \(await forecast\(\)\) \? "fresh" : "restart";/);
+  assert.match(page, /const f = await forecast\(\); if \(ask !== null\) return; ask = f \? "fresh" : "restart";/, "the forecast first; a confirm opened meanwhile (Remove) stays");
   assert.match(page, /ask === "fresh" \? html`\$\{btn\("", OFFLINE\.has\(a\?\.state\) \? RWORDS\.cancel : RWORDS\.keepRunning, \(\) => \{ ask = null; draw\(\); \}\)\}\$\{btn\("", RWORDS\.startNew, \(\) => act\("fresh"\), "go"\)\}`/, "Keep it running first; not red");
   assert.match(page, /entry\.offerFresh = r\?\.ok !== true && r\?\.stopped === true && \/unresumable\/i\.test/, "after a stop that couldn't pick it up");
   assert.match(page, /body: what === "fresh" \? \{ fresh: true \} : \{\}/, "a new session only on the person's click");

@@ -15,6 +15,7 @@ import { InvalidArgumentError } from "commander";
 import { DaemonHttpRefusalError, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
+import { checkSelectedHome, SelectedHomeStop, stopUnlessNoDaemonNeeded } from "./selected-home.js";
 import { DaemonGuardError } from "./daemon-reachability.js";
 
 /**
@@ -195,6 +196,14 @@ export function renderDaemonTransportError(
     };
   }
   if (!parts) return false;
+  // A command that only reads has no effect to check, whatever happened to its response.
+  if (parts.outcome === "unknown" && (e as { readOnly?: boolean }).readOnly) {
+    // A blocked connection keeps its explanation and step: repeating into the same block wouldn't help.
+    const code = e instanceof DaemonConnectionError ? e.causeCode : undefined;
+    const blocked = isBlockedConnectionCode(code) ? blockedConnectionGuidance(code) : undefined;
+    parts.consequence = ["This command only reads, so nothing was changed.", blocked?.consequence].filter(Boolean).join(" ");
+    parts.action = blocked?.action ?? "It is safe to repeat. If it keeps failing, check 'rig daemon status' and the daemon logs.";
+  }
   // How this command's own effect can be checked, when the outcome is unknown: said after the shared action, and as `check` in JSON.
   const check = parts.outcome === "unknown" && io.check ? io.check : undefined;
   if (io.json) {
@@ -218,15 +227,15 @@ export function renderCaughtTransportError(e: unknown, json = false, check?: str
   return renderDaemonTransportError(e, { out: (l) => console.log(l), err: (l) => console.error(l), json, ...(check ? { check } : {}) });
 }
 
-/** Commander writes help and version text straight to stdout. When the reader is already gone (`rig queue update --help | head -n 1`),
- *  that write fails after the text is out: with EPIPE, or with ENOTCONN where stdout is a socket whose reader has shut down
- *  (as on macOS). The output simply ends. Any other stdout failure is still raised. */
 const CLOSED_READER_CODES = new Set(["EPIPE", "ENOTCONN"]);
 const endOnClosedReader = (e: NodeJS.ErrnoException) => { if (!CLOSED_READER_CODES.has(e.code ?? "")) throw e; };
-const writeHelpOut = (text: string) => {
+
+/** Write exact text to stdout. A short reader (such as `head`) can close during an asynchronous write, causing
+ *  EPIPE or ENOTCONN. End quietly in that case and raise any other stdout error. */
+export function writeStdout(text: string): void {
   if (!process.stdout.listeners("error").includes(endOnClosedReader)) process.stdout.on("error", endOnClosedReader);
   process.stdout.write(text);
-};
+}
 
 /**
  * Parse+run the program through the shared error path. Injectable IO for tests.
@@ -245,7 +254,7 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
   // Commander itself wrote an error, so the catch below can tell what is still unprinted.
   let commanderWrote = false;
   const suppressErr = (cmd: Command) => {
-    cmd.configureOutput({ writeOut: writeHelpOut, writeErr: (str: string) => { commanderWrote = true; if (!json) err(str.replace(/\n$/, "")); } });
+    cmd.configureOutput({ writeOut: writeStdout, writeErr: (str: string) => { commanderWrote = true; if (!json) err(str.replace(/\n$/, "")); } });
     for (const sub of cmd.commands) suppressErr(sub);
   };
   suppressErr(program);
@@ -253,6 +262,12 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
   // Each run starts clean: an earlier in-process run's failure isn't this run's status, and its sender isn't this run's.
   process.exitCode = undefined;
   resetSenderSession();
+  // #5755: a command run for an ssh entry's selected home warns first about a daemon.json there that can't be used. When
+  // that home names no daemon of its own, a command that talks to a daemon stops before its action, so before any
+  // request, and never falls back to another installation's daemon; one that needs no daemon (rig auth) runs.
+  const home = checkSelectedHome(argv.slice(2));
+  if (home.warning) err(`warning: ${home.warning}`);
+  stopUnlessNoDaemonNeeded(program, home.problem);
   try {
     await program.parseAsync(argv);
     // An action's own failure sets process.exitCode. It's returned, not passed to process.exit(), which can drop output
@@ -260,6 +275,12 @@ export async function runProgram(program: Command, argv: string[], io: RunProgra
     return typeof process.exitCode === "number" ? process.exitCode : 0;
   } catch (e) {
     if (isCleanCommanderExit(e)) return 0;
+    if (e instanceof SelectedHomeStop) {
+      if (json) out(JSON.stringify({ error: { code: "selected_home_unavailable", message: e.message } }));
+      else err(`error: ${e.message}`);
+      exit(1);
+      return 1;
+    }
     // Response-integrity: render daemon transport failures honestly (3-part, both
     // modes, honest nonzero exit) before the generic path — otherwise a thrown
     // bad-response/timeout is cryptic under --json and SILENT for a human run.

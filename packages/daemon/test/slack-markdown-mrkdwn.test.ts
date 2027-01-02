@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildBodyBlocks, buildOutboundMessage, containsSecret, escapeSlackText, markdownToSlackMrkdwn, openFenceAfter, splitForSlack } from "../src/domain/gateway/slack/message.js";
+import { buildBodyBlocks, buildOutboundMessage, containsSecret, escapeSlackText, markdownToSlackMrkdwn, openFenceAfter, splitForSlack, unescapeSlackText } from "../src/domain/gateway/slack/message.js";
 import { subsystemSlackDeliver } from "../src/domain/gateway/slack/slack-delivery.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
 import type { OutboundDecision } from "../src/domain/gateway/protocol.js";
@@ -146,6 +146,31 @@ describe("Markdown in a row body renders as Slack mrkdwn", () => {
       "&lt;http://example.com|x&gt; &lt;https://user:pw@example.com|x&gt; &lt;!channel&gt; &lt;@U1&gt; &lt;https://e.com|a|b&gt;",
     );
     expect(md("`<https://example.com|x>`")).toBe("`&lt;https://example.com|x&gt;`");
+  });
+
+  it("keeps a link that a person typed in Slack as text when its stored message is posted again", () => {
+    // Slack escapes what was typed and leaves its own link as it is.
+    const typed = "&lt;https://example.com/path|release-ready&gt;";
+    const body = unescapeSlackText(`${typed} and <https://example.com/real|real>\n- ${typed}\n\`${typed}\``);
+    const m = buildOutboundMessage({ qitemId: "q", summary: "s", body }, { sourceLabel: "host" });
+
+    expect(m.text).toContain(`${typed} and <https://example.com/real|real>\n- ${typed}\n\`${typed}\``);
+    expect(m.blocks).toContainEqual({ type: "section", text: { type: "mrkdwn", text: `${typed} and <https://example.com/real|real>` } });
+    expect(m.blocks).toContainEqual(list([{ style: "bullet", indent: 0, items: [[
+      t("<"), { type: "link", url: "https://example.com/path" }, t("|release-ready>"),
+    ]] }]));
+  });
+
+  it.each([
+    ["in a closed fence", "```\nLINK\n```"],
+    ["in a fence left open", "```\nLINK"],
+    ["in a tilde fence", "~~~\nLINK\n~~~"],
+    ["in a code span", "run `LINK` now"],
+    ["in three backticks within a line", "run ```LINK``` now"],
+  ])("stores code %s without a backslash", (_, text) => {
+    const body = unescapeSlackText(text.replaceAll("LINK", "&lt;https://example.com|x&gt;"));
+    expect(body).toBe(text.replaceAll("LINK", "<https://example.com|x>"));
+    expect(md(body)).not.toContain("<");
   });
 });
 

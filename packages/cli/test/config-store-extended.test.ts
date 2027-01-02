@@ -69,6 +69,7 @@ function clearEnv(): () => void {
     "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED",
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
     "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
+    "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_THRESHOLD_PERCENT",
@@ -77,6 +78,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
@@ -124,6 +126,21 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     expect(() => store.set("terminal.tmux_server", "isolate")).toThrow('must be "inherit" or "isolated"');
   });
 
+  it("persists and validates the restore audit mode with env > file > default resolution", () => {
+    const store = new ConfigStore(configPath), key = "policies.claude_compaction.post_restore_audit_mode";
+    expect(store.resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("separate");
+    store.set(key, "with_restore");
+    expect(new ConfigStore(configPath).resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("with_restore");
+    for (const value of ["", "auto", "WITH_RESTORE", "with_restore ", "true"]) expect(() => store.set(key, value)).toThrow(/must be/);
+    vi.stubEnv("OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE", "separate");
+    expect(store.resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("separate");
+    vi.stubEnv("OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE", "invalid");
+    expect(store.resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("with_restore");
+    vi.unstubAllEnvs();
+    writeFileSync(configPath, JSON.stringify({policies:{claudeCompaction:{postRestoreAuditMode:["with_restore"]}}}));
+    expect(store.resolve().policies.claudeCompaction.postRestoreAuditMode).toBe("separate");
+  });
+
   it("VALID_KEYS includes legacy, user-settings, ui.preview, recovery, agents, feed, and transcript-rotation keys", () => {
     const expected = [
       "daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms",
@@ -155,6 +172,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "onboarding.default_pack.enabled",
       "launch.non_interruptive",
       "launch.codex_login_shell",
+      "launch.claude_sideload",
       "health.context_pressure.warning_percent",
       "health.context_pressure.critical_percent",
       "files.allowlist",
@@ -197,6 +215,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "policies.claude_compaction.message_inline",
       "policies.claude_compaction.message_file_path",
       "policies.claude_compaction.post_restore_audit_instruction",
+      "policies.claude_compaction.post_restore_audit_mode",
       "policies.claude_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable watchdog auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",
@@ -208,6 +227,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "policies.seat_scale.observe",
       "policies.seat_scale.idle_threshold_minutes",
       "policies.seat_scale.max_reaps_per_24h",
+      "policies.seat_scale.on_demand_quiet_seconds",
       "policies.seat_scale.protected_rigs",
       "policies.seat_scale.opt_in_rigs",
       "snapshots.periodic.enabled",
@@ -253,6 +273,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "retention.watchdog_keep_per_job",
       "retention.stream_days", // slice 22 outcome 9: stream retention
       "retention.stream_max_items",
+      "retention.exec_run_events_days", // #4903: exec run events, by age after the run's outcome
       "retention.events_days", // the history-only event types of events
       "retention.closed_content_days", // closed-work erasure: content
       "retention.closed_metadata_days", // closed-work erasure: the row, keeping its id
@@ -645,6 +666,11 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     for (const raw of ["-1", "1.5"]) {
       expect(() => store.set("retention.events_days", raw)).toThrow();
     }
+  });
+
+  it("retention.exec_run_events_days: a setting saved as 1e21 days reads back from the file as saved, never as the 30-day default", () => {
+    new ConfigStore(configPath).set("retention.exec_run_events_days", "1000000000000000000000");
+    expect(new ConfigStore(configPath).resolveWithSource("retention.exec_run_events_days")).toMatchObject({ value: 1e21, source: "file" });
   });
 
   it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {

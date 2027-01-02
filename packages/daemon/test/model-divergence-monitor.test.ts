@@ -445,6 +445,49 @@ describe("Claude selectors the table doesn't map read unknown (#4000)", () => {
     expect(await monitor.checkOnce()).toMatchObject([{ pinnedModel: "opus", effectiveModel: "claude-opus-4-8" }]);
   });
 
+  it.each([
+    ["opus", "claude-opus-5-5"], ["best", "claude-opus-5-5"], ["opus[1m]", "claude-opus-5-5"], ["sonnet", "claude-sonnet-5-5"],
+  ])("%s answered by %s on a Claude Code older than the table's measurement is unknown, then judged after an upgrade (#5274)", async (pinnedModel, model) => {
+    let clientVersion = "2.1.354";
+    const { monitor, sent, recorded } = makeMonitor({
+      listPinnedSeats: () => [claude(pinnedModel)],
+      readEffectiveModel: () => ({ ok: true, model, clientVersion }),
+    });
+    expect(await monitor.checkOnce()).toEqual([]);
+    expect(monitor.pendingSeats()).toEqual([{ key: "n1:gen-1", polls: 1, reason: "what this alias means on Claude Code 2.1.354 isn't known" }]);
+    expect(sent).toEqual([]);
+    expect(recorded).toEqual([]);
+    clientVersion = "2.1.355";
+    expect(await monitor.checkOnce()).toMatchObject([{ pinnedModel, effectiveModel: model }]);
+    expect(monitor.pendingSeats()).toEqual([]);
+  });
+
+  it.each([
+    ["the measured version", "opus", "claude-opus-5-5", "2.1.355"],
+    ["a newer patch", "opus", "claude-opus-5-5", "2.1.1000"],
+    ["a newer minor", "opus", "claude-opus-5-5", "2.2.0"],
+    ["an unknown version", "opus", "claude-opus-5-5", undefined],
+    ["a version that isn't a plain release", "opus", "claude-opus-5-5", "2.1.300-beta.1"],
+    ["another family on an older version", "opus", "claude-sonnet-5-5", "2.1.300"],
+    ["a full model id on an older version", "claude-opus-5-6", "claude-opus-5-5", "2.1.300"],
+    ["an alias with no measured version", "fable", "claude-fable-5-2", "2.1.300"],
+  ])("still proclaims on %s", async (_case, pinnedModel, model, clientVersion) => {
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [claude(pinnedModel)],
+      readEffectiveModel: () => ({ ok: true, model, clientVersion }),
+    });
+    expect(await monitor.checkOnce()).toMatchObject([{ pinnedModel, effectiveModel: model }]);
+  });
+
+  it("an older Claude Code that answers with the table's id still matches", async () => {
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [claude("opus")],
+      readEffectiveModel: () => ({ ok: true, model: "claude-opus-5-6", clientVersion: "2.1.300" }),
+    });
+    expect(await monitor.checkOnce()).toEqual([]);
+    expect(monitor.pendingSeats()).toEqual([]);
+  });
+
   it.each(["opus", "opusplan", "claude-opus-5-5"])("%s with no model observation from the current occupant is unknown, not a divergence", async (pinnedModel) => {
     const reason = "no model record from the current occupant yet";
     const { monitor, sent, recorded } = makeMonitor({
