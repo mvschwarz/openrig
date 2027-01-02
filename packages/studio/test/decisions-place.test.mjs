@@ -1223,3 +1223,68 @@ test("a mixed Decide's record follows a correction Core holds by its post-write 
   assert.match(rec.decision, /Postgres/, "the record says what the page got"); assert.doesNotMatch(rec.decision, /SQLite/);
   assert.match(rec.decision, /Archive share/);
 });
+
+test("malformed percent-encoding in decision or agent path segments returns 400 instead of throwing URIError", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+
+  for (const bad of ["%E0%A4%A", "%ZZ", "%"]) {
+    const agentRes = await call(decisions, core.d, cfg, { p: `/agent/${bad}` });
+    assert.deepEqual(agentRes, { code: 400, body: { ok: false, why: "Which agent?" } });
+
+    const detailRes = await call(decisions, core.d, cfg, { p: `/${bad}` });
+    assert.deepEqual(detailRes, { code: 400, body: { ok: false, why: "Which decision?" } });
+
+    const changeRes = await call(decisions, core.d, cfg, { method: "POST", p: `/${bad}/change`, body: { viewKey: "maya", decision: "Postgres" } });
+    assert.deepEqual(changeRes, { code: 400, body: { ok: false, why: "Which decision?" } });
+
+    const retireRes = await call(decisions, core.d, cfg, { method: "POST", p: `/${bad}/retire`, body: { viewKey: "maya" } });
+    assert.deepEqual(retireRes, { code: 400, body: { ok: false, why: "Which decision?" } });
+  }
+
+  // Valid percent-encoded paths keep working identically.
+  const okAgent = await call(decisions, core.d, cfg, { p: `/agent/${encodeURIComponent("dev-build@greystone")}` });
+  assert.equal(okAgent.code, 200);
+  assert.equal(okAgent.body.agent, "dev-build@greystone");
+  const okDetail = await call(decisions, core.d, cfg, { p: `/${encodeURIComponent(id)}` });
+  assert.equal(okDetail.code, 200);
+  assert.equal(okDetail.body.decision.id, id);
+});
+
+test("through the host: malformed percent-encoding on decisions routes returns 400 instead of 500", async (t) => {
+  const core = fakeCore(), cfg0 = cfgOf();
+  await decideInNeeds(core, cfg0);
+  const cfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Maya" }, person: "maya",
+    people: {}, roots: {}, appsRoot: null, dataDir: cfg0.dataDir };
+  const handler = await createHost(cfg, {
+    fetchImpl: async (u) => {
+      const url = new URL(String(u));
+      if (url.pathname === "/api/humans" || url.pathname.startsWith("/api/gateway/humans")) return new Response(JSON.stringify({ humans: [{ entityId: "maya", displayName: "Maya" }] }));
+      const r = await core.d(url.pathname + url.search);
+      return new Response(JSON.stringify(r.body), { status: r.status });
+    },
+    accessGate: null,
+    places: { decisions },
+  });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close()); cfg.port = server.address().port;
+  const base = `http://127.0.0.1:${cfg.port}`;
+
+  const agentRes = await fetch(`${base}/api/places/decisions/agent/%E0%A4%A`);
+  assert.equal(agentRes.status, 400);
+  assert.deepEqual(await agentRes.json(), { ok: false, why: "Which agent?" });
+
+  const detailRes = await fetch(`${base}/api/places/decisions/%E0%A4%A`);
+  assert.equal(detailRes.status, 400);
+  assert.deepEqual(await detailRes.json(), { ok: false, why: "Which decision?" });
+
+  for (const action of ["change", "retire"]) {
+    const postRes = await fetch(`${base}/api/places/decisions/%E0%A4%A/${action}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({ viewKey: "maya", decision: "Postgres" }),
+    });
+    assert.equal(postRes.status, 400);
+    assert.deepEqual(await postRes.json(), { ok: false, why: "Which decision?" });
+  }
+});
