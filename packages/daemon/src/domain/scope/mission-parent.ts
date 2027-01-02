@@ -17,14 +17,18 @@ export interface ParentScopeNode {
 
 class InvalidScopeDocument extends Error {}
 
-function frontmatter(file: string): Record<string, unknown> {
-  const text = fs.readFileSync(file, "utf8");
+export function parseScopeFrontmatter(text: string, label = "frontmatter"): Record<string, unknown> {
+  if (/^---[ \t]*\r?\n---[ \t]*(?:\r?\n|$)/.test(text)) return {};
   const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
   if (!match) return {};
   const value: unknown = YAML.parse(match[1]!);
   if (value === null) return {};
-  if (typeof value !== "object" || Array.isArray(value)) throw new InvalidScopeDocument(`${file}: frontmatter must be a mapping`);
+  if (typeof value !== "object" || Array.isArray(value)) throw new InvalidScopeDocument(`${label}: frontmatter must be a mapping`);
   return value as Record<string, unknown>;
+}
+
+function frontmatter(file: string): Record<string, unknown> {
+  return parseScopeFrontmatter(fs.readFileSync(file, "utf8"), file);
 }
 
 function stringValue(value: unknown): string | null {

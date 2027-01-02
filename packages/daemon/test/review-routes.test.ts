@@ -299,6 +299,11 @@ describe("GET /api/review/*", () => {
     fs.mkdirSync(legacyDir, { recursive: true });
     fs.writeFileSync(path.join(legacyDir, "README.md"), "--- \nid: OPR.M.LEG\ntitle: Legacy Linked\nparent: OPR.M.MAN\n---\n");
 
+    // Legacy parent-linked mission with CRLF line endings and trailing spaces on both fences.
+    const legacyCrlfDir = ws.missionDir("legacy-crlf");
+    fs.mkdirSync(legacyCrlfDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyCrlfDir, "README.md"), "--- \r\nid: OPR.M.CRLF\r\ntitle: Legacy CRLF\r\nparent: OPR.M.MAN\r\n--- \r\n");
+
     // Isolated MISSION_BRIEF.md-only mission (no slices/, no mission.yaml).
     const briefOnlyDir = ws.missionDir("brief-only");
     fs.mkdirSync(briefOnlyDir, { recursive: true });
@@ -340,7 +345,21 @@ describe("GET /api/review/*", () => {
 
     const legacyRes = await app.request("/api/review/mission/legacy-linked");
     expect(legacyRes.status).toBe(200);
-    expect(await legacyRes.json()).toMatchObject({ mission: "legacy-linked", board: [] });
+    expect(await legacyRes.json()).toMatchObject({
+      mission: "legacy-linked",
+      missionId: "OPR.M.LEG",
+      title: "Legacy Linked",
+      board: [],
+    });
+
+    const legacyCrlfRes = await app.request("/api/review/mission/legacy-crlf");
+    expect(legacyCrlfRes.status).toBe(200);
+    expect(await legacyCrlfRes.json()).toMatchObject({
+      mission: "legacy-crlf",
+      missionId: "OPR.M.CRLF",
+      title: "Legacy CRLF",
+      board: [],
+    });
 
     const briefOnlyRes = await app.request("/api/review/mission/brief-only");
     expect(briefOnlyRes.status).toBe(200);

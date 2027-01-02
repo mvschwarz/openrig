@@ -11,8 +11,6 @@ import { physicalSessionName } from "../session-registry.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
-import YAML from "yaml";
-import { findFrontmatterBlock } from "../frontmatter.js";
 import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, sessionMemberLabel } from "../session-name.js";
 import type { SliceIndexer, SliceRecord } from "../slices/slice-indexer.js";
@@ -41,7 +39,7 @@ import { readProofArtifacts } from "./proof-io.js";
 import { evaluateStepDeadline } from "../workflow-deadline.js";
 import type { AgentActivityStore } from "../agent-activity-store.js";
 import { resolveNodeFileVia } from "../scope/node-file.js";
-import { readParentScope } from "../scope/mission-parent.js";
+import { parseScopeFrontmatter, readParentScope } from "../scope/mission-parent.js";
 
 export interface ReviewGathererDeps {
   db: Database.Database;
@@ -434,10 +432,8 @@ export class ReviewGatherer {
 
   private parseFrontmatter(content: string | null): Record<string, unknown> {
     if (!content) return {};
-    const block = findFrontmatterBlock(content);
-    if (!block) return {};
     try {
-      return (YAML.parse(block.yaml) ?? {}) as Record<string, unknown>;
+      return parseScopeFrontmatter(content);
     } catch {
       return {};
     }
