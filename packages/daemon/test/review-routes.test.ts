@@ -170,6 +170,22 @@ describe("GET /api/review/*", () => {
     expect(mission.title).toBe("Crlf mission");
   });
 
+  it.each(["----", "---suffix"])("preserves slice id and delivery approval when frontmatter closes with %s", async (closing) => {
+    const slug = `22-fence-${closing.length}`;
+    const dir = writeFixtureSlice(ws, "release-t", slug, {
+      id: "OPR.T.FENCE",
+      intent: "Words.",
+      approvedBy: "human@host",
+      approvedAt: "2026-07-04T00:00:00.000Z",
+    });
+    const readme = `${dir}/README.md`;
+    fs.writeFileSync(readme, fs.readFileSync(readme, "utf8").replace(/\n---\n/, `\n${closing}\n`));
+
+    const body = await (await app.request(`/api/review/slice/${slug}`)).json();
+    expect(body.sliceId).toBe("OPR.T.FENCE");
+    expect(body.delivered.lock).toEqual({ by: "human@host", at: "2026-07-04T00:00:00.000Z", auditVerified: false });
+  });
+
   it("routes a claimed-PASS ungated slice into confirm-faithful (regime 2), items stay missing", async () => {
     const dir = writeFixtureSlice(ws, "release-t", "21-claimed", {
       intent: "i",
@@ -247,6 +263,185 @@ describe("GET /api/review/*", () => {
     expect(body.cutComplete).toBe(false); // green-but-unmerged is never cut-complete
     expect(body.cutCompleteBasis).toContain("not cut-complete");
     expect(body.board).toHaveLength(4);
+  });
+
+  it("composes a slice-less mission (empty slices dir) with metadata, brief intent, mission attention, and mission agents", async () => {
+    const missionDir = ws.missionDir("sliceless-m");
+    fs.mkdirSync(path.join(missionDir, "slices"), { recursive: true });
+    fs.writeFileSync(path.join(missionDir, "README.md"), "---\nid: OPR.M.EMPTY\ntitle: Sliceless Mission\n---\n\n# Sliceless Mission\n");
+    fs.writeFileSync(path.join(missionDir, "MISSION_BRIEF.md"), "# Brief\n\n## What & why\n\nShip the slice-less board.\n");
+    insertQitem({ id: "q-m-agent", dest: "dev-a@rig", tags: ["mission:sliceless-m"], summary: "scoping slices" });
+    insertQitem({ id: "q-m-human", dest: "human@kernel", tags: ["mission:sliceless-m"], summary: "approve direction", tier: "human-gate", state: "pending" });
+
+    const res = await app.request("/api/review/mission/sliceless-m");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.mission).toBe("sliceless-m");
+    expect(body.missionId).toBe("OPR.M.EMPTY");
+    expect(body.title).toBe("Sliceless Mission");
+    expect(body.intent).toBe("Ship the slice-less board.");
+    expect(body.board).toEqual([]);
+    expect(body.ledger).toEqual([]);
+    expect(body.cutComplete).toBe(false);
+    expect(body.needsYou.items.map((i: { qitemId: string | null }) => i.qitemId)).toEqual(["q-m-human"]);
+    expect(body.agents.rows.map((r: { sessionName: string }) => r.sessionName)).toEqual(["dev-a@rig"]);
+
+    const agentsRes = await app.request("/api/review/agents?scope=mission:sliceless-m");
+    expect(agentsRes.status).toBe(200);
+    const band = await agentsRes.json();
+    expect(band.rows.map((r: { sessionName: string }) => r.sessionName)).toEqual(["dev-a@rig"]);
+  });
+
+  it("composes slice-less missions declared by isolated markers (slices/, mission.yaml, legacy parent, dot-prefixed, additionalSliceRoots) and 404s non-missions, flat slices, case mismatches, and unresolved roots", async () => {
+    // Isolated slices/-only mission (no MISSION_BRIEF.md, no mission.yaml).
+    const slicesOnlyDir = ws.missionDir("slices-only");
+    fs.mkdirSync(path.join(slicesOnlyDir, "slices"), { recursive: true });
+    fs.writeFileSync(path.join(slicesOnlyDir, "README.md"), "---\nid: OPR.M.SL\ntitle: Slices Only\n---\n");
+
+    // Isolated mission.yaml-only mission (no MISSION_BRIEF.md, no slices/), verifying readiness is read.
+    const manifestDir = ws.missionDir("manifest-only");
+    fs.mkdirSync(manifestDir, { recursive: true });
+    fs.writeFileSync(path.join(manifestDir, "mission.yaml"), "metadata:\n  status: active\n");
+    fs.writeFileSync(path.join(manifestDir, "SPEC.md"), "---\nid: OPR.M.MAN\ntitle: Manifest Mission\n---\n");
+
+    // Dot-prefixed slice-less mission (permitted by rig scope mission create & /api/missions/.draft).
+    const dotDir = ws.missionDir(".draft");
+    fs.mkdirSync(dotDir, { recursive: true });
+    fs.writeFileSync(path.join(dotDir, "mission.yaml"), "metadata:\n  status: draft\n");
+    fs.writeFileSync(path.join(dotDir, "SPEC.md"), "---\nid: OPR.M.DOT\ntitle: Draft Mission\n---\n");
+
+    // Legacy parent-linked mission with trailing space on opening frontmatter fence (`--- `).
+    const legacyDir = ws.missionDir("legacy-linked");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, "README.md"), "--- \nid: OPR.M.LEG\ntitle: Legacy Linked\nparent: OPR.M.MAN\n---\n");
+
+    // Legacy parent-linked mission with CRLF line endings and trailing spaces on both fences.
+    const legacyCrlfDir = ws.missionDir("legacy-crlf");
+    fs.mkdirSync(legacyCrlfDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyCrlfDir, "README.md"), "--- \r\nid: OPR.M.CRLF\r\ntitle: Legacy CRLF\r\nparent: OPR.M.MAN\r\n--- \r\n");
+
+    // Legacy parent-linked mission with trailing-space opener and extended `----` closing fence.
+    const legacyFenceDir = ws.missionDir("legacy-fence");
+    fs.mkdirSync(legacyFenceDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyFenceDir, "README.md"), "--- \nid: OPR.M.FENCE\ntitle: Legacy Fence\nparent: OPR.M.MAN\n----\n");
+
+    // Isolated MISSION_BRIEF.md-only mission (no slices/, no mission.yaml).
+    const briefOnlyDir = ws.missionDir("brief-only");
+    fs.mkdirSync(briefOnlyDir, { recursive: true });
+    fs.writeFileSync(path.join(briefOnlyDir, "MISSION_BRIEF.md"), "# Brief\n\n## What & why\n\nBrief-only intent.\n");
+
+    // Mixed-case mission to verify case-sensitive matching even on case-insensitive filesystems.
+    const casedDir = ws.missionDir("CaseMission");
+    fs.mkdirSync(path.join(casedDir, "slices"), { recursive: true });
+
+    // Non-mission directories and flat slice directories must stay 404.
+    fs.mkdirSync(path.join(ws.root, "not-a-mission"), { recursive: true });
+    fs.writeFileSync(path.join(ws.root, "not-a-mission", "notes.txt"), "plain folder");
+    fs.mkdirSync(path.join(ws.root, "closed-only", "closed"), { recursive: true });
+    fs.mkdirSync(path.join(ws.root, "flat-slice"), { recursive: true });
+    fs.writeFileSync(path.join(ws.root, "flat-slice", "README.md"), "---\nid: OPR.S.1\ntitle: Flat Slice\n---\n");
+    fs.mkdirSync(path.join(ws.root, "flat-with-closed", "closed"), { recursive: true });
+    fs.writeFileSync(path.join(ws.root, "flat-with-closed", "slice.yaml"), "kind: slice\n");
+    fs.writeFileSync(path.join(ws.root, "flat-with-closed", "SPEC.md"), "---\nid: OPR.S.2\n---\n");
+    fs.mkdirSync(path.join(ws.root, "flat-with-brief"), { recursive: true });
+    fs.writeFileSync(path.join(ws.root, "flat-with-brief", "slice.yaml"), "kind: slice\n");
+    fs.writeFileSync(path.join(ws.root, "flat-with-brief", "MISSION_BRIEF.md"), "# Leftover\n");
+
+    const slicesOnlyRes = await app.request("/api/review/mission/slices-only");
+    expect(slicesOnlyRes.status).toBe(200);
+    expect(await slicesOnlyRes.json()).toMatchObject({ missionId: "OPR.M.SL", title: "Slices Only", intent: null, board: [] });
+
+    const manifestRes = await app.request("/api/review/mission/manifest-only");
+    expect(manifestRes.status).toBe(200);
+    expect(await manifestRes.json()).toMatchObject({
+      missionId: "OPR.M.MAN",
+      title: "Manifest Mission",
+      intent: null,
+      readiness: { historicalStatus: "active" },
+    });
+
+    const dotRes = await app.request("/api/review/mission/.draft");
+    expect(dotRes.status).toBe(200);
+    expect(await dotRes.json()).toMatchObject({ missionId: "OPR.M.DOT", title: "Draft Mission" });
+
+    const legacyRes = await app.request("/api/review/mission/legacy-linked");
+    expect(legacyRes.status).toBe(200);
+    expect(await legacyRes.json()).toMatchObject({
+      mission: "legacy-linked",
+      missionId: "OPR.M.LEG",
+      title: "Legacy Linked",
+      board: [],
+    });
+
+    const legacyCrlfRes = await app.request("/api/review/mission/legacy-crlf");
+    expect(legacyCrlfRes.status).toBe(200);
+    expect(await legacyCrlfRes.json()).toMatchObject({
+      mission: "legacy-crlf",
+      missionId: "OPR.M.CRLF",
+      title: "Legacy CRLF",
+      board: [],
+    });
+
+    const legacyFenceRes = await app.request("/api/review/mission/legacy-fence");
+    expect(legacyFenceRes.status).toBe(200);
+    expect(await legacyFenceRes.json()).toMatchObject({
+      mission: "legacy-fence",
+      missionId: "OPR.M.FENCE",
+      title: "Legacy Fence",
+      board: [],
+    });
+
+    const briefOnlyRes = await app.request("/api/review/mission/brief-only");
+    expect(briefOnlyRes.status).toBe(200);
+    expect(await briefOnlyRes.json()).toMatchObject({ mission: "brief-only", intent: "Brief-only intent.", board: [] });
+
+    expect((await app.request("/api/review/mission/CaseMission")).status).toBe(200);
+    expect((await app.request("/api/review/mission/casemission")).status).toBe(404);
+    expect((await app.request("/api/review/mission/missing-mission")).status).toBe(404);
+    expect((await app.request("/api/review/mission/not-a-mission")).status).toBe(404);
+    expect((await app.request("/api/review/mission/closed-only")).status).toBe(404);
+    expect((await app.request("/api/review/mission/flat-slice")).status).toBe(404);
+    expect((await app.request("/api/review/mission/flat-with-closed")).status).toBe(404);
+    expect((await app.request("/api/review/mission/flat-with-brief")).status).toBe(404);
+    expect((await app.request("/api/review/agents?scope=mission:not-a-mission")).status).toBe(404);
+    expect((await app.request("/api/review/agents?scope=mission:..")).status).toBe(404);
+    expect((await app.request("/api/review/agents?scope=mission:../escape")).status).toBe(404);
+
+    // Additional slice root, unresolved `..` root, and mission-scoped indexer boundaries.
+    const extraWs = makeFixtureWorkspace();
+    try {
+      const extraMission = extraWs.missionDir("extra-sliceless");
+      fs.mkdirSync(path.join(extraMission, "slices"), { recursive: true });
+      fs.writeFileSync(path.join(extraMission, "README.md"), "---\nid: OPR.M.EXT\ntitle: Extra Root Mission\n---\n");
+      fs.writeFileSync(path.join(extraMission, "MISSION_BRIEF.md"), "# Brief\n\n## What & why\n\nExtra intent.\n");
+
+      const multiIndexer = new SliceIndexer({ slicesRoot: ws.root, additionalSliceRoots: [extraWs.root], dogfoodEvidenceRoot: null, db });
+      const multiGatherer = new ReviewGatherer({ db, indexer: multiIndexer, gitRepoPath: null, now: () => NOW });
+      expect(multiGatherer.composeMission("extra-sliceless")).toMatchObject({
+        missionId: "OPR.M.EXT",
+        title: "Extra Root Mission",
+        intent: "Extra intent.",
+      });
+      expect(multiGatherer.missionBriefTarget("extra-sliceless")?.briefPath).toBe(
+        path.join(fs.realpathSync.native(extraMission), "MISSION_BRIEF.md"),
+      );
+
+      // A dangling `missing-link/..` primary root alongside a valid additional root keeps
+      // indexer.isReady() true while configuredRootResolutions() still skips the dangling root.
+      const danglingRoot = `${extraWs.root}${path.sep}missing-link${path.sep}..`;
+      const danglingIndexer = new SliceIndexer({ slicesRoot: danglingRoot, additionalSliceRoots: [ws.root], dogfoodEvidenceRoot: null, db });
+      const danglingGatherer = new ReviewGatherer({ db, indexer: danglingIndexer, gitRepoPath: null, now: () => NOW });
+      expect(danglingIndexer.isReady()).toBe(true);
+      expect(danglingGatherer.composeMission("extra-sliceless")).toBeNull();
+      expect(danglingGatherer.composeMission("manifest-only")).not.toBeNull();
+
+      const scopedIndexer = new SliceIndexer({ slicesRoot: ws.root, missionId: "manifest-only", dogfoodEvidenceRoot: null, db });
+      const scopedGatherer = new ReviewGatherer({ db, indexer: scopedIndexer, gitRepoPath: null, now: () => NOW });
+      expect(scopedGatherer.composeMission("manifest-only")).not.toBeNull();
+      expect(scopedGatherer.composeMission("legacy-linked")).toBeNull();
+    } finally {
+      fs.rmSync(extraWs.root, { recursive: true, force: true });
+    }
   });
 
   it("agents scope projection: slice-scoped membership, never rig co-residency", async () => {

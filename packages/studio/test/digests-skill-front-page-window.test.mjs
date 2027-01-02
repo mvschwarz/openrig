@@ -193,7 +193,7 @@ test("the whole night: an evening restart writes Friday's page; the 07:00 run wr
   assert.equal(morning.band.words, "SINCE YESTERDAY MORNING · 24 hours · Fri 07:00 to Sat 07:00");
   // It counts what finished in its window: the first pass (before the restart) and the other rig's plan (after it); OpenRig's own notice isn't work.
   assert.equal(morning.figures.finished, 2); assert.equal(morning.quiet, undefined);
-  assert.deepEqual(morning.sinceLastPost.map((x) => [x.team, x.lines.map((l) => l.facts.item)]), [["operator", ["first-pass"]], ["orchard-crew", ["orchard-plan"]]]);
+  assert.deepEqual(morning.sinceLastPost.map((x) => [x.team, x.lines.map((l) => l.facts.item)]), [["kernel--operator", ["first-pass"]], ["orchard--crew", ["orchard-plan"]]]);
   // Its waiting list is Needs you's Current: every card, numbered or not.
   assert.deepEqual(morning.needs.map((n) => n.link), ["/needs?ref=GEN-0004", "/needs?open=q-order", "/needs?open=recovery%3Asignin%3Ahere%3Acodex"]);
   assert.deepEqual(morning.needs.map((n) => n.title), ["Which photos does deleting an album remove?", "Which order should shared photos show in?", "A sign-in is waiting"], "an untitled card in words, never its raw kind");
