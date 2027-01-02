@@ -11,6 +11,7 @@ import type { ContextUsageStore } from "./context-usage-store.js";
 import { physicalSessionName } from "./session-registry.js";
 import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import { currentClaudeThemeMenu } from "./claude-theme-menu.js";
+import { currentCodexThemePicker } from "./codex-theme-menu.js";
 import { currentClaudeModelMenu, currentCodexModelPicker, isModelPickerHeader } from "./native-model-picker.js";
 import { currentCodexCommandApproval, isCodexCommandApprovalEvidence } from "./codex-command-approval.js";
 import { currentClaudeResumePicker, looksLikeCodexHookReviewPrompt } from "./native-resume-probe.js";
@@ -1153,8 +1154,9 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
     : null;
   // Claude's resume picker types a paste into its search and resumes a card on Enter. A Codex or Pi pane printing one is output.
   const claudePicker = options.runtime === "codex" || options.runtime === "pi" ? null : currentClaudeResumePicker(paneContent);
+  // Codex's /theme likewise: a paste goes into its filter and Enter selects a theme, so a wake typed there never reached the agent.
   const themeMenu = options.runtime === undefined || options.runtime === "claude-code"
-    ? currentClaudeThemeMenu(paneContent) : null;
+    ? currentClaudeThemeMenu(paneContent) : options.runtime === "codex" ? currentCodexThemePicker(paneContent) : null;
   // The program's own /model picker: its highlighted row can sit above the scan window, and Enter there confirms it.
   const modelPicker = options.runtime === "codex" ? currentCodexModelPicker(paneContent)
     : options.runtime === undefined || options.runtime === "claude-code" ? currentClaudeModelMenu(paneContent) : null;
