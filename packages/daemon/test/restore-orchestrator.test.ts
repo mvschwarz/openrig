@@ -6239,7 +6239,8 @@ describe("RestoreOrchestrator", () => {
           killSession: vi.fn(async () => { present = false; return { ok: true as const }; }),
         });
         const seats = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux,
-          nodeLauncher: {} as NodeLauncher, startupOrchestrator: {} as StartupOrchestrator,
+          // A fresh launch asks the machine's hold first (host-hold.ts): this machine has none.
+          nodeLauncher: { hostHoldRefusal: () => null } as unknown as NodeLauncher, startupOrchestrator: {} as StartupOrchestrator,
           runtimeAdapters: { "claude-code": mockAdapter as unknown as RuntimeAdapter } });
         const seatRef = `${node.logicalId}@test-rig`;
         expect(await seats.planFresh({ seatRef, fresh: true }))
