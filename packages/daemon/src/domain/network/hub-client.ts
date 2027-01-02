@@ -44,6 +44,8 @@ export interface HubItem {
   holderPickup?: HubHolderPickup;
   /** How many files a read of it brings, as a list row says (the hub's `files`): a row with any is read whole for them. */
   fileCount?: number;
+  /** Who sent it, by the team's name for them (the hub's show: its sourceName), when the hub gives one: never an address. */
+  sourceName?: string | null;
   /** A question to a person: each question's chosen option (questionId -> optionId), as the hub recorded the answer. */
   humanAnswers?: Record<string, unknown> | null;
   /** When the hub last changed the item (its answer, for a closed one). */
@@ -550,6 +552,8 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
       const files = hubAttachments(shown?.attachments), holder = holderPickupOf(shown?.holderPickup);
       return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}),
         ...(holder ? { holderPickup: holder } : {}),
+        // Who sent it, by the team's name for them: a name only (an address, or anything unlike a name, is left out).
+        ...(typeof shown?.sourceName === "string" && shown.sourceName.trim() && !shown.sourceName.includes("@") ? { sourceName: shown.sourceName.trim().slice(0, 120) } : {}),
         ...(typeof shown?.answeredByPersonId === "string" && shown.answeredByPersonId ? { answeredByPersonId: shown.answeredByPersonId } : {}),
         ...(typeof shown?.answeredBy === "string" && shown.answeredBy.trim() ? { answeredBy: shown.answeredBy.trim() } : {}) };
     },

@@ -1416,6 +1416,19 @@ describe("network connector", () => {
       for (const l of [l1, l2]) expect(`${l!.summary}\n${repo.getById(l!.qitemId)!.body}`).not.toContain("outside:lnk");
     });
 
+    it("an agent in this network reads by the hub's name for it (its sourceName), else its address without the machine part", async () => {
+      const b = bind();
+      hub.add("hub-name-1"); hub.add("hub-name-2");
+      Object.assign(hub.items.get("hub-name-1")!, { sourceSession: "rowan-claudecode1@n-team@host-a1b2c3", sourceName: "Claude Code 1" });
+      Object.assign(hub.items.get("hub-name-2")!, { sourceSession: "rowan-claudecode1@n-team@host-a1b2c3" });
+      await pass(b.id);
+      const [l1] = runs("hub-name-1"), [l2] = runs("hub-name-2");
+      expect(l1!.summary).toMatch(/^From Claude Code 1 via network hub: /);
+      // An older hub gives no name: the address, but never the machine it runs on.
+      expect(l2!.summary).toMatch(/^From rowan-claudecode1@n-team via network hub: /);
+      for (const l of [l1, l2]) expect(l!.summary).not.toContain("host-a1b2c3");
+    });
+
     it("names the person by the hub's name for them when it gives one, never their seat id", async () => {
       const b = bind();
       hub.add("hub-through-2");
