@@ -6924,6 +6924,51 @@ describe("network connector", () => {
         expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Approved."]);
       });
 
+      // Two people's same words a second apart, as the hub allows (it checks only each writer's own latest note).
+      const copyOf = (hubId: string, from: string, at: string) =>
+        ({ id: `msg-${from}-${hubId}`, from, text: 'A note on your request "Review the release notes": Approved.', thread: hubId, at });
+
+      it("two people's same words a second apart, from the request: two deliveries, the first delivered before the second was read", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-twoatonce");
+        await send(b.id, "req-twoatonce");
+        note(hubId, DANA, "Approved.");
+        await pass(b.id);
+        expect(delivered()).toHaveLength(1);
+        const list = notes.get(hubId)!;
+        list.push({ id: `tr-lee-${hubId}`, at: new Date(Date.parse(list.at(-1)!.at) + 1_000).toISOString(), by: "person@n-net", byConnection: LEE, text: "Approved." });
+        await pass(b.id);
+        await pass(b.id);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Approved.", "Lee noted on your network request: Approved."]);
+      });
+
+      it("two people's same words a second apart, as carried copies after the request was closed here: two deliveries, each once", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-twocopies");
+        await send(b.id, "req-twocopies");
+        await pass(b.id);
+        repo.update({ qitemId: "req-twocopies", actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+        await pass(b.id);
+        const at = new Date(Date.now()).toISOString(), later = new Date(Date.parse(at) + 1_000).toISOString();
+        carry = [copyOf(hubId, "Dana", at), copyOf(hubId, "Lee", later)];
+        await pass(b.id);
+        carry = [copyOf(hubId, "Dana", at), copyOf(hubId, "Lee", later)];
+        await pass(b.id);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Approved.", "Lee noted on your network request: Approved."]);
+      });
+
+      it("across a restart: the delivered note's copy is that note, the other person's copy a second later is its own", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-twostart");
+        await send(b.id, "req-twostart");
+        note(hubId, DANA, "Approved.");
+        const danaAt = notes.get(hubId)!.at(-1)!.at, leeAt = new Date(Date.parse(danaAt) + 1_000).toISOString();
+        answer(hubId, { state: "done", closureReason: "no-follow-on", resolution: "Fine." });
+        await pass(b.id);
+        vi.resetModules();
+        const fresh = await import("../src/domain/network/network-connector.js");
+        carry = [copyOf(hubId, "Dana", danaAt), copyOf(hubId, "Lee", leeAt)];
+        await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Approved.", "Lee noted on your network request: Approved."]);
+      });
+
       it("the carried copy of a note on a request this seat follows is that note's one delivery, by its transition", async () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-carried");
         await send(b.id, "req-carried");

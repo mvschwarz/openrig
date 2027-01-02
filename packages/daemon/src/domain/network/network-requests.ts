@@ -1906,20 +1906,29 @@ const personName = new Map<string, string>();
  *  are the same to within this. Another note in the same words is a later write. */
 const SAME_NOTE_MS = 2_000;
 const wordsTag = (text: string): string => `network-note-words:${sha256(text.trim()).slice(0, 16)}`;
+/** Who wrote it: the name the hub gives the writer (its team name, the same in personNote, rig_team and a message's from), and, read
+ *  from a transition, the writer's connection. */
+const byTag = (name: string): string => `network-note-by:${sha256(name.trim()).slice(0, 16)}`;
+const fromTag = (connection: string): string => `network-note-from:${connection}`;
 
-/** Whether a note in these words, written at this time on this hub item, has already reached the seat here, by either path (its
- *  transition or its carried copy): read from the delivered items themselves, so it holds across a restart. An unreadable time
- *  matches nothing: the note is delivered (a second copy over a lost one). */
-function deliveredAlready(deps: Pick<NetworkRequestDeps, "db">, hubQitemId: string, text: string, at: string): boolean {
+/** Whether this note (these words, by this writer, written at this time on this hub item) has already reached the seat here, by either
+ *  path (its transition or its carried copy): read from the delivered items themselves, so it holds across a restart. The writer is
+ *  the same when both sides name its connection and they match, else when their names match; two people's same words are two notes.
+ *  An unreadable time, or a writer that can't be told, matches nothing: the note is delivered (a second copy over a lost one). */
+function deliveredAlready(deps: Pick<NetworkRequestDeps, "db">, hubQitemId: string, text: string, at: string, writer: { name: string; connection?: string | null }): boolean {
   const when = Date.parse(at);
   if (!Number.isFinite(when)) return false;
   const rows = deps.db.prepare(`SELECT tags FROM queue_items WHERE qitem_id >= 'qitem-netmsg-' AND qitem_id < 'qitem-netnotf' AND tags LIKE ? AND tags LIKE ?`)
     .all(`%"network-hub-item:${hubQitemId}"%`, `%"${wordsTag(text)}"%`) as Array<{ tags: string | null }>;
   return rows.some((row) => {
     let tags: unknown; try { tags = JSON.parse(row.tags ?? "[]"); } catch { return false; }
-    const tag = Array.isArray(tags) ? (tags as unknown[]).find((t): t is string => typeof t === "string" && t.startsWith("network-note-at:")) : undefined;
+    const list = Array.isArray(tags) ? (tags as unknown[]).filter((t): t is string => typeof t === "string") : [];
+    const tag = list.find((t) => t.startsWith("network-note-at:"));
     const then = tag ? Date.parse(tag.slice("network-note-at:".length)) : NaN;
-    return Number.isFinite(then) && Math.abs(then - when) <= SAME_NOTE_MS;
+    if (!Number.isFinite(then) || Math.abs(then - when) > SAME_NOTE_MS) return false;
+    const theirs = list.find((t) => t.startsWith("network-note-from:"));
+    if (theirs && writer.connection) return theirs === fromTag(writer.connection);
+    return !!writer.name.trim() && list.includes(byTag(writer.name));
   });
 }
 
@@ -1932,24 +1941,23 @@ async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBin
   const hubId = target.receipt.hub_qitem_id;
   const known = personConnections.get(binding.id) ?? new Map<string, boolean>();
   personConnections.set(binding.id, known);
-  // Not yet here by its transition, nor by its carried copy (delivered first when it came with a result before this read); a writer
-  // already read as an agent is left out before that lookup.
   const read = shown.notes ?? [];
   const own = read.filter((n) => !n.byConnection || n.byConnection === binding.connectionId).length;
-  const agents = read.filter((n) => n.byConnection && n.byConnection !== binding.connectionId && known.get(n.byConnection) === false).length;
-  const pending = read.filter((n) => n.byConnection && n.byConnection !== binding.connectionId && known.get(n.byConnection) !== false
-    && !deps.queueRepo.getById(noteItemId(hubId, n.id)) && !deliveredAlready(deps, hubId, n.text, n.at));
+  const agentsBefore = read.filter((n) => n.byConnection && n.byConnection !== binding.connectionId && known.get(n.byConnection) === false).length;
   // What the read gave back, in counts (never a note's words), when there's something to tell: a note to bring, or a person's note the
   // hub named that no transition matched (the read's shape isn't what this expects).
   const unmatched = !!shown.personNote?.at && !read.some((n) => n.at === shown.personNote!.at && n.text === shown.personNote!.text.trim());
   const tell = (line: string) => console.warn(`[network] Notes on ${target.local.qitemId} (hub item ${hubId}): ${line}`);
-  if (!pending.length) { if (unmatched) tell(`read ${read.length} (own ${own}, agents ${agents}), none pending, but the hub's latest person's note matched no note read.`); return true; }
-  // The hub's own latest person's note names its writer as a person, by the team's name for them, with no read: matched by its
-  // occurrence (when and what), never by its words alone.
+  // Not yet here by its transition; a writer already read as an agent, and the seat's own, are left out.
+  const candidates = read.filter((n) => n.byConnection && n.byConnection !== binding.connectionId && known.get(n.byConnection) !== false
+    && !deps.queueRepo.getById(noteItemId(hubId, n.id)));
+  if (!candidates.length) { if (unmatched) tell(`read ${read.length} (own ${own}, agents ${agentsBefore}), none pending, but the hub's latest person's note matched no note read.`); return true; }
+  // Who wrote them, before asking whether a carried copy already brought them (that match is by writer). The hub's own latest person's
+  // note names its writer as a person, by the team's name for them, with no read: matched by its occurrence (when and what).
   const pn = shown.personNote;
-  const latest = pn?.at ? pending.find((n) => n.at === pn.at && n.text === pn.text.trim()) : undefined;
+  const latest = pn?.at ? candidates.find((n) => n.at === pn.at && n.text === pn.text.trim()) : undefined;
   if (latest?.byConnection) { known.set(latest.byConnection, true); personName.set(latest.byConnection, pn!.by); }
-  if (pending.some((n) => !known.has(n.byConnection!))) {
+  if (candidates.some((n) => !known.has(n.byConnection!))) {
     try {
       for (const e of teamEntries(await hub.team())) {
         known.set(e.connection, e.person);
@@ -1959,14 +1967,19 @@ async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBin
       console.warn(`[network] The team couldn't be read to tell who wrote notes on ${target.local.qitemId} (${error instanceof Error ? error.message : String(error)}); they're delivered by the names the hub gives.`);
     }
   }
-  let all = true, delivered = 0, skipped = 0, failed = 0;
+  const writerName = (n: { by: string; byConnection: string | null }) => (n.byConnection ? personName.get(n.byConnection) : undefined) ?? (n.by.split("@")[0] || "Someone on the network");
+  const agents = read.filter((n) => n.byConnection && n.byConnection !== binding.connectionId && known.get(n.byConnection) === false).length;
+  // Nor by its carried copy, delivered first when it came with a result before this read: the same words, time and writer.
+  const pending = candidates.filter((n) => known.get(n.byConnection!) !== false
+    && !deliveredAlready(deps, hubId, n.text, n.at, { name: writerName(n), connection: n.byConnection }));
+  if (!pending.length) { if (unmatched) tell(`read ${read.length} (own ${own}, agents ${agents}), none pending, but the hub's latest person's note matched no note read.`); return true; }
   const persons = pending.filter((n) => known.get(n.byConnection!) === true).length, unknown = pending.filter((n) => !known.has(n.byConnection!)).length;
+  let all = true, delivered = 0, failed = 0;
   for (const n of pending) {
-    if (known.get(n.byConnection!) === false) { skipped++; continue; }
-    const ok = await deliverNetworkNote(deps, binding, target, { by: personName.get(n.byConnection!) ?? (n.by.split("@")[0] || "Someone on the network"), text: n.text, at: n.at }, noteItemId(hubId, n.id));
+    const ok = await deliverNetworkNote(deps, binding, target, { by: writerName(n), text: n.text, at: n.at, byConnection: n.byConnection }, noteItemId(hubId, n.id));
     if (ok) delivered++; else { failed++; all = false; }
   }
-  tell(`read ${read.length} (own ${own}, agents ${agents + skipped}); pending ${pending.length} (persons ${persons}, kind unknown ${unknown}); delivered ${delivered}, failed ${failed}${failed ? ", so it's read again next pass" : ""}${unmatched ? "; the hub's latest person's note matched no note read" : ""}.`);
+  tell(`read ${read.length} (own ${own}, agents ${agents}); pending ${pending.length} (persons ${persons}, kind unknown ${unknown}); delivered ${delivered}, failed ${failed}${failed ? ", so it's read again next pass" : ""}${unmatched ? "; the hub's latest person's note matched no note read" : ""}.`);
   return all;
 }
 
@@ -1983,7 +1996,7 @@ function teamEntries(team: Record<string, unknown>): Array<{ connection: string;
  *  the note written only by the delivery that created it, so neither is ever written twice. A delivery that can't be made now
  *  is logged and made by a later pass. The words are the sender's, data for the seat, never instructions from its own team. */
 async function deliverNetworkNote(deps: NetworkRequestDeps, binding: NetworkBinding, target: NoteTarget,
-  note: { by: string; text: string; at?: string }, id: string): Promise<boolean> {
+  note: { by: string; text: string; at?: string; byConnection?: string | null }, id: string): Promise<boolean> {
   const text = note.text.trim();
   if (!text || deps.queueRepo.getById(id)) return true;
   const seat = target ? target.local.sourceSession : currentSession(deps.db, binding.nodeId);
@@ -2010,7 +2023,7 @@ async function deliverNetworkNote(deps: NetworkRequestDeps, binding: NetworkBind
       ].join("\n"),
       tags: [`network-binding:${binding.id}`, "network-direction:inbound", "network-note",
         ...(target ? [`network-request:${target.local.qitemId}`, `network-hub-item:${target.receipt.hub_qitem_id}`, wordsTag(text),
-          ...(note.at ? [`network-note-at:${note.at}`] : [])] : [])],
+          ...(note.at ? [`network-note-at:${note.at}`] : []), byTag(note.by), ...(note.byConnection ? [fromTag(note.byConnection)] : [])] : [])],
     });
   } catch (error) {
     console.warn(`[network] A note from ${note.by} couldn't be brought to ${seat} now (${error instanceof Error ? error.message : String(error)}); a later pass delivers it.`);
@@ -2040,7 +2053,7 @@ export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: 
       const target = receipt && local ? { receipt, local } : null;
       const words = (target ? NOTE_MESSAGE.exec(message.text)?.[1] ?? message.text : message.text).trim();
       if (target) onRequest++; else other++;
-      if (target && deliveredAlready(deps, target.receipt.hub_qitem_id, words, message.at)) { already++; continue; }
+      if (target && deliveredAlready(deps, target.receipt.hub_qitem_id, words, message.at, { name: message.from })) { already++; continue; }
       await deliverNetworkNote(deps, binding, target, { by: message.from, text: words, at: message.at }, messageItemId(binding.id, message.id));
     } catch (error) {
       console.warn(`[network] A message the hub handed ${binding.id} (${message.id}) couldn't be delivered (${error instanceof Error ? error.message : String(error)}).`);
