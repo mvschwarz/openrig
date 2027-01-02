@@ -196,6 +196,8 @@ export function linkWords(text, links, press = null) {
 }
 
 const q = (v) => JSON.stringify(String(v));
+/** A plain header value as it is, or JSON-quoted when a line break (or another control) could start a new front-matter key. */
+const plain = (v) => { const s = String(v ?? ""); return /[\u0000-\u001f\u007f\u2028\u2029]/.test(s) ? q(s) : s; };
 /** At most this many workstreams in a post's header (press.mjs LIMITS.workstreams). */
 export const POST_STREAMS_MAX = 12;
 export const OTHER_WORK = "Other work";
@@ -221,9 +223,9 @@ export function renderPost(draft, { press = null, at = new Date(), streams = nul
   const ws = [...new Set(lines.map((l) => l.workstream).filter(Boolean))];
   const whole = ws.length === 1 && lines.every((l) => l.workstream === ws[0]);
   const needs = press?.NEED_REF ? [...new Set(lines.flatMap((l) => (l.links ?? []).map((x) => String(x.target ?? ""))).filter((t) => press.NEED_REF.test(t)))] : [];
-  const head = ["---", "kind: post", `date: ${draft.date}`, `author: ${draft.author}`, `title: ${q(String(draft.title ?? "").trim())}`];
+  const head = ["---", "kind: post", `date: ${plain(draft.date)}`, `author: ${plain(draft.author)}`, `title: ${q(String(draft.title ?? "").trim())}`];
   if (String(draft.summary ?? "").trim()) head.push(`summary: ${q(String(draft.summary).trim())}`);
-  if (whole) head.push(`workstream: ${ws[0]}`);
+  if (whole) head.push(`workstream: ${plain(ws[0])}`);
   else if (ws.length) head.push(`workstream: ${qlist(ws.slice(0, POST_STREAMS_MAX))}`);
   if (needs.length) head.push(`needs: ${qlist(needs)}`);
   head.push(`at: ${at.toISOString().replace(/\.\d{3}Z$/, "Z")}`, "---", "");
