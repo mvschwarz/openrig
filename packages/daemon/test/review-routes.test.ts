@@ -170,6 +170,22 @@ describe("GET /api/review/*", () => {
     expect(mission.title).toBe("Crlf mission");
   });
 
+  it.each(["----", "---suffix"])("preserves slice id and delivery approval when frontmatter closes with %s", async (closing) => {
+    const slug = `22-fence-${closing.length}`;
+    const dir = writeFixtureSlice(ws, "release-t", slug, {
+      id: "OPR.T.FENCE",
+      intent: "Words.",
+      approvedBy: "human@host",
+      approvedAt: "2026-07-04T00:00:00.000Z",
+    });
+    const readme = `${dir}/README.md`;
+    fs.writeFileSync(readme, fs.readFileSync(readme, "utf8").replace(/\n---\n/, `\n${closing}\n`));
+
+    const body = await (await app.request(`/api/review/slice/${slug}`)).json();
+    expect(body.sliceId).toBe("OPR.T.FENCE");
+    expect(body.delivered.lock).toEqual({ by: "human@host", at: "2026-07-04T00:00:00.000Z", auditVerified: false });
+  });
+
   it("routes a claimed-PASS ungated slice into confirm-faithful (regime 2), items stay missing", async () => {
     const dir = writeFixtureSlice(ws, "release-t", "21-claimed", {
       intent: "i",
@@ -304,6 +320,11 @@ describe("GET /api/review/*", () => {
     fs.mkdirSync(legacyCrlfDir, { recursive: true });
     fs.writeFileSync(path.join(legacyCrlfDir, "README.md"), "--- \r\nid: OPR.M.CRLF\r\ntitle: Legacy CRLF\r\nparent: OPR.M.MAN\r\n--- \r\n");
 
+    // Legacy parent-linked mission with trailing-space opener and extended `----` closing fence.
+    const legacyFenceDir = ws.missionDir("legacy-fence");
+    fs.mkdirSync(legacyFenceDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyFenceDir, "README.md"), "--- \nid: OPR.M.FENCE\ntitle: Legacy Fence\nparent: OPR.M.MAN\n----\n");
+
     // Isolated MISSION_BRIEF.md-only mission (no slices/, no mission.yaml).
     const briefOnlyDir = ws.missionDir("brief-only");
     fs.mkdirSync(briefOnlyDir, { recursive: true });
@@ -358,6 +379,15 @@ describe("GET /api/review/*", () => {
       mission: "legacy-crlf",
       missionId: "OPR.M.CRLF",
       title: "Legacy CRLF",
+      board: [],
+    });
+
+    const legacyFenceRes = await app.request("/api/review/mission/legacy-fence");
+    expect(legacyFenceRes.status).toBe(200);
+    expect(await legacyFenceRes.json()).toMatchObject({
+      mission: "legacy-fence",
+      missionId: "OPR.M.FENCE",
+      title: "Legacy Fence",
       board: [],
     });
 
