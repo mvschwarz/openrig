@@ -698,7 +698,7 @@ describe("Claude fresh in-place handover readiness", () => {
     }
   });
 
-  it.each(["classic-predecessor-history", "screen-without-predecessor-history", "new-runtime-already-ready", "running-before-claude-draws", "retained-header-before-claude-draws", "retained-frame-before-claude-draws", "stale-wrapper-screen-unavailable", "working-wrapper-screen-unavailable", "staged-packet-screen-unavailable", "complete-staged-packet", "same-sized-different-paste", "unverifiable-packet-screen-unavailable", "working-headerless-auto-proof", "working-headerless-auto-unavailable", "working-headerless-accept-edits-unavailable", "working-headerless-bypass-unavailable",
+  it.each(["classic-predecessor-history", "screen-without-predecessor-history", "new-runtime-already-ready", "running-before-claude-draws", "retained-header-before-claude-draws", "retained-frame-before-claude-draws", "retained-frame-non-chevron-prompt", "retained-frame-non-chevron-staged", "stale-wrapper-screen-unavailable", "working-wrapper-screen-unavailable", "staged-packet-screen-unavailable", "complete-staged-packet", "same-sized-different-paste", "unverifiable-packet-screen-unavailable", "working-headerless-auto-proof", "working-headerless-auto-unavailable", "working-headerless-accept-edits-unavailable", "working-headerless-bypass-unavailable",
     "fork-missing-conversation", "fork-resumes", "fork-staged-resumes",
     ...["shell", "script"].flatMap(process => ["prompt", "command"].flatMap(frame =>
       ["readable", "unreadable"].map(listing => `classic-chevron-${process}-${frame}-${listing}`))),
@@ -718,19 +718,24 @@ describe("Claude fresh in-place handover readiness", () => {
     const chevron = mode.startsWith("classic-chevron-");
     const script = chevron && mode.includes("-script-");
     const unreadable = chevron && mode.endsWith("-unreadable");
+    const nonChevronRetained = mode === "retained-frame-non-chevron-prompt" || mode === "retained-frame-non-chevron-staged";
+    const stagedFresh = mode === "retained-frame-non-chevron-staged";
     const retainedInput = fork || mode.startsWith("retained-");
     const drawLater = mode === "running-before-claude-draws" || retainedInput;
     const shellPrompt = drawLater ? "❯ claude --permission-mode acceptEdits --session-id 22222222-2222-4222-8222-222222222222 --name dev-impl@seat-rig"
       : chevron ? mode.includes("-command-") ? "❯ /bin/sh fixture-launch.txt" : "❯ " : "operator@host$ ";
     const stagedInvocation = "/bin/sh '/fixture/openrig-tmux-send-123-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.txt'";
     let forkCommand = "";
+    let freshCommand = "";
     const launchLine = () => fork
       ? `${missingConversation ? "operator@host$ " : "operator@host% "}${stagedFork ? stagedInvocation : forkCommand}`
-      : shellPrompt;
+      : nonChevronRetained
+        ? `operator@host$ ${stagedFresh ? stagedInvocation : freshCommand}`
+        : shellPrompt;
     const headerless = mode.startsWith("working-headerless-");
     const auto = mode.startsWith("working-headerless-auto");
     const bypass = mode === "working-headerless-bypass-unavailable";
-    if (auto || bypass || stagedFork) {
+    if (auto || bypass || stagedFork || stagedFresh) {
       const permissionMode = auto ? "auto" : bypass ? "bypassPermissions" : "acceptEdits";
       new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode: permissionMode }, "fixture", "managed launch");
     }
@@ -806,7 +811,7 @@ describe("Claude fresh in-place handover readiness", () => {
       return returnedPane;
     });
     const sendShellCommand: TmuxAdapter["sendShellCommand"] = async (session, text, _beforeInput, options) => {
-      if (stagedFork) options?.onInvocation?.(stagedInvocation);
+      if (stagedFork || stagedFresh) options?.onInvocation?.(stagedInvocation);
       return sendText(session, text);
     };
     const target = { ...tmux(), capturePaneContent, getPanePid: vi.fn(async () => 100), sendShellCommand } as unknown as TmuxAdapter;
@@ -864,7 +869,7 @@ describe("Claude fresh in-place handover readiness", () => {
     });
     const claude = new ClaudeCodeAdapter({ tmux: target, fsOps: { exists: () => false, readFile: fsError,
       writeFile: fsError, mkdirp: fsError, copyFile: fsError }, listProcesses, sleep: async () => {}, sessionIdFactory: () => successorToken,
-      ...(headerless || stagedFork ? { claudeManagedLaunch: {
+      ...(headerless || stagedFork || stagedFresh ? { claudeManagedLaunch: {
         prepare: async (request: ClaudeLaunchTarget) => ({
           command: (args: readonly string[]) => [...(request.launchWrapper ?? []), "claude", ...args].join(" "),
           assertCurrent: () => {}, configDir: "/fixture",
@@ -880,6 +885,7 @@ describe("Claude fresh in-place handover readiness", () => {
     sendText.mockImplementation(async (session: string, text: string) => {
       if (!requested && text.includes("claude ") && text.includes("--session-id")) {
         if (fork) forkCommand = text;
+        else freshCommand = text;
         requested = true; trace.push({ kind: "launch-text", elapsed, session, text, nativeAt });
         return { ok: true };
       }
@@ -941,7 +947,7 @@ describe("Claude fresh in-place handover readiness", () => {
       expect(packetPasted).toBe(false);
       expect(reads.length).toBeGreaterThan(0);
       expect(reads.every((read: any) => read.result.ready === false)).toBe(true);
-      expect(capturePaneScreen).toHaveBeenCalledWith("%9");
+      expect(capturePaneScreen).toHaveBeenCalledWith("%9", { joinWrappedLines: true });
       return;
     }
     if (unconfirmedPacket) {
@@ -1001,7 +1007,7 @@ describe("Claude fresh in-place handover readiness", () => {
       if (!auto && !bypass) expect(launched.text).toMatch(/--permission-mode acceptEdits(?: |$)/);
       expect(first.result.ready).toBe(true);
       expect(first.successorRuntimeStarted).toBe(true);
-      expect(capturePaneScreen).toHaveBeenCalledWith("%9");
+      expect(capturePaneScreen).toHaveBeenCalledWith("%9", { joinWrappedLines: true });
     } else if (mode === "new-runtime-already-ready" || completeStagedPacketMode) expect(first.result.ready).toBe(true);
     else {
       expect(first.result.ready).toBe(false);

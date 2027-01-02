@@ -5,11 +5,14 @@
 //   MF2 — sweeps are SINGLE-FLIGHT and held until settle: in-flight captures never exceed one sweep
 //         (N seats) across many ticks with held captures, then resume on release.
 
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi } from "vitest";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 function mkTmux(content: string | null, counter?: { captures: number }) {
   return {
@@ -21,6 +24,37 @@ function mkTmux(content: string | null, counter?: { captures: number }) {
 }
 
 describe("SeatStructuralActivityService — classification", () => {
+  it("reads a ruled idle Codex box above its shortcuts", async () => {
+    const rule = "─".repeat(80);
+    const pane = `${rule}\n› Ask Codex to do anything\n${rule}\n  GPT-6.3-Astra default · C:\\work\n  ? for shortcuts`;
+    const svc = new SeatStructuralActivityService(mkTmux(pane));
+    expect(await svc.pollSeat("dev@rig", null, "codex")).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
+  });
+
+  it("reads an idle Codex 0.171.0 box above its wrapped status line", async () => {
+    const pane = readFileSync(new URL("./fixtures/input-box/codex-0.171.0/idle.J.txt", import.meta.url), "utf8");
+    const svc = new SeatStructuralActivityService(mkTmux(pane));
+    expect(await svc.pollSeat("dev@rig", null, "codex")).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
+  });
+
+  // The plain read takes "Working" in a finished reply for work; Codex's read of the box doesn't. Red when only an unknown
+  // plain read gets the box read.
+  it("reads a ruled idle Codex box under a finished reply that mentions Working", async () => {
+    const rule = "─".repeat(80);
+    const pane = `• Working tree is clean.\n${rule}\n› Ask Codex to do anything\n${rule}\n  GPT-6.3-Astra default · C:\\work\n  ? for shortcuts`;
+    const svc = new SeatStructuralActivityService(mkTmux(pane));
+    expect(await svc.pollSeat("dev@rig", null, "codex")).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
+  });
+
+  // Codex's read doesn't count a numbered menu above the box as a question; the plain read does. Red when the box read
+  // replaces a question.
+  it("keeps a numbered menu above a ruled Codex box a question", async () => {
+    const rule = "─".repeat(80);
+    const pane = `❯ 1. First option\n  2. Second option\n${rule}\n› Ask Codex to do anything\n${rule}\n  GPT-6.3-Astra default · C:\\work\n  ? for shortcuts`;
+    const svc = new SeatStructuralActivityService(mkTmux(pane));
+    expect(await svc.pollSeat("dev@rig", null, "codex")).toMatchObject({ state: "attention", reason: "selection_prompt" });
+  });
+
   it("classifies a mid-work spinner pane (incl. a 'Drizzling' gerund) as agent_active + caches it", async () => {
     const svc = new SeatStructuralActivityService(mkTmux("some output\n⠋ Drizzling… (esc to interrupt)"));
     expect((await svc.pollSeat("dev@rig"))?.state).toBe("agent_active"); // structural markers, NOT a verb allowlist
@@ -498,5 +532,20 @@ describe("SeatStructuralActivityService: a failed scheduled sweep", () => {
       process.off("unhandledRejection", onUnhandled);
       db.close();
     }
+  });
+});
+
+// Claude's held-message question is Claude's own: a seat the poller knows runs Codex, Pi or OMP can show the same text (a
+// quoted reply, a pasted screen) without being asked anything, so only a Claude seat (or one whose runtime isn't known)
+// reads it as a held message. The real capture from Claude Code 2.1.358 at 80 columns.
+describe("SeatStructuralActivityService — Claude's held-message question, by the seat's runtime", () => {
+  const realHeld = readFileSync(join(import.meta.dirname, "fixtures/held-message/claude-2.1.358-80col.txt"), "utf8");
+  it.each(["claude-code", undefined] as const)("a %s seat at the real held-message question reads it as attention", async (runtime) => {
+    const svc = new SeatStructuralActivityService(mkTmux(realHeld));
+    expect(await svc.pollSeat("dev@rig", undefined, runtime)).toMatchObject({ state: "attention", reason: "permission_prompt" });
+  });
+  it.each(["codex", "pi", "omp", "omp-tui"] as const)("a %s seat showing the same screen isn't read as Claude's held message", async (runtime) => {
+    const svc = new SeatStructuralActivityService(mkTmux(realHeld));
+    expect((await svc.pollSeat("dev@rig", undefined, runtime))?.reason).not.toBe("permission_prompt");
   });
 });

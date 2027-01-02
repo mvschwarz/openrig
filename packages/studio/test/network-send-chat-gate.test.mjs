@@ -7,11 +7,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import createCoreNetwork, { OWNER_NOTICE, ADDRESS } from "../modules/network/core.mjs";
+import http from "node:http";
+import { createHost } from "../server/host.mjs";
+import createCoreNetwork, { OWNER_NOTICE, ADDRESS, PERSON_SEAT } from "../modules/network/core.mjs";
 
 const src = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
 const def = src.slice(src.indexOf("const NET_REQUEST_FIELDS"), src.indexOf("const daemonPost"));
-const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS);
+const networkRequest = new Function("OWNER_NOTICE", "NETWORK_ADDRESS", "PERSON_SEAT", `${def}; return networkRequest;`)(OWNER_NOTICE, ADDRESS, PERSON_SEAT);
 
 const NET = "netexample0000000000000000a1", HUB = "lead-agent@my-rig@host-abcd1234";
 const entry = (session, label, app) => ({ logicalId: "x.y", session, pod: "x", role: null, runtime: app, kind: "agent", sessionStatus: "remote", activity: "unknown",
@@ -50,4 +52,50 @@ test("the gate still refuses what isn't an agent's address", () => {
   assert.equal(networkRequest(p, { ...base, peer: "dev-coder@claudecode", peerConnection: "con_coder1" }), true);
   assert.equal(networkRequest(p, { ...base, peer: "reader@chats@gemini", extra: 1 }), false, "exactly the four fields");
   assert.equal(networkRequest("/api/network/bindings/netb-1/other", { ...base, peer: "reader@chats@gemini" }), false);
+});
+
+
+// Each picture outcome Core's reply carries reaches the page through the host's route with its own fields, so the page says it in its
+// own words: went (nothing extra), refused by the network (pictureWhy), or not known (pictureUnknown). The route used to pass only
+// pictureNotSent, so a network refusal read as this machine's OpenRig not sending pictures, and an unknown one as plain "Waiting".
+for (const [what, fileOut, want] of [
+  ["went", { name: "screen.png", outcome: "went", message: "screen.png went with the request." }, {}],
+  ["refused by the network", { name: "screen.png", outcome: "not_sent", code: "file_too_large", message: "Too big." }, { pictureNotSent: true, pictureWhy: "network" }],
+  ["not known", { name: "screen.png", outcome: "unknown", message: "The hub didn't say." }, { pictureUnknown: true }],
+  ["not known (a reply without the field)", null, { pictureUnknown: true }]]) test(`the default network adapter sends a picture through daemonPost into Core; ${what} reaches the page as such`, async (t) => {
+  const posts = [];
+  const core = http.createServer(async (req, res) => {
+    const json = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url === "/api/network/bindings") return json(200, { bindings: [{ id: "netb-0000example0000000a", nodeId: "n1", localSession: "lead-agent@my-rig", hubSeat: HUB, connectionId: "con_alex", networkId: NET, state: "active" }], installations: [], connector: null });
+    if (/\/peers$/.test(req.url)) return json(200, { bindingId: "netb-0000example0000000a", hubSeat: HUB, team });
+    if (req.method === "POST" && /\/requests$/.test(req.url)) {
+      let data = ""; for await (const chunk of req) data += chunk;
+      const b = JSON.parse(data); posts.push(b);
+      return json(201, { state: "sent", localQitemId: b.requestId, ...(fileOut ? { file: fileOut } : {}) });
+    }
+    return json(404, {});
+  });
+  await new Promise((r) => core.listen(0, "127.0.0.1", r)); t.after(() => core.close());
+  const cfg = { port: 0, daemon: `http://127.0.0.1:${core.address().port}`, bearer: "fixture-only", lead: "lead-agent@my-rig", workspace: "W", customer: "maya@team", owner: { name: "Maya" }, writes: true, appsRoot: null, roots: {}, origins: [] };
+  const server = http.createServer(await createHost(cfg));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close()); cfg.port = server.address().port;
+  const base = `http://127.0.0.1:${cfg.port}`;
+  const list = await (await fetch(base + "/api/studio/network")).json();
+  const reader = list.agents.find((a) => a.name === "Reader"); assert.ok(reader, JSON.stringify(list));
+  const picture = { name: "screen.png", mimeType: "image/png", data: "iVBORw0KGgo=" };
+  const r = await fetch(`${base}/api/studio/network/${reader.id}/requests`, { method: "POST", headers: { origin: base, "content-type": "application/json" }, body: JSON.stringify({ text: "Look", picture }) });
+  const answer = await r.json(); assert.equal(answer.ok, true, JSON.stringify(answer));
+  const { ok: _ok, id: _id, ...fields } = answer;
+  assert.deepEqual(fields, want, JSON.stringify(answer)); assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].attachments, [picture]);
+});
+
+test("network attachments are one bounded image beside an agent, with no extra fields", () => {
+  const b = { requestId: "qitem-20260101000000-0123456789abcdef", body: "hi", summary: "hi", peer: "reader@chats@gemini" };
+  const image = { name: "screen.png", mimeType: "image/png", data: "iVBORw0KGgo=" }, p = "/api/network/bindings/netb-1/requests";
+  assert.equal(networkRequest(p, { ...b, attachments: [image] }), true);
+  for (const attachments of [[], [image, image], [{ ...image, mimeType: "text/plain" }], [{ ...image, data: "!" }], [{ ...image, extra: true }], [{ ...image, data: "A".repeat(3_000_000) }]])
+    assert.equal(networkRequest(p, { ...b, attachments }), false);
+  assert.equal(networkRequest(p, { ...b, attachments: [image], extra: true }), false);
+  assert.equal(networkRequest(p, { ...b, peer: "person:owner", body: "https://example.com", attachments: [image] }), false);
 });

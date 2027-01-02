@@ -119,6 +119,9 @@ export interface RestoreRigDeps {
 // LIVE panes compose the SHIPPED reconcile/adopt + per-seat resume verification;
 // DEAD panes take the restore composition below byte-unchanged. R9 boundary: adoption
 // touches SESSION state only (bindings/sessions/events) — never queue state.
+// Since then restore() no longer refuses a rig with live sessions: it leaves confirmed-live seats as they are and names
+// them (leftInPlace). This branch never depended on that refusal: it's chosen by its own live-session probe
+// (createDefaultRestoreRig), before restore is called.
 
 /** One seat of the subset-launch result, structurally the shipped RestoreNodeResult
  *  subset the triage mapper reads. */

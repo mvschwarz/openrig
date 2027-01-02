@@ -18,6 +18,8 @@ export const WORDS = Object.freeze({
   // openrig.ai out of reach: the networks as last known, and when.
   deskKept: (at) => (at ? `Couldn't reach openrig.ai. Showing your networks as of ${at}.` : "Couldn't reach openrig.ai."),
   atDesk: "At my desk", away: "Away", soon: "Coming soon", backToDefault: "Back to this browser's default", browserDefault: "this browser's default",
+  iconBadge: "Count on app icon",   // the account menu's opt-in for the app-icon badge; the tab title needs no switch
+  needsAlerts: "Desktop alerts for new Needs-you items",   // the account menu's opt-in for the desktop alert
 });
 
 /** The header's label beside the O mark: "Studio · <machine>" on a machine's Studio, plain "Studio" when its name isn't known yet (openrig.ai,
@@ -36,7 +38,7 @@ export { agoWords };   // the footer's "<2 hours ago>": times.mjs owns the one a
 /** The tool strip: this place's sections (a section the Studio doesn't have isn't passed in), the open one marked, each with its badge. */
 export function toolsHtml(places, cur, badges = {}, icon) {
   // The strip is icons only on a wide screen (it was 1.7-2x a normal tool strip's width); the label is the link's name and shows
-  // beside it on hover or focus (studio.css, .t). A phone's bottom bar still shows it under the icon.
+  // beside it on hover or focus (the kit shell's, 1.33.0: the link's child after its icon). A phone's bottom bar still shows it under the icon.
   return places.map((p) => `<a slot="tools" href="/${esc(p.id)}" data-place="${esc(p.id)}"${cur === p.id ? ' aria-current="page"' : ""}>`
     + `${icon(p.glyph)}<span class="t">${esc(p.label)}</span>${badges[p.id] ? `<span class="badge">${esc(badges[p.id])}</span>` : ""}</a>`).join("");
 }
@@ -54,8 +56,12 @@ export function placesHtml({ networksHref = "", desk = null, chosen = "", stale 
     out.push(`<h2 slot="places">${WORDS.places}</h2>`);
     for (const n of desk) {
       const body = `<span class="or-dot ${n === cur && !stale ? "working" : n.connected ? "idle" : "hollow"}" aria-hidden="true"></span><span>${esc(deskName(n))}</span><small>${n.connected ? WORDS.connected : WORDS.notConnected}</small>`;
-      out.push(n.connected ? `<a slot="places" href="#"${n === cur ? ' aria-current="page"' : ""} data-place="network" data-choose-network="${esc(n.id)}">${body}</a>`
-        : `<a slot="places" aria-disabled="true" data-place="network">${body}</a>`);
+      // A network the host gives an address for (a network-only Studio, where each network is its own page) is a link to it; else this
+      // browser remembers the choice in place.
+      const to = chooserHref(n.href);
+      out.push(!n.connected ? `<a slot="places" aria-disabled="true" data-place="network">${body}</a>`
+        : to ? `<a slot="places" href="${esc(to)}"${n === cur ? ' aria-current="page"' : ""} data-place="network" data-network-link="${esc(n.id)}">${body}</a>`
+        : `<a slot="places" href="#"${n === cur ? ' aria-current="page"' : ""} data-place="network" data-choose-network="${esc(n.id)}">${body}</a>`);
     }
     if (networksHref) out.push(`<hr slot="places">`);   // only above "All networks →"; nothing follows otherwise
   }
@@ -68,8 +74,16 @@ export function placesHtml({ networksHref = "", desk = null, chosen = "", stale 
  *  first connected one (the host lists connected first); null when none is connected. @param {any[] | null | undefined} networks @param {string} [chosen] */
 export function deskCurrent(networks, chosen = "") {
   const on = (Array.isArray(networks) ? networks : []).filter((n) => n?.connected === true);
-  return on.find((n) => n.id === chosen) ?? on[0] ?? null;
+  // The host may say which one this page is (current: true): that wins over this browser's earlier choice.
+  return on.find((n) => n.current === true) ?? on.find((n) => n.id === chosen) ?? on[0] ?? null;
 }
+/** A chooser entry's address, when the host gives one: a path on this origin or an https address with a host; anything else is no link.
+ *  A control character refuses it: a browser drops tabs and line breaks from a URL, so "/\t/elsewhere" would leave this origin. @param {unknown} href */
+export const chooserHref = (href) => {
+  if (typeof href !== "string" || /[\u0000-\u001f\u007f]/.test(href)) return "";
+  if (/^\/(?![\/\\])/.test(href)) return href;
+  try { const u = new URL(href); return u.protocol === "https:" && !!u.hostname && /^https:\/\//.test(href) ? href : ""; } catch { return ""; }
+};
 /** A network's name, or "A network on <site>" when openrig.ai never named it. @param {{ name?: string, site?: string }} n */
 export const deskName = (n) => (String(n?.name ?? "").trim() || (n?.unnamed ? WORDS.yourNetwork : WORDS.onSite(String(n?.site ?? "openrig.ai"))));
 
@@ -183,7 +197,12 @@ export function peopleHtml({ people = [], state = "", cur = "", source = "", ids
  * All networks, each opening openrig.ai in this same tab; Viewing as (only with more than one person); Your mode (At my desk, Away coming
  * soon). The button is the kit's .or-avatar; the menu is the kit's <or-menu> over a plain <details>, as the network side's.
  */
-export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false }) {
+/** Talk to an agent from any page (talk.mjs): an icon in the top bar, its name "Talk to <agent>" (or "Talk to an agent" before one is
+ *  chosen); on a phone it's the account menu's item instead (accountHtml's talk). Pressing it again closes the conversation. */
+export function talkHtml(/** @type {string} */ label) {
+  return `<button slot="header-actions" class="or-btn icon st-talk" type="button" data-talk-agent aria-label="${esc(label)}" title="${esc(label)}">${icon("chat", { size: 18 })}</button>`;
+}
+export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false, talk = "", iconBadge = null, needsAlerts = null }) {
   // Who: an e-mail when the host names one, else the owner's name (this Studio has no sign-in).
   const who = String(email || name || "").trim(), first = (who[0] || "?").toUpperCase();
   const item = (href, words, extra = "") => (href ? `<a role="menuitem" href="${esc(href)}">${esc(words)}${extra}</a>` : "");
@@ -197,6 +216,9 @@ export function accountHtml({ email = "", name = "", links = { account: "", help
     + links1 + (links1 ? sep : "")
     + (choosable ? `<span class="st-mlab">${WORDS.viewingAs}</span><div class="st-mpeople" data-viewing-list>${viewing}</div>` : "")
     + (mode ? `<span class="st-mlab">${WORDS.mode}</span><div class="st-mmode"><div class="or-tabs segmented" role="group" aria-label="${WORDS.mode}" data-mode><button type="button" aria-pressed="true">${WORDS.atDesk}</button><button type="button" aria-pressed="false" disabled>${WORDS.away} <small>· ${WORDS.soon}</small></button></div></div>` : "")
+    + (talk ? `<button role="menuitem" type="button" class="ors-narrow-only" data-talk-agent>${esc(talk)}</button>` : "")
+    + (iconBadge?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-icon-badge aria-label="${esc(WORDS.iconBadge)}"${iconBadge.on ? " checked" : ""}><span>${WORDS.iconBadge}</span></label>${iconBadge.why ? `<p class="st-mnote" data-icon-badge-note>${esc(iconBadge.why)}</p>` : ""}` : "")
+    + (needsAlerts?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-needs-alerts aria-label="${esc(WORDS.needsAlerts)}"${needsAlerts.on ? " checked" : ""}><span>${WORDS.needsAlerts}</span></label>${needsAlerts.why ? `<p class="st-mnote" data-needs-alerts-note>${esc(needsAlerts.why)}</p>` : ""}` : "")
     + (links.help ? `<a role="menuitem" class="ors-narrow-only" href="${esc(links.help)}">${WORDS.help}</a>` : "")
     + `</div></details></or-menu><span class="sub st-msg" id="youmsg" role="status"></span></span>`;
 }

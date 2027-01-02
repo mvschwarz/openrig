@@ -117,7 +117,7 @@ function seatArgument(logicalId: string, rigName: string): string {
 }
 
 /** The one-seat command that starts a seat fresh, quoted for a shell. Restore reasons name it rather than a whole-rig
- *  `rig up --existing --fresh`, which is refused while sibling seats run, the state a partial restore leaves. */
+ *  `rig up --existing --fresh`, which restores the rig's other eligible seats too. */
 export function freshSeatLaunchCommand(logicalId: string, rigName: string): string {
   return `rig seat launch ${seatArgument(logicalId, rigName)} --fresh --reason "<why>"`;
 }
@@ -125,6 +125,12 @@ export function freshSeatLaunchCommand(logicalId: string, rigName: string): stri
 /** The one-seat stop a restore reason names before that fresh launch, when the seat's own tmux session is still there. */
 export function seatStopCommand(logicalId: string, rigName: string): string {
   return `rig seat stop ${seatArgument(logicalId, rigName)} --reason "<why>"`;
+}
+
+/** The one-seat restart that stops the seat's agent and starts it again in its own pane on its own conversation, quoted
+ *  for a shell. Supported for Claude Code and Codex seats. */
+export function seatRestartInPlaceCommand(logicalId: string, rigName: string): string {
+  return `rig seat restart ${seatArgument(logicalId, rigName)} --keep-conversation --reason "<why>"`;
 }
 
 /** The stop-for-decision explanation for such a seat, worded once for apply and preview. */

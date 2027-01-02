@@ -593,7 +593,8 @@ describe("rig start (OPR.0.3.4.1)", () => {
   const DETACHED_DOWN_UNC = rigFixture("detached-down-unc", [S("exited", true), S("detached", false)]);
   // One seat flagged, one ordinary exit.
   const PARTIAL_EXIT = rigFixture("partial-exit", [S("exited", true), S("exited", false)]);
-  // `rig down` whose kill failed for one seat: that seat stays live and unflagged.
+  // `rig down` whose kill failed for one seat: that seat stays live and unflagged. This is an older daemon's answer (rig_not_stopped);
+  // a current daemon leaves the live seat in place and restores the rest (the leftInPlace case below).
   const PARTIAL_LIVE = rigFixture("partial-live", [S("exited", true), S("running", false)], {
     apply: () => ({ _httpStatus: 409, code: "rig_not_stopped", error: "Rig still has live sessions" }),
   });
@@ -708,7 +709,42 @@ describe("rig start (OPR.0.3.4.1)", () => {
     expect(jsonResult(logs).keptDown).toEqual([]);
   });
 
-  it("--last selects a rig whose rig down failed to kill a seat, and reports rig_not_stopped", async () => {
+  // A current daemon doesn't refuse such a rig: it leaves the live seat as it is, names it, and restores the rest.
+  it("--last carries a restore's seats left in place, live and not launched, into --json and prints why", async () => {
+    const leftInPlace = [{ nodeId: "n1", logicalId: "dev.seat1", sessionName: "dev-seat1@partial-live", reason: "its session is live, so restore left it as it is" }];
+    const warning = "Restore: dev.seat1 has a live session (dev-seat1@partial-live), so restore left it as it is. A live session doesn't show its agent is running: check it with rig ps.";
+    const rig = rigFixture("partial-live", [S("exited", true), S("running", false)], {
+      apply: () => ({ status: "restored", rigId: "rig-partial-live", rigName: "partial-live", rigResult: "fully_restored",
+        nodes: [{ logicalId: "dev.seat0", status: "resumed" }], leftInPlace, warnings: [warning] }),
+    });
+    setupStoppedRigs([rig]);
+    const { logs, exitCode } = await runStart("--last", "--json");
+    expect(exitCode).toBeUndefined();
+    expect(jsonResult(logs).restoredRigs).toEqual([expect.objectContaining({ rigId: "rig-partial-live", status: "fully_restored", leftInPlace,
+      nodes: [{ logicalId: "dev.seat0", status: "resumed" }] })]);
+    upBodies = [];
+    const human = await runStart("--last");
+    expect(human.logs.join("\n")).toContain(`Warning: ${warning}`);
+  });
+
+  // A restore that fails before any seat (pre-validation, or the service boot) still says which seats it left down without a
+  // start, and which it left in place: --json keeps them on the rig's error result, as it keeps keptDown. The rig stays an
+  // error, and those seats aren't turned into failed nodes.
+  it.each(["pre_restore_validation_failed", "service_boot_failed"] as const)("--last --json keeps notStarted and leftInPlace on a %s result", async (code) => {
+    const notStarted = [{ nodeId: "n1", logicalId: "dev.seat1", reason: "ended" }];
+    const leftInPlace = [{ nodeId: "n0", logicalId: "dev.seat0", sessionName: "dev-seat0@partial-live", reason: "its session is live, so restore left it as it is" }];
+    const rig = rigFixture("partial-live", [S("exited", true), S("running", false)], {
+      apply: () => ({ _httpStatus: 409, code, error: "Restore pre-validation failed; no restore mutation was attempted.", rigResult: "not_attempted",
+        nodes: [], blockers: [], warnings: [], notStarted, leftInPlace }),
+    });
+    setupStoppedRigs([rig]);
+    const { logs, exitCode } = await runStart("--last", "--json");
+    expect(exitCode).toBe(1);
+    const [result] = jsonResult(logs).restoredRigs;
+    expect(result).toMatchObject({ rigId: "rig-partial-live", status: code, nodes: [], notStarted, leftInPlace });
+  });
+
+  it("--last selects a rig whose rig down failed to kill a seat, and reports an older daemon's rig_not_stopped", async () => {
     setupStoppedRigs([PARTIAL_LIVE]);
     const { logs, exitCode } = await runStart("--last", "--json");
     expect(appliedRigIds()).toEqual(["rig-partial-live"]);
@@ -1011,7 +1047,7 @@ describe("rig start (OPR.0.3.4.1)", () => {
     { flag: "--last", args: ["--last"] },
     { flag: "--rigs", args: ["--rigs", "on-demand"] },
   ])("intentional stop with $flag", ({ args }) => {
-    it("lists the rig and reports rig_not_stopped even when its display is healthy", async () => {
+    it("lists the rig and reports an older daemon's rig_not_stopped even when its display is healthy", async () => {
       setupCandidateRig("on-demand");
       routes["/api/rigs/summary"] = () => [{
         id: "rig-1", name: "on-demand", nodeCount: 2,
@@ -1427,7 +1463,7 @@ describe("rig start (OPR.0.3.4.1)", () => {
           mutated: false,
         };
       }
-      // Apply returns 409 rig_not_stopped (simulate live sessions blocking restore).
+      // Apply returns 409 rig_not_stopped (as an older daemon, or an explicit replacement, refuses a rig with live sessions).
       return "__409__" as never;
     };
     // Override server to return 409 for the apply call.

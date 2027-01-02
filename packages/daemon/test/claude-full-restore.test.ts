@@ -99,8 +99,18 @@ describe("managed Claude full down/up", () => {
       expect(latest).not.toMatchObject({ id: old.id });
       expect(tmux.sendShellCommand).toHaveBeenCalledExactlyOnceWith(name, `claude --permission-mode auto --resume ${token} --name ${name}`, expect.any(Function));
       expect(db.prepare("SELECT status, resume_token FROM sessions WHERE id = ?").get(old.id)).toEqual({ status: "exited", resume_token: token });
-      expect(tmux.sendText).not.toHaveBeenCalled();
-      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      if (mode === "exact" || mode === "native") {
+        // An exact resume types one input, the resumed conversation's notice (startup-orchestrator.ts), submitted once: the
+        // whole of it is the notice, so no identity challenge or other startup input rides along.
+        expect(tmux.sendText).toHaveBeenCalledTimes(1);
+        const typed = String(vi.mocked(tmux.sendText).mock.calls[0]![1]);
+        expect(typed).toMatch(/^Your existing conversation has resumed\. /);
+        expect(typed).toMatch(/being away doesn't by itself need new approval\.$/);
+        expect(tmux.sendKeys).toHaveBeenCalledTimes(1);
+      } else {
+        expect(tmux.sendText).not.toHaveBeenCalled();
+        expect(tmux.sendKeys).not.toHaveBeenCalled();
+      }
       await new SeatIdentityReconciler({ db, tmux, listProcesses }).reconcileAll();
       vi.mocked(tmux.sendText).mockClear(); vi.mocked(tmux.sendKeys).mockClear();
       const transport = new SessionTransport({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, listProcesses, sleep: async () => {} });

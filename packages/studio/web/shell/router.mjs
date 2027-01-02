@@ -10,7 +10,7 @@ export function makeRouter(places, origin = "http://studio.local") {
     const place = placeOf(first) ?? places[0];
     const params = Object.fromEntries(url.searchParams);
     const route = first === place.id ? place.parse(rest, params) : first === "" ? place.parse([], {}) : null;
-    // The viewer is for files and results only: a terminal is the agent's Terminal tab, never beside the chat.
+    // The viewer is for files and results; an agent's terminal beside a page is the agent sidebar's Terminal view (app-agent), not a kind.
     const pk = params.peek ?? "";
     // The one drawer: besides a file, any kind a place declares in peekKinds: ?peek=<kind>:<ref>, drawn by that place.
     const km = /^([a-z][a-z0-9-]{1,23}):([\s\S]{1,600})$/.exec(pk);
@@ -30,6 +30,8 @@ export function makeRouter(places, origin = "http://studio.local") {
     else if (t.needs) out = "/needs" + placeOf("needs").href(t.needs);
     else if (t.work) out = "/work" + placeOf("work").href(t.work);
     else if (t.settings) out = "/settings" + (placeOf("settings")?.href(t.settings) ?? "");
+    // People and its What I bring you (/people/<who>/notes). A card's, Needs you's and other people's notes links use it.
+    else if (t.people) out = "/people" + (placeOf("people")?.href(t.people) ?? "");
     // An item's link is always its Work item page; the Work place redirects a person's item to Needs you.
     else if (t.item) out = "/work" + placeOf("work").href({ item: t.item });
     else out = "/";

@@ -36,6 +36,8 @@ const ctx = {
     // Restart/Remove answers as the real ctx.api hands them over (web/shell/api.mjs keeps only status, kind, why from an
     // HTTP error), queued per test; their bodies are kept in H.writes.
     // A Restart can be held open (H.restartGate, a promise the test resolves) to stand for Core's seconds-long stop and launch.
+    // Restart's forecast (its rig launch plan) can be held open too (H.planHold); it answers no plan, as before.
+    if (/\/restart-plan$/.test(path)) { await H.planHold; return { ok: true, items: [] }; }
     if (/\/restart$/.test(path)) { (H.writes ??= []).push({ path, body: clone(init?.body ?? null) }); await H.restartGate; return clone(H.restartAnswers?.shift() ?? { ok: true }); }
     if (/\/(restart|remove)$/.test(path)) { (H.writes ??= []).push({ path, body: clone(init?.body ?? null) }); return clone(H.removeAnswers?.shift() ?? { ok: true }); }
     if (path.includes("/conversation")) return { ok: true, canSend: true, messages: clone(H.conv ?? []) };
@@ -222,7 +224,7 @@ window.harness.run = async () => {
   check("v2: the line under the name is '<harness> · <rig> · <machine>' (this fixture names no machine; no pod, no 'answers to')", $("#main [data-subline]")?.textContent === "Claude Code · team", $("#main [data-subline]")?.textContent);
   check("Now: the newest thing it said, one plain line", $("#main [data-now]")?.textContent === "Now: Running the migration on staging", $("#main [data-now]")?.textContent);
   check("Pop out terminal opens its Terminal in a new tab", $("#main [data-pop-out]")?.getAttribute("href") === ctx.href({ agent: "asker@team", tab: "term" }) && $("#main [data-pop-out]")?.getAttribute("target") === "_blank");
-  check("no Herdr here, no rig-in-Herdr action", !$("#main [data-herdr-rig]"));
+  check("no Herdr here: no Open in menu (the Terminal tab is the one place)", !$("#main [data-open-in]"));
   ctrl.abort(); ctrl = new AbortController();
   await place.main(main(), { agent: "asker@team", tab: "about" }, ctx, ctrl.signal);
   check("About offers Open its folder in Files when Files can open it", $("#main [data-open-folder]")?.textContent === "Open its folder in Files");
@@ -253,6 +255,19 @@ window.harness.run = async () => {
   ctrl.abort(); ctrl = new AbortController();
   await place.main(main(), { agent: LEAD, tab: "about" }, ctx, ctrl.signal);
   check("the lead's About offers Restart and no Remove", !!$("#main [data-restart]") && !$("#main [data-remove]"));
+  // Restart's forecast still out when Remove is pressed: when it answers, Remove's confirm stays, with focus on Keep it.
+  {
+    let back; H.planHold = new Promise((r) => { back = r; });
+    ctrl.abort(); ctrl = new AbortController();
+    await place.main(main(), { agent: "asker@team", tab: "about" }, ctx, ctrl.signal);
+    $("#main [data-restart]")?.click(); await wait(20);
+    const rm = $("#main [data-remove]"); rm?.focus(); rm?.click(); await wait(20);
+    back(); H.planHold = null; await wait(40);
+    const keep = $("#main [data-confirm=\"remove\"] button:not([data-confirm-go])");
+    check("a Restart forecast that answers after Remove was pressed leaves Remove's confirm, with focus on Keep it", !!keep && !$("#main [data-confirm=\"restart\"]") && document.activeElement === keep,
+      `${$("#main [data-confirm]")?.dataset.confirm} / ${document.activeElement?.outerHTML.slice(0, 80)}`);
+    keep?.click(); await wait(20);
+  }
   // On a hosted box a Restart takes seconds. The button says it's working from the moment it's confirmed, through About's
   // redraws and a remount; the answer (restarted at <time>, the same conversation only when Core said resumed) stays under the buttons
   // through both until the person leaves the page; and the page re-reads the agent, so About's state, Started and the chip are current.
@@ -293,6 +308,12 @@ window.harness.run = async () => {
     ctrl.abort(); ctrl = new AbortController();
     await place.main(main(), { agent: "asker@team", tab: "about" }, ctx, ctrl.signal); await wait(30);
     check("restart: the line stays when the page is drawn again at the same address", said() === want, said());
+    // Remove's confirm replaces the button: focus goes to Keep it, then back to Remove as it's drawn again.
+    { const was = $("#main [data-remove]"); was.focus(); was.click(); await wait(20);
+      const keep = $("#main [data-confirm=\"remove\"] button:not([data-confirm-go])");
+      check("Remove: focus goes to Keep it", !!keep && document.activeElement === keep, document.activeElement?.outerHTML.slice(0, 80));
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await wait(20);
+      const now = $("#main [data-remove]"); check("Esc: focus is on Remove, drawn again", !!now && now !== was && document.activeElement === now, document.activeElement?.outerHTML.slice(0, 80)); }
     // Leaving the page (another address) forgets it; coming back shows no old line.
     history.pushState(null, "", "/elsewhere"); ctrl.abort(); ctrl = new AbortController();
     history.pushState(null, "", here);
@@ -391,6 +412,70 @@ window.harness.run = async () => {
     check("team recovery: Needs you's Restart <agent> opens the confirm at once (restart=1)", !!$('#main [data-stopped] [data-confirm="restart"]'));
     c.abort(); main().replaceChildren();
     H.roster = H.roster.filter((x) => x.id !== "sleeper@team");
+  }
+
+  // A machine with no shell, and an agent that has dropped to its shell: Core still says its session runs, but the host marks it
+  // shellBlocked (no typing there). The page treats it as stopped: the line and Restart in place, and the Restart really restarts it (its
+  // first look must not take the running session for the agent being back). Elsewhere (agentGone alone) nothing new is offered.
+  {
+    _forgetRestarts();
+    const now = new Date().toISOString();
+    H.roster = [...H.roster.filter((x) => x.id !== "husk@team" && x.id !== "desk@team"),
+      agent("husk", "team", { about: { activity: "idle", lastActivity: now, agentGone: true, shellBlocked: true } }),
+      agent("desk", "team", { about: { activity: "idle", lastActivity: now, agentGone: true } })];
+    let c = new AbortController();
+    await place.main(main(), { agent: "husk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+    check("no shell here: an agent dropped to its shell says it has stopped, with Restart right there", $("#main [data-stopped]")?.textContent.includes("husk has stopped.") && !!$("#main [data-stopped] [data-restart]"), $("#main [data-stopped]")?.textContent);
+    $("#main [data-stopped] [data-restart]")?.click(); await wait(50);
+    const sent = (H.writes ?? []).length;
+    H.restartAnswers = [{ ok: true }];
+    $("#main [data-stopped] [data-confirm-go]")?.click(); await wait(120);
+    check("no shell here: its Restart is sent, never taken for 'running again'", (H.writes ?? []).length === sent + 1 && /\/agents\/husk%40team\/restart$/.test(H.writes.at(-1)?.path ?? ""), JSON.stringify(H.writes?.at(-1)));
+    check("no shell here: what happened is said under it", $("#main [data-restart-said]")?.textContent === "husk started a new session.", $("#main [data-restart-said]")?.textContent);
+    c.abort(); _forgetRestarts(); main().replaceChildren();
+    c = new AbortController();
+    await place.main(main(), { agent: "desk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+    // Talk: an agent that dropped to its shell reads Stopped with Restart in place on every Studio, not only where none offers a shell.
+    check("a Studio that offers a shell: an agent dropped to its shell reads stopped too, with Restart in place", !!$("#main [data-stopped]") && !!$("#main [data-restart-here]"));
+    c.abort(); main().replaceChildren();
+    H.roster = H.roster.filter((x) => x.id !== "husk@team" && x.id !== "desk@team");
+  }
+  // CodeRabbit 5031334649: the Restart confirm takes the agent as back only from a confirmed reading (running, and Core's enrichment read it:
+  // agentGone false). A roster read that lists it running but couldn't enrich it (no agentGone at all) sends the Restart the person confirmed.
+  {
+    const now = new Date().toISOString();
+    for (const [read, back] of [[{ activity: null }, false], [{ activity: "idle", lastActivity: now, agentGone: false, shellBlocked: false }, true]]) {
+      _forgetRestarts();
+      H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { about: { activity: "idle", lastActivity: now, agentGone: true, shellBlocked: true } })];
+      const c = new AbortController();
+      await place.main(main(), { agent: "husk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+      $("#main [data-stopped] [data-restart]")?.click(); await wait(50);
+      // The agent's next roster read: running, with or without Core's enrichment.
+      H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { about: read })];
+      const sent = (H.writes ?? []).length; H.restartAnswers = [{ ok: true }];
+      $("#main [data-stopped] [data-confirm-go]")?.click(); await wait(120);
+      const said = $("#main [data-restart-said]")?.textContent ?? "";
+      if (back) check("a confirmed running reading (agentGone false): back already, nothing sent", (H.writes ?? []).length === sent && /running again/.test(said), `${(H.writes ?? []).length - sent} ${said}`);
+      else check("an unenriched running reading: the confirmed Restart is sent, never 'running again'", (H.writes ?? []).length === sent + 1 && !/running again/.test(said), `${(H.writes ?? []).length - sent} ${said}`);
+      c.abort(); _forgetRestarts(); main().replaceChildren();
+    }
+    H.roster = H.roster.filter((x) => x.id !== "husk@team");
+  }
+  // A page opened STOPPED keeps base's rule: a running row, enriched or not, is real evidence it came back (another tab's Restart), so the
+  // confirm sends nothing and says so.
+  {
+    _forgetRestarts();
+    H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { state: "stopped", about: { activity: null } })];
+    const c = new AbortController();
+    await place.main(main(), { agent: "husk@team", tab: "work", restart: "" }, fresh(), c.signal); await wait(50);
+    $("#main [data-stopped] [data-restart]")?.click(); await wait(50);
+    H.roster = [...H.roster.filter((x) => x.id !== "husk@team"), agent("husk", "team", { about: { activity: null } })];
+    const sent = (H.writes ?? []).length; H.restartAnswers = [{ ok: true }];
+    $("#main [data-stopped] [data-confirm-go]")?.click(); await wait(120);
+    const said = $("#main [data-restart-said]")?.textContent ?? "";
+    check("a page opened stopped: an unenriched running read is back already, nothing sent", (H.writes ?? []).length === sent && /running again/.test(said), `${(H.writes ?? []).length - sent} ${said}`);
+    c.abort(); _forgetRestarts(); main().replaceChildren();
+    H.roster = H.roster.filter((x) => x.id !== "husk@team");
   }
   return out;
 };

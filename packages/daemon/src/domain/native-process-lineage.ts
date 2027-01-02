@@ -1,6 +1,6 @@
 import { parseWindowsProcesses, readWindowsProcessesStrict } from "./windows-process-table.js";
 export { parseWindowsProcesses, readWindowsProcessesStrict } from "./windows-process-table.js";
-import { isShellForeground } from "./shell-classifier.js";
+import { isShellForeground, isWindowsShellHost } from "./shell-classifier.js";
 import { EMPTY_CLAUDE_MCP_CONFIG } from "./claude-mcp.js";
 import { isClaudePluginChannel } from "./claude-plugin-channels.js";
 import { runAsyncSite } from "./sync-site-wrap.js";
@@ -17,6 +17,7 @@ import { windowsScopedShellPid } from "./windows-cmd-bridge.js";
 export interface NativeProcessRow {
   platform?: "win32";
   identityReadable?: false;
+  ended?: true;
   pid: number;
   ppid: number;
   command: string;
@@ -28,7 +29,7 @@ export interface NativeProcessRow {
   /** OS executable path, not argv[0], for otherwise unresolved Claude rows. */
   executablePath?: string;
   startedAt?: string;
-  /** The run state's letter, where it was read (Linux /proc); `Z` is a zombie. */
+  /** The run state's letter, where it was read (Linux /proc or macOS ps); `Z` is a zombie. */
   state?: string;
 }
 
@@ -90,6 +91,13 @@ function executableName(token: string): string {
 
 function windowsExecutableName(token: string): string {
   return executableName(token).replace(/\.com$/, "");
+}
+
+// Other agents can share the console. Only known psmux child labels qualify for the fallback.
+export function windowsClaudePaneLabel(command: string | null | undefined): "claude" | "node" | "child" | null {
+  const name = windowsExecutableName(command?.trim() ?? "");
+  if (name === "claude" || name === "node") return name;
+  return isWindowsShellHost(name) || ["git", "reg", "termsig"].includes(name) ? "child" : null;
 }
 
 type ProcessCommand = Pick<NativeProcessRow, "command" | "platform" | "argv" | "executablePath">;
@@ -453,7 +461,8 @@ const CLAUDE_EXACT_SWITCH_FLAGS: ReadonlySet<string> = new Set([
   "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux",
 ]);
 
-function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
+/** Shared exact-argv option boundaries; required values remain opaque even when they look like options. */
+export function claudeExactOptionEnd(args: string[], index: number): number | null | undefined {
   const arg = args[index]!, flag = arg.split("=", 1)[0]!;
   if (CLAUDE_EXACT_SWITCH_FLAGS.has(arg)) return index;
   const arity = CLAUDE_EXACT_VALUE_FLAGS.get(flag);
@@ -772,15 +781,36 @@ export async function listNativeProcesses(options: { claudeLaunchPaths?: boolean
  *  `fresh` begins a new OS read instead of joining a table sample that started before this call. */
 export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: boolean; frozenExecutable?: string; fresh?: boolean } = {}): Promise<NativeProcessRow[]> {
   if (process.platform === "win32") return readWindowsProcessesStrict();
-  // Copies: the table is shared with concurrent readers, and executable paths are added below.
-  const rows: NativeProcessRow[] = (await runAsyncSite("codex.runtime.list_processes",
-    options.fresh ? () => readProcessTableCensusNow().then(census => census.rows) : readProcessTable)).map(row => ({ ...row }));
+  const rows = await runAsyncSite("codex.runtime.list_processes",
+    options.fresh ? () => readProcessTableCensusNow().then(census => census.rows) : readProcessTable);
+  return enrichNativeProcesses(rows, options);
+}
+
+/** A fresh read for previews that need to distinguish omitted processes from an empty observation. */
+export async function listNativeProcessCensus() {
+  const census = await runAsyncSite("codex.runtime.list_processes", readProcessTableCensusNow);
+  if (process.platform === "win32") return census;
+  // A foreground Codex binary can be a child of its npm launcher. Include only those possible
+  // parents in the existing batched reads, so both samples cover the launcher's identity too.
+  const codexParents = new Set(census.rows.filter(row => row.executableName === "codex" && row.pgid && row.pgid > 0 && row.pgid === row.tpgid)
+    .map(row => row.ppid));
+  return { ...census, rows: await enrichNativeProcesses(census.rows, {}, codexParents) };
+}
+
+async function enrichNativeProcesses(
+  sampledRows: NativeProcessRow[],
+  options: { claudeLaunchPaths?: boolean; frozenExecutable?: string },
+  codexParents?: ReadonlySet<number>,
+): Promise<NativeProcessRow[]> {
+  // Copies: the table can be shared with concurrent readers, and executable paths are added below.
+  const rows = sampledRows.map(row => ({ ...row }));
   // `claudeLaunchPaths`: the caller is proving a launch through a `#!` script, which needs the OS path of the
   // foreground path-named Claude too. `frozenExecutable`: the caller is proving a launch that froze that file (the
   // installer's symlink resolved to its versioned file), which needs the path only of a path-named Claude whose
   // argv[0] isn't already the file; an exact launch is proved without it, and a helper timeout can't change its
   // fingerprint. Every other listing skips that read (on macOS it starts a helper process).
-  const candidates = rows.filter(row => needsClaudeExecutablePath(row) || (mayBeClaudeAfterScript(row) && (options.claudeLaunchPaths === true
+  const candidates = rows.filter(row => (row.executableName === "MainThread" && codexParents?.has(row.pid))
+    || needsClaudeExecutablePath(row) || (mayBeClaudeAfterScript(row) && (options.claudeLaunchPaths === true
     || (!!options.frozenExecutable && firstToken(row.command) !== options.frozenExecutable))));
   if (candidates.length > 0) {
     const paths = await readNativeExecutablePaths(candidates.map(row => row.pid));
@@ -791,7 +821,8 @@ export async function listNativeProcessesOrThrow(options: { claudeLaunchPaths?: 
   // Only foreground rows can be selected below. Read their argument boundaries in the existing macOS batch;
   // Claude's positional prompt cannot be reconstructed from ps text. Background processes need no helper read.
   const argumentCandidates = process.platform === "darwin"
-    ? rows.filter(row => (row.executableName === "codex" || mayBeClaudeRuntime(row))
+    ? rows.filter(row => (row.executableName === "codex" || mayBeClaudeRuntime(row)
+      || (row.executableName === "node" && codexParents?.has(row.pid)))
       && row.pgid !== undefined && row.pgid > 0 && row.pgid === row.tpgid)
       // Preserve Codex's place in the bounded reader when adding Claude candidates.
       .sort((a, b) => Number(b.executableName === "codex") - Number(a.executableName === "codex"))
@@ -890,12 +921,30 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     if (byPid.size !== rows.length || !root.startedAt) return [];
     // A partially readable process in this pane's tree may be another receiver.
     // Keep its observed PID/parent, and refuse uniqueness rather than drop it.
+    const ended: Set<number>[] = [];
     for (const candidate of rows.filter(row => row.identityReadable === false)) {
       const seen = new Set<number>();
       let current: NativeProcessRow | undefined = candidate;
+      let ordered = true;
       while (current && !seen.has(current.pid)) {
-        if (current.pid === panePid) return [];
-        seen.add(current.pid); current = byPid.get(current.ppid);
+        if (current.pid === panePid) {
+          // One with the runtime's own name, or no name, may have been the receiver below its launcher. One without a
+          // start time can hide that a live process below it belongs to this pane.
+          if (!candidate.ended || !candidate.executableName
+            || windowsExecutableName(candidate.executableName) === (runtime === "claude-code" ? "claude" : "codex")
+            || !Number.isFinite(Date.parse(candidate.startedAt ?? ""))) return [];
+          // Windows reuses PIDs. An ended one is placed only in creation order: every parent up to the pane started
+          // before its child, and nothing naming it as parent started before it. Otherwise the walk below can't place
+          // a process that may be another receiver here.
+          if (!ordered || rows.some(row => row.ppid === candidate.pid && Date.parse(candidate.startedAt!) > Date.parse(row.startedAt ?? ""))) return [];
+          // The pane's own process counts too: the agent can be it.
+          ended.push(seen.add(current.pid));
+          break;
+        }
+        seen.add(current.pid);
+        const parent = byPid.get(current.ppid);
+        ordered &&= !(Date.parse(parent?.startedAt ?? "") > Date.parse(current.startedAt ?? ""));
+        current = parent;
       }
     }
     // A unique native child rooted in this pane is the Windows occupancy proof.
@@ -927,12 +976,14 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
       let current: NativeProcessRow | undefined = row;
       while (current?.platform === "win32" && current.startedAt && !visited.has(current.pid)) {
         visited.add(current.pid); chain.push(current);
-        if (current.pid === panePid) { matches.push({ panePid, process: row, fingerprint: JSON.stringify(chain) }); break; }
+        if (current.pid === panePid) { matches.push({ panePid, paneStartedAt: root.startedAt, process: row, fingerprint: JSON.stringify(chain) }); break; }
         const parent = byPid.get(current.ppid);
         if (!parent?.startedAt || Date.parse(parent.startedAt) > Date.parse(current.startedAt)) break;
         current = parent;
       }
     }
+    // An ended process is out of the question only as a tool of the agent found: anything else may have been the receiver.
+    if (ended.some(chain => !matches.some(match => chain.has(match.process.pid)))) return [];
     return matches;
   }
   if (byPid.size !== rows.length || !root?.startedAt || !root.tpgid || root.tpgid <= 0) return [];
@@ -1120,8 +1171,20 @@ export function nativeProcessIdentityChanged(previous: NativeProcessObservation,
   return current !== null && current.process.pid !== previous.process.pid;
 }
 
+/** Which Windows pane labels a Claude check accepts besides `claude`. By default (resume): `node`, and a shell or tool
+ *  label with Claude on the pane's console. "startup": `node` needs the console too. "exact": no shell or tool label. */
+type ClaudeLabelRule = "startup" | "exact";
+
+/** The Windows console proof of the Claude and Codex rules alike: the pane's console lists the selected process. A
+ *  console that can't be read proves nothing. */
+async function onPaneConsole(consoleProcesses: typeof readWindowsConsoleProcesses | undefined, panePid: number,
+  selected: NativeProcessObservation): Promise<boolean> {
+  return (await (consoleProcesses ?? readWindowsConsoleProcesses)(panePid))?.includes(selected.process.pid) ?? false;
+}
+
 async function observeNativePaneProcess(input: {
   target: string;
+  labelRule?: ClaudeLabelRule;
   tmux: { getPanePid(target: string): Promise<number | null>; getPaneCommand?(target: string): Promise<string | null> };
   listProcesses?: NativeProcessLister;
   consoleProcesses?: typeof readWindowsConsoleProcesses;
@@ -1139,23 +1202,29 @@ async function observeNativePaneProcess(input: {
   /** The recorded rotation into `expectedToken` (`claudeResumeRotation`, `codexResumeRotation`). Its process
    *  may name the rotation's token instead of `expectedToken`. */
   rotation?: ClaudeResumeRotation | null;
-}, runtime: NativeRuntime): Promise<NativeProcessObservation | null> {
+}, runtime: NativeRuntime, select = (rows: NativeProcessRow[], pid: number) => selectNativeProcess(rows, pid, input.expectedToken,
+  input.requireResume, runtime, input.selectedExecutable, input.rotation, input.scriptLaunch, input.requireArgv, input.selectedScript)): Promise<NativeProcessObservation | null> {
   try {
     const pid = await input.tmux.getPanePid(input.target);
     if (!pid) return null;
     const rows = await (input.listProcesses ?? (() => listNativeProcesses({ claudeLaunchPaths: input.scriptLaunch === true, frozenExecutable: input.selectedExecutable })))();
-    const selected = selectNativeProcess(rows, pid, input.expectedToken, input.requireResume, runtime, input.selectedExecutable,
-      input.rotation, input.scriptLaunch, input.requireArgv, input.selectedScript);
+    const selected = select(rows, pid);
     if (rows.find(row => row.pid === pid)?.platform === "win32") {
+      if (runtime === "claude-code") {
+        const label = windowsClaudePaneLabel(await input.tmux.getPaneCommand?.(input.target));
+        if (!label || !selected || (label === "child" && input.labelRule === "exact")) return null;
+        if (label === "claude" || (label === "node" && input.labelRule !== "startup")) return selected;
+        return await onPaneConsole(input.consoleProcesses, pid, selected) ? selected : null;
+      }
       const foreground = windowsExecutableName(await input.tmux.getPaneCommand?.(input.target) ?? "");
       // The npm launcher can remain the psmux foreground while its native Codex
       // child owns the console. selectNativeProcess still proves the exact chain;
       // an arbitrary Node pane is not sufficient runtime identity.
-      if (!(runtime === "claude-code" ? ["claude", "node"] : ["codex", "codex-code-mode-host", "node"]).includes(foreground)) {
+      if (!["codex", "codex-code-mode-host", "node"].includes(foreground)) {
         // psmux may report an MCP descendant (node_repl, StudioMCP) instead
         // of the console receiver. Require kernel console membership as well
         // as the unique, exact Codex ancestry; never accept its name alone.
-        if (runtime !== "codex" || !selected || !(await (input.consoleProcesses ?? readWindowsConsoleProcesses)(pid))?.includes(selected.process.pid)) return null;
+        if (runtime !== "codex" || !selected || !await onPaneConsole(input.consoleProcesses, pid, selected)) return null;
       }
     }
     return selected;
@@ -1164,6 +1233,30 @@ async function observeNativePaneProcess(input: {
 
 export async function observeCodexPaneProcess(input: Parameters<typeof observeNativePaneProcess>[0]): Promise<CodexProcessObservation | null> {
   return observeNativePaneProcess(input, "codex");
+}
+
+/** Windows: the Codex that reads a pane's console. It is the outermost link of the one Codex chain
+ *  `observeCodexPaneProcess` selects, with no conversation proof: a Codex the reader runs as a tool is below it. */
+export async function observeCodexConsoleReader(input: Pick<Parameters<typeof observeNativePaneProcess>[0],
+  "target" | "tmux" | "listProcesses" | "consoleProcesses">): Promise<CodexProcessObservation | null> {
+  return observeNativePaneProcess(input, "codex", (rows, pid) => {
+    const chain = launcherChain(nativeProcessCandidates(rows, pid, "codex"), rows) ?? [];
+    const byPid = new Map(rows.map(row => [row.pid, row]));
+    const links = new Set(chain.map(link => link.process.pid));
+    // The link with no other link above it, up to the pane. launcherChain's order also counts the processes above the
+    // pane, so a pane's own Codex would sort below its tool.
+    return chain.find(link => {
+      const seen = new Set([link.process.pid]);
+      for (let current = link.process; current.pid !== pid;) {
+        const parent = byPid.get(current.ppid);
+        if (!parent || seen.has(parent.pid)) return true;
+        if (links.has(parent.pid)) return false;
+        seen.add(parent.pid);
+        current = parent;
+      }
+      return true;
+    }) ?? null;
+  });
 }
 
 /** A single foreground Codex chain that explicitly forks the requested parent.
@@ -1231,7 +1324,7 @@ export async function claudeHookFromLaunchedProcess(input: {
         return current.startedAt && current.startedAt === launched.process.startedAt
           ? { pid: current.pid, startedAt: current.startedAt } : null;
       }
-      if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) return null;
+      if (isClaudeRow(current)) return null;
     }
     return null;
   } catch { return null; }
@@ -1289,11 +1382,39 @@ export function nearestClaudeIn(rows: NativeProcessRow[], pid: number): ClaudeLa
     const parent = byPid.get(current.ppid);
     if (!parent) return undefined;
     current = parent;
-    if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) {
+    if (isClaudeRow(current)) {
       return current.startedAt ? { pid: current.pid, startedAt: current.startedAt } : undefined;
     }
   }
   return undefined;
+}
+
+/** Whether a process table row is a Claude: its command's executable is Claude's, or its executable name says claude. One
+ *  rule for every walk that looks for the Claude above a hook. */
+export function isClaudeRow(row: Pick<NativeProcessRow, "command" | "executableName">): boolean {
+  return claudeExecutable(tokens(row.command)[0] ?? "") || /claude/i.test(row.executableName ?? "");
+}
+
+/** Whether a hook's process ran outside the seat's terminal: its parents, walked from the hook's own process, pass the
+ *  Claude that ran it and then end at init without passing the seat's pane process. True only when all of that is read
+ *  positively; false when the pane process is among them; null when it can't be told. A row the table holds under the
+ *  hook's pid isn't proof it's the hook: a launch wrapper that starts Claude in its own PID namespace reports a pid that,
+ *  on the host, names an unrelated process (often a kernel thread). So a chain with no Claude in it is unknown, as are a
+ *  missing pid or parent and a walk that runs long. */
+export function hookOutsidePane(rows: NativeProcessRow[], hookPid: number, panePid: number): boolean | null {
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  let current = byPid.get(hookPid);
+  if (!current) return null;
+  let claude = false;
+  for (let hop = 0; hop < 64; hop++) {
+    if (current.pid === panePid) return false;
+    claude ||= isClaudeRow(current);
+    if (current.ppid <= 1) return claude ? true : null;
+    const parent = byPid.get(current.ppid);
+    if (!parent) return null;
+    current = parent;
+  }
+  return null;
 }
 
 /** #1077 — the launch path's own record of the process it started to resume `token`: the pane's one
@@ -1303,11 +1424,25 @@ export async function observeClaudeResumeLaunch(input: {
   target: string;
   tmux: { getPanePid(target: string): Promise<number | null> };
   listProcesses?: NativeProcessLister;
+  consoleProcesses?: typeof readWindowsConsoleProcesses;
   token: string;
 }): Promise<ClaudeLaunchedProcess | null> {
   const native = await verifyClaudePaneProcess({ target: input.target, tmux: input.tmux, listProcesses: input.listProcesses,
-    expectedToken: input.token });
+    consoleProcesses: input.consoleProcesses, expectedToken: input.token });
   return native?.process.startedAt ? { pid: native.process.pid, startedAt: native.process.startedAt } : null;
+}
+
+/** A Windows console query can take 15 s to time out. The reader this returns asks no more after one slow failure (5 s or
+ *  more): the console then reads as unavailable. One per check, so the next check asks again. */
+export function latchingConsoleReader(): typeof readWindowsConsoleProcesses {
+  let timedOut = false;
+  return async (pid) => {
+    if (timedOut) return null;
+    const started = Date.now();
+    const members = await readWindowsConsoleProcesses(pid).catch(() => null);
+    timedOut = members === null && Date.now() - started >= 5_000;
+    return members;
+  };
 }
 
 export async function observeClaudePaneProcess(input: Parameters<typeof observeNativePaneProcess>[0]): Promise<NativeProcessObservation | null> {
@@ -1394,6 +1529,30 @@ function launcherChain(candidates: NativeProcessObservation[], rows: NativeProce
   return [...candidates].sort((a, b) => depth.get(b)! - depth.get(a)!);
 }
 
+/** Walk out from the verified receiver so a nested Codex cannot hide work under the outer runtime.
+ * Only known launchers may intervene between it and the pane shell. Count their other branches too. */
+export function retiringRuntimeChain(rows: NativeProcessRow[], observation: NativeProcessObservation, runtime: NativeRuntime,
+  isLauncher: (row: NativeProcessRow) => boolean): NativeProcessRow[] | null {
+  const { panePid, process } = observation;
+  const chain = runtime === "codex" ? launcherChain(nativeProcessCandidates(rows, panePid, runtime), rows) : [observation];
+  if (chain?.[0]?.process.pid !== process.pid) return null;
+  const outer = chain.at(-1)?.process;
+  if (!outer?.startedAt) return null;
+  const byPid = new Map(rows.map(row => [row.pid, row]));
+  const launch = [outer];
+  let top = outer;
+  while (top.pid !== panePid) {
+    const parent = byPid.get(top.ppid);
+    if (!parent || launch.includes(parent)) return null;
+    if (parent.pid === panePid && isShellForeground(executableName(parent.executableName ?? ""))
+      && isShellForeground(executableName(firstToken(parent.command).replace(/^-/, "")))) break;
+    if (!isLauncher(parent)) return null;
+    launch.push(parent);
+    top = parent;
+  }
+  return launch;
+}
+
 /** The pane's own shell when it owns the foreground with nothing else in its group, else null. A wrapper's label is
  * not an idle shell: positive shell proof requires the pane shell itself to own the foreground, with no receiving
  * child. A background child/helper in another group does not receive terminal input. Any runtime. */
@@ -1464,6 +1623,22 @@ export async function verifyPaneIdleShell(input: {
   return first !== null && await sample() === first;
 }
 
+/** Whether the agent in the pane has exited to its shell, on positive evidence only: tmux names a shell as the pane's
+ *  foreground command, and `verifyPaneIdleShell` then finds the pane's own shell holding the foreground with nothing
+ *  else. Text typed there goes to the shell, which runs it as commands. False when either reading fails or anything
+ *  else is in front (an agent, or a shell running a job), so a caller's own rule decides those. tmux's reading comes
+ *  first, so a pane showing its agent costs no process listing. */
+export async function verifyAgentExitedToShell(input: {
+  target: string;
+  tmux: { getPaneCommand(target: string): Promise<string | null>; getPanePid(target: string): Promise<number | null> };
+  listProcesses?: NativeProcessLister;
+}): Promise<boolean> {
+  let command: string | null;
+  try { command = await input.tmux.getPaneCommand(input.target); } catch { return false; }
+  if (!command || !isShellForeground(command.trim())) return false;
+  return verifyPaneIdleShell(input);
+}
+
 /** Whether the bound pane holds nothing but its idle shell: `verifyPaneIdleShell`'s two matching samples, and in each
  *  the shell has no child process at all. A harness or any other job started from it, suspended or in the background in
  *  another process group, is a child, so it isn't empty. For ending a pane without --stop; delivery keeps the
@@ -1476,7 +1651,14 @@ export async function verifyPaneEmptyShell(input: {
   tmux: { getPanePid(target: string): Promise<number | null> };
   listProcesses?: NativeProcessLister;
   consoleProcesses?: typeof readWindowsConsoleProcesses;
+  /** The first sample as a caller's batch already read it (its pane pid and process listing), so a pane that isn't an
+   *  empty shell costs no read of its own. The second sample is always read anew. */
+  first?: { pid: number; rows: readonly NativeProcessRow[] | (() => readonly NativeProcessRow[] | Promise<readonly NativeProcessRow[]>) };
 }): Promise<boolean> {
+  const fingerprint = async (pid: number, rows: readonly NativeProcessRow[]): Promise<string | null> => {
+    const root = await observedIdleShellRoot(rows as NativeProcessRow[], pid, input.consoleProcesses);
+    return root && !rows.some(row => row.ppid === root.pid) ? shellFingerprint(root) : null;
+  };
   const sample = async (): Promise<string | null> => {
     try {
       const pid = await input.tmux.getPanePid(input.target);
@@ -1491,11 +1673,12 @@ export async function verifyPaneEmptyShell(input: {
           if (children && children.length > 0) throw new Error("the shell has a child process");
           return census.rows;
         });
-      const root = await observedIdleShellRoot(rows, pid, input.consoleProcesses);
-      return root && !rows.some(row => row.ppid === root.pid) ? shellFingerprint(root) : null;
+      return await fingerprint(pid, rows);
     } catch { return null; }
   };
-  const first = await sample();
+  const given = input.first;
+  const first = given ? await Promise.resolve(typeof given.rows === "function" ? given.rows() : given.rows)
+    .then((rows) => fingerprint(given.pid, rows)).catch(() => null) : await sample();
   return first !== null && await sample() === first;
 }
 

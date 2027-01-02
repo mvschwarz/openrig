@@ -78,8 +78,8 @@ describe("MCP queue tools on the daemon's queue routes", () => {
   });
 
   /** An MCP connection whose server runs as `seat`, the way a desktop app's MCP entry sets it once. */
-  async function connectAs(seat: string) {
-    const mcp = createMcpServer(new DaemonClient(url));
+  async function connectAs(seat: string, options: Parameters<typeof createMcpServer>[1] = {}) {
+    const mcp = createMcpServer(new DaemonClient(url), options);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: seat, version: "1.0.0" });
     await mcp.connect(serverTransport);
@@ -189,6 +189,94 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     const own = await impl("rig_queue_update", { qitemId, note: "Looking at it." });
     expect(own.isError).toBe(false);
     expect(own.data.advisories).toBeUndefined();
+  });
+
+  it("a late MCP note on closed work is saved and returns the closed-work advisory in text and structured output", async () => {
+    const desk = await connectAs(DESK);
+    const impl = await connectAs(IMPL);
+    const created = await desk("rig_queue_create", { destination: IMPL, body: "Name the stale fixture.", nudge: false });
+    const qitemId = created.data.qitemId as string;
+    expect((await impl("rig_queue_update", { qitemId, state: "done", closureReason: "no-follow-on" })).isError).toBe(false);
+    const before = db.prepare("SELECT COUNT(*) AS n FROM queue_items").get();
+    const late = await desk("rig_queue_update", { qitemId, note: "Late finding: fixtures/new.json." });
+    expect(late.isError).toBe(false);
+    const advisory = expect.objectContaining({ code: "note_without_wake", closedState: "done", closedBy: IMPL,
+      message: expect.stringContaining("this update notified no one") });
+    expect(late.data).toMatchObject({ qitemId, state: "done", advisories: [advisory] });
+    expect(late.structured).toMatchObject({ qitemId, state: "done", advisories: [advisory] });
+    const shown = await desk("rig_queue_show", { qitemId });
+    expect(shown.data.transitions.at(-1)).toMatchObject({ state: "done", transitionNote: "Late finding: fixtures/new.json." });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM queue_items").get()).toEqual(before);
+  });
+
+  it.each(["handed_off_to", "escalation"] as const)("an external closed-note receipt hides the %s successor and still saves the note", async closureReason => {
+    const caller = "caller@team", successor = "review@team";
+    const desk = await connectAs(DESK);
+    const impl = await connectAs(IMPL);
+    const external = await connectAs(caller, { seat: caller, access: {
+      principal: "fixture-caller", owner: false, rigs: ["team"], roots: [], workspace: false,
+      external: { objects: { queue: ["update"] } },
+    } });
+    const qitemId = (await desk("rig_queue_create", { destination: caller, body: "Check this fixture.", nudge: false })).data.qitemId as string;
+    expect((await impl("rig_queue_update", { qitemId, state: "done", closureReason, closureTarget: successor })).isError).toBe(false);
+    const note = "Late finding: the new fixture is ready.";
+    const late = await external("rig_queue_update", { qitemId, note });
+    expect(late.isError).toBe(false);
+    for (const output of [late.data, late.structured]) {
+      expect(output).toMatchObject({ qitemId, state: "done", closureTarget: null,
+        advisories: [expect.objectContaining({ code: "note_without_wake", closedBy: IMPL,
+          message: expect.stringContaining("this update notified no one") })] });
+      expect(output.advisories[0]).not.toHaveProperty("successor");
+      expect(JSON.stringify(output)).not.toContain(successor);
+      expect(output.advisories[0].message).not.toContain("Recorded successor");
+    }
+    const shown = await desk("rig_queue_show", { qitemId });
+    expect(shown.data.transitions.at(-1)).toMatchObject({ state: "done", transitionNote: note });
+  });
+
+  it.each([IMPL, "closer@other-team"])("an external note keeps a visible successor and projects the closer %s", async closer => {
+    const caller = "caller@team";
+    const desk = await connectAs(DESK);
+    const close = await connectAs(closer);
+    const external = await connectAs(caller, { seat: caller, access: {
+      principal: "fixture-caller", owner: false, rigs: ["team"], roots: [], workspace: false,
+      external: { objects: { queue: ["update"] } },
+    } });
+    const qitemId = (await desk("rig_queue_create", { destination: caller, body: "Check this fixture.", nudge: false })).data.qitemId as string;
+    expect((await close("rig_queue_update", { qitemId, state: "done", closureReason: "escalation", closureTarget: caller })).isError).toBe(false);
+    const late = await external("rig_queue_update", { qitemId, note: "Late finding saved." });
+    expect(late.isError).toBe(false);
+    for (const output of [late.data, late.structured]) {
+      expect(output.advisories[0]).toMatchObject({ successor: caller, closedBy: closer === IMPL ? closer : null });
+      expect(output.advisories[0].message).toContain(`Recorded successor: ${caller}`);
+      expect(output.advisories[0].message).toContain(closer === IMPL
+        ? `Closed by ${closer} at ${output.advisories[0].closedAt}.`
+        : "The closer is unavailable in this view.");
+      if (closer !== IMPL) expect(JSON.stringify(output)).not.toContain(closer);
+    }
+    expect((await desk("rig_queue_show", { qitemId })).data.transitions.at(-1).transitionNote).toBe("Late finding saved.");
+  });
+
+  it("keeps the unknown closing actor and time when an external note hides the successor", async () => {
+    const caller = "caller@team", successor = "review@team";
+    const desk = await connectAs(DESK), impl = await connectAs(IMPL);
+    const external = await connectAs(caller, { seat: caller, access: {
+      principal: "fixture-caller", owner: false, rigs: ["team"], roots: [], workspace: false,
+      external: { objects: { queue: ["update"] } },
+    } });
+    const qitemId = (await desk("rig_queue_create", { destination: caller, body: "Legacy fixture without closing history.", nudge: false })).data.qitemId as string;
+    expect((await impl("rig_queue_update", { qitemId, state: "done", closureReason: "handed_off_to", closureTarget: successor })).isError).toBe(false);
+    db.prepare("DELETE FROM queue_transitions WHERE qitem_id = ?").run(qitemId);
+    const note = "Late finding on legacy work.", late = await external("rig_queue_update", { qitemId, note });
+    expect(late.isError).toBe(false);
+    for (const output of [late.data, late.structured]) {
+      expect(output.advisories[0]).toMatchObject({ code: "note_without_wake", closedBy: null, closedAt: null,
+        message: expect.stringContaining("Closing actor and time are unknown.") });
+      expect(output.advisories[0].message).not.toContain("The closer is unavailable in this view.");
+      expect(output.advisories[0]).not.toHaveProperty("successor");
+      expect(JSON.stringify(output)).not.toContain(successor);
+    }
+    expect((await desk("rig_queue_show", { qitemId })).data.transitions.at(-1).transitionNote).toBe(note);
   });
 
   it("keeps the assignee's answer as the item's resolution, reopens the item only deliberately, and names queue errors by their code", async () => {

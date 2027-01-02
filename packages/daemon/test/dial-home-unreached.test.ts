@@ -34,6 +34,8 @@ describe("dial-home: a link whose connection never opened says what answered ins
     expect(r.outcome).toBe("unreached");
     expect(r.why).toBe(`${f.url} refused the connection (HTTP 403 from Cloudflare). Nothing reached the home, so this link command is still unused. Try from another network, or ask whoever runs that machine, then run the same command again while it's under 10 minutes old.`);
     expect(f.gets).toEqual([`/api/reverse-channel/attempt/${ATTEMPT}`]);
+    // Cloudflare's own refusal is marked, with the home's host, so the command can say who lets this computer through.
+    expect(r).toMatchObject({ blocked: true, home: new URL(f.url).host });
   });
 
   it("another answer may be the home's own, so it never claims nothing reached it; a 404 asks whether the home is current", async () => {
@@ -68,12 +70,16 @@ describe("dial-home: a link whose connection never opened says what answered ins
     expect(r.outcome).toBe("not-opened");
     expect(r.why).toContain(`${f.url} answered HTTP 500 instead of the home's link`);
     expect(r.why).not.toContain("Cloudflare");
+    expect(r.blocked).toBeUndefined();   // the home's own answer through Cloudflare: never "blocked"
     const old = await front(404, { status: 404, headers: CF });
     expect((await dial(old.url)).why).toContain("Check that OpenRig on the home is current");
     // Cloudflare's own 521-523 and 525-530 and its challenge are its refusals; a 520 or 524 reached the home, so it's not-opened.
     for (const [status, headers] of [[522, CF], [526, CF], [403, { ...CF, "cf-mitigated": "challenge" }]] as const) {
       const c = await front(403, { status, headers });
-      expect((await dial(c.url)).why).toContain(`refused the connection (HTTP ${status} from Cloudflare). Nothing reached the home`);
+      const r = await dial(c.url);
+      expect(r.why).toContain(`refused the connection (HTTP ${status} from Cloudflare). Nothing reached the home`);
+      // Only its protection (the challenge) turns this computer away; 522 and 526 are Cloudflare failing to reach the home.
+      expect(r.blocked).toBe(status === 403 ? true : undefined);
     }
     // 520 and 524 reached the home, even with Cloudflare's own error page (cf-error-details) in the body: never "nothing reached it".
     for (const status of [520, 524]) for (const body of ["", `<div id="cf-error-details"><h1>Error ${status}</h1></div>`]) {

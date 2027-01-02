@@ -1,6 +1,7 @@
 import { readNamedSessionCommand } from "./session-pane-lookup.js";
 import { codexEnvelopeArgs, codexResumeEnvelopeArgs, type CodexPermissionEnvelope } from "../domain/codex-rebuild-permissions.js";
 import { codexMemberEnvelope, codexMemberLaunch, observeCodexEnvelope, readProfileFingerprint, runningSeatPermissions, withSeatGitDirs, type CodexMemberPermissions, type CodexProfileObservation, type ProfileFingerprint } from "../domain/codex-member-permissions.js";
+import { ROLE_MCP_RESOURCE, type RoleMcpReader } from "../domain/role-mcp.js";
 import { codexRetiredUntrusted, codexReviewerArg, codexUntrustedRetiredRefusal, type CodexLaunchApproval } from "../domain/codex-approvals.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemDecision, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { operationalLaunchArg } from "./kernel-authority.js";
@@ -80,7 +81,7 @@ import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/re
 import { isGitMetadataPath } from "../domain/resource-file-path.js";
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
-import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
+import { resolveReadinessTimeoutMs, resolveCodexPrereviewWindowSeconds } from "../domain/readiness-timeout.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import {
   CODEX_CONVERSATION_PLUGIN_KEY, CODEX_CONVERSATION_PLUGIN_OFF, CODEX_CORE_MARKETPLACE, CODEX_CORE_PLUGIN, CODEX_CORE_PLUGIN_KEY,
@@ -139,9 +140,11 @@ const codexHookTrust = createRequire(import.meta.url)("../../assets/plugins/open
 import { listNativeProcesses, listNativeProcessesOrThrow, observeCodexPaneProcess, observeCodexForkProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow } from "../domain/native-process-lineage.js";
 import { codexPluginContentHash, shippedCodexPluginContentHash, planOwnedCodexContentApproval, readOwnedCodexApproval, recordOwnedCodexApproval, type OwnedApproval } from "../domain/codex-owned-plugin-trust.js";
 import { platformPluginFile } from "../domain/windows-claude-plugin-hooks.js";
-import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
+import { recordUnchangedSeatSkillFollowing, recordSeatSkillFolderCopied, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
 import { findTomlTable, opensTomlTable, parseTomlRoot, tomlArrayTableHeaderPath, tomlDefines, tomlTableHeaderPath } from "../domain/toml-tables.js";
 import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
+import { userHome } from "../openrig-compat.js";
+import { CODEX_TOOL_HOOKS_RESOURCE, CODEX_TOOL_HOOK_LABEL, OPENRIG_ACTIVITY_HOOK_EVENTS, codexToolHookRecordPath, parseCodexToolHookRecord, parseCodexToolHooks, planCodexToolHooks, withoutDeclaredToolHooks, type CodexToolHook, type ToolHookEventPlan } from "../domain/codex-tool-hooks.js";
 
 // Shared by all probes of ONE launch, never reset by a delayed screen or an
 // ambiguous transport result. A separately requested launch gets a new attempt.
@@ -341,17 +344,22 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /** #875: the managed guidance blocks a fresh launch's startup queued for its developer instructions, per tmux session,
    *  with the AGENTS.md each was refreshed in (#4247). */
   private launchInstructions = new Map<string, Map<string, { content: string; targetPath: string }>>();
+  /** #5208: the tool hooks each seat's last projection declared, for the new launch that follows it to write under the config
+   *  lock. A resume (an exact restore, an in-place restart) drops them and leaves the written hooks alone. */
+  private declaredToolHooks = new Map<string, { hooks: CodexToolHook[]; problems: string[] }>();
   /** #3039: per tmux session, the block ids its last launch's developer instructions held. */
   private sentLaunchGuidance = new Map<string, string[]>();
   /** #2456: OpenRig's record of what it last wrote in each managed guidance block (startup wires the daemon's). */
   private managedBlockRecords: ManagedBlockRecords | undefined;
   /** What OpenRig writes to a Codex config, held for the person's conversation (startup wires the daemon's). */
   private configChanges?: CodexConfigChanges;
+  private roleMcp?: RoleMcpReader;
 
   /** Build the Codex launch adapter with injectable filesystem, process, and CLI seams for isolated checks. */
   constructor(deps: {
     tmux: TmuxAdapter;
     seatLaunchEnvironment?: SeatLaunchEnvironment;
+    roleMcp?: RoleMcpReader;
     fsOps: CodexAdapterFsOps;
     listProcesses?: () => CodexProcess[] | Promise<CodexProcess[]>;
     readThreadIdByPid?: (pid: number, identity?: string, home?: string) => Promise<string | undefined> | string | undefined;
@@ -421,6 +429,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     this.prepareTeamWorkspace = deps.prepareTeamWorkspace;
     this.prepareSeatFolder = deps.prepareSeatFolder;
     this.seatLaunchEnvironment = deps.seatLaunchEnvironment;
+    this.roleMcp = deps.roleMcp;
     this.fs = deps.fsOps;
     this.codexHome = deps.codexHome;
     this.seatHome = deps.seatHome;
@@ -795,7 +804,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
             };
             if (!hasChoice(parseToml(content)) && !grantLayers.some(layer => layer.state === "read" && hasChoice(parseToml(layer.content)))) {
               content = upsertCodexHookTrust(content, key, hash);
-              if (off.has(event) && handler.command.includes("hooks/scripts/activity-relay.cjs")) {
+              if (off.has(event) && groupIndex === 0 && handlerIndex === 0) {
                 content = upsertCodexHookDisabled(content, key);
                 mirrors[key] = event;
               }
@@ -867,9 +876,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * pane or processes can't be read is `unknown`, never not running; an unbound seat, or a session tmux says is gone, isn't
    * running.
    */
-  private async codexSeatsRunningIn(codexHome: string, exceptNodeId: string | undefined): Promise<{ running: string[]; unknown: string[]; unlisted?: true }> {
+  private async codexSeatsRunningIn(codexHome: string, exceptNodeId: string | undefined): Promise<{ running: string[]; unknown: string[]; homeUnreadable?: string[]; unlisted?: true }> {
     const running: string[] = [];
     const unknown: string[] = [];
+    const homeUnreadable: string[] = [];
     if (!this.listCodexSeats) return { running, unknown };
     let seats: CodexSeatRecord[];
     try { seats = await this.listCodexSeats(); }
@@ -891,9 +901,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     for (const seat of live) {
       const values = seat.pids.map(pid => homes.get(pid));
       if (values.some(home => home && nodePath.isAbsolute(home) && realPathOf(home) === target)) running.push(seat.session);
-      else if (values.some(home => !home || !nodePath.isAbsolute(home))) unknown.push(`${seat.session} (Codex home unreadable)`);
+      else if (values.some(home => !home || !nodePath.isAbsolute(home))) {
+        unknown.push(`${seat.session} (Codex home unreadable)`);
+        homeUnreadable.push(seat.session);
+      }
     }
-    return { running, unknown };
+    return { running, unknown, homeUnreadable };
   }
 
   /** Whether a tmux session's pane runs a Codex process: the pane's own process or one below it. */
@@ -1005,7 +1018,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // When both hold the person's hooks, Codex loads both; keep our existing JSON preference without moving theirs.
       // Removal cannot empty unmarked inline groups. Complete those in place instead of starting a move that stops halfway.
       const keepInline = OPENRIG_ACTIVITY_HOOK_EVENTS.some(event => openRigInlineGroupIndex(unmarkedInline, event, `node "${relay}"`) >= 0);
-      const useJson = !keepInline && (!hasCodexHookHandlers(inline.hooks, "inline") || hasCodexHookHandlers(document.hooks, "json"));
+      // A seat's declared tool hooks are OpenRig's to write, so they don't choose the source either.
+      const personInline = withoutDeclaredToolHooks(inline.hooks, readToolHookRecordOrEmpty(configPath));
+      const useJson = !keepInline && (!hasCodexHookHandlers(personInline, "inline") || hasCodexHookHandlers(document.hooks, "json"));
       const moving = OPENRIG_ACTIVITY_HOOK_EVENTS.some(event => useJson
         ? openRigInlineGroupIndex(inline, event) >= 0
         : document.hooks[event]?.some(isOpenRigActivityGroup));
@@ -1090,6 +1105,84 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       }
       this.writeParkedActivityHookDisables(configPath, remainingDisables, recordMoveWrite);
     } catch (error) { rollbackMove?.(); throw error; }
+  }
+
+  /**
+   * #5208: write the tool hooks this seat's projection declared into its Codex home's config.toml, and take out the ones it
+   * no longer declares. Trust stays Codex's: nothing here writes `trusted_hash` or turns a hook on, and the result must
+   * equal the file plus exactly the planned groups, or nothing is written. Returns what to tell the person.
+   */
+  private applyDeclaredToolHooks(binding: NodeBinding, home: string | undefined, mode: "fresh" | "resume" | "fork"): string[] {
+    const seat = binding.nodeId ?? binding.tmuxSession;
+    const declaration = seat ? this.declaredToolHooks.get(seat) : undefined;
+    if (!seat || !declaration) return [];
+    this.declaredToolHooks.delete(seat);
+    if (mode === "resume") return [];
+    const configPath = this.resolveCodexConfigPath(home);
+    const warnings = declaration.problems.map((problem) => `Codex tool hooks not written: ${problem}`);
+    let outcome = "left untouched";
+    try {
+      const recordPath = codexToolHookRecordPath(configPath);
+      const saved = readOwnedCodexRecord(recordPath);
+      if (saved === undefined && declaration.hooks.length === 0) return warnings;
+      const record = parseCodexToolHookRecord(saved);
+      const existing = this.fs.exists(configPath) ? this.fs.readFile(configPath) : "";
+      const document = parseToml(existing) as { hooks?: Record<string, unknown> };
+      const state = codexHookStateOf(document), sources = codexHookSourcePaths(configPath);
+      const plan = planCodexToolHooks({
+        groupsOf: (event) => {
+          const groups = document.hooks?.[event];
+          if (groups !== undefined && !Array.isArray(groups)) throw new Error(`hooks.${event} isn't a list of hook groups`);
+          return groups ?? [];
+        },
+        turnedOff: (event, group) => sources.some((source) => state[`${source}:${CODEX_TOOL_HOOK_LABEL[event]}:${group}:0`]?.enabled === false),
+        record, seat, declared: declaration.hooks, partial: declaration.problems.length > 0,
+      });
+      const config = plan.events.length > 0 ? writeToolHookGroups(existing, document, configPath, plan.events) : existing;
+      if (config !== existing) this.fs.mkdirp(nodePath.dirname(configPath));
+      const next = `${JSON.stringify(plan.record, null, 2)}\n`;
+      const recorded = config !== existing || (next !== saved && (saved !== undefined || plan.record.hooks.length > 0));
+      if (config !== existing) {
+        assertNoProfileChoicesMove(configPath, sources, plan.events);
+        // The record names the old hooks and the new ones while config.toml changes: an unrecorded one left by a stop in
+        // between would read as the person's for good. It says what changes for each, so the next launch can tell if it did.
+        writeOwnedCodexRecord(recordPath, `${JSON.stringify(plan.during, null, 2)}\n`);
+        try { this.writeCodexConfig(configPath, config); }
+        catch (err) {
+          // A write that fails partway can leave the file cut short: put its text back before the record. What isn't the
+          // start of this write came from someone else in between, and stays; so does the record, as it may hold the new hooks.
+          // Compared as bytes: a write can stop inside a character, which then reads back as another one.
+          const left = this.configText(configPath);
+          // Said before the read below, which can fail too.
+          if (left !== existing) outcome = "it may be incomplete, so check it before the next Codex launch";
+          const bytes = left ? this.fs.readBytes?.(configPath) ?? Buffer.from(left) : Buffer.alloc(0);
+          if (left !== existing && !Buffer.from(config).subarray(0, bytes.length).equals(bytes)) {
+            outcome = "something else changed it meanwhile, and that was kept";
+            throw err;
+          }
+          if (left !== existing) {
+            this.writeCodexConfig(configPath, existing);
+            outcome = "its previous text was put back";
+          }
+          writeOwnedCodexRecord(recordPath, saved);
+          throw err;
+        }
+      }
+      if (recorded) {
+        try { writeOwnedCodexRecord(recordPath, next); }
+        catch (err) {
+          if (config === existing) throw err;
+          warnings.push(`OpenRig's record of the Codex tool hooks in ${configPath} wasn't updated: ${(err as Error).message}`);
+        }
+      }
+      if (config !== existing) {
+        warnings.push(`Codex tool hooks changed in ${configPath} for this seat's declaration. Codex skips a new or edited hook until a person trusts it in Codex (/hooks), and every Codex session using that home reads them.${
+          plan.events.some(({ groups }) => groups.some((entry) => entry.off)) ? " A new one that may replace a hook a person turned off starts turned off." : ""}`);
+      }
+    } catch (err) {
+      warnings.push(`Codex tool hooks not written to ${configPath}: ${(err as Error).message}; ${outcome}`);
+    }
+    return warnings;
   }
 
   /** Build and validate the whole inline destination before either source is changed. */
@@ -1370,6 +1463,21 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    */
   removeCodexActivityHooks(home?: string): void {
     this.removeCodexActivityHooksFromSource(home, "both");
+    // A hook left running OpenRig's relay keeps the hooks on: say so, rather than let "off" look done.
+    const configPath = this.resolveCodexConfigPath(home);
+    const current = this.activityRelayPath ? `node "${this.activityRelayPath}"` : undefined;
+    const readers: Array<[string, (text: string) => { hooks?: unknown }]> = [
+      [configPath, (text) => parseToml(text) as { hooks?: unknown }],
+      [nodePath.join(nodePath.dirname(configPath), "hooks.json"), parseCodexHooksJson],
+    ];
+    for (const [file, read] of readers) {
+      let events: string[];
+      try { events = this.fs.exists(file) ? eventsRunningOpenRigRelay(read(this.fs.readFile(file)).hooks, current) : []; }
+      catch { continue; } // A file that can't be read was already reported by the removal.
+      if (events.length > 0) {
+        console.error(`[openrig] codex activity hooks are off, but ${file} still has hooks that run OpenRig's activity relay (${events.join(", ")}): OpenRig left them because they're outside its marked block or also run another command; delete those relay commands from that file to turn them off`);
+      }
+    }
   }
 
   private removeCodexActivityHooksFromSource(home: string | undefined, source: "inline" | "json" | "both", onWrite?: (file: string, content: string | undefined) => void): void {
@@ -1499,8 +1607,20 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const warnings: string[] = [];
     const skipped: string[] = [];
     const failed: Array<{ effectiveId: string; error: string }> = [];
+    const toolHooks: { hooks: CodexToolHook[]; problems: string[] } = { hooks: [], problems: [] };
 
     for (const entry of plan.entries) {
+      if (entry.category === "runtime_resource" && entry.resourceType === ROLE_MCP_RESOURCE) {
+        // Delivered as native launch overrides, never written into the account's config.
+        skipped.push(entry.effectiveId);
+        continue;
+      }
+      if (entry.category === "runtime_resource" && entry.resourceType === CODEX_TOOL_HOOKS_RESOURCE) {
+        // Only read here. prepareLaunch writes them, and a declaration that can't be used is a warning, not a failed launch.
+        try { toolHooks.hooks.push(...parseCodexToolHooks(this.fs.readFile(entry.absolutePath))); projected.push(entry.effectiveId); }
+        catch (err) { toolHooks.problems.push(`'${entry.effectiveId}' (${entry.absolutePath}): ${(err as Error).message}`); skipped.push(entry.effectiveId); }
+        continue;
+      }
       try {
         if (entry.classification === "no_op") {
           if (entry.category === "skill" && binding.seatSkillsRoot && !binding.seatSkillsRefused) {
@@ -1521,11 +1641,17 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       }
     }
 
+    // An empty plan counts too: a seat may have stopped declaring the only thing it had. An exact restore also projects
+    // nothing, and its launch is a resume, which leaves the hooks alone. Run apart from an adapter, this has no launch to
+    // hand them to.
+    const toolHookSeat = binding.nodeId ?? binding.tmuxSession;
+    if (toolHookSeat) this.declaredToolHooks?.set(toolHookSeat, toolHooks);
     recordCodexGuidanceWrite(binding.codexGuidance, nodePath.join(binding.cwd, "AGENTS.md"), guidance.bytes);
     return { projected, skipped, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
-  async deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding): Promise<StartupDeliveryResult> {
+  async deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>,
+    beforeTyping?: () => Promise<void>): Promise<StartupDeliveryResult> {
     try { this.ensureManagedBootstrap(binding); } catch (err) {
       console.error(`[openrig] codex bootstrap warning: ${(err as Error).message}`);
     }
@@ -1560,6 +1686,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           }
           case "send_text": {
             if (binding.tmuxSession) {
+              await beforeTyping?.();
+              if (sendInteractiveText) { await sendInteractiveText(content); break; }
               const textResult = await this.tmux.sendText(binding.tmuxSession, content);
               if (!textResult.ok) throw new Error(textResult.message);
               await this.sleep(200);
@@ -1704,7 +1832,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       : opts.resumeToken
         ? this.codexRootAndVersionWarnings("resume", opts.resumeToken, binding, prepared)
         : [];
-    const notices = [...(appliedLaunch.reason?.startsWith("policy not verified:") ? [appliedLaunch.reason] : []), ...prepared.warnings, ...actionWarnings];
+    const roleMcp = this.roleMcp?.(binding.nodeId, "codex", binding.roleMcpEntries) ?? { args: [], warnings: [] };
+    const roleArg = roleMcp.args.map(arg => ` ${shellQuote(arg)}`).join("");
+    const notices = [...(appliedLaunch.reason?.startsWith("policy not verified:") ? [appliedLaunch.reason] : []), ...prepared.warnings, ...actionWarnings, ...roleMcp.warnings];
     const policyNotice = notices.length > 0 ? { warnings: notices } : {};
 
     // Fork branch: `codex fork <parent_thread_id>`. Captures the NEW thread id
@@ -1725,7 +1855,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const forkGitDirArg = omitResumeAddDirs ? "" : gitDirArg;
       const forkSeatFolderArg = omitResumeAddDirs ? "" : seatFolderArg;
       const cmd = `codex${daemonArg}${postureArg}${networkArg}${loginShellArg}${modelArg}${effortArg} fork${forkQueueStateDirArg} ${shellQuote(parentId)} -C ${shellQuote(binding.cwd)}${forkGitDirArg}${forkSeatFolderArg}`;
-      const staged = await this.seatCommand(binding, cmd);
+      const staged = await this.seatCommand(binding, cmd + roleArg);
       if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Codex launch preparation; no native command was sent.", recovery: "attention_required" };
       // What this fork typed into the pane, so a notice about it reads only what came after it.
       let forkTyped: string | undefined;
@@ -1778,7 +1908,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       ? this.resumeCore(prepared, opts.resumeToken, binding)
       : `codex${daemonArg}${postureArg}${networkArg}${loginShellArg} -C ${shellQuote(binding.cwd)}${gitDirArg}${seatFolderArg}${queueStateDirArg}${modelArg}${effortArg}${binding.guidanceLaunchInstructions ? this.developerInstructionsArg(binding, binding.tmuxSession) : ""}`;
 
-    const staged = await this.seatCommand(binding, cmd);
+    const staged = await this.seatCommand(binding, cmd + roleArg);
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Codex launch preparation; no native command was sent.", recovery: "attention_required" };
     // The staged script execs Codex, as for Pi and the community harnesses, so Codex replaces the staging shell. Left as
     // its child, the pane's foreground reads as that shell, and delivery refuses to type into a seat it can't verify (#4731).
@@ -1829,7 +1959,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // upgrade once its old Codex has stopped (upgradeCorePluginForResume). A preview leaves the Codex config alone.
     const prepared = await this.prepareLaunch(binding, opts.name, opts.running, { corePlugin: "none", preview: opts.preview === true, mode: "resume" });
     if (!prepared.ok) return prepared;
-    const core = this.resumeCore(prepared, opts.resumeToken, binding);
+    const roleMcp = this.roleMcp?.(binding.nodeId, "codex", binding.roleMcpEntries) ?? { args: [], warnings: [] };
+    const core = this.resumeCore(prepared, opts.resumeToken, binding) + roleMcp.args.map(arg => ` ${shellQuote(arg)}`).join("");
     let command: string;
     try {
       command = await this.seatCommand(binding, core, opts.launchShell);
@@ -1839,7 +1970,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return { ok: false, error: error instanceof SeatLaunchRefusalError ? error.message : "launch_wrapper unavailable; no agent started." };
     }
     const resumeWarnings = this.codexRootAndVersionWarnings("resume", opts.resumeToken, binding, prepared);
-    const notes = [...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? [prepared.appliedLaunch.reason] : []), ...prepared.pluginNotes, ...resumeWarnings];
+    const notes = [...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? [prepared.appliedLaunch.reason] : []), ...prepared.pluginNotes, ...resumeWarnings, ...roleMcp.warnings];
     if (prepared.commitRetainedAddDirs) {
       this.pendingRetainedAddDirs.set(command, prepared.commitRetainedAddDirs);
     }
@@ -1931,6 +2062,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const warnings: string[] = [];
     if (!opts.preview) await this.withConfigLock(async () => {
       const managed = await this.applyManagedConfig(home);
+      warnings.push(...this.applyDeclaredToolHooks(binding, home, opts.mode));
       const selected = this.resolveCorePluginSelected;
       if (opts.corePlugin !== "none" && managed?.hooksEnabled && selected) {
         try {
@@ -2304,7 +2436,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   private async seatCommand(binding: NodeBinding, cmd: string, launchShell?: string): Promise<string> {
     return this.seatLaunchEnvironment
-      ? await this.seatLaunchEnvironment.command(binding.tmuxSession!, cmd, { codexCwd: binding.cwd, nodeId: binding.nodeId, generation: binding.launchGeneration, runtime: this.runtime, ...(binding.accountHome !== undefined ? { accountHome: binding.accountHome } : {}), ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}), ...(launchShell !== undefined ? { launchShell } : {}), ...this.ownHomeCommandOpt(binding) })
+      ? await this.seatLaunchEnvironment.command(binding.tmuxSession!, cmd, { codexCwd: binding.cwd, nodeId: binding.nodeId, generation: binding.launchGeneration, runtime: this.runtime, prereviewWindowSeconds: resolveCodexPrereviewWindowSeconds(this.readinessSettings), ...(binding.accountHome !== undefined ? { accountHome: binding.accountHome } : {}), ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}), ...(launchShell !== undefined ? { launchShell } : {}), ...this.ownHomeCommandOpt(binding) })
       : this.launchCommand(cmd, this.homeFor(binding));
   }
 
@@ -2394,7 +2526,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   private prepareQueueStateRoots(sessionName: string, create = true): { roots: string[]; failed: boolean } {
     const sharedDocsRoot = process.env.OPENRIG_SHARED_DOCS_ROOT?.trim()
-      || nodePath.join(this.fs.homedir ?? os.homedir(), ".openrig", "shared-docs");
+      || nodePath.join(this.fs.homedir ?? userHome(), ".openrig", "shared-docs");
     const root = codexQueueStateRoot(sessionName, sharedDocsRoot);
     if (!root) return { roots: [], failed: false };
     if (!create) return { roots: [root], failed: false };
@@ -2717,6 +2849,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           this.preserveMode(src, dest);
           record(dest, src, content);
         }
+        // Copied whole: a file its source gains later makes the copy behind it (seatSkillsBehindSource).
+        if (seatSkillsRoot && entry.category === "skill" && notProjected.length === 0) recordSeatSkillFolderCopied(seatSkillsRoot, targetDir, entry.absolutePath);
         const pluginLoss = seatSkillsRefused ? seatPluginSkillsLossNote(entry.effectiveId, skippedPluginSkills, seatSkillsRefused) : undefined;
         if (pluginLoss) warnings.push(pluginLoss);
       } else {
@@ -2817,7 +2951,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const cwd = binding.cwd;
     const targetPath = nodePath.join(cwd, "AGENTS.md");
     const queued = binding.guidanceLaunchInstructions && binding.tmuxSession ? this.launchInstructions.get(binding.tmuxSession) : undefined;
-    if (!queued || blockId === SEAT_SKILLS_BOOTSTRAP_BLOCK_ID || isPerSeatRoleGuidance(blockId, sourcePath)) {
+    if (!queued || !codexGuidanceMayUseDeveloperInstructions(blockId, sourcePath)) {
       // A seat folder this machine doesn't have isn't recreated to hold it (insideMissingFolder). Guidance queued for the
       // launch below still goes with it.
       if (insideMissingFolder(targetPath, cwd, this.folderPresent)) {
@@ -3690,6 +3824,11 @@ export function codexAcceptsDeveloperInstructions(version: string): boolean {
   return parseInt(match[1]!, 10) > 0 || parseInt(match[2]!, 10) >= 164;
 }
 
+/** The skills pointer keeps its file placement; per-seat roles never join launch guidance. */
+export function codexGuidanceMayUseDeveloperInstructions(blockId: string, sourcePath?: string): boolean {
+  return blockId !== SEAT_SKILLS_BOOTSTRAP_BLOCK_ID && !isPerSeatRoleGuidance(blockId, sourcePath);
+}
+
 /** Codex 0.178.0 or later restores each thread's saved workspace roots on resume and refuses `--add-dir` (#5016). */
 export { codexResumeKeepsSavedRoots };
 
@@ -3774,7 +3913,6 @@ const OPENRIG_ACTIVITY_HOOKS_BEGIN = "# BEGIN OPENRIG MANAGED ACTIVITY HOOKS";
 /** The status Codex shows while OpenRig's hooks.json activity hook runs; it also marks the group as OpenRig's. */
 const OPENRIG_ACTIVITY_STATUS = "OpenRig activity";
 const OPENRIG_ACTIVITY_HOOKS_END = "# END OPENRIG MANAGED ACTIVITY HOOKS";
-const OPENRIG_ACTIVITY_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
 
 function parseParkedActivityHookDisables(saved: string): Set<string> {
   const record = JSON.parse(saved) as { schema?: unknown; disabledEvents?: unknown } | null;
@@ -3840,6 +3978,7 @@ function upsertCodexActivityHooks(content: string, relayPath: string): string {
   let next = upsertCodexFeaturesHooksEnabled(content);
   // Keep unmarked groups at their existing positions; a partial set still needs its other events.
   next = retargetOpenRigRelayGroups(next, command, current) ?? next;
+  next = repairActivityHookMarkers(next, current);
   const pattern = new RegExp(
     `${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_BEGIN)}([\\s\\S]*?)${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_END)}\\n?`,
     "m"
@@ -3877,6 +4016,75 @@ function keptInActivityBlock(inner: string, current?: string): string {
   const lines = inner.split("\n");
   return tomlSections(inner, current).filter((section) => !section.openRig)
     .map(({ start, end }) => lines.slice(start, end).join("\n")).join("\n").trim();
+}
+
+/** OpenRig's activity-hook marker pair in `content` (the first document-level BEGIN and the first END after it), by
+ *  the same rule as the config-fragment markers. OpenRig writes no other comment among its hooks, so `isOtherComment`
+ *  (a document-level comment that isn't one of these markers) is a line of the person's or of Codex's. */
+function activityHookMarkers(content: string) {
+  const markers = managedMarkerPair(content, OPENRIG_ACTIVITY_HOOKS_BEGIN, OPENRIG_ACTIVITY_HOOKS_END);
+  const isOtherComment = (at: number) => markers.topLevel[at] === true && !markers.isMarker(at) && /^\s*#/.test(markers.lines[at]!);
+  return { ...markers, isOtherComment };
+}
+
+/**
+ * When Codex rewrites all of `[hooks.state]` (a person turning a hook off or on in /hooks does), the tables lose their
+ * file position and are printed after the last table before them, which can be above OpenRig's block. The END comment
+ * is the comment just above OpenRig's first trust table, so it goes up with them: END then sits above BEGIN, or is
+ * gone. Put END back after OpenRig's groups that follow BEGIN, and drop any other marker line, so the block reads as one
+ * again and stays where it is; a comment after the last of them, at the end of the file, stays after END. Left as it is
+ * when the pair is in order, or no OpenRig group follows BEGIN, or those groups hold two for one event (the block holds
+ * one per event, so the next upsert would drop one and move a person's later group away from the choices Codex keeps by
+ * position), or another comment sits among them (the upsert writes the block again from OpenRig's groups alone, so it
+ * would go). Removal still finds them all by their relay.
+ */
+function repairActivityHookMarkers(content: string, current?: string): string {
+  const { lines, topLevel, isMarker, isOtherComment, begin, close } = activityHookMarkers(content);
+  if (begin < 0 || close >= 0) return content;
+  const sections = tomlSections(content, current);
+  const first = sections.findIndex((section) => section.header > begin);
+  if (first < 0 || !sections[first]!.openRig || sections[first]!.start > begin) return content;
+  let last = first;
+  while (last + 1 < sections.length && sections[last + 1]!.openRig) last++;
+  const events = sections.slice(first, last + 1).flatMap(({ path }) => path.length === 2 ? [path[1]] : []);
+  if (new Set(events).size < events.length) return content;
+  const end = sectionTextEnd(lines, topLevel, sections[last]!);
+  if (lines.some((_, at) => at > begin && at < end && isOtherComment(at))) return content;
+  const out = lines.map((line, at) => at === begin || !isMarker(at) ? [line] : []);
+  out.splice(end, 0, [OPENRIG_ACTIVITY_HOOKS_END]);
+  return out.flat().join("\n");
+}
+
+/**
+ * Removal for a block whose END Codex moved away (see repairActivityHookMarkers): OpenRig's groups are found by the
+ * relay they run, wherever they are, and removed with the blank lines and markers just above them; every other marker
+ * line goes too. Everything else stays exactly as it is: a person's group, one that also runs something else, every
+ * other line, and every other comment, even one inside OpenRig's group or after its last group at the end of the file
+ * (the last table runs to the end of the file). Without any marker the text is returned as it is.
+ */
+function stripUnpairedActivityHooks(content: string, current?: string): string {
+  const { lines, topLevel, isMarker, isOtherComment } = activityHookMarkers(content);
+  if (!lines.some((_, at) => isMarker(at))) return content;
+  const drop = new Set<number>();
+  for (const section of tomlSections(content, current)) {
+    if (!section.openRig) continue;
+    const end = sectionTextEnd(lines, topLevel, section);
+    for (let at = section.start; at < end; at++) if (!isOtherComment(at)) drop.add(at);
+  }
+  lines.forEach((_, at) => { if (isMarker(at)) drop.add(at); });
+  return lines.filter((_, at) => !drop.has(at)).join("\n");
+}
+
+/** OpenRig's events that a parsed config.toml's or hooks.json's `hooks` still runs OpenRig's activity relay for. */
+function eventsRunningOpenRigRelay(hooks: unknown, current?: string): string[] {
+  const runs = (command: unknown) => callsOpenRigRelay(command, current);
+  return OPENRIG_ACTIVITY_HOOK_EVENTS.filter((event) => {
+    const groups = (hooks as Record<string, unknown> | null | undefined)?.[event];
+    return Array.isArray(groups) && groups.some((group) => {
+      const { command, hooks: handlers } = (group ?? {}) as { command?: unknown; hooks?: unknown };
+      return runs(command) || (Array.isArray(handlers) && handlers.some((handler) => runs((handler as { command?: unknown } | null)?.command)));
+    });
+  });
 }
 
 /** Point every inline group that runs OpenRig's relay (from any install) at `command` (TOML text), in place; null when
@@ -3936,6 +4144,13 @@ function tomlSections(text: string, current?: string): TomlSection[] {
   return sections;
 }
 
+/** Where `section`'s own lines end: before the document-level comments and blank lines after its last line. Only the
+ *  file's last section can have any, since the ones above a table are that table's. */
+function sectionTextEnd(lines: string[], topLevel: boolean[], { header, end }: TomlSection): number {
+  while (end - 1 > header && topLevel[end - 1] && /^\s*(?:#.*)?$/.test(lines[end - 1]!)) end--;
+  return end;
+}
+
 // New trust is written under one key per hook: the file's resolved path, or its plain path when it isn't on the real
 // filesystem. Codex versions may spell a linked file or folder differently; such a hook can need review again.
 function codexHookTrustSource(file: string): string {
@@ -3983,10 +4198,18 @@ function openRigActivityGroup(command: string): { hooks: Array<Record<string, un
 /** Where OpenRig's activity relay ships, in this install or an earlier one (the absolute path moves on upgrade). */
 const OPENRIG_ACTIVITY_RELAY_SUFFIX = "/assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs";
 
-/** A hook command that runs OpenRig's own shipped activity relay, not a person's script that shares its name. */
+/** A hook command that runs OpenRig's own shipped activity relay and nothing else: not a person's script that shares its
+ *  name, nor one command string that also runs something of theirs. */
 function isOpenRigRelayCommand(command: unknown): boolean {
-  const relay = typeof command === "string" ? /^node "(.*)"$/.exec(command)?.[1] : undefined;
+  const relay = typeof command === "string" ? /^node "([^"]*)"$/.exec(command)?.[1] : undefined;
   return relay !== undefined && relay.replaceAll("\\", "/").endsWith(OPENRIG_ACTIVITY_RELAY_SUFFIX);
+}
+
+/** A hook command that runs OpenRig's relay anywhere in it, alone or with other commands: what the hooks-off warning looks
+ *  for. Removal takes only a command that runs nothing else (isOpenRigRelayCommand). */
+function callsOpenRigRelay(command: unknown, current?: string): boolean {
+  return typeof command === "string" && ((current !== undefined && command.includes(current))
+    || [...command.matchAll(/node "[^"]*"/g)].some(([call]) => isOpenRigRelayCommand(call)));
 }
 
 /** OpenRig's own group, exactly as it authors it: no matcher, and one handler with only our fields, our status and
@@ -4112,6 +4335,103 @@ function upsertCodexHookDisabled(content: string, key: string): string {
   return lines.join("\n");
 }
 
+/** The declared tool hooks recorded for a Codex home; none when the record can't be read. */
+function readToolHookRecordOrEmpty(configPath: string): ReturnType<typeof parseCodexToolHookRecord> {
+  try { return parseCodexToolHookRecord(readOwnedCodexRecord(codexToolHookRecordPath(configPath))); }
+  catch { return parseCodexToolHookRecord(undefined); }
+}
+
+/** With `codex -p <name>`, Codex keeps every trust and off choice in `<name>.config.toml`, keyed by config.toml's positions.
+ *  OpenRig doesn't edit those files, so it leaves groups where they are when removing one would move such a choice. */
+function assertNoProfileChoicesMove(configPath: string, sources: string[], events: ToolHookEventPlan[]): void {
+  // From the first group that moves on, every position now holds another hook. The ones before it keep theirs.
+  const moved = events.map(({ event, groups }) => ({ event, first: groups.findIndex((entry, index) => entry.from !== null && entry.from !== index) }))
+    .filter(({ first }) => first >= 0);
+  const home = nodePath.dirname(configPath);
+  if (moved.length === 0 || !fs.existsSync(home)) return;
+  for (const name of fs.readdirSync(home)) {
+    if (!name.endsWith(".config.toml")) continue;
+    const keys = Object.keys(codexHookStateOf(parseToml(fs.readFileSync(nodePath.join(home, name), "utf8"))));
+    const moves = (key: string, prefix: string, first: number) => key.startsWith(prefix) && Number.parseInt(key.slice(prefix.length), 10) >= first;
+    if (moved.some(({ event, first }) => keys.some((key) => sources.some((source) => moves(key, `${source}:${CODEX_TOOL_HOOK_LABEL[event]}:`, first))))) {
+      throw new Error(`removing a hook would move the choices ${name} keeps for the ones after it`);
+    }
+  }
+}
+
+const DECLARED_TOOL_HOOK_COMMENT = "# OpenRig wrote this hook for a seat that declares it (codex_tool_hooks).";
+
+/** The lines each inline `[[hooks.<event>]]` group spans: its header (with our comment above it) and the tables under it. */
+function inlineHookGroupSpans(content: string, event: string): Array<{ start: number; end: number }> {
+  const lines = content.split("\n");
+  const topLevel = lineStartsAtDocumentLevel(content);
+  const spans: Array<{ start: number; end: number }> = [];
+  let open = false;
+  for (const [at, line] of lines.entries()) {
+    if (!topLevel[at] || !line.trim().startsWith("[")) continue;
+    const list = tomlArrayTableHeaderPath(line);
+    const path = list ?? tomlTableHeaderPath(line);
+    if (!path) continue;
+    const ofEvent = path[0] === "hooks" && path[1] === event;
+    if (open && !(ofEvent && path.length > 2)) { spans.at(-1)!.end = at; open = false; }
+    if (list && ofEvent && path.length === 2) {
+      spans.push({ start: lines[at - 1] === DECLARED_TOOL_HOOK_COMMENT ? at - 1 : at, end: lines.length });
+      open = true;
+    }
+  }
+  // The comments and blank lines just above the next table belong to that table.
+  for (const span of spans) while (span.end > span.start + 1 && topLevel[span.end - 1] && /^\s*(?:#.*)?$/.test(lines[span.end - 1]!)) span.end--;
+  return spans;
+}
+
+/** `content` (parsed: `before`) with each planned event's groups, and the state of the groups that moved. Throws unless the
+ *  result reads as the same document with exactly those groups. */
+function writeToolHookGroups(content: string, before: { hooks?: Record<string, unknown> }, configPath: string, events: ToolHookEventPlan[]): string {
+  const hooks: Record<string, unknown> = { ...before.hooks };
+  let state: CodexHookState = { ...codexHookStateOf(before) };
+  let text = content;
+  for (const { event, groups } of events) {
+    const existing = (before.hooks?.[event] ?? []) as unknown[];
+    const kept = new Map(groups.flatMap((entry) => entry.from === null ? [] : [[entry.from, entry.group] as const]));
+    const render = (group: unknown) => `${DECLARED_TOOL_HOOK_COMMENT}\n${stringifyToml({ hooks: { [event]: [group] } }).trim()}`;
+    if (existing.some((group, index) => kept.get(index) !== group)) {
+      const spans = inlineHookGroupSpans(text, event);
+      if (spans.length !== existing.length) throw new Error(`hooks.${event} is written in a form OpenRig doesn't edit`);
+      const lines = text.split("\n");
+      for (let index = existing.length - 1; index >= 0; index--) {
+        const { start, end } = spans[index]!;
+        if (!kept.has(index)) lines.splice(start, end - start);
+        else if (kept.get(index) !== existing[index]) lines.splice(start, end - start, render(kept.get(index)));
+      }
+      text = lines.join("\n");
+    }
+    // State past the last group belongs to a hook that is gone: a new one there must not start trusted or off because of it.
+    const newIndexOf = (index: number) => {
+      const to = groups.findIndex((entry) => entry.from === index);
+      return to < 0 ? null : to;
+    };
+    for (const source of codexHookSourcePaths(configPath)) {
+      const prefix = `${source}:${CODEX_TOOL_HOOK_LABEL[event]}:`;
+      text = rekeyCodexHookStateText(text, prefix, newIndexOf);
+      state = rekeyCodexHookState(state, prefix, newIndexOf);
+    }
+    for (const [index, entry] of groups.entries()) {
+      if (entry.from === null) text = `${text.replace(/\n*$/, "")}${text.trim() ? "\n\n" : ""}${render(entry.group)}\n`;
+      const key = `${codexHookTrustSource(configPath)}:${CODEX_TOOL_HOOK_LABEL[event]}:${index}:0`;
+      if (!entry.off || state[key]?.enabled === false) continue;
+      text = upsertCodexHookDisabled(text, key);
+      state[key] = { ...state[key], enabled: false };
+    }
+    if (groups.length > 0) hooks[event] = groups.map((entry) => entry.group);
+    else delete hooks[event];
+  }
+  const expected = { ...before, hooks: { ...hooks, state } };
+  let written: unknown;
+  try { written = parseToml(text); } catch { throw new Error("adding the hooks to it would not leave readable TOML"); }
+  if (!sameToml(withoutEmptyHookTables(written), withoutEmptyHookTables(expected))) throw new Error("writing the hooks would change something else in it");
+  return text;
+}
+
 /** The parsed `hooks.state` after an event's groups move (`newIndexOf`; null = the group left): a group's tables move with it. */
 function rekeyCodexHookState(state: CodexHookState, prefix: string, newIndexOf: (index: number) => number | null): CodexHookState {
   const next: CodexHookState = {};
@@ -4129,11 +4449,15 @@ function rekeyCodexHookState(state: CodexHookState, prefix: string, newIndexOf: 
 function rekeyCodexHookStateText(content: string, prefix: string, newIndexOf: (index: number) => number | null): string {
   const out: string[] = [];
   let dropping = false;
+  // The comments and blank lines just above the next table (an OpenRig block marker, say) are its own, not the dropped one's.
+  let above: string[] = [];
   const lines = content.split("\n");
   const root = parseTomlRoot(lines);
   for (const [at, line] of lines.entries()) {
     const trimmed = line.trim();
     if (trimmed.startsWith("[")) {
+      if (dropping) out.push(...above);
+      above = [];
       dropping = false;
       const path = tomlTableHeaderPath(trimmed);
       const key = path?.length === 3 && path[0] === "hooks" && path[1] === "state" && opensTomlTable(lines, at, root) ? path[2] : undefined;
@@ -4147,22 +4471,26 @@ function rekeyCodexHookStateText(content: string, prefix: string, newIndexOf: (i
       }
     }
     if (!dropping) out.push(line);
+    else if (trimmed === "" || trimmed.startsWith("#")) above.push(line);
+    else above = [];
   }
+  if (dropping) out.push(...above);
   return out.join("\n");
 }
 
 /**
  * OPR.0.4.1.10 B3 — remove the OpenRig-managed activity-hooks sentinel block (durable disable).
  * Strips ONLY the BEGIN..END block (plus the leading blank-line separator it was appended with);
- * leaves all other content — user-owned hooks, [features], project trust — untouched. Returns the
- * input unchanged when the block is absent.
+ * leaves all other content — user-owned hooks, [features], project trust — untouched. When Codex has
+ * moved END away, OpenRig's groups are found by their relay instead (stripUnpairedActivityHooks).
+ * Returns the input unchanged when there's no marker.
  */
 function stripCodexActivityHooks(content: string, current?: string): string {
   const pattern = new RegExp(
     `\\n*${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_BEGIN)}([\\s\\S]*?)${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_END)}[ \\t]*\\n?`,
     "m"
   );
-  if (!pattern.test(content)) return content;
+  if (!pattern.test(content)) return stripUnpairedActivityHooks(content, current);
   // Tables Codex printed inside the block (its rewritten `[hooks.state]`) aren't ours to remove.
   return content.replace(pattern, (_span, inner: string) => {
     const kept = keptInActivityBlock(inner, current);
@@ -4382,20 +4710,24 @@ function dropCollidingFragmentTables(
   };
 }
 
-/** `content`'s lines and this fragment's marker pair: the first document-level BEGIN and the first END after it. */
+/** `content`'s lines and this fragment's marker pair. */
 function fragmentMarkerPair(content: string, id: string) {
-  const start = `# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`;
-  const end = `# END OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`;
+  return managedMarkerPair(content, `# BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`, `# END OPENRIG MANAGED CODEX CONFIG FRAGMENT: ${id}`);
+}
+
+/** `content`'s lines and one managed block's marker pair: the first document-level `start` and the first `end` after
+ *  it. Any other marker line is a stray, such as one Codex moved with the table it sat above. */
+function managedMarkerPair(content: string, start: string, end: string) {
   const lines = content.split("\n");
   const topLevel = lineStartsAtDocumentLevel(content);
   const isMarker = (at: number) => topLevel[at] === true && (lines[at]!.trim() === start || lines[at]!.trim() === end);
   const begin = lines.findIndex((line, at) => isMarker(at) && line.trim() === start);
   const close = begin < 0 ? -1 : lines.findIndex((line, at) => at > begin && isMarker(at) && line.trim() === end);
-  return { start, end, lines, isMarker, begin, close };
+  return { start, end, lines, topLevel, isMarker, begin, close };
 }
 
 function upsertManagedCodexConfigFragment(content: string, id: string, fragment: string): string {
-  const { start, end, lines, isMarker, begin, close } = fragmentMarkerPair(content, id);
+  const { start, end, lines, topLevel, isMarker, begin, close } = fragmentMarkerPair(content, id);
   const inBlock = (at: number) => close >= 0 && at > begin && at < close;
 
   // Codex 0.164.0 prints every table it rewrites (all of `[mcp_servers]` on `codex mcp add`) after the others, and the
@@ -4406,8 +4738,7 @@ function upsertManagedCodexConfigFragment(content: string, id: string, fragment:
   for (const section of tomlSections(content)) {
     const value = ours.get(JSON.stringify(section.path));
     if (inBlock(section.header) || value === undefined) continue;
-    let stop = section.end;
-    while (stop - 1 > section.header && /^\s*(?:#.*)?$/.test(lines[stop - 1]!)) stop--;
+    const stop = sectionTextEnd(lines, topLevel, section);
     if (!isDeepStrictEqual(tomlTableValue(lines.slice(section.header, stop).join("\n"), section.path), value)) continue;
     for (let at = section.start; at < stop; at++) if (at >= section.header || !/\S/.test(lines[at]!)) drop.add(at);
   }
@@ -4572,28 +4903,32 @@ export async function defaultListProcessesOrThrow(): Promise<CodexProcess[]> {
 }
 
 function findCodexDescendantPids(
-  processes: Array<{ pid: number; ppid: number; command: string }>,
+  processes: CodexProcess[],
   parentPid: number
 ): number[] {
-  const childrenByParent = new Map<number, Array<{ pid: number; command: string }>>();
+  const childrenByParent = new Map<number, CodexProcess[]>();
   for (const proc of processes) {
     const siblings = childrenByParent.get(proc.ppid) ?? [];
-    siblings.push({ pid: proc.pid, command: proc.command });
+    siblings.push(proc);
     childrenByParent.set(proc.ppid, siblings);
   }
 
   const matches: number[] = [];
-  const visit = (pid: number): void => {
-    for (const child of childrenByParent.get(pid) ?? []) {
-      visit(child.pid);
-      if (commandLooksLikeCodex(child.command)) {
-        matches.push(child.pid);
-      }
+  const seen = new Set([parentPid]);
+  const root = processes.find(row => row.pid === parentPid);
+  const stack = [root ?? { pid: parentPid, command: "", startedAt: undefined }];
+  // Visit siblings right to left, then reverse for child-first lookup in census order.
+  while (stack.length > 0) {
+    const parent = stack.pop()!;
+    if (parent.pid !== parentPid && commandLooksLikeCodex(parent.command)) matches.push(parent.pid);
+    for (const child of childrenByParent.get(parent.pid) ?? []) {
+      if (seen.has(child.pid) || ((child.platform ?? process.platform) === "win32"
+        && Date.parse(parent.startedAt ?? "") > Date.parse(child.startedAt ?? ""))) continue;
+      seen.add(child.pid);
+      stack.push(child);
     }
-  };
-
-  visit(parentPid);
-  return matches;
+  }
+  return matches.reverse();
 }
 
 /** #3385: the version folders Codex keeps for openrig-core in `cacheRoot` other than `version`: none when there's no cache
@@ -4679,13 +5014,19 @@ export function codexCorePluginNotice(result: CodexCorePluginResult, configPath:
   return result.reason;
 }
 
-function corePluginWait(input: { home: string; version: string; installed: string[] | null; running: string[]; unknown: string[]; unlisted?: true }): string {
+function corePluginWait(input: { home: string; version: string; installed: string[] | null; running: string[]; unknown: string[]; homeUnreadable?: string[]; unlisted?: true }): string {
   const installed = input.installed?.length ? `${CODEX_CORE_PLUGIN} ${input.installed.join(", ")}` : `the ${CODEX_CORE_PLUGIN} version installed there`;
   const parts = [`${CODEX_CORE_PLUGIN} ${input.version} waits to install in ${input.home}: replacing ${installed} under a running Codex turns off its hooks (refocus and compaction context) until that Codex restarts.`];
   if (input.running.length > 0) parts.push(`Codex seats running there: ${input.running.join(", ")}.`);
   if (input.unknown.length > 0) {
     const one = input.unknown.length === 1;
     parts.push(`Couldn't tell whether ${input.unknown.join(", ")} ${one ? "is" : "are"} running there, so ${one ? "it counts" : "they count"} as running.`);
+  }
+  // #5254: such a seat holds every home on the machine, so stopping only the seats of this home doesn't clear the wait.
+  if (input.homeUnreadable?.length) {
+    const one = input.homeUnreadable.length === 1;
+    parts.push(`${input.homeUnreadable.join(", ")} may run in another Codex home and still ${one ? "holds" : "hold"} this install until OpenRig can read ${one ? "its" : "each one's"} home or that Codex exits.`
+      + ` rig seat restart <seat> --keep-conversation --reason "<why>" reads the home the same way, so it refuses and stops nothing until that home can be read.`);
   }
   if (input.unlisted) parts.push("OpenRig's records of its Codex seats couldn't be read, so a seat may be running there.");
   parts.push(`Until it installs, Codex seats there, new ones included, start with ${installed}.`

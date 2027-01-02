@@ -39,6 +39,25 @@ const NESTED_DRAFTS = ["Explain this example", ""].flatMap(first => ["", "  ", "
 ].map(body => `${indent}› ${first}\n${body.split("\n").map(line => `${indent}  ${line}`).join("\n")}`)));
 
 describe("detectCodexLimitBanner", () => {
+  it("keeps a limit banner current above a ruled Codex box", () => {
+    const rule = "─".repeat(80);
+    const box = `${rule}\n› Ask Codex to do anything\n${rule}\n  GPT-6.3-Astra default · C:\\work`;
+    expect(detectCodexLimitBanner(`${BANNER}\n\n${box}`)).toMatchObject({ resetText: "4:14 AM" });
+    expect(detectCodexLimitBanner(`${BANNER}\n• Recovered\n${box}`)).toBeNull();
+    expect(detectCodexLimitBanner(`${BANNER}\n${rule}\n› Ask Codex to do anything`)).toBeNull();
+    // A rule under the prompt alone doesn't make the row above it the box's top.
+    expect(detectCodexLimitBanner(`${BANNER}\n• Recovered\n› Ask Codex to do anything\n${rule}`)).toBeNull();
+  });
+
+  // The banner, a rule, a message sent after it and the reply, then the real box: the banner is history.
+  it("doesn't read a banner above a sent message and its reply as current", () => {
+    const rule = "─".repeat(80);
+    const history = `${BANNER}\n${rule}\n› Continue\n• Carrying on after the reset.\n${rule}`;
+    expect(detectCodexLimitBanner(history)).toBeNull();
+    // A box whose prompt is Codex's other glyph, which the banner's own prompt scan doesn't read.
+    expect(detectCodexLimitBanner(`${history}\n» Ask Codex to do anything\n${rule}\n  GPT-6.3-Astra default · C:\\work`)).toBeNull();
+  });
+
   it("matches the banner's own line form and carries the reset text", () => {
     expect(detectCodexLimitBanner(BANNER)).toMatchObject({ resetText: "4:14 AM" });
   });

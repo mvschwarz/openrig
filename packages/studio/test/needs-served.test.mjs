@@ -28,7 +28,13 @@ function fake(){const rows=new Map([[A,row(A,'Approve the plan')]]);let gate=nul
   return{d,rows,set:(o)=>{if('gate' in o)gate=o.gate;if('fail' in o)fail=o.fail;if('queueDown' in o)queueDown=o.queueDown;if('sources' in o)queueSources=o.sources;},attention:()=>attention};}
 const cfgOf=()=>{const x=fs.mkdtempSync(path.join(os.tmpdir(),'needs-served-'));dirs.push(x);return{daemon:`http://f-${path.basename(x)}`,dataDir:path.join(x,'data'),daemonId:'d-served',roots:{work:x}};};
 let lastHeaders={};
-async function call(handler,d,cfg,p,{method='GET',body,headers={}}={}){const r={},res={headers:{},setHeader(k,v){this.headers[k]=v;}};await handler({method,headers,url:`http://x/api/places/${handler===home?'home':'needs'}/${p}`,body},res,{path:p,viewer:{owner:true,entityId:'maya'},daemon:d,cfg,json:(_r,c,b)=>{r.code=c;r.body=b;return true;},readBody:async(q)=>JSON.stringify(q.body??{})});lastHeaders=res.headers;return r.body;}
+async function call(handler,d,cfg,p,{method='GET',body,headers={},viewer={owner:true,entityId:'maya'}}={}){const r={},res={headers:{},setHeader(k,v){this.headers[k]=v;}};await handler({method,headers,url:`http://x/api/places/${handler===home?'home':'needs'}/${p}`,body},res,{path:p,viewer,daemon:d,cfg,json:(_r,c,b)=>{r.code=c;r.body=b;return true;},readBody:async(q)=>JSON.stringify(q.body??{})});lastHeaders=res.headers;return r.body;}
+
+test('items return the server-resolved address for registered and unregistered people',async()=>{
+  const f=fake(),cfg=cfgOf();
+  assert.equal((await call(needs,f.d,cfg,'items')).viewAddress,'maya@external');
+  assert.equal((await call(needs,f.d,cfg,'items',{viewer:{owner:true,entityId:'human',unattributed:true}})).viewAddress,'human@host');
+});
 const ids=(b)=>b.items.map((i)=>i.id).sort();
 let release;const held=()=>new Promise((r)=>{release=r;});
 needsClock.schedule=null;   // the warm timer is tested on its own below
@@ -68,6 +74,20 @@ test('a failed refresh says so (never a sure count or a stale all-clear), and th
   assert.ok(src.includes('Nothing waiting on you, as of ${hhmm(d.servedFrom)}.'),'an empty served list is dated (the reader\'s clock), not all-clear');
   assert.ok(src.includes('The latest check failed, so this may be out of date.'));
   // Home's needs line, which read this served list too, was retired when Home became the Press.
+});
+
+test('a badge read that fails across an answer keeps the patched count partial',async()=>{
+  needsClock.schedule=null;needsClock.wait=()=>new Promise(()=>{});   // the read finishes within grace
+  const f=fake(),cfg=cfgOf(),it=(await call(needs,f.d,cfg,'items')).items[0];
+  const started=Promise.withResolvers(),gate=held();
+  const d=async(p)=>{if(p!=='/api/attention?kind=action')return f.d(p);
+    started.resolve();await gate;return{status:503,body:null};};
+  const pending=call(needs,d,cfg,'badge');await started.promise;
+  try{
+    const a=await call(needs,f.d,cfg,'answer',{method:'POST',body:{viewKey:'maya',id:A,revision:it.revision,operationId:'op-served-000005',text:'Yes'}});
+    assert.ok(a.ok,JSON.stringify(a));
+  }finally{release();}
+  const badge=await pending;assert.equal(badge.count,0);assert.equal(badge.partial,true);
 });
 
 test('an answer patches the served read: the decided item is gone at once, even while Core is slow',async()=>{
@@ -190,6 +210,7 @@ test('a 200 whose queue source is unavailable is a failed read, never an empty a
 
 test('after a failed refresh, a recovery running behind is watched (refreshing) and lands',async()=>{
   needsClock.schedule=null;const f=fake(),cfg=cfgOf();
+  needsClock.now=()=>1760000000000;   // the good read and the failure can finish in the same millisecond
   await call(needs,f.d,cfg,'items');f.set({fail:true});
   // The real grace: the failing read finishes within it, so this answer is the last good read, marked failed (and nothing runs behind it).
   let b=await call(needs,f.d,cfg,'items');assert.equal(b.refresh,'failed');assert.equal(b.refreshing,false);
@@ -198,8 +219,11 @@ test('after a failed refresh, a recovery running behind is watched (refreshing) 
   b=await call(needs,f.d,cfg,'items');assert.equal(b.refresh,'failed','the newest finished read failed: still said');assert.equal(b.refreshing,true,'and a recovery is running');
   release();f.set({gate:null});await new Promise((r)=>setTimeout(r,20));needsClock.wait=real.wait;
   b=await call(needs,f.d,cfg,'items');assert.deepEqual(ids(b),[A,B]);assert.equal(b.servedFrom,undefined);
+  needsClock.wait=()=>Promise.resolve();f.set({gate:held()});
+  try{b=await call(needs,f.d,cfg,'items');assert.equal(b.refresh,'running','a good recovery cleared the failure');}
+  finally{release();}
   const src=fs.readFileSync(new URL('../web/places/needs/index.mjs',import.meta.url),'utf8');
-  assert.ok(src.includes('return x?.refresh === "running" || x?.refreshing === true || x?.conditionsRefreshing === true;')&&src.includes('if (unfinished(d)) for (const ms of [4000, 9000, 15000])'),'the page polls a running recovery too (and the team conditions read behind), by the one unfinished() test');
+  assert.ok(src.includes('return x?.refresh === "running" || x?.refreshing === true || x?.conditionsRefreshing === true;')&&src.includes('if (unfinished(d)) for (const ms of REREAD_MS)')&&src.includes('export const REREAD_MS = [4000, 9000, 15000];'),'the page polls a running recovery too (and the team conditions read behind), by the one unfinished() test');
 });
 
 

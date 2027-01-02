@@ -16,13 +16,16 @@ import { resolveWindowsCommand } from "./windows-command.js";
 import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { durableNodeExecutable, homebrewNodeExecutable } from "./durable-node-executable.js";
+import { pointSeatRigLinks } from "./seat-rig-links.js";
 
 // Explicit public launch metadata, not a prefix/denylist over credential names.
 // Provider keys and OPENRIG_ACTIVITY_HOOK_TOKEN keep their non-typed channel.
 export const SEAT_PUBLIC_ENV_KEYS = [
   "OPENRIG_HOME", "OPENRIG_DB", "TMUX_TMPDIR", "OPENRIG_URL", "OPENRIG_HOST", "OPENRIG_PORT",
   "OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME",
-  "OPENRIG_OCCUPANT_GENERATION", "OPENRIG_TRANSCRIPTS_LINES",
+  "OPENRIG_OCCUPANT_GENERATION",
+  // Read by permission-answer.cjs's Codex mode.
+  "OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS", "OPENRIG_TRANSCRIPTS_LINES",
   "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
   // When Core runs Studio: its UI folder and config (studioSeatEnvironment), for skills that check work with Studio's own rules.
   "OPENRIG_STUDIO_UI_DIR", "OPENRIG_STUDIO_UI_CONFIG",
@@ -149,6 +152,18 @@ export function seatRigReachPaths(env: Readonly<Record<string, string | undefine
     rigAlias: rigEntry ? path.join(rigAliasDirectory(openrigHome, rigEntry), "rig") : undefined,
     node: homebrewNodeExecutable(process.execPath) ?? real(() => process.execPath), home: env.HOME ?? os.homedir(),
     tmpdir: env.TMPDIR ?? process.env.TMPDIR ?? os.tmpdir() };
+}
+
+/** The real path of the CLI paired with this daemon: the file every rig link this daemon's launches make points to.
+ *  Null when there's no paired CLI here. */
+export function pairedRigCliPath(): string | null {
+  try { return realpathSync(pairedCli().rig); } catch { return null; }
+}
+
+/** The rig link a seat launch makes in OpenRig home `home` for the CLI at `cli` (a real path), as rigBin names it: one
+ *  folder per CLI. Where it leads now can differ: the home's daemon points the links OpenRig made at its own CLI. */
+export function seatRigLinkPath(home: string, cli: string, platform: string = process.platform): string {
+  return path.join(rigAliasDirectory(home, cli, process.cwd(), platform), "rig");
 }
 
 /** The same alias path is inspected by the advisory and created by the actual launch. */
@@ -340,8 +355,8 @@ export class SeatLaunchEnvironment {
     accessSync(cli, constants.X_OK);
     const instanceHome = readPlatformEnv(this.sessionEnv, "OPENRIG_HOME", this.launchPlatform === "win32" ? "win32" : "linux");
     if (!statSync(cli).isFile() || !instanceHome) throw new Error("Paired CLI or instance home unavailable");
-    // Separate aliases for concurrent installed versions; never retarget another
-    // daemon's link. Only rig is exposed, not the other tools in a shared bin.
+    // One folder per CLI, named for it; only rig is exposed, not the other tools in a shared bin. The home's daemon points
+    // every folder OpenRig made at its own CLI when it starts (seat-rig-links), so a seat it keeps running follows it.
     const bin = rigAliasDirectory(instanceHome, cli, this.daemonCwd, this.launchPlatform);
     mkdirSync(bin, { recursive: true });
     if (this.launchPlatform === "win32") {
@@ -367,8 +382,18 @@ export class SeatLaunchEnvironment {
     const link = path.join(bin, "rig");
     try { symlinkSync(cli, link); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    // A link OpenRig pointed at another install's CLI (a later daemon's start, then this install again) comes back to
+    // this one; anything else in the folder, or a link changed by something else, is left and this launch falls back.
+    if (readlinkSync(link) !== cli) pointSeatRigLinks(path.resolve(this.daemonCwd, instanceHome), cli, { only: bin });
     if (readlinkSync(link) !== cli || readdirSync(bin).some(name => name !== "rig")) throw new Error("Seat bin is not rig-only");
     return bin;
+  }
+
+  /** The seat rig link's folder that command() puts first on a launched agent's PATH, made if it's missing, for a launch
+   *  that builds its own environment (a managed Claude launch). Null when it can't be made: that launch keeps its PATH,
+   *  as command() falls back to the previous command. */
+  seatRigBin(): string | null {
+    try { return this.rigBin(); } catch { return null; }
   }
 
   /** Build an identity-bound child command, scrubbing inherited credentials for a selected account home or refusing its launch. */
@@ -392,6 +417,9 @@ export class SeatLaunchEnvironment {
     claudeLookupFile?: string;
     /** A native Windows OMP terminal UI launch, rendered from its options: its POSIX command isn't a word list. */
     nativeOmp?: OmpLaunchOpts;
+    /** A Codex seat's opt-in PermissionRequest pre-review window, in whole seconds (0/undefined = off,
+     *  the pre-feature byte-identical path). Resolved once at the call site from runtime.codex.prereview_window_seconds. */
+    prereviewWindowSeconds?: number;
     /** In-place restart only: the shell that will run this command. The pane foreground is the running agent, so it is not probed. Set => a refusal throws. */
     launchShell?: string;
     /** A Claude seat's own token step (claude-seat-token.ts), run before Claude in the staged subshell. Not in a fish or
@@ -420,8 +448,11 @@ export class SeatLaunchEnvironment {
     const codexEnv = target.codexCwd !== undefined
       ? [searchPath ? `PATH=${shellQuote(searchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean)
       : [];
+    // The identity path's always-set override, including "0": a fallback that still starts Codex must not
+    // leave a stale inherited window value in its place (or drop a managed positive one).
+    const codexWindow = target.runtime === "codex" ? `OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS=${target.prereviewWindowSeconds ?? 0}` : "";
     const program = (target.launcherPrefix ?? "") + command;
-    const fallback = codexEnv.length ? `env ${codexEnv.join(" ")} ${program}` : program;
+    const fallback = codexEnv.length || codexWindow ? `env ${[...codexEnv, codexWindow].filter(Boolean).join(" ")} ${program}` : program;
     let shell = "";
     // Set once the session proves it's this seat's; only then does a failed correction keep the seat's token step.
     let identityProven = false;
@@ -447,6 +478,10 @@ export class SeatLaunchEnvironment {
       // still names the predecessor. The caller owns the reserved generation.
       if (target.runtime !== undefined) identity.OPENRIG_RUNTIME = target.runtime;
       if (target.generation !== undefined) identity.OPENRIG_OCCUPANT_GENERATION = target.generation;
+      // Always set for codex, including "0": a hook built before this feature never reads the var, so
+      // behaviour for it stays byte-identical. Setting "0" explicitly (rather than leaving it unset)
+      // also clears a stale positive value otherwise inherited from this.sessionEnv.
+      if (target.runtime === "codex") identity.OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS = String(target.prereviewWindowSeconds ?? 0);
       // Codex help/preflight uses the daemon PATH. Preserve its executable and
       // interpreter selection while child tools retain the user's PATH.
       if (target.codexCwd !== undefined) {
@@ -610,7 +645,7 @@ export class SeatLaunchEnvironment {
           console.warn("[seat launch] Environment correction unavailable; legacy Codex resume started with a warning." + detail);
           target.startOnFailedCorrection(`${session}: OpenRig couldn't correct this Codex resume's launch environment (${why}), so it started without OpenRig's session identity and rig commands, ${kept}.`);
           const unset = accountHome ? scrub.map((name) => `-u ${name} `).join("") : "";
-          return `env ${unset}${codexEnv.join(" ")} ${wrapper}${program}`;
+          return `env ${unset}${[...codexEnv, codexWindow].filter(Boolean).join(" ")} ${wrapper}${program}`;
         }
       }
       // This best-effort correction is not a new launch admission gate. Only codexEntry's branded reason is safe to

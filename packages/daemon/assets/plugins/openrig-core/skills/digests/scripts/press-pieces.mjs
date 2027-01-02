@@ -2,11 +2,28 @@
 // are Studio's own (server/places/lib/press.mjs, imported, never copied); this file only gathers drafts, renders a post, and files a
 // piece as its next version. Journals and front pages are pages the lead writes (HTML); the skill checks and files them, it doesn't
 // write them. Link shapes come from press.mjs's header comment.
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
 
 /** The skill's starter front pages (templates/): the default page a writer fills, or sets aside for its own. */
 export const TEMPLATES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
@@ -33,16 +50,57 @@ const PR_LINK = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g, RELEASE_L
  * the work finished, the agents that finished it and their rigs, and the workstreams it was in (Studio's rule, place(row)). Pull
  * requests and releases can't be told from a row alone (a review links a pull request too), so they're the links the finished work
  * carries, for the writer to check before saying "merged" or "shipped". partial: the read stopped at its page size (the numbers are at least).
- * @param {any[]} rows @param {{ from: number, until: number, place?: ((row: any) => { workstream: string | null }) | null, partial?: boolean, skip?: ((row: any) => boolean) | null }} o
+ * closingOf: a row's closing transition from its own read, for the network answers the list shows (a list row carries none); it may throw.
+ * @param {any[]} rows @param {{ from: number, until: number, place?: ((row: any) => { workstream: string | null }) | null, partial?: boolean, skip?: ((row: any) => boolean) | null,
+ *   closingOf?: ((row: any) => any) | null }} o
  */
-export function figuresOf(rows, { from, until, place = null, partial = false, skip = null }) {
+export function figuresOf(rows, { from, until, place = null, partial = false, skip = null, closingOf = null }) {
   // skip: OpenRig's own notices (the team's draft leaves them out too), so the figures count the work the page can tell.
   const done = (rows ?? []).filter((r) => { const t = Date.parse(r?.tsUpdated ?? ""); return finished(r) && t > from && t <= until && typeof r.destinationSession === "string" && !isPerson(r.destinationSession) && !(skip && skip(r)); });
   const agents = new Set(done.map((r) => r.destinationSession)), rigs = new Set([...agents].map((a) => a.slice(a.indexOf("@") + 1)).filter(Boolean));
   const streams = new Set(place ? done.map((r) => { try { return place(r)?.workstream ?? null; } catch { return null; } }).filter(Boolean) : []);
   const linksIn = (/** @type {RegExp} */ re) => [...new Set(done.flatMap((r) => [r.evidenceRef, r.resolution, r.closingTransition?.transitionNote].filter((x) => typeof x === "string").flatMap((x) => x.match(re) ?? [])))];
-  return { finished: done.length, agents: agents.size, rigs: rigs.size, workstreams: place ? streams.size : null, pullRequests: linksIn(PR_LINK), releases: linksIn(RELEASE_LINK), ...(partial ? { partial: true } : {}) };
+  // What finished, so the count can be checked (a bare "4 things finished" can't be): each one's own words and who finished it, oldest first.
+  const list = done.slice().sort((a, b) => Date.parse(a.tsUpdated) - Date.parse(b.tsUpdated))
+    .slice(0, FINISHED_LISTED).map((r) => { const net = netWords(r.summary);
+      // A network answer's finisher is in its closing note, which a list row doesn't carry: read from the row itself, the shown ones only.
+      let row = r;
+      if (net && "to" in net && !r.closingTransition && closingOf) { try { const c = closingOf(r); if (c) row = { ...r, closingTransition: c }; } catch { /* unread: no name */ } }
+      const who = finisherOf(row);
+      return { what: finishedWords(net ? (net.summary ?? (net.from ? `A request from ${net.from}` : `A request to ${net.to}`)) : r.summary), who: who ? String(who).split("@")[0] : null, at: r.tsUpdated }; });   // the page's 30; the rest are counted
+  return { finished: done.length, agents: agents.size, rigs: rigs.size, workstreams: place ? streams.size : null, pullRequests: linksIn(PR_LINK), releases: linksIn(RELEASE_LINK), list, ...(partial ? { partial: true } : {}) };
 }
+/** A network row's envelope ("From <address> via network hub: …", "To requester of … via network hub", "Answered: …"): who it came from or
+ *  went to, and its own words. Not a network row: null. One parser, for the team's draft and the band's list. */
+export const netWords = (/** @type {unknown} */ s) => { const m = /^(?:Answered: )?(From|To) (.+?) via network hub(?:: ([\s\S]*))?$/.exec(String(s ?? ""));
+  return m ? { [m[1] === "From" ? "from" : "to"]: m[2].replace(/^requester of \S+$/, "the asker"), summary: m[3]?.trim() || null } : null; };
+/** Who finished a row, for the band's list: an outbound network row closes on this machine's own daemon, so its finisher is the one its
+ *  closing note records ("Answered by <who> via network hub …"), or nobody when that note can't be read (never the daemon); every other
+ *  row, the seat it was for. */
+const finisherOf = (/** @type {any} */ r) => /^(?:Answered|Canceled|Refused) by (\S+) via network hub\b/.exec(String(r?.closingTransition?.transitionNote ?? ""))?.[1]
+  ?? (((n) => n && "to" in n)(netWords(r?.summary)) ? null : r.destinationSession);
+/** A finished row's words for the band's list: its summary's first line, without row ids, at most 140 characters. */
+const finishedWords = (/** @type {unknown} */ s) => { const t = String(s ?? "").split("\n")[0].replace(/\s*\(?\bqitem-[\w-]+\)?/g, "").replace(/\s+/g, " ").trim();
+  return t.length > 140 ? `${t.slice(0, 139)}…` : t || "Untitled work"; };
+/** How many finished things the band lists by name before "and N more". */
+export const FINISHED_LISTED = 30;
+/** A <details> tag, opening (with its attributes) or closing, for finding the band's generated list of what finished (figuresHtml's
+ *  <details data-finished>). The mark must be a real attribute: text in a quoted value (title="data-finished") isn't one. */
+const DETAILS_TAG = /<(\/?)details\b([^>]*)>/gi;
+const isFinishedList = (/** @type {string} */ attrs) => /(?:^|\s)data-finished(?=[\s=/]|$)/.test(attrs.replace(/"[^"]*"|'[^']*'/g, '""'));
+/** The page without the band's list of what finished: each marked <details> up to its own close (blocks nest, so it's found by depth),
+ *  wherever it sits, inside a block of the writer's too; everything else stays, to be checked. */
+const withoutFinishedList = (/** @type {string} */ html) => {
+  const text = String(html); let out = "", from = 0, depth = 0, start = -1;
+  for (const m of text.matchAll(DETAILS_TAG)) {
+    const at = m.index ?? 0;
+    if (start < 0) { if (!m[1] && isFinishedList(m[2])) { out += text.slice(from, at) + " "; start = at; depth = 1; } continue; }
+    depth += m[1] ? -1 : 1;
+    if (depth === 0) { from = at + m[0].length; start = -1; }
+  }
+  // A list never closed isn't the generated one (it always closes): what follows its mark stays, and is checked.
+  return start < 0 ? out + text.slice(from) : out + text.slice(start);
+};
 /** The line under the band's figures: what they count, and over how many hours (the band's own: 24, or 23 or 25 on a clock change, or
  *  more for a page written after its time). */
 export const FIGURES_FROM = (/** @type {number} */ hours) => `Counted from this computer's own work records, for these ${hours} hours.`;
@@ -56,7 +114,12 @@ export function figuresHtml(f, waiting = 0, hours = 24) {
     ...(f.agents ? [li(f.agents, "agent doing work", "agents doing work")] : []), li(f.finished, "thing finished", "things finished"),
     ...(waiting > 0 ? [`<li><b>${waiting.toLocaleString("en-US")}</b>${waiting === 1 ? "thing needs you" : "things need you"}</li>`] : [])];
   // What was counted, said on the page: this computer's own work records, the band's 24 hours (the line above names them).
-  return `<ul class="figures" data-figures>\n      ${items.join("\n      ")}\n    </ul>\n    <p class="figures-from" data-figures-from>${FIGURES_FROM(hours)}</p>`;
+  // The things finished, by name, under the figures (closed by default, so the band stays short): the count can be checked.
+  const h = (/** @type {string} */ x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const shown = (f.list ?? []).slice(0, FINISHED_LISTED), more = Math.max(0, (Number(f.finished) || 0) - shown.length);
+  const list = shown.length ? `\n    <details class="finished" data-finished><summary>What finished</summary><ul>${shown.map((x) => `<li>${h(x.what)}${x.who ? ` <span class="who">${h(x.who)}</span>` : ""}</li>`).join("")}${
+    more > 0 ? `<li class="more">and ${more.toLocaleString("en-US")} more</li>` : ""}</ul></details>` : "";
+  return `<ul class="figures" data-figures>\n      ${items.join("\n      ")}\n    </ul>\n    <p class="figures-from" data-figures-from>${FIGURES_FROM(hours)}</p>${list}`;
 }
 /** The starter's own sample sentences (in templates/), whole, so a real page's own words never match by chance: a page that still has
  *  one isn't filled, even with its data-fill gone. Cards reads
@@ -106,6 +169,14 @@ export function slugOf(name) {
 const safe = (u) => u.replace(/[\s()<>]/g, (c) => ({ " ": "%20", "(": "%28", ")": "%29", "<": "%3C", ">": "%3E" })[c] ?? encodeURIComponent(c));
 export function hrefOf(link, press = null) {
   const t = String(link?.target ?? "");
+  // A change made on another machine (changeLink's `elsewhere`) isn't in any folder this Studio reads: a hosted repo's goes to the
+  // forge's own compare page, and a local-only one has no address a reader here can open, so it stays words.
+  if (link?.elsewhere === true) {
+    const hosted = /^([\w.-]+\.[a-z]{2,})\/([\w.-]+)\/([\w.-]+)@([0-9a-f]{7,64})\.\.([0-9a-f]{7,64})$/i.exec(t);
+    // GitLab's compare page is under /-/, as Studio's own forge links have it (briefing.mjs FORGES, change.mjs); other hosts' isn't.
+    const compare = /^gitlab\.com$/i.test(hosted?.[1] ?? "") ? "/-/compare/" : "/compare/";
+    return hosted ? `https://${hosted[1]}/${hosted[2]}/${hosted[3]}${compare}${hosted[4]}...${hosted[5]}` : null;
+  }
   if (/^https:\/\/\S/.test(t)) return safe(t);
   if (t.startsWith("/") && !t.startsWith("//")) return safe(t);
   // A Needs you ref by Studio's own rule (press.NEED_REF, never a copy here).
@@ -278,7 +349,9 @@ export function filePage(pressDir, text, want, press) {
   const slug = want === "journal" ? h.workstream : null;
   if (want === "journal" && !(typeof slug === "string" && press.SLUG.test(slug))) return { invalid: ["a journal's header names its workstream (lowercase letters, digits and -)"] };
   if (!press.realDate(h.date)) return { invalid: ["its header's date must be a real date, YYYY-MM-DD"] };
-  const speak = speakGaps([["The page", pageWords(text)], ["Its title", h.title], ["Its summary", h.summary]]);
+  // The band's list of what finished quotes the rows' own words (a change id, a flag): it's the records, not the writer's prose, so the
+  // speak check reads the page without it.
+  const speak = speakGaps([["The page", pageWords(withoutFinishedList(text))], ["Its title", h.title], ["Its summary", h.summary]]);
   if (speak.length) return { invalid: speak };
   // A page painted light with no dark version reads white in a dark Studio: fixed before it's written.
   const colours = colourGaps(text);
@@ -304,8 +377,12 @@ export function filePage(pressDir, text, want, press) {
   return got.file && cards ? { ...got, cards } : got;
 }
 
-/** The newest readable version of each piece in a day folder's sub-folder, parsed by Studio's rules; unreadable ones with their reasons. */
-export function readDay(pressDir, date, sub, press) {
+/**
+ * The newest readable version of each piece in a day folder's sub-folder, parsed by Studio's rules; unreadable ones with their reasons.
+ * `until` (ms): only versions written by then count, so a window's reader gets the newest version inside it. A correction filed just after
+ * the window would otherwise stand in for the version it corrects and then fall outside, and the piece would be missing altogether.
+ */
+export function readDay(pressDir, date, sub, press, { until = undefined, all = false } = {}) {
   const dir = path.join(pressDir, date, sub), best = new Map(), broken = [];
   for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
     if (name.startsWith(".")) continue;
@@ -314,7 +391,8 @@ export function readDay(pressDir, date, sub, press) {
     if (!st.isFile()) continue;
     const got = press.parsePiece(path.join(date, sub, name), fs.readFileSync(file, "utf8"), { size: st.size, mtimeMs: st.mtimeMs });
     if (!got.ok) { broken.push({ file: path.join(date, sub, name), reasons: got.reasons }); continue; }
-    const key = got.piece.slug ?? got.piece.kind;
+    if (until !== undefined) { const t = Date.parse(got.piece.at ?? ""); if (Number.isFinite(t) && t > until) continue; }
+    const key = all ? name : got.piece.slug ?? got.piece.kind;
     if (!best.has(key) || best.get(key).rev < got.piece.rev) best.set(key, got.piece);
   }
   return { pieces: [...best.values()].sort((a, b) => String(a.slug).localeCompare(String(b.slug))), broken };
@@ -324,10 +402,10 @@ export function readDay(pressDir, date, sub, press) {
  * Posts written in (since, until] (ms), across the owner days that window touches, each the newest version of its slug: the 05:00 post's
  * window (its own day's posts, linked from the team's post).
  */
-export function postsInWindow(pressDir, { since, until, timeZone }, press) {
+export function postsInWindow(pressDir, { since, until, timeZone, all = false }, press) {
   const pieces = [], broken = [];
   for (const d of daysOf(since, until, timeZone)) {
-    const r = readDay(pressDir, d, "posts", press);
+    const r = readDay(pressDir, d, "posts", press, { until, all });   // the newest version inside the window, never one written after it
     broken.push(...r.broken);
     for (const x of r.pieces) { const t = Date.parse(x.at ?? ""); if (Number.isFinite(t) && t > since && t <= until) pieces.push(x); }
   }
@@ -376,6 +454,64 @@ export function recordDaily(records, rel, { team, since, until }) {
   return file;
 }
 
+// What `draft post` last gathered for each team and writer (<data folder>/press-daily-drafts/, one file per save, never rewritten by another's), so a daily post still records its window when the writer
+// rewrote the draft file and lost its `daily` block.
+const draftsOf = (records) => `${records}-drafts`;
+function draftsKept(records) {
+  let names = []; try { names = fs.readdirSync(draftsOf(records)).filter((n) => n.endsWith(".json")); } catch { return []; }
+  const saved = names.map((n) => { try { return JSON.parse(fs.readFileSync(path.join(draftsOf(records), n), "utf8")); } catch { return null; } })
+    .filter((d) => d && typeof d.team === "string" && TEAM.test(d.team) && Number.isFinite(Date.parse(d.since ?? "")) && Number.isFinite(Date.parse(d.until ?? "")))
+    .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
+  // A team's drafts by one writer on one day are one window: the earliest start and end saved, so whichever is posted, nothing is skipped.
+  const days = new Map();
+  for (const d of saved) {
+    const key = JSON.stringify([d.team, d.author, d.date]), had = days.get(key);
+    days.set(key, had ? { ...d, since: Date.parse(had.since) < Date.parse(d.since) ? had.since : d.since, until: had.until } : d);
+  }
+  return [...days.values()];
+}
+
+/** Keep a daily draft's window (draftsKept answers a day's earliest).
+ *  Another day's draft never replaces it (the earlier one may still be unposted); this writer's month-old ones are cleared. */
+export function keepDraft(records, { team, pod, rig, date, author, since, until }) {
+  // A digest of the exact address: seats may differ only in "_", "-" or case, and each keeps its own.
+  const who = author ? createHash("sha256").update(String(author)).digest("hex").slice(0, 16) : "";
+  if (!records || !who || !/^\d{4}-\d{2}-\d{2}$/.test(date ?? "") || typeof team !== "string" || !TEAM.test(team)) return;
+  // Each window saved has its own file, so drafts saved at once can't undo each other: nothing is read before writing.
+  const dir = draftsOf(records), file = path.join(dir, `${team}.${who}.${date}.${Date.parse(since)}-${Date.parse(until)}.json`);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ team, pod, ...(rig ? { rig } : {}), date, author, since, until }) + "\n");
+  fs.renameSync(tmp, file);
+  for (const n of fs.readdirSync(dir)) {
+    const day = n.startsWith(`${team}.${who}.`) ? Date.parse(n.slice(team.length + who.length + 2, team.length + who.length + 2 + "YYYY-MM-DD".length)) : NaN;
+    if (day < Date.parse(date) - KEEP_MS) fs.rmSync(path.join(dir, n), { force: true });
+  }
+}
+
+/** The window of a post with no `daily` block that is a kept draft's: this writer's, under the team's id (or its bare pod name, when only
+ *  one team fits), gathered in the last 7 days. A post that says its day gets that day's. One that doesn't could be any draft not yet
+ *  posted, so it takes the newest one's day and the earliest one's window: work is told twice rather than never. With none left unposted,
+ *  only a post that says its day is a draft's (a correction). `pod`: the post named only its team's pod (and perhaps its `rig`), which
+ *  fits only when one team does. null: some other post. */
+export function keptDraft(records, { id = null, pod = null, rig = null, date, author, now }) {
+  if (!records || !(id || pod)) return null;
+  const mine = draftsKept(records).filter((d) => d.author === author && (!date || d.date === date) && Date.parse(d.until) > now - 7 * DAY_MS)
+    .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
+  let fits = id ? mine.filter((d) => d.team === id) : [];
+  if (!fits.length) {
+    // A whole rig's draft names its rig as its team, so that name can mean it or a pod of the same name.
+    const name = id ?? pod;
+    fits = mine.filter((d) => (d.pod === name || (d.pod === "@rig" && slugOf(d.rig) === name)) && (!rig || d.rig === rig));
+    if (new Set(fits.map((d) => d.team)).size > 1) return null;
+  }
+  if (!fits.length) return null;
+  const posted = Math.max(0, ...teamRecords(path.join(records, `${fits[0].team}.json`)).map((r) => Date.parse(r.until ?? "") || 0));
+  const open = fits.filter((d) => Date.parse(d.until) > posted);
+  if (!date && !open.length) return null;
+  return { ...(open[0] ?? fits.at(-1)), date: fits.at(-1).date };
+}
+
 /** The daily posts' records in a window (since, until] of their own `until`, each whose post is still in the Press: [{ team, post, since,
  *  until }], oldest first. No records folder, or none readable: []. */
 export function dailyPosts(pressDir, { since, until, records = null }) {
@@ -390,25 +526,50 @@ export function dailyPosts(pressDir, { since, until, records = null }) {
   return out.sort((a, b) => a.until - b.until);
 }
 
+/** The writer of the very post version `rel` names in the Press (its header's author), or null when it can't be read. */
+export function postAuthor(pressDir, rel, press) {
+  try { const text = fs.readFileSync(path.join(pressDir, rel), "utf8"); const got = press.parsePiece(rel, text, { size: Buffer.byteLength(text) }); return got?.ok ? got.piece?.author ?? got.header?.author ?? null : null; } catch { return null; }
+}
+
+/** The rig of a seat's address (member@rig, or member@rig@host for a seat on another machine). */
+export const rigOf = (seat) => String(seat ?? "").split("@")[1] ?? null;
+
 /**
  * Where a team's unposted work starts (ms): the end of the window its last daily post covered, within 7 days of `now`, from the records
  * folder (`records`). Another post the team or anyone writes later (a story about one finished piece) doesn't move it. No record (none
  * kept, or no records folder): the team's last post by when it was written; none at all: the last 24 hours. Returns { since, post (its
- * Press path, or null), from: "daily" | "post" | "day" }.
+ * Press path, or null), from: "daily" | "post" | "day" }. `legacy` ([{ id, rig }]): the ids this team's posts had before every id named
+ * its rig; one filed under such an id is this team's when its author is of that rig (or the id was another rig's own), and every version
+ * of such an id is read, so one hidden behind another rig's newer version still counts.
  */
-export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null }, press) {
+export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null, legacy = [] }, press) {
   const week = now - 7 * DAY_MS;
+  // legacy: the ids this team's posts had before (digests.mjs legacyIdsOf), each with the rig its writer must be in (null: any; an id
+  // that already names the rig). Its window and its versions carry on under the new id, never from another rig's same-named pod.
+  const old = (Array.isArray(legacy) ? legacy : []).filter((x) => x && typeof x.id === "string" && x.id !== team);
+  // A post's writer, from the very version named (a record names the one it wrote; two rigs' posts under one old id are versions of
+  // one name, so the newest says nothing about an older one).
+  const authors = new Map();
+  const authorOf = (/** @type {string} */ rel) => {
+    if (!authors.has(rel)) authors.set(rel, postAuthor(pressDir, rel, press));
+    return authors.get(rel);
+  };
+  const ours = (/** @type {string} */ id, /** @type {string} */ rel) => id === team || old.some((x) => x.id === id && (x.rig == null || rigOf(authorOf(rel)) === x.rig));
   // `date`: the owner day the new post files under. The team's post already in that day's slot is the post this one corrects (a .r2), so
   // the window never starts at its end (a correction would narrow to "since this morning" and replace the day's post with less): it starts
   // where the team's last post from an EARLIER day ended, or, with none, where this day's own post started.
   const sameDay = (/** @type {string} */ rel) => !!date && String(rel ?? "").startsWith(`${date}/`);
-  const all = dailyPosts(pressDir, { since: week, until: now, records }).filter((r) => r.team === team);
+  const all = dailyPosts(pressDir, { since: week, until: now, records }).filter((r) => ours(r.team, r.post));
   const daily = all.filter((r) => !sameDay(r.post)).at(-1);
   if (daily) return { since: daily.until, post: daily.post, from: "daily" };
   const today = all.find((r) => sameDay(r.post) && Number.isFinite(Date.parse(r.since ?? "")));
   if (today) return { since: Date.parse(today.since), post: today.post, from: "daily" };
-  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone }, press).pieces.filter((x) => x.slug === team && !sameDay(x.rel)).at(-1);
-  return prev ? { since: Date.parse(prev.at), post: prev.rel, from: "post" } : { since: now - DAY_MS, post: null, from: "day" };
+  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone, all: old.length > 0 }, press).pieces.filter((x) => ours(x.slug, x.rel) && !sameDay(x.rel)).at(-1);
+  // A last post under an old id with no record of its window (filed before records were kept, or its record lost): it may have waited
+  // hours after its draft, and a same-named team in another rig may have filed over it, so the window starts a day before it was
+  // written: work is told twice rather than never.
+  const early = prev && records && prev.slug !== team ? DAY_MS : 0;
+  return prev ? { since: Date.parse(prev.at) - early, post: prev.rel, from: "post" } : { since: now - DAY_MS, post: null, from: "day" };
 }
 
 /** The addresses a post's words link to (its Markdown links and bare https addresses). */
@@ -459,7 +620,8 @@ export function draftJournal(pressDir, { workstream, date, author, timeZone = "U
     note: "These are your notes, not the page: the posts since yesterday morning, last night's included. Write the journal as the story of the workstream's day in your own words, with the header above at the top (fill title and summary; drewOn lists the posts it draws on, the day before's as <that day>/<id>: take out any you don't use; link each post you lean on in the words), then write journal <your page>. " + COLOUR_WORDS.rule };
 }
 
-/** When the day's front page was last written (ms: its newest version's header `at`, else the file's time), or null when there's none.
+/** How far the day's front page tells (ms: its newest version's header `at`, the band's end its draft recorded, else the file's time for
+ *  an older page without one), or null when there's none.
  *  A version that can't be read still counts as written, at its file's time. */
 function frontPageWritten(pressDir, date, press) {
   const dir = path.join(pressDir, date);
@@ -573,17 +735,30 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
   const b = band(date, timeZone, until), from = Date.parse(b.from), to = Date.parse(b.to);
   const prev = new Date(Date.parse(`${date}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
   const inBand = (x) => { const t = Date.parse(x.at ?? ""); return Number.isFinite(t) && t > from && t <= to; };   // (from, to]: a piece at the cutoff is on one page
-  const read = (d, sub) => readDay(pressDir, d, sub, press);
+  // Each piece's newest version written within the band (a correction filed after the page's time never hides the version it corrects).
+  const read = (d, sub) => readDay(pressDir, d, sub, press, { until: to });
   const jd = [read(prev, "journals"), read(date, "journals")], pd = [read(prev, "posts"), read(date, "posts")];
-  const journals = jd.flatMap((r) => r.pieces).filter(inBand), posts = pd.flatMap((r) => r.pieces).filter(inBand);
-  // A journal's drewOn names its own day's posts by id and the day before's as <that day>/<id>.
+  const inBandJournals = jd.flatMap((r) => r.pieces).filter(inBand), posts = pd.flatMap((r) => r.pieces).filter(inBand);
+  // One journal per workstream: the newest day's (this morning's over the day before's), then the newest written that day. The day
+  // before's journal corrected just after its own page closed falls in this band too, and must never stand beside today's, or in its place.
+  const desk = new Map();
+  for (const j of inBandJournals) { const had = desk.get(j.slug); if (!had || j.date > had.date || (j.date === had.date && Date.parse(j.at ?? "") > Date.parse(had.at ?? ""))) desk.set(j.slug, j); }
+  const journals = [...desk.values()];
+  // A journal's drewOn names its own day's posts by id and the day before's as <that day>/<id>. Only the journals shown count: a post only
+  // the set-aside one drew on (the day before's correction) is in no journal on this page, and today's journal starts after that
+  // correction, so it's told here as another post or nowhere.
   const used = new Set(journals.flatMap((x) => (x.drewOn ?? []).map((id) => (String(id).includes("/") ? String(id) : `${x.date}/${id}`))));
   const other = posts.filter((x) => !used.has(`${x.date}/${x.slug}`));
   // What's waiting on people: every open Needs you item (its title and workstream), plus any ref the band's pieces link that isn't open now.
-  const linked = [...new Set([...journals, ...posts].flatMap((x) => x.needs ?? []))].filter((ref) => !open.some((n) => n.ref === ref));
+  // From every journal in the band, not only the one shown per workstream: a ref only the day before's in-band correction links still counts.
+  const linked = [...new Set([...inBandJournals, ...posts].flatMap((x) => x.needs ?? []))].filter((ref) => !open.some((n) => n.ref === ref));
   // A front page's drewOn names its own day's pieces only (press.mjs); the day before's are linked in the words, not listed there.
   const today = (x) => x.date === date;
-  const late = [...jd, ...pd].flatMap((r) => r.pieces).filter((x) => !inBand(x) && Date.parse(x.at ?? "") > to).length;
+  // What was written after the cutoff counts from every version, newest first (the band's reads stop at the cutoff): a correction filed
+  // after it is one of these, for tomorrow's page.
+  const all = (d, sub) => readDay(pressDir, d, sub, press);
+  const late = [all(prev, "journals"), all(date, "journals"), all(prev, "posts"), all(date, "posts")].flatMap((r) => r.pieces)
+    .filter((x) => Date.parse(x.at ?? "") > to).length;
   // The three answers that come before any writing:
   // - today's page already written: a re-fired reminder, a restart or a second lead never publishes twice; a correction keeps .rN;
   // - a quiet day (no pieces in the band, nothing new waiting): the short quiet-day page, never no page and never an empty one;
@@ -604,7 +779,10 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
   const couldnt = [...(unreadable.length ? [`${unreadable.length} piece(s) in the Press folder`] : []), ...(needsUnread ? ["what's waiting on people in Needs you"] : []), ...teamsUnread];
   // Work the band's figures count as finished is never a quiet day, whatever else the notes hold: the band and the page agree.
   const quiet = !journals.length && !other.length && !newWaiting.length && !unposted.length && !couldnt.length && !(figures?.finished > 0);
-  const header = headerBlock(press, { kind: "front-page", date, author, title: "", summary: "", drewOn: [...journals.filter(today).map((x) => `journal:${x.slug}`), ...other.filter(today).map((x) => x.slug)] });
+  // `at` is the band's end, the time the page tells up to, not when its file is written: a page drafted before its time and filed
+  // after it is still a part-day page (frontPageWritten reads this, and falls back to the file's time for a page without it).
+  const header = headerBlock(press, { kind: "front-page", date, author, title: "", summary: "", drewOn: [...journals.filter(today).map((x) => `journal:${x.slug}`), ...other.filter(today).map((x) => x.slug)],
+    at: new Date(to).toISOString().replace(/\.\d{3}Z$/, "Z") });
   // The starter page (the skill's template, its header and band in): the default the writer fills, quiet or busy, or sets aside.
   const page = already ? null : startPage({ quiet, header, bandWords: b.words, date, author, figures: figuresHtml(figures, open.length, Math.round((to - from) / 3600000)) });
   return { kind: "front-page", date, author, band: b, ...(figures ? { figures: { ...figures, waiting: open.length } } : {}),
@@ -630,31 +808,39 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
  * The running Studio's open Needs you items: GET /api/places/needs/items?layer=current on the UI's local socket when it has
  * one (~/.studio-ui/local.sock), else 127.0.0.1:<port>. Resolves the parsed JSON or rejects.
  */
-export function studioGet(pathname, { port, socket = null, timeoutMs = 8000 } = {}) {
+export function studioGet(pathname, { port, socket = null, timeoutMs = 8000, alone = false } = {}) {
   const once = (opts) => new Promise((resolve, reject) => {
     const req = http.request({ ...opts, path: pathname, method: "GET", headers: { Host: `127.0.0.1:${port}`, Accept: "application/json" }, timeout: timeoutMs }, (res) => {
       let b = ""; res.setEncoding("utf8"); res.on("data", (c) => { b += c; if (b.length > 8 << 20) req.destroy(new Error("too large")); });
-      res.on("end", () => { if (res.statusCode !== 200) return reject(new Error(`Studio answered ${res.statusCode}`)); try { resolve(JSON.parse(b)); } catch (e) { reject(e); } });
+      res.on("end", () => { if (res.statusCode !== 200) return reject(Object.assign(new Error(`Studio answered ${res.statusCode}`), { status: res.statusCode })); try { resolve(JSON.parse(b)); } catch (e) { reject(e); } });
     });
     req.on("timeout", () => req.destroy(new Error("Studio didn't answer in time"))); req.on("error", reject); req.end();
   });
-  return reach(once, { port, socket }, { retryAny: true });
+  return reach(once, { port, socket, alone }, { retryAny: true });
 }
 
-/** The default local socket path (a Studio with a sign-in listens there when its config names none). */
-const DEFAULT_SOCKET = () => path.join(os.homedir(), ".studio-ui", "local.sock");
+/** The default local socket paths, in the order they're tried: where a Studio with a sign-in listens when its config names none, then
+ *  <home>/.openrig/studio/run/local.sock, where a Studio started with that environment listens. */
+const DEFAULT_SOCKETS = () => [path.join(userHomeOf(), ".studio-ui", "local.sock"), path.join(userHomeOf(), ".openrig", "studio", "run", "local.sock")];
 /**
  * Which way to reach THIS Studio: the local socket its config names, else its own port. Only when there's no port, or the port can't be
  * reached at all, the default socket: on a machine running several Studios that path is whichever Studio took it last, so reading it first
- * answered with another Studio's Needs you (empty while the person's own questions waited).
+ * answered with another Studio's Needs you (empty while the person's own questions waited). After the port refuses (401/403, a port behind
+ * a sign-in door) the default socket is read only when this user runs exactly one Studio (`alone`): then a live socket in this user's home
+ * can only be that Studio's. Otherwise the refusal stands, and the page says it couldn't read.
  */
-function reach(once, { port, socket }, { retryAny = false } = {}) {
+function reach(once, { port, socket, alone = false }, { retryAny = false } = {}) {
   // A write is sent again only when the socket couldn't be reached: one that timed out or reset may already have been made.
   const again = (/** @type {any} */ e) => (retryAny || e?.code === "ENOENT" || e?.code === "ECONNREFUSED" ? once({ host: "127.0.0.1", port }) : Promise.reject(e));
   if (socket) return fs.existsSync(socket) ? once({ socketPath: socket }).catch(again) : once({ host: "127.0.0.1", port });
-  const fallback = (/** @type {unknown} */ e) => (fs.existsSync(DEFAULT_SOCKET()) ? once({ socketPath: DEFAULT_SOCKET() }) : Promise.reject(e));
+  // Each default socket that's there, in order (the next only when the one before couldn't be reached, or for a read); neither answers:
+  // the port's own refusal, which says what happened, never a socket's error.
+  const fallback = (/** @type {unknown} */ e) => DEFAULT_SOCKETS().filter((p) => fs.existsSync(p)).reduce((tried, p) => tried.catch((x) => (x === e || retryAny || x?.code === "ENOENT" || x?.code === "ECONNREFUSED" ? once({ socketPath: p }) : Promise.reject(x))),
+    Promise.reject(e)).catch(() => Promise.reject(e));
   if (!port) return fallback(new Error("Studio's port isn't known"));
-  return once({ host: "127.0.0.1", port }).catch((e) => (e?.code === "ECONNREFUSED" || e?.code === "ENOTFOUND" ? fallback(e) : Promise.reject(e)));
+  // A port behind a sign-in door refuses a request with no person's sign-in, yet it's this machine's Studio all the same: read through its
+  // trusted local socket instead, so the front page doesn't say it "couldn't read" Needs you, when that socket can only be this Studio's.
+  return once({ host: "127.0.0.1", port }).catch((e) => (e?.code === "ECONNREFUSED" || e?.code === "ENOTFOUND" || ((e?.status === 401 || e?.status === 403) && alone) ? fallback(e) : Promise.reject(e)));
 }
 
 /**
@@ -715,8 +901,8 @@ const NEEDS_PATH = "/api/places/needs/items?layer=current";
  * open item whoever it's routed to. Routing says whose attention an item needs; it never limits who sees it. So it's one read, never a
  * per-person loop. Returns { needs } or { needs: [], why } when Studio can't say; never "nothing waits" for a read that didn't happen.
  */
-export async function readNeeds(press, { port, socket, get = studioGet } = {}) {
-  return needsResult(await get(NEEDS_PATH, { port, ...(socket ? { socket } : {}) }), press);
+export async function readNeeds(press, { port, socket, alone = false, get = studioGet } = {}) {
+  return needsResult(await get(NEEDS_PATH, { port, ...(socket ? { socket } : {}), alone }), press);
 }
 
 /** A post draft's lines for what the team's seats are waiting on from a person: one per open ask, its Needs you card as the line's link

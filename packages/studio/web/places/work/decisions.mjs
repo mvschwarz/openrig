@@ -1,7 +1,8 @@
 // @ts-check
 // Work › Decisions: what's been settled. The kit's list and detail (.or-split): the list newest first; the detail is the
 // decision, who asked and who decided, what was weighed (the ask's own options, when its row can be read), why, and Change / Retire / Ask
-// the asker. No "Cited in" (it isn't built). Reads /api/places/decisions; any admitted person may change or retire one, always attributed.
+// the asker, and where agents cited it (Cited in: each citing agent's own sentence, who and when, and a link to the work). Reads
+// /api/places/decisions; any admitted person may change or retire one, always attributed.
 import { html, nothing, render, mount } from "../../shell/tpl.mjs";
 import { keyed, styles } from "./view.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
@@ -35,9 +36,16 @@ export const WORDS = {
   replacedBy: "This decision was changed.", openCurrent: "Open the current one →",
   // Where a Standing decision applies, by the real names.
   // A Standing decision with no work node reaches its whole rig, and says so ("all of the <rig> rig's work").
-  appliesTo: (d) => `Applies to: ${d.reach === "rig" ? `all of the ${d.names?.rig ?? ""} rig's work` : d.names?.[d.reach] ?? ""}`, changeWhere: "Change where it applies", done: "Done",
+  // A network's decision: the work that network sends (it was decided there, by one of its people).
+  appliesTo: (d) => `Applies to: ${d.reach === "rig" ? `all of the ${d.names?.rig ?? ""} rig's work` : d.reach === "network" ? "the work your network sends" : d.names?.[d.reach] ?? ""}`, changeWhere: "Change where it applies", done: "Done",
   reachChoice: { slice: (n) => `Only ${n.slice}`, mission: (n) => `All of ${n.mission}`, project: (n) => `All of ${n.project}` },
   more: "Show more decisions",   // the newest 50 load first
+  // Cited in: where agents acted on it, newest first. Each is the agent's own sentence on the work (or a plain line when none names it),
+  // the agent and the day, and the work it was cited on.
+  citedHead: "Cited in", citedNoSentence: "Cited on this work.", openWork: "Open the work",
+  citedBy: (who, at) => [who, dayClock(at)].filter(Boolean).join(" · "),
+  citedMore: (n) => (n === 1 ? "and 1 earlier citation" : `and ${n} earlier citations`),
+  citedUnknown: "Where agents cited it couldn't be read just now.",
   unreadable: "Decisions can't be read right now.",
   noneShown: "None of the loaded decisions is this kind.",
 };
@@ -141,9 +149,22 @@ export function detail(d, ctx, state, act) {
     ${weighed.length ? html`<section class="dec-sec dec-weighed" aria-label=${WORDS.weighed}><h3 class="dec-kicker">${WORDS.weighed}</h3>${weighed.map((q) => html`${
       weighed.length > 1 ? html`<p class="dec-q">${q.question}</p>` : nothing}${q.options.map((o) => html`<div class="dec-opt" ?data-chosen=${o.chosen}><b>${o.label}</b>${o.chosen ? html`<span class="dec-chosen">${WORDS.chosen}</span>` : nothing}</div>`)}`)}</section>` : nothing}
     ${d.reason ? html`<section class="dec-sec dec-why"><h3 class="dec-kicker">${WORDS.whyHead}</h3><p>${WORDS.said(d)}</p></section>` : nothing}
+    ${citedIn(d, ctx)}
     ${form}
     ${acts.length ? html`<div class="or-acts dec-actions">${acts}</div>` : nothing}
     ${state.note ? html`<p class="dec-origin" role="alert">${state.note}</p>` : nothing}`;
+}
+
+/** Cited in: the decision's citations as the server reads them (the newest 50, each with its sentence), newest first; the rest counted,
+ *  and an unread list said so. Nothing when it has none. */
+function citedIn(d, ctx) {
+  const list = Array.isArray(d.citedIn) ? [...d.citedIn].reverse() : [];
+  if (!list.length) return d.citedUnknown ? html`<section class="dec-sec dec-cited"><h3 class="dec-kicker">${WORDS.citedHead}</h3><p class="dec-origin">${WORDS.citedUnknown}</p></section>` : nothing;
+  const nm = namesOf([...partiesOfDecision(d), ...list.map((c) => c.agent).filter((a) => typeof a === "string")]);
+  return html`<section class="dec-sec dec-cited" aria-label=${WORDS.citedHead}><h3 class="dec-kicker">${WORDS.citedHead}</h3>${list.map((c) => html`<div class="dec-cite">
+      <p class="dec-cite-said">${c.sentence || WORDS.citedNoSentence}</p>
+      <p class="dec-origin">${WORDS.citedBy(typeof c.agent === "string" ? nm(c.agent) : "", c.at)}${c.qitemId ? html` · <a class="or-link" href="${ctx.href({ work: { item: c.qitemId } })}">${WORDS.openWork}</a>` : nothing}</p></div>`)}${
+    d.citedMore ? html`<p class="dec-origin">${WORDS.citedMore(d.citedMore)}</p>` : nothing}${d.citedUnknown ? html`<p class="dec-origin">${WORDS.citedUnknown}</p>` : nothing}</section>`;
 }
 
 /** Where it applies, as a choice by the real names; Done saves it only when it moved. */
@@ -170,6 +191,8 @@ function changeForm(d, state, act) {
   // A decision with no project reaches its whole rig when Standing; the form says so while the
   // box is ticked, and sends reach 'rig' (the server refuses Standing there without it).
   const rigOnly = !d.scope?.project && typeof d.scope?.rig === "string" && d.scope.rig !== "";
+  // A network's decision stays the network's when it's changed (the server keeps its scope), and the form says where that is.
+  const netOnly = !d.scope?.project && !d.scope?.mission && typeof d.scope?.network === "string" && d.scope.network !== "";
   // The title is the topic plus the decision. The old title holds the OLD answer, so starting from it saved e.g. a Postgres
   // decision titled "…: SQLite" unless the person rewrote it. It follows what they type until they edit it themselves,
   // as the server derives it when it's left empty.
@@ -186,7 +209,8 @@ function changeForm(d, state, act) {
     <label>${WORDS.decisionTitle} <input name="title" maxlength="120" .value=${`${topic}: `} @input=${edited}></label>
     <label>${WORDS.why} <input name="reason" maxlength="600"></label>
     <label class="row"><input type="checkbox" name="standing" .checked=${d.kind === "standing"}> ${WORDS.standing}</label><span class="sub dec-hint">${WORDS.standingHint}</span>${
-      rigOnly ? html`<span class="sub dec-rigreach">${WORDS.appliesTo({ reach: "rig", names: { rig: d.scope.rig } })}</span>` : nothing}
+      netOnly ? html`<span class="sub dec-rigreach">${WORDS.appliesTo({ reach: "network" })}</span>`
+      : rigOnly ? html`<span class="sub dec-rigreach">${WORDS.appliesTo({ reach: "rig", names: { rig: d.scope.rig } })}</span>` : nothing}
     <div class="dec-formacts"><button class="or-btn small primary" type="submit" ?disabled=${state.busy}>${WORDS.save}</button><button class="or-btn small" type="button" @click=${() => act("cancel")}>${WORDS.cancel}</button></div>
   </form>`;
 }

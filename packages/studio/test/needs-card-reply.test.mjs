@@ -60,7 +60,7 @@ test('a lost note acknowledgement is uncertain; a definite refusal still permits
 
 test('the page: the words, and Ask opens the reply box where conversations aren\'t set up',()=>{
   const src=fs.readFileSync(new URL('../web/places/needs/index.mjs',import.meta.url),'utf8');
-  for(const w of ['Sending…','"Sent"} · ${when(n.at)}','Not confirmed. Check this card before sending again.',"Didn't send: ",'>Retry<','Your replies','Add a note for ${agent}…','Reply to ${agent}…','"Your reply"','"Add a note to this request"','"Add note"','`Picked up by ${who(x.by)} · ${when(x.by.at)}`','`${who(x.by)} answered · ${when(x.by.at)}`','data-focusreply'])
+  for(const w of ['Sending…','"Sent"} · ${when(n.at)}','Not confirmed. Check this card before sending again.',"Didn't send: ",'>Retry<','Your replies','Add a note for ${agent}…','Reply to ${agent}…','"Your reply"','"Add a note to this request"','"Add note"','`Picked up by ${who(x.by)} · ${when(x.by.at)}`','`${capFirst(who(x.by))} answered · ${when(x.by.at)}`','data-focusreply'])
     assert.ok(src.includes(w),w);
   assert.ok(!src.includes('Seen by'),'never Seen');
 });
@@ -257,4 +257,15 @@ test('own sign-in: on the local route with no person to record, a write is this 
   const as=async(viewer,body)=>{const r={};await needs({method:'POST',url:'http://x/api/places/needs/reply',body},{},{path:'reply',viewer,daemon:d,cfg,json:(_r,c,b)=>{r.code=c;r.body=b;return true;},readBody:async()=>JSON.stringify(body)});return r;};
   const r=await as({owner:true,entityId:'maya',viewEntityId:'maya',actorEntityId:null,actorSession:'owner@box',actorLocal:true},{viewKey:'maya',id:FYI,text:'From the machine',operationId:'op-0123456789cc'});
   assert.equal(r.code,200,JSON.stringify(r.body));assert.equal(posts.at(-1).actorSession,'owner@box');
+});
+
+test('behind a door, someone admitted with no person and no email: an answer and a reply name them, never as the card\'s own person alone',async()=>{
+  const {d,posts}=fake(),cfg=cfgOf(),who={owner:true,entityId:'maya',viewEntityId:'maya',actorEntityId:null,actorSession:null,actorLocal:false};
+  const post=async(path,body)=>{const r={};await needs({method:'POST',url:`http://x/api/places/needs/${path}`,body},{},{path,viewer:who,daemon:d,cfg,json:(_r,c,b)=>{r.code=c;r.body=b;return true;},readBody:async()=>JSON.stringify(body)});return r;};
+  let r=await post('answer',{viewKey:'maya',id:DEC,revision:'r1',text:'Approved',operationId:'op-0123456789f7'});
+  assert.equal(r.code,200,JSON.stringify(r.body));
+  assert.equal(posts.filter((x)=>x.verb==='answer').at(-1).auditNotes.actedBy,'Someone signed in to this Studio','an answer names who acted');
+  r=await post('reply',{viewKey:'maya',id:FYI,text:'Looks right',operationId:'op-0123456789f8'});
+  assert.equal(r.code,200,JSON.stringify(r.body));
+  assert.equal(posts.at(-1).auditNotes.actedBy,'Someone signed in to this Studio','a reply names who acted');
 });

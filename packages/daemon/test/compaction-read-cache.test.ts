@@ -7,7 +7,7 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
-import { readObservedCompactions, resetCompactionReadCache, compactionReadCacheSize } from "../src/domain/compaction-observations.js";
+import { readObservedCompactions, resetCompactionReadCache, compactionReadCacheSize, SUBAGENT_REPORT_EXCLUDED } from "../src/domain/compaction-observations.js";
 
 const T0 = Date.parse("2026-04-24T12:00:00.000Z");
 const at = (min: number) => new Date(T0 + min * 60000).toISOString();
@@ -174,19 +174,22 @@ describe("the observed-compaction reader's incremental cache (#4219)", () => {
   });
 
   it("the top-up and max(seq) statements use the (node, type, seq) index, and the source still contains them verbatim", () => {
-    const stmts = {
+    // As the source writes them (the top-up names the sub-agent exclusion by its constant), and as they run.
+    const written = {
       max: "SELECT MAX(seq) AS m FROM events WHERE node_id = ? AND type = 'agent.activity'",
       topUp: `SELECT seq, json_extract(payload, '$.activity.generation') AS gen, json_extract(payload, '$.activity.eventAt') AS at,
         json_extract(payload, '$.activity.sessionOwnership') AS ownership, json_extract(payload, '$.activity.hookSessionId') AS sid FROM events
       WHERE node_id = ? AND type = 'agent.activity' AND seq > ? AND instr(payload, 'compact') > 0
         AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart' AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
+        AND \${SUBAGENT_REPORT_EXCLUDED}
       ORDER BY seq ASC`,
     };
     const args: Record<string, unknown[]> = { max: [nodeId], topUp: [nodeId, 0] };
     const squash = (t: string) => t.replace(/\s+/g, " ");
     const source = squash(fs.readFileSync(path.join(__dirname, "../src/domain/compaction-observations.ts"), "utf8"));
-    for (const [name, sql] of Object.entries(stmts)) {
-      expect(source, `${name} statement drifted from the source`).toContain(squash(sql));
+    for (const [name, text] of Object.entries(written)) {
+      expect(source, `${name} statement drifted from the source`).toContain(squash(text));
+      const sql = text.replace("${SUBAGENT_REPORT_EXCLUDED}", SUBAGENT_REPORT_EXCLUDED);
       const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args[name]!) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
       expect(plan, name).toMatch(/idx_events_node_type_seq/);
       expect(plan, name).not.toMatch(/SCAN events/);

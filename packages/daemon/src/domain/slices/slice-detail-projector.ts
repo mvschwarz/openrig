@@ -26,6 +26,7 @@ import { keptHandoffRecordSqlFor, replyLinkedNoteSqlFor } from "../queue-transit
 import type { SliceIndexer, SliceRecord, SliceProofPacket } from "./slice-indexer.js";
 import type { WorkflowSpecCache } from "../workflow-spec-cache.js";
 import type { WorkflowSpec } from "../workflow-types.js";
+import { listRigsByName } from "../rig-repository.js";
 import { sessionRigOf } from "../session-name.js";
 import {
   findSliceWorkflowBinding,
@@ -452,7 +453,7 @@ export class SliceDetailProjector {
       const sliceDir = slice.slicePath;
       const docEntries = fs.readdirSync(sliceDir, { withFileTypes: true });
       for (const entry of docEntries) {
-        if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
         const st = fs.statSync(path.join(sliceDir, entry.name));
         events.push({
           ts: st.mtime.toISOString(),
@@ -852,14 +853,17 @@ export class SliceDetailProjector {
       // Resolve rig display names from the rigs table when possible. If the
       // rig isn't registered locally (e.g., session names from another host),
       // we keep the parsed key as a placeholder rigId.
+      // Prefer active rigs (oldest first) over archived generations (newest
+      // first); legacy schemas without `archived_at` / `created_at` are handled
+      // by `listRigsByName`.
       const rigNames = new Map<string, string>();
-      try {
-        const rigRows = this.db.prepare(
-          `SELECT id, name FROM rigs`
-        ).all() as Array<{ id: string; name: string }>;
-        for (const r of rigRows) rigNames.set(r.name, r.id);
-      } catch {
-        // rigs table unavailable — fall back to parsed key as both id and name.
+      for (const rigKey of sessionsByRig.keys()) {
+        try {
+          const match = listRigsByName(this.db, rigKey)[0];
+          if (match) rigNames.set(rigKey, match.id);
+        } catch {
+          // rigs table unavailable — fall back to parsed key as both id and name.
+        }
       }
 
       const affectedRigs: TopologyRigEntry[] = [];

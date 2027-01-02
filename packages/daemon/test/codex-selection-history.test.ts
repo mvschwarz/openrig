@@ -32,11 +32,16 @@ type Frame = {
   runtime?: "codex" | "claude-code";
   captureFails?: boolean;
   corrected?: boolean;
+  idle?: boolean;
 };
+// #5088's reported frame: an idle Codex pane whose earlier reply quoted a peer's numbered choice.
+const reported = ["• Earlier output quoted a peer:", "    ❯ 1. Stop and wait for limit to reset", "      2. Switch account", "",
+  "• Final response text.", "", "› Ask Codex to do anything", "", "  gpt-6.3-astra default · ~/project"].join("\n");
 const frames: Frame[] = [
   { id: "supported history", pane: supported, needsInput: false, corrected: true },
   { id: "simplified reported footer is unsupported", pane: `${quote}\n${status}\n› Ask Codex to do anything\nGPT-6-Astra default\n? for shortcuts`, needsInput: true },
-  { id: "idle history lacks a live status slot", pane: `${quote}\n\n${box}`, needsInput: true },
+  { id: "idle history lacks a live status slot", pane: `${quote}\n\n${box}`, needsInput: false, idle: true },
+  { id: "reported idle frame with a quoted selector (#5088)", pane: reported, needsInput: false, idle: true },
   { id: "inline picker after status", pane: `${status}\n${picker}\n\n${box}`, needsInput: true },
   { id: "inline content breaks adjacency", pane: `${quote}\n${status}\nPending question\n\n${box}`, needsInput: true },
   { id: "draft retains selection evidence", pane: supported.replace("Ask Codex to do anything", "typed draft"), needsInput: true },
@@ -148,6 +153,7 @@ describe("Codex adjacent normal-frame selection history through rig-send HTTP", 
         expect(result.effects[1]!.argv).toContain("Enter");
       }
       if (frame.corrected) expect(classifier).toMatchObject({ state: "agent_active", reason: "mid_work_pattern" });
+      if (frame.idle) expect(classifier).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
     });
   }
 });

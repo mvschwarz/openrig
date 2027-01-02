@@ -1,6 +1,8 @@
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
+import { pruneExecRunEvents } from "./exec-run-events.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
+import { ProviderHoldsStore, WakeAttemptsStore } from "./wake-records.js";
 import { TERMINAL_QUEUE_STATES } from "./queue-repository.js";
 import { eraseQueue } from "./queue-erasure.js";
 
@@ -100,6 +102,8 @@ export const RETENTION_DEFAULTS = {
   closedContentDays: 0,
   /** delete closed rows, keeping only their ids, this many days after they closed; 0 keeps them */
   closedMetadataDays: 0,
+  /** #4903: remove an exec run's stored events this many days after its outcome; 0 keeps them */
+  execRunEventsRetentionDays: 30,
   /** remove a completed send-log message's text this many days after it was sent, keeping who, to whom, when and the outcome;
    *  0 keeps the text */
   sendLogTextDays: 90,
@@ -147,6 +151,7 @@ export interface RetentionOptions {
   batchSize?: number;
   maxBatchesPerTable?: number;
   eventsRetentionDays?: number;
+  execRunEventsRetentionDays?: number;
   eventsWindow?: number;
   eventsPauseMs?: number;
   closedContentDays?: number;
@@ -518,7 +523,7 @@ export function scrubAgedSendLogText(db: Database.Database, opts: RetentionOptio
  * Slice 22 outcome 9 — ONE bounded batch of stream retention: delete up to `batchSize` stream items that nothing
  * references (no classification, duplicate link, classification attempt, disposition or reader action names them) and that are
  * older than the window or beyond the newest `streamMaxItems` unreferenced items. Referenced items are kept at any
- * age, so custody and outcome links survive. The newest pruned position is recorded in `stream_retention_marks`,
+ * age, so custody and outcome links survive, and so are decision records (hint type `decision`). The newest pruned position is recorded in `stream_retention_marks`,
  * where a reader whose cursor is behind it is told about the gap. Items at or below the pre-upgrade floor
  * (`stream_retention_floor`, migration 131) are never pruned and don't count toward the cap: history that existed
  * before retention arrived is kept. Skips when the stream tables aren't present.
@@ -545,7 +550,16 @@ export function pruneStreamItems(
     // A duplicate action names the item it repeats; keep that item too, for corrected (historical) actions as well.
     lists.push("SELECT duplicate_of FROM stream_reader_actions WHERE duplicate_of IS NOT NULL");
   }
-  const refs = (alias: string): string => lists.length ? `${alias}.stream_item_id NOT IN (${lists.join(" UNION ")})` : "1";
+  // A decision record is what people and agents follow for as long as it stands, and a changed or retired one is its history, so it's
+  // kept at any age like a referenced item, and doesn't count toward the item cap. A network's copied decision has no local row to
+  // reference. It's a decision record only when its hint type is `decision` AND its body is an openrig.decision/v1 record whose id is
+  // the item's own (as the decisions readers take one): a hint alone keeps nothing. Any seat can already keep an item with one reader
+  // action, so this gives no seat a new power; it only stops the prune from deleting what readers treat as standing records.
+  const decisionRecord = (alias: string): string => `(${alias}.hint_type = 'decision' AND CASE WHEN json_valid(${alias}.body)
+    THEN json_extract(${alias}.body, '$.schema') = 'openrig.decision/v1' AND json_extract(${alias}.body, '$.id') = ${alias}.stream_item_id ELSE 0 END)`;
+  // COALESCE: a JSON body with no schema makes the test NULL, and NOT NULL would keep the item (and leave it out of the cap) forever.
+  const refs = (alias: string): string => `NOT COALESCE(${decisionRecord(alias)}, 0)`
+    + (lists.length ? ` AND ${alias}.stream_item_id NOT IN (${lists.join(" UNION ")})` : "");
   const floor = tables.has("stream_retention_floor")
     ? db.prepare("SELECT floor_ts AS ts, floor_key AS key FROM stream_retention_floor WHERE id = 1").get() as { ts: string; key: string } | undefined
     : undefined;
@@ -696,8 +710,12 @@ export interface RetentionSweepSummary {
   archivedQitems: number;
   archivedRows: number;
   watchdogDeleted: number;
+  /** Wake attempts and cleared provider holds, past the watchdog's retention (wake-records.ts). */
+  wakeRecordsDeleted: number;
   usageSamplesDeleted: number;
   streamDeleted: number;
+  /** #4903: exec runs whose stored events were removed by age */
+  execRunsDeleted: number;
   transitionBatches: number;
   watchdogBatches: number;
   usageSamplesBatches: number;
@@ -708,7 +726,8 @@ export interface RetentionSweepSummary {
   eventsBatches: number;
   /** the events low-water seq persisted after the pass (null when none is stored) */
   eventsLowWater: number | null;
-  /** closed rows whose content was removed, rows deleted, and rows a workflow kept (queue-erasure, routine) */
+  /** closed rows whose content was removed, rows deleted, and rows kept (queue-erasure, routine): a workflow still references
+   *  them, a handoff chain's work is still open, or they changed during the run */
   closedScrubbed: number;
   closedDeleted: number;
   closedKept: number;
@@ -737,8 +756,10 @@ export async function runQueueRetentionSweep(
     archivedQitems: 0,
     archivedRows: 0,
     watchdogDeleted: 0,
+    wakeRecordsDeleted: 0,
     usageSamplesDeleted: 0,
     streamDeleted: 0,
+    execRunsDeleted: 0,
     transitionBatches: 0,
     watchdogBatches: 0,
     usageSamplesBatches: 0,
@@ -824,6 +845,20 @@ export async function runQueueRetentionSweep(
     await yieldToLoop();
   }
 
+  // Wake records keep the watchdog's retention. A wake's latest attempt with an uncertain receipt stays past it only until a
+  // newer attempt at the same wake was positively taken; that one then ages out like any other. So the records remember a
+  // wake only as long as retention keeps them: once both are gone, the wake has no evidence and reads as never attempted.
+  const wakeCutoff = cutoffIso(opts.nowIso, opts.watchdogRetentionDays ?? RETENTION_DEFAULTS.watchdogRetentionDays);
+  const wakeBatch = opts.batchSize ?? RETENTION_DEFAULTS.batchSize;
+  for (const prune of [new WakeAttemptsStore(db), new ProviderHoldsStore(db)]) {
+    for (let i = 0; i < maxBatches; i++) {
+      const deleted = prune.prune(wakeCutoff, wakeBatch);
+      if (deleted === 0) break;
+      summary.wakeRecordsDeleted += deleted;
+      await yieldToLoop();
+    }
+  }
+
   for (let i = 0; i < maxBatches; i++) {
     const batch = pruneUsageSamples(db, opts);
     if (batch.deletedRows === 0) break;
@@ -837,6 +872,14 @@ export async function runQueueRetentionSweep(
     if (batch.deletedRows === 0) break;
     summary.streamDeleted += batch.deletedRows;
     summary.streamBatches++;
+    await yieldToLoop();
+  }
+
+  for (let i = 0; i < maxBatches; i++) {
+    const removed = pruneExecRunEvents(db, opts.nowIso, opts.execRunEventsRetentionDays ?? RETENTION_DEFAULTS.execRunEventsRetentionDays,
+      opts.batchSize ?? RETENTION_DEFAULTS.batchSize);
+    if (removed === 0) break;
+    summary.execRunsDeleted += removed;
     await yieldToLoop();
   }
 

@@ -97,8 +97,19 @@ human. The qitem state machine enforces this:
 - `superseded` — replaced by another qitem (target = successor qitem id)
 
 Two of those (`handed_off_to`, `escalation`) additionally
-require `closure_target`. The daemon enforces this at the domain layer;
-every surface (CLI, MCP, future UI) inherits the same guarantee.
+require `closure_target` on `state=done`. `superseded` requires it too when
+recorded as `--state canceled --closure-reason superseded`; with `state=done`
+it is not required, but name the successor anyway. Record the successor by
+its actual qitem id, including a custom one created with `--id`. Only an id
+starting with `qitem-` gets the advisory lookup. One with no `@host` is looked
+up on this host: if it isn't found, the row still closes and carries an
+advisory saying so (check for a typo, or, for a successor on another host,
+record it as `<id>@<host>`). A `qitem-…@host` successor on another host isn't
+checked here. If the local lookup can't be completed, the row still closes
+with an advisory that the successor's presence is unknown; check it again by ID.
+The daemon enforces the required targets at
+the domain layer; every surface (CLI, MCP, future UI) inherits the same
+guarantee.
 
 `done` is terminal. `closure_reason: blocked_on` is valid only on an active
 `state=blocked` park record, as used by workflow writers; combining it with
@@ -158,7 +169,7 @@ inverted the default-nudge polarity.
 ## Every queue row
 
 - **`--summary "<what it is and why this seat>"`** on every `create`, `handoff` and `handoff-and-complete`: one or two plain sentences. It is the row's subject in RECENT, the story and the needs-you view, and a handoff does not inherit it from the source row. Title finished work by what it produced, in the person's words, never by its ids.
-- **Scope tags `project:<id>`, `mission:<id>`, `slice:<id>`** say which frame a row belongs to, so refocus and Studio can find it. Set them when you create the row if you know them (`--tags`; `create` also takes `--mission` and `--slice`). A handoff keeps the source row's tags unless you pass `--tags` or `--gate`, either of which replaces them; repeat the scope tags in `--tags` when you use `--gate`. **Tags can be added later but never removed:** `rig queue tag <id> --add <tag>` works in any state, closed rows included, and the row's history records who added it. **The receiver tags:** senders often don't know the receiving team's missions or services, so when a row reaches you for work you own and it lacks those tags, add them. A row can have two homes: the requester's mission, and the service that carries it out. Don't tag OpenRig's own system rows yourself (sweep findings, custody checks, wake escalations): they're about another row, and a sweep finding already carries that row's scope tags.
+- **Scope tags `project:<id>`, `mission:<id>`, `slice:<id>`** say which frame a row belongs to, so refocus and Studio can find it. Set them when you create the row if you know them (`--tags`; `create` also takes `--mission` and `--slice`). A handoff keeps the source row's tags. With `--tags` or `--gate` it replaces the others but keeps the row's `project:`, `mission:` and `slice:` tags; naming one of those levels in `--tags` replaces that level and the ones under it, so a new `mission:` keeps the project and drops the old slice. A row in two missions (a mission and the service carrying it out) keeps both and adds a named mission, since a tag can't say which home it replaces; a named project still replaces both. **Tags can be added later, and a row's filing corrected:** `rig queue tag <id> --add <tag>` works in any state, closed rows included, and `--remove <tag>` with it moves a `project:`, `mission:` or `slice:` tag on that same row, in one write (no other tag can be removed). The row's history records who changed it. If a tag you remove is already gone, nothing is written and you're told what the row has now. For a correction (`--remove`), to catch any change to its filing since you read it, one back to the same tags included, pass `--expect-filing` with the `filingTransitionId` from that `rig queue show`; without it, only a removed tag that's already gone is caught. **The receiver tags:** senders often don't know the receiving team's missions or services, so when a row reaches you for work you own and it lacks those tags, add them. A row can have two homes: the requester's mission, and the service that carries it out. Don't tag OpenRig's own system rows yourself (sweep findings, custody checks, wake escalations): they're about another row, and a sweep finding already carries that row's scope tags.
 - **Pass work on with `handoff-and-complete`.** It closes your row as done and records the next row as its successor in one step. A `create` followed by `update --state done --closure-reason handed_off_to` records no successor, and the stuck sweep raises a recovery item for it.
 - **Close what you hold.** A row you claimed ends in a handoff or an `update --state done --closure-reason …`; `rig queue overdue` lists claimed rows past their deadline.
 - **Use the write's response.** Read the row back only when the response doesn't show what you need (an indeterminate outcome, a field the compact output left out, downstream wake or pickup, a team custody rule): openrig-user, "After a queue write".

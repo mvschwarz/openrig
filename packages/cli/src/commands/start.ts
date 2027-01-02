@@ -18,6 +18,7 @@ import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
 import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice, type AttentionCheck } from "../seat-attention.js";
 import { realDeps } from "./daemon.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 import type { StatusDeps } from "./status.js";
 
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
@@ -365,7 +366,24 @@ ever run). Left-out rigs don't change the exit code.
           console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${detail}`);
           for (const line of lines) console.error(line);
           console.error("Cannot proceed to rig restore without a working kernel.");
-          console.error("Fix: resolve the kernel issue, then rerun: rig start");
+          // A running daemon boots its kernel only when it starts, so after a failed boot a rerun alone meets the same failure.
+          // A boot that started some seats keeps the kernel rig, and a daemon start doesn't boot a kernel that already exists,
+          // so those seats come back with `rig up kernel --existing`, which leaves a seat that already runs as it is and restores the
+          // rest. A rig list that can't be read doesn't say whether the kernel rig is still there, so both ways are given, never a guess.
+          const kernelRigKept: boolean | "unknown" = !terminalFailure ? false : await client.get<RigSummary[]>("/api/rigs/summary")
+            .then((res) => res.status === 200 && Array.isArray(res.data) ? res.data.some((rig) => rig?.name === "kernel") : "unknown" as const)
+            .catch(() => "unknown" as const);
+          console.error(!terminalFailure ? "Fix: resolve the kernel issue, then rerun: rig start"
+            : kernelRigKept === true
+              ? "Fix: deal with the kernel's reason above, then bring its seats back with `rig up kernel --existing` (its rig is still there, and a "
+                + "kernel that already exists comes back that way, not with a daemon restart). A seat that already runs is left as it is and named. "
+                + "Check the seats with `rig ps --nodes --rig kernel`. Then rerun: rig start"
+              : kernelRigKept === "unknown"
+                ? "Fix: deal with the kernel's reason above. Whether the kernel rig is still there couldn't be read: check with "
+                  + "`rig ps --nodes --rig kernel`. If it's listed, bring its seats back with `rig up kernel --existing` (a seat that already "
+                  + "runs is left as it is and named). If it isn't "
+                  + `listed, restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}). Then rerun: rig start`
+                : `Fix: deal with the kernel's reason above, then restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}), and rerun: rig start`);
           process.exitCode = 1;
           return;
         }
@@ -669,7 +687,7 @@ ever run). Left-out rigs don't change the exit code.
       // ---- PHASE 5: restore each selected rig via id-based route (compose slice-02 path) ----
       if (!opts.json) console.log(`\nRestoring ${selectedCandidates.length} rig(s)...\n`);
 
-      const results: Array<{ rigId: string; rigName: string; status: string; nodes: Array<{ logicalId: string; status: string; error?: string }>; keptDown?: unknown; error?: string; warnings?: string[]; freshRequestedNotApplied?: string[]; freshOutcomeUnknown?: string[]; followUpFailures?: Array<{ logicalId: string; error: string }> }> = new Array(selectedCandidates.length);
+      const results: Array<{ rigId: string; rigName: string; status: string; nodes: Array<{ logicalId: string; status: string; error?: string }>; keptDown?: unknown; leftInPlace?: unknown; notStarted?: unknown; error?: string; warnings?: string[]; freshRequestedNotApplied?: string[]; freshOutcomeUnknown?: string[]; followUpFailures?: Array<{ logicalId: string; error: string }> }> = new Array(selectedCandidates.length);
       // Prompts may not overlap even when restores do. Release the next prompt on every exit path.
       let promptTail = Promise.resolve();
       const serializePrompt = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -745,6 +763,9 @@ ever run). Left-out rigs don't change the exit code.
             results[index] = { rigId, rigName, status: code ?? "error", error: errorText, nodes: [], ...(requested.length ? preLaunchRefusal
               ? { freshRequestedNotApplied: requested } : { freshOutcomeUnknown: requested } : {}),
               ...(keptDownSeats !== undefined ? { keptDown: keptDownSeats } : {}),
+              // A restore that failed before any seat still names the seats it left in place and left down without a start.
+              ...(res.data["leftInPlace"] !== undefined ? { leftInPlace: res.data["leftInPlace"] } : {}),
+              ...(res.data["notStarted"] !== undefined ? { notStarted: res.data["notStarted"] } : {}),
               ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}) };
             return;
           }
@@ -770,6 +791,8 @@ ever run). Left-out rigs don't change the exit code.
 
           const confirmed: (typeof results)[number] = { rigId, rigName, status: rigResult ?? resStatus, nodes, ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}),
             ...(res.data["keptDown"] !== undefined ? { keptDown: res.data["keptDown"] } : {}),
+            ...(res.data["leftInPlace"] !== undefined ? { leftInPlace: res.data["leftInPlace"] } : {}),
+            ...(res.data["notStarted"] !== undefined ? { notStarted: res.data["notStarted"] } : {}),
             ...(notApplied.length ? { freshRequestedNotApplied: notApplied } : {}) };
           results[index] = confirmed;
           // Handle the awaiting-decision ASK (compose the slice-02 TTY flow). A seat with no saved startup context can't be

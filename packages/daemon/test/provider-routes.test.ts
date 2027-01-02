@@ -293,6 +293,81 @@ describe("provider routes", () => {
     } finally { db.close(); }
   });
 
+  it("prefers active rig seats (launched or pristine) over archived same-name generations, while keeping archived-only lookup", async () => {
+    const db = createFullTestDb();
+    try {
+      const repo = new RigRepository(db), registry = new SessionRegistry(db);
+      let lent!: ClaudeSeatRelaunch;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        for (const [key, value] of Object.entries({ rigRepo: repo,
+          providerService: { ...stubService, precheck: async (_i: unknown, _r: unknown, claudeSeat: ClaudeSeatRelaunch) => { lent = claudeSeat; return { safe: true }; } } })) {
+          c.set(key as never, value as never);
+        }
+        await next();
+      });
+      app.route("/api/provider", providerRoutes());
+      await app.request("/api/provider/precheck?seat=lead@alpha&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+
+      // Archived gen 1 had launched Claude (`lead@alpha`, `dup@alpha`, `switched@alpha`, `legacy@alpha`),
+      // Codex (`worker@alpha`), and a distinct logical id `a-b.c` owning `a-b-c@alpha`.
+      const archived = repo.createRig("alpha");
+      const archivedClaude = repo.addNode(archived.id, "lead", { runtime: "claude-code", cwd: "/work/old" });
+      const archivedCodex = repo.addNode(archived.id, "worker", { runtime: "codex", cwd: "/work/old" });
+      const archivedSwitched = repo.addNode(archived.id, "switched", { runtime: "claude-code", cwd: "/work/old" });
+      const archivedDup = repo.addNode(archived.id, "dup", { runtime: "claude-code", cwd: "/work/old" });
+      const archivedOnly = repo.addNode(archived.id, "legacy", { runtime: "claude-code", cwd: "/work/old" });
+      const archivedColliding = repo.addNode(archived.id, "a-b.c", { runtime: "claude-code", cwd: "/work/old" });
+      registry.registerSession(archivedClaude.id, "lead@alpha");
+      registry.registerSession(archivedCodex.id, "worker@alpha");
+      registry.registerSession(archivedSwitched.id, "switched@alpha");
+      registry.registerSession(archivedDup.id, "dup@alpha");
+      registry.registerSession(archivedOnly.id, "legacy@alpha");
+      registry.registerSession(archivedColliding.id, "a-b-c@alpha");
+      repo.archiveRig(archived.id);
+
+      // Active gen 2 replaces `alpha`: pristine Claude (`lead`, `worker`, `dup`), pristine Codex (`switched`),
+      // distinct logical id `a.b-c` (colliding derived spelling `a-b-c@alpha`), and no `legacy`.
+      const active = repo.createRig("alpha");
+      const activeLead = repo.addNode(active.id, "lead", { runtime: "claude-code", cwd: "/work/new" });
+      const activeWorker = repo.addNode(active.id, "worker", { runtime: "claude-code", cwd: "/work/new" });
+      repo.addNode(active.id, "dup", { runtime: "claude-code", cwd: "/work/new" });
+      repo.addNode(active.id, "switched", { runtime: "codex", cwd: "/work/new" });
+      repo.addNode(active.id, "a.b-c", { runtime: "claude-code", cwd: "/work/new" });
+
+      // Active pristine Claude seats win over both archived Claude and archived Codex sessions.
+      expect(lent.seat("lead@alpha")).toEqual({
+        nodeId: activeLead.id, rigId: active.id, rigName: "alpha", logicalId: "lead", running: false, pane: null, pristine: true,
+      });
+      expect(lent.seat("worker@alpha")).toEqual({
+        nodeId: activeWorker.id, rigId: active.id, rigName: "alpha", logicalId: "worker", running: false, pane: null, pristine: true,
+      });
+      // Active pristine Codex seat must not fall through to an archived Claude session of the same name.
+      expect(lent.seat("switched@alpha")).toBeNull();
+      // A seat that exists only on an archived rig still resolves (zero refusal cost).
+      expect(lent.seat("legacy@alpha")).toEqual({
+        nodeId: archivedOnly.id, rigId: archived.id, rigName: "alpha", logicalId: "legacy", running: false, pane: null,
+      });
+      // Historical spelling owned by a different logical seat (`a-b.c`) stays reserved for that archived owner
+      // rather than being stolen by active pristine `a.b-c`.
+      expect(lent.seat("a-b-c@alpha")).toEqual({
+        nodeId: archivedColliding.id, rigId: archived.id, rigName: "alpha", logicalId: "a-b.c", running: false, pane: null,
+      });
+
+      // Active launched session beats an archived session even when the archived session has a lexicographically larger id.
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('sess-a', ?, 'lead@alpha', 'running')").run(activeLead.id);
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('sess-z', ?, 'lead@alpha', 'exited')").run(archivedClaude.id);
+      expect(lent.seat("lead@alpha")).toEqual({
+        nodeId: activeLead.id, rigId: active.id, rigName: "alpha", logicalId: "lead", running: true, pane: null,
+      });
+
+      // Ambiguous active pristine seats return null rather than falling back to the archived Claude session (`dup@alpha`).
+      const activeDup = repo.createRig("alpha");
+      repo.addNode(activeDup.id, "dup", { runtime: "claude-code", cwd: "/work/dup" });
+      expect(lent.seat("dup@alpha")).toBeNull();
+    } finally { db.close(); }
+  });
+
   it("a stopped Claude seat's next launch is read from the snapshot `rig launch` selects, and no snapshot is taken", async () => {
     const db = createFullTestDb();
     try {
@@ -406,6 +481,8 @@ describe("provider routes", () => {
         expect(inventory?.lifecycleState).toBe("recoverable");
       } else {
         expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:false,why:expect.stringContaining("stops for a decision")});
+        // The fresh-start step names the seat and the --reason `rig seat launch` requires, so it runs as written.
+        expect((forecast as { why: string }).why).toMatch(/rig seat launch '[^']+@[^']+' --fresh --reason "<why>"/);
         expect(inventory?.lifecycleState).toBe("detached");
       }
       // The same seat with no pod: only --snapshot-id restores it, and this snapshot recorded it absent, so no launch resumes

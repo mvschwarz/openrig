@@ -16,6 +16,8 @@
 // stamp names its own message_ts and the thread's thread_ts; the root queries below never see these.
 
 import type Database from "better-sqlite3";
+import { seatNodeAtAddress } from "../../seat-address-identity.js";
+import { pinSlackMessage, slackMessageReference, slackSeatAddress } from "./seat-identity.js";
 
 // Newest root = Slack's own post time (thread_ts), never opened_at: a rebuild re-stamps
 // opened_at with rebuild time, so an older root re-read later would look newer, and roots
@@ -65,20 +67,40 @@ export function parsePostedStamp(note: string): { threadTs: string; messageTs: s
 }
 
 export class ThreadSeatMap {
+  private readonly hasSeatOwners: boolean;
   constructor(
     private readonly db: Database.Database,
     private readonly now: () => Date = () => new Date(),
-  ) {}
+  ) {
+    this.hasSeatOwners = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='slack_seat_owners'").get();
+  }
+
+  private project(row: Record<string, unknown>): ThreadMapping | null {
+    const seat = slackSeatAddress(this.db, "root", slackMessageReference(String(row.channel), String(row.thread_ts)), String(row.seat));
+    return seat === null ? null : project(row, seat);
+  }
+
+  private seatMatch(): string {
+    return this.hasSeatOwners ? `((seat=? AND NOT EXISTS (SELECT 1 FROM slack_seat_owners o WHERE o.kind='root' AND o.reference=json_array(t.channel,t.thread_ts)
+        AND EXISTS (SELECT 1 FROM seat_address_releases r WHERE r.node_id=o.node_id AND r.address=t.seat)))
+      OR EXISTS (SELECT 1 FROM slack_seat_owners o WHERE o.kind='root' AND o.reference=json_array(t.channel,t.thread_ts) AND o.node_id=?))` : "seat=?";
+  }
+  private seatParameters(seat: string): Array<string | null> {
+    return this.hasSeatOwners ? [seat, seatNodeAtAddress(this.db, seat)] : [seat];
+  }
 
   /** Record a NEW thread root (idempotent on channel and thread_ts — a replayed root keeps one row). */
   open(m: { threadTs: string; channel: string; human: string; seat: string; conversationId: string; origin?: ThreadRootOrigin }): void {
-    this.db
-      .prepare(
-        `INSERT INTO thread_seat_map (thread_ts, channel, human, seat, conversation_id, state, opened_at, origin)
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO thread_seat_map (thread_ts, channel, human, seat, conversation_id, state, opened_at, origin)
          VALUES (?, ?, ?, ?, ?, 'open', ?, ?)
          ON CONFLICT(channel, thread_ts) DO NOTHING`,
-      )
-      .run(m.threadTs, m.channel, m.human, m.seat, m.conversationId, this.now().toISOString(), m.origin ?? "posted");
+        )
+        .run(m.threadTs, m.channel, m.human, m.seat, m.conversationId, this.now().toISOString(), m.origin ?? "posted");
+      pinSlackMessage(this.db, "root", m.channel, m.threadTs, m.conversationId, m.seat, m.origin === "person" ? "destination" : "source");
+    })();
   }
 
   /** Deterministic inbound lookup: the mapping for a thread root in `channel`, open OR closed (a
@@ -90,15 +112,15 @@ export class ThreadSeatMap {
       : this.db.prepare(`SELECT * FROM thread_seat_map WHERE thread_ts = ? AND channel = ?`).get(threadTs, channel)) as
       | Record<string, unknown>
       | undefined;
-    return row ? project(row) : null;
+    return row ? this.project(row) : null;
   }
 
   /** Outbound thread reuse: the OPEN conversation for (human, seat), newest first. */
   resolveOpenForPair(human: string, seat: string): ThreadMapping | null {
     const row = this.db
-      .prepare(`SELECT * FROM thread_seat_map WHERE human = ? AND seat = ? AND state = 'open' ORDER BY ${NEWEST_ROOT_FIRST} LIMIT 1`)
-      .get(human, seat) as Record<string, unknown> | undefined;
-    return row ? project(row) : null;
+      .prepare(`SELECT * FROM thread_seat_map t WHERE human = ? AND ${this.seatMatch()} AND state = 'open' ORDER BY ${NEWEST_ROOT_FIRST} LIMIT 1`)
+      .get(human, ...this.seatParameters(seat)) as Record<string, unknown> | undefined;
+    return row ? this.project(row) : null;
   }
 
   /** Outbound reply correlation is qitem-scoped. Reuse a thread only for another
@@ -107,12 +129,12 @@ export class ThreadSeatMap {
   resolveOpenForConversation(human: string, seat: string, conversationId: string): ThreadMapping | null {
     const row = this.db
       .prepare(
-        `SELECT * FROM thread_seat_map
-          WHERE human = ? AND seat = ? AND conversation_id = ? AND state = 'open'
+        `SELECT * FROM thread_seat_map t
+          WHERE human = ? AND ${this.seatMatch()} AND conversation_id = ? AND state = 'open'
           ORDER BY ${NEWEST_ROOT_FIRST} LIMIT 1`,
       )
-      .get(human, seat, conversationId) as Record<string, unknown> | undefined;
-    return row ? project(row) : null;
+      .get(human, ...this.seatParameters(seat), conversationId) as Record<string, unknown> | undefined;
+    return row ? this.project(row) : null;
   }
 
   /** #96: the root a conversation opened, open OR closed (the caller decides whether a
@@ -121,7 +143,7 @@ export class ThreadSeatMap {
     const row = this.db
       .prepare(`SELECT * FROM thread_seat_map WHERE conversation_id = ? ORDER BY ${NEWEST_ROOT_FIRST} LIMIT 1`)
       .get(conversationId) as Record<string, unknown> | undefined;
-    return row ? project(row) : null;
+    return row ? this.project(row) : null;
   }
 
   /** #96: the channels where this conversation posted into a thread with this ts (its recorded parts),
@@ -135,17 +157,21 @@ export class ThreadSeatMap {
 
   /** #899 — record a message OpenRig posted into a thread for an ask, with that ask and its seat (idempotent). */
   recordPart(m: { messageTs: string; channel: string; threadTs: string; seat: string; conversationId: string }): void {
-    this.db
-      .prepare(`INSERT INTO thread_part_map (message_ts, channel, thread_ts, seat, conversation_id) VALUES (?, ?, ?, ?, ?)
+    this.db.transaction(() => {
+      this.db
+        .prepare(`INSERT INTO thread_part_map (message_ts, channel, thread_ts, seat, conversation_id) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(channel, message_ts) DO NOTHING`)
-      .run(m.messageTs, m.channel, m.threadTs, m.seat, m.conversationId);
+        .run(m.messageTs, m.channel, m.threadTs, m.seat, m.conversationId);
+      pinSlackMessage(this.db, "part", m.channel, m.messageTs, m.conversationId, m.seat);
+    })();
   }
 
   /** #899 — the ask and seat of a message OpenRig posted into a thread in this channel; null for any other message. */
   partOf(messageTs: string, channel: string): { threadTs: string; seat: string; conversationId: string } | null {
     const row = this.db.prepare(`SELECT thread_ts, seat, conversation_id FROM thread_part_map WHERE message_ts = ? AND channel = ?`)
       .get(messageTs, channel) as { thread_ts: string; seat: string; conversation_id: string } | undefined;
-    return row ? { threadTs: row.thread_ts, seat: row.seat, conversationId: row.conversation_id } : null;
+    const seat = row ? slackSeatAddress(this.db, "part", slackMessageReference(channel, messageTs), row.seat) : null;
+    return row && seat !== null ? { threadTs: row.thread_ts, seat, conversationId: row.conversation_id } : null;
   }
 
   /** Missed-reply recovery's threads: roots in these channels posted at or after `since` (ISO), by the root's own Slack
@@ -192,12 +218,12 @@ export class ThreadSeatMap {
   }
 }
 
-function project(row: Record<string, unknown>): ThreadMapping {
+function project(row: Record<string, unknown>, seat: string): ThreadMapping {
   return {
     threadTs: String(row.thread_ts),
     channel: String(row.channel),
     human: String(row.human),
-    seat: String(row.seat),
+    seat,
     conversationId: String(row.conversation_id),
     state: row.state === "closed" ? "closed" : "open",
     openedAt: String(row.opened_at),

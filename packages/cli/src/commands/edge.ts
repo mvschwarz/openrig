@@ -137,11 +137,15 @@ Examples:
   rig edge add my-rig orch.lead review.reviewer --kind delegates_to
   rig edge add my-rig orch.lead review.reviewer --kind delegates_to --plan --json
   rig edge add my-rig work.lead review-advisor@coord --kind escalates_to
+  rig edge add my-rig work.impl desk-lead@plan@host-b --kind escalates_to
 
 Use existing, fully qualified logical IDs in <rig> for both same-pod and
 cross-pod edges. For escalates_to only, the target may instead be a canonical
-same-daemon seat address (pod-member@rig), resolved when used; that rig or seat
-need not exist yet. Cross-host and synthetic destinations are unsupported.
+seat address, resolved when used: a seat on this daemon (pod-member@rig), or a
+seat on another host (pod-member@rig@host); that rig or seat need not exist yet.
+A seat on another host is used only by what can deliver there (an idle notice to
+a lead); other escalations treat it as unavailable. Synthetic destinations are
+unsupported.
 Run it once per edge. A repeat reports the existing edge and its ID, and writes
 nothing. No seats or sessions are changed.`)
     .action(async (rig: string, from: string | undefined, to: string | undefined, opts: { kind?: string; plan?: boolean; json?: boolean }) => {

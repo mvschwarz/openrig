@@ -6,11 +6,15 @@ import os from "node:os";
 import { createHash, randomBytes } from "node:crypto";
 import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "./domain/studio-local-identity.js";
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
-import { environmentFileRefusal, keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioSignInNotIncluded, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
+import { keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioStaysOff, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
+import { readStudioEnvironment } from "./domain/studio-environment.js";
 import { studioFilesRoots, studioOwner, studioOwnerTimeZone, studioUiConfigChange } from "./domain/studio-local-composition.js";
-import { NO_SERVED_ORIGINS, serveWatch, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
+import { NO_SERVED_ORIGINS, serveWatch, previewOriginPorts, tailscaleCli, type ServedOrigins } from "./domain/studio-origins.js";
 import { StudioCleanupPending, type StudioRuntime } from "./domain/studio-runtime.js";
-import { installStudioApp } from "./domain/studio-install-app.js";
+import { installStudioApp, runtimeReport } from "./domain/studio-install-app.js";
+import { appSkillsOf } from "./domain/studio-app-skills.js";
+import { appAgentDepsOf, refreshAppAgentsQuietly } from "./domain/studio-app-agent.js";
+import { announceTurningOn, checkTurnOn, readStudioConfig, reportWhileStudioRuns, shippedStudioApp, shippedStudioApps, turnOnInStudioConfig } from "./domain/studio-enable-app.js";
 import { formatDaemonHostForUrl } from "./domain/daemon-url.js";
 import { getDaemonVersion } from "./domain/daemon-version.js";
 import { launchExecutable } from "./domain/seat-launch-environment.js";
@@ -18,7 +22,7 @@ import path from "node:path";
 import { networkInterfaces } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
-import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, trackHttpServerResponses, startWindowsDaemonControl, DAEMON_LISTEN_FAILED_EXIT_CODE, occupiedPortGuidance } from "./daemon-shutdown.js";
+import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, trackHttpServerResponses, startWindowsDaemonControl, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SUPERVISOR_ENV, occupiedPortGuidance } from "./daemon-shutdown.js";
 import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace, publishDaemonState, removeOwnDaemonState } from "./daemon-state-record.js";
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
@@ -29,6 +33,7 @@ import { createDaemon } from "./startup.js";
 import { startLifecycleHeartbeat, type LifecycleHeartbeat } from "./db/heartbeat-worker.js";
 import { recordLaunchingSessionEnv, removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
+import { watchForTailnet } from "./domain/tailnet-listener-watch.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS, type RetentionSweepSummary } from "./domain/queue-retention.js";
 import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
@@ -197,6 +202,7 @@ export function startQueueRetentionScheduler(deps: {
       eventsRetentionDays: num("retention.events_days", RETENTION_DEFAULTS.eventsRetentionDays),
       closedContentDays: num("retention.closed_content_days", RETENTION_DEFAULTS.closedContentDays),
       closedMetadataDays: num("retention.closed_metadata_days", RETENTION_DEFAULTS.closedMetadataDays),
+      execRunEventsRetentionDays: num("retention.exec_run_events_days", RETENTION_DEFAULTS.execRunEventsRetentionDays),
       sendLogTextDays,
       ...(ledger() ? { erasureLedgerPath: ledger() } : {}),
     }).then((summary) => {
@@ -358,15 +364,24 @@ export function startWakeLadderScheduler(deps: {
   return scheduler;
 }
 
+/** Whether a launchd agent runs this entry (DAEMON_SUPERVISOR_ENV), read once by startServer. */
+let underLaunchd = false;
+
 /** A listener that fails to bind ends the process cleanly: one `OPENRIG_LISTEN_FAILED` line and the distinct exit
  *  code, without the shutdown, so it writes no shutdown receipt and records no stop. In a multi-bind, a listener
  *  that came up first may have started the monitors; the exit ends them, as the unhandled error did before. Once a
- *  listener is up, its later server errors keep their usual path. */
+ *  listener is up, its later server errors keep their usual path. Under launchd the code is 0: its KeepAlive restarts
+ *  every other status, and a failed bind needs a look before another start. */
 function exitListenFailed(code: string, host: string, port: number, guidance: string): never {
   const address = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
   // Synchronous: the process exits next, and a supervisor's stderr can be an asynchronous pipe.
-  try { fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`); } catch { /* the exit code still says it */ }
-  process.exit(DAEMON_LISTEN_FAILED_EXIT_CODE);
+  try {
+    fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`);
+    // launchd names the job in its environment (XPC_SERVICE_NAME), so the line can give the exact command.
+    if (underLaunchd) fs.writeSync(2, `[openrig] Exiting 0, not ${DAEMON_LISTEN_FAILED_EXIT_CODE}: launchd starts this agent again after any other exit status. `
+      + `Once the port is free, start it again with: launchctl kickstart gui/${process.getuid?.() ?? "$(id -u)"}/${process.env.XPC_SERVICE_NAME || "<its label>"}\n`);
+  } catch { /* the exit code still says it */ }
+  process.exit(underLaunchd ? 0 : DAEMON_LISTEN_FAILED_EXIT_CODE);
 }
 
 function exitOnListenFailure(server: ServerType, host: string, port: number, portHint: boolean): void {
@@ -383,8 +398,10 @@ function exitOnListenFailure(server: ServerType, host: string, port: number, por
  *  once every listener is up. A caller that imports startServer keeps its own record. */
 export async function startServer(port?: number, options: { asEntry?: boolean } = {}) {
   const launcherPublishes = process.env[DAEMON_STATE_BY_LAUNCHER_ENV] === "1";
-  // Seats start from this daemon's environment; a daemon one of them runs must not read this launcher's marker.
+  underLaunchd = options.asEntry === true && process.env[DAEMON_SUPERVISOR_ENV] === "launchd";
+  // Seats start from this daemon's environment; a daemon one of them runs must not read this launcher's or supervisor's marker.
   delete process.env[DAEMON_STATE_BY_LAUNCHER_ENV];
+  delete process.env[DAEMON_SUPERVISOR_ENV];
   const p = port ?? parseInt(readOpenRigEnv("OPENRIG_PORT", "RIGGED_PORT") ?? "7433", 10);
   const guestPort = process.env.OPENRIG_GUEST_ACTIVITY_PORT ? Number(process.env.OPENRIG_GUEST_ACTIVITY_PORT) : undefined;
   if (guestPort !== undefined && (!Number.isInteger(guestPort) || guestPort < 1 || guestPort > 65535 || guestPort === p))
@@ -519,7 +536,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   let studioServeTimer: ReturnType<typeof setInterval> | undefined;
   // The owner's serve config, read through their tailscale CLI (looked for again at each read, so one installed later is
   // found), and the Serve addresses the running Studio was composed with, so a change restarts it with the new list.
-  const studioServe = serveWatch({ findTailscale: () => tailscaleCli(() => {
+  const studioServe = serveWatch({ previewPorts: () => previewOriginPorts(path.join(process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio"), "data", "studio-ui", "preview-origins.json")), findTailscale: () => tailscaleCli(() => {
     try { return launchExecutable("tailscale", process.env.PATH ?? "", process.cwd()); } catch { return ""; }
   }) });
   deps.studioServeConfig = () => studioServe.serveConfig();
@@ -536,7 +553,11 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // A rollback stays news until Studio is ready: a retry after it finds nothing to roll back and would drop it.
   const withStudioNotice = keepStudioNotice();
   let studioRepairing = false;
+  /** When the current Studio start began: a turn-on's report on an app counts only if the runtime wrote it since (runtimeReport since). */
+  let studioStartedAt = 0;
   let studioRepair = Promise.resolve();
+  // Set once the app skills refresh is wired (below): a Studio start that linked a new release runs it when it's ready.
+  let refreshAppSkillsAfterStart: () => void = () => {};
   const retryStudio = () => {
     if (studioAbort.signal.aborted || studioRepairing || studioRetry || !studioEndpoint) return;
     if (studioReadyAt && Date.now() - studioReadyAt > 60_000) studioRestartDelay = 1_000;
@@ -547,7 +568,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     }, studioRestartDelay);
     studioRestartDelay = Math.min(30_000, studioRestartDelay * 2);
   };
-  let studioLaunched: { mode: "local"; apps: { version: string | null } } = { mode: "local", apps: { version: null } };
+  let studioLaunched: { mode: "local" | "door"; apps: { version: string | null } } = { mode: "local", apps: { version: null } };
   // The last sign-in refusal logged, so a Studio that stays off for that reason logs it once, not on every retry.
   let studioRefusalLogged: string | undefined;
   let studioPayload: Awaited<ReturnType<typeof packagedStudio>> = null;
@@ -559,6 +580,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   const startStudio = (boundHost: string, daemonPort: number) => {
     const payload = studioPayload;
     if (!payload || studioAbort.signal.aborted || studioStarting) return;
+    studioStartedAt = Date.now();
     studioEndpoint = { host: boundHost, port: daemonPort };
     deps.studioEntry = withStudioNotice({ state: "starting" });
     studioStarting = Promise.resolve().then(async () => {
@@ -590,10 +612,11 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       const mediaRoot = path.join(studioDir, "data", "media");
       await fs.promises.mkdir(mediaRoot, { recursive: true });
       const signInBox = `core-${createHash("sha256").update(OPENRIG_HOME).digest("hex").slice(0, 20)}`;
-      // This release has no sign-in door. A configured studio.environment_file (read at every Studio start) asks for one in front of
-      // this Studio, so Studio stays off rather than run without it; unsetting it starts the local owner's Studio on the next retry.
-      const doorRefusal = environmentFileRefusal(String(new SettingsStore().resolveOne("studio.environment_file").value ?? ""));
-      if (doorRefusal) throw doorRefusal;
+      // A configured studio.environment_file (read and checked at every Studio start) puts its door in front of this Studio. One that
+      // can't be read or fails a check keeps Studio off with the reason (StudioStaysOff); fixing or unsetting it starts Studio on the
+      // next retry. Unset: the local owner's Studio, exactly as before.
+      const environmentPath = String(new SettingsStore().resolveOne("studio.environment_file").value ?? "").trim();
+      const environmentFile = environmentPath ? await readStudioEnvironment(environmentPath) : undefined;
       const connectHost = boundHost === "0.0.0.0" ? "127.0.0.1" : boundHost === "::" ? "::1" : boundHost;
       return startManagedStudio({
         // A serve config that can't be read starts Studio on loopback and is reported; the check below adds Serve once it reads.
@@ -601,10 +624,13 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         payload, studioDir, daemonUrl: `http://${formatDaemonHostForUrl(connectHost)}:${daemonPort}`,
         // A NEW Studio's writing folder, beside media (Writing in 0.8.0); an existing Studio keeps its roots.
         writingRoot: path.join(studioDir, "data", "writing"),
-        coreVersion: getDaemonVersion(), environment: { ...process.env },
+        // Studio uses this daemon's home, never one it works out again from HOME: a second daemon can't steer it at another home.
+        coreVersion: getDaemonVersion(), environment: { ...process.env, OPENRIG_HOME },
         // Vendored at startup, before this; Studio's host registers the Press duties with this copy's digests skill.
         corePluginDir: vendoredCorePluginDir(),
         // Studio's header names the machine: the configured host.name, else the host's short name.
+        // Read at every Studio start; studio-ui.json is generated, so this is where the Press is turned off for good.
+        pressEnabled: new SettingsStore().resolveOne("press.enabled").value !== false,
         workspaceName: (getSelfHostIdSource() === "named" && getSelfHostId()) || os.hostname().split(".")[0] || os.hostname(),
         ownerName: os.userInfo().username, ...identity,
         // The person's day for Studio and the Press: a configured ui.timezone, as owner.timeZone (the identity refresh keeps it current).
@@ -634,6 +660,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
           tmuxSocket: `openrig-signin-${signInBox}`,
           ...(process.env.TMUX_TMPDIR ? { tmuxTmpDir: process.env.TMUX_TMPDIR } : {}),
         },
+        ...(environmentFile ? { environmentFile } : {}),
         signal: studioAbort.signal,
         onError: error => {
           deps.studioEntry = withStudioNotice({ state: "failed" });
@@ -646,10 +673,12 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       studioServed = runtime.served ?? NO_SERVED_ORIGINS;
       studioReadyAt = Date.now();
       // The mode and the Apps version this start launched.
-      studioLaunched = { mode: "local", apps: { version: runtime.apps?.version ?? null } };
+      studioLaunched = { mode: runtime.door ? "door" : "local", apps: { version: runtime.apps?.version ?? null } };
       studioRefusalLogged = undefined;
       const entry = withStudioNotice(studioReadyEntry(runtime.uiUrl, studioLaunched), runtime);
       if (!studioAbort.signal.aborted) deps.studioEntry = entry;
+      // A start can link a new release, which moves a shipped app's skill: its agent gets that one now, not at its next launch.
+      refreshAppSkillsAfterStart();
       // Its saved address was taken, so Studio came up on another: the kernel's operator tells the person once.
       if (runtime.movedFrom !== undefined && deps.queueRepo) {
         const queue = deps.queueRepo;
@@ -665,12 +694,13 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       // The person sees what Core already changed, the workspace's real reason and its fix, not only "see the daemon log".
       deps.studioEntry = withStudioNotice(error instanceof StudioWorkspaceNotReady
         ? { state: "failed", reason: error.reason, ...(error.command ? { command: error.command } : {}) }
-        // Sign-in the person set up and this release lacks: Studio stays off, with what to change.
-        : error instanceof StudioSignInNotIncluded ? { state: "failed", reason: error.message, ...(error.command ? { command: error.command } : {}) }
+        // Admission the person set up that can't be honoured (a bad environment file, its port taken, SDK server hooks): Studio stays
+        // off, with what to change.
+        : error instanceof StudioStaysOff ? { state: "failed", reason: error.message, ...(error.command ? { command: error.command } : {}) }
         : { state: "failed" }, error);
       if (!studioAbort.signal.aborted) {
         // A sign-in refusal is retried (so fixing the setting starts Studio) but logged once until its reason changes.
-        const refusal = error instanceof StudioSignInNotIncluded ? error.message : undefined;
+        const refusal = error instanceof StudioStaysOff ? error.message : undefined;
         if (!refusal || refusal !== studioRefusalLogged) console.error("[studio]", refusal ?? error);
         studioRefusalLogged = refusal;
         retryStudio();
@@ -770,7 +800,75 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         return installStudioApp({ workspace, source, ...(opts?.provider ? { provider: opts.provider } : {}), ...(opts?.replace ? { replace: true } : {}) });
       });
       studioRepair = operation.then(() => {}, () => {});
+      void operation.then(() => refreshAppSkills(), () => {});   // a replaced app's skill is the new one on its agent
       return operation;
+    };
+    // Turn on an app the Studio ships (studio-enable-app.ts): checked at once (a refusal changes nothing), then, behind any repair as a
+    // disable is, the Studio is stopped, studio.json gets it in apps and profileKeep, and the Studio starts again, as disableStudioExtension
+    // above restarts it. An app that brings a provider can only be activated by a Studio start. The answer is the runtime's report on it.
+    const studioWorkspace = () => process.env.OPENRIG_STUDIO_DIR || path.join(OPENRIG_HOME, "studio");
+    deps.shippedStudioApps = () => shippedStudioApps(studioWorkspace());
+    // An installed app's own skills (the app skills contract), read from the workspace as it is now: an update or a new release reads anew.
+    deps.appSkills = (appId) => appSkillsOf(studioWorkspace(), appId);
+    // Each app's agent gets the app's skills as they are now: at the daemon's start, and after an app is added or turned on (an update
+    // replaces the app's folder, a new release moves a shipped one). Never in the way of the answer; a failure is logged.
+    const refreshAppSkills = () => refreshAppAgentsQuietly(() => appAgentDepsOf({ db: deps.rigRepo.db, appSkills: deps.appSkills!, sessionRegistry: deps.sessionRegistry,
+      ...(deps.settingsStore ? { settingsStore: deps.settingsStore } : {}), ...(deps.sessionTransport ? { sessionTransport: deps.sessionTransport as never } : {}) }),
+      (message) => console.warn(message));
+    refreshAppSkillsAfterStart = () => { void refreshAppSkills(); };
+    setTimeout(() => { void refreshAppSkills(); }, 0);
+    deps.enableStudioApp = async (id) => {
+      const workspace = studioWorkspace(), app = shippedStudioApp(workspace, id);
+      // Only a report the current Studio wrote counts (since its start began, by default): a repeat ask never takes a previous
+      // runtime's "active". A failed Studio can't write one: Core's known failure wins, before the runtime is asked and after (a helper
+      // that exits while it's polled), in curated words (the raw error is in the log).
+      const report = (waitMs: number, since = studioStartedAt) => reportWhileStudioRuns(() => deps.studioEntry,
+        () => runtimeReport({ workspace, id, waitMs, pollMs: 250, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), since }));
+      // Studio's address with every answer, so `rig ui enable-app` can give the app's own link.
+      const at = () => typeof deps.studioEntry?.url === "string" ? { url: deps.studioEntry.url } : {};
+      if (app.on) return { app, done: report(0).then((r) => ({ id, name: app.name, ...r, already: true as const, ...at() })) };
+      // Refused before anything is queued or stopped, so a page's ask is never answered "restarting" first: an app whose page isn't in
+      // the release, a studio.json a turn-on can't change, and a restart this platform can't confirm.
+      checkTurnOn(workspace, id, app.name);
+      const done = studioRepair.then(async () => {
+        studioAbort.signal.throwIfAborted();
+        // Checked again in the queue, before the Studio is stopped: an ask that came twice (the CLI and a page) finds it on and restarts
+        // nothing, and a studio.json that can't be changed is refused in plain words with no restart.
+        if (shippedStudioApp(workspace, id).on) return { id, name: app.name, ...(await report(0)), already: true as const, ...at() };
+        readStudioConfig(workspace);
+        if (!studioEndpoint) throw new Error("Studio has no bound Core endpoint yet.");
+        // Every open Studio page hears that it's restarting, and why, before it stops (this wait also lets the host's own 202 reach the
+        // page that asked).
+        await announceTurningOn(app, (event) => deps.eventBus.emit(event), (ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+        studioAbort.signal.throwIfAborted();
+        studioRepairing = true;
+        if (studioRetry) { clearTimeout(studioRetry); studioRetry = undefined; }
+        try {
+          await studioStarting;
+          await studioRefresh;
+          studioAbort.signal.throwIfAborted();
+          await studioPendingCleanup?.();
+          studioPendingCleanup = undefined;
+          deps.studioEntry = withStudioNotice({ state: "starting" });
+          await studioRuntime?.close();
+          studioRuntime = undefined;
+          turnOnInStudioConfig(workspace, id);
+          const restartedAt = Date.now();   // only the restarted runtime's own report counts (runtimeReport since)
+          startStudio(studioEndpoint.host, studioEndpoint.port);
+          await studioStarting;
+          const url = deps.studioEntry?.url;
+          return { id, name: app.name, ...(await report(8_000, restartedAt)), ...(typeof url === "string" ? { url } : {}) };
+        } catch (error) {
+          deps.studioEntry = withStudioNotice({ state: "failed" });
+          throw error;
+        } finally {
+          studioRepairing = false;
+          if (!deps.studioEntry?.url) retryStudio();
+        }
+      });
+      studioRepair = done.then(() => {}, () => {});
+      void done.then(() => refreshAppSkills(), () => {});   // a turned-on app's skill reaches its agent, if it has one
+      return { app, done };
     };
     studioUnsubscribe = deps.eventBus.subscribe(event => {
       if (/^(rig\.|node\.|binding\.)/.test(event.type)) refreshStudioIdentity();
@@ -909,6 +1007,31 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     trackHttpServerResponses(srv, deps.requestPhaseObserver?.observeRequest);
     servers.push(srv);
   }
+  // A default bind that found no Tailscale address at start (a daemon an OS manager started at boot, before Tailscale) adds
+  // the tailnet listener once one appears, through the same serve() as above, and /healthz's bind then names it. A failure
+  // to bind it is logged and tried again; it never ends a daemon that already serves on loopback.
+  const tailnetWatch = bindPlan.mode === "default" && !bindPlan.tailscaleDetected ? watchForTailnet({
+    detect: detectTailscaleInterface,
+    log: (line) => console.warn(line),
+    listen: (host) => new Promise<void>((resolve, reject) => {
+      const port = deps.boundListeners?.()[0]?.port ?? p;
+      const srv = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
+        srv.off("error", failed);
+        console.log(`OpenRig daemon listening on http://${host}:${info.port} (the tailnet address appeared after the daemon started)`);
+        const exposure = exposureLogLine("The daemon", info.address, info.port, networkInterfaces(),
+          "OPENRIG_BIND_HOST where the daemon starts, or daemon.host in OpenRig's config file");
+        if (exposure) console.warn(exposure);
+        bindPlan.hosts.push(host);
+        bindPlan.tailscaleDetected = true;
+        servers.push(srv);
+        resolve();
+      });
+      const failed = (error: Error) => { srv.close(); reject(error); };
+      srv.once("error", failed);
+      injectWebSocket(srv);
+      trackHttpServerResponses(srv, deps.requestPhaseObserver?.observeRequest);
+    }),
+  }) : undefined;
 
   // PL-004 Phase C: graceful shutdown — stop scheduler before process
   // exit so any in-flight policy evaluation completes (or is awaited).
@@ -945,6 +1068,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["rex-status", () => deps.rexStatusRelay?.stop()],
       ["windows-control", () => closeWindowsControl?.()],
       ["timers", async () => {
+        tailnetWatch?.stop();
         deps.resumeMetadataRefresher?.stop();
         if (retentionTimer) clearInterval(retentionTimer);
         if (stuckSweepTimer) stuckSweepTimer.stop();
@@ -958,7 +1082,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
-      ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
+      // The connector's lists already with the account get a short grace, bounded by what's left of this budget.
+      ["network-connector", (phase) => Promise.all([deps.networkConnector?.stop({ budgetMs: phase.remainingMs() }), deps.fleetInventory?.stop()])],
       // The machine side of a link to its home (rig host dial-home): its dial loop and live channel end with the daemon.
       ["home-dialer", () => deps.homeDialer?.stop()],
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],
@@ -980,6 +1105,9 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["terminal-sessions", () => closeTerminalSessions()],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
+      // Then the server OpenRig started, which `tmux -D` keeps up while the daemon runs: it ends if no session is left.
+      // Its request is bounded by what's left of this budget, so a server that doesn't answer can't hold the steps after.
+      ["tmux-server", (phase) => deps.tmuxAdapter.endEmptyStartedServer({ budgetMs: phase.remainingMs() })],
       ["recorder", async () => {
         deps.requestPhaseObserver?.close();
         if (await drainSlowOpRecorderOnShutdown(deps.slowOpRecorder) !== 0) {

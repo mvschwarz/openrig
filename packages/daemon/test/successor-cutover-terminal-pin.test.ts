@@ -20,6 +20,7 @@ import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 describe.skipIf(process.platform === "win32")("a handover's cutover and its retiree's terminal, on a real tmux server (#3901)", () => {
   const NAME = "dev-impl@pinned";
   const exec = promisify(execFile);
+  type StartAgent = (launch: (command: string) => Promise<string>, ms: number, setup?: string) => Promise<void>;
   /** The adapter's terminal identity read (killSession's, and the pin's). */
   const isTerminalRead = (argv: string[]) => argv.includes("display-message") && argv.some((arg) => arg.startsWith("#{session_id}|"));
 
@@ -67,8 +68,21 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
     const agent = path.join(home, "claude");
     fs.copyFileSync(fs.realpathSync(process.execPath), agent);
     fs.chmodSync(agent, 0o755);
-    const runAgent = (ms: number, setup = "") => `${shellQuote(agent)} -e ${shellQuote(`${setup}setTimeout(() => {}, ${ms})`)}`;
-    await tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, `${runAgent(300_000)}; :`);
+    const close = async () => { await tmux("kill-server").catch(() => {}); db.close(); fs.rmSync(home, { recursive: true, force: true }); };
+    // Node 24 can name the main thread MainThread on Linux. The session can exist before the child sets its title.
+    let launches = 0;
+    const startAgent: StartAgent = async (launch, ms, setup = "") => {
+      const ready = path.join(home, `ready-${++launches}`);
+      const script = `process.title='claude'; ${setup} require('node:fs').writeFileSync(${JSON.stringify(ready)}, 'ready'); setTimeout(() => {}, ${ms})`;
+      await launch(`${shellQuote(agent)} -e ${shellQuote(script)}`);
+      await expect.poll(() => fs.existsSync(ready), { timeout: 5_000 }).toBe(true);
+    };
+    try {
+      await startAgent(cmd => tmux("new-session", "-d", "-s", NAME, "-e", `OPENRIG_NODE_ID=${node.id}`, `${cmd}; :`), 300_000);
+    } catch (error) {
+      await close();
+      throw error;
+    }
     const pane = (await tmux("list-panes", "-t", `=${NAME}:`, "-F", "#{pane_id}")).split("\n")[0]!;
     const session = sessionRegistry.registerSession(node.id, NAME);
     sessionRegistry.updateStatus(session.id, "running");
@@ -87,8 +101,7 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
     });
     const handover = () => guard.lifecycle([node.id], () =>
       launcher.createSuccessor({ node: { id: node.id, runtime: "claude-code", cwd: home }, departingSessionName: NAME }));
-    const close = async () => { await tmux("kill-server").catch(() => {}); db.close(); fs.rmSync(home, { recursive: true, force: true }); };
-    return { home, tmux, pane, runAgent, signalled, respawned, handover, close };
+    return { tmux, pane, startAgent, signalled, respawned, handover, close };
   }
 
   it("a terminal read that is unreadable after a good one isn't a change: the pane-level stop goes on, reported forced, and the handover continues", async () => {
@@ -112,7 +125,7 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
   it("a server replaced after the pane is resolved still stops the cutover: nothing is signalled and the new terminal's agent runs on", async () => {
     let replaced = false;
     const hookErrors: unknown[] = [];
-    let runAgent: (ms: number) => string = () => "";
+    let startAgent: StartAgent;
     const h = await harness({ after: async (argv, tmux) => {
       // Just after the first terminal read (as the pane is resolved), the server is replaced; another terminal takes the
       // name and the old ids, and runs an agent the exit would recognise.
@@ -121,14 +134,14 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
       try {
         await tmux("kill-server");
         await serverExited(tmux);
-        await tmux("new-session", "-d", "-s", NAME, `exec ${runAgent(301_000)}`);
+        await startAgent(cmd => tmux("new-session", "-d", "-s", NAME, `exec ${cmd}`), 301_000);
         await tmux("has-session", "-t", `=${NAME}`);
       } catch (error) {
         hookErrors.push(error);
         throw error;
       }
     } });
-    runAgent = h.runAgent;
+    startAgent = h.startAgent;
     try {
       const result = await h.handover();
       expect(replaced).toBe(true);
@@ -146,12 +159,8 @@ describe.skipIf(process.platform === "win32")("a handover's cutover and its reti
     let reads = 0;
     const h = await harness({ before: (argv) => { if (isTerminalRead(argv) && ++reads > 1) throw new Error("tmux: lost server connection"); } });
     try {
-      const ready = path.join(h.home, "term-handler-ready");
-      const setup = `process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(ready)}, 'ready');`;
-      await h.tmux("respawn-pane", "-k", "-t", h.pane, `exec ${h.runAgent(300_000, setup)}`);
-      const deadline = Date.now() + 5_000;
-      while (!fs.existsSync(ready) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-      expect(fs.existsSync(ready)).toBe(true);
+      await h.startAgent(cmd => h.tmux("respawn-pane", "-k", "-t", h.pane, `exec ${cmd}`), 300_000,
+        "process.on('SIGTERM', () => {});");
       const panePid = await h.tmux("display-message", "-p", "-t", h.pane, "#{pane_pid}");
       const result = await h.handover();
       expect(reads).toBeGreaterThan(1);

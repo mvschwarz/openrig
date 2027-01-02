@@ -136,7 +136,8 @@ export function parseAgentImageManifest(rawYaml: string, sourcePath: string): Ag
           { sourcePath, index: i, path },
         );
       }
-      if (!ALLOWED_FILE_SUFFIXES.some((s) => path.endsWith(s))) {
+      const lowerPath = path.toLowerCase();
+      if (!ALLOWED_FILE_SUFFIXES.some((s) => lowerPath.endsWith(s))) {
         throw new AgentImageError(
           "manifest_invalid",
           `manifest at ${sourcePath} files[${i}].path '${path}' has unsupported suffix; allowed: ${ALLOWED_FILE_SUFFIXES.join(", ")}`,

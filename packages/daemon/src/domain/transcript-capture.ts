@@ -62,11 +62,14 @@ interface RunningTranscriptSession {
   session_name: string;
 }
 
-/** Restore process-local rotation timers after daemon restart. */
+/** Restore process-local rotation timers after daemon restart. `otherHomes`: the sessions the startup reconcile found were
+ *  another OpenRig home's under a seat's name (every home names its seats' sessions the same way); recording one would put
+ *  that home's lines in this home's transcript, so they're left out. */
 export async function resumeRunningTranscriptCaptures(
   db: Database.Database,
   tmuxAdapter: TmuxAdapter | null | undefined,
   transcriptStore: TranscriptStore | null | undefined,
+  otherHomes: ReadonlySet<string> = new Set(),
 ): Promise<number> {
   if (!tmuxAdapter || !transcriptStore?.enabled) return 0;
   const rows = db.prepare(`
@@ -88,6 +91,7 @@ export async function resumeRunningTranscriptCaptures(
 
   let resumed = 0;
   for (const row of rows) {
+    if (otherHomes.has(row.session_name)) continue;
     const result = await startTmuxTranscriptCapture(
       tmuxAdapter,
       transcriptStore,

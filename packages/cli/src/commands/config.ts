@@ -1,8 +1,13 @@
 import { Command } from "commander";
 import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSetting, type ValidKey } from "../config-store.js";
 import { initWorkspaceCommand } from "./config-init-workspace.js";
-import { readOpenRigUrl } from "../openrig-compat.js";
+import { readOpenRigEnv, readOpenRigUrl } from "../openrig-compat.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
+import { markNeedsNoDaemon } from "../selected-home.js";
+
+/** The settings `rig daemon startup on` writes into the unit or agent (daemon-startup.ts): a daemon the OS manager starts
+ *  takes them from there, not from config.json. */
+const STARTUP_RECORDED_KEYS = new Set(["daemon.port", "daemon.host", "db.path", "transcripts.enabled", "transcripts.path"]);
 
 function formatRow(key: string, value: unknown): string {
   const hint = key === "daemon.host" ? " — daemon.host is a configuration value, not a listener list. See rig daemon status." : "";
@@ -48,10 +53,20 @@ function getContextPressureFallbackInfo(store: ConfigStore, key: string): Contex
 }
 
 // These settings remain boot-only; capture interval/line settings and the two poll intervals reload live.
-const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "db.path", "terminal.tmux_server"];
+const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "db.path", "terminal.tmux_server",
+  "daemon.slow_operations_max_bytes", "daemon.slow_operations_backups"];
 // The running daemon checks config.json about once a second and moves its pollers to a changed value.
 const LIVE_POLL_KEYS = ["daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms"];
 const BOOT_ONLY_PREFIXES = ["transcripts.enabled", "transcripts.path"];
+
+/** The slow-operation log's two settings take their default, not the saved value, while this shell's environment gives
+ *  one that isn't valid (config-store.ts): names that variable and value, or null when it doesn't apply. */
+function rejectedSlowOpEnv(key: string, resolved: ResolvedSetting): string | null {
+  if (resolved.source !== "default") return null;
+  if (key !== "daemon.slow_operations_max_bytes" && key !== "daemon.slow_operations_backups") return null;
+  const raw = readOpenRigEnv(ENV_MAP[key].primary, ENV_MAP[key].legacy);
+  return raw !== undefined && raw !== "" ? `${ENV_MAP[key].primary}=${raw}` : null;
+}
 
 function isBootOnlyKey(key: string): boolean {
   return BOOT_ONLY_KEYS.includes(key) || BOOT_ONLY_PREFIXES.some((p) => key.startsWith(p));
@@ -100,6 +115,10 @@ Keys:
                          queue_wait_max_seconds (ceiling for queue reads, in seconds; default 50)
                          allowed_hosts, allowed_origins (comma lists: extra names and browser origins the daemon accepts,
                          read at startup; OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set)
+                         slow_operations_max_bytes, slow_operations_backups (logs/slow-operations.jsonl rotates past
+                         max_bytes and keeps that many rotated files; defaults 1048576 and 3, whole numbers from 1
+                         (backups at most 1000);
+                         read at daemon start, so restart the daemon to apply; disk use is about (backups + 1) x max_bytes)
                          daemon.host is configuration, not a listener list. See rig daemon status.
   db.path
   transcripts.*          enabled, path, lines, poll_interval_seconds
@@ -128,13 +147,15 @@ Keys:
   progress.scan_roots    name:/abs/path,name:/abs/path
   ui.timezone            IANA timezone for the TUI's times, the Feed's included (default America/Los_Angeles; reopen TUI after changing)
   ui.enabled             serve the web UI: the Studio when this install ships it (default on; restart the daemon)
+  press.enabled          Studio's daily Press reminders (default on; restart the daemon). Off stops the ones Studio
+                         registered and keeps their history; anyone else's are left alone
   ui.topology_remote_seats  TUI topology: read a remote rig's seats through this daemon inside a reachable
                          http-transport host, instead of the rig ps pointer (default off; reopen the TUI after changing)
   ui.preview.*           refresh_interval_seconds, max_pins, default_lines
   ui.terminal.max_live_terminals
                          cap on simultaneously-live web-client terminals (effective default 2)
-  studio.environment_file  a sign-in door's settings file for Studio; this release has no sign-in door, so a set value
-                         keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
+  studio.environment_file  a JSON file that puts a door (a server hooks module) in front of Studio; a file that fails
+                         its checks keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
   recovery.*             auto_drive_provider_prompts, provider_auth_env_allowlist
   agents.*               advisor_session, operator_session
   feed.subscriptions.*   action_required, approvals, shipped, progress, audit_log
@@ -148,7 +169,9 @@ Keys:
   policies.idle_gate_qitem.scan_interval_seconds
   policies.idle_gate_qitem.active_wake_interval_seconds
   policies.seat_scale.*  enabled, observe, idle_threshold_minutes (60–525600, default 240),
-                         max_reaps_per_24h (1–10000, default 12), protected_rigs, opt_in_rigs
+                         max_reaps_per_24h (1–10000, default 12), protected_rigs, opt_in_rigs,
+                         on_demand_quiet_seconds (30–86400, default 120: how long an on_demand seat
+                         waits after its work before it sleeps)
                          (the idle-seat reaper's opt-in policy; off by default)
   snapshots.periodic.*   enabled, interval_seconds, retention_keep
   queue.*                pickup_stall_threshold_minutes (S04 pickup-receipt stall threshold),
@@ -194,13 +217,18 @@ Keys:
                          functions or aliases may be absent. On omits that override; it doesn't force login shells,
                          and a login file that sets PATH outright can then hide rig. Applies at each seat's next
                          launch; a restart in place keeps the running choice.
+  launch.claude_sideload  Claude seats load OpenRig's plugin folders through CLAUDE_CODE_PLUGIN_DIRS (default on).
+                         Turn it off for a Claude login whose managed settings set disableSideloadFlags: seats then
+                         start without those folders, get their skills as a list of files to read, sent at startup,
+                         and each launch names what it couldn't deliver. Applies at each seat's next launch.
   terminal.inherit_tmux_environment  inherit stored tmux global values for new agents and successors (default off)
                          POSIX launches otherwise start from daemon + seat environment, preserving shell startup.
                          Turn on for custom setups that intentionally rely on tmux globals. Running agents are unchanged.
                          If the scoped boundary is unavailable, launch continues with its previous environment and a diagnostic.
   terminal.fixed_geometry  use 90x27 web geometry while subscribed (default off; other viewers share the pinned size)
   terminal.status_bar    show the inner tmux status bar on launch (default off)
-  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required)
+  terminal.tmux_server   inherit the launching server, or isolated per OpenRig home (restart required). Unset, a new home
+                         whose first kernel boot finds another home's seats on that server isolates itself
   terminal.history_limit rows of tmux scrollback per pane in the ~/.tmux.conf block rig setup writes (2000-1000000; default 10000).
                          To keep more: rig config set terminal.history_limit 50000, then rig setup. A running tmux server keeps
                          its old limit until it restarts or you run tmux source-file ~/.tmux.conf; before tmux 3.7 that changes new panes only
@@ -294,8 +322,11 @@ Precedence: CLI flag > environment variable > config file > default`)
         store.set(key, value);
         const resolved = store.resolveWithSource(key);
         const fallbackInfo = getContextPressureFallbackInfo(store, key);
+        const rejectedEnv = rejectedSlowOpEnv(key, resolved);
         if (fallbackInfo) {
           console.log(`${key} file override saved; effective value ${fallbackInfo.effectiveValue} (source: default${fallbackInfo.explanation})`);
+        } else if (rejectedEnv) {
+          console.log(`${key} file override saved; effective value ${resolved.value} (source: default; ${rejectedEnv} isn't a valid value, and while it is set the default is used, not the saved value)`);
         } else {
           console.log(resolved.source === "env"
             ? `${key} = ${resolved.value} (source: env; file override saved but masked)`
@@ -313,7 +344,10 @@ Precedence: CLI flag > environment variable > config file > default`)
             ? `note: this saved '${key}' in ${store.configPath}; '${key}' is read at daemon boot, so the daemon at ${target} (OPENRIG_URL) uses it after its next restart only if that is the config.json it reads and its own environment doesn't set it; for a daemon on another machine, set it there and restart it there.`
             : resolved.source === "env"
               ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
-              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`);
+              : rejectedEnv
+              ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; while ${rejectedEnv} is set, a restarted daemon uses the default ${resolved.value}, not the saved value, so unset ${ENV_MAP[key as ValidKey].primary} or give it a valid value before restarting (${DAEMON_RESTART_HINT}).`
+              : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`
+                + (STARTUP_RECORDED_KEYS.has(key) ? ` If OpenRig starts at login (rig daemon startup on), run rig daemon startup on instead: its unit or agent records '${key}', and a restart through it keeps the recorded value.` : ""));
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");
         }
         if (LIVE_POLL_KEYS.includes(key) && (await probeDaemonRunning())) {
@@ -364,7 +398,8 @@ Precedence: CLI flag > environment variable > config file > default`)
       }
     });
 
-  cmd.addCommand(getCmd);
+  // `config get` only reads the store, so it runs for a selected home that names no daemon; `config set` probes one.
+  cmd.addCommand(markNeedsNoDaemon(getCmd));
   cmd.addCommand(setCmd);
   cmd.addCommand(resetCmd);
   cmd.addCommand(initWorkspaceCommand(configPath));

@@ -28,6 +28,13 @@ Start from live identity rather than startup prose: run `rig whoami --json`. Ask
 surface for current state and syntax. Files and memories describe earlier moments; derive volatile
 facts again before using them.
 
+When a command is refused, record the exact command, context and failure on its owning work, stop it, and continue
+unaffected work. For a factory team, if `rig whoami --json` shows your outgoing `escalates_to` edge, tell your lead first:
+the single incoming `delegates_to` parent, otherwise the shown target. Without that edge or a resolved lead, tell the
+person as below; keep the work's owner and return route.
+See `docs/reference/edge-types.md#ordinary-blocker-reports`
+(installed: `$OPENRIG_HOME/reference/edge-types.md#ordinary-blocker-reports`).
+
 Contact with the human operator is open by default. Any agent may contact them directly for
 escalations; orchestrators and PMs may also send updates or informational items they judge the
 operator would want. The operator is not watching your terminal, so use a durable surface for

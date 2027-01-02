@@ -58,7 +58,7 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
   const result: OpenViewResult = { provider: "orca", ok: false, opened: [], remote: [], absent: [], degraded: [], pages: 0,
     ...(reveal ? { orcaFocus: { state: "skipped" } } : {}) };
   const fail = (code: string, error: string) => ({ ...result, code, error });
-  if (deps.platform !== "darwin") return fail("orca_unsupported_platform", "The experimental Orca provider supports macOS only.");
+  if (deps.platform !== "darwin" && deps.platform !== "linux") return fail("orca_unsupported_platform", "The experimental Orca provider supports macOS and Linux only.");
   const env = deps.env;
   const caller = env.ORCA_WORKSPACE_ID?.trim() || env.ORCA_WORKTREE_ID?.trim();
   const callerHandle = env.ORCA_TERMINAL_HANDLE;
@@ -232,7 +232,7 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
         if (index === 0) {
           const { terminal } = await call<{ terminal: Terminal }>(["terminal", "create", "--worktree", exact, "--title", title, "--command", command], OPEN_TIMEOUT_MS);
           if (terminal.worktreeId !== workspaceId || !terminal.tabId || (terminal.executionHostId !== undefined && terminal.executionHostId !== "local")
-            || (terminal.hostPlatform !== undefined && terminal.hostPlatform !== "darwin")
+            || (terminal.hostPlatform !== undefined && terminal.hostPlatform !== deps.platform)
             || (reveal && (terminal.tabId === origin?.tabId || createdTabs.has(terminal.tabId)))) throw new Error("Orca tab unconfirmed");
           ({ tabId, handle } = terminal);
           if (reveal) createdTabs.add(tabId);

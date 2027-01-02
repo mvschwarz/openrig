@@ -556,3 +556,26 @@ it.each(["child-replaced", "child-moved", "pane-replaced", "binding-changed", "o
     expect((await f.reader.readEffectiveModel(f.seat)).ok).toBe(false);
   },
 );
+
+it("a Codex observation's recheck after its thread read still asks the lister for a fresh census, with the slow-observation timing in place", async () => {
+  const f = fixture("codex");
+  const calls: Array<{ fresh?: boolean } | undefined> = [];
+  const lister = vi.fn(async (opts?: { fresh?: boolean }) => { calls.push(opts); return f.processRows; });
+  await f.reader.observeInventory([f.input], lister);
+  expect(f.thread).toHaveBeenCalled();
+  expect(calls).toContainEqual({ fresh: true });
+});
+
+it("carries the Claude Code version that wrote the record to both readers, and only a plain release version (#5274)", async () => {
+  const f = fixture();
+  const seat = { ...f.input, sessionName: "editor@studio", generation: f.tenure.generationUuid, rigId: f.rig.id, rigName: "studio", pinnedModel: "opus" };
+  const write = (version: unknown) => writeFileSync(f.path, JSON.stringify({ ...JSON.parse(f.claudeRecord(f.stamp, "claude-opus-5-5")), version }) + "\n");
+  write("2.1.354");
+  expect(await f.reader.readEffectiveModel(seat)).toEqual({ ok: true, model: "claude-opus-5-5", clientVersion: "2.1.354" });
+  expect(await f.reader.observe(f.input)).toMatchObject({ status: "observed", model: "claude-opus-5-5", clientVersion: "2.1.354" });
+  for (const version of ["PRIVATE text", 21, undefined]) {
+    write(version);
+    expect(await f.reader.readEffectiveModel(seat)).toEqual({ ok: true, model: "claude-opus-5-5" });
+    expect(await f.reader.observe(f.input)).not.toHaveProperty("clientVersion");
+  }
+});

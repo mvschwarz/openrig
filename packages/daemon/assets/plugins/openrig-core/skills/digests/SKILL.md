@@ -28,7 +28,8 @@ node <this skill's folder>/scripts/digests.mjs draft post --out <absolute path>/
 
 Its reminder comes at 05:00 in the owner's time zone, so your post tells the night and that morning's front page reads it. The draft covers the work
 since your team's previous daily post (`since`), so nothing falls between two posts; another post written in the day doesn't cut it
-short. Keep the draft's `daily` as it is: `write post` records it, so the next window starts where this one ends. It has one line per
+short. Keep the draft's `daily` as it is: `write post` records it, so the next window starts where this one ends (if a rewritten
+draft lost it, `write post` uses the window `draft post` kept and says so). Keep its `id` too: it names your rig and pod, so a pod of the same name in another rig on this machine keeps its own posts, window and reminder. It has one line per
 piece of work your team's seats finished or moved in that time:
 - who and when;
 - the links the records hold: the change a delivery shipped, a pull request, a preview, a test run, a decision, a file the work made in Studio's Files.
@@ -44,6 +45,9 @@ piece of work your team's seats finished or moved in that time:
 line, "A quiet day: nothing new since yesterday.", titled the same. Then, only if any decisions wait on the person, "2 decisions are
 waiting on you:", linking each one's Needs you card. Then, only when you know it, when work picks up ("Work picks up again when you answer
 the beta question."). Never a new question or reminder: the questions stay in Needs you. A missing post reads as broken.
+
+**Two rigs with a team of the same name** on this machine each file under their rig and pod (`<rig>--<pod>`), so neither post hides the
+other and each window starts at that team's own last post. The draft's `id` is that name: keep it.
 
 `otherPosts` lists what other agents posted in that time: link each one that matters in a line, by its `link`.
 
@@ -116,6 +120,10 @@ as you would a post's, each line linked down to the work. A team marked `noPost`
 are its work in the whole band. Tell it the same way, so work nobody posted about still reaches the page.
 
 Read the draft's first answer before you write:
+- **`standDown`:** this machine's Advisor is its network's default Advisor, so it writes no front page of its own. The network's one Press has it,
+  written from the network's daily check: when that check comes to you, close it with the page. The check itself carries the network's
+  changed work, notes and answers, not this machine's band, so the draft still carries this machine's `page`, `figures`, `needs` and
+  `sinceLastPost`, its journals and posts: draw on them. Write nothing here.
 - **`already`:** today's front page is already written. Write a correction only if something in it is wrong; it keeps the earlier version.
   Before this morning's 07:00 it means the page before is written, and there's nothing to write now.
 - **`earlier`:** a page for this day was written before its 24 hours ended. Write the whole page now from the draft: it's filed as the
@@ -261,8 +269,8 @@ node <this skill's folder>/scripts/digests.mjs setup --front-page [--lead <seat>
   registers one for that lead and says so in one line ("Your team's daily front page is now set up…"). Nobody needs to run setup for
   it. `setup --front-page --register` does the same and is safe to rerun: a location keeps one front-page reminder. The
   reminder first comes at the next 07:00 in the owner's time zone, then every day at that time.
-  The time zone is the team's saved one (Studio's `owner.timeZone`). When the owner changes it, the next setup or `draft post` moves
-  that same reminder to 07:00 in the new zone, and says so in one line.
+  The time zone is the team's saved one (Studio's `owner.timeZone`, else the zone a person's browser reported to Studio). When the
+  owner changes it, the next setup or `draft post` moves that same reminder to 07:00 in the new zone, and says so in one line.
 
 ## Where Studio is
 

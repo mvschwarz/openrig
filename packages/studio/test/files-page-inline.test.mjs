@@ -144,3 +144,106 @@ test("a page past INLINE_PAGE_MAX streams as it is, its size said", async (t) =>
   assert.equal(reads.page, 0, "the bridge never read the page whole: its own cap kept it streaming");
   assert.equal(out.length, big.length); assert.ok(out.startsWith('<link rel="stylesheet" href="s.css">'), "not inlined");
 });
+
+// A page's fetch of its own data file (fetch("stops.json")) from its sandbox: answered from the page itself, never by opening the sandbox.
+test("the data files a page's scripts name are answered from the page: inside its folder, of data types, within the bounds", async () => {
+  const { inlinePage, fetchShim, INLINE_FILE_MAX } = await import("../server/places/lib/inline-page.mjs");
+  const files = { "stops.json": '{"stops":["Porto"]}', "data/rows.csv": "a,b\n1,2\n", "big.json": "x".repeat(INLINE_FILE_MAX + 1) };
+  const asked = [];
+  const read = async (p) => { asked.push(p); return files[p] !== undefined ? new TextEncoder().encode(files[p]) : null; };
+  const page = `<!doctype html><html><head><title>t</title></head><body><script>fetch("stops.json");fetch('./data/rows.csv?v=2');fetch("../secret.json");fetch("/etc/x.json");fetch("https://x.example/a.json");fetch("big.json");fetch("gone.json")</script></body></html>`;
+  const r = await inlinePage(page, read);
+  assert.match(r.html, /^<!doctype html><html><head><script>\(\(\)=>\{const F=\{"stops\.json":\["application\/json","/, "at the top of <head>, before the page's own scripts");
+  assert.match(r.html, /"\.\/data\/rows\.csv":\["text\/csv"/, "keyed by the name as the page wrote it");
+  assert.ok(!/secret|etc\/x|x\.example|"big\.json"|"gone\.json"/.test(r.html.slice(0, r.html.indexOf("</script>"))), "never outside its folder, absolute, another site, past a bound, or missing");
+  assert.ok(!asked.some((p) => /secret|etc/.test(p)), "a path out of the folder is never read");
+  assert.equal(r.inlined, 2);
+  assert.equal(await fetchShim("<p>no scripts</p>", read, { left: 1e6, room: 1e6 }), null, "nothing named: the page as it is");
+  const tight = await fetchShim(page, read, { left: 5, room: 1e6 });
+  assert.equal(tight, null, "past what's left to read: nothing");
+});
+
+// Only the page's own script code names what's answered: a link or the page's text names nothing, and names that can't be read don't use up
+// the files it may answer.
+test("a page that only links to a data file embeds nothing; sixteen missing names before its fetch don't crowd it out", async () => {
+  const { inlinePage, fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const read = async (p) => (p === "stops.json" || p === "week-52.md" ? new TextEncoder().encode(p === "stops.json" ? '{"s":1}' : "# Week") : null);
+  const linked = `<html><head></head><body><a href="week-52.md">Week 52</a><p>See "notes.md".</p><!-- "x.json" --></body></html>`;
+  assert.equal((await inlinePage(linked, read)).inlined, 0, "a link, a quote in the text and a comment are never read");
+  const missing = Array.from({ length: 16 }, (_, i) => `fetch("gone-${i}.json");`).join("");
+  const r = await fetchShim(`<html><head></head><body><script>${missing}fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  assert.ok(r && /"stops\.json":\["application\/json"/.test(r.html) && r.n === 1, r?.html.slice(0, 120));
+  const inComment = await fetchShim(`<html><!-- <head> --><head></head><body><script>fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  assert.match(inComment.html, /<!-- <head> --><head><script>\(\(\)=>/, "the real <head>, not one inside a comment");
+});
+
+test("the fetch answer goes after the page's own <meta charset>, so the charset stays near the top", async () => {
+  const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const read = async (p) => (p === "stops.json" ? new TextEncoder().encode("{}") : null);
+  const r = await fetchShim(`<!doctype html><html><head><meta charset="utf-8"><title>t</title></head><body><script>fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  assert.match(r.html, /<head><meta charset="utf-8"><script>\(\(\)=>/);
+});
+
+// The shim itself, run as the page runs it (a window with a fetch, a document with its address).
+const runShim = async (html) => {
+  const vm = await import("node:vm");
+  const src = /<script>(\(\(\)=>\{const F=[\s\S]*?)<\/script>/.exec(html)[1];
+  const passed = [];
+  const win = { fetch: async (i, o) => { passed.push([i, o]); return "network"; } };
+  vm.runInNewContext(src, { window: win, document: { baseURI: "https://page.example/dir/index.html" }, URL, Request, Response, Uint8Array, atob, btoa, Promise, String, JSON, DOMException, TypeError, Math, crypto: globalThis.crypto, Object });
+  return { fetch: win.fetch, passed };
+};
+
+test("the shim: names only from scripts that run; before the first one; a URL key kept apart from its file path", async () => {
+  const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const asked = []; const read = async (p) => { asked.push(p); return new TextEncoder().encode(`{"p":"${p}"}`); };
+  const r = await fetchShim(`<html><head><script type="application/ld+json">{"logo":"brand.json"}</script><script type="text/template">"tpl.json"</script><script src="lib.js"></script><meta charset="utf-8"></head><body><script type="module">fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  assert.deepEqual(asked, ["stops.json"], "a data block or a template names nothing");
+  assert.ok(r.html.indexOf("const F=") < r.html.indexOf('<script type="application/ld+json">'), "the shim comes before the page's first script, even ahead of a later <meta charset>");
+  const named = await fetchShim(`<html><head></head><body><script>fetch("week%2052.json");fetch("a%2525.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  assert.deepEqual(asked.slice(1), ["week 52.json", "a%25.json"], "read by the decoded path");
+  const { fetch } = await runShim(named.html);
+  assert.equal(await (await fetch("week%2052.json")).text(), '{"p":"week 52.json"}', "answered at the address the page wrote");
+  assert.equal(await (await fetch("a%2525.json")).text(), '{"p":"a%25.json"}', "a percent in a name isn't decoded twice");
+});
+
+test("the shim: an unmatched request goes on untouched before its options are read; an aborted one rejects like fetch", async () => {
+  const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const read = async () => new TextEncoder().encode("{}");
+  const r = await fetchShim(`<html><head></head><body><script>fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  const { fetch, passed } = await runShim(r.html);
+  const touchy = { get method() { throw Error("read"); } };
+  assert.equal(await fetch("https://other.example/x", touchy), "network", "another URL: passed on, its options never read");
+  assert.equal(passed.length, 1);
+  const ac = new AbortController(); ac.abort();
+  await assert.rejects(fetch("stops.json", { signal: ac.signal }), (e) => e?.name === "AbortError", "an aborted signal rejects");
+  await assert.rejects(fetch(new Request("https://page.example/dir/stops.json", { signal: ac.signal })), (e) => e?.name === "AbortError", "a Request's own aborted signal too");
+  assert.equal(await (await fetch("stops.json")).text(), "{}");
+});
+
+test("the shim: a data-type attribute isn't the script's type; moved ahead of a late charset declaration, a copy of it goes first", async () => {
+  const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const asked = []; const read = async (p) => { asked.push(p); return new TextEncoder().encode("{}"); };
+  await fetchShim(`<html><head></head><body><script data-type="x">fetch("a.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  assert.deepEqual(asked, ["a.json"], "a script with only data-type runs, so its names count");
+  const late = await fetchShim(`<html><head><script>fetch("a.json")</script><meta charset="utf-8"><title>é</title></head></html>`, read, { left: 1e6, room: 1e6 });
+  assert.match(late.html, /^<html><head><meta charset="utf-8"><script>\(\(\)=>\{const F=/, "the charset first, then the answer, then the page's own script");
+  assert.match(late.html, /<\/script><script>fetch\("a\.json"\)<\/script><meta charset="utf-8">/, "the page's own declaration stays where it was");
+  const equiv = await fetchShim(`<html><head><script>fetch("a.json")</script><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head></html>`, read, { left: 1e6, room: 1e6 });
+  assert.match(equiv.html, /^<html><head><meta http-equiv="Content-Type" content="text\/html; charset=utf-8"><script>\(\(\)=>/, "the http-equiv form too");
+  const early = await fetchShim(`<html><head><meta charset="utf-8"><script>fetch("a.json")</script></head></html>`, read, { left: 1e6, room: 1e6 });
+  assert.equal((early.html.match(/<meta charset/g) ?? []).length, 1, "a charset already first isn't copied");
+});
+
+test("the shim: a GET with a body goes to fetch; the answer carries the request's URL, query kept and fragment dropped; integrity isn't verified", async () => {
+  const { fetchShim } = await import("../server/places/lib/inline-page.mjs");
+  const body = '{"a":1}', read = async () => new TextEncoder().encode(body);
+  const r = await fetchShim(`<html><head></head><body><script>fetch("stops.json")</script></body></html>`, read, { left: 1e6, room: 1e6 });
+  const { fetch, passed } = await runShim(r.html);
+  assert.equal(await fetch("stops.json", { method: "GET", body: "x" }), "network", "a GET given a body: fetch itself decides (it refuses one)");
+  assert.equal(passed.length, 1);
+  const got = await fetch("stops.json?v=2#a");
+  assert.equal(got.url, "https://page.example/dir/stops.json?v=2", "the answer's URL is the request's, its fragment dropped as fetch's is");
+  // An integrity value isn't verified: the page's own file is answered as before, whatever it names.
+  assert.equal(await (await fetch("stops.json", { integrity: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" })).text(), body, "answered as before");
+});

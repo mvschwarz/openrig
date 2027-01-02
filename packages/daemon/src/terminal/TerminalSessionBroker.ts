@@ -56,6 +56,7 @@ export interface TerminalSubscriber {
  * broker is unit-testable with a plain mock; the real TmuxAdapter satisfies it.
  */
 export interface BrokerTmux {
+  readonly isNativeWindows?: boolean;
   humanInput?<T>(name: string, fn: () => Promise<T>): Promise<T>;
   hasSession(name: string): Promise<boolean>;
   /** Whether a pane (`%N`) or window (`@N`) still exists, classified as probeSession classifies a session. With `server`,
@@ -218,6 +219,8 @@ export class TerminalSessionBroker {
   private lastSize = 0;
   private outputDecoder = new StringDecoder("utf8");
   private inputQueue: Promise<void> = Promise.resolve();
+  // Native Windows: counts failed texts. Input that took an earlier count is cancelled (see input).
+  private failedTexts = 0;
   // Singleflight the pipe-open as a shared promise so EVERY concurrent attach
   // awaits the SAME open result before it seeds/adds (a bare boolean would let a
   // later attach add itself before the open result is known, then never be
@@ -355,22 +358,36 @@ export class TerminalSessionBroker {
     }
   }
 
-  /** Forward client input to tmux, serialized so rapid input keeps order (FR-3). */
-  async input(msg: TerminalInputMessage): Promise<void> {
+  /** The count of failed texts now; pass it to `input` for input that was queued before it ran. */
+  get inputGeneration(): number { return this.failedTexts; }
+
+  /** Forward client input to tmux, serialized so rapid input keeps order (FR-3). On native Windows a failed text
+   *  cancels the input queued behind it: `generation`, taken when the input was queued, is older than its failure. */
+  async input(msg: TerminalInputMessage, generation = this.failedTexts): Promise<void> {
     if (this.torndown) return;
     await this.enqueueInput(async () => {
       // A caller may have queued this write while an earlier input was in
       // flight. Drop it if the last subscriber detached before its turn;
       // otherwise stale terminal input would reach the seat after teardown.
       if (this.torndown) return;
+      if (generation !== this.failedTexts) {
+        throw Object.assign(new Error("Earlier terminal text failed."), { code: "terminal_input_cancelled" });
+      }
       const write = async () => {
         const result = msg.type === "keys"
           ? await this.tmux.sendKeys(this.sessionName, msg.keys)
           : await this.tmux.sendText(this.sessionName, msg.text);
-        if (!result.ok) throw Object.assign(new Error(result.message ?? "Terminal input was not sent."), { code: result.code });
+        if (!result.ok) throw Object.assign(new Error(result.message ?? "Terminal input was not sent."), { code: result.code, inputIssued: result.inputIssued });
       };
-      if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
-      else await write();
+      try {
+        if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
+        else await write();
+      } catch (error) {
+        if (!this.tmux.isNativeWindows || msg.type !== "text") throw error;
+        // The text may be partly in the console, where a queued Enter could run it in the pane's shell.
+        this.failedTexts++;
+        throw Object.assign(error instanceof Error ? error : new Error("Terminal text failed."), { cancelQueued: true });
+      }
     });
   }
 

@@ -114,6 +114,48 @@ describe("authSignOut: the selected login's copies in auth.json and auth-profile
     expect(names(paths)).toContain("work.json");
   });
 
+  /** A sign-in's own folder that a rig auth login left behind, with the login it holds. */
+  const staged = (id: string, text: string, pid = 2 ** 22 + 12345) => {
+    const dir = path.join(paths.codexHome, "auth-login", id);
+    write(path.join(dir, "auth.json"), text);
+    write(path.join(dir, "attempt.json"), JSON.stringify({ name: "work", deadline: new Date(Date.now() + 600_000).toISOString(), pid }));
+    return dir;
+  };
+
+  it("removes the same login where a rig auth login left it, by the same rules, and keeps another account's", async () => {
+    const same = staged("1-same", login("acct-A", "r2")), running = staged("2-running", login("acct-A", "r5"), process.pid);
+    const another = staged("3-another", login("acct-B", "r1"));
+    const { out, exitCode } = await run(["--profile", "codex-aaaaaaaaaaaa"]);
+    expect(out).toContain("signed_out: the login saved in codex-aaaaaaaaaaaa");
+    expect(out).toContain("removed_staged_logins: 2");
+    expect(out).toContain("kept_profiles: 2");
+    expect(exitCode).toBeUndefined();
+    expect(out).not.toContain(SENTINEL);
+    expect(fs.existsSync(same)).toBe(false);
+    expect(fs.readdirSync(running)).toEqual(["attempt.json"]); // its run may still be going: only the login goes
+    expect(fs.existsSync(path.join(another, "auth.json"))).toBe(true);
+  });
+
+  it("names a staged login it can't check, and never reads through a linked sign-in folder", () => {
+    staged("1-torn", `{"tokens": {"refresh_token": "${SENTINEL}"`);
+    expect(authSignOut(paths, "codex-aaaaaaaaaaaa")).toMatchObject({ outcome: "incomplete", unchecked: ["auth-login/1-torn/auth.json"] });
+    const loginDir = path.join(paths.codexHome, "auth-login"), outside = path.join(root, "outside");
+    fs.rmSync(loginDir, { recursive: true });
+    write(path.join(outside, "1-a", "auth.json"), login("acct-B", "r3"));
+    fs.symlinkSync(outside, loginDir);
+    expect(authSignOut(paths, "work")).toMatchObject({ outcome: "incomplete", removedProfiles: ["codex-bbbbbbbbbbbb", "work"], unchecked: ["auth-login/"] });
+    expect(fs.existsSync(path.join(outside, "1-a", "auth.json"))).toBe(true);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("names a sign-in folder it can't open, which may hold the login", () => {
+    const closed = staged("1-closed", login("acct-A", "r2"));
+    fs.mkdirSync(path.join(paths.codexHome, "auth-login", "2-waiting")); // no login in it yet: nothing to name
+    fs.chmodSync(closed, 0o000);
+    try {
+      expect(authSignOut(paths, "codex-aaaaaaaaaaaa")).toMatchObject({ outcome: "incomplete", unchecked: ["auth-login/1-closed/auth.json"] });
+    } finally { fs.chmodSync(closed, 0o700); }
+  });
+
   it("refuses a profile name outside the whitelist", () => {
     expect(authSignOut(paths, "../agents/auth")).toEqual({ ok: false, reason: "invalid_profile" });
   });
@@ -242,7 +284,7 @@ describe("sign-out reports files it cannot check without removing them", () => {
   it("the JSON note names the checked locations and does not imply a scan elsewhere",async()=>{
     const r=await run(["--profile","codex-aaaaaaaaaaaa","--json"]);
     const note=JSON.parse(r.out).note;
-    expect(note).toContain("auth.json");expect(note).toContain("auth-profiles/*.json");expect(note).toContain("Other locations are not scanned");
+    expect(note).toContain("auth.json");expect(note).toContain("auth-profiles/*.json");expect(note).toContain("auth-login/*/auth.json");expect(note).toContain("Other locations are not scanned");
   });
   it("never follows a profile link, even one that passes the first look", () => {
     // The no-follow open is the guard behind the first lstat: make that lstat see a plain file where a link is.

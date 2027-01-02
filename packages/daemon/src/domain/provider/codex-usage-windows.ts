@@ -4,6 +4,7 @@
 
 import type { CodexUsageReader } from "./codex-usage-reader.js";
 import type { CodexReportedFacts, UsageAllowanceIdentity } from "./provider-types.js";
+import { resetFromEpochSeconds } from "./usage-reading.js";
 import { UsageWindows, type UsageReadWindow, type UsageReading, type UsageReadingStore } from "./usage-windows.js";
 
 export {
@@ -25,13 +26,10 @@ const stringOrNull = (value: unknown): string | null => (typeof value === "strin
 function readWindow(window: "primary" | "secondary", raw: unknown): ReadWindow | null | "bad" {
   if (raw === null || raw === undefined) return null;
   if (!isRecord(raw) || typeof raw.usedPercent !== "number" || !Number.isFinite(raw.usedPercent)) return "bad";
-  const resetsAt = typeof raw.resetsAt === "number" && Number.isFinite(raw.resetsAt)
-    ? new Date(raw.resetsAt * 1000).toISOString()
-    : null;
   const durationMins = typeof raw.windowDurationMins === "number" && Number.isFinite(raw.windowDurationMins)
     ? raw.windowDurationMins
     : null;
-  return { window, durationMins, usedPercent: raw.usedPercent, resetsAt };
+  return { window, durationMins, usedPercent: raw.usedPercent, ...resetFromEpochSeconds(raw.resetsAt) };
 }
 
 const boolOrNull = (value: unknown): boolean | null => (typeof value === "boolean" ? value : null);

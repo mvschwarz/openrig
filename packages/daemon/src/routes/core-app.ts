@@ -4,9 +4,11 @@ import type { CoreAppJob } from "../domain/core-app-job.js";
 import type { CoreAppCredential } from "../domain/core-app-access.js";
 import { CoreAppAccess, CoreAppError, appObject } from "../domain/core-app-access.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
+import type { ExecRunEvents } from "../domain/exec-run-events.js";
+import { streamRunEvents } from "./exec-runs.js";
 
 /** Local-instance facade. The server's Host/Origin boundary still precedes this group. */
-export function coreAppRoutes(opts: { access?: CoreAppAccess; operatorToken?: string | null; job?: CoreAppJob }): Hono {
+export function coreAppRoutes(opts: { access?: CoreAppAccess; operatorToken?: string | null; job?: CoreAppJob; runEvents?: ExecRunEvents }): Hono {
   const app = new Hono();
   const requireOwner = authBearerTokenMiddleware({ expectedToken: opts.operatorToken ?? null });
   app.onError((error, c) => {
@@ -44,28 +46,59 @@ export function coreAppRoutes(opts: { access?: CoreAppAccess; operatorToken?: st
     return c.json({ revoked: true });
   });
   app.get("/v1/capabilities", c => {
-    if (!opts.job) throw new CoreAppError("app_job_unavailable", 503);
+    const grant = credential(c).grant;
+    const answers = grant.jobs.includes("human-answer");
+    if (answers && !opts.job) throw new CoreAppError("app_job_unavailable", 503);
     opts.access!.assertAvailable();
+    // A credential sees the jobs it was granted; a human-answer credential sees exactly what it did before run-read.
     return c.json({ contract: "openrig.core-app", version: 1,
-      jobs: [{ id: "human-answer", requestKinds: ["structured-human-ask"], answerForms: ["option", "typed-reply"],
-        actorAssurance: ["app-attributed"], independentHumanAuthentication: false, stableSubmissionIds: true, resultRead: true }],
+      jobs: [
+        ...(answers ? [{ id: "human-answer", requestKinds: ["structured-human-ask"], answerForms: ["option", "typed-reply"],
+          actorAssurance: ["app-attributed"], independentHumanAuthentication: false, stableSubmissionIds: true, resultRead: true }] : []),
+        ...(grant.runs ? [{ id: "run-read", runs: grant.runs, events: "sse", replay: ["Last-Event-ID", "replay=all"], gaps: true }] : []),
+      ],
       app: { id: credential(c).appId, actors: credential(c).actors },
-      refresh: { snapshot: true, events: "invalidation-only", pollAfterMs: 5000, reconnect: "reread-capabilities-needs-me-and-tracked-results" },
-      links: { needsMe: "/api/apps/v1/needs-me", events: "/api/apps/v1/events" } });
+      ...(answers ? { refresh: { snapshot: true, events: "invalidation-only", pollAfterMs: 5000, reconnect: "reread-capabilities-needs-me-and-tracked-results" } } : {}),
+      links: { ...(answers ? { needsMe: "/api/apps/v1/needs-me", events: "/api/apps/v1/events" } : {}),
+        ...(grant.runs ? { runEvents: "/api/apps/v1/runs/{runId}/events" } : {}) } });
   });
   const job = () => { if (!opts.job) throw new CoreAppError("app_job_unavailable", 503); return opts.job; };
-  const actor = (c: Context) => job().actor(credential(c), c.req.query("actor"));
-  app.get("/v1/needs-me", c => c.json(job().needsMe(credential(c), actor(c), c.req.query("view"))));
-  app.get("/v1/requests/:requestId", c => c.json(job().snapshot(() => job().request(credential(c), c.req.param("requestId"), actor(c)))));
-  app.get("/v1/requests/:requestId/result", c => c.json(job().result(credential(c), c.req.param("requestId"), actor(c))));
-  app.get("/v1/work/:qitemId", c => c.json(job().work(credential(c), c.req.param("qitemId"), c.req.query("requestId") ?? "", actor(c))));
-  app.get("/v1/answers/:answerId", c => c.json(job().readAnswer(credential(c), c.req.param("answerId"), actor(c))));
+  /** The human-answer routes are for a credential granted that job (#4903: a run-read credential reads no questions). */
+  const answering = (c: Context) => { opts.access!.requireJob(credential(c), "human-answer"); return job(); };
+  const actor = (c: Context) => answering(c).actor(credential(c), c.req.query("actor"));
+  app.get("/v1/needs-me", c => c.json(answering(c).needsMe(credential(c), actor(c), c.req.query("view"))));
+  app.get("/v1/requests/:requestId", c => c.json(answering(c).snapshot(() => job().request(credential(c), c.req.param("requestId"), actor(c)))));
+  app.get("/v1/requests/:requestId/result", c => c.json(answering(c).result(credential(c), c.req.param("requestId"), actor(c))));
+  app.get("/v1/work/:qitemId", c => c.json(answering(c).work(credential(c), c.req.param("qitemId"), c.req.query("requestId") ?? "", actor(c))));
+  app.get("/v1/answers/:answerId", c => c.json(answering(c).readAnswer(credential(c), c.req.param("answerId"), actor(c))));
   app.post("/v1/answers/:answerId", async c => {
+    answering(c);
     let body: unknown; try { body = await c.req.json(); } catch { throw new CoreAppError("invalid_body", 400); }
     return c.json(await job().submit(credential(c), c.req.param("answerId"), body));
   });
+  // #4903: one exec run's events, for a credential granted run-read in the rig of the run's row. Anything else (no grant,
+  // another rig, a run or row erased, a run never seen) is the same 404, so run ids can't be probed. The credential is
+  // checked again as items go out (at most once a second) and every 15 s, as the app's own stream is.
+  app.get("/v1/runs/:runId/events", c => {
+    const runId = c.req.param("runId"), auth = c.req.header("Authorization");
+    const readable = (granted: ReturnType<typeof credential>) => {
+      const run = opts.runEvents?.run(runId);
+      const rig = run && !run.erasedAt ? run.rig : null;
+      return Boolean(rig && granted.grant.jobs.includes("run-read") && granted.grant.runs?.rigs.includes(rig));
+    };
+    // 404 with no content, as for a run that never existed (the issue's own answer), whatever the reason.
+    if (!readable(credential(c))) return c.body(null, 404);
+    // Checked at most once a second while items flow (a full replay is thousands of them), and on the stream's 15 s timer.
+    let checkedAt = Date.now(), still = true;
+    return streamRunEvents(c, opts.runEvents, runId, { allowed: () => {
+      if (Date.now() - checkedAt < 1_000) return still;
+      checkedAt = Date.now();
+      try { still = readable(opts.access!.authenticate(auth)); } catch { still = false; }
+      return still;
+    } });
+  });
   app.get("/v1/events", c => {
-    const source = job(), auth = c.req.header("Authorization");
+    const source = answering(c), auth = c.req.header("Authorization");
     // App-scoped invalidations carry no actor or raw event data. Each following read selects its own actor.
     return streamSSE(c, async stream => {
       const buffer: number[] = [];
