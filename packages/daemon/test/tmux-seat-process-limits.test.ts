@@ -144,12 +144,14 @@ describe("no process limits (the default)", () => {
 
   it("the pane command, the environment files and the tmux calls are the base's, byte for byte", async () => {
     // Golden recorded by running these same fakes against the adapter before #3253 (40df4e645): an unset option must
-    // leave the launch exactly as it was, not just look like the head's own control.
+    // leave the launch exactly as it was, not just look like the head's own control. The file's removal has since moved
+    // after its exports, with a PATH fallback (the environment file's removal on a host without /bin/rm).
     const reset = 'exec /usr/bin/env -i -- TMUX="$TMUX" TMUX_PANE="$TMUX_PANE" TERM="$TERM" TERM_PROGRAM="${TERM_PROGRAM-}" ' +
       'TERM_PROGRAM_VERSION="${TERM_PROGRAM_VERSION-}" SHELL="$SHELL" /bin/sh "$@"';
-    const envFile = (n: number, extra = "") => `/bin/rm -f -- '/tmp/synthetic-seat-env-${n}'\nexport PATH='/bin'\n${extra}` +
+    const removal = (n: number) => `/bin/rm -f -- '/tmp/synthetic-seat-env-${n}' 2>/dev/null || command rm -f -- '/tmp/synthetic-seat-env-${n}' || true`;
+    const envFile = (n: number, extra = "") => `export PATH='/bin'\n${extra}` +
       "export OPENRIG_NODE_ID='node-a'\nexport OPENRIG_SESSION_NAME='impl-a@demo'\nexport XDG_RUNTIME_DIR='/run/user/1000'\n" +
-      "export DBUS_SESSION_BUS_ADDRESS='disabled:'\nexec \"$@\"\n";
+      `export DBUS_SESSION_BUS_ADDRESS='disabled:'\n${removal(n)}\nexec "$@"\n`;
     const off = makeAdapter();
     expect(await off.plan(A)).toEqual(["/bin/sh", "-c", reset, "sh", "/tmp/synthetic-seat-env-1", "/bin/bash", "-c", "/bin/sh"]);
     expect(await off.adapter.createSession("impl-a@demo", "/work", A)).toEqual({ ok: true });
@@ -174,7 +176,7 @@ describe("a seat with tasks_max, on Linux with a user manager", () => {
     const control = makeAdapter();
     const a = (await h.plan(A))!;
     const today = normalize(await control.plan(A))!;
-    // The seat's environment file runs first, outside the scope (its /bin/rm forks): that head is today's.
+    // The seat's environment file runs first, outside the scope (its rm forks): that head is today's.
     expect(normalize(a.slice(0, 5))).toEqual(today.slice(0, 5));
     const sep = a.indexOf("--");
     const scope = a.slice(5, sep);
