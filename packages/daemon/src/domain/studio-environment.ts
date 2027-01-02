@@ -164,11 +164,13 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
     // string) is dropped with a warning, and Studio starts: the page and the host leave a bad door link out too, so an optional link is
     // never a reason to keep a whole Studio off behind its door.
     if (!link) {
-      // The value as written, but with nothing that may be a secret, since logs get pasted: everything from a "?" or "#" on (a query's
-      // token, key or signature) becomes "?…", and every run of characters right before an "@" (a user name and password, wherever the
-      // link puts them, a password holding "@" included) becomes "***".
-      const shown = (() => { try { return JSON.stringify(raw[key]) ?? String(raw[key]); } catch { return String(raw[key]); } })()
-        .replace(/[?#][^"]*/g, "?…").replace(/[^\s"\/?#@]+@/g, "***@");
+      // The value as written, but with nothing that may be a secret, since logs get pasted. On the raw text, before any quoting (so a
+      // quote can't stop it): everything before the last "@" becomes "***" (a user name and password, whatever they hold; a scheme
+      // before it goes too), then everything from a "?" or "#" on becomes "?…" (a query's token, key or signature).
+      const v = raw[key];
+      const text = typeof v === "string" ? v : (() => { try { return JSON.stringify(v) ?? String(v); } catch { return String(v); } })();
+      const masked = text.replace(/^[\s\S]*@/, "***@").replace(/[?#][\s\S]*$/, "?…");
+      const shown = typeof v === "string" ? JSON.stringify(masked) : masked;
       log(`[studio] environment file ${file}: warning: the ${key} ${shown.length > 120 ? `${shown.slice(0, 117)}...` : shown} isn't a path on the Studio's own address ("/…") or an https URL ("https://…"), so it's dropped`);
       continue;
     }
