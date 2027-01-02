@@ -3,6 +3,7 @@
 // list (e2e/specs/harnesses.spec.mjs); open() draws one scenario for the screenshot spec (e2e/specs/terminal.spec.mjs).
 import place, { frameFor } from "/web/places/agents/index.mjs";
 import { FONT_MIN, FONT_READABLE } from "/web/places/agents/term-fit.mjs";
+import "/web/kit/or-icon.mjs"; import "/web/kit/menu.mjs";   // as the app loads them (shell/app.mjs)
 
 const ID = "builder@team";
 const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [], bodies: [] };
@@ -159,6 +160,49 @@ window.harness.run = async () => {
   check("an opening whose own read says no Herdr offers nothing", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
   await open({ herdr: "forwarded", team: null }); await sleep(200);
   check("no Herdr on the machine: nothing offered", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
+  // 8b. "…" beside Live: unseen until the keyboard reaches it. Its Screen reader mode is off by default, switched on the open terminal, and
+  // kept in this browser.
+  const more = () => main().querySelector("#tmore"), dots = () => more().querySelector("summary"), srItem = () => more().querySelector("[data-sr-mode]");
+  const seen = () => dots().getBoundingClientRect().width > 20 && getComputedStyle(more()).clipPath === "none";
+  const srRows = () => [...main().querySelectorAll('.xterm [role="list"] > [role="listitem"]')].map((x) => x.textContent.trimEnd());
+  const forget = () => { localStorage.removeItem("studio:harness:agents:screenReader"); store.delete("screenReader"); };
+  const choose = async () => { dots().focus(); dots().click(); await until(() => document.activeElement === srItem(), 2000); srItem().click(); await sleep(50); };
+  const srStream = { geometry: { cols: 132, rows: 40 }, stream: ["$ npm test\r\n", "x".repeat(132) + "\r\n", "14 passed\r\n"] };
+  forget(); await open(srStream);
+  check("screen reader mode is off until it's chosen", srItem().textContent.startsWith("Turn on screen reader mode") && srRows().length === 0, `${srRows().length} rows`);
+  const unseen = !seen(); dots().focus();
+  check("the terminal's options button is unseen until it has the keyboard's focus", unseen && seen() && dots().getAttribute("aria-label") === "Terminal options");
+  const socket = FakeSocket.last, tv = main().querySelector("#tv"), wideBefore = tv.scrollWidth;
+  await choose(); await until(() => srRows().includes("14 passed"), 2000);
+  check("turning it on gives a screen reader the output already on screen", srRows().length === 40 && srRows()[0] === "$ npm test" && srRows()[2] === "14 passed", srRows().slice(0, 3).join(" | ").slice(0, 200));
+  check("and says it's on", more().querySelector('[role="status"]').textContent === "Screen reader mode is on.");
+  check("the menu closes and focus returns to its button", !more().querySelector("details").open && document.activeElement === dots());
+  check("on the same connection, with nothing sent to the agent", FakeSocket.last === socket && socket.readyState === 1 && H.sent.length === 0);
+  check("and the terminal doesn't start to scroll sideways", tv.scrollWidth === wideBefore, `${wideBefore} -> ${tv.scrollWidth}`);
+  store.clear(); await open(srStream); await until(() => srRows().includes("14 passed"), 2000);   // a new tab: only what the browser kept
+  check("the next terminal opens with it on, its button in view", srRows()[2] === "14 passed" && srItem().textContent.startsWith("Turn off screen reader mode") && !more().contains(document.activeElement) && seen());
+  // xterm drops what's past 20 lines, and in Watch no key ever let it announce again. So a prompt after a long output, or at its end, went unheard.
+  const announced = () => main().querySelector(".xterm .live-region").textContent, agentSays = (d) => FakeSocket.last.onmessage({ data: d });
+  agentSays(Array.from({ length: 60 }, (_, i) => `line ${i + 1}\r\n`).join("") + "─────\r\nRun npm publish?\r\n❯ 1. Yes\r\n  2. No\r\n");
+  await until(() => announced().includes("npm publish"), 4000);
+  check("in Watch, a prompt at the end of a long output is announced with the lines just before it", announced().endsWith("line 60\nRun npm publish?\n❯ 1. Yes\n2. No") && !announced().includes("line 40\n"), announced().slice(-200));
+  await until(() => !announced(), 3000); agentSays("Approve? y or n\r\n"); await until(announced, 3000);
+  check("and the next prompt is announced on its own", announced().trim() === "Approve? y or n", announced().slice(0, 200));
+  // Output with xterm's own words for dropped lines in it was taken for dropped lines, and read again every second.
+  await until(() => !announced(), 3000); agentSays("Too much output to announce, navigate to rows manually to read\r\n");
+  const quoted = await until(() => announced().includes("Too much output"), 3000) && await until(() => !announced(), 3000);
+  check("output that quotes xterm's words for dropped lines is announced once", quoted && !(await until(announced, 2500)), `${quoted ? "again" : "never, or never cleared"}: ${announced().slice(0, 200)}`);
+  main().querySelector("#tlive").append(" · ~/code/site/a-long-worktree-name/packages/studio/web/places/agents/and/a/few/more/folders · started 26 Nov, 4:20 PM");
+  dots().focus(); dots().click(); await until(() => document.activeElement === srItem(), 2000);
+  const panel = more().querySelector(".or-menu-panel").getBoundingClientRect(), termBar = main().querySelector(".v2a-termbar").getBoundingClientRect();
+  check("its menu stays inside the bar beside a long LIVE line", panel.left >= termBar.left && panel.right <= termBar.right, `${panel.left}-${panel.right} in ${termBar.left}-${termBar.right}`);
+  dots().click();
+  await choose(); dots().blur();
+  check("turning it off says so", more().querySelector('[role="status"]').textContent === "Screen reader mode is off.");
+  check("turning it off takes the rows away, and the button goes unseen again", srRows().length === 0 && !seen());
+  store.clear(); await open(srStream);
+  check("and the next terminal opens with it off", srRows().length === 0 && !seen());
+  forget();
   // 9. The owner's own computer: the page's one Open in menu, in its header on every tab (Herdr on <computer> asks Core for this agent
   // alone), and its result lines. The Terminal tab has no second one.
   const herdrButton = () => main().querySelector("[data-open-in] [data-open-herdr]");
@@ -200,7 +244,28 @@ window.harness.run = async () => {
   H.sent = []; press("F6", 117);
   check("Type: F6 moves the focus to the Type button, and nothing goes to the agent", document.activeElement === main().querySelector('[data-wm="type"]') && H.sent.length === 0,
     `${document.activeElement?.outerHTML.slice(0, 80)} sent ${H.sent.join()}`);
-  store.delete("termMode");
+  // Text that comes without a key press (dictation, an emoji picker): with screen reader mode on, xterm drops it (#5709). Sent once, and what
+  // a key or an IME enters isn't sent again.
+  const input = () => main().querySelector(".xterm-helper-textarea"), fire = (/** @type {Event} */ e) => input().dispatchEvent(e);
+  const inserted = (data) => { input().value += data; fire(new InputEvent("input", { data, inputType: "insertText", bubbles: true, composed: true })); };
+  const lift = (key, keyCode) => fire(new KeyboardEvent("keyup", { key, keyCode, bubbles: true }));
+  const sentText = async () => { await sleep(30); return H.sent.splice(0).map((f) => { const m = JSON.parse(f); return m.text ?? `<${m.keys}>`; }).join(); };
+  for (const on of [false, true]) {
+    forget(); if (on) localStorage.setItem("studio:harness:agents:screenReader", "true");
+    const mode = `screen reader mode ${on ? "on" : "off"}`;
+    await open(); await until(inTerminal, 2000); H.sent = [];
+    inserted("👍"); const alone = await sentText();
+    check(`Type, ${mode}: text entered without a key press goes to the agent once`, alone === "👍", alone);
+    press("y", 89); if (on) inserted("y"); lift("y", 89); inserted("es"); const typed = await sentText();   // with it off, xterm cancels the key, so no input event follows
+    check(`Type, ${mode}: a typed key goes once, and so does what's dictated after it`, typed === "y,es", typed);
+  }
+  press("Control", 17, { ctrlKey: true }); press("Meta", 91, { ctrlKey: true, metaKey: true }); press(" ", 32, { ctrlKey: true, metaKey: true }); inserted("🎉");
+  const picked = await sentText(); check("Type, screen reader mode on: a picker opened by a shortcut still held enters its choice", picked === "🎉", picked);
+  lift("Meta", 91); fire(new CompositionEvent("compositionstart")); input().value += "に"; fire(new CompositionEvent("compositionend", { data: "に" })); inserted("x");
+  const composed = await sentText(); check("Type, screen reader mode on: an IME's text, and what follows it at once, go once", composed === "にx", composed);
+  press("F6", 117); input().focus(); inserted("back"); const back = await sentText();
+  check("Type, screen reader mode on: text entered after F6 and back goes to the agent", back === "back", back);
+  forget(); store.delete("termMode");
   ctrl?.abort(); main().replaceChildren();
   return out;
 };
