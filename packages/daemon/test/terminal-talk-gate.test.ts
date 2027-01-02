@@ -412,6 +412,25 @@ describe("TalkGate", () => {
       const gate = new TalkGate({ foreground: async () => "claude", screen: async () => composer(`❯ ${frame}`), composer: async () => ({ text: frame, at: frame.length }) });
       return { broker, gate, writes, setFrame: (f: string) => { frame = f; } };
     };
+    // A line rebuilt from the input as read (a draft typed in Full terminal) plus this frame's keys isn't this viewer's own: cleanup leaves it.
+    it("a refused line rebuilt from a draft already in the input isn't cleared: only this frame's keys were typed here", async () => {
+      const { broker, gate, writes } = rig();
+      gate.bypassed();   // "/exit" was typed in Full terminal
+      expect(await gate.admit({ type: "keys", keys: ["Space", "Enter"] })).toMatchObject({ ok: false, why: "leave", key: "/exit", clear: true });
+      const c = await gate.clear(brokerCleanupSend(broker, "viewer-a", broker.writeMark()), { settleMs: 0 });
+      expect(writes).toEqual([]);
+      expect(c).toMatchObject({ cleared: false, left: "changed", untyped: true });
+    });
+    // The refused line may be written but not drawn yet: an input that still reads empty after a settle isn't said as cleared.
+    it("a refused line the input never shows, after a settle, is said as not confirmed, never as cleared", async () => {
+      const { broker, gate, writes, setFrame } = rig();
+      for (const ch of "/exit") await gate.admit({ type: "text", text: ch });
+      expect(await gate.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit", clear: true });
+      setFrame("");   // the capture still shows the frame before "/exit" was drawn
+      const c = await gate.clear(brokerCleanupSend(broker, "viewer-a", broker.writeMark()), { settleMs: 0 });
+      expect(writes).toEqual([]);
+      expect(c).toMatchObject({ cleared: false, left: "unread", text: "/exit" });
+    });
     it("another viewer's write after the refusal, not yet drawn: no cleanup key follows it, and the clear is said as stopped", async () => {
       const { broker, gate, writes } = rig();
       for (const ch of "/exit") await gate.admit({ type: "text", text: ch });

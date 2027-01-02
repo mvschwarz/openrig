@@ -377,6 +377,19 @@ export class TerminalSessionBroker {
   /** The newest write of any writer whose record was dropped to keep the map small (WRITERS_KEPT): a mark older than it answers "another
    *  viewer wrote", since that writer can't be told apart any more. */
   private droppedSeq = 0;
+  /** Record a write to the pane by `source`, including one made outside this queue (the image route's typed path), so Talk's cleanup
+   *  reads it as that writer's. Insertion order is write order (a writer's record moves to the end on each write), so the first is the
+   *  oldest writer; past WRITERS_KEPT it's dropped, conservatively (droppedSeq). */
+  noteWrite(source: string): void {
+    this.lastWrite.delete(source);
+    this.lastWrite.set(source, ++this.writeSeq);
+    if (this.lastWrite.size > WRITERS_KEPT) {
+      const [oldest, seq] = this.lastWrite.entries().next().value as [string, number];
+      this.lastWrite.delete(oldest);
+      this.droppedSeq = Math.max(this.droppedSeq, seq);
+    }
+  }
+
   /** The count of writes so far: a mark for foreignWriteSince. */
   writeMark(): number { return this.writeSeq; }
   /** Whether a writer other than `source` wrote to the pane after `mark` (a write with no source counts as another writer's). */
@@ -401,6 +414,8 @@ export class TerminalSessionBroker {
         throw Object.assign(new Error("Earlier terminal text failed."), { code: "terminal_input_cancelled" });
       }
       if (check && !(await check())) return;
+      // The last viewer may have left while the check was reading: no stale key after teardown.
+      if (this.torndown) return;
       const write = async () => {
         const result = msg.type === "keys"
           ? await this.tmux.sendKeys(this.sessionName, msg.keys)
@@ -411,15 +426,10 @@ export class TerminalSessionBroker {
         if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
         else await write();
         written = true;
-        this.lastWrite.delete(source);
-        this.lastWrite.set(source, ++this.writeSeq);
-        // Insertion order is write order (a writer's record moves to the end on each write), so the first is the oldest writer.
-        if (this.lastWrite.size > WRITERS_KEPT) {
-          const [oldest, seq] = this.lastWrite.entries().next().value as [string, number];
-          this.lastWrite.delete(oldest);
-          this.droppedSeq = Math.max(this.droppedSeq, seq);
-        }
+        this.noteWrite(source);
       } catch (error) {
+        // A write that failed after it may have reached the pane (inputIssued not false) is recorded too: cleanup can't read it as absent.
+        if ((error as { inputIssued?: boolean } | null)?.inputIssued !== false) this.noteWrite(source);
         if (!this.tmux.isNativeWindows || msg.type !== "text") throw error;
         // The text may be partly in the console, where a queued Enter could run it in the pane's shell.
         this.failedTexts++;

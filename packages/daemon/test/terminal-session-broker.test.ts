@@ -184,6 +184,27 @@ describe("TerminalSessionBroker", () => {
     expect(broker.foreignWriteSince("viewer-b", broker.writeMark())).toBe(false);
   });
 
+  // A viewer that left while the key's check was reading: the broker is torn down by the time the check answers, so the key isn't written.
+  it("inputIf writes nothing when the broker was torn down while its check was reading", async () => {
+    const sent: string[][] = [];
+    const broker = new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys: async (_n, keys) => { sent.push(keys); return { ok: true }; } }), { pollMs: 10 });
+    let answer!: (v: boolean) => void;
+    const pending = broker.inputIf({ type: "keys", keys: ["C-u"] }, () => new Promise<boolean>((r) => { answer = r; }));
+    await vi.waitFor(() => expect(answer).toBeTypeOf("function"));
+    broker.dispose();
+    answer(true);
+    expect(await pending).toBe(false);
+    expect(sent).toEqual([]);
+  });
+
+  // A write that failed after it may have reached the pane (inputIssued) is recorded as that writer's: cleanup can't read it as absent.
+  it("records a write that failed after it may have reached the pane as that writer's", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText: async () => ({ ok: false, code: "tmux_deadline", inputIssued: true, message: "completion unknown" }) }), { pollMs: 10 }));
+    const mark = broker.writeMark();
+    await broker.input({ type: "text", text: "x" }, undefined, "viewer-b").catch(() => {});
+    expect(broker.foreignWriteSince("viewer-a", mark)).toBe(true);
+  });
+
   // The records stay small over a broker's life (writers that come and go), and dropping one never reads as "nobody else wrote".
   it("keeps a bounded set of writers' records; a mark from before a dropped writer's last write still says another viewer wrote", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));

@@ -266,8 +266,9 @@ export class TalkGate {
 
   /** rebuilt: the line is this composer as read with what this frame typed put where it lands, so it's the line that submits; the
    *  composer as it was before the frame isn't checked again over it. Shell mode is still read from the screen. */
-  private async enter(line: string | null, rebuilt = false): Promise<TalkDecision> {
-    this.refused = line; this.refusedFromInput = false;
+  private async enter(line: string | null, rebuilt = false, fromInput = false): Promise<TalkDecision> {
+    // fromInput: the line was rebuilt from text already in the input (not typed here), so cleanup doesn't own it.
+    this.refused = line; this.refusedFromInput = fromInput;
     if (line !== null && line.startsWith("!")) return { ok: false, why: "bang" };
     const typed = line === null ? null : leaveCommand(line);
     if (typed) return { ok: false, why: "leave", key: typed };
@@ -357,8 +358,15 @@ export class TalkGate {
       const stage = stageText(stage0);
       return t === stage || t === stage.replace(/\\$/, "");
     };
-    const first = now === "" ? await look() : refused !== null && now === refused ? { is: "part" as const } : { is: "changed" as const, text: now };
-    if (first.is === "empty") { this.line = ""; return { cleared: true, text: refused ?? "" }; }
+    let first = now === "" ? await look() : refused !== null && now === refused ? { is: "part" as const } : { is: "changed" as const, text: now };
+    // The refused line may be written but not drawn yet: read again after a settle, and go on from what that shows. Still empty, it's said
+    // as not confirmed, never as cleared (no key was sent).
+    if (first.is === "empty" && refused) {
+      await settle();
+      first = await look();
+      if (first.is === "empty") { this.line = null; return { cleared: false, left: "unread", text: refused }; }
+    }
+    if (first.is === "empty") { this.line = ""; return { cleared: true, text: "" }; }
     if (first.is === "unread") { this.line = null; return { cleared: false, left: "unread", text: refused }; }
     if (first.is === "changed" || !typedHere) { this.line = null; return { cleared: false, left: "changed", text: first.is === "changed" ? first.text : null, ...(typedHere ? {} : { untyped: true as const }) }; }
     for (let round = 0; round < 4; round++) {
@@ -497,7 +505,7 @@ export class TalkGate {
         // The same frame made the line unknown (history, Home, Ctrl-A...): the screen Enter would read is from before this frame, so the
         // line it submits can't be checked. One key per frame (as Studio sends them) reads the screen after the move instead.
         if (line === null && unknownHere) { this.refused = null; this.refusedFromInput = false; return { ok: false, why: "unchecked", ...(residue ? { clear: true as const } : {}) }; }
-        let submits = line, rebuilt = false;
+        let submits = line, rebuilt = false, fromInput = false;
         if (line === null && tail !== "") {
           // The composer before this frame, with what this frame typed put where it lands: at the cursor when the reader says where that is
           // ("ls", Home, "!" submits "!ls"; CodeRabbit on #5770), else at its end, as before. Unreadable, it's never taken as known empty:
@@ -508,8 +516,10 @@ export class TalkGate {
           const at = read?.at ?? base?.length ?? 0;
           submits = base === null ? null : (base.slice(0, at) + tail + base.slice(at)).trimStart();
           rebuilt = base !== null;
+          // What the input already held is in the line: it wasn't typed here (a draft typed in Full terminal, history), so it's never cleared.
+          fromInput = base !== null && base.trim() !== "";
         }
-        const d = await this.enter(submits, rebuilt);
+        const d = await this.enter(submits, rebuilt, fromInput);
         tail = ""; clearedHere = false;
         // Earlier frames' typing, or a line read from the agent's input itself (a reconnect, history, another viewer): it's in the input.
         if (!d.ok) return residue || this.refusedFromInput ? { ...d, clear: true } : d;

@@ -269,6 +269,9 @@ export function registerTerminalWs(
       if (body?.type === false) return c.json({ ok: true, saved: true, path: file, where, type: img.type, bytes: img.bytes.length });
       // The path at the prompt, with a space after it so the person's next words don't run into it; no Enter.
       let inputIssued: boolean | undefined = false;
+      // The path is typed outside the pane's input queue: recorded as its own writer first, so Talk's cleanup of a viewer's refused line
+      // never takes it for that viewer's (it's noted before the write, since a failed write may still reach the pane).
+      getRegistry(tmux as unknown as BrokerTmux).get(sessionName)?.noteWrite("image-paste");
       const type = async () => {
         // Spaces escaped as a terminal's own drag-and-drop does, so a state folder with a space still reads as one path.
         inputIssued = undefined;

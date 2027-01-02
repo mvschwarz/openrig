@@ -2,7 +2,10 @@ import { describe, it, expect, afterAll, beforeAll, vi } from "vitest";
 import { Hono } from "hono";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { serve, type ServerType } from "@hono/node-server";
-import { registerTerminalWs } from "../src/routes/terminal-ws.js";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 
 // Talk's cleanup of a refused line, through the real socket and the pane's shared input queue, with two viewers on one seat. The stand-in
 // pane keeps what it has taken in, in order ("applied"), apart from what it has drawn so far ("drawn"): a write succeeds before the agent
@@ -23,8 +26,14 @@ const press = (k: string) => {
 };
 const screen = () => ["  ● Done.", "", RULE, `❯ ${drawn}`, RULE, "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n");
 let server: ServerType;
+// The image route saves a pasted picture under OPENRIG_HOME (no working folder is known here): a temporary home, read at import.
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "openrig talk authority "));
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 1)]).toString("base64");
 
 beforeAll(async () => {
+  process.env.OPENRIG_HOME = HOME;
+  vi.resetModules();
+  const { registerTerminalWs } = await import("../src/routes/terminal-ws.js");
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("tmuxAdapter" as never, {
@@ -48,7 +57,7 @@ beforeAll(async () => {
   injectWebSocket(server);
   await new Promise<void>((resolve) => setTimeout(resolve, 100));
 });
-afterAll(() => { server?.close(); });
+afterAll(() => { server?.close(); fs.rmSync(HOME, { recursive: true, force: true }); });
 
 async function open() {
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}/api/terminal/seat-a?token=${TOKEN}&talk=1`);
@@ -83,6 +92,32 @@ describe("Talk's cleanup authority is the draft's ownership, not an echo timer",
       const line = String(a.frames.find((f) => f.type === "talk" && f.why === "leave")?.line ?? "");
       expect(line).toContain("Someone else typed into the agent's input");
     } finally { a.ws.close(); b.ws.close(); }
+  });
+
+  // A picture pasted to the seat (its path typed at the prompt by the image route, not by this viewer's frames) during the draft: it isn't
+  // this viewer's line, so cleanup doesn't remove it, drawn yet or not.
+  it("a pasted picture's path typed during the draft stops cleanup: it isn't this viewer's line", async () => {
+    applied = ""; drawn = "";
+    const a = await open();
+    try {
+      for (const ch of "/exit") await typed(a.ws, ch);
+      // The image route, as Studio's paste calls it (node:http: the test suite keeps fetch for registered targets).
+      const r = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port: PORT, path: "/api/terminal/seat-a/image", method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` } }, (res) => {
+          let body = ""; res.on("data", (d) => { body += d; }); res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+        });
+        req.on("error", reject); req.end(JSON.stringify({ data: PNG }));
+      });
+      expect(r.status, r.body).toBe(200);
+      const pasted = applied.slice("/exit".length);
+      expect(pasted.length).toBeGreaterThan(0);
+      expect(drawn).toBe("/exit");   // typed, not drawn yet
+      a.ws.send(JSON.stringify({ type: "keys", keys: ["Enter"] }));
+      await vi.waitFor(() => expect(a.frames.some((f) => f.type === "talk" && f.why === "leave")).toBe(true), { timeout: 3000 });
+      await new Promise((r2) => setTimeout(r2, 300));
+      expect(applied).toBe(`/exit${pasted}`);
+    } finally { a.ws.close(); }
   });
 
   it("control: with no other viewer writing during the draft, the refused line is cleared through the queue", async () => {
