@@ -289,3 +289,19 @@ test('a confirmed reply clears its kept words however they were spaced; newer wo
   assert.deepEqual(await run('Looks good\n'),[['reply','']],'the confirmed words, as typed, are cleared');
   assert.deepEqual(await run('Looks good, and one more thing'),[],'newer words stay');
 });
+
+// The card moved to Later (or left the list another way) while its reply was on its way: the confirmed words are still its own to clear.
+test('a confirmed reply clears its kept words though its card left the list before the answer came',async()=>{
+  const {d}=fake(),cfg=cfgOf();
+  const src=fs.readFileSync(new URL('../web/places/needs/index.mjs',import.meta.url),'utf8');
+  const branch=src.slice(src.indexOf('      if (ds.send || ds.resend)'),src.indexOf('      if (ds.retryRead !=='));
+  const click=new Function('ds','notes','el','ctx','d','t','CSS','opId','replyState','fresh','location','signal','find','draw','readWords','writeWords',`const writeApi=(p,i)=>ctx.api(p,i);const forPath=(p)=>p;const viewOf=()=>d.viewKey;return (async()=>{${branch}})();`);
+  const ops=new Map(),notes=new Map(),writes=[];let n=0,moved=false;
+  const card={id:FYI,revision:null};
+  notes.set(`draft:${FYI}`,'Looks good');
+  await click({send:FYI},notes,{querySelector:(s)=>s.startsWith('textarea')?{value:'Looks good'}:null},
+    {store:{get:(k)=>ops.get(k),set:(k,v)=>ops.set(k,v)},api:async(_p,init)=>{const r=(await call(d,cfg,{method:'POST',p:'reply',body:init.body})).body;moved=true;return r;},go:()=>{}},
+    {viewKey:'maya'},{},{escape:(s)=>s},()=>`op-client-${String(++n).padStart(12,'0')}`,()=>'',()=>{},{pathname:'/needs',search:''},new AbortController().signal,
+    ()=>(moved?undefined:card),()=>{},(i)=>(i===card?'Looks good':''),(i,kind,text)=>writes.push([i===card,kind,text]));
+  assert.deepEqual(writes,[[true,'reply','']],'the card it was sent from has its reply cleared');
+});

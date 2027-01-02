@@ -253,6 +253,13 @@ describe("reading the environment file", () => {
       for (const secret of ["pass", "pa@ss", "s3cret", "user:", "ada:"]) expect(said, bad).not.toContain(secret);
       expect(said, bad).toContain("***@");
     }
+    // An "@" inside a query or fragment: nothing from the "?" on shows, so neither the part before it nor after it is read.
+    for (const bad of ["http://studio.example.test/out?t=1@2&secret=x", "relative/out#a@b&key=y"]) {
+      const lines: string[] = [];
+      await readStudioEnvironment(write({ door: doorFile, signOut: bad }), { log: (line: string) => lines.push(line) });
+      const shown = / the signOut (.*) isn't a path /.exec(lines.find((l) => l.includes("warning: the signOut")) ?? "")?.[1] ?? "";
+      expect(shown, bad).toBe('"***@…"');
+    }
     // A user name or password with a character a link can't hold (a space, a slash, "?", "#", a quote): nothing before the last "@"
     // is shown, whatever it holds.
     for (const bad of ["https://user:pa ss@studio.example.test/out", "https://user:p/ss@studio.example.test/out", "https://user:pa?ss@studio.example.test/out",
@@ -261,10 +268,10 @@ describe("reading the environment file", () => {
       await readStudioEnvironment(write({ door: doorFile, signOut: bad }), { log: (line: string) => lines.push(line) });
       const said = lines.find((l) => l.includes("warning: the signOut")) ?? "";
       expect(said, bad).toContain("dropped");
-      expect(said, bad).toContain("***@studio.example.test/out");
       // The value as shown (the file's own path, in the same line, isn't the link).
       const shown = / the signOut (.*) isn't a path /.exec(said)?.[1] ?? "";
-      expect(shown, bad).toBe('"***@studio.example.test/out"');
+      // A "?" or "#" before the last "@": which part holds the secret isn't clear, so nothing of the value is shown.
+      expect(shown, bad).toBe(/\?|#/.test(bad.split("@")[0].slice(8)) ? '"***@…"' : '"***@studio.example.test/out"');
     }
     // A query or fragment can carry a secret too (a token, a key, a signature): it isn't shown.
     // (Dropped ones: a valid https link with a query is kept, and nothing is logged for it.)
@@ -317,8 +324,14 @@ describe("reading the environment file", () => {
     const plain = await readStudioEnvironment(write({ door: doorFile }), quiet);
     expect(plain.doorTimeoutMs).toBeUndefined();
     expect(localStudioComposition({ ...options(), environmentFile: plain }).uiConfig).not.toHaveProperty("doorTimeoutMs");
-    for (const bad of [0, 499, 30001, 1500.5, -1, "2000", null, true, [2000]])
-      await refused(write({ door: doorFile, doorTimeoutMs: bad }), "a doorTimeoutMs that isn't a whole number of milliseconds from 500 to 30000");
+    // One it can't use is dropped with a warning naming the setting and its rule (never its value), and Studio starts with the UI's own bound.
+    for (const bad of [0, 499, 30001, 1500.5, -1, "2000", null, true, [2000]]) {
+      const lines: string[] = [];
+      const env = await readStudioEnvironment(write({ door: doorFile, doorTimeoutMs: bad }), { log: (line: string) => lines.push(line) });
+      expect(env.doorTimeoutMs, String(bad)).toBeUndefined();
+      expect(env.door, String(bad)).toBeTruthy();
+      expect(lines.join("\n"), String(bad)).toMatch(/warning: the doorTimeoutMs isn't a whole number of milliseconds from 500 to 30000, so it's left out/);
+    }
   });
 
   it("pressDuties: true or false, read into the env and on into the UI's config; unset, the UI's default", async () => {
@@ -331,7 +344,12 @@ describe("reading the environment file", () => {
     const plain = await readStudioEnvironment(write({ door: doorFile }), quiet);
     expect(plain.pressDuties).toBeUndefined();
     expect(localStudioComposition({ ...options(), environmentFile: plain }).uiConfig).not.toHaveProperty("pressDuties");
-    for (const bad of ["false", 0, null, {}, []]) await refused(write({ door: doorFile, pressDuties: bad }), "a pressDuties that isn't true or false");
+    for (const bad of ["false", 0, null, {}, []]) {
+      const lines: string[] = [];
+      const env = await readStudioEnvironment(write({ door: doorFile, pressDuties: bad }), { log: (line: string) => lines.push(line) });
+      expect(env.pressDuties, JSON.stringify(bad)).toBeUndefined();
+      expect(lines.join("\n"), JSON.stringify(bad)).toMatch(/warning: the pressDuties isn't true or false, so it's left out/);
+    }
   });
 });
 

@@ -148,4 +148,13 @@ test("a Decline the door refuses as signed out keeps its reason, in its open box
   await settle();
   assert.doesNotMatch(e.innerHTML, new RegExp(`data-wd="${it.id}"[^>]*hidden`), "drawn again open");
   assert.match(e.innerHTML, /data-reason="qitem-decline-kept"[^>]*value="Wait for the review"|value="Wait for the review"[^>]*data-reason="qitem-decline-kept"/);
+  // Sign in leaves the page (location.assign): the next page, a fresh copy with only this browser's storage, has the reason back in its
+  // open box.
+  const next = await import(`../web/places/needs/index.mjs?decline-next=${Date.now()}`);
+  const n2 = fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; }, querySelector: () => null });
+  await next.default.main(n2, { layer: "current", stream: "all", open: it.id }, ctx, new AbortController().signal); await settle();
+  assert.doesNotMatch(n2.innerHTML, new RegExp(`data-wd="${it.id}"[^>]*hidden`), "open again after the sign-in");
+  assert.match(n2.innerHTML, /data-reason="qitem-decline-kept"[^>]*value="Wait for the review"|value="Wait for the review"[^>]*data-reason="qitem-decline-kept"/);
+  // Declined once signed in: the kept reason goes.
+  clearDraft(it); assert.equal(readWords(it, "decline"), "");
 });

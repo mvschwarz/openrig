@@ -166,6 +166,20 @@ test("a door's person id that isn't registered acts as no one, never as another 
   globalThis.__door = {};
 });
 
+test("a person the door just registered is named as themselves while a Viewing as pick is set, not from the kept people list", async (t) => {
+  t.after(() => { globalThis.__door = {}; });
+  const people = [{ entityId: "ada", displayName: "Ada" }, { entityId: "owner", displayName: "Owner" }];
+  const s = await studio(t, { door: doorFile("cookie") }, people);
+  const picked = { cookie: "s=ada; studio_person=owner" };
+  globalThis.__door = {};
+  assert.deepEqual((await (await s.get("/api/studio/info", picked)).json()).me?.name, "Ada", "the people list is read and kept");
+  // The door now names a person Core has only just listed; the kept list doesn't have them yet.
+  people.push({ entityId: "ada-new", displayName: "Ada Lovelace" });
+  globalThis.__door = { principal: { person: "ada-new", email: "ada@example.test" } };
+  const info = await (await s.get("/api/studio/info", picked)).json();
+  assert.equal(info.me?.name, "Ada Lovelace", JSON.stringify(info.me));
+});
+
 test("a held queue conversion uses the admitted actor, not the person selected for viewing", async (t) => {
   t.after(() => { globalThis.__door = {}; });
   for (const [person, expected] of [["ada", "ada@external"], ["guest", "human@host"]]) {
