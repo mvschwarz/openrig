@@ -22,12 +22,20 @@ import { sessionRigOf } from "./session-name.js";
  * Every read has a time bound (READ_TIMEOUT_MS): a stat or read that doesn't answer in time (a stalled network mount,
  * say) counts as "can't tell" with the reason "timeout", so daemon start and the cached answer never wait on it. A late
  * answer is dropped. While such a call is still out, no second one is made in the daemon (each would pin one of its
- * few I/O threads): the file is read instead by a short-lived child process, killed at the same bound, so a removed or
- * readable file is seen at the next pass whatever became of the stuck call. Probes that keep failing are spaced further
- * apart (doubling from the read interval to MAX_PROBE_DELAY_MS). A child is counted until it has exited, not only until
- * it's killed: SIGKILL ends it at once unless the kernel holds it in a file system call, and then it exits when that call
- * returns. No new child starts while MAX_LIVE_PROBES are still alive, so they can't pile up. Once the stuck call settles,
- * reads are made in the daemon again.
+ * few I/O threads), and the file is looked at by short-lived child processes instead, each killed at the same bound:
+ * - on the timer, spaced further apart while they keep failing (doubling from the read interval to MAX_PROBE_DELAY_MS),
+ *   with at most MAX_LIVE_PROBES alive: a child counts until it has exited, not only until it's killed (SIGKILL ends it
+ *   at once unless the kernel holds it in a file system call, and then only when that call returns, if ever);
+ * - when the hold file's folder reports a change (or its watcher starts: the folder answered), one more look, whatever
+ *   the timed children are doing, with at most one such child alive. A long-lived watcher child (fs.watch on the folder,
+ *   at most one alive, started again after it exits) reports the changes, so nothing on the daemon's event loop touches
+ *   the path.
+ * So a removed or replaced hold file is looked at afresh as soon as its change is reported, even while every earlier
+ * look is stuck; a change look that doesn't answer is made again on the next pass once its child has exited. A pass that
+ * makes no look changes nothing: the last look's answer stands while the watcher runs, else "can't tell". No fresh look is made while the daemon's call is stuck, MAX_LIVE_PROBES timed children are alive, and
+ * either no change is reported (a change made where this machine's watch can't see it, such as from another machine on
+ * a network mount, or no watch could be set) or the one change child is itself still alive. Once the daemon's stuck
+ * call settles, reads are made in the daemon again.
  * The words are read from the open file, at most MAX_CONTENT_BYTES of it, so a file that grows or is replaced after
  * its stat is never read whole.
  */
@@ -44,14 +52,18 @@ const READ_EVERY_MS = 10_000;
 export const READ_TIMEOUT_MS = 2_000;
 export const MAX_PROBE_DELAY_MS = 5 * 60_000;
 export const MAX_LIVE_PROBES = 2;
-/** Probe children spawned and not yet exited, across the process. */
-let liveProbes = 0;
-export const liveProbeCount = () => liveProbes;
+/** Which bound a probe child counts against: the timer's (MAX_LIVE_PROBES) or a reported change's (one). */
+export type ProbeSlot = "timer" | "change";
+/** Probe children spawned and not yet exited, across the process, by pid, with the slot each holds. */
+const liveProbes = new Map<number, ProbeSlot>();
+export const liveProbeCount = (slot?: ProbeSlot) => (slot ? [...liveProbes.values()].filter((s) => s === slot).length : liveProbes.size);
 
 /** What one look at the file found: absent, an error, or what exists (its words only from a small regular file). */
 export type HoldFacts = { missing: true } | { error: string } | { file: boolean; mtimeMs: number; text: string | null };
 /** A look made outside the daemon, answered within its bound. */
-export type HoldProbe = (path: string, timeoutMs: number) => Promise<{ hold: HostHold | null; timedOut: boolean }>;
+export type HoldProbe = (path: string, timeoutMs: number, slot?: ProbeSlot) => Promise<{ hold: HostHold | null; timedOut: boolean; refused?: boolean }>;
+/** Watches the hold file's folder; onChange on each change that may concern the file, and once when the watch is set. */
+export type HoldWatch = (path: string, onChange: () => void) => { alive(): boolean; stop(): void };
 export const MAX_CONTENT_BYTES = 4096;
 
 /** Where the hold comes from and how to lift it, said after every hold's words. */
@@ -65,10 +77,16 @@ export class HostHoldFile {
   private stalled = false;
   private probeDelay: number;
   private nextProbeAt = 0;
+  /** A change was reported since the last change look. */
+  private changed = false;
+  /** While the daemon's call is stuck: the last answer a child's look gave, if no later look failed to answer. */
+  private seen: HostHold | null | undefined = undefined;
+  private watcher: { alive(): boolean; stop(): void } | null = null;
+  private watchStartedAt = -Infinity;
   constructor(readonly path: string | null, private readonly now: () => number = () => Date.now(),
     private readonly readEveryMs = READ_EVERY_MS, private readonly readTimeoutMs = READ_TIMEOUT_MS,
     private readonly readFile: (path: string) => Promise<HostHold | null> = readHold,
-    private readonly probe: HoldProbe = childProbe) {
+    private readonly probe: HoldProbe = childProbe, private readonly watch: HoldWatch | null = childWatch) {
     this.probeDelay = readEveryMs;
   }
 
@@ -78,11 +96,21 @@ export class HostHoldFile {
     if (!this.path || this.timer) return;
     this.timer = setInterval(() => { void this.read(); }, this.readEveryMs);
     this.timer.unref?.();
+    this.arm();
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.watcher?.stop();
+    this.watcher = null;
+  }
+
+  /** The watcher, started once the timer runs and again after it exits, at most once a read interval. */
+  private arm(): void {
+    if (!this.path || !this.watch || !this.timer || this.watcher?.alive() || this.now() - this.watchStartedAt < this.readEveryMs) return;
+    this.watchStartedAt = this.now();
+    try { this.watcher = this.watch(this.path, () => { this.changed = true; }); } catch { this.watcher = null; }
   }
 
   /** The hold as last read, or null (none yet read, or none). Starts the next read when one is due; never waits. */
@@ -114,14 +142,32 @@ export class HostHoldFile {
    *  none of its own calls is stuck; otherwise by a child process (probe), spaced out while those keep failing. A late
    *  answer never reaches the cache. Never rejects. */
   private async boundedRead(path: string): Promise<HostHold | null> {
-    if (this.stalled) {
-      if (this.now() < this.nextProbeAt) return cannotTell(path, "timeout");
-      const { hold, timedOut } = await this.probe(path, this.readTimeoutMs)
-        .catch(() => ({ hold: cannotTell(path, "unknown"), timedOut: false }));
-      this.probeDelay = timedOut ? Math.min(this.probeDelay * 2, MAX_PROBE_DELAY_MS) : this.readEveryMs;
-      this.nextProbeAt = timedOut ? this.now() + this.probeDelay : 0;
-      return hold;
+    this.arm();
+    if (this.stalled && this.changed) {
+      // A reported change: one more look, whatever the timed children are doing.
+      this.changed = false;
+      const r = await this.probe(path, this.readTimeoutMs, "change")
+        .catch(() => ({ hold: cannotTell(path, "unknown"), timedOut: false, refused: false }));
+      // Not answered (the change child is still alive, or this one timed out): looked at again on the next pass, once the one
+      // change child has exited, so a change is never lost to a slow or stuck look, and never more than one change child lives.
+      if (r.refused || r.timedOut) this.changed = true;
+      if (r.timedOut && !r.refused) this.seen = undefined;   // a look made after the last answer didn't answer: can't tell
+      if (!r.refused && !r.timedOut) { this.probeDelay = this.readEveryMs; this.nextProbeAt = 0; this.seen = r.hold; return r.hold; }
     }
+    if (this.stalled) {
+      // A pass that makes no look (spaced out, or the timer's children all still alive) changes nothing: the last look's answer
+      // stands while the watcher is there to report a change; otherwise, or with no answered look yet, can't tell.
+      const standing = () => (this.seen !== undefined && this.watcher?.alive() ? this.seen : cannotTell(path, "timeout"));
+      if (this.now() < this.nextProbeAt) return standing();
+      const r = await this.probe(path, this.readTimeoutMs, "timer")
+        .catch(() => ({ hold: cannotTell(path, "unknown"), timedOut: false, refused: false }));
+      this.probeDelay = r.timedOut ? Math.min(this.probeDelay * 2, MAX_PROBE_DELAY_MS) : this.readEveryMs;
+      this.nextProbeAt = r.timedOut ? this.now() + this.probeDelay : 0;
+      if (r.refused) return standing();
+      this.seen = r.timedOut ? undefined : r.hold;
+      return r.hold;
+    }
+    this.changed = false; this.seen = undefined;   // a read in the daemon is fresh anyway
     const io = this.readFile(path).catch((): HostHold => cannotTell(path, "unknown"));
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<"timeout">((resolve) => {
@@ -209,12 +255,13 @@ const PROBE_SCRIPT = `(() => {
   out({ file: st.isFile(), mtimeMs: st.mtimeMs, text });
 })();`;
 
-/** Looks at the file from a child process, killed (SIGKILL) if it hasn't answered within timeoutMs; none is started while
- *  MAX_LIVE_PROBES children are still alive ("can't tell (timeout)" then). `command` and `killSignal` are for tests. */
-export function childProbe(path: string, timeoutMs: number,
+/** Looks at the file from a child process, killed (SIGKILL) if it hasn't answered within timeoutMs. A child counts against
+ *  its slot until it exits; none is started while its slot is full (MAX_LIVE_PROBES for the timer, one for a change):
+ *  "can't tell (timeout)", refused, then. `command` and `killSignal` are for tests. */
+export function childProbe(path: string, timeoutMs: number, slot: ProbeSlot = "timer",
   command: string[] = [process.execPath, "-e", PROBE_SCRIPT, "--", path],
-  killSignal: NodeJS.Signals = "SIGKILL"): Promise<{ hold: HostHold | null; timedOut: boolean }> {
-  if (liveProbes >= MAX_LIVE_PROBES) return Promise.resolve({ hold: cannotTell(path, "timeout"), timedOut: true });
+  killSignal: NodeJS.Signals = "SIGKILL"): Promise<{ hold: HostHold | null; timedOut: boolean; refused?: boolean }> {
+  if (liveProbeCount(slot) >= (slot === "change" ? 1 : MAX_LIVE_PROBES)) return Promise.resolve({ hold: cannotTell(path, "timeout"), timedOut: true, refused: true });
   return new Promise((resolve) => {
     let done = false, out = "";
     const finish = (r: { hold: HostHold | null; timedOut: boolean }) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
@@ -224,20 +271,52 @@ export function childProbe(path: string, timeoutMs: number,
     } catch {
       return resolve({ hold: cannotTell(path, "unknown"), timedOut: false });
     }
-    liveProbes++;
-    let exited = false;
-    const gone = () => { if (!exited) { exited = true; liveProbes--; } };
+    // Counted from spawn to exit. A child that never started (no pid: the spawn failed) is never counted.
+    const pid = child.pid;
+    if (pid !== undefined) liveProbes.set(pid, slot);
+    const gone = () => { if (pid !== undefined) liveProbes.delete(pid); };
     child.on("exit", gone);
     const timer = setTimeout(() => { child.kill(killSignal); finish({ hold: cannotTell(path, "timeout"), timedOut: true }); }, timeoutMs);
     timer.unref?.();
     child.stdout?.on("data", (chunk: Buffer) => { if (out.length < 64 * 1024) out += chunk.toString("utf8"); });
-    child.on("error", () => { gone(); finish({ hold: cannotTell(path, "unknown"), timedOut: false }); });
+    // An error with a pid (a failed kill, say) leaves the child alive: it stays counted until its exit.
+    child.on("error", () => { if (pid === undefined) gone(); finish({ hold: cannotTell(path, "unknown"), timedOut: false }); });
     child.on("close", () => {
       let facts: HoldFacts | null = null;
       try { facts = JSON.parse(out) as HoldFacts; } catch { facts = null; }
       finish({ hold: facts && typeof facts === "object" ? holdOf(path, facts) : cannotTell(path, "unknown"), timedOut: false });
     });
   });
+}
+
+const WATCH_SCRIPT = `(() => {
+  const fs = require("fs"), path = require("path"), p = process.argv[process.argv.length - 1], base = path.basename(p);
+  const w = fs.watch(path.dirname(p), { persistent: true }, (_event, name) => { if (!name || String(name) === base) process.stdout.write("change\\n"); });
+  w.on("error", () => process.exit(1));
+  w.on("close", () => process.exit(1));
+  process.stdout.write("ready\\n");
+  process.stdin.resume();
+  process.stdin.on("end", () => process.exit(0));   // the daemon went: so does its watcher
+})();`;
+
+/** Watches the hold file's folder from a long-lived child (fs.watch there), so a watch set on a stalled folder never holds
+ *  the daemon's event loop: onChange once the watch is set (the folder answered) and on each change naming the file (or
+ *  naming none). The child never keeps the daemon running and ends with it. `command` is for tests. */
+export function childWatch(path: string, onChange: () => void,
+  command: string[] = [process.execPath, "-e", WATCH_SCRIPT, "--", path]): { alive(): boolean; stop(): void } {
+  let alive = true, buf = "";
+  const child = spawn(command[0]!, command.slice(1), { stdio: ["pipe", "pipe", "ignore"], env: {} });
+  child.on("exit", () => { alive = false; });
+  child.on("error", () => { alive = false; });
+  child.stdout?.on("data", (chunk: Buffer) => {
+    buf = (buf + chunk.toString("utf8")).slice(-4096);
+    let i: number;
+    while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (line === "ready" || line === "change") onChange(); }
+  });
+  child.unref();
+  (child.stdout as unknown as { unref?: () => void } | null)?.unref?.();
+  (child.stdin as unknown as { unref?: () => void } | null)?.unref?.();
+  return { alive: () => alive, stop: () => { alive = false; try { child.stdin?.end(); child.kill("SIGKILL"); } catch { /* gone */ } } };
 }
 
 /** The open file's text when it is still a regular file of at most `max` bytes, else null. Opened without blocking (a

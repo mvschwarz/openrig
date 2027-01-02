@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type Database from "better-sqlite3";
-import { HostHoldFile, hostHoldFromEnv, childProbe, liveProbeCount, MAX_CONTENT_BYTES, MAX_LIVE_PROBES, MAX_PROBE_DELAY_MS, type HostHold } from "../src/domain/host-hold.js";
+import { HostHoldFile, hostHoldFromEnv, childProbe, childWatch, liveProbeCount, MAX_CONTENT_BYTES, MAX_LIVE_PROBES, MAX_PROBE_DELAY_MS, type HostHold } from "../src/domain/host-hold.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -138,7 +138,7 @@ describe("the machine's own hold file", () => {
     fs.rmSync(file);
     expect(await childProbe(file, 5_000)).toEqual({ hold: null, timedOut: false });
     const started = Date.now();
-    const stuck = await childProbe(file, 200, [process.execPath, "-e", "setTimeout(() => {}, 60000)"]);
+    const stuck = await childProbe(file, 200, "timer", [process.execPath, "-e", "setTimeout(() => {}, 60000)"]);
     expect(stuck.timedOut).toBe(true);
     expect(stuck.hold?.message).toContain(": timeout)");
     expect(Date.now() - started).toBeLessThan(5_000);
@@ -147,8 +147,8 @@ describe("the machine's own hold file", () => {
   it("a killed probe child is counted until it exits, so no more than the cap are alive; once they exit, probes start again", async () => {
     fs.writeFileSync(file, "");
     const linger = [process.execPath, "-e", "setTimeout(() => {}, 1500)"];   // killed with a signal that doesn't end it: as a child held in the kernel
-    expect(await childProbe(file, 100, linger, "SIGCONT")).toMatchObject({ timedOut: true });
-    expect(await childProbe(file, 100, linger, "SIGCONT")).toMatchObject({ timedOut: true });
+    expect(await childProbe(file, 100, "timer", linger, "SIGCONT")).toMatchObject({ timedOut: true });
+    expect(await childProbe(file, 100, "timer", linger, "SIGCONT")).toMatchObject({ timedOut: true });
     expect(liveProbeCount()).toBe(MAX_LIVE_PROBES);
     const started = Date.now();
     expect(await childProbe(file, 5_000)).toMatchObject({ timedOut: true, hold: { reason: "unknown" } });   // refused at once, nothing spawned
@@ -157,6 +157,59 @@ describe("the machine's own hold file", () => {
     await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 5_000 });
     expect(await childProbe(file, 5_000)).toMatchObject({ timedOut: false, hold: { reason: "host" } });
     expect(liveProbeCount()).toBe(0);
+  });
+
+  it("control: the daemon's read and two timed children never end, then the file is removed; its reported change brings a fresh look, within the bound, with no restart", async () => {
+    fs.writeFileSync(file, JSON.stringify({ reason: "disk", message: "Full." }));
+    let inDaemon = 0, maxTimer = 0, maxChange = 0;
+    const hung = () => { inDaemon++; return new Promise<HostHold | null>(() => {}); };
+    const retained = [process.execPath, "-e", "setTimeout(() => {}, 12000)"];   // as children held in the kernel: their exits don't arrive here
+    const probe = async (p: string, t: number, slot?: "timer" | "change") => {
+      const r = slot === "change" ? await childProbe(p, t, "change") : await childProbe(p, t, "timer", retained, "SIGCONT");
+      maxTimer = Math.max(maxTimer, liveProbeCount("timer")); maxChange = Math.max(maxChange, liveProbeCount("change"));
+      return r;
+    };
+    const hold = new HostHoldFile(file, () => Date.now(), 40, 1_500, hung, probe);   // the real watcher child
+    expect(await hold.refresh()).toMatchObject({ reason: "unknown" });
+    hold.start();
+    try {
+      // The timed children fill their slots and stay.
+      await vi.waitFor(async () => { await hold.refresh(); expect(liveProbeCount("timer")).toBe(MAX_LIVE_PROBES); }, { timeout: 10_000, interval: 50 });
+      expect(await hold.refresh()).toMatchObject({ reason: "unknown" });   // nothing changed, so no fresh look: still can't tell, and it holds
+      fs.rmSync(file);
+      await vi.waitFor(async () => expect(await hold.refresh()).toBeNull(), { timeout: 10_000, interval: 50 });
+      expect(hold.current()).toBeNull();   // nothing held: delivery and launches go ahead
+      expect(liveProbeCount("timer")).toBe(MAX_LIVE_PROBES);   // the stuck ones never ended
+      expect(maxTimer).toBeLessThanOrEqual(MAX_LIVE_PROBES);
+      expect(maxChange).toBeLessThanOrEqual(1);
+      expect(inDaemon).toBe(1);
+    } finally { hold.stop(); }
+    await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 15_000 });
+  }, 40_000);
+
+  it("a change child counts against its own slot until it exits: a second change waits for it, then is looked at", async () => {
+    await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 10_000 });
+    fs.writeFileSync(file, "");
+    expect(await childProbe(file, 100, "change", [process.execPath, "-e", "setTimeout(() => {}, 1500)"], "SIGCONT")).toMatchObject({ timedOut: true });
+    expect(liveProbeCount("change")).toBe(1);
+    expect(await childProbe(file, 5_000, "change")).toMatchObject({ refused: true, timedOut: true });
+    expect(await childProbe(file, 5_000, "timer")).toMatchObject({ timedOut: false, hold: { reason: "host" } });   // the timer's slots are its own
+    await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 5_000 });
+    expect(await childProbe(file, 5_000, "change")).toMatchObject({ timedOut: false, hold: { reason: "host" } });
+  }, 20_000);
+
+  it("the watcher child says when its watch is set and when the file changes, and ends when stopped", async () => {
+    fs.writeFileSync(file, "");
+    let changes = 0;
+    const w = childWatch(file, () => { changes++; });
+    try {
+      await vi.waitFor(() => expect(changes).toBeGreaterThanOrEqual(1), { timeout: 5_000 });   // ready
+      const seen = changes;
+      fs.rmSync(file);
+      await vi.waitFor(() => expect(changes).toBeGreaterThan(seen), { timeout: 5_000 });
+      expect(w.alive()).toBe(true);
+    } finally { w.stop(); }
+    expect(w.alive()).toBe(false);
   });
 
   it("in the background, a read that starts hanging replaces a clear answer with 'can't tell' instead of leaving it stale", async () => {
