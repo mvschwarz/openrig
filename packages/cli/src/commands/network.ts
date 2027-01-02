@@ -674,6 +674,8 @@ refuses them on other work.`)
           process.exitCode = 1;
           return;
         }
+        // The person's own file, holding null: said as it is, and the question goes without buttons (nothing refused).
+        if (humanQuestions === null) { console.error("The questions file holds null, so no buttons were read: the question is sent without them."); humanQuestions = undefined; }
       }
       const daemon = await client();
       if (!daemon) return;

@@ -670,20 +670,24 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // Through the binding that filed the copy first, when it's known; Core looks the request up on the binding named, so one it doesn't
       // find there (request_not_found: its receipt was carried to a successor; binding_not_found: that binding is gone) is looked for on
       // the preferred binding, then on each other one listed, before it's called refused. A copy with no binding recorded (filed
-      // uncertain before this, or adopted from another copy) starts at the preferred one. An ended binding answers binding_not_active,
-      // asked again like an unreachable hub.
+      // uncertain before this, or adopted from another copy) starts at the preferred one, and with none preferred (several networks,
+      // none this Studio's lead) it's still looked for on every listed one: the request id is enough, no network is chosen for new work.
+      // Not found anywhere is a refusal only when the whole list was read; with the list unread it may live on a binding not tried, so
+      // it's asked again. An ended binding answers binding_not_active, asked again like an unreachable hub.
       const b = await binding();
       const named = typeof filedOn === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(filedOn) ? filedOn : null;
-      if (!named && !b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
       const listed = await Promise.resolve(get("/api/network/bindings")).catch(() => null);
-      const others = ((l) => (Array.isArray(l) ? l : []).map((x) => x?.id).filter((id) => typeof id === "string"))(Array.isArray(listed?.body) ? listed.body : listed?.body?.bindings);
+      const list = listed?.status === 200 ? (Array.isArray(listed.body) ? listed.body : listed.body?.bindings) : null;
+      const others = (Array.isArray(list) ? list : []).map((x) => x?.id).filter((id) => typeof id === "string");
       const tries = [...new Set([named, b.binding?.id, ...others].filter((id) => typeof id === "string" && id))];
+      if (!tries.length) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
       let r = null, code = "";
       for (const id of tries) {
         r = await post(`/api/network/bindings/${encodeURIComponent(id)}/requests/${encodeURIComponent(requestId)}/answered-elsewhere`, {});
         code = typeof r?.body?.error === "string" && /^[a-z_]{1,60}$/.test(r.body.error) ? r.body.error : "";
         if (!(r?.status === 404 && (code === "request_not_found" || code === "binding_not_found"))) break;
       }
+      if (r?.status === 404 && (code === "request_not_found" || code === "binding_not_found") && !Array.isArray(list)) return { unknown: true, id: requestId };
       if (r?.status === 200) {
         // Not finished: the copy is still open on the network, or its close isn't confirmed. Core keeps the card's answer as it is, and
         // the next pass asks again (network-open: until it closes; unconfirmed: as a hub that didn't answer).

@@ -1017,6 +1017,31 @@ test("the write gate admits the ask and the close by their exact shapes, nothing
     assert.equal(closeIt(p, {}), false, p);
 });
 
+test("a close with no binding recorded looks on every listed binding even when none is preferred, and an unread list keeps it retryable", async () => {
+  const req = "qitem-20261223040400-0123456789abcdef";
+  const bind = (id, net, session) => ({ id, nodeId: "n1", localSession: session, hubSeat: "lead-agent@my-rig@host-abcd1234", connectionId: "c", networkId: net, state: "active" });
+  const world = ({ list, owner }) => {
+    const posts = [];
+    const n = createCoreNetwork({}, { get: async (p) => (p === "/api/network/bindings" ? list() : { status: 404, body: null }),
+      post: async (p) => { posts.push(p); const on = p.split("/")[4]; return on === owner ? { status: 200, body: { outcome: "answered-here" } } : { status: 404, body: { error: "request_not_found" } }; },
+      lead: "nobody-here", ownSeats: () => [], secret: Buffer.alloc(32, 7), log: () => {} });
+    return { n, posts };
+  };
+  // Two active bindings on different networks, neither this Studio's lead: none is preferred for new work. An adopted copy (no binding
+  // recorded) is still looked for on both, and found on the second.
+  const two = { status: 200, body: { bindings: [bind("netb-a", "netexample0000000000000000a1", "a@r"), bind("netb-b", "netexample0000000000000000b2", "b@r")] } };
+  const w = world({ list: () => two, owner: "netb-b" });
+  assert.deepEqual(await w.n.answeredElsewhere(req), { ok: true, id: req, outcome: "answered-here", already: false });
+  assert.deepEqual(w.posts.map((p) => p.split("/")[4]), ["netb-a", "netb-b"]);
+  // The list couldn't be read: not found on the binding it was filed on isn't a refusal, since it may live on one not read; asked again.
+  const u = world({ list: () => ({ status: 503, body: null }), owner: "netb-elsewhere" });
+  const r = await u.n.answeredElsewhere(req, "netb-filed");
+  assert.equal(r.unknown, true, JSON.stringify(r)); assert.equal(r.refused, undefined);
+  // A whole list read, found on none: refused, as before.
+  const x = world({ list: () => two, owner: "netb-elsewhere" });
+  assert.equal((await x.n.answeredElsewhere(req, "netb-a")).refused, true);
+});
+
 test("the network module: askOwnPerson and answeredElsewhere through Core's binding, mirror_taken's named copy, and an older Core read as unsupported", async () => {
   const posts = [], replies = [];
   const n = createCoreNetwork({}, { get: async (p) => p === "/api/network/bindings" ? { status: 200, body: { bindings: [{ id: "netb-1", nodeId: "n1", localSession: BOUND, hubSeat: "lead-agent@my-rig@host-abcd1234", connectionId: "c", networkId: "netexample0000000000000000c3", state: "active" }] } } : { status: 404, body: null },

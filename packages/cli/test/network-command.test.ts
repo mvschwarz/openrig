@@ -1027,6 +1027,20 @@ it("says a request's file may be up to 2 MiB, in --file and in the help's own wo
 });
 
 
+it("a questions file holding null says no buttons were read, and the question still goes, without them", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {}), err = vi.spyOn(console, "error").mockImplementation(() => {});
+  hubRequests();
+  const ask = join(home, "ask.md"); writeFileSync(ask, "Which audience?");
+  const file = join(home, "questions.json"); writeFileSync(file, "null");
+  vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
+  await cli().parseAsync(["node", "rig", "network", "request", "--requester-of", "work-1", "--human-questions-file", file, "--id", "q-2", "--body-file", ask, "--json"]);
+  const value = JSON.parse(String(out.mock.calls.at(-1)?.[0]));
+  expect(value).toMatchObject({ requesterOf: "work-1", requestId: "q-2", body: "Which audience?" });
+  expect(value).not.toHaveProperty("humanQuestions");
+  expect(err.mock.calls.map((c) => String(c[0])).join("\n")).toMatch(/holds null, so no buttons were read/);
+  expect(process.exitCode).toBeUndefined();
+});
+
 it("sends a questions file with --requester-of, for a check's person", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   hubRequests();

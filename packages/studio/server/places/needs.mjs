@@ -1031,7 +1031,8 @@ export async function handle(req, res, args) {
         const it = c.item(row); if (it?.ask?.recorded) forOthers.push({ ...it, stream: c.stream(it.workstream), answeredFor: classify(row.destinationSession, c.who) });
       };
       for (const id of cands) { const row = known(id); if (row) consider(row); }
-      // Never checked first, then the longest unchecked (stable otherwise), so the bound moves through every ask in turn.
+      // Never checked first, then the longest unchecked (stable otherwise): the bound moves through the asks it can't settle; a done
+      // ask past its hour sorts as never checked, in its old place (the wide-gap limit above).
       const lastChecked = (/** @type {string} */ id) => stillOpen.get(fkey(id)) ?? -1;
       const toRead = cands.filter((id) => !known(id)).map((id, i) => ({ id, i })).sort((x, y) => lastChecked(x.id) - lastChecked(y.id) || x.i - y.i).map((x) => x.id), askIds = toRead.slice(0, FOLLOW_READS);
       if (toRead.length > FOLLOW_READS) extra = { ...extra, answeredForBounded: true };   // more asks than one read follows: said, never silent
