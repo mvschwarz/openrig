@@ -1907,7 +1907,8 @@ type NoteTarget = { receipt: RequestRow; local: QueueItem } | null;
 /** Every note on a request this seat asked that hasn't reached the seat yet, oldest first, but the seat's own and those by a writer the
  *  team names as an agent (an agent's progress isn't a message on the hub). A writer whose kind can't be read now is delivered, by
  *  the name the hub gives it: failing open. -> whether every one is delivered (false: a create failed; the request is read again). */
-async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBinding, hub: HubSession, target: { receipt: RequestRow; local: QueueItem }, shown: HubItem): Promise<boolean> {
+async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBinding, hub: HubSession, target: { receipt: RequestRow; local: QueueItem }, shown: HubItem,
+  hubQuiet?: () => void): Promise<boolean> {
   const hubId = target.receipt.hub_qitem_id;
   const known = personConnections.get(binding.id) ?? new Map<string, boolean>();
   personConnections.set(binding.id, known);
@@ -1927,7 +1928,7 @@ async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBin
   const pn = shown.personNote;
   const latest = pn?.at ? candidates.find((n) => n.at === pn.at && n.text === pn.text.trim()) : undefined;
   if (latest?.byConnection) { known.set(latest.byConnection, true); personName.set(latest.byConnection, pn!.by); }
-  if (candidates.some((n) => !known.has(n.byConnection!))) await learnTeam(binding, hub, target.local.qitemId);
+  if (candidates.some((n) => !known.has(n.byConnection!)) && !(await learnTeam(binding, hub, target.local.qitemId))) hubQuiet?.();
   const writerName = noteWriterName;
   const agents = read.filter((n) => n.byConnection && n.byConnection !== binding.connectionId && known.get(n.byConnection) === false).length;
   const pending = candidates.filter((n) => known.get(n.byConnection!) !== false);
@@ -1943,8 +1944,9 @@ async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBin
 }
 
 /** Reads the hub's team once: whether each connection is a person's, and the name a person's goes by. A read that fails leaves the
- *  names the hub gives. */
-async function learnTeam(binding: NetworkBinding, hub: HubSession, localId: string): Promise<void> {
+ *  names the hub gives. -> false when the hub didn't answer it (unavailable: its deadline, or no connection), so a caller can stop
+ *  asking it more this round; the notes are still delivered either way. */
+async function learnTeam(binding: NetworkBinding, hub: HubSession, localId: string): Promise<boolean> {
   const known = personConnections.get(binding.id) ?? new Map<string, boolean>();
   personConnections.set(binding.id, known);
   try {
@@ -1952,8 +1954,10 @@ async function learnTeam(binding: NetworkBinding, hub: HubSession, localId: stri
       known.set(e.connection, e.person);
       if (e.person && e.name) personName.set(e.connection, e.name);
     }
+    return true;
   } catch (error) {
     console.warn(`[network] The team couldn't be read to tell who wrote notes on ${localId} (${error instanceof Error ? error.message : String(error)}); they're delivered by the names the hub gives.`);
+    return !(error instanceof HubError && error.kind === "unavailable");
   }
 }
 
@@ -2026,15 +2030,16 @@ async function deliverNetworkNote(deps: NetworkRequestDeps, binding: NetworkBind
  *  Each read is one bounded call on the hub, as withHub makes any (the connector's hub deadline, counted on the wall clock too): its
  *  connection, a session opened again included, and its calls end at the deadline. What a read's answers handed over before then is
  *  taken before its connection ends and delivered the same way; an answer cut off at the deadline is never read here, as any call's.
- *  When the hub doesn't answer a read, this round's remaining messages are delivered as they are, without a read, so a hub that has
- *  gone quiet holds the round for one deadline.
+ *  When the hub doesn't answer a call (a request's read, or the team's read of who wrote a note), this round's remaining messages are
+ *  delivered as they are, with no more calls, and the notes a read already gave are still delivered; so a hub that has gone quiet holds
+ *  the round for about one deadline. The team is read for a note's writer at most once a round.
  *  The message is delivered as it is, by its own id, only when the read can't settle it: no hub token, a read that fails, a note that
  *  couldn't be delivered, or a read with no note in the message's words by its writer. That's a second copy (the note may come again by
  *  its transition), never a lost one. Any other message goes to the binding's seat by its message id. */
 export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: NetworkBinding, messages: readonly HubCarriedMessage[], token?: string | null): Promise<void> {
   let total = 0, onRequest = 0, read = 0, copies = 0, other = 0;
   // Each message with the number of the batch it came in; a read remembers the batch it began in.
-  let batch = 0, quiet = false;
+  let batch = 0, quiet = false, teamLooked = false;
   const queue = messages.map((message) => ({ message, batch })), reads = new Map<string, { batch: number; item: HubItem }>();
   const more = (view: HubSession) => {
     const got = view.carried?.() ?? [];
@@ -2067,10 +2072,13 @@ export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: 
         const had = reads.get(hubId);
         let item = had && had.batch >= came ? had.item : undefined;
         if (!item) { const began = batch; item = await view.show(hubId); reads.set(hubId, { batch: began, item }); }
-        if (!item.notes?.length || !(await deliverRequestNotes(deps, binding, view, target, item))) return false;
+        if (!item.notes?.length || !(await deliverRequestNotes(deps, binding, view, target, item, () => { quiet = true; }))) return false;
         const inWords = item.notes.filter((n) => n.text === words);
         // A writer whose team name isn't known here yet (this daemon just started) is looked up, so its note is recognized.
-        if (inWords.some((n) => n.byConnection && !personName.has(n.byConnection))) await learnTeam(binding, view, target.local.qitemId);
+        if (!quiet && !teamLooked && inWords.some((n) => n.byConnection && !personName.has(n.byConnection))) {
+          teamLooked = true;
+          if (!(await learnTeam(binding, view, target.local.qitemId))) quiet = true;
+        }
         return inWords.some((n) => noteWriterName(n) === message.from.trim());
       });
       if (brought) { read++; continue; }

@@ -6686,12 +6686,13 @@ describe("network connector", () => {
       // note-only transition (with the latest as personNote). These wrap the fake hub's session with both, and its team with who's a person.
       const DANA = "conpersondanaaaaaaaaaaaaaaaaa", LEE = "conpersonleeaaaaaaaaaaaaaaaaa", AGENT = "conagentpeeraaaaaaaaaaaaaaaaa";
       const notes = new Map<string, Array<{ id: string; at: string; by: string; byConnection: string | null; text: string }>>();
-      let carry: HubCarriedMessage[] = [], teamReads = 0, teamFails = 0;
+      // teamHangs: the hub-client module whose HubError the quiet hub throws (a fresh module after vi.resetModules has its own class).
+      let carry: HubCarriedMessage[] = [], teamReads = 0, teamFails = 0, teamHangs: false | { HubError: typeof HubError } = false;
       const unreadable = new Set<string>();
       // What a read hands over with its own answer (the hub's carried messages ride every result), and a read held until released.
       const handsOver = new Map<string, () => HubCarriedMessage[]>(), held = new Map<string, Promise<void>>();
       beforeEach(() => {
-        notes.clear(); carry = []; teamReads = 0; teamFails = 0; unreadable.clear(); handsOver.clear(); held.clear();
+        notes.clear(); carry = []; teamReads = 0; teamFails = 0; teamHangs = false; unreadable.clear(); handsOver.clear(); held.clear();
         deps.connect = async (url, token, signal) => {
           const session = await hub.connect(url, token, signal);
           const mine = carry; carry = [];
@@ -6708,6 +6709,11 @@ describe("network connector", () => {
             },
             team: async (rig?: string) => {
               teamReads++;
+              // A hub gone quiet: the read waits until its caller's deadline ends it.
+              if (teamHangs) await new Promise<never>((_, reject) => {
+                const quiet = () => reject(new teamHangs.HubError("unavailable", "The hub didn't answer."));
+                if (signal?.aborted) quiet(); else signal?.addEventListener("abort", quiet, { once: true });
+              });
               if (teamFails > 0) { teamFails--; throw new HubError("unavailable", "The hub didn't answer."); }
               const t = await session.team(rig) as Record<string, unknown>;
               return { ...t, seats: [...((t.seats as unknown[]) ?? []), { connection: DANA, kind: "person", label: "Dana" }, { connection: LEE, kind: "person", label: "Lee" },
@@ -7076,6 +7082,37 @@ describe("network connector", () => {
           await new Promise<void>((r) => server.close(() => r()));
         }
       }, 20_000);
+
+      it("a hub that stops answering the team read costs one deadline: the notes read are delivered, and later messages go as they are with no more calls", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-quiet");
+        await send(b.id, "req-quiet");
+        await pass(b.id);
+        repo.update({ qitemId: "req-quiet", actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+        await pass(b.id);
+        // Three earlier notes by Dana, not delivered here yet, and a latest one by Lee (which names only Lee); all on the hub's request.
+        const t0 = Date.now(), at = (i: number) => new Date(t0 + i * 1_000).toISOString();
+        const dana = ["First.", "Second.", "Third."].map((text, i) => ({ text, at: at(i), tr: `tr-quiet${i}`, msg: `msg-quiet${i}` }));
+        for (const n of dana) writeNote(hubId, n);
+        (notes.get(hubId) ?? notes.set(hubId, []).get(hubId)!).push({ id: "tr-quiet-lee", at: at(3), by: "person@n-net", byConnection: LEE, text: "Last." });
+        carry = dana.map((n) => copyOf(hubId, "Dana", n.at, n.text, n.msg));
+        // Who wrote what isn't known yet (this daemon just started), and the hub stops answering its team read.
+        vi.resetModules();
+        const fresh = await import("../src/domain/network/network-connector.js");
+        teamHangs = { HubError: (await import("../src/domain/network/hub-client.js")).HubError };
+        const was = deps.hubTimeoutMs;
+        deps.hubTimeoutMs = 300;
+        const warn = vi.spyOn(console, "warn"), began = Date.now();
+        try { await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!); } finally { deps.hubTimeoutMs = was; }
+        const took = Date.now() - began, lines = warn.mock.calls.map((c) => String(c[0]));
+        warn.mockRestore();
+        // The pass's own team read waits out one deadline too; the notes' writer is looked up once, not once per message.
+        expect(lines.filter((l) => l.includes("to tell who wrote notes"))).toHaveLength(1);
+        expect(took).toBeLessThan(1_000);
+        expect(lines.find((l) => l.includes("Messages the hub handed"))).toContain("delivered as they are 3");
+        // Every note the read gave is delivered once by its transition (by the hub's name for the writer, as the team couldn't say).
+        const byTransition = delivered().filter((i) => i.qitemId.startsWith("qitem-netnote-")).map((i) => i.summary);
+        for (const words of ["First.", "Second.", "Third.", "Last."]) expect(byTransition.filter((x) => x.endsWith(`: ${words}`))).toHaveLength(1);
+      });
 
       it("a copy whose request can't be read now is delivered as it is, once, so the note isn't lost", async () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-unread");
