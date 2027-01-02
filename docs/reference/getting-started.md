@@ -1730,9 +1730,17 @@ If the connection drops after you request a workflow start, the daemon may have
 already created the instance and its entry packet. Repeating an ordinary
 `rig workflow instantiate` can create another run.
 
-For ordinary starts, choose and save a unique tag for each intended run before
-calling `instantiate`. For example, add `--tags request:review-20261123-01` and
-look for that tag on the same daemon before deciding whether to retry.
+For an ordinary start, choose and save a key for each intended run and pass it
+with `--operation-key <key>`. If the response is lost, run
+`rig workflow operation <key>` on the same daemon: it shows the committed
+instance and its entry packet, or says nothing was committed for that key. If you
+retry the original command, reuse the same key: the same request returns the run
+it already created instead of starting another, and a different request with
+that key is refused.
+
+For a start without a key, choose and save a unique tag for each intended run
+before calling `instantiate`. For example, add `--tags request:review-20261123-01`
+and look for that tag on the same daemon before deciding whether to retry.
 
 ```bash
 rig workflow list --name review-flow --tag request:review-20261123-01 --json
