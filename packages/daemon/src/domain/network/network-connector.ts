@@ -24,7 +24,7 @@ import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type Netw
 import { connectMcpHub, keptHubConnect, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
-import { askingPerson, carriedRequesterWaitNote, deliverCarriedMessages, carriedRequesterWaitVersion, FINAL_ITEM_HOPS, finalItem, handoffChain, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
+import { askingPerson, carriedRequesterWaitNote, deliverCarriedMessages, takeLeftCarried, carriedRequesterWaitVersion, FINAL_ITEM_HOPS, finalItem, handoffChain, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
 import { recordedSeatAddress } from "../seat-address-identity.js";
 import { keyRefusedWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
@@ -639,7 +639,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   } finally {
     deadline.end();
     // The direct messages the hub handed over with this pass's results, whatever the pass came to: the hub marked them shown.
-    const carried = hub?.carried?.() ?? [];
+    // With what earlier calls' answers left for this binding (a route's read, a write the queue refused then).
+    const carried = [...takeLeftCarried(binding.id), ...(hub?.carried?.() ?? [])];
     if (carried.length) await deliverCarriedMessages(deps, binding, carried, token).catch((error) => console.warn(`[network] Carried messages for ${binding.id} weren't delivered:`, error));
     await hub?.end();
   }

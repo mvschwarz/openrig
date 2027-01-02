@@ -7283,6 +7283,77 @@ describe("network connector", () => {
         expect(delivered()).toHaveLength(1);
         expect(noteLines("req-retry")).toEqual(["Dana, on the network: One question first."]);
       });
+
+      // A request closed here, the hub's still open: no pass reads it again, so a person's note on it comes only as a carried message.
+      const closedHere = async (b: ReturnType<typeof bind>, id: string) => {
+        await send(b.id, id);
+        await pass(b.id);
+        repo.update({ qitemId: id, actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+        await pass(b.id);
+        return networkHubRequestId(b, id);
+      };
+
+      // Red before: a read for a route (the peers list here) handed over the hub's message and ended its view without delivering it,
+      // and nothing read the request again.
+      it("a message a route's read carried is delivered: at once with the queue at hand, else by the next pass", async () => {
+        const b = bind(), X = await closedHere(b, "req-route"), Y = await closedHere(b, "req-route-2");
+        note(X, DANA, "Add the date.");
+        carry = [copyOf(X, "Dana", lastAt(X), "Add the date.")];
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await listNetworkPeers(deps, bindings.get(b.id)!);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Add the date."]);
+        // A route with no queue at hand: the binding's next pass delivers it.
+        note(Y, DANA, "And the version.");
+        carry = [copyOf(Y, "Dana", lastAt(Y), "And the version.")];
+        await listNetworkPeers({ home: deps.home, connect: deps.connect }, bindings.get(b.id)!);
+        expect(danaSaid()).toHaveLength(1);
+        await pass(b.id);
+        await pass(b.id);
+        warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Add the date.", "Dana noted on your network request: And the version."]);
+      });
+
+      // Red before: the note and the message's own copy both failed to be written, the message was spent, and the request was settled,
+      // so nothing brought it again.
+      it("a note on a request closed here that can't be written now stays owed: a later pass reads the request and delivers it, once", async () => {
+        const b = bind(), X = await closedHere(b, "req-owed-closed");
+        note(X, DANA, "Check the totals.");
+        const create = repo.create.bind(repo);
+        let failing = true, failed = 0;
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (failing && (input.qitemId?.startsWith("qitem-netnote-") || input.qitemId?.startsWith("qitem-netmsg-"))) { failed++; throw new Error("disk full"); }
+          return create(input);
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        carry = [copyOf(X, "Dana", lastAt(X), "Check the totals.")];
+        await pass(b.id);
+        expect(failed).toBeGreaterThanOrEqual(2);
+        expect(delivered()).toEqual([]);
+        failing = false;
+        await pass(b.id);
+        await pass(b.id);
+        spy.mockRestore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Check the totals."]);
+        expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-owed-closed'").get()).toEqual({ settled: 1, outcome: "local_closed" });
+      });
+
+      // Red before: the latest person's note was matched by time and words alone, so Dana's note (the first alike) was cached as Lee's.
+      it("two people's same words in one hub millisecond, the team unreadable: neither is named as the other, and both arrive", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-alike");
+        await send(b.id, "req-alike");
+        const at = "2026-06-01T10:00:00.000Z";
+        notes.set(hubId, [{ id: "tr-alike-d", at, by: "dana@n-net", byConnection: DANA, text: "Approved." },
+          { id: "tr-alike-l", at, by: "lee@n-net", byConnection: LEE, text: "Approved." }]);
+        teamFails = 99;
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        // A cold daemon: no writer learned before.
+        vi.resetModules();
+        const fresh = await import("../src/domain/network/network-connector.js");
+        await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
+        await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
+        warn.mockRestore();
+        expect(delivered().map((i) => i.summary)).toEqual(["dana noted on your network request: Approved.", "lee noted on your network request: Approved."]);
+      });
     });
 
     it("a create whose answer was lost is found by its id on the next pass: one hub item, and its answer closes the local item", async () => {
@@ -10515,6 +10586,35 @@ describe("network connector", () => {
         expect(jobs.getById(after.ref)).toMatchObject({ targetSession: NEW, intervalSeconds: 3600, state: "active", lastEvaluationAt: started });
         expect(jobs.getById(after.ref)!.specYaml).toContain(waitId);
         expect(jobs.getById(before.ref)!.state).not.toBe("active");
+      });
+
+      // Red before: a note on the request went to the request's author, the retired seat, though its wait had moved to the new one.
+      // The second: the new seat hands the wait on, deliberately, while the read that brings the note waits on the hub.
+      it.each(["the new seat", "the seat the new one handed the wait to while the read was on its way"] as const)("a person's note on a request whose wait was carried to the new seat reaches %s, once, and nothing at the old address", async (to) => {
+        const { held, oldNode, lab } = await heldSeat();
+        const waitId = await unansweredRequest(held, oldNode);
+        const hubId = "qitem-netout-unanswered";
+        hub.add(hubId, "Review the release notes", PEER, PEER_CONNECTION);
+        relaunchRenamed(lab, oldNode);
+        expect((await carry(NEW, held.id)).body.carried.moved).toContainEqual({ from: waitId, to: waitId });
+        const REVIEWER = "dev-reviewer@lab";
+        let handOn = to !== "the new seat";
+        const plain = deps.connect!;
+        deps.connect = async (url, token, signal) => {
+          const session = await plain(url, token, signal);
+          return { ...session, show: async (id: string) => {
+            const it = await session.show(id);
+            if (id === hubId && handOn) { handOn = false; await repo.handoff({ qitemId: waitId, fromSession: NEW, toSession: REVIEWER, nudge: false }); }
+            return id !== hubId ? it : { ...it, notes: [{ id: "tr-carried-note", at: "2026-06-01T10:00:00.000Z", by: "dana@n-net", byConnection: "con_dana", text: "Use the new template." }],
+              personNote: { by: "Dana", at: "2026-06-01T10:00:00.000Z", text: "Use the new template." } };
+          } };
+        };
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await pass(held.id);
+        await pass(held.id);
+        warn.mockRestore();
+        const notesHere = db.prepare("SELECT qitem_id FROM queue_items WHERE qitem_id LIKE 'qitem-netnote-%'").all().map((r: any) => repo.getById(r.qitem_id)!);
+        expect(notesHere.map((i) => [i.destinationSession, i.summary])).toEqual([[to === "the new seat" ? NEW : REVIEWER, "Dana noted on your network request: Use the new template."]]);
       });
 
       // Red before: only a wait on a question to its requester went on at the new item; any other was handed over pending,

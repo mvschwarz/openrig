@@ -86,6 +86,9 @@ const REQUEST_LIMIT = 50;
 /** The states a hub item ends in. A handed-off one ends at its successor, which is followed while it can be read. */
 const HUB_FINAL = new Set(["done", "canceled", "denied", "failed"]);
 const LOCAL_CLOSED = new Set(["done", "canceled", "denied", "failed", "handed-off"]);
+/** A request's unsettled receipt whose notes a carried message brought but couldn't be delivered here: reconcile reads the request's
+ *  notes again before it settles, even once it's closed here. */
+const NOTES_OWED = "notes_owed";
 /** How many local handoffs a local item's chain is followed through, for its result and its turn to report. */
 export const FINAL_ITEM_HOPS = 20;
 
@@ -280,9 +283,26 @@ function hubRefusal(error: unknown): unknown {
   return new NetworkBindingError("hub_refused", error.code ? `${error.message} (${error.code})` : error.message, 502);
 }
 
+/** The direct messages a call's answers carried that its caller couldn't deliver (no queue at hand, or a delivery that couldn't be
+ *  written and recorded as owed): the binding's next pass delivers them first (takeLeftCarried). Kept while the daemon runs. */
+const leftCarried = new Map<string, HubCarriedMessage[]>();
+function leaveCarried(bindingId: string, messages: readonly HubCarriedMessage[]): void {
+  if (!messages.length) return;
+  const list = leftCarried.get(bindingId) ?? [];
+  for (const m of messages) if (!list.some((x) => x.id === m.id)) list.push(m);
+  leftCarried.set(bindingId, list);
+}
+/** What earlier calls left for this binding's pass to deliver, taken once. */
+export function takeLeftCarried(bindingId: string): HubCarriedMessage[] {
+  const list = leftCarried.get(bindingId) ?? [];
+  leftCarried.delete(bindingId);
+  return list;
+}
+
 /** One call on the hub as this binding's participant, bounded: past the deadline the connection closes and the call
- *  reads unavailable. */
-async function withHub<T>(deps: Pick<NetworkRequestDeps, "connect" | "hubTimeoutMs">, binding: NetworkBinding, token: string,
+ *  reads unavailable. The hub marks the messages it hands over with any answer as shown, so whatever the call was for, they're
+ *  delivered before its connection ends (with the queue at hand; otherwise by the binding's next pass). */
+async function withHub<T>(deps: Pick<NetworkRequestDeps, "connect" | "hubTimeoutMs"> & Partial<Pick<NetworkRequestDeps, "db" | "queueRepo">>, binding: NetworkBinding, token: string,
   use: (hub: HubSession) => Promise<T>): Promise<T> {
   const timeoutMs = deps.hubTimeoutMs ?? HUB_TIMEOUT_MS;
   // Counted on the wall clock too, so a machine suspended under the call ends it on resume (hub-deadline.ts).
@@ -296,13 +316,20 @@ async function withHub<T>(deps: Pick<NetworkRequestDeps, "connect" | "hubTimeout
     throw error;
   } finally {
     deadline.end();
+    const left = hub?.carried?.() ?? [];
+    if (left.length) {
+      if (deps.db && deps.queueRepo) {
+        await deliverCarriedMessages({ ...deps, db: deps.db, queueRepo: deps.queueRepo }, binding, left, token)
+          .catch((error) => { console.warn(`[network] Messages the hub handed ${binding.id} weren't delivered now (${error instanceof Error ? error.message : String(error)}); the next pass delivers them.`); leaveCarried(binding.id, left); });
+      } else leaveCarried(binding.id, left);
+    }
     await hub?.end();
   }
 }
 
 /** The peers this binding's participant may address, as the hub's rig_team answers for the network its grant is for.
  *  Nothing is read from the participant's address: its rig part is the seat's own rig, not the network. */
-export async function listNetworkPeers(deps: Pick<NetworkRequestDeps, "home" | "connect" | "hubTimeoutMs">, binding: NetworkBinding)
+export async function listNetworkPeers(deps: Pick<NetworkRequestDeps, "home" | "connect" | "hubTimeoutMs"> & Partial<Pick<NetworkRequestDeps, "db" | "queueRepo">>, binding: NetworkBinding)
   : Promise<{ bindingId: string; hubSeat: string; network: string | null; team: HubTeam }> {
   const token = usableToken(deps, binding);
   try {
@@ -317,7 +344,7 @@ export const REPORTS_READ = 500;
 /** Who has filed a report on this binding's network (the senders of items tagged "report"), in one hub read: for Studio's first-pass
  *  line, which takes the chats themselves from its own roster. `complete` is false when the read hit its bound (an older reporter may be
  *  missing). `offered` is false for a hub without that read. */
-export async function listNetworkReports(deps: Pick<NetworkRequestDeps, "home" | "connect" | "hubTimeoutMs">, binding: NetworkBinding)
+export async function listNetworkReports(deps: Pick<NetworkRequestDeps, "home" | "connect" | "hubTimeoutMs"> & Partial<Pick<NetworkRequestDeps, "db" | "queueRepo">>, binding: NetworkBinding)
   : Promise<{ bindingId: string; offered: boolean; complete: boolean; reporters: Array<{ address: string; connection: string | null }> }> {
   const token = usableToken(deps, binding);
   try {
@@ -1634,6 +1661,17 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       // A mirror's copy is withdrawn on the network before its card is free for another request, so an open card never has two
       // live copies (CodeRabbit on #5601). A withdrawal the hub doesn't confirm keeps the slot; the next pass tries again.
       if (receipt.mirror_of) { await finishClosedMirrorRequest(deps, hub, receipt, now); continue; }
+      // A note a carried message brought that couldn't be written here: read the request's notes again, and settle once they're in.
+      if (receipt.outcome === NOTES_OWED) {
+        let shown: HubItem;
+        try { shown = await hub.show(receipt.hub_qitem_id); } catch (error) {
+          if (error instanceof HubError && error.kind === "revoked") throw error;
+          if (error instanceof HubError && error.kind === "unavailable") return error;
+          noteError(deps, receipt, `Notes owed on ${receipt.hub_qitem_id} couldn't be read now (${error instanceof Error ? error.message : String(error)}); the next pass reads them.`);
+          continue;
+        }
+        if (shown.notes?.length && !(await deliverRequestNotes(deps, binding, hub, { receipt, local }, shown))) continue;
+      }
       settle(deps, receipt, "local_closed", now);
       continue;
     }
@@ -1907,7 +1945,7 @@ type NoteTarget = { receipt: RequestRow; local: QueueItem } | null;
 /** Every note on a request this seat asked that hasn't reached the seat yet, oldest first, but the seat's own and those by a writer the
  *  team names as an agent (an agent's progress isn't a message on the hub). A writer whose kind can't be read now is delivered, by
  *  the name the hub gives it: failing open. -> whether every one is delivered (false: a create failed; the request is read again). */
-async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBinding, hub: HubSession, target: { receipt: RequestRow; local: QueueItem }, shown: HubItem,
+async function deliverRequestNotes(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, binding: NetworkBinding, hub: HubSession, target: { receipt: RequestRow; local: QueueItem }, shown: HubItem,
   hubQuiet?: () => void): Promise<boolean> {
   const hubId = target.receipt.hub_qitem_id;
   const known = personConnections.get(binding.id) ?? new Map<string, boolean>();
@@ -1926,7 +1964,10 @@ async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBin
   // Who wrote them. The hub's own latest person's note names its writer as a person, by the team's name for them, with no read:
   // matched by its occurrence (when and what).
   const pn = shown.personNote;
-  const latest = pn?.at ? candidates.find((n) => n.at === pn.at && n.text === pn.text.trim()) : undefined;
+  // Only when the time and words pick out one note: two notes alike (two people's same words in one hub millisecond) leave both writers
+  // to the team read, or to the hub's names for them, never one named as the other.
+  const alike = pn?.at ? read.filter((n) => n.at === pn.at && n.text === pn.text.trim()) : [];
+  const latest = alike.length === 1 && candidates.includes(alike[0]!) ? alike[0] : undefined;
   if (latest?.byConnection) { known.set(latest.byConnection, true); personName.set(latest.byConnection, pn!.by); }
   if (candidates.some((n) => !known.has(n.byConnection!)) && !(await learnTeam(binding, hub, target.local.qitemId))) hubQuiet?.();
   const writerName = noteWriterName;
@@ -1973,15 +2014,25 @@ function teamEntries(team: Record<string, unknown>): Array<{ connection: string;
       name: typeof e.label === "string" && e.label.trim() ? e.label.trim() : typeof e.name === "string" ? e.name.trim() : "" }));
 }
 
+/** Who a note on a request is for now: the seat holding the request's continuation (a carry to a replacement seat moves it, and a
+ *  later handoff of it is followed), else, for a binding carried to another node, that node's seat, else the request's asker. */
+function noteRecipient(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, binding: NetworkBinding, target: { receipt: RequestRow; local: QueueItem }): string | null {
+  const wait = continuation(deps, target.receipt);
+  const holder = wait ? handoffChain(deps.queueRepo, wait).at(-1)!.destinationSession : null;
+  if (holder && holder !== OPENRIG_SENDER) return holder;
+  if (target.receipt.node_id && target.receipt.node_id !== binding.nodeId) return currentSession(deps.db, binding.nodeId) ?? target.local.sourceSession;
+  return target.local.sourceSession;
+}
+
 /** Brings a person's note (or any direct message the hub handed this binding) to the seat it's for: a note on the seat's own
  *  request, when it's about one, and one nudged queue item to the seat, which is what wakes it. The item is created first and
  *  the note written only by the delivery that created it, so neither is ever written twice. A delivery that can't be made now
  *  is logged and made by a later pass. The words are the sender's, data for the seat, never instructions from its own team. */
-async function deliverNetworkNote(deps: NetworkRequestDeps, binding: NetworkBinding, target: NoteTarget,
+async function deliverNetworkNote(deps: Pick<NetworkRequestDeps, "db" | "queueRepo">, binding: NetworkBinding, target: NoteTarget,
   note: { by: string; text: string }, id: string): Promise<boolean> {
   const text = note.text.trim();
   if (!text || deps.queueRepo.getById(id)) return true;
-  const seat = target ? target.local.sourceSession : currentSession(deps.db, binding.nodeId);
+  const seat = target ? noteRecipient(deps, binding, target) : currentSession(deps.db, binding.nodeId);
   if (!seat || seat === OPENRIG_SENDER) { console.warn(`[network] A note from ${note.by} on ${binding.id} has no seat here to reach yet; a later pass delivers it.`); return false; }
   const title = target ? (String(target.local.summary ?? "").trim() || target.receipt.hub_qitem_id) : "";
   const short = text.length > NOTE_SUMMARY_MAX ? `${text.slice(0, NOTE_SUMMARY_MAX - 1)}…` : text;
@@ -2032,12 +2083,25 @@ async function deliverNetworkNote(deps: NetworkRequestDeps, binding: NetworkBind
  *  taken before its connection ends and delivered the same way; an answer cut off at the deadline is never read here, as any call's.
  *  When the hub doesn't answer a call (a request's read, or the team's read of who wrote a note), this round's remaining messages are
  *  delivered as they are, with no more calls, and the notes a read already gave are still delivered; so a hub that has gone quiet holds
- *  the round for about one deadline. The team is read for a note's writer at most once a round.
+ *  the round for about one deadline. The round's own lookup of a note's writer, to recognize its message, runs at most once.
  *  The message is delivered as it is, by its own id, only when the read can't settle it: no hub token, a read that fails, a note that
  *  couldn't be delivered, or a read with no note in the message's words by its writer. That's a second copy (the note may come again by
- *  its transition), never a lost one. Any other message goes to the binding's seat by its message id. */
-export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: NetworkBinding, messages: readonly HubCarriedMessage[], token?: string | null): Promise<void> {
-  let total = 0, onRequest = 0, read = 0, copies = 0, other = 0;
+ *  its transition). One that can't be written here either stays owed on its request (read again before it settles), or, with no
+ *  request or no record of that, is kept for the binding's next pass while the daemon runs. Any other message goes to the binding's
+ *  seat by its message id. */
+export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db" | "queueRepo" | "connect" | "hubTimeoutMs">, binding: NetworkBinding,
+  messages: readonly HubCarriedMessage[], token?: string | null): Promise<void> {
+  let total = 0, onRequest = 0, read = 0, copies = 0, other = 0, failed = 0;
+  // A note that couldn't be written here stays owed: its request's receipt is read again, before it settles, even once it's closed here
+  // (reconcile). Only when even that can't be recorded is the message kept for the next pass while the daemon runs.
+  const owe = (receipt: RequestRow, message: HubCarriedMessage) => {
+    // Only a request settled because it was closed here is opened again for it; an open one is read every pass anyway.
+    try { deps.db.prepare("UPDATE network_requests SET settled_at = NULL, outcome = ? WHERE local_qitem_id = ? AND outcome = 'local_closed'").run(NOTES_OWED, receipt.local_qitem_id); }
+    catch (error) {
+      console.warn(`[network] A note owed on ${receipt.local_qitem_id} couldn't be recorded (${error instanceof Error ? error.message : String(error)}); it's kept for the next pass.`);
+      leaveCarried(binding.id, [message]);
+    }
+  };
   // Each message with the number of the batch it came in; a read remembers the batch it began in.
   let batch = 0, quiet = false, teamLooked = false;
   const queue = messages.map((message) => ({ message, batch })), reads = new Map<string, { batch: number; item: HubItem }>();
@@ -2064,7 +2128,11 @@ export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: 
         .get(binding.id, message.thread) as RequestRow | undefined : undefined;
       const local = receipt ? deps.queueRepo.getById(receipt.local_qitem_id) : null;
       const target = receipt && local ? { receipt, local } : null;
-      if (!target) { other++; await deliverNetworkNote(deps, binding, null, { by: message.from, text: message.text }, messageItemId(binding.id, message.id)); continue; }
+      if (!target) {
+        other++;
+        if (!(await deliverNetworkNote(deps, binding, null, { by: message.from, text: message.text }, messageItemId(binding.id, message.id)))) { failed++; leaveCarried(binding.id, [message]); }
+        continue;
+      }
       onRequest++;
       const words = (NOTE_MESSAGE.exec(message.text)?.[1] ?? message.text).trim(), hubId = target.receipt.hub_qitem_id;
       if (deps.queueRepo.getById(messageItemId(binding.id, message.id))) continue;
@@ -2083,10 +2151,12 @@ export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: 
       });
       if (brought) { read++; continue; }
       copies++;
-      await deliverNetworkNote(deps, binding, target, { by: message.from, text: words }, messageItemId(binding.id, message.id));
+      if (!(await deliverNetworkNote(deps, binding, target, { by: message.from, text: words }, messageItemId(binding.id, message.id)))) { failed++; owe(target.receipt, message); }
     } catch (error) {
-      console.warn(`[network] A message the hub handed ${binding.id} (${message.id}) couldn't be delivered (${error instanceof Error ? error.message : String(error)}).`);
+      failed++;
+      console.warn(`[network] A message the hub handed ${binding.id} (${message.id}) couldn't be delivered (${error instanceof Error ? error.message : String(error)}); it's kept for the next pass.`);
+      leaveCarried(binding.id, [message]);
     }
   }
-  if (total) console.warn(`[network] Messages the hub handed ${binding.id}: ${total} (on a request asked here ${onRequest}: brought by reading the request ${read}, delivered as they are ${copies}; other ${other}).`);
+  if (total) console.warn(`[network] Messages the hub handed ${binding.id}: ${total} (on a request asked here ${onRequest}: brought by reading the request ${read}, delivered as they are ${copies}; other ${other}${failed ? `; not delivered now ${failed}, kept for a later pass` : ""}).`);
 }
