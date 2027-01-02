@@ -237,6 +237,8 @@ export interface CodexAdapterFsOps {
   exists(path: string): boolean;
   mkdirp(path: string): void;
   listFiles?(dirPath: string): string[];
+  /** Non-recursive direct directory listing (avoids traversing subdirectories like sessions/ or caches). */
+  readdir?(dirPath: string): string[];
   /** Source file permission bits (for mode-preserving projection). Optional: mode preservation is a no-op if absent. */
   statMode?(path: string): number;
   /** Apply permission bits to a file (for mode-preserving projection). Optional: no-op if absent. */
@@ -1043,13 +1045,17 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         try {
           // A move touches two native files and the captured choices. Restore only bytes we observed or wrote.
           const parkedPath = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
+          const profilePaths = codexProfileConfigPaths(this.fs, configPath);
           const before = new Map<string, string | undefined>([
             [configPath, existing], [hooksPath, this.fs.readFile(hooksPath)], [parkedPath, readOwnedCodexRecord(parkedPath)],
+            ...profilePaths.map((file): [string, string | undefined] => [file, this.fs.readFile(file)]),
           ]);
           const known = new Map([...before].map(([file, content]) => [file, new Set([content])]));
           recordMoveWrite = (file, content) => { known.get(file)?.add(content); };
           rollbackMove = () => {
-            const order = useJson ? [hooksPath, configPath, parkedPath] : [configPath, hooksPath, parkedPath];
+            const order = useJson
+              ? [hooksPath, configPath, ...profilePaths, parkedPath]
+              : [configPath, hooksPath, ...profilePaths, parkedPath];
             for (const file of order) {
               try {
                 const current = file === parkedPath ? readOwnedCodexRecord(file) : this.fs.exists(file) ? this.fs.readFile(file) : undefined;
@@ -1501,28 +1507,90 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         const expected = parseToml(updated) as { hooks?: Record<string, unknown> };
         const beforeState = codexHookStateOf(before);
         const nextParked = new Set(parked);
-        let config = updated;
+        const moves: HookStateMove[] = [];
+        const blockMatch = new RegExp(
+          `\\n*${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_BEGIN)}([\\s\\S]*?)${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_END)}[ \\t]*\\n?`,
+          "m"
+        ).exec(existing);
+        let blockRange: { beginLine: number; endLine: number; sections: TomlSection[] } | null = null;
+        if (blockMatch) {
+          const beginOffset = existing.indexOf(OPENRIG_ACTIVITY_HOOKS_BEGIN, blockMatch.index);
+          const endOffset = beginOffset + OPENRIG_ACTIVITY_HOOKS_BEGIN.length + blockMatch[1]!.length;
+          blockRange = {
+            beginLine: existing.slice(0, beginOffset).split("\n").length - 1,
+            endLine: existing.slice(0, endOffset).split("\n").length - 1,
+            sections: tomlSections(existing, current),
+          };
+        }
         for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
           const groups = before.hooks?.[event];
           if (!Array.isArray(groups)) continue;
-          const kept = groups.flatMap((group, index) => runsOnlyOpenRigRelay(group, current) ? [] : [index]);
+          const groupSections = blockRange?.sections.filter(
+            (s) => s.path.length === 2 && s.path[0] === "hooks" && s.path[1] === event
+          );
+          const kept = blockRange && groupSections && groupSections.length === groups.length
+            ? groups.flatMap((_, index) => {
+                const s = groupSections[index]!;
+                return s.openRig && s.header > blockRange.beginLine && s.header < blockRange.endLine ? [] : [index];
+              })
+            : groups.flatMap((group, index) => runsOnlyOpenRigRelay(group, current) ? [] : [index]);
           if (kept.length === groups.length || !isDeepStrictEqual(expected.hooks?.[event] ?? [], kept.map(index => groups[index]))) continue;
           const newIndexOf = (index: number) => index >= groups.length ? index : kept.indexOf(index) < 0 ? null : kept.indexOf(index);
           for (const source of codexHookSourcePaths(configPath)) {
             const prefix = `${source}:${CODEX_HOOK_EVENT_KEY_LABEL[event]}:`;
-            if (groups.some((group, index) => runsOnlyOpenRigRelay(group, current) && beforeState[`${prefix}${index}:0`]?.enabled === false)) nextParked.add(event);
-            config = rekeyCodexHookStateText(config, prefix, newIndexOf);
-            if (expected.hooks?.state) expected.hooks.state = rekeyCodexHookState(codexHookStateOf(expected), prefix, newIndexOf);
+            if (groups.some((_, index) => kept.indexOf(index) < 0 && beforeState[`${prefix}${index}:0`]?.enabled === false)) nextParked.add(event);
+            moves.push({ prefix, newIndexOf });
           }
         }
-        if (!sameToml(withoutEmptyHookTables(parseToml(config)), withoutEmptyHookTables(expected))) throw new Error("inline activity-hook state couldn't be moved exactly");
+        const config = rekeyTomlHookState(updated, moves);
+        const profileUpdates: Array<{ path: string; before: string; after: string }> = [];
+        if (moves.length > 0) {
+          for (const profilePath of codexProfileConfigPaths(this.fs, configPath)) {
+            const beforeProfile = this.fs.readFile(profilePath);
+            const afterProfile = rekeyTomlHookState(beforeProfile, moves);
+            if (afterProfile !== beforeProfile) {
+              profileUpdates.push({ path: profilePath, before: beforeProfile, after: afterProfile });
+            }
+          }
+        }
         if (!this.writeParkedActivityHookDisables(configPath, nextParked, onWrite) && nextParked.size > 0) {
           throw new Error("the captured disable could not be saved");
         }
-        try { onWrite?.(configPath, config); this.writeCodexConfig(configPath, config); }
-        catch (error) {
-          // These inline groups are still live. Their newly captured disables must not outlive a failed removal.
-          writeOwnedCodexRecord(parkedPath, savedParked);
+        let configWritten = false;
+        const writtenProfiles: Array<{ path: string; before: string; after: string }> = [];
+        const rollbackFailed: string[] = [];
+        try {
+          onWrite?.(configPath, config);
+          this.writeCodexConfig(configPath, config);
+          configWritten = true;
+          for (const p of profileUpdates) {
+            onWrite?.(p.path, p.after);
+            this.writeCodexConfig(p.path, p.after);
+            writtenProfiles.push(p);
+          }
+        } catch (error) {
+          // These inline groups are still live. Roll back any writes from this pass.
+          for (const p of [...writtenProfiles].reverse()) {
+            try { this.writeCodexConfig(p.path, p.before); } catch (re) {
+              rollbackFailed.push(p.path);
+              console.error(`[openrig] codex activity hook rollback failed for ${p.path}: ${(re as Error).message}`);
+            }
+          }
+          if (configWritten) {
+            try { this.writeCodexConfig(configPath, existing); } catch (re) {
+              rollbackFailed.push(configPath);
+              console.error(`[openrig] codex activity hook rollback failed for ${configPath}: ${(re as Error).message}`);
+            }
+          }
+          try { writeOwnedCodexRecord(parkedPath, savedParked); } catch (re) {
+            rollbackFailed.push(parkedPath);
+            console.error(`[openrig] codex activity hook rollback failed for ${parkedPath}: ${(re as Error).message}`);
+          }
+          if (rollbackFailed.length > 0 && !onWrite) {
+            console.error(`[openrig] codex activity hook removal failed for ${configPath}: ${(error as Error).message}; rollback incomplete for ${rollbackFailed.join(", ")}`);
+            updated = existing;
+            return;
+          }
           throw error;
         }
         parked = nextParked;
@@ -1537,12 +1605,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (source !== "inline" && this.fs.exists(hooksPath)) {
       // Only OpenRig's groups leave. Codex keys trust and disables by position, so each later group's state moves with it.
       try {
+        const parkedPath = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
+        const savedParked = readOwnedCodexRecord(parkedPath);
         const original = this.fs.readFile(hooksPath);
         const document = parseCodexHooksJson(original);
         const keySources = codexHookSourcePaths(hooksPath);
-        let config = updated ?? "";
-        const expected = parseToml(config) as { hooks?: { state?: CodexHookState } };
+        const baseConfig = updated ?? "";
+        const baseState = codexHookStateOf(parseToml(baseConfig));
         const nextParked = new Set(parked);
+        const moves: HookStateMove[] = [];
         for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
           const groups = document.hooks[event];
           if (!groups) continue;
@@ -1558,22 +1629,67 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
             // Capture the removed group's choice before rekeying. No native
             // position is reserved while OpenRig is absent.
             const disabled = groups.some((group, index) => isOpenRigActivityGroup(group)
-              && codexHookStateOf(expected)[`${prefix}${index}:0`]?.enabled === false);
-            config = rekeyCodexHookStateText(config, prefix, newIndexOf);
-            if (expected.hooks?.state) expected.hooks.state = rekeyCodexHookState(expected.hooks.state, prefix, newIndexOf);
+              && baseState[`${prefix}${index}:0`]?.enabled === false);
+            moves.push({ prefix, newIndexOf });
             if (disabled) nextParked.add(event);
           }
           if (kept.length > 0) document.hooks[event] = kept.map((index) => groups[index]!);
           else delete document.hooks[event];
         }
-        if (!sameToml(withoutEmptyHookTables(parseToml(config)), withoutEmptyHookTables(expected))) {
-          throw new Error("its hooks' trust records couldn't be moved exactly");
+        const config = rekeyTomlHookState(baseConfig, moves, "its hooks' trust records couldn't be moved exactly");
+        const profileUpdates: Array<{ path: string; before: string; after: string }> = [];
+        if (moves.length > 0) {
+          for (const profilePath of codexProfileConfigPaths(this.fs, configPath)) {
+            const beforeProfile = this.fs.readFile(profilePath);
+            const afterProfile = rekeyTomlHookState(beforeProfile, moves, `profile ${nodePath.basename(profilePath)} activity-hook state couldn't be moved exactly`);
+            if (afterProfile !== beforeProfile) {
+              profileUpdates.push({ path: profilePath, before: beforeProfile, after: afterProfile });
+            }
+          }
         }
         const json = `${JSON.stringify(document, null, 2)}\n`;
         if (!this.writeParkedActivityHookDisables(configPath, nextParked, onWrite) && nextParked.size > 0) {
           throw new Error("the captured disable could not be saved");
         }
-        if (json !== original) { onWrite?.(hooksPath, json); this.writeCodexConfig(hooksPath, json); }
+        let hooksWritten = false;
+        const writtenProfiles: Array<{ path: string; before: string; after: string }> = [];
+        const rollbackFailed: string[] = [];
+        try {
+          if (json !== original) {
+            onWrite?.(hooksPath, json);
+            this.writeCodexConfig(hooksPath, json);
+            hooksWritten = true;
+          }
+          for (const p of profileUpdates) {
+            onWrite?.(p.path, p.after);
+            this.writeCodexConfig(p.path, p.after);
+            writtenProfiles.push(p);
+          }
+        } catch (error) {
+          for (const p of [...writtenProfiles].reverse()) {
+            try { this.writeCodexConfig(p.path, p.before); } catch (re) {
+              rollbackFailed.push(p.path);
+              console.error(`[openrig] codex activity hook rollback failed for ${p.path}: ${(re as Error).message}`);
+            }
+          }
+          if (hooksWritten) {
+            try { this.writeCodexConfig(hooksPath, original); } catch (re) {
+              rollbackFailed.push(hooksPath);
+              console.error(`[openrig] codex activity hook rollback failed for ${hooksPath}: ${(re as Error).message}`);
+            }
+          }
+          try { writeOwnedCodexRecord(parkedPath, savedParked); } catch (re) {
+            rollbackFailed.push(parkedPath);
+            console.error(`[openrig] codex activity hook rollback failed for ${parkedPath}: ${(re as Error).message}`);
+          }
+          if (rollbackFailed.length > 0 && !onWrite) {
+            console.error(`[openrig] codex activity hook removal failed for ${hooksPath}: ${(error as Error).message}; rollback incomplete for ${rollbackFailed.join(", ")}`);
+            return;
+          }
+          throw error;
+        }
+        // Keep config.toml write outside the hooks.json rollback block to preserve the existing contract
+        // tested by codex-activity-hooks-json.test.ts ("keeps only choices whose JSON groups were removed when the config write fails").
         if (updated !== null) updated = config;
       } catch (err) {
         if (onWrite) throw err; // A migration must roll back even when a source write committed before reporting failure.
@@ -4166,6 +4282,28 @@ function codexHookSourcePaths(file: string): string[] {
   return [...sources];
 }
 
+/** Direct `<name>.config.toml` profile files in the Codex home directory, excluding `configPath` (and its realpath target), deduplicated by canonical path and sorted deterministically. */
+function codexProfileConfigPaths(fsOps: CodexAdapterFsOps, configPath: string): string[] {
+  const home = nodePath.dirname(configPath);
+  const canonical = (p: string) => {
+    try { return fs.realpathSync.native(p); } catch { return nodePath.resolve(p); }
+  };
+  const seen = new Set<string>([canonical(configPath)]);
+  const entries = fsOps.readdir ? fsOps.readdir(home) : (fsOps.listFiles?.(home) ?? []);
+  const out: string[] = [];
+  for (const name of entries
+    .filter((entry) => !entry.includes("/") && !entry.includes("\\") && entry.endsWith(".config.toml") && entry.length > ".config.toml".length)
+    .sort()) {
+    const full = nodePath.join(home, name);
+    if (!fsOps.exists(full)) continue;
+    const real = canonical(full);
+    if (seen.has(real)) continue;
+    seen.add(real);
+    out.push(full);
+  }
+  return out;
+}
+
 /** A hooks.json document as Codex reads it: `hooks` maps each event to matcher groups, each with a `hooks` list. */
 function parseCodexHooksJson(content: string): { hooks: Record<string, unknown[]> } {
   const value: unknown = JSON.parse(content);
@@ -4429,6 +4567,22 @@ function writeToolHookGroups(content: string, before: { hooks?: Record<string, u
   let written: unknown;
   try { written = parseToml(text); } catch { throw new Error("adding the hooks to it would not leave readable TOML"); }
   if (!sameToml(withoutEmptyHookTables(written), withoutEmptyHookTables(expected))) throw new Error("writing the hooks would change something else in it");
+  return text;
+}
+
+type HookStateMove = { prefix: string; newIndexOf: (index: number) => number | null };
+
+/** Rekey `[hooks.state]` tables in TOML text and verify the parsed result matches the expected object move. */
+function rekeyTomlHookState(content: string, moves: HookStateMove[], errorMessage = "inline activity-hook state couldn't be moved exactly"): string {
+  const expected = parseToml(content) as { hooks?: { state?: CodexHookState } };
+  let text = content;
+  for (const { prefix, newIndexOf } of moves) {
+    text = rekeyCodexHookStateText(text, prefix, newIndexOf);
+    if (expected.hooks?.state) expected.hooks.state = rekeyCodexHookState(expected.hooks.state, prefix, newIndexOf);
+  }
+  if (!sameToml(withoutEmptyHookTables(parseToml(text)), withoutEmptyHookTables(expected))) {
+    throw new Error(errorMessage);
+  }
   return text;
 }
 
