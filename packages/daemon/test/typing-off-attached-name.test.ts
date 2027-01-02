@@ -279,6 +279,34 @@ describe("typing_off and a seat's attached tmux name (real seat status and bindi
         expect(seen).toEqual([current, current]);
       });
 
+      // The rig was replaced: its archived generation's seat had a session under this address, and the active seat runs now
+      // under its own tmux name at that location, with no session under the address. The Claude lookup finds the active seat
+      // by seat status's match, and the archived session doesn't shadow it (the archived one is the same seat's history).
+      // Red with either side's lookup alone: the exact name read the archived seat, or a launched seat status found read as
+      // none; and red when the archived session is read before a launched seat that status finds.
+      it("the Claude lookup isn't shadowed by an archived generation's session under its address", async () => {
+        const sessions = new SessionRegistry(db);
+        const old = rigs.createRig("team4");
+        const oldDesk = rigs.addNode(old.id, "lead.desk", { runtime: "claude-code" });
+        sessions.updateStatus(sessions.registerSession(oldDesk.id, "lead-desk@team4").id, "exited");
+        expect(rigs.archiveRig(old.id)).toBe(true);
+        const team4 = rigs.createRig("team4");
+        const desk = rigs.addNode(team4.id, "lead.desk", { runtime: "claude-code" });
+        const LOCATED = "lead-desk@team4@box-self";
+        expect(await attach.attachToNode({ rigId: team4.id, logicalId: desk.logicalId, context: context(LOCATED) })).toMatchObject({ ok: true });
+        const seen: Array<{ seat: string; claude: unknown }> = [];
+        const record = (input: { seat: string }, claude: { seat(seat: string): unknown }) => { seen.push({ seat: input.seat, claude: claude.seat(input.seat) }); };
+        extra.providerService = {
+          precheck: async (input: { seat: string }, _restart: unknown, claude: { seat(seat: string): unknown }) => { record(input, claude); return { safe: true, reasons: [] }; },
+          switchAccount: async (input: { seat: string }, _restart: unknown, claude: { seat(seat: string): unknown }) => { record(input, claude); return { outcome: "failed_safely", reasons: ["recorded"] }; },
+        };
+        expect((await read(`/api/provider/precheck?seat=${encodeURIComponent(LOCATED)}&toAccount=work`)).status).toBe(200);
+        expect((await post("/api/provider/switch", { seat: LOCATED, toAccount: "work", forceUnsafe: false })).status).toBe(200);
+        expect((await read("/api/provider/precheck?seat=lead-desk%40team4&toAccount=work")).status).toBe(200);
+        const current = { seat: "lead-desk@team4", claude: { nodeId: desk.id, rigId: team4.id, rigName: "team4", logicalId: "lead.desk", running: true, pane: "%1" } };
+        expect(seen).toEqual([current, current, current]);
+      });
+
       // A finished move keeps the names it was given. Its retry with the same move id names them the same way, so once the rig
       // is archived, and the address names no seat, the retry still gets the move's recorded result. Red before: the move kept
       // the address the name was read as, the retry was read as the name itself, and it answered seat_not_found.
