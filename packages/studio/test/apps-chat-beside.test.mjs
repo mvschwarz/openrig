@@ -64,13 +64,13 @@ test("the place draws the app-agent peek: the choice in the drawer, or the agent
   assert.deepEqual(head, { kind: "Talk to", name: "an agent" }); assert.match(drawn, /data-app-chat-pick/);
   const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
   assert.match(src, /const agents = await import\("\.\.\/agents\/index\.mjs"\)/, "the Agents page's Conversation, not a second chat");
-  assert.match(src, /await agents\.conversation\(box, v\.agent, \{\}, ctx, signal, \{ canSend: v\.canSend, followState: true \}\)/);
+  assert.match(src, /await agents\.conversation\(box, agent, \{\}, ctx, tabSignal, \{ canSend: v\.canSend, followState: true,/);
 });
 
 test("Talk to <keeper> (the row and the phone's menu) opens the conversation beside the app, not the Agents page", async (t) => {
   const p = page([BOARD]); t.after(() => p.done());
   await p.open("board");
-  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="false" aria-label="Talk to keeper" title="Talk to keeper">Talk to<\/button>/);
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk data-app-talk-name="keeper" aria-pressed="false" aria-label="Talk to keeper" title="Talk to keeper">Talk to<\/button>/);
   p.part("[data-app-talk]").onclick();
   assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "keeper@team" }], "the row's button opens it beside the app");
   assert.match(p.el.innerHTML, /<a role="menuitem" href="\/apps\/board\?peek=app-agent:keeper@team" data-app-talk-menu>Talk to keeper<\/a>/);
@@ -81,14 +81,14 @@ test("an app with no agent picked offers Talk to that picks one first (no pick, 
   const p = page([LOOSE]); t.after(() => p.done());
   await p.open("loose");
   assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk-choose>Talk to<\/button>/);
-  assert.doesNotMatch(p.el.innerHTML, /data-app-talk aria-pressed|Kept by|Talk to lead/, "the lead isn't the app's agent unless someone picks it");
+  assert.doesNotMatch(p.el.innerHTML, /data-app-talk[ >]|Kept by|Talk to lead/, "the lead isn't the app's agent unless someone picks it");
   assert.match(p.el.innerHTML, /Agent: <span class="ap-agent-name">none<\/span> · <button class="ap-agent-btn" type="button" data-app-agent-open>Choose<\/button>/);
 });
 
 test("Talk to names a kernel agent as the person knows it: Talk to Operator, not Talk to operator-agent, and Agent: Operator", async (t) => {
   const p = page([{ ...LOOSE, by: "operator-agent@kernel" }]); t.after(() => p.done());
   await p.open("loose");
-  assert.match(p.el.innerHTML, /data-app-talk aria-pressed="false" aria-label="Talk to Operator" title="Talk to Operator">Talk to<\/button>/);
+  assert.match(p.el.innerHTML, /data-app-talk data-app-talk-name="Operator" aria-pressed="false" aria-label="Talk to Operator" title="Talk to Operator">Talk to<\/button>/);
   assert.match(p.el.innerHTML, /Agent: <span class="ap-agent-name" title="Operator">Operator<\/span> · <button class="ap-agent-btn" type="button" data-app-agent-open>Change<\/button>/);
   p.part("[data-app-talk]").onclick();
   assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "operator-agent@kernel" }], "it still opens the seat itself");
@@ -120,7 +120,7 @@ test("at desktop width the app gives the drawer its room (a split, not an overla
 test("Talk to <keeper> is pressed while that conversation is open, and pressing it again closes it", async (t) => {
   const p = page([BOARD]); t.after(() => p.done());
   await p.open("board", { peek: "app-agent:keeper@team" });
-  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="true" aria-label="Talk to keeper" title="Talk to keeper">Talk to<\/button>/, "opened at its address: pressed");
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk data-app-talk-name="keeper" aria-pressed="true" aria-label="Talk to keeper" title="Talk to keeper">Talk to<\/button>/, "opened at its address: pressed");
   const talk = p.part("[data-app-talk]");
   talk.onclick();
   assert.deepEqual(p.went.at(-1), ["/apps/board", true], "pressed again: the app alone, as the drawer's ✕ leaves it");
@@ -136,7 +136,7 @@ test("Talk to <keeper> is pressed while that conversation is open, and pressing 
   p.drawer("app-about:board");
   assert.equal(talk.getAttribute("aria-pressed"), "false");
   await p.open("board");
-  assert.match(p.el.innerHTML, /data-app-talk aria-pressed="false"/, "opened without it: not pressed");
+  assert.match(p.el.innerHTML, /data-app-talk data-app-talk-name="keeper" aria-pressed="false"/, "opened without it: not pressed");
   const css = fs.readFileSync(new URL("../web/kit/components.css", import.meta.url), "utf8");
   assert.match(css, /\.or-btn\[aria-pressed="true"\], \.or-btn\[aria-pressed="true"\]:hover \{/, "the kit's pressed button");
 });
@@ -198,3 +198,18 @@ test("a pick or an archive draws the app again from Core's record, with the draw
   assert.match(src, /if \(a\.archived && a\.by\) \{ ARCH_LINE\.set\(a\.id, said\); redrawApp\(\); return; \}/, "an archive that took the agent away redraws");
 });
 
+
+// An agent with a Terminal but no Conversation here (a Pi seat, or one whose conversation isn't recorded yet) opens in the drawer too: on its
+// Terminal, with the Conversation tab saying why. One with neither still says why, with its page.
+test("chatOf: an agent with a Terminal but no Conversation opens in the drawer on its Terminal; the Conversation tab says why", async () => {
+  const pi = { id: "pi@team", name: "pi", capabilities: { conversation: false, terminal: true } };
+  const v = await chatOf("pi@team", ctxFor({ canSend: true, agents: [pi] }), new AbortController().signal);
+  assert.equal(v.agent?.id, "pi@team", "its drawer opens");
+  assert.deepEqual(v.head, { kind: "Talk to", name: "pi", fullHref: "/agents/pi@team" });
+  const none = await chatOf("quiet@team", ctxFor(ROSTER), new AbortController().signal);
+  assert.equal(none.agent, undefined, "neither: still the line with its page");
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /const term = !!agent\.capabilities\?\.terminal, conv = !!agent\.capabilities\?\.conversation;/);
+  assert.match(src, /if \(!conv\) \{ render\(html`<p class="v2-sub" role="status" data-app-chat-none>\$\{AWORDS\.chatNoConv\(name\)\} <a class="or-link" href=\$\{ctx\.href\(\{ agent: agent\.id \}\)\}>\$\{AWORDS\.chatOpenPage\}<\/a><\/p>`, box\); return; \}/, "the Conversation tab says why");
+  assert.match(src, /void show\(term && \(talkTab === "term" \|\| !conv\) \? "term" : "conv"\)/, "it opens on its Terminal");
+});

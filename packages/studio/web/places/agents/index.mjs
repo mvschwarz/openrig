@@ -2531,7 +2531,7 @@ export async function termModeInto(slot, ctx, signal) {
     await change("talk", b);
   };
 }
-export async function terminal(el, a, ctx, signal, needs = null, paired = null) {
+export async function terminal(el, a, ctx, signal, needs = null, paired = null, remount = /** @type {(() => void) | null} */ (null)) {
   // The open terminal keeps itself current (its socket). A shell redraw would reconnect it and lose its scrollback (#5340).
   ctx.live?.();
   const infoPath = paired?.info ?? `/api/studio/agents/${encodeURIComponent(a.id)}/terminal`;
@@ -2540,7 +2540,10 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const pairedKey = paired ? `${paired.info}` : "", typedNow = paired?.typed === true;
   // A manual retry remounts in Watch (the flag cleared), re-reads the roster and terminal info, then opens a fresh socket only if the host
   // allows it.
-  const retryPaired = () => { pairedTyping.delete(pairedKey); pairedTypeChosen(""); forgetMachines(); ctx.go(location.pathname + location.search, { replace: true }); };
+  // Where the view is mounted by someone else (the agent sidebar's drawer, which the page's redraw keeps as it is), remount asks it to mount
+  // the view again; otherwise the page's own redraw does.
+  const again = () => (remount ? remount() : ctx.go(location.pathname + location.search, { replace: true }));
+  const retryPaired = () => { pairedTyping.delete(pairedKey); pairedTypeChosen(""); forgetMachines(); again(); };
   // The tab used to say "isn't available here" for ~4 s, then drew the terminal. The answer carries the live screen and the socket
   // address, so it's always read fresh (never the read cache's earlier copy, which also remounted the terminal when the read behind it
   // differed), and the tab says it's connecting until it comes.
@@ -2556,7 +2559,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   // No shell on this machine, and the agent has dropped to its shell (typing "gone"): Watch only too, with Restart above (the stopped line).
   const typingOff = r.type === false && ((!!paired && (r.typing === "off" || r.typing === "unknown")) || r.typing === "gone" || (!paired && r.typing === "unknown"));
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
-  const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
+  const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); again(); };
   // "…": the options few people need, unseen until the keyboard reaches it (studio.css .v2a-tmore) or one of them is on (data-on).
   // Screen reader mode is kept in this browser for every agent's terminal. Without a socket the output is plain text already.
   let screenReader = kept(ctx).get("screenReader", false) === true, applyScreenReader = () => {}, screenReaderSaid = "";
@@ -2714,7 +2717,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         const t = await ctx.api(typingAt, { signal, fresh: true }).catch(() => null);
         if (signal.aborted) return;
         const said = t?.typing ?? (paired ? null : "unknown");
-        if (typingRedraws(said, unsure)) { if (paired) pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
+        if (typingRedraws(said, unsure)) { if (paired) pairedTypeChosen(""); again(); return; }
       }
       typeTimer = setTimeout(recheckTyping, typingEvery);
     };
@@ -2740,7 +2743,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         if (f.kind === "front") {
           // An agent that quit: the page reads Stopped, with Restart (drawn again once, when that's news); back again, it reads as Core says.
           const quit = f.shell && (f.why === "quit" || agentSeat);
-          if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { ctx.go(location.pathname + location.search, { replace: true }); return; } }
+          if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { again(); return; } }
           frontLine = f.shell ? (quit ? TMODE.quitLine : f.line) : null;
           if (open) { clearTimeout(talkTimer); talkTimer = null; showFront(); }
           return;

@@ -17,7 +17,8 @@ import { wipBand, installWip } from "./wip.mjs";   // the work-in-progress line 
 import "../kit/drawer.mjs";     // <or-drawer>: the one drawer (beside for reading)
 import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
-import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, talkHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { TWORDS, lastAgent } from "./talk.mjs";   // talk to an agent from any page (the agent sidebar)
 import { titleSync } from "./title.mjs";   // the Needs-you count in the tab title and the opt-in app-icon badge
 import { needsWatch } from "./needs-watch.mjs";
 import { needsAlerts } from "./needs-alerts.mjs";
@@ -95,12 +96,14 @@ export function go(to, { replace = false } = {}) {
 }
 
 // ---------- the ctx every place gets ----------
-function ctxFor(place, read = S.read ?? cache.reader()) {
+// beside: a view in the drawer beside the page. It keeps itself current too, but it isn't the page: its live() leaves the page's own
+// flag alone, or the page behind it would stop refreshing until the next navigation (closing the drawer isn't one).
+function ctxFor(place, read = S.read ?? cache.reader(), { beside = false } = {}) {
   const at = viewerAt;   // the ctx belongs to the viewer it was built for
   return {
     api: read, go, href,
     /** This view keeps itself current; background changes never redraw it (it's redrawn by navigation only). */
-    live: () => { S.live = true; },
+    live: () => { if (!beside) S.live = true; },
     askAbout: ({ item, agent, ref, title }) => go(href({ agent: agent || S.info.lead || "everything", tab: "conv", about: item }) + (ref ? `&ref=${encodeURIComponent(ref)}` : "") + (title ? `&title=${encodeURIComponent(title)}` : "")),
     peek: (target) => go(withPeek(target)),
     get me() { return S.info.me; },
@@ -221,9 +224,10 @@ function headerNodes() {
   // A machine page (an added machine's own page): no mode and no Account; the chooser leads back.
   const mp = !!S.info.machinePage?.studio;
   const shown = mp ? { ...links, account: "" } : links;
-  return placesNodes() + helpHtml(links.help)
+  const talk = talkLabel();
+  return placesNodes() + helpHtml(links.help) + talkHtml(talk)
     + accountHtml({ email: viewerEmail(), name: S.info.me?.name ?? "", links: shown,
-      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp,
+      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp, talk,
       iconBadge: { supported: title.supported, on: title.isOn(), why: S.iconBadgeWhy },
       needsAlerts: { supported: alerts.supported, on: alerts.isOn(), why: S.needsAlertsWhy } });
 }
@@ -234,6 +238,35 @@ function setSlots(slots, html) {
   sh.insertAdjacentHTML("afterbegin", html);
 }
 let headerShell = null, headerMarkup = null;
+// Talk to an agent from any page (talk.mjs): the top bar's control opens that agent's conversation beside the page, or closes it. On an
+// app with no agent yet, it is the app's own Talk to (its pick step gives the app's skill and opens the conversation); elsewhere the agent
+// this person last talked to here, else the pick.
+// Its words say what it opens: on an app, the app's own agent (or the pick, with none yet); elsewhere the last agent talked to.
+const talkLabel = () => {
+  if (/^\/apps\/[^/]+/.test(location.pathname)) {
+    if (document.querySelector("[data-app-talk-choose]")) return TWORDS.talkAny;
+    const own = /** @type {HTMLElement | null} */ (document.querySelector("button[data-app-talk][data-app-talk-name]"));
+    if (own?.dataset.appTalkName) return TWORDS.talkTo(own.dataset.appTalkName);
+  }
+  const a = lastAgent(String(S.info.workspace || "")); return a ? TWORDS.talkTo(a.name) : TWORDS.talkAny;
+};
+async function openTalk() {
+  if (parse().peek?.kind === "app-agent") { go(withPeek(null)); return; }
+  const onApp = /^\/apps\/[^/]+/.test(location.pathname);
+  const choose = onApp ? /** @type {HTMLElement | null} */ (document.querySelector("[data-app-talk-choose]")) : null;
+  if (choose) { choose.click(); return; }
+  const own = onApp ? /** @type {HTMLElement | null} */ (document.querySelector("button[data-app-talk]")) : null;
+  if (own && own.getAttribute("aria-pressed") !== "true") { own.click(); return; }
+  const a = lastAgent(String(S.info.workspace || ""));
+  go(withPeek({ kind: "app-agent", ref: a?.id ?? "-" }));
+}
+document.addEventListener("click", (e) => {
+  const t = /** @type {Element | null} */ (e.target instanceof Element ? e.target.closest("[data-talk-agent]") : null);
+  if (!t || !shell().contains(t)) return;
+  e.preventDefault(); t.closest("details")?.removeAttribute("open");
+  void openTalk();
+});
+globalThis.addEventListener?.("or-talk-agent", () => drawHeader());
 function drawHeader() {
   const sh = shell();
   // The chooser: the current network's name, "Not on a network yet" (WORDS.noNetwork, the shell's no-network-label) once it's known this Studio has none, else this Studio's own name.
@@ -393,7 +426,7 @@ function drawDrawer(sh, peek) {
     const dr = sh.querySelector(":scope > or-drawer"), vb = app.querySelector("#viewer-body"), owner = R.peekPlace(peek.file ? "file" : peek.kind);
     dr.dataset.peek = key; dr.dataset.page = besidePage;
     // A kind's place returns its head; the shell draws it (one drawer, one header) once the body knows what it is.
-    if (owner && !(same && dr.dataset.loaded === key)) { dr.dataset.loaded = ""; guard(Promise.resolve(owner.peek?.(vb, peek, ctxFor(owner), signal)).then((h) => {
+    if (owner && !(same && dr.dataset.loaded === key)) { dr.dataset.loaded = ""; guard(Promise.resolve(owner.peek?.(vb, peek, ctxFor(owner, undefined, { beside: true }), signal)).then((h) => {
       if (signal.aborted) return;
       dr.dataset.loaded = key;
       const vh = app.querySelector(".vh3"); if (!peek.file && h && typeof h === "object" && vh) vh.innerHTML = viewerHead(h);
@@ -560,6 +593,9 @@ export async function render({ soft = false } = {}) {
   if (route.unknown) mainEl.innerHTML = `<p class="empty">There's nothing at this address. <a class="or-link" href="/${place.id}">Go to ${esc(place.label)}</a></p>`;
   else drawn = guard(Promise.resolve(place.main(mainEl, route, ctx, signal)), mainEl);
   drawn.finally(stopMain);
+  // The top bar's Talk to names what it opens on this page (an app's own agent, else the one last talked to): drawn again once the page
+  // has drawn, never by a route already replaced.
+  drawn.then(() => { if (!signal.aborted) drawHeader(); });
   if (scrolls) requestAnimationFrame(() => [...app.querySelectorAll(".vmain, .vside")].forEach((el, i) => { if (scrolls[i] !== undefined) el.scrollTop = scrolls[i]; }));
   const backTop = backRestore.take(location.pathname + location.search, soft);
   if (backTop > 0) {
