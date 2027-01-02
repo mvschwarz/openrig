@@ -868,10 +868,17 @@ openrig-shell[narrow] .v2a-remove{margin-left:0}
 /* A short page's Conversation scrolls with the page (.vmain): scrolled on its own, it got only what the header, tabs and composer left,
    three lines at 200% zoom and none at 400%. index.mjs scrollViewport finds which box scrolls. */
 .agentview.v2a[data-short]:has(.conv-b),.agentview.v2a[data-short] :is(.v2a-body:has(.conv-b),.conv-b){flex:1 0 auto;overflow:visible}
-/* Its tabs stay in reach as it scrolls, while the window can spare them (at 300% zoom it can't). */
+/* Its tabs and Search stay in reach as it scrolls, while the window can spare them (at 300% zoom it can't). Search scrolls inside itself
+   past 45vh: a pinned box taller than the page could never be scrolled to its end. The page's padding covers Search only while focus is in
+   the thread, so a link focused there isn't under it; always, it would scroll the page each time Search is focused. */
 @media (min-height:360px){
   .agentview.v2a[data-short]:has(.conv-b) > .v2a-tabs{position:sticky;top:0;z-index:1;background:var(--bg)}
+  .agentview.v2a[data-short] .v2a-search{position:sticky;top:32px;z-index:1;max-height:45vh;overflow:auto;scroll-padding-top:8px;padding-bottom:8px;background:var(--bg)}
+  .agentview.v2a[data-short] .v2a-search:has(form){box-shadow:0 1px 0 var(--edge)}
+  .agentview.v2a[data-short] .v2a-search-hits{max-height:none;overflow:visible}
   .vmain:has(.agentview.v2a[data-short] .conv-b){scroll-padding-top:40px}
+  .vmain:has(.agentview.v2a[data-short] .v2a-search:not(:empty)):has(.conv-b:focus-within){scroll-padding-top:76px}
+  .vmain:has(.agentview.v2a[data-short] .v2a-search .v2a-search-form):has(.conv-b:focus-within){scroll-padding-top:calc(45vh + 40px)}
 }
 /* The account menu: who, the links, Viewing as, Your mode, Sign out. */
 .st-acct .or-menu-panel{width:300px;max-width:calc(100vw - 24px);background:var(--or-popover);box-shadow:0 0 0 1px var(--or-selected-ring),0 14px 40px var(--or-scrim)}
