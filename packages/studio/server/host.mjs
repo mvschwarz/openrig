@@ -4032,7 +4032,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // read lets a tab key and save under who the read was actually for, not its own possibly-stale copy.
           if (pm[1] === "needs" && pm[2] === "/items" && obj && typeof obj === "object" && !("resolvedPersonId" in obj)) obj = { ...obj, resolvedPersonId: entityId ?? null };
           return json(res, code, obj);
-        }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
+        }, readBody: () => readBody(req), cfg: { dataDir: cfg.dataDir, studioDir: cfg.studioDir ?? null, configFile: configFile ? path.resolve(configFile) : null, daemonId: cfg.daemonId, home: cfg.home, lead: cfg.lead, workspace: cfg.workspace, writes: cfg.writes === true, openrigHome, owner: { timeZone: cfg.owner?.timeZone ?? null }, roots: { ...cfg.roots }, ...(cfg.needsMirror === true ? { needsMirror: true } : {}), ...(pm[1] === "trust" && cfg.shipped === true ? { shipped: true } : {}) } });
         if (!done && !res.headersSent) return json(res, 404, { ok: false, why: "Not a route of that place." });
         return;
       }

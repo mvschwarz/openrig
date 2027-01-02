@@ -32,6 +32,7 @@ import { termConnection, frameFor } from "./term-socket.mjs";
 import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
 import { base64Of, sendablePicture, picturesOf, picturePaths, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords, insertPastedText } from "./pictures.mjs";   // pictures sent with a message
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
+import { announceOutput, sendInsertedText } from "./screen-reader.mjs";
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { toldView } from "./told.mjs";   // the What it was told tab
@@ -2397,6 +2398,9 @@ export { herdrOpenBody };
 export const TWORDS = Object.freeze({
   wide: "Wider than this window: scroll sideways",
   live: "Live", watch: "Watch", type: "Type", mode: "Mode", noType: "Typing isn't available on this machine",
+  more: "Terminal options", screenReaderOn: "Turn on screen reader mode", screenReaderOff: "Turn off screen reader mode",
+  screenReaderNote: "Lets a screen reader read this terminal's output. It can be noisy.",
+  screenReaderIsOn: "Screen reader mode is on.", screenReaderIsOff: "Screen reader mode is off.",
   started: (/** @type {string} */ t) => `started ${t}`,
   typing: (/** @type {string} */ name) => `You're typing into ${name}'s terminal.`,   // keys go straight to its terminal, so not 'typing to' (that reads like Talk)
   // At a prompt, Claude Code keeps its message box active under the choices: a number typed there goes into the box, not the choice
@@ -2553,8 +2557,16 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const typingOff = r.type === false && ((!!paired && (r.typing === "off" || r.typing === "unknown")) || r.typing === "gone" || (!paired && r.typing === "unknown"));
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
   const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
+  // "…": the options few people need, unseen until the keyboard reaches it (studio.css .v2a-tmore) or one of them is on (data-on).
+  // Screen reader mode is kept in this browser for every agent's terminal. Without a socket the output is plain text already.
+  let screenReader = kept(ctx).get("screenReader", false) === true, applyScreenReader = () => {}, screenReaderSaid = "";
+  const drawMore = () => { const at = el.querySelector("#tmore"); if (at) render(html`<or-menu label=${TWORDS.more}><details class="or-menu left"><summary aria-label=${TWORDS.more} title=${TWORDS.more}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu"><button role="menuitem" type="button" data-sr-mode @click=${flipScreenReader}>${screenReader ? TWORDS.screenReaderOff : TWORDS.screenReaderOn}<small>${TWORDS.screenReaderNote}</small></button></div></details></or-menu><span class="vh" role="status">${screenReaderSaid}</span>`, at); at?.toggleAttribute("data-on", screenReader); };
+  const flipScreenReader = () => {
+    screenReader = !screenReader; screenReaderSaid = screenReader ? TWORDS.screenReaderIsOn : TWORDS.screenReaderIsOff; kept(ctx).set("screenReader", screenReader); applyScreenReader(); drawMore();
+    el.querySelector("#tmore summary")?.focus();   // the menu closes on a choice and would drop the focus
+  };
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
-  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span>${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
+  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span>${r.ws ? html`<span class="v2a-tmore" id="tmore"></span>` : nothing}${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
   // The view takes the agent's real pane size (the host reads it from tmux); unknown, Core's canonical 90 columns, said plainly.
   const known = geometryOf(r.geometry), size = known ?? FALLBACK_GEOMETRY;
   const sizeNote = known ? nothing : html`<span class="lab lab2" id="tsz" style="margin-left:auto">${a.name}'s terminal size isn't known, so it's shown ${size.cols} columns wide.</span>`;
@@ -2565,6 +2577,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
   render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span class="v2a-watching"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tleave" hidden> ${TWORDS.leave}</span></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
+  drawMore();
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
   // is the connection's line too (Connecting…): it's redrawn only while the connection is open (linked below). The LIVE line says LIVE only
@@ -2626,6 +2639,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         if (e.type === "keydown") { e.preventDefault(); el.querySelector('[data-wm="type"]').focus(); }
         return false;
       });
+      sendInsertedText(term);
     }
     // xterm draws each row a whole number of pixels tall, so the drawn screen can come out taller than the fit's estimate (on a real
     // box, 1280x720: 15.25 px drew 18 px rows, 432 px in a 401 px box, and Claude Code's prompt row fell out of view). So measure what was
@@ -2658,6 +2672,12 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       fitBox = { w: tv.clientWidth, h: tv.clientHeight, at: Date.now() };
     };
     term.onCursorMove(keepCursor);
+    // xterm takes this while it runs, so switching never reconnects the terminal or loses its scrollback.
+    applyScreenReader = () => {
+      term.options.screenReaderMode = screenReader;
+      if (screenReader) announceOutput(term);
+    };
+    applyScreenReader();
     // xterm's real row height for this font, measured once it has drawn, then the fit again with it.
     const drawn = tv.querySelector(".xterm-rows")?.getBoundingClientRect().height;
     if (drawn > 0) rowRatio = drawn / term.rows / term.options.fontSize;

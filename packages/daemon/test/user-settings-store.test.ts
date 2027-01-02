@@ -186,6 +186,8 @@ describe("SettingsStore (User Settings v0)", () => {
       "daemon.queue_wait_max_seconds",
       // The browser boundary's two allowlists, saved.
       "daemon.allowed_hosts", "daemon.allowed_origins",
+      // The slow-operation log's size and rotated-file count.
+      "daemon.slow_operations_max_bytes", "daemon.slow_operations_backups",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",

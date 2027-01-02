@@ -182,7 +182,8 @@ describe("SlowOpRecorder locked instrumentation contract", () => {
       expect(value).toBe("continued");
       expect(ran).toBe(true);
       await expect(recorder.flush()).rejects.toBeInstanceOf(mod.SlowOpRecorderWriteError);
-      expect(recorder.snapshot()).toEqual({ healthy: false, reason: "recorder_write_failed", site: "recorder.worker" });
+      expect(recorder.snapshot()).toEqual({ healthy: false, reason: "recorder_write_failed", site: "recorder.worker",
+        maxBytes: 1024 * 1024, backups: 3 });
     } finally {
       // This recorder's log path is intentionally unwritable (to force the
       // asynchronously acknowledged write failure above), so close() now correctly rejects on the

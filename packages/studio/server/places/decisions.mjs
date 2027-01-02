@@ -30,6 +30,7 @@ async function reachFor(roots, d) {
 // detail page (the newest); the rest are counted and said, never read one by one.
 export const NOTICE_MAX = 25, CITES_MAX = 50;
 const AGENT = /^[A-Za-z0-9][\w.-]{0,80}@[A-Za-z0-9][\w.-]{0,80}$/;
+const decodeSegment = (/** @type {string} */ s) => { try { return decodeURIComponent(s); } catch { return ""; } };
 const fmtTime = (iso) => new Date(iso).toISOString();
 // The words agents and people read in a change notice (the shapes: "Changed by <name> · <time> · was: <old>", "Retired by …").
 export const NOTICE = {
@@ -100,7 +101,7 @@ export async function handle(req, res, args) {
   }
 
   if (req.method === "GET" && parts[0] === "agent" && parts.length === 2) {
-    const agent = decodeURIComponent(parts[1]);
+    const agent = decodeSegment(parts[1]);
     if (!AGENT.test(agent)) return json(res, 400, { ok: false, why: "Which agent?" });
     if (!all.ok && !all.items.length) return json(res, 503, { ok: false, agent, decisions: [], why: all.why });
     // Its work: the scope tags of its open rows, and its rig (the part after '@').
@@ -123,7 +124,7 @@ export async function handle(req, res, args) {
   }
 
   if (req.method === "GET" && parts.length === 1) {
-    const id = decodeURIComponent(parts[0]);
+    const id = decodeSegment(parts[0]);
     if (!DECISION_ID.test(id)) return json(res, 400, { ok: false, why: "Which decision?" });
     const d = all.map.get(id);
     if (!d) return json(res, all.ok ? 404 : 503, { ok: false, why: all.ok ? "That decision isn't here." : all.why });
@@ -148,7 +149,7 @@ export async function handle(req, res, args) {
   }
 
   if (req.method !== "POST" || parts.length !== 2 || !["change", "retire"].includes(parts[1])) return false;
-  const id = decodeURIComponent(parts[0]);
+  const id = decodeSegment(parts[0]);
   if (!DECISION_ID.test(id)) return json(res, 400, { ok: false, why: "Which decision?" });
   let body; try { body = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "That request isn't JSON." }); }
   // Anyone admitted changes or retires a decision, the pick or none: recorded as the verified person, else as the viewed person (or Core's
