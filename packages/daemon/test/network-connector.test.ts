@@ -7584,6 +7584,55 @@ describe("network connector", () => {
         expect(noteLines("req-order")).toEqual(["Dana, on the network: First: which branch?", "Dana, on the network: Second: never mind, main."]);
       });
 
+      // Red before: the carried entry point turned the earlier note's failed write into delivering the later note at once by its message
+      // id, so the later note reached the seat, and the request's history, ahead of the earlier one.
+      it("a later note's carried copy waits behind an earlier note whose write failed: through the carried entry point, oldest first, once each", async () => {
+        const b = bind(), X = networkHubRequestId(b, "req-carried-order");
+        await send(b.id, "req-carried-order");
+        note(X, DANA, "First: which branch?");
+        note(X, DANA, "Second: never mind, main.");
+        const create = repo.create.bind(repo);
+        let once = true;
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (once && input.summary?.includes("First: which branch?")) { once = false; throw new Error("disk full"); }
+          return create(input);
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        // Only the later note's carried copy arrives (the earlier one's carrying answer was lost); the request's read has both.
+        await deliverCarriedMessages(deps, bindings.get(b.id)!, [copyOf(X, "Dana", lastAt(X), "Second: never mind, main.")], "tok-1");
+        expect(danaSaid()).toEqual([]);
+        expect(noteLines("req-carried-order")).toEqual([]);
+        // The next passes bring both by their transitions, oldest first; the kept message adds no second copy.
+        await pass(b.id);
+        await pass(b.id);
+        spy.mockRestore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: First: which branch?", "Dana noted on your network request: Second: never mind, main."]);
+        expect(noteLines("req-carried-order")).toEqual(["Dana, on the network: First: which branch?", "Dana, on the network: Second: never mind, main."]);
+      });
+
+      // Red before, and worse on a request closed here (settled, so no pass reads it): the later note's copy went as it is and was written,
+      // so nothing marked the request owed, and the earlier note was never read again: lost, not only late.
+      it("on a request closed here, a later note's carried copy waits for the earlier note that failed: both arrive oldest first, each once", async () => {
+        const b = bind(), X = await closedHere(b, "req-carry-order");
+        note(X, DANA, "First: which branch?");
+        note(X, DANA, "Second: never mind, main.");
+        const create = repo.create.bind(repo);
+        let once = true;
+        const spy = vi.spyOn(repo, "create").mockImplementation(async (input) => {
+          if (once && input.summary?.includes("First: which branch?")) { once = false; throw new Error("disk full"); }
+          return create(input);
+        });
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        carry = [copyOf(X, "Dana", lastAt(X), "Second: never mind, main.")];
+        await pass(b.id);
+        await pass(b.id);
+        await pass(b.id);
+        spy.mockRestore(); warn.mockRestore();
+        expect(danaSaid()).toEqual(["Dana noted on your network request: First: which branch?", "Dana noted on your network request: Second: never mind, main."]);
+        expect(noteLines("req-carry-order")).toEqual(["Dana, on the network: First: which branch?", "Dana, on the network: Second: never mind, main."]);
+        expect(db.prepare("SELECT settled_at IS NOT NULL AS settled, outcome FROM network_requests WHERE local_qitem_id = 'req-carry-order'").get()).toEqual({ settled: 1, outcome: "local_closed" });
+      });
+
       // Red before: the pass's finally delivered what the hub handed over with a new hub read after shutdown had aborted it, so a
       // stalled hub could hold shutdown past its budget. Now, once aborted, each message is written here as it is.
       it("messages handed over when shutdown aborts a pass are written here as they are, with no new hub call", async () => {

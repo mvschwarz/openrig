@@ -2190,14 +2190,16 @@ async function deliverNetworkNote(deps: Pick<NetworkRequestDeps, "db" | "queueRe
  *  When the hub doesn't answer a call (a request's read, or the team's read of who wrote a note), this round's remaining messages are
  *  delivered as they are, with no more calls, and the notes a read already gave are still delivered; so a hub that has gone quiet holds
  *  the round for about one deadline. The round's own lookup of a note's writer, to recognize its message, runs at most once.
- *  The message is delivered as it is, by its own id, only when the read can't settle it: no hub token, a read that fails, a note that
- *  couldn't be delivered, or a read with no note in the message's words by its writer. That's a second copy (the note may come again by
- *  its transition). One that can't be written here either stays owed on its request (read again before it settles), or, with no
+ *  When the read knows the message's note and an earlier note on that request is still not here (its write failed), the message waits
+ *  behind it: kept for the next pass, with its request owed, so the notes still arrive oldest first.
+ *  The message is delivered as it is, by its own id, only when the read can't settle it: no hub token, a read that fails, its own note
+ *  the first that couldn't be written, or a read with no note in the message's words by its writer. That's a second copy (the note may
+ *  come again by its transition). One that can't be written here either stays owed on its request (read again before it settles), or, with no
  *  request or no record of that, is kept for the binding's next pass while the daemon runs. Any other message goes to the binding's
  *  seat by its message id. */
 export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db" | "queueRepo" | "connect" | "hubTimeoutMs">, binding: NetworkBinding,
   messages: readonly HubCarriedMessage[], token?: string | null, signal?: AbortSignal): Promise<void> {
-  let total = 0, onRequest = 0, read = 0, copies = 0, other = 0, failed = 0;
+  let total = 0, onRequest = 0, read = 0, waited = 0, copies = 0, other = 0, failed = 0;
   // A note that couldn't be written here stays owed on its request's receipt (markNotesOwed), read again before it settles, whatever
   // becomes of its local item meanwhile. The message itself is kept for the next pass too, while the daemon runs: a message whose words
   // match no note on the request (no transition brings it) is delivered only by that. Its note's transition, or its own message id,
@@ -2243,20 +2245,32 @@ export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db"
       onRequest++;
       const words = (NOTE_MESSAGE.exec(message.text)?.[1] ?? message.text).trim(), hubId = target.receipt.hub_qitem_id;
       if (deps.queueRepo.getById(messageItemId(binding.id, message.id))) continue;
-      const brought = await onHub(async (view) => {
+      // brought: its note reached the seat by its transition. waits: the read knows its note, and an earlier note on the request is still
+      // not here (its write failed), so it waits behind that one (kept, and its request stays owed) rather than going ahead by its own id.
+      // Anything else is delivered as it is, failing open: no read, no notes, no note in its words by its writer, or its own note the first
+      // not here.
+      const brought = await onHub(async (view): Promise<"brought" | "waits" | "copy"> => {
         const had = reads.get(hubId);
         let item = had && had.batch >= came ? had.item : undefined;
         if (!item) { const began = batch; item = await view.show(hubId); reads.set(hubId, { batch: began, item }); }
-        if (!item.notes?.length || !(await deliverRequestNotes(deps, binding, view, target, item, () => { quiet = true; }))) return false;
+        if (!item.notes?.length) return "copy";
+        const all = await deliverRequestNotes(deps, binding, view, target, item, () => { quiet = true; });
         const inWords = item.notes.filter((n) => n.text === words);
         // A writer whose team name isn't known here yet (this daemon just started) is looked up, so its note is recognized.
         if (!quiet && !teamLooked && inWords.some((n) => n.byConnection && !personName.has(n.byConnection))) {
           teamLooked = true;
           if (!(await learnTeam(binding, view, target.local.qitemId))) quiet = true;
         }
-        return inWords.some((n) => noteWriterName(n) === message.from.trim());
+        const mine = inWords.filter((n) => noteWriterName(n) === message.from.trim());
+        if (!mine.length) return "copy";
+        if (all) return "brought";
+        const notes = item.notes, known = personConnections.get(binding.id);
+        const first = notes.findIndex((n) => n.byConnection && n.byConnection !== binding.connectionId && known?.get(n.byConnection) !== false
+          && !deps.queueRepo.getById(noteItemId(hubId, n.id)));
+        return first >= 0 && mine.every((n) => notes.indexOf(n) > first) ? "waits" : "copy";
       });
-      if (brought) { read++; continue; }
+      if (brought === "brought") { read++; continue; }
+      if (brought === "waits") { waited++; owe(target.receipt, message); continue; }
       copies++;
       if (!(await deliverNetworkNote(deps, binding, target, { by: message.from, text: words }, messageItemId(binding.id, message.id)))) { failed++; owe(target.receipt, message); }
     } catch (error) {
@@ -2265,5 +2279,5 @@ export async function deliverCarriedMessages(deps: Pick<NetworkRequestDeps, "db"
       leaveCarried(binding.id, [message]);
     }
   }
-  if (total) console.warn(`[network] Messages the hub handed ${binding.id}: ${total} (on a request asked here ${onRequest}: brought by reading the request ${read}, delivered as they are ${copies}; other ${other}${failed ? `; not delivered now ${failed}, kept for a later pass` : ""}).`);
+  if (total) console.warn(`[network] Messages the hub handed ${binding.id}: ${total} (on a request asked here ${onRequest}: brought by reading the request ${read}${waited ? `, waiting behind an earlier note ${waited}` : ""}, delivered as they are ${copies}; other ${other}${failed ? `; not delivered now ${failed}, kept for a later pass` : ""}).`);
 }
