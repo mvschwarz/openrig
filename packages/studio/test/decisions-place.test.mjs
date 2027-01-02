@@ -1092,6 +1092,71 @@ test("a card read that failed once, then a Decide read that succeeds: Standing s
   assert.equal(rec.kind, "one-time");
 });
 
+// A network's decision, as the connector copies it into the stream (the network's own record, scope.network set). It applies to the work
+// that network sent an agent here (rows tagged network:<id>), and nowhere else; its detail says so, and a Change keeps it the network's.
+test("a network's decision: an agent with that network's work uses it, the detail says where it applies, and a Change keeps it the network's", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = "decision-20261225-1002-refund-window";
+  await core.d.post("/api/stream/emit", { streamItemId: id, sourceSession: "dev-build@greystone", format: "json", hintType: "decision", hintTags: ["decision", "network:net_harbor"],
+    body: JSON.stringify({ schema: "openrig.decision/v1", id, title: "Refund window", decision: "Keep it at 30 days", reason: null, kind: "standing",
+      decidedBy: { name: "Rosa", entityId: "con_rosa" }, at: "2026-12-25T10:02:00.000Z", scope: { network: "net_harbor" }, source: { network: "net_harbor", via: "chat", app: null }, words: null }) });
+  const uses = async () => (await call(decisions, core.d, cfg, { p: "/agent/dev-build@greystone" })).body.decisions.filter((x) => x.id === id).map((x) => x.uses);
+  assert.deepEqual(await uses(), [], "its own work (project importer) came from no network");
+  const NET_ROW = "qitem-20261225100500-ffffffff";
+  core.rows.set(NET_ROW, { qitemId: NET_ROW, summary: "Refund question", body: "Can we refund after 40 days?", state: "in-progress", destinationSession: "dev-build@greystone",
+    sourceSession: "network-connector@local", tags: ["network-binding:bind_1", "network:net_harbor"], tsUpdated: "2026-12-25T10:05:00Z" });
+  assert.deepEqual(await uses(), [["scope"]]);
+  const one = (await call(decisions, core.d, cfg, { p: `/${id}` })).body.decision;
+  assert.equal(one.reach, "network"); assert.deepEqual(one.reaches, []);
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "Keep it at 45 days.", kind: "standing" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  const now = recOfId(core, ch.body.decision.id);
+  assert.deepEqual([now.kind, now.scope, now.replaces], ["standing", { network: "net_harbor" }, id]);
+});
+
+// A Standing network decision that also names a work node, given a new reach within it, keeps its network: it stays that network's work's
+// decision, never one for every network's (and no network's) work in that project.
+test("changing where a network's decision applies keeps its network", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = "decision-20261225-1005-refund-window";
+  await core.d.post("/api/stream/emit", { streamItemId: id, sourceSession: "maya@external", format: "json", hintType: "decision", hintTags: ["decision", "network:net_harbor"],
+    body: JSON.stringify({ schema: "openrig.decision/v1", id, title: "Refund window", decision: "Keep it at 30 days", reason: "", kind: "standing",
+      decidedBy: { name: "Rosa", entityId: "con_rosa" }, at: "2026-12-25T10:05:00.000Z", scope: { network: "net_harbor", project: "importer", mission: "m1" }, words: "" }) });
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", reach: "project" } });
+  assert.equal(ch.code, 200, JSON.stringify(ch.body));
+  assert.deepEqual(recOfId(core, ch.body.decision.id).scope, { project: "importer", network: "net_harbor" });
+});
+
+// A network's decision keeps its id from the hub (a slug of up to 97 characters), plus -n<8 hex> when another item already holds it:
+// Studio opens, changes and retires every id its record check lists, through its own routes and the host's.
+test("a network decision with a long id, kept under its network's id, opens, changes and retires", async (t) => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = `decision-20261225-1000-${"refund-window-for-the-spring-launch-of-greystone-ab".padEnd(55, "c")}-n1a2b3c4d`;
+  const body = JSON.stringify({ schema: "openrig.decision/v1", id, title: "Refund window: 30 days", decision: "Keep the refund window at 30 days", reason: null, kind: "standing",
+    decidedBy: { name: "June" }, at: "2026-12-25T10:00:00.000Z", scope: { network: "net1" }, source: { network: "net1", via: "chat", app: "claude", decision: id.slice(0, -10) }, words: null });
+  core.stream.push({ streamItemId: id, streamSortKey: "00000001", tsEmitted: "2026-12-25T10:00:00.000Z", sourceSession: "s@r", body, hintType: "decision", hintTags: ["decision", "network:net1"], archivedAt: null });
+  assert.equal((await call(decisions, core.d, cfg, { p: "/" })).body.decisions.some((x) => x.id === id), true, "listed");
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.equal(one.code, 200, "opens"); assert.equal(one.body.decision.id, id);
+  const ch = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "Keep it at 14 days" } });
+  assert.equal(ch.code, 200, "changes");
+  const newId = ch.body.decision?.id ?? ch.body.id;
+  const r = await call(decisions, core.d, cfg, { method: "POST", p: `/${newId}/retire`, body: { viewKey: "maya" } });
+  assert.equal(r.code, 200, "retires");
+  // The host passes a place's act and archive of that id to Core.
+  const seen = [];
+  const hcfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Maya" }, person: "maya", people: {}, roots: {}, appsRoot: null, dataDir: null };
+  const handler = await createHost(hcfg, {
+    fetchImpl: async (u) => { const url = new URL(String(u)); seen.push(url.pathname); return new Response(JSON.stringify(url.pathname.endsWith("/archive") ? { ok: true } : { humans: [{ entityId: "maya", displayName: "Maya" }] }), { status: 200 }); },
+    accessGate: null,
+    places: { probe: async (_req, _res, args) => args.json(200, { status: (await args.daemon.post(`/api/stream/${id}/archive`, {})).status }) },
+  });
+  const server = http.createServer(handler); await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close()); hcfg.port = server.address().port;
+  const got = await (await fetch(`http://127.0.0.1:${hcfg.port}/api/places/probe/`)).json();
+  assert.equal(got.status, 200, "the host lets the archive through"); assert.ok(seen.includes(`/api/stream/${id}/archive`));
+});
+
 test("words sent with a pick are saved at their own question, as Core holds them (\"Label: words\"), whichever request carried them", async () => {
   const core = fakeCore();
   const qs = [{ id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "change", label: "Change" }] },
