@@ -10,6 +10,7 @@ import { activityRoutes, restoredUsageLimitEvidence } from "../src/routes/activi
 import { readClaudeSelfReportEvidence } from "../src/adapters/claude-code-adapter.js";
 import { CODEX_ACTIVITY_RUNG_INVENTORY, deriveDisplayActivity } from "../src/domain/activity-taxonomy.js";
 import { observeCodexLimitBanner, recordCodexLimitBanner } from "../src/domain/provider/codex-limit-banner.js";
+import { connectedSeatFacts } from "../src/domain/network/seat-state.js";
 
 // A seat at its usage limit tells the truth after a daemon restart, and so does a Codex seat. A restart restores the
 // held limit from the store, as it held live; a store that can't be read leaves the seat unknown, never working; and
@@ -202,6 +203,18 @@ describe("a seat at its usage limit, across a daemon restart and on Codex", () =
     f.clock.now += 1_000;
     f.claudeStatus("busy", f.clock.now); // a turn that started after the restart
     expect(f.seat(f.claude.id).display).toBe("working");
+  });
+
+  it("omits an unread usage limit after a real restore failure even when the oracle recognizes a permission prompt", async () => {
+    const f = fixture();
+    await f.restart("unreadable");
+    f.clock.now += 1_000;
+    f.oracle().reportEvidence({ seatNodeId: f.claude.id, sessionName: f.claudeSession, rung: "needs-input-chrome",
+      sourceId: "permission-control", seq: 1, observedAt: new Date(f.clock.now).toISOString(),
+      activity: "idle-at-prompt", needsInput: { count: 1, reason: "permission_prompt" } });
+    const state = f.oracle().getSeatState(f.claude.id)!;
+    expect(state).toMatchObject({ activity: "unknown", usageLimit: null, needsInput: { count: 1, reason: "permission_prompt" } });
+    expect(connectedSeatFacts({ stopped: false, activity: state }, new Date(f.clock.now))).toBeNull();
   });
 
   it("leaves a seat that can't post a typed limit to its own evidence when the store can't be read at a restart", async () => {

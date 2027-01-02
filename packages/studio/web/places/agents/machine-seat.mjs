@@ -241,7 +241,8 @@ export function pairedConversationApi(ctx, who, { onSession = /** @type {null | 
       session = now;
       const messages = Array.isArray(c.messages) ? c.messages.map((/** @type {any} */ m) => (m?.from === "me" ? sentBy(m, typedAs) : m)) : [];
       // Its read is the current session's newest window: olderFrom says where it goes further back (the page's Show earlier messages).
-      return { ...(canSend === null ? {} : { canSend }), messages, ...windowOf(c) };
+      // Typing off there (the check said so): the locked box's tooltip names that machine (index.mjs requestOnlyHint).
+      return { ...(canSend === null ? {} : { canSend }), ...(canSend === false ? { typing: "off", machine: who.machineName ?? who.machine } : {}), messages, ...windowOf(c) };
     },
     // A page back through the current session: the window ending at page.before (index.mjs olderPage). A seat that stopped since has no
     // current session to page through: said as the record that changed.

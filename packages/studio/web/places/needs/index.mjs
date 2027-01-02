@@ -1586,9 +1586,6 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const words = !d.everyone && r.layer === "current" && r.stream === "all" && !items.length && d.refresh !== "failed" && !d.partial ? sessionWords(sessionOf(ctx)) : null;
       return words ? html`<div class="session" role="status"><b><span class="sess-ck" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg></span>${words}</b><a class="lnk" href=${ctx.href({ home: {} })}>See past days on Home →</a></div>` : null;
     };
-    // While a card is open the Needs you sidebar dims too (visual only), and comes back when it closes or the page is left.
-    const sideDim = (on) => globalThis.document?.querySelector?.("#slot-side")?.classList?.toggle?.("needs-dim", on);
-    signal.addEventListener("abort", () => sideDim(false), { once: true });
     let toldLine = "";   // after a Withdraw, who wasn't told (never claim we told an agent when we didn't)
     // ---- The page's parts (the kit's .or-tiles, .or-chip-rows, .or-search, .or-tabs.segmented, .or-ref)
     // A count that couldn't be read whole is "n+" (or "?" when it's 0), never a sure number (the rule the sidebar and badge already follow).
@@ -1724,7 +1721,6 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const { base, items, shown } = lists();
       // Too little to filter: the cards alone (fewToFilter).
       const few = fewToFilter(d, r, F());
-      sideDim(!!opened && shown.includes(opened));
       // Stamped once per read that lands finished: a draw with no new read (a choice picked, the page entering itself again with its cached
       // read) never moves when the check finished.
       if (d.conditionsRefreshing !== true && !checkedReads.has(d)) { teamChecked.set(d.viewKey, Date.now()); checkedReads.add(d); }
@@ -1803,7 +1799,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         few ? nothing : html`<div class="nd-tools">${rowsTpl(base)}${base.length || on.length ? searchTpl(base) : nothing}</div>${base.length || on.length ? activeTpl(shown.length, base.length) : nothing}`}${slotAt === undefined ? doneLine : nothing}${
         statusTpl(d, r.layer)}${notices.map((t) => html`<p class="v2-sub nd-note" role="note">${t}</p>`)}${r.layer === "current" && teamsElsewhere(d, paired) && missedIds(d, paired).length
           ? html`<button class="btn ghost sm" type="button" data-feed-on>${NWORDS.feedOn}</button>${feedWhy ? html`<p class="warn" role="status">${feedWhy}</p>` : nothing}` : nothing}${d.recordedUnread ? html`<button class="btn ghost sm" type="button" data-retry-read>Check again</button>` : nothing}${lost}${
-        held.size ? html`<div class="nd-heldbar"><button class="nd-held" type="button" data-showheld>${trusted(icon("move-up", { size: 13 }))}${NWORDS.held(held.size)}</button></div>` : nothing}<div class="feed${opened && shown.includes(opened) ? " focus" : ""}">${
+        held.size ? html`<div class="nd-heldbar"><button class="nd-held" type="button" data-showheld>${trusted(icon("move-up", { size: 13 }))}${NWORDS.held(held.size)}</button></div>` : nothing}<div class="feed">${
         keyed(unconfirmed, ([id]) => id, ([id, n]) => html`<article class="ask-card"><div class="hd"><div><b>${n.title ?? "(no summary)"}</b><p class="warn" role="status">${n.why} <button class="or-link" type="button" data-check=${id}>Check</button></p></div></div></article>`)}${
         keyed(elsewhere, ([id]) => id, ([, n]) => elsewhereCard(n))}${
         keyed(keptGone, ([k]) => `kept:${k}`, ([k, off, m]) => html`<article class="ask-card" data-kept-gone=${k}><div class="hd"><div><b>${m.title ?? "(no summary)"}</b>${wordsOffHtml(off, k)}</div></div></article>`)}${

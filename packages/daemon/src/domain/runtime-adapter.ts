@@ -36,6 +36,9 @@ export interface NodeBinding extends Binding {
   accountHome?: string | null;
   accountToken?: import("./claude-seat-token.js").ClaudeSeatTokenRef | null;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
+  /** #3245: `launch.claude_sideload` as this launch's operation read it, set by the startup orchestrator and the successor
+   *  launcher. Off, the Claude launch allows reading the seat's skill list and skills, and forwards no plugin folders. */
+  claudeSideload?: boolean;
   /** The seat's Claude `autoMode` block, read live; composed into the launch's one --settings value. */
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;

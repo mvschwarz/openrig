@@ -511,9 +511,9 @@ The `stream|queue|inbox|qitem` families declare **10** event types (`stream` 1
 
 Two SSE surfaces stream coordination events (**2**:
 `cat packages/daemon/src/routes/stream.ts packages/daemon/src/routes/queue.ts | grep -c 'return streamSSE('`):
-`/api/stream/watch` (aliased `/api/stream/sse`, `routes/stream.ts:194`–`195`),
-which first replays up to 50 unarchived items in chronological order (the
-oldest, `:174`–`181`) and then streams new items, and `/api/queue/watch`
+`/api/stream/watch` (aliased `/api/stream/sse`, `routes/stream.ts:231-232`),
+which replays the latest 50 unarchived items in chronological order
+(`:210-214`) and then streams new items, and `/api/queue/watch`
 (aliased `/api/queue/sse`, `routes/queue.ts:1054`–`1055`) for queue/inbox
 events — every coordination type except `stream.emitted` and `queue.updated`
 (filter at `routes/queue.ts:1031`–`1038`). The event log remains append-only and
