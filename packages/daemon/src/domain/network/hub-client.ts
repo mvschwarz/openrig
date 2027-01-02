@@ -46,7 +46,8 @@ export interface HubItem {
   fileCount?: number;
   /** A question to a person: each question's chosen option (questionId -> optionId), as the hub recorded the answer. */
   humanAnswers?: Record<string, unknown> | null;
-  /** When the hub last changed the item (its answer, for a closed one). */
+  /** When the hub last changed the item (its answer, for a closed one; its tsUpdated on a list row): an unchanged watched item needn't
+   *  be read again soon (report-watch.ts). */
   updatedAt?: string | null;
   /** rig_queue_show's: the person who answered, by the id this machine registered them under (only to the machine that did). */
   answeredByPersonId?: string | null;
@@ -562,7 +563,7 @@ const item = (value: unknown): HubItem => {
     requesterOf: typeof row.requesterOf === "string" ? row.requesterOf : null,
     ...(Number.isInteger(row.files) && (row.files as number) > 0 ? { fileCount: row.files as number } : {}),
     ...(row.humanAnswers && typeof row.humanAnswers === "object" && !Array.isArray(row.humanAnswers) ? { humanAnswers: row.humanAnswers as Record<string, unknown> } : {}),
-    ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
+    ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : typeof row.tsUpdated === "string" && row.tsUpdated ? { updatedAt: row.tsUpdated } : {}),
   };
 };
 

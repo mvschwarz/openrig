@@ -26,6 +26,7 @@ import { goneSeatWords, NetworkInstallationStore, type AccountFetch } from "../s
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { type HubCarriedMessage, connectMcpHub, keptHubConnect, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
+import { ReportWatch } from "../src/domain/network/report-watch.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, closedOnHubWords, forgetHubHolds, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
@@ -628,6 +629,96 @@ describe("network connector", () => {
     await pass(b.id);
     expect(item.state).toBe("in-progress");
     expect(item.notes.some((n) => n.startsWith("Picked up by the local seat at "))).toBe(true);
+  });
+  // What a pass asks the hub, counted: each session's shows and lists, through the fake hub's own sessions.
+  const counting = () => {
+    const calls: string[] = [];
+    const connect: HubConnect = async (...args) => {
+      const session = await hub.connect(...args);
+      return { ...session,
+        show: (id: string) => { calls.push(`show ${id}`); return session.show(id); },
+        listOwned: (state: "pending" | "in-progress" | "blocked", limit: number) => { calls.push(`list ${state}`); return session.listOwned(state, limit); } };
+    };
+    return { calls, connect };
+  };
+  it("a take given back is read when due, then less often while it's unchanged: 30 s, then a minute", async () => {
+    refusingRepo();
+    const clock = { ms: Date.parse("2026-11-02T10:00:00Z") };
+    const { calls, connect } = counting();
+    const watched = { ...deps, connect, watch: new ReportWatch(), now: () => new Date(clock.ms) };
+    const b = bind();
+    hub.add("hub-quiet");
+    await runNetworkBindingPass(watched, bindings.get(b.id)!);
+    const shows = () => calls.filter((c) => c === "show hub-quiet").length;
+    const passAt = async (ms: number) => { clock.ms += ms; await runNetworkBindingPass(watched, bindings.get(b.id)!); return shows(); };
+    const first = await passAt(0);
+    expect(first, "read once it's given back").toBeGreaterThanOrEqual(1);
+    expect(await passAt(10_000), "not yet due: not read").toBe(first);
+    // Its first read was as it was given back (still claimed), so this one sees it changed (waiting again): 30 s again.
+    expect(await passAt(21_000), "due after 30 s").toBe(first + 1);
+    expect(await passAt(31_000), "changed last time, so due after 30 s").toBe(first + 2);
+    expect(await passAt(31_000), "unchanged now: the next wait is a minute").toBe(first + 2);
+    expect(await passAt(30_000), "a minute after").toBe(first + 3);
+    // Still waiting on the hub, still given back: nothing else changed for it.
+    expect(hub.items.get("hub-quiet")!.state).toBe("pending");
+  });
+  for (const change of ["claim", "result", "successor result"] as const) it(`given-back watch: ${change} is reported before the old 15-minute read deadline`, async () => {
+    refusingRepo();
+    let at = Date.now(), hidePending = false; const { connect } = counting();
+    const watched = { ...deps, connect: (async (...args) => {
+      const session = await connect(...args);
+      return { ...session, listOwned: (state, limit) => hidePending && state === "pending" ? Promise.resolve([]) : session.listOwned(state, limit) };
+    }) as HubConnect, watch: new ReportWatch(), now: () => new Date(at) };
+    const b = bind(); hub.add("hub-watched-result");
+    const pass = () => runNetworkBindingPass(watched, bindings.get(b.id)!);
+    await pass();
+    const local = runs("hub-watched-result")[0]!;
+    if (change === "successor result") {
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      const { created } = await repo.handoff({ qitemId: local.qitemId, fromSession: "dev-impl@lab", toSession: "review@lab", nudge: false });
+      // Keep the old receipt waiting on custody, as if the hub had not yet accepted the pickup.
+      hidePending = true;
+      hub.items.get("hub-watched-result")!.state = "pending";
+      for (const gap of [0, 31_000, 31_000, 61_000, 121_000, 301_000]) { at += gap; await pass(); }
+      repo.claim({ qitemId: created.qitemId, destinationSession: "review@lab" });
+      await repo.update({ qitemId: created.qitemId, actorSession: "review@lab", state: "done", closureReason: "no-follow-on", resolution: "Ready." });
+      Object.assign(hub.items.get("hub-watched-result")!, { state: "in-progress", claimedByConnection: CONNECTION });
+    } else {
+      for (const gap of [0, 31_000, 31_000, 61_000, 121_000, 301_000]) { at += gap; await pass(); }
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      if (change === "result") await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Ready." });
+    }
+    await pass();
+    const remote = hub.items.get("hub-watched-result")!;
+    if (change === "claim") expect(remote.notes.some(n => n.startsWith("Picked up by the local seat"))).toBe(true);
+    else expect(remote).toMatchObject({ state: "done", resolution: "Ready." });
+  });
+
+  it("watch scope: independent hubs with the same item id never inherit another binding's backoff", async () => {
+    refusingRepo(); let at = Date.now();
+    const a = bind(), other = new FakeHub(); other.you = { address: PARTICIPANT, connection: "con_other", network: "net_other" };
+    const rigs = new RigRepository(db), rig = rigs.listRigs().find(r => r.name === "lab")!;
+    const node = rigs.addNode(rig.id, "impl2", { runtime: "claude-code" });
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s2', ?, 'dev-impl2@lab', 'running')").run(node.id);
+    db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES ('b-impl2', ?, 'dev-impl2@lab', '%2')").run(node.id);
+    occupants.set("dev-impl2@lab", "gen-1");
+    const b = bindings.create({ session: "dev-impl2@lab", hubUrl: "https://other.example/mcp", hubSeat: PARTICIPANT, token: "tok-2", connection: "con_other", network: "net_other" });
+    const watched = { ...deps, watch: new ReportWatch(), now: () => new Date(at), connect: ((url, ...args) => url === a.hubUrl ? hub.connect(url, ...args) : other.connect(url, ...args)) as HubConnect };
+    hub.add("q-1");
+    for (const gap of [0, 31_000, 31_000, 61_000, 121_000, 301_000]) { at += gap; await runNetworkBindingPass(watched, bindings.get(a.id)!); }
+    other.add("q-1"); await runNetworkBindingPass(watched, bindings.get(b.id)!);
+    expect(other.items.get("q-1")!.state).toBe("pending");
+    expect(other.items.get("q-1")!.notes).toContain(NOT_WOKEN_NOTE);
+  });
+
+  it("a pass told the hub's waiting list was just read empty doesn't read it again, unless a take given back waits there", async () => {
+    const { calls, connect } = counting();
+    const b = bind();
+    await runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!, { pendingKnownEmpty: true });
+    expect(calls.filter((c) => c === "list pending")).toEqual([]);
+    expect(calls.filter((c) => c === "list in-progress"), "held work is still read").toHaveLength(1);
+    await runNetworkBindingPass({ ...deps, connect }, bindings.get(b.id)!);
+    expect(calls.filter((c) => c === "list pending"), "without a fresh empty look it reads as before").toHaveLength(1);
   });
   it("a take given back that someone else on the network takes or closes meanwhile stands down here, so the seat never does it too", async () => {
     refusingRepo();
@@ -2866,7 +2957,7 @@ describe("network connector", () => {
       };
       expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 50 })).toEqual({ error: "unavailable" });
       // Within its deadline the same look finds the item.
-      expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-late"] });
+      expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-late"], listed: 1 });
     });
 
     it("an answer read after the look's deadline but before its timer has run isn't used either", async () => {
@@ -2883,7 +2974,7 @@ describe("network connector", () => {
       };
       expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 50 })).toEqual({ error: "unavailable" });
       // The same busy read inside a longer deadline is used.
-      expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-busy"] });
+      expect(await checkNetworkInbound({ ...deps, connect }, bindings.get(b.id)!, { timeoutMs: 2_000 })).toEqual({ pending: ["hub-look-busy"], listed: 1 });
     });
 
     // A hosted machine that suspends under a look: its timer counts only time running, so the wall clock's jump on resume ends it.
@@ -2931,7 +3022,7 @@ describe("network connector", () => {
         const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
         const b = bindings.create({ session: "dev-impl@lab", hubUrl: url, hubSeat: PARTICIPANT, token: "tok-count", allowHttp: true });
         const found = await checkNetworkInbound({ ...deps, connect: connectMcpHub }, bindings.get(b.id)!);
-        expect(found).toEqual({ pending: [] });
+        expect(found).toEqual({ pending: [], listed: 0 });
         console.log(`[inbound look requests] ${requests.length}: ${requests.join(", ")}`);
         // One look over the SDK's Streamable HTTP client: initialize, its initialized notification, the list call, and
         // the client's optional server-event GET. No tool catalog read.
@@ -2941,6 +3032,18 @@ describe("network connector", () => {
         expect(requests.filter((r) => r.includes("tools/list"))).toHaveLength(0);
         expect(requests.filter((r) => r.startsWith("GET")).length).toBeLessThanOrEqual(1);
         expect(requests.length).toBeLessThanOrEqual(4);
+
+        // Kept across looks (the connector's kept session, keptHubConnect): ten more looks open no new session, so each is just its list call.
+        requests.length = 0;
+        const kept = keptHubConnect();
+        try {
+          for (let i = 0; i < 10; i++) expect(await checkNetworkInbound({ ...deps, connect: kept }, bindings.get(b.id)!)).toEqual({ pending: [], listed: 0 });
+          console.log(`[ten kept looks requests] ${requests.length}: ${requests.join(", ")}`);
+          expect(requests.filter((r) => r === "POST initialize")).toHaveLength(1);
+          expect(requests.filter((r) => r === "POST tools/call")).toHaveLength(10);
+          expect(requests.filter((r) => r.startsWith("GET")).length).toBeLessThanOrEqual(1);
+          expect(requests.length).toBeLessThanOrEqual(13);
+        } finally { await kept.closeAll(); }
       } finally {
         await new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); });
       }
@@ -3521,8 +3624,14 @@ describe("network connector", () => {
     for (let i = 0; i < 30; i++) hub.add(`hub-t${i}`);
     await pass(b.id);
     await finishAll();
-    hub.duringShow = () => new Promise((resolve) => setTimeout(resolve, 20));
-    const slow = { ...deps, passTimeoutMs: 1000 };
+    // Spend a known amount of both deadline clocks per read. A real 20 ms timer
+    // can wake hundreds of ms late under load, testing a stalled pass instead of
+    // how reporting shares its budget (real stalls have their own controls).
+    let elapsed = 0;
+    const wall = Date.now();
+    vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    hub.duringShow = async () => { elapsed += 20; };
+    const slow = { ...deps, passTimeoutMs: 1000, now: () => new Date(wall + elapsed) };
     const first = await runNetworkBindingPass(slow, bindings.get(b.id)!);
     expect(first.error).toBeUndefined();
     expect(bindings.get(b.id)!.lastError).toBeNull();
@@ -4237,6 +4346,25 @@ describe("network connector", () => {
       if (kind === "unavailable") expect(repo.getById("other-answer")).toMatchObject({ state: "done", resolution: "Other answer" });
       else expect(repo.getById("other-answer")!.state).toBe("blocked");
       expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "optional-question" });
+    });
+
+    it("watched wait: a failed hub block write stays due on the next pass", async () => {
+      hub.requesterQuestions = true;
+      const { binding, work } = await incoming();
+      const sent = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "watch-question", body: "Which audience?" });
+      let attempts = 0;
+      const connect: HubConnect = async (...args) => {
+        const session = await hub.connect(...args);
+        return { ...session, block: async (...input) => {
+          if (++attempts === 1) throw new HubError("refused", "The write was not accepted");
+          return session.block(...input);
+        } };
+      };
+      const watched = { ...deps, connect, watch: new ReportWatch() };
+      await runNetworkBindingPass(watched, binding);
+      await runNetworkBindingPass(watched, binding);
+      expect(attempts).toBe(2);
+      expect(hub.items.get("hub-work")).toMatchObject({ state: "blocked", blockedOn: sent.hubQitemId });
     });
 
     // A handoff that keeps the wait moves it to the successor, while the question still names the original work as its
@@ -9131,7 +9259,7 @@ describe("network connector", () => {
       hub.add("hub-other-connection", "Not this participant's", PARTICIPANT, "con_kim");
       hub.add("hub-no-ids", "Sent without connection ids", PARTICIPANT, null);
       // The look between passes counts only this connection's waiting work.
-      expect(await checkNetworkInbound(deps, b)).toEqual({ pending: ["hub-own"] });
+      expect(await checkNetworkInbound(deps, b)).toEqual({ pending: ["hub-own"], listed: 3 }, "listed counts every waiting item the page shows, anyone's");
       expect(await pass(b.id)).toMatchObject({ taken: 1, error: "hub_ids", receives: true });
       expect(runs("hub-own")).toHaveLength(1);
       expect(hub.items.get("hub-own")).toMatchObject({ state: "in-progress", claimedByConnection: CONNECTION });

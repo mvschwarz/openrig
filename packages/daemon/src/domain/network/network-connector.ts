@@ -22,6 +22,7 @@ import { detectTable, QueueRepositoryError, type KeptWake, type QueueItem, type 
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, keptHubConnect, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
+import { hubFingerprint, ReportWatch } from "./report-watch.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { askingPerson, carriedRequesterWaitNote, deliverCarriedMessages, takeLeftCarried, carriedRequesterWaitVersion, FINAL_ITEM_HOPS, finalItem, handoffChain, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
@@ -108,6 +109,8 @@ export interface NetworkConnectorDeps {
   bindings: NetworkBindingStore;
   home: string;
   connect?: HubConnect;
+  /** How often a pass reads the hub items it only watches (report-watch.ts). None: every pass reads them, as before. */
+  watch?: ReportWatch;
   removalFetch?: typeof fetch;
   now?: () => Date;
   log?: (line: string) => void;
@@ -148,7 +151,9 @@ export interface NetworkPassResult {
   receives?: boolean;
 }
 
-export type NetworkInboundCheck = { pending: string[] } | { error: HubError["kind"] | "credential" | "http_not_allowed" | "ended" };
+/** pending: this binding's waiting items on the look's page. listed: how many waiting items the hub listed at all (anyone's): only a
+ *  look that listed none says nothing is waiting, since an item of this binding's may sit past a page of others'. */
+export type NetworkInboundCheck = { pending: string[]; listed?: number } | { error: HubError["kind"] | "credential" | "http_not_allowed" | "ended" };
 
 /** A read-only look for new work: the first waiting hub items the hub lists for this binding's participant, read through
  *  one connection bounded by its own deadline and the caller's signal. It claims and creates nothing and records nothing
@@ -177,7 +182,7 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     // The deadline ends a call still waiting; an answer that came back anyway is too late to use.
     // The elapsed time decides too: a busy process can finish reading the answer before the deadline's timer has run.
     if (deadline.expired()) return { error: "unavailable" };
-    return { pending: binding.connectionId ? items.filter((item) => item.destinationConnection === binding.connectionId).map((item) => item.qitemId) : [] };
+    return { pending: binding.connectionId ? items.filter((item) => item.destinationConnection === binding.connectionId).map((item) => item.qitemId) : [], listed: items.length };
   } catch (error) {
     if (opts.signal?.aborted || !current()) return { error: "ended" };
     return { error: error instanceof HubError ? error.kind : "unavailable" };
@@ -368,7 +373,7 @@ async function learnHubIds(deps: NetworkConnectorDeps, binding: NetworkBinding, 
  *  the binding and returned. `accountCutoff`: when the stop's grace for a list already with the account ends (ListStop);
  *  without it, the stop is the cutoff. */
 export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding: NetworkBinding,
-  opts: { signal?: AbortSignal; accountCutoff?: AbortSignal } = {}): Promise<NetworkPassResult> {
+  opts: { signal?: AbortSignal; accountCutoff?: AbortSignal; pendingKnownEmpty?: boolean } = {}): Promise<NetworkPassResult> {
   const now = deps.now ?? (() => new Date());
   const started = performance.now();
   const result: NetworkPassResult = { bindingId: binding.id, taken: 0, pickupsSent: 0, resultsSent: 0, unknown: 0, findingsAnswered: 0 };
@@ -539,9 +544,12 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       // read brings nothing new.
       const givenBack = (deps.db.prepare("SELECT COUNT(*) AS n FROM network_receipts WHERE binding_id = ? AND settled_at IS NULL AND outcome = ?")
         .get(binding.id, GIVEN_BACK) as { n: number }).n;
+      // A look just read the hub's waiting list and found nobody's items in it: this pass doesn't read it again. A take given back
+      // waits there for this seat, so the list is read whenever one is.
+      const knownEmpty = opts.pendingKnownEmpty === true && givenBack === 0;
       const passed = new Set<string>();
       let claims = 0;
-      while (taking() && claims < PAGE * MAX_PAGES) {
+      while (!knownEmpty && taking() && claims < PAGE * MAX_PAGES) {
         const limit = Math.min(HUB_LIST_MAX, PAGE + givenBack + passed.size);
         const pending = await hub.listOwned("pending", limit);
         let fresh = 0;
@@ -1019,6 +1027,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
   // Given back (wakeRefused): the hub reads it waiting, and the queued stage counts as said.
   const giveBack = (receipt: Receipt) => deps.db.prepare("UPDATE network_receipts SET outcome = ?, queued_sent_at = COALESCE(queued_sent_at, ?), last_error = NULL WHERE binding_id = ? AND hub_qitem_id = ?")
     .run(GIVEN_BACK, now().toISOString(), receipt.binding_id, receipt.hub_qitem_id);
+  const watchBinding = [binding.id, binding.hubUrl, binding.credentialRevision ?? 0];
   for (const receipt of open) {
     // Past the reporting share of the deadline: the rest keep their place for the next pass.
     if (pastShare()) break;
@@ -1043,6 +1052,12 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // before this pass reads the hub. Only the hub's positive word counts (custodyOf); anything else waits for the next pass.
       const givenBack = receipt.outcome === GIVEN_BACK;
       if (givenBack || wakeRefused(local)) {
+        // Watched, not acted on: read again only when due (an unchanged item waits longer each time).
+        const watchedLocal = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
+        const watchKey = JSON.stringify([...watchBinding, "given-back", receipt.hub_qitem_id,
+          local.qitemId, local.state, local.claimedAt, local.tsUpdated,
+          watchedLocal?.qitemId, watchedLocal?.state, watchedLocal?.claimedAt, watchedLocal?.tsUpdated]);
+        if (deps.watch && !deps.watch.due(watchKey, now().getTime())) continue;
         const shown = await hub.show(receipt.hub_qitem_id);
         // The seat may have taken it here while the hub answered: what's done next rests on the item as it is now.
         const current = deps.queueRepo.getById(local.qitemId) ?? local;
@@ -1059,6 +1074,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
           }
           // Status lists it with the hub items closed elsewhere (networkClosedElsewhere), saying how.
           mark("settled_at", receipt, "closed_on_hub", `The hub item was ${HUB_CLOSED.has(shown.state) ? "closed" : "taken by someone else"} on the network (${shown.state}) while this seat couldn't be woken for it. ${current.qitemId} was closed here.`);
+          deps.watch?.forget(watchKey);
           deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was taken or closed elsewhere while its seat couldn't be woken; ${current.qitemId} stands down`);
           continue;
         }
@@ -1068,11 +1084,13 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
             result.released = (result.released ?? 0) + 1;
             giveBack(receipt);
           } else if (shown.state === "pending" && !givenBack) giveBack(receipt);
+          deps.watch?.saw(watchKey, hubFingerprint(shown), now().getTime());
           continue;
         }
         // Taken here (or woken) since it was given back: reported as usual once the hub item is this connector's again
         // (the take loop claims it back from pending), with its queued stage said afresh.
-        if (custody !== "ours") continue;
+        if (custody !== "ours") { deps.watch?.saw(watchKey, hubFingerprint(shown), now().getTime()); continue; }
+        deps.watch?.forget(watchKey);
         if (givenBack) {
           // By its binding and hub item, as every receipt mark: a carry during the hub read above moves only its local item.
           deps.db.prepare("UPDATE network_receipts SET outcome = NULL, queued_sent_at = NULL WHERE binding_id = ? AND hub_qitem_id = ?").run(receipt.binding_id, receipt.hub_qitem_id);
@@ -1120,7 +1138,11 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
             throw new HubError("refused", `The requester wait remains local: ${error.message}`, error.code);
           }
           if (!advertised) throw new HubError("refused", "This hub does not advertise requester-question waits; the wait remains local.");
-          try {
+          // Watched, as above; the local wait is part of what's watched, so a change here is read at once.
+          const watchedQuestion = deps.queueRepo.getById(end.blockedOn);
+          const watchKey = JSON.stringify([...watchBinding, "question", receipt.hub_qitem_id, question.hub_qitem_id,
+            end.blockedOn, end.tsUpdated, watchedQuestion?.state, watchedQuestion?.tsUpdated]);
+          if (!deps.watch || deps.watch.due(watchKey, now().getTime())) try {
             const shown = await hub.show(receipt.hub_qitem_id);
             const hubQuestion = await hub.show(question.hub_qitem_id);
             const current = deps.queueRepo.getById(end.qitemId);
@@ -1135,6 +1157,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
               // Already waiting on its question (a block that landed and lost its reply): any hold remembered from before is gone.
               heldOnHub.delete(`${binding.id}\0${receipt.hub_qitem_id}`);
             }
+            deps.watch?.saw(watchKey, hubFingerprint(shown, hubQuestion), now().getTime());
           } catch (error) {
             if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
             // Wait reporting is optional; a failed read or write cannot prevent other answers returning.
@@ -1662,7 +1685,9 @@ export class NetworkConnectorService {
    *  the credential revision it was asked with, and a bounded history of the waiting hub items already signalled, so an
    *  item a pass couldn't take doesn't make it due again and again. */
   private readonly inbound = new Map<string, { nextAt: number; failures: number; seen: Set<string>;
-    check: Promise<void> | null; abort: AbortController | null; revision: number }>();
+    check: Promise<void> | null; abort: AbortController | null; revision: number;
+    /** When the latest look found the hub's waiting list empty (with its credential revision), for the next pass. */
+    emptyAt: number | null; emptyRevision: number }>();
   private inboundTimer: ReturnType<typeof setTimeout> | null = null;
   readonly inboundCheckMs: number;
   private unsubscribeChanges: (() => void) | null = null;
@@ -1674,15 +1699,18 @@ export class NetworkConnectorService {
   /** The enrollments' lists this connector's passes send again for a renamed seat; a seat's own requests use the same ones. */
   get installations(): NetworkConnectorDeps["installations"] { return this.deps.installations; }
 
-  constructor(private readonly deps: NetworkConnectorDeps,
+  private readonly deps: NetworkConnectorDeps;
+  constructor(deps: NetworkConnectorDeps,
     opts: { intervalMs?: number; maxBackoffMs?: number; random?: () => number; inboundCheckMs?: number } = {}) {
+    // The hub items a pass only watches are read less often while they're unchanged (report-watch.ts), unless the caller brings its own.
+    this.deps = { ...deps, watch: deps.watch ?? new ReportWatch() };
     this.intervalMs = opts.intervalMs ?? 30_000;
     this.inboundCheckMs = opts.inboundCheckMs ?? INBOUND_CHECK_MS;
     this.maxBackoffMs = Math.max(this.intervalMs, opts.maxBackoffMs ?? 300_000);
     this.random = opts.random ?? Math.random;
     // One kept MCP session per binding's hub and credential, for every pass and look (hub-client.ts keptHubConnect), instead of a new
     // session each time: a cycle was initialize, initialized, a stream GET and then its calls. A connect that was given (tests, a probe) is kept as given.
-    if (!deps.connect) { this.kept = keptHubConnect(); this.deps = { ...deps, connect: this.kept }; }
+    if (!deps.connect) { this.kept = keptHubConnect(); this.deps = { ...this.deps, connect: this.kept }; }
   }
   private readonly random: () => number;
   /** The kept sessions this service opened (none when its connect was given), closed at stop. */
@@ -1789,7 +1817,8 @@ export class NetworkConnectorService {
       let state = this.inbound.get(binding.id);
       if (!state) {
         // Spread first looks over the interval, so bindings don't all ask at once.
-        state = { nextAt: at + Math.round(this.random() * this.inboundCheckMs), failures: 0, seen: new Set(), check: null, abort: null, revision: 0 };
+        state = { nextAt: at + Math.round(this.random() * this.inboundCheckMs), failures: 0, seen: new Set(), check: null, abort: null, revision: 0,
+          emptyAt: null, emptyRevision: 0 };
         this.inbound.set(binding.id, state);
       }
       if (state.check || state.nextAt > at) continue;
@@ -1810,8 +1839,15 @@ export class NetworkConnectorService {
     }
   }
 
-  private afterInboundCheck(id: string, look: { nextAt: number; failures: number; seen: Set<string> }, found: NetworkInboundCheck,
-    signal: AbortSignal, revision: number): void {
+  /** Whether a fresh look (since the last pass interval, with this credential) found the hub's waiting list empty: the pass then
+   *  needn't read it again. */
+  private pendingKnownEmpty(binding: NetworkBinding, at: number): boolean {
+    const look = this.inbound.get(binding.id);
+    return !!look && look.emptyAt !== null && at - look.emptyAt <= this.intervalMs && look.emptyRevision === (binding.credentialRevision ?? 0);
+  }
+
+  private afterInboundCheck(id: string, look: { nextAt: number; failures: number; seen: Set<string>; emptyAt: number | null; emptyRevision: number },
+    found: NetworkInboundCheck, signal: AbortSignal, revision: number): void {
     if (this.stopped || this.inbound.get(id) !== look) return;
     if ("error" in found) {
       if (found.error === "ended") return;
@@ -1828,6 +1864,9 @@ export class NetworkConnectorService {
     const now = this.deps.bindings.get(id);
     if (!now || now.state !== "active" || (now.credentialRevision ?? 0) !== revision) return;
     look.failures = 0;
+    const lookedAt = (this.deps.now ?? (() => new Date()))().getTime();
+    if (found.listed === 0) { look.emptyAt = lookedAt; look.emptyRevision = revision; }
+    else look.emptyAt = null;
     // A look sees only the first page, so an item missing from it may still be waiting behind newer ones. Signalled ids are
     // remembered across pages, those seen again moved to the newest end, and the oldest dropped past the limit: one that
     // comes back to the page isn't taken for new, and a new id still is.
@@ -1898,7 +1937,8 @@ export class NetworkConnectorService {
         // A look for new work still in flight for this binding is the pass's to answer now.
         this.inbound.get(binding.id)?.abort?.abort();
         let pass: NetworkPassResult;
-        try { pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal, accountCutoff: this.accountCutoff?.signal }); }
+        try { pass = await runNetworkBindingPass(this.deps, binding, { signal: this.stopping?.signal, accountCutoff: this.accountCutoff?.signal,
+          pendingKnownEmpty: this.pendingKnownEmpty(binding, (this.deps.now ?? (() => new Date()))().getTime()) }); }
         finally { this.passing = null; }
         // A result that became ready during this pass may have been read before it closed; it keeps the binding due.
         const readyMeanwhile = (this.readySignals.get(binding.id) ?? 0) !== signalsBefore;
