@@ -233,6 +233,48 @@ describe("TerminalSessionBroker", () => {
     } finally { await registry.dispose().catch(() => {}); }
   });
 
+  // Two replacements in a row: A leaves with slow input queued; B takes the lane, queues an image behind it and leaves too. When A's
+  // input finishes, the lane still holds B's image, so it isn't dropped: C, the next viewer, gets the same lane, and its cleanup sees
+  // the image and keeps it.
+  it("keeps a lane while a later broker's write is still queued on it, across two replacements", async () => {
+    let pane = "", inputInFlight = false, imageInFlight = false, releaseInput!: () => void, releaseImage!: () => void;
+    const input = new Promise<void>((r) => { releaseInput = r; });
+    const imageGate = new Promise<void>((r) => { releaseImage = r; });
+    const tmux = makeTmux({
+      sendText: async (_n, text) => { if (text === "slow") { inputInFlight = true; await input; } pane += text; return { ok: true }; },
+      sendKeys: async (_n, keys) => { if (keys.includes("C-u")) pane = ""; return { ok: true }; },
+    });
+    const registry = new TerminalBrokerRegistry(tmux, { pollMs: 10 });
+    const lane = (b: TerminalSessionBroker) => (b as unknown as { lane: unknown }).lane;
+    try {
+      const a = makeSub();
+      const first = await registry.attach("dev@rig", a);
+      const slowInput = first.input({ type: "text", text: "slow" }, undefined, "viewer-a");
+      await vi.waitFor(() => expect(inputInFlight).toBe(true));
+      first.detach(a);
+      await vi.waitFor(() => expect(first.isTorndown).toBe(true));
+      const b = makeSub();
+      const second = await registry.attach("dev@rig", b);
+      expect(lane(second)).toBe(lane(first));
+      const image = second.writeInOrder("image-paste", async () => { imageInFlight = true; await imageGate; pane += "image.png "; });
+      second.detach(b);
+      await vi.waitFor(() => expect(second.isTorndown).toBe(true));
+      // A's input finishes; B's image is still queued (and then in flight) on the lane.
+      releaseInput();
+      await slowInput;
+      await vi.waitFor(() => expect(imageInFlight).toBe(true));
+      const c = makeSub();
+      const third = await registry.attach("dev@rig", c);
+      expect(lane(third)).toBe(lane(first));
+      const cleanup = brokerCleanupSend(third, "viewer-c", third.writeMark());
+      releaseImage();
+      await image;
+      const answer = await cleanup(["C-e", "C-u"], async () => true);
+      expect(pane).toContain("image.png");
+      expect(answer).toBe("interrupted");
+    } finally { releaseInput(); releaseImage(); await registry.dispose().catch(() => {}); }
+  });
+
   // An image path queued behind slow input can outlive its broker: the last viewer leaves, and the next viewer gets a new broker. That
   // write is still the session's, in the session's input order: the next viewer's cleanup sees it and doesn't erase the path, whether
   // the path lands before the cleanup key is asked for or after.

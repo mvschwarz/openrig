@@ -975,6 +975,18 @@ export class TerminalBrokerRegistry {
     return this.closing;
   }
 
+  /** Drop a session's lane once it's idle and unheld: no broker for the session holds it, and nothing is queued on it. A write queued
+   *  after the tail this waited on (by a later broker that has since left too) is waited for in turn, so the lane isn't dropped under
+   *  it. Teardown doesn't wait for this. */
+  private releaseLaneWhenIdle(name: string, lane: InputLane): void {
+    const tail = lane.queue;
+    void tail.then(() => {
+      if (this.brokers.has(name) || this.lanes.get(name) !== lane) return;
+      if (lane.queue !== tail) { this.releaseLaneWhenIdle(name, lane); return; }
+      this.lanes.delete(name);
+    });
+  }
+
   /** Get-or-create the broker for a session, attach the subscriber, return the broker. */
   async attach(sessionName: string, sub: TerminalSubscriber): Promise<TerminalSessionBroker> {
     if (this.closing) throw new Error("the terminal broker registry is shutting down");
@@ -995,10 +1007,7 @@ export class TerminalBrokerRegistry {
           if (this.brokers.get(name) === broker) {
             this.brokers.delete(name);
           }
-          // The lane goes once the writes already queued on it are done, unless a new broker for the session has taken it.
-          void lane.queue.then(() => {
-            if (!this.brokers.has(name) && this.lanes.get(name) === lane) this.lanes.delete(name);
-          });
+          this.releaseLaneWhenIdle(name, lane);
           this.opts.onEmpty?.(name);
         },
       });
