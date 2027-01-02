@@ -3849,7 +3849,7 @@ describe("network connector", () => {
     const connect: HubConnect = (url, token, signal) => (url === "https://other-hub.example/mcp" ? other : hub).connect(url, token, signal);
     const service = new NetworkConnectorService({ ...deps, connect, passTimeoutMs: 200 }, { intervalMs: 1000 });
     await service.round();
-    expect(bindings.get(slow.id)!.lastError).toBe("This pass took longer than 200 ms, so its connection to the hub was closed. The next pass tries again.");
+    expect(bindings.get(slow.id)!.lastError).toBe("This pass took longer than 200 ms, so its calls to the hub were ended. The next pass tries again.");
     expect(runs("hub-s1")).toHaveLength(0);
     // The other binding's pass ran in the same round and took its item.
     expect(runs("hub-o1")).toEqual([expect.objectContaining({ destinationSession: "dev-review@lab" })]);
@@ -3872,7 +3872,7 @@ describe("network connector", () => {
     await asked;
     clock.ms += 10 * 60_000; // suspended for ten minutes, then resumed
     expect(await Promise.race([stalled, new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_500))])).toMatchObject({ error: "unavailable" });
-    expect(bindings.get(b.id)!.lastError).toBe("This pass took longer than 60 s, so its connection to the hub was closed. The next pass tries again.");
+    expect(bindings.get(b.id)!.lastError).toBe("This pass took longer than 60 s, so its calls to the hub were ended. The next pass tries again.");
     expect(runs("hub-sleep")).toHaveLength(0);
     // The hub answers again: the next pass takes the request, and the seat's answer goes back.
     hub.stallShow.delete("hub-sleep");
@@ -3895,7 +3895,7 @@ describe("network connector", () => {
     hub.duringShow = () => { clock.ms += 10 * 60_000; };
     expect(await runNetworkBindingPass(awake, bindings.get(b.id)!)).toMatchObject({ error: "unavailable" });
     expect(bindings.get(b.id)).toMatchObject({ lastContactAt: null,
-      lastError: "This pass took longer than 60 s, so its connection to the hub was closed. The next pass tries again." });
+      lastError: "This pass took longer than 60 s, so its calls to the hub were ended. The next pass tries again." });
     hub.duringShow = null;
   });
 
@@ -3923,7 +3923,7 @@ describe("network connector", () => {
       const b = bindings.create({ session: "dev-impl@lab", hubUrl: url, hubSeat: PARTICIPANT, token: "tok-stall", allowHttp: true });
       const real = { ...deps, connect: connectMcpHub };
       expect(await runNetworkBindingPass({ ...real, passTimeoutMs: 300 }, bindings.get(b.id)!)).toMatchObject({ error: "unavailable" });
-      expect(bindings.get(b.id)!.lastError).toBe("This pass took longer than 300 ms, so its connection to the hub was closed. The next pass tries again.");
+      expect(bindings.get(b.id)!.lastError).toBe("This pass took longer than 300 ms, so its calls to the hub were ended. The next pass tries again.");
 
       const service = new NetworkConnectorService({ ...real, passTimeoutMs: 60_000 }, { intervalMs: 1000 });
       const stalled = new Promise<void>((resolve) => waiting.push(resolve));
@@ -3932,7 +3932,7 @@ describe("network connector", () => {
       const asked = Date.now();
       await service.stop();
       expect(Date.now() - asked).toBeLessThan(5_000);
-      expect(bindings.get(b.id)!.lastError).toBe("The connector stopped during this pass and closed its connection to the hub.");
+      expect(bindings.get(b.id)!.lastError).toBe("The connector stopped during this pass and ended its calls to the hub.");
     } finally {
       for (const res of held) res.destroy();
       server.closeAllConnections?.();
