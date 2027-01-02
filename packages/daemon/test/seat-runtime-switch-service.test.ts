@@ -658,6 +658,15 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(result.settings.effort.value).toBe("max");
   });
 
+  it("a held machine refuses a runtime switch before staging a second agent", async () => {
+    const result = await service({ hostHoldRefusal: () => ({ ok: false, code: "host_hold", message: "The disk is nearly full.", retryable: true }) })
+      .setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "switch runtime" });
+    expect(result).toMatchObject({ ok: false, code: "host_hold", retryable: true, message: "Nothing was changed: The disk is nearly full." });
+    expect(fakeTmux.createSession).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT 1 FROM seat_runtime_switches").get()).toBeUndefined();
+    expect(sessionRegistry.getSessionsForRig(rigRepo.listRigs()[0]!.id)).toHaveLength(1);
+  });
+
   it("refuses Pi homes without credentials before staging", async () => {
     db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(nodeId);
     expect(await service().setRuntime({ seatRef: SEAT, runtime: "pi", accountHome: home, reason: "No auth", dryRun: true })).toMatchObject({ ok: false, code: "invalid_runtime_settings" });
