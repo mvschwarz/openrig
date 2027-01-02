@@ -26,7 +26,13 @@ import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { runWakeLadderTick, PROMPT_ALERT_TAG, permissionAlertDelayState, permissionPromptOccupants } from "../src/domain/queue-wake-ladder.js";
 import { decideDelivery } from "../src/domain/gateway/delivery-rules-engine.js";
 import { buildDeferralFirePayload, makeOperatorDeliveryEngine } from "../src/domain/gateway/operator-delivery-engine.js";
-import { armDeliveryDeferral, fireDeliveryDeferralIfDue, makeDeliveryDeferralPolicy, type DeferralFireOptions } from "../src/domain/policies/delivery-deferral.js";
+import {
+  DELIVERY_DEFERRAL_SCHEDULE_UNREADABLE_PREFIX,
+  armDeliveryDeferral,
+  fireDeliveryDeferralIfDue,
+  makeDeliveryDeferralPolicy,
+  type DeferralFireOptions,
+} from "../src/domain/policies/delivery-deferral.js";
 import { cloneAllMigrationsTestDb, createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The engine is imported dynamically so each section carries its own RED
@@ -2089,24 +2095,114 @@ describe("delivery-deferral parseContext malformed-spec guards", () => {
   });
 
   it.each([
-    { label: "non-numeric minutes", minutes: "abc", armedAt: "2026-11-01T10:00:00.000Z", kind: null },
-    { label: "NaN minutes", minutes: "NaN", armedAt: "2026-11-01T10:00:00.000Z", kind: null },
-    { label: "Infinity minutes", minutes: "Infinity", armedAt: "2026-11-01T10:00:00.000Z", kind: null },
-    { label: "whitespace-only quoted minutes", minutes: `"   "`, armedAt: "2026-11-01T10:00:00.000Z", kind: null },
-    { label: "overflow minutes", minutes: "1e308", armedAt: "2026-11-01T10:00:00.000Z", kind: null },
-    { label: "unparseable armedAt", minutes: "30", armedAt: "not-a-date", kind: null },
-    { label: "unparseable armedAt on permission-alert-delay", minutes: "10", armedAt: "not-a-date", kind: "permission-alert-delay" },
-  ])("fails closed and marks job terminal without firing on $label", async ({ minutes, armedAt, kind }) => {
+    { label: "missing minutes", minutesLine: null, armedAtLine: `  armedAt: "2026-11-01T10:00:00.000Z"`, kind: null },
+    { label: "non-numeric minutes", minutesLine: "  minutes: abc", armedAtLine: `  armedAt: "2026-11-01T10:00:00.000Z"`, kind: null },
+    { label: "NaN minutes", minutesLine: "  minutes: NaN", armedAtLine: `  armedAt: "2026-11-01T10:00:00.000Z"`, kind: null },
+    { label: "Infinity minutes", minutesLine: "  minutes: Infinity", armedAtLine: `  armedAt: "2026-11-01T10:00:00.000Z"`, kind: null },
+    { label: "whitespace-only quoted minutes", minutesLine: `  minutes: "   "`, armedAtLine: `  armedAt: "2026-11-01T10:00:00.000Z"`, kind: null },
+    { label: "overflow minutes", minutesLine: "  minutes: 1e308", armedAtLine: `  armedAt: "2026-11-01T10:00:00.000Z"`, kind: null },
+    { label: "out-of-Date-range minutes", minutesLine: "  minutes: 1e15", armedAtLine: `  armedAt: "2026-11-01T10:00:00.000Z"`, kind: null },
+    { label: "missing armedAt", minutesLine: "  minutes: 30", armedAtLine: null, kind: null },
+    { label: "unparseable armedAt", minutesLine: "  minutes: 30", armedAtLine: `  armedAt: "not-a-date"`, kind: null },
+    { label: "unparseable armedAt on permission-alert-delay", minutesLine: "  minutes: 10", armedAtLine: `  armedAt: "not-a-date"`, kind: "permission-alert-delay" },
+  ])("treats $label as due now, records one schedule-unreadable note, and still delivers", async ({ minutesLine, armedAtLine, kind }) => {
     const row = await repo.create({ sourceSession: "a@r", destinationSession: "alex@external", body: "x", nudge: false });
+    const key = `${row.qitemId}:ep-bad`;
     const jobId = registerRawJob([
       "context:",
       `  qitemId: "${row.qitemId}"`,
       `  entityId: "alex"`,
-      `  minutes: ${minutes}`,
-      `  armedAt: "${armedAt}"`,
-      `  notificationKey: "${row.qitemId}:ep-bad"`,
+      ...(minutesLine ? [minutesLine] : []),
+      ...(armedAtLine ? [armedAtLine] : []),
+      `  notificationKey: "${key}"`,
       ...(kind ? [`  kind: "${kind}"`, `  occupants: "seat%40rig"`] : []),
     ].join("\n"));
+
+    const deliver = vi.fn(async () => ({ ok: true }));
+    const firstTick = new Date("2026-11-01T10:05:00.000Z");
+    const res = await fireDeliveryDeferralIfDue({
+      jobsRepo: jobs,
+      queueRepo: repo,
+      jobId,
+      deliverInterrupt: deliver,
+      now: firstTick,
+    });
+    expect(res).toEqual(kind ? { fired: false, permissionAlertDelay: true } : { fired: false });
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(jobs.getById(jobId)!.state).toBe("active");
+
+    const scheduleNotes = () => repo.listTransitions(row.qitemId)
+      .map((t) => t.transitionNote ?? "")
+      .filter((n) => n.startsWith(`${DELIVERY_DEFERRAL_SCHEDULE_UNREADABLE_PREFIX} job_id=${jobId} `));
+    expect(scheduleNotes()).toHaveLength(1);
+    expect(scheduleNotes()[0]).toContain(`notification_key=${key}`);
+    expect(scheduleNotes()[0]).toContain(`due_at=${firstTick.toISOString()}`);
+
+    // A subsequent tick before receipt does not duplicate the schedule-unreadable note.
+    await fireDeliveryDeferralIfDue({
+      jobsRepo: jobs,
+      queueRepo: repo,
+      jobId,
+      deliverInterrupt: deliver,
+      now: new Date(firstTick.getTime() + 60_000),
+    });
+    expect(scheduleNotes()).toHaveLength(1);
+  });
+
+  it("retries a failed permission-alert-delay with unreadable schedule on the 5-minute minimum instead of every minute", async () => {
+    const row = await repo.create({ sourceSession: "a@r", destinationSession: "alex@external", body: "x", nudge: false });
+    const key = `${row.qitemId}:ep-retry`;
+    const jobId = registerRawJob([
+      "context:",
+      `  qitemId: "${row.qitemId}"`,
+      `  entityId: "alex"`,
+      "  minutes: NaN",
+      `  armedAt: "not-a-date"`,
+      `  notificationKey: "${key}"`,
+      `  kind: "permission-alert-delay"`,
+      `  occupants: "seat%40rig"`,
+    ].join("\n"));
+
+    let ok = false;
+    const deliver = vi.fn(async () => ({ ok }));
+    const t0 = Date.parse("2026-11-01T10:05:00.000Z");
+
+    // Attempt 1 fires immediately and fails.
+    await fireDeliveryDeferralIfDue({ jobsRepo: jobs, queueRepo: repo, jobId, deliverInterrupt: deliver, now: new Date(t0) });
+    expect(deliver).toHaveBeenCalledTimes(1);
+
+    // T+1m..T+4m: waited out under the 5-minute minimum, no extra dispatch or duplicate note.
+    for (const min of [1, 2, 3, 4]) {
+      await fireDeliveryDeferralIfDue({ jobsRepo: jobs, queueRepo: repo, jobId, deliverInterrupt: deliver, now: new Date(t0 + min * 60_000) });
+    }
+    expect(deliver).toHaveBeenCalledTimes(1);
+
+    // T+5m: Attempt 2 fires and succeeds.
+    ok = true;
+    await fireDeliveryDeferralIfDue({ jobsRepo: jobs, queueRepo: repo, jobId, deliverInterrupt: deliver, now: new Date(t0 + 5 * 60_000) });
+    expect(deliver).toHaveBeenCalledTimes(2);
+
+    const scheduleNotes = repo.listTransitions(row.qitemId)
+      .map((t) => t.transitionNote ?? "")
+      .filter((n) => n.startsWith(`${DELIVERY_DEFERRAL_SCHEDULE_UNREADABLE_PREFIX} job_id=${jobId} `));
+    expect(scheduleNotes).toHaveLength(1);
+  });
+
+  it.each([
+    { label: "missing qitemId", omit: "qitemId" },
+    { label: "missing entityId", omit: "entityId" },
+    { label: "missing notificationKey", omit: "notificationKey" },
+  ] as const)("still marks job terminal without firing when $label", async ({ omit }) => {
+    const row = await repo.create({ sourceSession: "a@r", destinationSession: "alex@external", body: "x", nudge: false });
+    const lines = [
+      "context:",
+      ...(omit === "qitemId" ? [] : [`  qitemId: "${row.qitemId}"`]),
+      ...(omit === "entityId" ? [] : [`  entityId: "alex"`]),
+      "  minutes: 10",
+      `  armedAt: "2026-11-01T10:00:00.000Z"`,
+      ...(omit === "notificationKey" ? [] : [`  notificationKey: "${row.qitemId}:ep-missing"`]),
+    ];
+    const jobId = registerRawJob(lines.join("\n"));
 
     const deliver = vi.fn(async () => ({ ok: true }));
     const res = await fireDeliveryDeferralIfDue({
@@ -2114,7 +2210,7 @@ describe("delivery-deferral parseContext malformed-spec guards", () => {
       queueRepo: repo,
       jobId,
       deliverInterrupt: deliver,
-      now: new Date("2026-11-01T10:05:00.000Z"),
+      now: new Date("2026-11-01T10:15:00.000Z"),
     });
     expect(res).toEqual({ fired: false });
     expect(deliver).not.toHaveBeenCalled();
