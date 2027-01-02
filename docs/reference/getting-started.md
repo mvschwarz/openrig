@@ -458,9 +458,9 @@ with `rig up kernel --existing`. A seat you stopped or unclaimed also stays down
 Other rigs aren't restored at daemon start; only their seats that declare
 `keep_alive` and are gone come back, one seat at a time, once the daemon runs
 ([Keep a seat running](rig-spec.md#keep-a-seat-running-keep_alive)).
-While the kernel's other seats are running, `rig up kernel --existing` refuses
-(it restores only a kernel with no live session), so start one stopped seat with
-`rig launch kernel <logical id>` (`--plan` first). It restores that seat from the
+While the kernel's other seats are running, `rig up kernel --existing` leaves each
+seat with a live session as it is, names it, and restores the rest. To start just
+one stopped seat, use `rig launch kernel <logical id>` (`--plan` first). It restores that seat from the
 kernel snapshot that restore ranks first: the newest usable automatic one (taken
 before `rig down`, on the periodic schedule, at a runtime switch, at a fresh launch
 or at a handover), even when a manual one is newer, and otherwise the newest usable
@@ -1193,8 +1193,8 @@ the lifecycle API without booting a new kernel, then stop the remaining rigs.
    restored by hand. `--recap` adds a recap of the seat's earlier session when its record can be read (Claude Code and Codex);
    when it can't, the seat still starts fresh, with a warning that no recap was sent.
 
-None of these starts a second copy of a seat that's still running. `rig up --existing` refuses a rig with live sessions
-("has live sessions"), `rig launch` leaves a running seat as it is, and `rig seat launch --fresh` refuses a live seat
+None of these starts a second copy of a seat that's still running. `rig up --existing` leaves a seat with a live session
+as it is and names it, `rig launch` leaves a running seat as it is, and `rig seat launch --fresh` refuses a live seat
 unless you add `--stop`.
 
 A fresh Claude seat on the same home and folder can still recall things on its own: Claude Code keeps an automatic
@@ -1231,7 +1231,7 @@ A daemon or transport error is not proof that the terminal is absent.
 
 Opening `saved:kernel` places a view of existing sessions; it cannot create a
 missing terminal. Whole-kernel recovery is for the all-seats-lost case in the
-table, and `rig up kernel --existing` refuses a kernel with live sessions.
+table; `rig up kernel --existing` leaves a seat with a live session as it is and names it.
 A retained `excluded_from_subset` reason may come from an earlier subset
 restore; inspect its event before attributing it to the latest reboot.
 
@@ -1260,7 +1260,7 @@ rig up kernel --existing --fresh <failed seats> --yes
 ```
 
 This recovery is for the case the reporter hit: the kernel's seats failed and none of them is still running.
-`rig up kernel --existing` refuses a kernel that still has a live session. Name the failed seats by their logical
+`rig up kernel --existing` leaves a seat that still has a live session as it is, and names it. Name the failed seats by their logical
 IDs, for example `advisor.lead operator.agent operator.human queue.worker` when all four failed. `--fresh` starts a
 new conversation for each seat you name. Seats you don't name follow their normal recovery policy and may remain
 awaiting a decision if their old conversation can't be resumed. A later `rig daemon start` doesn't retry the failed

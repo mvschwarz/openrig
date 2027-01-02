@@ -124,7 +124,7 @@ Examples:
   rig up ./demo.rigbundle --target ~/work
 
 An existing rig's name restores that rig from its automatically selected usable
-snapshot, resuming seats where their harness allows; it refuses while any of its seats is live. A spec
+snapshot, resuming seats where their harness allows; a seat whose session is live is left as it is and named. A spec
 whose rig name already exists starts a new team in place of the stopped one, which
 is archived, and refuses if the old one may still be running. To bring a stopped
 team back with its conversations, run rig up <rig-name> --existing, not the spec.
