@@ -404,7 +404,10 @@ export function _resetNeedsCache() { for (const e of kept.values()) e.stop?.(); 
 const followed = new Map();   // `${dataDir}\n${daemon}\n${daemonId}\n${askId}` -> { at, row }
 const FOLLOW_TTL = 3_600_000, FOLLOW_KEEP = 5000, FOLLOW_READS = 20;
 /** When a History read last checked an ask it couldn't settle (still open, or unreadable), by daemon and id: the next reads take the
- *  never-checked asks first, then the longest unchecked, so every one gets its turn within a few visits whatever the gap between them. */
+ *  never-checked asks first, then the longest unchecked. An ask read done is kept an hour (followed) and its check time dropped, so once
+ *  that hour is over it sorts as never checked again, in its old place: with more than FOLLOW_READS such asks and visits over an hour
+ *  apart, each visit reads the same first ones, and an ask further down can stay unread. History then says older answers weren't all
+ *  read (answeredForBounded), never silent. */
 const stillOpen = new Map();   // tests: as after a restart
 /** After a write that changes what waits (an answer, Later, Withdraw): nothing read before it is served, and no warm read runs on the old context. */
 function forgetWaiting(c, cfg) { const e = kept.get(keyOf(c, cfg)); if (e) { e.good = null; e.lastFailed = false; e.inflight = null; e.last = null; e.gen++; } }
