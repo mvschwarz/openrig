@@ -2,6 +2,7 @@ import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
 import { Hono } from "hono";
+import { teamLifecyclePolicyResponse } from "./team-lifecycle-policy.js";
 import { observeInventoryHandler, observeInventoryQuery } from "../domain/request-phase-observer.js";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "../domain/rig-repository.js";
@@ -101,6 +102,8 @@ function normalizeExpansionPodFragment(raw: Record<string, unknown>): ExpansionP
     id,
     label: typeof label === "string" ? label : id,
     summary: typeof raw["summary"] === "string" ? raw["summary"] : undefined,
+    // The pod's on_demand (its members' default) as authored, for the canonical validator, as a rig spec's pod carries it.
+    ...(raw["on_demand"] !== undefined ? { onDemand: raw["on_demand"] } : raw["onDemand"] !== undefined ? { onDemand: raw["onDemand"] } : {}),
     // Preserve the member as authored; the service translates legacy aliases and
     // the canonical RigSpec validator decides its shape and accepted fields.
     members: members as ExpansionPodFragment["members"],
@@ -652,6 +655,8 @@ rigsRoutes.post("/:id/up", async (c) => {
   // NO body, so plan:true was silently ignored and the route always mutated.
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const plan = body["plan"] === true;
+  const policy = !plan && teamLifecyclePolicyResponse(c, "start", rigId);
+  if (policy) return policy;
   // OPR.0.3.4.1 — thread freshLogicalIds so the id-based route supports
   // the awaiting-decision fresh-prime retry (operation B).
   const freshLogicalIds = Array.isArray(body["freshLogicalIds"])
@@ -766,6 +771,10 @@ async function renderExplorerRestore(
     nodes: result.result.nodes,
     // Seats this restore left stopped on purpose (a drained seat pool agent), outside `nodes` and the rig result.
     keptDown: result.result.keptDown,
+    // Seats whose session was confirmed live, left as they are, outside `nodes` and the rig result.
+    leftInPlace: result.result.leftInPlace,
+    // Seats it left down without starting (they changed under their lease), each with why, outside `nodes`.
+    notStarted: result.result.notStarted,
     warnings: [...joinedWarning, ...(capturedCurrentState
       ? [staleSnapshot
           ? "Existing restore snapshots named an older occupant; captured current DB state as auto-rehydrate snapshot for reboot recovery."

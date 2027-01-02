@@ -498,6 +498,58 @@ describe("checkSeatContext", () => {
     expect(old.missingGuidance?.files).toEqual(["CULTURE-default.md", "CULTURE.md"]);
   });
 
+  it.each([true, false])("C1: a skills pointer does not hide mixed launch delivery (launch=%s)", (launch) => {
+    const s = seat(() => "# dev1-impl");
+    const guidanceFile = path.join(s.cwd, "AGENTS.md");
+    const pointer = write(path.join(s.assets, "openrig-seat-skills.md"), "# Skills pointer");
+    write(guidanceFile, block("openrig-seat-skills.md", "# Skills pointer"));
+    const input: SeatContextInput = { ...s.input, runtime: "codex", guidanceFile, guidanceMayBeLaunchInstructions: launch,
+      startupFiles: [...s.input.startupFiles, { path: "openrig-seat-skills.md", absolutePath: pointer,
+        deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] }] };
+    const ctx = buildSeatContext(input);
+    const pointerPiece = ctx.pieces.find((p) => p.source.path === pointer)!;
+    expect(pointerPiece.file).toBe(guidanceFile);
+    for (const file of s.input.startupFiles) {
+      const piece = ctx.pieces.find((p) => p.kind === "managed-block" && p.source.path === file.absolutePath);
+      if (launch) {
+        expect(piece?.file).toBeNull();
+        expect(piece?.notes.join(" ")).toContain("OpenRig didn't record which");
+      } else {
+        expect(piece).toBeUndefined();
+      }
+    }
+    expect(ctx.notes.some((note) => note.includes("doesn't read it"))).toBe(!launch);
+  });
+
+  it("C1: keeps on-disk blocks while showing only missing launch-capable blocks as unknown", () => {
+    const s = seat(() => "# dev1-impl");
+    const guidanceFile = write(path.join(s.cwd, "AGENTS.md"), block("CULTURE.md", "# Team culture\nShip it."));
+    const ctx = buildSeatContext({ ...s.input, runtime: "codex", guidanceFile, guidanceMayBeLaunchInstructions: true });
+    const blocks = ctx.pieces.filter((p) => p.kind === "managed-block");
+    expect(blocks.filter((p) => p.source.path === s.rigCultureFile)).toHaveLength(1);
+    expect(blocks.find((p) => p.source.path === s.rigCultureFile)?.file).toBe(guidanceFile);
+    expect(blocks.find((p) => p.source.path === s.input.startupFiles[0]!.absolutePath)?.file).toBeNull();
+    expect(ctx.notes.join(" ")).not.toContain("doesn't read it");
+  });
+
+  it.each([true, false])("C1: a missing skills pointer is still missing (guidance file=%s)", (present) => {
+    const s = seat(() => "# dev1-impl");
+    const guidanceFile = path.join(s.cwd, "AGENTS.md");
+    if (present) write(guidanceFile, "# Seat text");
+    const pointer = write(path.join(s.assets, "openrig-seat-skills.md"), "# Skills pointer");
+    const ctx = buildSeatContext({ ...s.input, runtime: "codex", guidanceFile, guidanceMayBeLaunchInstructions: true,
+      startupFiles: [...s.input.startupFiles, { path: "openrig-seat-skills.md", absolutePath: pointer,
+        deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] }] });
+    if (present) {
+      expect(ctx.notes.filter((note) => note.includes("doesn't read it"))).toEqual([
+        expect.stringContaining("openrig-seat-skills.md"),
+      ]);
+    } else {
+      expect(ctx.missingGuidance?.files).toEqual(["openrig-seat-skills.md"]);
+    }
+    expect(ctx.pieces.some((p) => p.source.path === pointer)).toBe(false);
+  });
+
   it("C2: a block a person edited is kept by starts: no 'source changed' note, checked and repaired where it stands", () => {
     const s = seat(() => "# dev1-impl", "# Team culture\nShip it.");
     // The person edited the rig's block in CLAUDE.md to point at a playbook that isn't there; the source says something else.

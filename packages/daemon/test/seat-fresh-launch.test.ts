@@ -225,6 +225,17 @@ describe("SeatLifecycleService.launchFresh", () => {
     return { ownerRoot, absolutePath };
   }
 
+  it("a machine hold that turns on after the first ask doesn't stop the replacement of a stopped seat: it fails open", async () => {
+    const seat = seedSeat();
+    let asked = 0;
+    const hold = vi.spyOn(NodeLauncher.prototype, "hostHoldRefusal").mockImplementation(() =>
+      (++asked === 1 ? null : { ok: false, code: "host_hold", message: "Full.", retryable: true }));
+    try {
+      const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace occupant" });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+    } finally { hold.mockRestore(); }
+  });
+
   it("reports saved startup text when an override overlaps saved fresh-launch actions", async () => {
     const seat = seedSeat();
     const before = { type: "send_text", value: "A", phase: "after_ready", appliesOn: ["fresh_start"], idempotent: true };
@@ -578,6 +589,20 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
     delivery.mockClear();
     expect((await service.continueStartup(seat.sessionName)).ok).toBe(false);
     expect(delivery).not.toHaveBeenCalled();
+  });
+
+  // #3245: the continuation delivers to the gated launch's running Claude, so it keeps the setting that launch read.
+  it("continues a gated occupant with the launch.claude_sideload its launch read, though the setting changed since", async () => {
+    const seat = seedSeat();
+    adapter.checkReady = async () => ({ ready: false, code: "hook_trust_gate", reason: "native gate" });
+    vi.stubEnv("OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "false");
+    try {
+      expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "explicit fresh" })).ok).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+    adapter.checkReady = async () => ({ ready: true });
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode");
+    expect((await service.continueStartup(seat.sessionName)).ok).toBe(true);
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ skipHarnessLaunch: true, claudeSideload: false }));
   });
 
   it("#4547: a continuation keeps the Claude file its conversation was launched with after another launch changed the rig's setting", async () => {

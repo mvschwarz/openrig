@@ -16,14 +16,17 @@ export const LATEST_READ = 12;
 /** What a link to one of OpenRig's own checks says. */
 export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's work, so it isn't shown as an item.";
 import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
+import { previewToken } from "../../web/places/apps/preview-id.mjs";
 import { proofChanged } from "../../web/places/work/proof-changed.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
 import nodePath from "node:path";
+import os from "node:os";
 import { createHash } from "node:crypto";
 import { dutiesOf, handledOf } from "./lib/duties.mjs";   // a service's schedule: its duties' reminders, and what it handled in the last day
 import { parseSpec, parseProof, readMissionYaml, missionShape, workshapeOf, deliveredRef, parseDelivered, releasePhases, missionEnded, projectTitle, parseSliceYaml, derive, layout, requirementRows, markMissingEvidence, evidenceTarget, frontmatter, unquote, noteLinks, flowMap, sourcesStatus } from "./lib/planproof.mjs";
 import { tagValues, STATE_WORDS, systemRow, namePeople, scrubHubBody, idForRef, displaySummary } from "./lib/items.mjs";
+import { aliasMap, foldingAliases } from "./lib/project-alias.mjs";
 import { windowOf, windowed } from "./lib/window.mjs";
 import { coversAny } from "./lib/workstreams.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
@@ -117,6 +120,22 @@ async function recordedIdsOf(roots, dir, folder) {
 }
 function metadataId(text, schema) {
   if (!String(text ?? "").split(/\r?\n/).some((l) => l.replace(/\s+#.*$/, "").trim().replace(/["']/g, "") === `schema: ${schema}`)) return null;
+  // A project may declare `id` at the top level: Core reads that first, then metadata.id, so Work does too.
+  if (schema === "openrig.project/v0alpha1") {
+    // The key may be quoted: `"id": garden` is the same field.
+    const own = text.split(/\r?\n/).flatMap((l) => { const m = /^(?:id|"id"|'id')[ \t]*:(?=\s|$)/.exec(l); return m ? [l.slice(m[0].length)] : []; });
+    if (own.length > 1) return null;
+    const scalar = own[0]?.replace(/(^|\s)#.*$/, "").trim() ?? "";
+    // YAML tags and anchors before the value are not part of it; `!!str` alone makes the word null a name.
+    const [, props = "", value = ""] = /^((?:(?:!!str|!!null|&[^\s]+)(?:\s+|$))*)(.*)$/.exec(scalar) ?? [];
+    // An empty or null value is no id to Core (`id ?? metadata.id`), so metadata's is read below.
+    if (value && !props.includes("!!null") && (props.includes("!!str") || !/^(null|Null|NULL|~)$/.test(value))) {
+      // The numbered escapes of a double-quoted value; any other backslash leaves text that is no id.
+      const id = /^".*"$/.test(value) ? value.slice(1, -1).replace(/\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))/g,
+        (all, x, u, U) => { const code = parseInt(x ?? u ?? U, 16); return code <= 0x10ffff ? String.fromCodePoint(code) : all; }) : value.replace(/^'(.*)'$/, "$1");
+      return DIR.test(id) ? id : null;
+    }
+  }
   // Only metadata's OWN id field (its direct child), never an id nested under another metadata field. A second
   // metadata block or a second direct id is an anomaly: no identity (Not known), never a choice.
   let inside = false, seen = false, childIndent = null; const ids = [];
@@ -207,7 +226,13 @@ const catalog = { at: 0, roots: /** @type {string[]} */ ([]),
   /** Core has answered a read with a project list, so entries is what Core listed rather than nothing yet. */
   read: false,
   /** Core listed more projects than entries keeps (CATALOG_MAX), so a project missing from entries may still be Core's. */
-  cut: false, flight: /** @type {Promise<void> | null} */ (null) };
+  cut: false,
+  // Each registered project's root beside the names it's known by (id, then aliases), for a project no Files folder holds
+  // (catalogPlace). Kept here: a root is an absolute path, never sent to the page.
+  places: /** @type {{ names: string[], root: string }[]} */ ([]),
+  // When the catalog was last read well (0: never), and whether the latest read failed (the last good list stands meanwhile).
+  okAt: 0, failed: false,
+  flight: /** @type {Promise<void> | null} */ (null) };
 /** @param {any} daemon @param {number} [now] */
 export async function readCatalog(daemon, now = Date.now()) {
   if (now - catalog.at < CATALOG_MS) return;
@@ -216,21 +241,62 @@ export async function readCatalog(daemon, now = Date.now()) {
     // Core answered with its project list: what it listed (or that it listed nothing) is known. A read that failed, or an answer
     // with no list Studio can read, leaves the Operator unchecked (operatorNodeOf) until a good read.
     if (r?.status === 200 && Array.isArray(r.body?.projects)) {
-      catalog.roots = [...new Set(r.body.projects.map((x) => (typeof x?.root === "string" && nodePath.isAbsolute(x.root) && !x.root.includes("\0") ? nodePath.resolve(x.root) : null)).filter(Boolean))].slice(0, CATALOG_MAX);
+      const rootOf = (/** @type {any} */ x) => (typeof x?.root === "string" && nodePath.isAbsolute(x.root) && !x.root.includes("\0") ? nodePath.resolve(x.root) : null);
+      catalog.roots = [...new Set(r.body.projects.map(rootOf).filter(Boolean))].slice(0, CATALOG_MAX);
       const strs = (/** @type {unknown} */ a) => (Array.isArray(a) ? a.filter((v) => typeof v === "string" && v) : []);
       const listed = r.body.projects.filter((x) => typeof x?.id === "string" && x.id);
       catalog.entries = listed.slice(0, CATALOG_MAX)
         .map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs), ...(x.rigs === null || typeof x.rigsError === "string" ? { rigsUnread: /** @type {true} */ (true) } : {}) }));
       catalog.cut = listed.length > CATALOG_MAX;
       catalog.read = true;
-    }
+      // Every entry's place, past the cap too: the cap bounds the folders scanned per root (projectFolders), and catalogPlace reads no
+      // folder per place, so a project listed 201st is still placed.
+      catalog.places = listed.map((x) => ({ names: [x.id, ...strs(x.aliases)], root: rootOf(x) })).filter((p) => p.root !== null);
+      catalog.okAt = now; catalog.failed = false;
+    } else if (r?.status === 404) {
+      // A Core with no project catalog: nothing is registered anywhere else, and that is known.
+      catalog.roots = []; catalog.entries = []; catalog.cut = false; catalog.places = []; catalog.okAt = now; catalog.failed = false;
+    } else catalog.failed = true;
     catalog.at = now;   // a failed read waits CATALOG_MS too (its last good list stands), never one retry per Work read
   })().finally(() => { catalog.flight = null; }));
 }
 /** Core's catalog entries as last read (id, aliases, the rigs Core associates with each), for the library's Operator. One read for both. */
 export const catalogEntries = () => catalog.entries;
 /** Tests: forget the catalog. */
-export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.read = false; catalog.cut = false; catalog.flight = null; };
+export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.read = false; catalog.cut = false; catalog.places = []; catalog.okAt = 0; catalog.failed = false; catalog.flight = null; };
+/** Where Core's catalog puts a project that no Files folder holds:
+ *  - { outside: <its folder's name> } when the catalog registers it (by id, else by alias) with a root outside every Files root, and
+ *    with asOf when that comes from the last good list after a failed read;
+ *  - { unread: true } when the catalog hasn't been read well yet, or its latest read failed and the last good list doesn't place the
+ *    project outside (not listed, listed more than once, or inside a Files root where the scan didn't find it), so it isn't known;
+ *  - null after a good read when it isn't registered, more than one entry claims the name, or its root is inside a Files root where the
+ *    scan didn't find it (today's answer).
+ *  Only paths are compared, and only the Files roots themselves are resolved: the project's own folder is never read.
+ *  @param {Record<string, string>} roots @param {string} project */
+async function catalogPlace(roots, project) {
+  // One read's list, its time and whether a read has failed since, taken together before the Files roots are resolved: a read that lands
+  // meanwhile never pairs this list's folder with the next list's freshness.
+  const { places, failed, okAt } = catalog;
+  if (!okAt) return { unread: true };
+  const hits = placesNamed(places, project);
+  if (hits.length !== 1) return failed ? { unread: true } : null;
+  const root = hits[0].root, under = (/** @type {string} */ base) => root === base || root.startsWith(base.endsWith(nodePath.sep) ? base : base + nodePath.sep);
+  // Inside a Files root, where the scan didn't find it: after a failed read the project may have moved since the last good list.
+  const inside = failed ? { unread: true } : null;
+  for (const base of Object.values(roots ?? {})) {
+    const b = nodePath.resolve(base);
+    if (under(b)) return inside;
+    const real = await fs.realpath(b).catch(() => null);   // a root set through a link: Core reports real paths
+    if (real && under(real)) return inside;
+  }
+  return { outside: nodePath.basename(root) || root, ...(failed ? { asOf: new Date(okAt).toISOString() } : {}) };
+}
+/** The catalog's places a name picks out, as Core resolves a project's name: those whose id it is, else those that list it as an alias.
+ *  @param {{ names: string[], root: string }[]} places @param {string} project */
+function placesNamed(places, project) {
+  const byId = places.filter((p) => p.names[0] === project);
+  return byId.length ? byId : places.filter((p) => p.names.includes(project));
+}
 
 /** The library's filer: the kernel's Operator (its pod operator, member agent). The person's library lists the kernel under rigs. */
 export const OPERATOR = "operator.agent";
@@ -709,6 +775,11 @@ function questionAndAnswer(it) {
 export const evidenceTargetForResult = (text) => {
   const app = /^App:\s*([a-z0-9][a-z0-9-]{0,63})\s*$/i.exec(text);
   if (app) return { kind: "app", label: text, ref: app[1] };
+  // A running preview of the team's work (preview-service.mjs): a result that STARTS "Preview: <project>/<branch>" opens it in Apps; the
+  // rest of the result stays its text (agents write the line inline). No registry check: the preview's own page says what's
+  // true when it opens (running, stopped, removed or not known here), so the link is never withheld.
+  const pv = previewToken(text);
+  if (pv) return { kind: "preview", label: `Preview: ${pv.id}`, ref: pv.id, ...(pv.rest.trim() ? { rest: pv.rest.trim() } : {}) };
   if (/^Branch:/i.test(text)) return { kind: "text", label: text, ref: null };
   const e = evidenceTarget(text);
   return e.kind === "path" && !/\.(?:[a-z0-9]{1,12})(?:#.*)?$/i.test(e.ref) && !/^\[/.test(text) ? { kind: "text", label: text, ref: null } : e;
@@ -917,6 +988,8 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   const projectId = found.projectUnverified ? null : metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
   // A library's mission or thread page carries its progress and projects (the project list reads it once for all its missions), and
   // whether its Operator is down (only for this machine's library: a paired machine's Operator isn't in this Core's catalog).
+  // The folder records this id now, whatever the shared look at the folders' ids still says: its rows are never read as an alias's.
+  if (projectId) c.readIds?.add(projectId);
   const shown = !listOnly && projectId ? await withChatsOffer(daemon, await libraryOf(roots, projectDir)) : null;
   const library = onMachine ? shown : await withOperatorDown(daemon, shown, projectId);
   const aliases = [...new Set([nodePath.basename(mdir.real), ...(missionId ? [missionId] : [])])];
@@ -1235,13 +1308,61 @@ export async function servedMissions(key, read, now = Date.now(), { join = false
 }
 /** Tests: forget the served missions. */
 export const _forgetMissions = () => missionsServed.clear();
+/** The file whose "roots" lists this Studio's Files folders, as a person would find it: the Studio's studio.json, the home folder
+ *  written "~". A Studio's roots are its --config file's, and OpenRig starts a Studio with the config it composes from that Studio's
+ *  studio.json (<studioDir>/.runtime/core/studio-ui.json), so studio.json is named only then. Null otherwise: a Studio started by hand
+ *  reads the roots of its own config file, even when that config names a Studio folder holding a studio.json. @param {any} cfg */
+async function studioConfigFile(cfg) {
+  const dir = typeof cfg?.studioDir === "string" && nodePath.isAbsolute(cfg.studioDir) ? cfg.studioDir : null;
+  if (!dir || typeof cfg?.configFile !== "string" || nodePath.resolve(cfg.configFile) !== nodePath.join(dir, ".runtime", "core", "studio-ui.json")) return null;
+  const file = nodePath.join(dir, "studio.json");
+  if (!(await fs.stat(file).then((st) => st.isFile(), () => false))) return null;
+  const home = os.homedir();
+  return home && file.startsWith(home + nodePath.sep) ? `~${file.slice(home.length)}` : file;
+}
+/** The ids the project folders under these roots record as their own. */
+async function folderIds(roots) {
+  const ids = new Set();
+  for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base))
+    ids.add(metadataId((await readText(roots, nodePath.join(d, "project.yaml"))).text, "openrig.project/v0alpha1"));
+  return ids;
+}
+// Every queue view needs those ids, so they share one look: answered at once while one refresh runs, and only a first look (or one
+// unused for MISSIONS_KEEP_MS) is waited for. The views that show only queue rows wait FOLDER_IDS_WAIT_MS for it at most.
+export let FOLDER_IDS_WAIT_MS = 2_000;
+/** Tests: a shorter wait. @param {number} ms */
+export const setFolderIdsWait = (ms) => { FOLDER_IDS_WAIT_MS = ms; };
+const within = (/** @type {Set<any> | Promise<Set<any>>} */ look, /** @type {number} */ ms) => {
+  let timer;
+  return Promise.race([look, new Promise((r) => { timer = setTimeout(r, ms, null); })]).finally(() => clearTimeout(timer));
+};
+const folderIdsKept = new Map();   // roots -> { at, ids, flight }
+function sharedFolderIds(roots) {
+  const key = JSON.stringify(roots ?? {});
+  let st = folderIdsKept.get(key);
+  if (!st) { if (folderIdsKept.size >= MISSIONS_KEPT_MAX) folderIdsKept.clear(); folderIdsKept.set(key, (st = { at: 0 })); }
+  const age = Date.now() - st.at;
+  if (st.ids && age < MISSIONS_FRESH_MS) return st.ids;
+  st.flight ??= folderIds(roots).then((ids) => { st.at = Date.now(); return (st.ids = ids); }).finally(() => { st.flight = null; });
+  if (!st.ids || age >= MISSIONS_KEEP_MS) return st.flight;
+  st.flight.catch(() => {});
+  return st.ids;
+}
 /** A project's missions from its OWN folder, so a planned mission with no work
  *  items is reachable. The project is found only by its recorded project.yaml metadata.id; each mission is read as its map would be. */
-async function projectMissions(c, daemon, roots, project) {
+async function projectMissions(c, daemon, roots, project, { own = false, config = /** @type {string | null} */ (null) } = {}) {
   const dirs = [];
   for (const base of Object.values(roots ?? {})) for (const d of await projectFolders(base)) {
-    const t = await readText(roots, nodePath.join(d, "project.yaml"));
-    if (metadataId(t.text, "openrig.project/v0alpha1") === project) { const inside = await realInside(roots, d); if (inside && !dirs.some((x) => x.real === inside.real)) dirs.push({ ...inside, title: projectTitle(t.text) }); }
+    const t = await readText(roots, nodePath.join(d, "project.yaml")), recorded = metadataId(t.text, "openrig.project/v0alpha1");
+    if (recorded === project) { const inside = await realInside(roots, d); if (inside && !dirs.some((x) => x.real === inside.real)) dirs.push({ ...inside, title: projectTitle(t.text) }); }
+  }
+  // No Files folder holds it, on a Studio with Files folders of its own (this Core's catalog; never a paired machine's project): what the
+  // catalog says. A project registered with its folder elsewhere is said as such, with its folder's name and the file that adds folders
+  // (config, home as "~"); a catalog not read yet is said, never "no project folder", which isn't known then.
+  if (!dirs.length && own) {
+    const place = await catalogPlace(roots, project);
+    if (place && "unread" in place) return { ok: false, catalogUnread: true, why: "Studio couldn't read OpenRig's list of projects just now, so it can't tell where this project's folder is. Its items are in the views." };
+    if (place && "outside" in place) return { ok: false, outside: true, folder: place.outside, config, ...(place.asOf ? { asOf: place.asOf } : {}) };
   }
   // More than one folder: each is named where it is (the machine by its name, then its shared folder and the path inside), so a person or
   // the operator can act (three projects read only "couldn't be read", the folders unsaid). Never an absolute path.
@@ -1578,11 +1699,26 @@ export const unreadMachines = () => machinesUnread().map((u) => ({ id: u.machine
 /** Tests: age the kept folder list (each machine's last good folders stay). */
 export const expireMachineRoots = () => { machineRootsKept = null; };
 /** Tests: forget the kept machine folders. */
-export const forgetMachineRoots = () => { machineRootsKept = null; machineRootsFlight = null; machineFolders.clear(); machineNames.clear(); forgetReads(); foundMissions.clear(); keptRows.clear(); forgetScopes(); scopesUnrelayed.clear(); };
+export const forgetMachineRoots = () => { machineRootsKept = null; machineRootsFlight = null; machineFolders.clear(); machineNames.clear(); forgetReads(); foundMissions.clear(); keptRows.clear(); forgetScopes(); scopesUnrelayed.clear(); folderIdsKept.clear(); };
 
 export async function handle(req, res, args) {
-  const { path, viewer, daemon, json, cfg } = normalize(args);
+  const { path, viewer, daemon: core, json, cfg } = normalize(args);
   if (req.method !== "GET") return false;
+  // A row tagged with a project's alias is that project's work, in every list, tree, count and plan Work reads.
+  // A name a folder here records is that folder's project, whatever this machine's Core calls an alias: neither a link nor a row is moved off it.
+  let recorded = null;
+  const recordedIds = () => (recorded ??= sharedFolderIds(roots));
+  const readIds = new Set();   // ids a plan read from its own project record during this request
+  let waited = null;   // a queue-only view's one capped wait, shared by every queue read it makes
+  const daemon = foldingAliases(core, async () => {
+    await readCatalog(core);
+    const map = aliasMap(catalogEntries());
+    if (!map.size) return map;
+    const ids = /^\/(tree|latest|item\/)/.test(path) ? await (waited ??= within(recordedIds(), FOLDER_IDS_WAIT_MS)) : await recordedIds();
+    // Not in yet: no row is moved on a guess. The look goes on, and a later read has it.
+    if (!ids) return new Map();
+    return new Map([...map].filter(([alias]) => !ids.has(alias) && !readIds.has(alias)));
+  });
   let roots = await workRoots(cfg, daemon);
   if (Object.keys(cfg?.roots ?? {}).length) await readCatalog(daemon);   // projects Core registered deeper inside a Files root
   // A paired machine Work couldn't read just now: said with the answer (its projects as of when), and a plan it can't find names that
@@ -1596,6 +1732,7 @@ export async function handle(req, res, args) {
   };
   const withUnread = (/** @type {any} */ x) => { const out = unreadOut(); if (!out.machinesUnread || !x || typeof x !== "object") return x; return x.ok === false && x.notFound ? { ...x, why: unreadWhy(), ...out } : { ...x, ...out }; };
   const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netId: args?.netId, netAddress: args?.netAddress });
+  /** @type {any} */ (c).readIds = readIds;
   /** @type {Promise<{ of: (row: any) => any, known: boolean }> | null} */ let judged = null;
   /** @type {any} */ (c).judge = () => (judged ??= sharedStuck(args));
   const url = new URL(req.url, "http://x");
@@ -1604,10 +1741,30 @@ export async function handle(req, res, args) {
   // that machine's copy. A duplicate inside one machine still says it's in more than one folder. The key rides every link the pages
   // already build from their project, so nothing else carries the machine.
   const asked = url.searchParams.get("project") ?? "", at = asked.lastIndexOf("@");
-  if (at > 0 && !Object.keys(cfg?.roots ?? {}).length && HOST_ID.test(asked.slice(at + 1))) {
+  const onOneMachine = at > 0 && !Object.keys(cfg?.roots ?? {}).length && HOST_ID.test(asked.slice(at + 1));
+  if (onOneMachine) {
     const pre = `m:${asked.slice(at + 1)}:`;
     roots = Object.fromEntries(Object.entries(roots ?? {}).filter(([k]) => k.startsWith(pre)));
     url.searchParams.set("project", asked.slice(0, at));
+  }
+  // A link that names a project by its alias is that project's. Not one that names a paired machine's copy, and not a name a folder
+  // here records: that folder's project is asked for, whatever this machine's Core calls an alias.
+  // Looking through the folders for that name is part of a bounded missions read, so it is done there, within that read's wait.
+  const boundedMissions = path === "/plan" && ["missions", "bounded"].every((k) => url.searchParams.get(k) === "1") && !url.searchParams.get("mission") && !url.searchParams.get("slice");
+  const projectOf = async (/** @type {string} */ name) => {
+    const id = aliasMap(catalogEntries()).get(name);
+    if (!id || (await recordedIds()).has(name)) return name;
+    // The shared look can be behind a folder's new id, so look again before a link is moved off the name it asked for.
+    if (!(await folderIds(roots)).has(name)) return id;
+    readIds.add(name);
+    return name;
+  };
+  if (!onOneMachine && url.searchParams.get("project")) {
+    await readCatalog(core);
+    const named = url.searchParams.get("project") ?? "";
+    if (!boundedMissions) url.searchParams.set("project", await projectOf(named));
+    // A name no folder can have (`old:site`) needs no look through the folders: it is read as its project before the name is checked.
+    else if (!DIR.test(named)) url.searchParams.set("project", aliasMap(catalogEntries()).get(named) ?? named);
   }
   const [kind, ...rest] = path.replace(/^\/+/, "").split("/").map((s) => { try { return decodeURIComponent(s); } catch { return "\u0000"; } });
   const arg = rest.join("/");
@@ -1649,6 +1806,13 @@ export async function handle(req, res, args) {
     // OpenRig's own checks (the stuck sweep, wake escalations) are never items, so a link to one says what it is
     // instead of 'couldn't be read'.
     if (!it) return systemRow(one.body) ? json(res, 200, { ok: false, own: true, why: OWN_CHECK_WHY }) : json(res, 503, { ok: false, why: "This item couldn't be read." });
+    // A held reply to a request row: its asker is that row's sender, read now on the machine that has it, so its asker sees only the wait here too.
+    if (it.heldReply && !it.heldReply.asker && it.heldReply.for) {
+      const q = await Promise.resolve(at(`/api/queue/${encodeURIComponent(it.heldReply.for)}`)).catch(() => null);
+      const asker = q?.status === 200 && typeof q.body?.sourceSession === "string" ? q.body.sourceSession : null;
+      // Projected again from the raw item with its asker known: c.item gave the wait to anyone but its owner while the asker wasn't known.
+      if (asker) { const raw = (c.rawItem ?? c.item)(one.body); for (const k of Object.keys(it)) delete it[k]; Object.assign(it, c.hideHeld({ ...raw, heldReply: { ...raw.heldReply, asker } })); }
+    }
     it.stream = c.stream(it.workstream);
     // Work's item page: Core's own stuck record and where the item is in its workflow, as the list says them (stuckOf, stepsFor).
     const stuck = stuckOf(one.body); if (stuck) it.stuck = stuck;
@@ -1771,13 +1935,20 @@ export async function handle(req, res, args) {
     const missionsOnly = url.searchParams.get("missions") === "1" && project && !mission && !slice;
     if ((mission && !DIR.test(mission)) || (slice && !DIR.test(slice)) || (project && !DIR.test(project)) || (!mission && !slice && !missionsOnly)) return json(res, 404, { ok: false, why: "There's nothing at this address." });
     if (!Object.keys(roots ?? {}).length) return json(res, 200, { ok: false, noRoots: true, why: unreadWhy() ?? "Studio can't read any project folders here, so plans can't be shown.", ...unreadOut() });
+    const own = Object.keys(cfg?.roots ?? {}).length > 0;
     if (missionsOnly) {
       // served=1 (the sidebar's read): the last good answer at once, refreshed behind. A page's own read (the overview, the project page,
       // the library following its first pass) is read now, so what it shows is current; "now" joins the same project's read already on
       // its way (the sidebar's, opened together with the overview), never a second read beside it, and never an answer already back.
       // (Separate reads from the overview and the sidebar would share one machine's six read slots, and some would end
       // "couldn't be read".)
-      const key = JSON.stringify([project, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), read = () => projectMissions(c, daemon, roots, project);
+      const keyOf = (/** @type {string} */ p) => JSON.stringify([p, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]), key = keyOf(project);
+      // A bounded read asked by an alias shares the project's own read.
+      const options = async () => ({ own, config: own ? await studioConfigFile(cfg) : null });
+      const read = async () => {
+        const name = boundedMissions && !onOneMachine ? await projectOf(project) : project;
+        return name === project ? projectMissions(c, daemon, roots, project, await options()) : servedMissions(keyOf(name), async () => projectMissions(c, daemon, roots, name, await options()), Date.now(), { readNow: true });
+      };
       const served = url.searchParams.get("served") === "1", join = url.searchParams.get("join") === "1";
       // A page's ask again after "still reading" (join=1) takes the read it started, or its answer if that just came back.
       const asked = servedMissions(key, read, Date.now(), served || join ? { join } : { readNow: true });

@@ -9,6 +9,22 @@ import path from "node:path";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
+
 const RIG = process.env.RIG_BIN || "rig";
 const rig = (args) => JSON.parse(execFileSync(RIG, args, { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] }));
 const SKILL_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -167,7 +183,7 @@ export function stoppedByPerson(run = rig) {
 /** Make sure one daily reminder is active: { ok, existing?, jobId?, target } or { ok: false, why }. Registers nothing when one is active
  *  (whoever it names) or when the watchdog list can't be read (a second reminder would ask twice a day). With unlessStopped (Studio's
  *  check at each start), nothing either when a person stopped the last one: { ok: true, optedOut: true, jobId }. By hand, it registers. */
-export function ensureReminder(run = rig, { target = null, by = null, unlessStopped = false, specDir = path.join(process.env.OPENRIG_HOME || path.join(os.homedir(), ".openrig"), "needs-notes"), write = (f, t) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, t); } } = {}) {
+export function ensureReminder(run = rig, { target = null, by = null, unlessStopped = false, specDir = path.join(openrigHomeOf(), "needs-notes"), write = (f, t) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, t); } } = {}) {
   const active = activeReminders(run);
   if (active === null) return { ok: false, why: "the watchdog list couldn't be read, so nothing was registered" };
   if (active.length) return { ok: true, existing: true, jobId: active[0].jobId, target: active[0].target };

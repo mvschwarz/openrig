@@ -12,6 +12,7 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp, mockTmuxAdapter } from "./helpers/test-app.js";
 import type { ExpansionRequest } from "../src/domain/types.js";
+import { readSeatOnDemand } from "../src/domain/seat-standby.js";
 
 // OPR.0.3.3.24 Chunk 2 — add_member converge op.
 // Focused daemon coverage for PodRigInstantiator.addMemberToPod: the happy path
@@ -98,6 +99,31 @@ describe("PodRigInstantiator.addMemberToPod", () => {
   function podRowsForRig(rigId: string) {
     return db.prepare("SELECT id, namespace FROM pods WHERE rig_id = ?").all(rigId) as Array<{ id: string; namespace: string }>;
   }
+
+  it.each([[undefined, true], [false, false], [true, true]] as const)("a member added later to an on_demand pod (its own flag: %s) is on_demand: %s", async (own, expected) => {
+    const rig = setup.rigRepo.createRig("test-rig");
+    const expanded = await setup.rigExpansionService.expand({ rigId: rig.id, pod: { ...terminalPodFragment(), onDemand: true } as ExpansionRequest["pod"] });
+    expect(expanded.ok).toBe(true);
+    const result = await setup.podInstantiator.addMemberToPod(rig.id, "infra",
+      { ...terminalMember("server2"), ...(own === undefined ? {} : { on_demand: own }) }, ".");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(readSeatOnDemand(db, result.result.node.nodeId, "infra.server2")).toBe(expected);
+  });
+
+  it.each([[undefined, true], [false, false], [true, true]] as const)("a terminal-only rig from its spec: a member added later to its on_demand pod (own flag %s) is on_demand: %s", async (own, expected) => {
+    // The rig is brought up from its spec (bootstrap), with only a terminal in its on_demand pod.
+    const spec = { version: "0.2", name: "terminal-rig", pods: [{ id: "infra", label: "Infrastructure", on_demand: true,
+      members: [{ id: "server", runtime: "terminal", agent_ref: "builtin:terminal", profile: "none", cwd: "/tmp" }], edges: [] }], edges: [] };
+    const outcome = await setup.podInstantiator.instantiate(JSON.stringify(spec), ".");
+    expect(outcome.ok, JSON.stringify(outcome)).toBe(true);
+    const rig = setup.rigRepo.listRigs().find((r) => r.name === "terminal-rig")!;
+    const result = await setup.podInstantiator.addMemberToPod(rig.id, "infra",
+      { ...terminalMember("server2"), ...(own === undefined ? {} : { on_demand: own }) }, ".");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(readSeatOnDemand(db, result.result.node.nodeId, "infra.server2")).toBe(expected);
+  });
 
   it("creates the member under the EXISTING pod — no new pod is created", async () => {
     const rig = await seedRigWithPod();

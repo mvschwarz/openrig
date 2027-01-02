@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { notFoundWhy } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 import { podSeatsWithRetries, seatRetryDelaysFrom, draftTeam, studioLink, draftEdition, writeNext, finish, reminder, podSeats, podLabel, findStudio, coreStudioConfig, STUDIO_NOT_RUNNING, loadStudio, foldersOf, urlLink, changeLink, previousOf, registryOf } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
@@ -343,8 +344,16 @@ test("finding Studio: flags, then the environment, then the UI host running here
   // No Studio running at all (e.g. at 06:30, mid-update): "try again shortly", never a setup question. A running one
   // whose folder can't be read isn't "not running" (above); nor is a machine whose process list can't be read.
   assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => "  12 /usr/bin/node /home/u/other/bin/other-app.mjs serve\n" }), { dir: null, config: null, notRunning: true });
-  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => { throw new Error("no ps"); } }), { dir: null, config: null });
+  // A process list that can't be read is said (ENOBUFS past execFileSync's default 1 MiB), never "not found" in silence.
+  const noPs = findStudio({ env: {}, uid: 1, ps: () => { throw Object.assign(new Error("spawnSync ps ENOBUFS"), { code: "ENOBUFS" }); } });
+  assert.equal(noPs.dir, null); assert.match(noPs.why, /running processes couldn't be read \(ENOBUFS\)/); assert.match(noPs.why, /--studio and --config/);
   assert.match(STUDIO_NOT_RUNNING, /restarting after an update\. Wait two minutes, then run this same command again, up to three times/);
+  // A lookup miss is said as one, never "the validator is missing".
+  assert.match(notFoundWhy({ dir: "/some/ui" }), /^\/some\/ui doesn't hold Studio's code \(no server\/places\/lib\/briefing\.mjs\)/);
+  assert.match(notFoundWhy({ dir: null }), /^No Studio was found here; pass --studio/);
+  for (const w of [notFoundWhy({ dir: "/x" }), notFoundWhy({ dir: null })]) assert.doesNotMatch(w, /validator/);
+  // The default process list has room for a busy machine's.
+  assert.match(fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8"), /execFileSync\("ps", \["-U", String\(uid\), "-o", "pid=,args="\], \{ encoding: "utf8", maxBuffer: 64 \* 1024 \* 1024 \}\)/);
   assert.match(STUDIO_NOT_RUNNING, /Don't ask the person, and don't write a page by hand instead\./);
   // A seat started before an update keeps the old Studio's path in its environment: a setting that names a folder
   // that's gone is ignored, and the running Studio is found. An explicit flag is the caller's choice and stays as given.
@@ -360,6 +369,20 @@ test("finding Studio: flags, then the environment, then the UI host running here
   assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json", pid: "6" }, "another Studio's config finds its own folder");
   assert.deepEqual(findStudio({ flags: { config: "/core/rt/studio-ui.json" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/core/ui", config: "/core/rt/studio-ui.json" }, "the environment's own config keeps its folder");
   assert.deepEqual(findStudio({ flags: { studio: "/second/ui" }, env: CORE, uid: 1, exists: () => true, ps: () => SECOND }), { dir: "/second/ui", config: "/second/studio-ui.json", pid: "6" }, "another Studio's folder finds its own config");
+  // The chosen config resolves to the code that's RUNNING it, across an update that moves the code.
+  const MOVED = (v) => ` 9 node /home/u/studio-${v}/server/host.mjs --config /second/studio-ui.json\n 5 node /core/ui/server/host.mjs --config /core/rt/studio-ui.json\n`;
+  assert.deepEqual(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, exists: () => true, ps: () => MOVED("a") }), { dir: "/home/u/studio-a", config: "/second/studio-ui.json", pid: "9" });
+  assert.equal(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, exists: () => true, ps: () => MOVED("b") }).dir, "/home/u/studio-b", "a moved export is followed");
+  assert.equal(findStudio({ flags: { config: "/second/studio-ui.json" }, env: { OPENRIG_STUDIO_UI_DIR: "/home/u/studio-old" }, uid: 1, exists: (q) => !String(q).includes("studio-old"), ps: () => MOVED("b") }).dir,
+    "/home/u/studio-b", "a stale env folder beside the chosen config");
+  // A chosen config no running host uses: said, and never another instance's code with it.
+  const lone = findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, exists: () => true, ps: () => " 5 node /core/ui/server/host.mjs --config /core/rt/studio-ui.json\n" });
+  assert.equal(lone.dir, null); assert.match(lone.why, /no Studio running here uses \/second\/studio-ui\.json/);
+  const failed = findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, ps: () => { throw Object.assign(new Error("x"), { code: "ENOBUFS" }); } });
+  assert.match(failed.why, /no Studio running here uses \/second\/studio-ui\.json \(this user's running processes couldn't be read \(ENOBUFS\)\)/);
+  // Half a choice while no Studio runs at all: the restart wait.
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_CONFIG: "/second/studio-ui.json" }, uid: 1, exists: () => true, ps: () => "  12 /usr/bin/node /x/other.mjs\n" }),
+    { dir: null, config: "/second/studio-ui.json", notRunning: true });
   // Two of this user's Studios: no guess.
   const two = findStudio({ env: {}, uid: 1, ps: () => " 1 node /a/server/host.mjs --config /a/c.json\n 2 node /b/server/host.mjs --config /b/c.json\n" });
   assert.equal(two.dir, null); assert.match(two.why, /2 Studios/);
@@ -377,6 +400,85 @@ test("finding Studio: flags, then the environment, then the UI host running here
   if (studio) assert.equal(f.editions, "/home/demo/work/project/briefings");
   assert.equal(f.data, "/home/demo/studio/data/studio-ui");
   assert.equal(foldersOf(studio, cfg, { folder: "/x/b" }, "/home/demo").editions, "/x/b");
+});
+
+test("finding Studio: a chosen config or folder finds its running host however the path is written (relative, trailing slash)", () => {
+  const ONE = " 6 node /second/ui/server/host.mjs --config /second/studio-ui.json\n";
+  const rel = path.relative(process.cwd(), "/second/studio-ui.json");
+  assert.deepEqual(findStudio({ flags: { config: rel }, env: {}, uid: 1, exists: () => true, ps: () => ONE }), { dir: "/second/ui", config: rel, pid: "6" }, "a relative --config");
+  assert.deepEqual(findStudio({ flags: { studio: "/second/ui/" }, env: {}, uid: 1, exists: () => true, ps: () => ONE }), { dir: "/second/ui/", config: "/second/studio-ui.json", pid: "6" }, "a --studio folder with a trailing slash");
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/second/ui/" }, uid: 1, exists: () => true, ps: () => ONE }), { dir: "/second/ui/", config: "/second/studio-ui.json", pid: "6" }, "the environment's folder with a trailing slash");
+  // Still strict: a relative config naming another file isn't this host's.
+  const other = findStudio({ flags: { config: path.relative(process.cwd(), "/other/studio-ui.json") }, env: {}, uid: 1, exists: () => true, ps: () => ONE });
+  assert.equal(other.dir, null); assert.match(other.why, /no Studio running here uses /);
+});
+
+test("finding Studio: a --config path with spaces is read whole (ps joins a host's arguments with spaces)", () => {
+  const SPACED = " 7 node /opt/ui/server/host.mjs --config /tmp/Team Space/studio.json\n";
+  const want = { dir: "/opt/ui", config: "/tmp/Team Space/studio.json", pid: "7" };
+  assert.deepEqual(findStudio({ flags: { config: "/tmp/Team Space/studio.json" }, env: {}, uid: 1, exists: () => true, ps: () => SPACED }), want, "a chosen config with a space");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => SPACED }), want, "the one running Studio's config, nothing chosen");
+  // A busy machine: the chosen config takes its own host, never the other one; a path that's only the start of it is no host's.
+  const BUSY = SPACED + " 5 node /core/ui/server/host.mjs --config /core/rt/studio-ui.json\n";
+  assert.deepEqual(findStudio({ flags: { config: "/tmp/Team Space/studio.json" }, env: {}, uid: 1, exists: () => true, ps: () => BUSY }), want);
+  assert.match(findStudio({ flags: { config: "/tmp/Team" }, env: {}, uid: 1, exists: () => true, ps: () => BUSY }).why ?? "", /no Studio running here uses \/tmp\/Team;/);
+});
+
+test("finding Studio: a host started with no --config (npm start) is a running Studio, reading studio-ui.json in its working folder", () => {
+  const PLAIN = " 8 node server/host.mjs\n", at = (pid) => (pid === "8" ? "/home/me/studio-ui" : null);
+  const want = { dir: "/home/me/studio-ui", config: "/home/me/studio-ui/studio-ui.json", pid: "8" };
+  assert.deepEqual(findStudio({ flags: { studio: "/home/me/studio-ui" }, env: {}, uid: 1, cwdOf: at, exists: () => true, ps: () => PLAIN }), want, "--studio alone");
+  assert.deepEqual(findStudio({ env: { OPENRIG_STUDIO_UI_DIR: "/home/me/studio-ui" }, uid: 1, cwdOf: at, exists: () => true, ps: () => PLAIN }), want, "the environment's folder alone");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: at, ps: () => PLAIN }), want, "nothing chosen");
+  // Where it runs can't be read: it's still running, so never the restart wait, and the choice it can't complete is said.
+  const unread = findStudio({ flags: { studio: "/home/me/studio-ui" }, env: {}, uid: 1, cwdOf: () => null, exists: () => true, ps: () => PLAIN });
+  assert.equal(unread.notRunning, undefined); assert.match(unread.why ?? "", /no Studio running here uses \/home\/me\/studio-ui;/);
+  // A chosen config that isn't this host's still never takes it.
+  assert.match(findStudio({ flags: { config: "/second/studio-ui.json" }, env: {}, uid: 1, cwdOf: at, exists: () => true, ps: () => PLAIN }).why ?? "", /no Studio running here uses \/second\/studio-ui\.json;/);
+});
+
+test("finding Studio: a --config path ends at the next --flag, as host.mjs reads it, and keeps its spaces", () => {
+  const FLAGGED = " 10 node /opt/ui/server/host.mjs --config /tmp/studio.json --port 9440\n";
+  const want = { dir: "/opt/ui", config: "/tmp/studio.json", pid: "10" };
+  assert.deepEqual(findStudio({ flags: { config: "/tmp/studio.json" }, env: {}, uid: 1, exists: () => true, ps: () => FLAGGED }), want, "a chosen config with a flag after it");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, ps: () => FLAGGED }), want, "nothing chosen");
+  const SPACED = " 11 node /opt/ui/server/host.mjs --config /tmp/Team Space/studio.json --port 9440\n";
+  assert.deepEqual(findStudio({ flags: { config: "/tmp/Team Space/studio.json" }, env: {}, uid: 1, exists: () => true, ps: () => SPACED }),
+    { dir: "/opt/ui", config: "/tmp/Team Space/studio.json", pid: "11" }, "a spaced config, then a flag");
+});
+
+test("finding Studio: a code folder with a space in it is the one the person named, or the one that holds the host; never a guess", () => {
+  const LINE = " 12 node /opt/Team Space/ui/server/host.mjs --config /opt/Team Space/studio-ui.json\n";
+  const held = (p) => p === "/opt/Team Space/ui/server/host.mjs", at = () => "/home/me";
+  const want = { dir: "/opt/Team Space/ui", config: "/opt/Team Space/studio-ui.json", pid: "12" };
+  assert.deepEqual(findStudio({ flags: { studio: "/opt/Team Space/ui" }, env: {}, uid: 1, cwdOf: at, exists: held, ps: () => LINE }), want, "--studio with a spaced folder");
+  assert.deepEqual(findStudio({ flags: { studio: "/opt/Team Space/ui" }, env: {}, uid: 1, cwdOf: at, exists: () => false, ps: () => LINE }), want, "the named folder, even when the files can't tell");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: at, exists: held, ps: () => LINE }), want, "nothing chosen: the reading that holds the host");
+  assert.deepEqual(findStudio({ env: {}, uid: 1, cwdOf: at, exists: () => false, ps: () => LINE }), { dir: null, config: "/opt/Team Space/studio-ui.json", pid: "12" }, "nothing chosen and nothing tells: unknown, not Space/ui");
+  // Core's own launch form, with a spaced folder, a spaced config and a flag after it.
+  const CORE = " 13 /usr/bin/node --import /opt/Team Space/ui/lifecycle.mjs /opt/Team Space/ui/server/host.mjs --config /opt/Team Space/rt/studio-ui.json --port 9440\n";
+  assert.deepEqual(findStudio({ flags: { config: "/opt/Team Space/rt/studio-ui.json" }, env: {}, uid: 1, cwdOf: at, exists: held, ps: () => CORE }),
+    { dir: "/opt/Team Space/ui", config: "/opt/Team Space/rt/studio-ui.json", pid: "13" }, "Core's launch, chosen by its config");
+  // Still strict: a folder that's only part of the path, or another one, is no host's.
+  for (const other of ["/opt/Team", "/opt/Other Space/ui"]) assert.match(findStudio({ flags: { studio: other }, env: {}, uid: 1, cwdOf: at, exists: held, ps: () => LINE }).why ?? "", /no Studio running here uses /, other);
+});
+
+test("finding Studio: a node option's value is never read as part of the code folder, and no reading folds across ..", () => {
+  // The first host runs ../../ui from /home/me/a/b (so its folder is /home/me/ui); the second runs /opt/other/ui. Both folders exist.
+  const TWO = " 12 node --import /opt/other/lifecycle.mjs ../../ui/server/host.mjs --config /first/config.json\n 13 node /opt/other/ui/server/host.mjs --config /second/config.json\n";
+  const at = (pid) => (pid === "12" ? "/home/me/a/b" : null), both = (p) => p === "/home/me/ui/server/host.mjs" || p === "/opt/other/ui/server/host.mjs";
+  assert.deepEqual(findStudio({ flags: { studio: "/opt/other/ui" }, env: {}, uid: 1, cwdOf: at, exists: both, ps: () => TWO }),
+    { dir: "/opt/other/ui", config: "/second/config.json", pid: "13" }, "--studio /opt/other/ui is the second host, not the first");
+  assert.deepEqual(findStudio({ flags: { studio: "/home/me/ui" }, env: {}, uid: 1, cwdOf: at, exists: both, ps: () => TWO }),
+    { dir: "/home/me/ui", config: "/first/config.json", pid: "12" }, "the first host's own folder");
+  // The first host alone: /opt/other/ui isn't it.
+  const ONE = TWO.split("\n")[0] + "\n";
+  assert.match(findStudio({ flags: { studio: "/opt/other/ui" }, env: {}, uid: 1, cwdOf: at, exists: both, ps: () => ONE }).why ?? "", /no Studio running here uses \/opt\/other\/ui;/);
+  // --require's value, with no .. at all: still not a folder reading.
+  const REQ = " 14 node --require /opt/other Space/ui/server/host.mjs --config /c.json\n";
+  assert.match(findStudio({ flags: { studio: "/opt/other Space/ui" }, env: {}, uid: 1, cwdOf: () => "/home/me", exists: () => true, ps: () => REQ }).why ?? "", /no Studio running here uses /);
+  assert.deepEqual(findStudio({ flags: { studio: "/home/me/Space/ui" }, env: {}, uid: 1, cwdOf: () => "/home/me", exists: () => true, ps: () => REQ }),
+    { dir: "/home/me/Space/ui", config: "/c.json", pid: "14" }, "the script's own relative folder");
 });
 
 // Studio's workstream registry as Studio writes it: each workstream lists its slices.
@@ -476,6 +578,98 @@ test("Needs you is read on the Studio's own local socket when its config names o
     assert.equal(configOf(cfg, "/home/x").localSocket, undefined, "none named: the default socket, then the port, as before");
     const src = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url), "utf8");
     assert.match(src, /readNeeds\(press, \{ port: cfg\.port, \.\.\.\(cfg\.localSocket \? \{ socket: cfg\.localSocket \} : \{\}\), alone: studioHostsRunning\(\) === 1 \}\)/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a post with Studio's discovery unavailable is still saved as today's team digest, said as unchecked and not on the Press, and doesn't fail", async () => {
+  const { execFile } = await import("node:child_process");
+  const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "digests-miss-")), cfg = path.join(dir, "studio.json"), draft = path.join(dir, "post.json");
+  try {
+    fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") }));
+    fs.writeFileSync(draft, JSON.stringify({ title: "The launch notes", summary: "Ready to use.", team: "app-team", author: "lead@demo",
+      lines: [{ what: "Prepared the launch notes.", links: [] }] }));
+    // --studio names a folder with no Studio code in it: the lookup misses, as it does when the running Studio can't be found.
+    const nocode = path.join(dir, "nocode"); fs.mkdirSync(nocode);
+    const got = await new Promise((resolve) => execFile(process.execPath, [script, "write", "post", draft, "--studio", nocode, "--config", cfg, "--folder", path.join(dir, "editions"), "--tz", "UTC"],
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "", OPENRIG_HOME: path.join(dir, "home") } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    assert.equal(got.code, 0, got.stderr);
+    assert.match(got.stdout, /^Written: .+teams[\\/]app-team[\\/].+ \(unchecked\)\. It's a team digest, not a Press post: Studio wasn't found, so the Press wasn't reached\./m, got.stdout);
+    assert.match(got.stderr, /doesn't hold Studio's code/); assert.match(got.stderr, /--studio/);
+    assert.doesNotMatch(got.stderr + got.stdout, /from before the Press/);
+    assert.equal(fs.readdirSync(path.join(dir, "editions", "teams", "app-team")).length > 0, true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a manual post that names no team, on a lookup miss, is saved under the id its title gives, and the line says so", async () => {
+  const { execFile } = await import("node:child_process");
+  const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "digests-miss-")), cfg = path.join(dir, "studio.json"), draft = path.join(dir, "post.json");
+  try {
+    fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") }));
+    // A manual post (no daily): a title and lines, no team.
+    fs.writeFileSync(draft, JSON.stringify({ title: "The launch notes", summary: "Ready to use.", author: "lead@demo", lines: [{ what: "Prepared the launch notes.", links: [] }] }));
+    const nocode = path.join(dir, "nocode"); fs.mkdirSync(nocode);
+    const got = await new Promise((resolve) => execFile(process.execPath, [script, "write", "post", draft, "--studio", nocode, "--config", cfg, "--folder", path.join(dir, "editions"), "--tz", "UTC"],
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "", OPENRIG_HOME: path.join(dir, "home") } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    assert.equal(got.code, 0, got.stderr);
+    assert.match(got.stdout, /^Written: .+teams[\\/]the-launch-notes[\\/].+ \(unchecked\)\..*The post names no team, so it's filed as team "the-launch-notes"\./m, got.stdout);
+    const home = path.join(dir, "editions", "teams", "the-launch-notes"), files = fs.readdirSync(home);
+    assert.equal(files.length, 1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, files[0]), "utf8")).team, "the-launch-notes");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("without --folder, a post on a lookup miss is saved where Studio's own folder rule puts it, from the config's roots", async () => {
+  const { execFile } = await import("node:child_process");
+  const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "digests-miss-")), cfg = path.join(dir, "studio.json"), draft = path.join(dir, "post.json");
+  try {
+    fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") }));
+    fs.writeFileSync(draft, JSON.stringify({ title: "The launch notes", summary: "Ready to use.", team: "app-team", author: "lead@demo", lines: [{ what: "Prepared the launch notes.", links: [] }] }));
+    const nocode = path.join(dir, "nocode"); fs.mkdirSync(nocode);
+    // The skill's own command: no --folder.
+    const got = await new Promise((resolve) => execFile(process.execPath, [script, "write", "post", draft, "--studio", nocode, "--config", cfg, "--tz", "UTC"],
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "", OPENRIG_HOME: path.join(dir, "home") } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    assert.equal(got.code, 0, got.stderr);
+    const home = path.join(dir, "project", "briefings", "teams", "app-team");
+    assert.match(got.stdout, /^Written: .+ \(unchecked\)\. It's a team digest, not a Press post/m, got.stdout);
+    assert.equal(got.stdout.includes(home), true, got.stdout);
+    assert.equal(fs.readdirSync(home).length, 1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("without Studio's code, the editions folder follows Studio's own rule, and says what to pass when no config is known", async () => {
+  const d = tmp(), cfg = path.join(d, "studio-ui.json");
+  fs.writeFileSync(cfg, JSON.stringify({ roots: { work: "/srv/work" } }));
+  assert.equal(foldersOf(null, cfg, {}, "/home/demo").editions, "/srv/work/project/briefings");
+  assert.match(foldersOf(null, null, {}, "/home/demo").why, /pass --folder, or --studio and --config/);
+  // The copy of Studio's rule gives what Studio's own gives.
+  const { editionsDirOf } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs");
+  const cfgs = [{ roots: { work: "/w" } }, { roots: { a: "/a", b: "/b" }, home: { editions: { root: "b", path: "team/notes" } } }, { roots: {} }, { roots: { w: "/w" }, home: { editions: { path: "../out" } } }];
+  assert.ok(studio?.editionsDir, "Studio's own rule is loaded here");
+  for (const c of cfgs) assert.deepEqual(editionsDirOf(c), studio.editionsDir(c), JSON.stringify(c));
+});
+
+test("a journal or front page with Studio's discovery unavailable says what was looked for, never that the Studio is from before the Press", async () => {
+  const { execFile } = await import("node:child_process");
+  const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "digests-miss-")), cfg = path.join(dir, "studio.json"), nocode = path.join(dir, "nocode");
+  try {
+    fs.writeFileSync(cfg, JSON.stringify({ roots: { work: dir }, dataDir: path.join(dir, "data") })); fs.mkdirSync(nocode);
+    // A rig with no network binding, so the front page is this machine's own to write (never the test machine's real network).
+    const rig = path.join(dir, "rig");
+    fs.writeFileSync(rig, `#!${process.execPath}\nconst a = process.argv.slice(2);\nif (a[0] === "network" && a[1] === "status") { console.log(JSON.stringify({ bindings: [] })); } else { process.exit(1); }\n`, { mode: 0o755 });
+    const run = (args) => new Promise((resolve) => execFile(process.execPath, [script, ...args, "--studio", nocode, "--config", cfg, "--folder", path.join(dir, "editions"), "--tz", "UTC"],
+      { env: { ...process.env, OPENRIG_STUDIO_UI_DIR: "", OPENRIG_STUDIO_UI_CONFIG: "", OPENRIG_HOME: path.join(dir, "home"), RIG_BIN: rig } }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    const cases = [["draft", "journal", "app"], ["draft", "front-page"]];
+    assert.ok(cases.length > 0);
+    for (const args of cases) {
+      const got = await run(args);
+      assert.equal(got.code, 1, `${args.join(" ")}: ${got.stdout}`);
+      assert.match(got.stderr, /doesn't hold Studio's code/, args.join(" ")); assert.match(got.stderr, /--studio/); assert.match(got.stderr, /Nothing was written\./);
+      assert.doesNotMatch(got.stderr + got.stdout, /from before the Press/, args.join(" "));
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

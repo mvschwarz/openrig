@@ -20,13 +20,20 @@ function lifecycleDeps(): LifecycleDeps {
 }
 
 type Call = { path: string; body: unknown; options?: { timeoutMs?: number } };
-function deps(answer: { status: number; data: unknown } | Error, calls: Call[]): StatusDeps {
+type Answer = { status: number; data: unknown };
+// What the fake daemon saw: every POST and every GET. It is kept outside run, so a rejected run still shows it.
+type Seen = { calls: Call[]; gets: string[] };
+function deps(answer: Answer | Error, seen: Seen, statusAnswer?: Answer | Error): StatusDeps {
   return {
     lifecycleDeps: lifecycleDeps(),
     clientFactory: () => ({
-      get: vi.fn(async () => ({ status: 200, data: {} })),
+      get: vi.fn(async (path: string) => {
+        seen.gets.push(path);
+        if (statusAnswer instanceof Error) throw statusAnswer;
+        return statusAnswer ?? { status: 200, data: {} };
+      }),
       post: vi.fn(async (path: string, body: unknown, options?: { timeoutMs?: number }) => {
-        calls.push({ path, body, options });
+        seen.calls.push({ path, body, options });
         if (answer instanceof Error) throw answer;
         return answer;
       }),
@@ -34,12 +41,12 @@ function deps(answer: { status: number; data: unknown } | Error, calls: Call[]):
   };
 }
 
-async function run(answer: { status: number; data: unknown } | Error, args: string[]) {
-  const calls: Call[] = [];
+async function run(answer: Answer | Error, args: string[], statusAnswer?: Answer | Error, seen: Seen = { calls: [], gets: [] }) {
+  const { calls, gets } = seen;
   const logs: string[] = [];
   const errors: string[] = [];
   const program = new Command();
-  program.addCommand(seatCommand(deps(answer, calls)));
+  program.addCommand(seatCommand(deps(answer, seen, statusAnswer)));
   program.exitOverride();
   for (const sub of program.commands) { sub.exitOverride(); for (const leaf of sub.commands) leaf.exitOverride(); }
   const before = process.exitCode;
@@ -47,11 +54,15 @@ async function run(answer: { status: number; data: unknown } | Error, args: stri
   vi.spyOn(console, "log").mockImplementation((...a) => { logs.push(a.join(" ")); });
   vi.spyOn(console, "error").mockImplementation((...a) => { errors.push(a.join(" ")); });
   vi.spyOn(console, "warn").mockImplementation((...a) => { errors.push(a.join(" ")); });
-  try { await program.parseAsync(["node", "rig", "seat", "set-runtime", ...args]); }
-  finally { vi.restoreAllMocks(); }
-  const exitCode = process.exitCode;
-  process.exitCode = before;
-  return { calls, logs, errors, exitCode };
+  let exitCode: typeof process.exitCode;
+  try {
+    await program.parseAsync(["node", "rig", "seat", "set-runtime", ...args]);
+    exitCode = process.exitCode;
+  } finally {
+    vi.restoreAllMocks();
+    process.exitCode = before;
+  }
+  return { calls, gets, logs, errors, exitCode };
 }
 
 const plan = {
@@ -137,6 +148,21 @@ describe("rig seat set-runtime", () => {
     expect(logs).toContain("Cleared from codex: model gpt-5.5; codex config profile fast.");
     expect(logs).toContain("  - A new conversation: native history isn't converted; only the handover carries over.");
     expect(exitCode).toBeFalsy();
+  });
+
+  it.each([
+    { children: [{ pid: 42, name: "build" }], text: "  - build (PID 42)" },
+    { children: [], text: "No child processes were observed under the verified occupant." },
+    { children: null, text: "Child processes could not be verified. Retiring the old occupant can stop running work." },
+  ])("shows the retiring occupant's child process observation", async ({ children, text }) => {
+    const args = ["dev.impl@my-rig", "--runtime", "claude-code", "--reason", "Switch runtime", "--dry-run"];
+    const answer = { status: 200, data: { ...plan, retiringChildProcesses: children } };
+    const { logs, exitCode } = await run(answer, args);
+    expect(logs).toContain(text);
+    if (children?.length) expect(logs).toContain("Retiring the old occupant can stop these child processes:");
+    expect(exitCode).toBeFalsy();
+    const json = await run(answer, [...args, "--json"]);
+    expect(JSON.parse(json.logs.join("\n")).retiringChildProcesses).toEqual(children);
   });
 
   it.each([
@@ -263,6 +289,261 @@ describe("rig seat set-runtime", () => {
   ])("%j is refused before anything is sent", async (args, message) => {
     const { calls, errors, exitCode } = await run({ status: 200, data: {} }, args);
     expect(calls).toEqual([]);
+    expect(errors.join("\n")).toMatch(message);
+    expect(exitCode).toBe(1);
+  });
+});
+
+// Issue 5018: --dry-run with --recover or --confirm reads the seat's status, as `rig seat status` does, and sends no switch action.
+describe("rig seat set-runtime --recover and --confirm with --dry-run", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const seat = "dev.impl@my-rig";
+  const statusPath = "/api/seat/status/dev.impl%40my-rig";
+  const note = "picking up the review";
+  const noAction = "No switch action was requested.";
+  const open = { id: "01SW", phase: "preparing", from: "codex", to: "claude-code", committed: false,
+    startedAt: "2027-01-01T00:00:00.000Z", attention: null, outcome: null };
+  const statusOf = (runtimeSwitch?: Record<string, unknown>) => ({ status: 200, data: { seat_ref: seat, ...(runtimeSwitch ? { runtimeSwitch } : {}) } });
+  // A daemon that would act if the command asked it to. The previews must never reach it.
+  const actionAnswer = { status: 200, data: { ok: true, message: "ACTION WAS SENT", outcome: "ACTION WAS SENT", switchId: "01SW" } };
+  const beforeCommit = ["keep or restore the codex occupant", "retire the staged claude-code successor"];
+  const actions = [
+    { action: "recover", args: [seat, "--recover", "--dry-run"] },
+    { action: "confirm", args: [seat, "--confirm", "01SW", "--note", note, "--dry-run"] },
+  ];
+
+  it.each([
+    { name: "a switch open before commit", sw: open, state: "would_recover",
+      words: ["Switch 01SW (codex -> claude-code, phase preparing) is open and not committed.", ...beforeCommit] },
+    { name: "a confirmed switch that has not committed", sw: { ...open, phase: "confirmed" }, state: "would_recover",
+      words: ["Switch 01SW (codex -> claude-code, phase confirmed) is open and not committed.", ...beforeCommit] },
+    { name: "a committed switch", sw: { ...open, phase: "committed", committed: true }, state: "would_recover",
+      words: ["Switch 01SW (codex -> claude-code, phase committed) is open and committed.", "finish the change to the claude-code successor"], absent: "keep or restore" },
+    { name: "an interrupted switch that holds attention", sw: { ...open, phase: "abandoned", attention: "The staged successor couldn't be retired.", outcome: "abandoned before commit" },
+      state: "would_recover", words: ["Switch 01SW (codex -> claude-code, phase abandoned) is open and not committed.", ...beforeCommit,
+        "Needs attention: The staged successor couldn't be retired.", "Outcome: abandoned before commit"] },
+    { name: "a finished switch", sw: { ...open, phase: "finished", committed: true, outcome: "committed: finished; the seat runs claude-code" },
+      state: "nothing_to_recover", words: ["No runtime switch needs recovery for dev.impl@my-rig."], absent: "would ask the daemon" },
+    { name: "an abandoned switch with nothing left to settle", sw: { ...open, phase: "abandoned", outcome: "abandoned before commit" },
+      state: "nothing_to_recover", words: ["No runtime switch needs recovery for dev.impl@my-rig."], absent: "would ask the daemon" },
+    { name: "a seat that never switched", sw: undefined, state: "nothing_to_recover",
+      words: ["No runtime switch needs recovery for dev.impl@my-rig."], absent: "would ask the daemon" },
+  ])("--recover --dry-run previews $name and sends no recovery", async ({ sw, state, words, absent }) => {
+    const args = [seat, "--recover", "--dry-run"];
+    const human = await run(actionAnswer, args, statusOf(sw));
+    expect(human.calls).toEqual([]);
+    expect(human.gets).toEqual([statusPath]);
+    const text = human.logs.join("\n");
+    for (const word of words) expect(text).toContain(word);
+    if (absent) expect(text).not.toContain(absent);
+    expect(text).toContain(noAction);
+    expect(text).not.toContain("ACTION WAS SENT");
+    expect(human.errors).toEqual([]);
+    expect(human.exitCode).toBeFalsy();
+    const json = await run(actionAnswer, [...args, "--json"], statusOf(sw));
+    expect(json.calls).toEqual([]);
+    expect(json.gets).toEqual([statusPath]);
+    const out = JSON.parse(json.logs.join("\n"));
+    expect(out).toMatchObject({ ok: true, dryRun: true, action: "recover", switchRequested: false, state, switch: state === "would_recover" ? sw : null });
+    expect(out.message).toContain(noAction);
+    expect(json.exitCode).toBeFalsy();
+  });
+
+  it.each([
+    { name: "the open switch waiting for its confirmation", asked: "01SW", sw: open, state: "would_confirm",
+      words: ["Switch 01SW (codex -> claude-code, phase preparing) is waiting for a confirmation.", `with the note "${note}"`,
+        "only from the staged successor of dev.impl@my-rig", "does not check who is asking"] },
+    { name: "an id that is not the open switch", asked: "01OTHER", sw: open, state: "switch_id_mismatch",
+      words: ["Asked to confirm switch \"01OTHER\"", "is 01SW (codex -> claude-code, phase preparing)", "The ids do not match."] },
+    { name: "a wrong id on a switch that is past its confirmation", asked: "01OTHER", sw: { ...open, phase: "confirmed" }, state: "switch_id_mismatch",
+      words: ["Asked to confirm switch \"01OTHER\"", "is 01SW (codex -> claude-code, phase confirmed)", "The ids do not match."], absent: "not waiting for a confirmation" },
+    { name: "a seat with no switch", asked: "01SW", sw: undefined, state: "no_open_switch",
+      words: ["dev.impl@my-rig has no open runtime switch", "(asked for switch \"01SW\")"] },
+    { name: "a finished switch with the asked id", asked: "01SW", sw: { ...open, phase: "finished", committed: true }, state: "no_open_switch",
+      words: ["dev.impl@my-rig has no open runtime switch", "(asked for switch \"01SW\")"] },
+    { name: "a switch that is already confirmed", asked: "01SW", sw: { ...open, phase: "confirmed" }, state: "not_awaiting_confirmation",
+      words: ["Switch 01SW (codex -> claude-code, phase confirmed) is open but not waiting for a confirmation", "the daemon would refuse the confirmation"] },
+    { name: "a committed switch", asked: "01SW", sw: { ...open, phase: "committed", committed: true }, state: "not_awaiting_confirmation",
+      words: ["Switch 01SW (codex -> claude-code, phase committed) is open but not waiting for a confirmation", "the daemon would refuse the confirmation"] },
+  ])("--confirm --dry-run previews $name and sends no confirmation", async ({ asked, sw, state, words, absent }) => {
+    const args = [seat, "--confirm", asked, "--note", note, "--dry-run"];
+    const human = await run(actionAnswer, args, statusOf(sw));
+    expect(human.calls).toEqual([]);
+    expect(human.gets).toEqual([statusPath]);
+    const text = human.logs.join("\n");
+    for (const word of words) expect(text).toContain(word);
+    if (absent) expect(text).not.toContain(absent);
+    expect(text).toContain(noAction);
+    expect(text).not.toContain("ACTION WAS SENT");
+    expect(human.errors).toEqual([]);
+    expect(human.exitCode).toBeFalsy();
+    const json = await run(actionAnswer, [...args, "--json"], statusOf(sw));
+    expect(json.calls).toEqual([]);
+    expect(json.gets).toEqual([statusPath]);
+    const out = JSON.parse(json.logs.join("\n"));
+    expect(out).toMatchObject({ ok: true, dryRun: true, action: "confirm", switchRequested: false, state, requestedSwitchId: asked, note,
+      switch: state === "no_open_switch" ? null : sw });
+    expect(out.message).toContain(noAction);
+    expect(json.exitCode).toBeFalsy();
+  });
+
+  it.each(actions)("$action --dry-run reports an unreadable seat as a failure with the server's words, not as no switch", async ({ action, args }) => {
+    const unreadable = { status: 404, data: { ok: false, code: "seat_not_found", message: "No seat matches dev.impl@my-rig." } };
+    const human = await run(actionAnswer, args, unreadable);
+    expect(human.calls).toEqual([]);
+    expect(human.gets).toEqual([statusPath]);
+    expect(human.errors).toContain("No seat matches dev.impl@my-rig.");
+    expect(human.errors).toContain(noAction);
+    expect(human.errors.join("\n")).not.toContain("Seat status failed");
+    expect(human.logs).toEqual([]);
+    expect(human.exitCode).toBe(1);
+    const json = await run(actionAnswer, [...args, "--json"], unreadable);
+    expect(json.calls).toEqual([]);
+    expect(json.gets).toEqual([statusPath]);
+    const out = JSON.parse(json.logs.join("\n"));
+    expect(out).toMatchObject({ ok: false, code: "seat_not_found", message: "No seat matches dev.impl@my-rig.",
+      dryRun: true, action, switchRequested: false, httpStatus: 404, notice: noAction });
+    expect(out).not.toHaveProperty("state");
+    expect(out).not.toHaveProperty("switch");
+    expect(json.exitCode).toBe(1);
+  });
+
+  it.each(actions)("$action --dry-run names a status failure that has no message, and exits 2 for a server error", async ({ action, args }) => {
+    const broken = { status: 500, data: {} };
+    const human = await run(actionAnswer, args, broken);
+    expect(human.calls).toEqual([]);
+    expect(human.gets).toEqual([statusPath]);
+    expect(human.errors).toContain("Seat status failed (HTTP 500)");
+    expect(human.errors).toContain(noAction);
+    expect(human.logs).toEqual([]);
+    expect(human.exitCode).toBe(2);
+    const json = await run(actionAnswer, [...args, "--json"], broken);
+    expect(json.calls).toEqual([]);
+    expect(json.gets).toEqual([statusPath]);
+    const out = JSON.parse(json.logs.join("\n"));
+    expect(out).toMatchObject({ ok: false, dryRun: true, action, switchRequested: false, httpStatus: 500, notice: noAction });
+    expect(out).not.toHaveProperty("state");
+    expect(out).not.toHaveProperty("switch");
+    expect(json.exitCode).toBe(2);
+  });
+
+  it.each(actions)("$action --dry-run passes on only the error fields of a status failure, never a preview state, switch or request field", async ({ action, args }) => {
+    const carrying = { status: 409, data: { ok: false, code: "seat_ambiguous", message: "Several seats match dev.impl.", guidance: "Name the rig.",
+      matches: [{ rig_name: "my-rig", logical_id: "dev.impl", current_occupant: "dev-impl@my-rig" }],
+      state: "would_recover", switch: open, requestedSwitchId: "01SW", dryRun: false, switchRequested: true, extra: "not an error field" } };
+    const human = await run(actionAnswer, args, carrying);
+    expect(human.calls).toEqual([]);
+    expect(human.gets).toEqual([statusPath]);
+    expect(human.errors).toEqual(["Several seats match dev.impl.", "Name the rig.", "  dev.impl@my-rig (dev-impl@my-rig)", noAction]);
+    expect(human.logs).toEqual([]);
+    expect(human.exitCode).toBe(1);
+    const json = await run(actionAnswer, [...args, "--json"], carrying);
+    expect(json.calls).toEqual([]);
+    expect(json.gets).toEqual([statusPath]);
+    expect(JSON.parse(json.logs.join("\n"))).toEqual({ ok: false, code: "seat_ambiguous", message: "Several seats match dev.impl.", guidance: "Name the rig.",
+      matches: [{ rig_name: "my-rig", logical_id: "dev.impl", current_occupant: "dev-impl@my-rig" }],
+      dryRun: true, action, switchRequested: false, httpStatus: 409, notice: noAction });
+    expect(json.exitCode).toBe(1);
+  });
+
+  it("--confirm --dry-run quotes a note with quotes, a line break and terminal control characters in its text, and keeps the original note in JSON", async () => {
+    const tricky = 'done "first"\nthen \u001b[31mred\u001b[0m \u0085 \u{202e}';
+    const rawControl = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u{202e}]/u;
+    const args = [seat, "--confirm", "01SW", "--note", tricky, "--dry-run"];
+    const human = await run(actionAnswer, args, statusOf(open));
+    expect(human.calls).toEqual([]);
+    expect(human.gets).toEqual([statusPath]);
+    const line = human.logs.find(entry => entry.includes("with the note"));
+    expect(line).toContain('with the note "done \\"first\\"\\nthen \\u001b[31mred\\u001b[0m \\u0085 \\u202e".');
+    expect(human.logs.join("\n")).not.toMatch(rawControl);
+    expect(human.errors).toEqual([]);
+    expect(human.exitCode).toBeFalsy();
+    const json = await run(actionAnswer, [...args, "--json"], statusOf(open));
+    expect(json.calls).toEqual([]);
+    expect(json.gets).toEqual([statusPath]);
+    expect(JSON.parse(json.logs.join("\n"))).toMatchObject({ ok: true, dryRun: true, action: "confirm", switchRequested: false, state: "would_confirm",
+      requestedSwitchId: "01SW", note: tricky });
+    expect(json.logs.join("\n")).not.toMatch(rawControl);
+    expect(json.exitCode).toBeFalsy();
+  });
+
+  it.each([
+    { name: "no open switch", sw: undefined, state: "no_open_switch",
+      lead: "dev.impl@my-rig has no open runtime switch, so there is nothing to confirm (asked for switch " },
+    { name: "an open switch with another id", sw: open, state: "switch_id_mismatch", lead: "Asked to confirm switch " },
+  ])("--confirm --dry-run quotes a requested switch id with a quote, a line break and terminal control characters when it finds $name, and keeps the original id in JSON", async ({ sw, state, lead }) => {
+    const tricky = 'id"x\ny\u001b[31m\u0085\u{202e}';
+    const escaped = '"id\\"x\\ny\\u001b[31m\\u0085\\u202e"';
+    const rawControl = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u{202e}]/u;
+    const args = [seat, "--confirm", tricky, "--note", note, "--dry-run"];
+    const human = await run(actionAnswer, args, statusOf(sw));
+    expect(human.calls).toEqual([]);
+    expect(human.gets).toEqual([statusPath]);
+    const line = human.logs.find(entry => entry.includes(lead + escaped));
+    expect(line).toBeDefined();
+    expect(line).not.toContain("\n");
+    expect(human.logs.join("\n")).not.toMatch(rawControl);
+    expect(human.logs.join("\n")).toContain(noAction);
+    expect(human.errors).toEqual([]);
+    expect(human.exitCode).toBeFalsy();
+    const json = await run(actionAnswer, [...args, "--json"], statusOf(sw));
+    expect(json.calls).toEqual([]);
+    expect(json.gets).toEqual([statusPath]);
+    const out = JSON.parse(json.logs.join("\n"));
+    expect(out).toMatchObject({ ok: true, dryRun: true, action: "confirm", switchRequested: false, state, requestedSwitchId: tricky, note });
+    expect(out.message).toContain(lead + escaped);
+    expect(json.logs.join("\n")).not.toMatch(rawControl);
+    expect(json.exitCode).toBeFalsy();
+  });
+
+  it.each(actions.flatMap(entry => [
+    { ...entry, failure: new Error("connect ECONNREFUSED 127.0.0.1:7433"), words: "connect ECONNREFUSED" },
+    { ...entry, failure: new DaemonTimeoutError("Request to /api/seat/status timed out after 30000ms"), words: "timed out after 30000ms" },
+  ]))("$action --dry-run lets a failed status request surface ($words) and sends nothing", async ({ args, failure }) => {
+    const seen: Seen = { calls: [], gets: [] };
+    const incoming = process.exitCode;
+    const outcome = await run(actionAnswer, args, failure, seen).then(() => "the command finished", (error: unknown) => error);
+    expect(seen.calls).toEqual([]);
+    expect(seen.gets).toEqual([statusPath]);
+    expect(outcome).toHaveProperty("message", failure.message);
+    expect(process.exitCode).toBe(incoming);
+  });
+
+  it("controls: a --runtime dry run still posts its plan request and reads no status", async () => {
+    const { calls, gets, exitCode } = await run({ status: 200, data: plan }, [seat, "--runtime", "claude-code", "--reason", "Codex limit", "--dry-run"], statusOf(open));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ path: "/api/seat/set-runtime/dev.impl%40my-rig", body: { runtime: "claude-code", reason: "Codex limit", dryRun: true } });
+    expect(gets).toEqual([]);
+    expect(exitCode).toBeFalsy();
+  });
+
+  it("controls: --recover without --dry-run still posts the recovery and reads no status", async () => {
+    const done = { status: 200, data: { ok: true, outcome: "committed: finished; the seat runs claude-code", switchId: "01SW" } };
+    const { calls, gets, logs } = await run(done, [seat, "--recover"], statusOf(open));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ path: "/api/seat/set-runtime/dev.impl%40my-rig/recover", body: {} });
+    expect(gets).toEqual([]);
+    expect(logs).toContain("committed: finished; the seat runs claude-code");
+  });
+
+  it("controls: --confirm without --dry-run still posts the confirmation and reads no status", async () => {
+    const done = { status: 200, data: { ok: true, switchId: "01SW", message: "Confirmed. OpenRig is moving dev-impl@my-rig to you now." } };
+    const { calls, gets, logs } = await run(done, [seat, "--confirm", "01SW", "--note", note], statusOf(open));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ path: "/api/seat/set-runtime/dev.impl%40my-rig/confirm", body: { switchId: "01SW", note } });
+    expect(gets).toEqual([]);
+    expect(logs).toContain("Confirmed. OpenRig is moving dev-impl@my-rig to you now.");
+  });
+
+  it.each([
+    [[seat, "--confirm", "01SW", "--dry-run"], /Pass --note with --confirm/],
+    [[seat, "--runtime", "codex", "--recover", "--dry-run"], /exactly one of --runtime/],
+    [[seat, "--recover", "--confirm", "01SW", "--note", "x", "--dry-run"], /exactly one of --runtime/],
+  ])("controls: %j is still refused before anything is read or sent", async (args, message) => {
+    const { calls, gets, errors, exitCode } = await run(actionAnswer, args, statusOf(open));
+    expect(calls).toEqual([]);
+    expect(gets).toEqual([]);
     expect(errors.join("\n")).toMatch(message);
     expect(exitCode).toBe(1);
   });

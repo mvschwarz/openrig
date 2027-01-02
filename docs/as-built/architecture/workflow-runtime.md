@@ -373,6 +373,6 @@ stored-history replay. Route error mapping distinguishes missing
 records, authoring errors, state/version conflicts, and internal failures.
 See the source mapping before assigning a meaning to a nonzero CLI result.
 
-For authoring examples and project-level boundaries, use
-[product journey SDLC](../../reference/product-journey-sdlc.md) and
+For writing a spec, use [workflow specs](../../reference/workflow-specs.md). For authoring examples and
+project-level boundaries, use [product journey SDLC](../../reference/product-journey-sdlc.md) and
 [release boundaries](../../reference/release-boundary.md).

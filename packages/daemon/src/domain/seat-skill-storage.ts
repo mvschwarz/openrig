@@ -120,6 +120,11 @@ const lexists = (file: string): boolean => { try { fs.lstatSync(file); return tr
 /** `<home>/state/seats` for a seat root `<home>/state/seats/<rig>/<seat>/<runtime>`. */
 const seatsAnchor = (root: string): string => nodePath.dirname(nodePath.dirname(nodePath.dirname(nodePath.resolve(root))));
 
+/** Whether a `path.relative` result escapes its base directory (parent traversal or different root). */
+function isOutsideRelative(relative: string, path: Pick<typeof nodePath, "isAbsolute" | "sep"> = nodePath): boolean {
+  return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
 /**
  * Whether `target` is the anchor or below it with no link anywhere from the anchor down, the anchor included. A missing
  * component ends the walk as contained (nothing below it exists to follow). `kind` is what the target must be if present.
@@ -128,7 +133,7 @@ function anchored(anchor: string, target: string, kind: "file" | "folder"): bool
   const base = nodePath.resolve(anchor);
   const resolved = nodePath.resolve(target);
   const relative = nodePath.relative(base, resolved);
-  if (relative === ".." || relative.startsWith(`..${nodePath.sep}`) || nodePath.isAbsolute(relative)) return false;
+  if (isOutsideRelative(relative)) return false;
   const parts = relative === "" ? [] : relative.split(nodePath.sep);
   const chain = [base, ...parts.map((_, i) => nodePath.join(base, ...parts.slice(0, i + 1)))];
   for (let i = 0; i < chain.length; i++) {
@@ -144,7 +149,7 @@ function anchored(anchor: string, target: string, kind: "file" | "folder"): bool
 /** Native strict containment; the root itself is not a seat-owned child entry. */
 function seatDescendant(root: string, target: string): boolean {
   const relative = nodePath.relative(nodePath.resolve(root), nodePath.resolve(target));
-  return relative !== "" && relative !== ".." && !relative.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(relative);
+  return relative !== "" && !isOutsideRelative(relative);
 }
 
 /** Whether folder `dir` is inside seat storage, with no link on the way, the folder included. */
@@ -335,6 +340,17 @@ export function rehydrateSeatSkills(paths: SeatSkillPaths): SeatSkillRehydration
   return out;
 }
 
+/** #3245: where this seat's Claude storage is, whatever runtime its row names now: a switch's staged Claude successor
+ *  launches while the row still names the runtime it leaves. Undefined for a node that isn't there. */
+export function claudeSeatSkillPathsForNode(db: { prepare(sql: string): { get(...params: unknown[]): unknown } }, nodeId: string): SeatSkillPaths | undefined {
+  try {
+    const row = db.prepare("SELECT rig_id, logical_id FROM nodes WHERE id = ?").get(nodeId) as { rig_id: string; logical_id: string } | undefined;
+    return row ? seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: "claude-code", storageKey: seatStorageKey(db, nodeId) }) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The storage of a seat that uses it (a Claude seat with its plugin, a Codex seat with its catalog), from its node
  *  record, or undefined (no storage: the project, as before). */
 export function seatSkillPathsForNode(
@@ -509,7 +525,7 @@ export function seatSkillReplay(input: {
     // do not replay today's source into a newly encoded canonical directory.
     const recordedIdentityBlocked = notPutBack.some(file => {
       const relative = nodePath.relative(paths.skillsRoot, file);
-      if (relative === ".." || relative.startsWith(".." + nodePath.sep) || nodePath.isAbsolute(relative)) return false;
+      if (isOutsideRelative(relative)) return false;
       const parts = relative.split(nodePath.sep);
       return parts.length > 1 && resourceIdFromDirectoryName(parts[0]!) === entry.effectiveId;
     });
@@ -610,7 +626,7 @@ export function recordSeatSkillWrite(skillsRoot: string, dest: string, source: s
   // folder copy that didn't finish. A complete folder copy marks the folder again afterwards (recordSeatSkillFolderCopied).
   // The mark is kept as `partial` too, so a launch manifest that lists the folder doesn't count it whole again.
   const relative = nodePath.relative(nodePath.resolve(skillsRoot), nodePath.resolve(dest));
-  if (!relative.startsWith("..") && !nodePath.isAbsolute(relative) && relative.includes(nodePath.sep)) {
+  if (!isOutsideRelative(relative) && relative.includes(nodePath.sep)) {
     const folder = nodePath.resolve(skillsRoot, relative.split(nodePath.sep)[0]!);
     if (record.whole) delete record.whole[folder];
     record.partial = { ...(record.partial ?? {}), [folder]: true };
@@ -1234,7 +1250,7 @@ export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
 export function seatSkillFileParts(skillsRoot: string, file: string,
   path: Pick<typeof nodePath, "relative" | "isAbsolute" | "sep"> = nodePath): { folder: string; rel: string } | null {
   const relative = path.relative(skillsRoot, file);
-  if (relative.startsWith("..") || path.isAbsolute(relative) || !relative.includes(path.sep)) return null;
+  if (isOutsideRelative(relative, path) || !relative.includes(path.sep)) return null;
   const [folder, ...rest] = relative.split(path.sep);
   return { folder: folder!, rel: rest.join("/") };
 }
@@ -1272,7 +1288,7 @@ export function seatSkillsHeldDigest(paths: SeatSkillPaths, folders: readonly st
   const wanted = new Set(folders);
   const held = [...recordedSeatSkillFiles(paths)].flatMap(([file, entry]) => {
     const relative = nodePath.relative(paths.skillsRoot, file);
-    return !relative.startsWith("..") && !nodePath.isAbsolute(relative) && wanted.has(relative.split(nodePath.sep)[0]!)
+    return !isOutsideRelative(relative) && wanted.has(relative.split(nodePath.sep)[0]!)
       ? [`${relative}\0${entry.sha256}\0${entry.mode ?? ""}`] : [];
   });
   return sha256(Buffer.from(held.sort().join("\n")));
@@ -1672,6 +1688,9 @@ export interface SeatSkillCatalog {
    *  (`edited`), or the catalog's path isn't inside the seat's storage (`linked`, a link on the way). */
   kept?: boolean;
   reason?: "edited" | "linked";
+  /** #3245: the list's text when no file is kept for it (a Claude seat without its plugin that keeps no skills), so an
+   *  apply can still send the empty list in place of one the occupant was sent earlier. */
+  text?: string;
   /** Each SKILL.md this scan couldn't index, with the parser's reason; none of them is in the catalog it built. */
   rejected: SkillRejection[];
 }
@@ -1697,21 +1716,27 @@ const SKILLS_FOLDER_READ_ERROR = "skills folder read error: ";
 /**
  * One seat's skills folder as it reads now: each skill OpenRig indexed, and each SKILL.md it couldn't, with the parser's
  * own reason, in `rig skill audit`'s `{ path, reason }` shape. OpenRig's generated router isn't one of the seat's skills,
- * and a folder without a SKILL.md isn't a skill. The files are only read.
+ * and a folder without a SKILL.md isn't a skill. The files are only read. `extraSkillsRoots` (#3245) are scanned after the
+ * seat's own folder, the same way; a folder whose name the seat already keeps is skipped, so the seat's own skill is listed.
  */
-export function scanSeatSkills(paths: SeatSkillPaths): { skills: Array<{ id: string; description: string; file: string }>; rejected: SkillRejection[] } {
+export function scanSeatSkills(paths: SeatSkillPaths, extraSkillsRoots: readonly string[] = []): { skills: Array<{ id: string; description: string; file: string }>; rejected: SkillRejection[] } {
   const skills: Array<{ id: string; description: string; file: string }> = [];
   const rejected: SkillRejection[] = [];
   // Anything else under the router's reserved name (a team skill named so, or an edited router) is listed like any skill.
   const routerGenerated = resolveSeatSkillRouter(paths).written;
-  let ids: string[] = [];
-  try {
-    ids = fs.readdirSync(paths.skillsRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && !(e.name === SEAT_SKILL_ROUTER_ID && routerGenerated)).map((e) => e.name).sort();
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") rejected.push({ path: paths.skillsRoot, reason: `${SKILLS_FOLDER_READ_ERROR}${(err as Error).message}` });
+  const listed: Array<{ id: string; root: string }> = [];
+  for (const root of [paths.skillsRoot, ...extraSkillsRoots]) {
+    let ids: string[] = [];
+    try {
+      ids = fs.readdirSync(root, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && !(root === paths.skillsRoot && e.name === SEAT_SKILL_ROUTER_ID && routerGenerated)).map((e) => e.name).sort();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") rejected.push({ path: root, reason: `${SKILLS_FOLDER_READ_ERROR}${(err as Error).message}` });
+    }
+    for (const id of ids) if (!listed.some((entry) => entry.id === id)) listed.push({ id, root });
   }
-  for (const id of ids) {
-    const file = nodePath.join(paths.skillsRoot, id, "SKILL.md");
+  for (const { id, root } of listed) {
+    const file = nodePath.join(root, id, "SKILL.md");
     let content: string;
     try { content = fs.readFileSync(file, "utf8"); } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") rejected.push({ path: file, reason: `SKILL.md read error: ${(err as Error).message}` });
@@ -1742,8 +1767,18 @@ export function seatCatalogSkillFiles(text: string): string[] {
  * description (its trigger) and the exact SKILL.md to read, never the skill bodies. It is delivered to the seat through
  * its per-seat startup text, so it says plainly that it replaces any earlier list (a fork child carries its parent's).
  */
-export function writeSeatSkillCatalog(paths: SeatSkillPaths): SeatSkillCatalog {
-  const { skills, rejected } = scanSeatSkills(paths);
+export function writeSeatSkillCatalog(paths: SeatSkillPaths, opts?: {
+  /** #3245: a Claude seat launched with launch.claude_sideload off reads this list instead of loading its skills, so the
+   *  list says they are files to read, not skills Claude Code has installed. */
+  claudeWithoutPlugin?: boolean;
+  /** #3245: further skills folders listed after the seat's own, by where they are: the vendored openrig-core's, for a
+   *  seat that selected it and doesn't load it. A skill the seat keeps under the same id is the one listed. */
+  extraSkillsRoots?: readonly string[];
+  /** #3245: the seat selected openrig-core and its launch doesn't load it, so the list tells the agent that the plugin's
+   *  refocus and compaction-restore hooks don't run. */
+  coreNotLoaded?: boolean;
+}): SeatSkillCatalog {
+  const { skills, rejected } = scanSeatSkills(paths, opts?.extraSkillsRoots);
   const lines = skills.flatMap((skill) => [`- **${skill.id}**: ${skill.description}`, `${CATALOG_FILE_LINE}\`${skill.file}\``]);
   // A folder OpenRig couldn't list is unknown, not empty, so the agent isn't told the seat has no skills.
   const folderError = rejected.find((rejection) => rejection.path === paths.skillsRoot)?.reason.slice(SKILLS_FOLDER_READ_ERROR.length);
@@ -1755,6 +1790,12 @@ export function writeSeatSkillCatalog(paths: SeatSkillPaths): SeatSkillCatalog {
       : folderError !== undefined
         ? `OpenRig couldn't read this seat's skills folder (${folderError}), so this list can't say which skills the seat has.`
         : "No OpenRig skills are kept for this seat.",
+    ...(opts?.claudeWithoutPlugin && lines.length > 0
+      ? ["", "These are files to read, not Claude Code skills: none is installed in Claude Code, none has a slash command, and none starts on its own."]
+      : []),
+    ...(opts?.claudeWithoutPlugin && opts.coreNotLoaded
+      ? ["", "OpenRig's openrig-core plugin isn't loaded in this session (launch.claude_sideload is off), so its refocus and compaction-restore hooks don't run here."]
+      : []),
     "",
     ...lines,
     "",
@@ -1772,6 +1813,12 @@ export function writeSeatSkillCatalog(paths: SeatSkillPaths): SeatSkillCatalog {
     try { if (insideSeatStorage(paths.root, paths.catalogPath)) current = fs.readFileSync(paths.catalogPath); } catch {}
     const ours = current !== undefined && (sha256(current) === digest || record.generated?.[paths.catalogPath] === sha256(current));
     if (!ours) return { path: paths.catalogPath, digest: current ? sha256(current) : digest, count, kept: true, reason: "edited", rejected };
+  }
+  // #3245: a Claude seat without its plugin is sent no list when it keeps no skills, so the file isn't there to send; an
+  // earlier list OpenRig wrote is removed (an edited one was kept above).
+  if (opts?.claudeWithoutPlugin && count === 0) {
+    if (lexists(paths.catalogPath)) removeInsideSeatStorage(paths.root, paths.catalogPath);
+    return { path: paths.catalogPath, digest, count, text, rejected };
   }
   writeInsideSeatStorage(paths.root, paths.catalogPath, text);
   writeProjections(paths.root, { ...record, generated: { ...record.generated, [paths.catalogPath]: digest } });
@@ -1867,7 +1914,13 @@ export function resolveSeatSkillRouter(paths: SeatSkillPaths): SeatSkillRouter {
  * `openrig:openrig-seat-router` through the seat plugin), so it is never listed in the Codex catalog, which stays as it
  * was. A router edited since OpenRig wrote it, or on a linked path, is kept and named, never overwritten.
  */
-export function writeSeatSkillRouter(paths: SeatSkillPaths): SeatSkillRouter {
+export function writeSeatSkillRouter(paths: SeatSkillPaths, opts?: {
+  /** #3245: a Claude seat launched with launch.claude_sideload off loads no plugin, so its router is a file it reads, and
+   *  says so (as `writeSeatSkillCatalog`'s option of the same name). */
+  claudeWithoutPlugin?: boolean;
+  /** #3245: further skills folders listed after the seat's own, as in its catalog (`sideloadOffExtraSkillsRoots`). */
+  extraSkillsRoots?: readonly string[];
+}): SeatSkillRouter {
   const router = resolveSeatSkillRouter(paths);
   // A link on the way: nothing is read through it, and nothing written.
   if (router.kept === "linked") return { id: router.id, path: router.path, written: false, kept: "linked" };
@@ -1877,8 +1930,14 @@ export function writeSeatSkillRouter(paths: SeatSkillPaths): SeatSkillRouter {
     ids = fs.readdirSync(paths.skillsRoot, { withFileTypes: true })
       .filter((e) => e.isDirectory() && e.name !== SEAT_SKILL_ROUTER_ID).map((e) => e.name).sort();
   } catch {}
-  for (const id of ids) {
-    const file = nodePath.join(paths.skillsRoot, id, "SKILL.md");
+  const listed: Array<{ id: string; root: string }> = ids.map((id) => ({ id, root: paths.skillsRoot }));
+  for (const root of opts?.extraSkillsRoots ?? []) {
+    let extra: string[] = [];
+    try { extra = fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort(); } catch {}
+    for (const id of extra) if (id !== SEAT_SKILL_ROUTER_ID && !listed.some((entry) => entry.id === id)) listed.push({ id, root });
+  }
+  for (const { id, root } of listed) {
+    const file = nodePath.join(root, id, "SKILL.md");
     let parsed: ReturnType<typeof parseSkillFrontmatter> | undefined;
     try { parsed = parseSkillFrontmatter(fs.readFileSync(file, "utf8")); } catch { continue; }
     if (!parsed.ok) continue;
@@ -1896,6 +1955,9 @@ export function writeSeatSkillRouter(paths: SeatSkillPaths): SeatSkillRouter {
     lines.length > 0
       ? "Each skill says when to use it. When that moment comes, read its SKILL.md, then follow it."
       : "No other OpenRig skills are kept for this seat.",
+    ...(opts?.claudeWithoutPlugin
+      ? ["", "This file and the skills it lists are files to read, not Claude Code skills: none is installed in Claude Code, none has a slash command, and none starts on its own."]
+      : []),
     "",
     ...lines,
     "",

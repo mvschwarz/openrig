@@ -220,17 +220,29 @@ function isUnavailable(home, session, jobId) {
 
 // --- reader claims -------------------------------------------------------------------------------------------------------
 
-// A reader asks for a claim on the exact packet before its path goes into a restore request. The same attempt, occupant and
-// reader asking again (a retry) gets its claim back; any other gets its own. A refusal says why, and the reader goes on without
-// the packet (the current one, or the transcript rebuild): `unavailable` (cleanup took it), `no-packet`, `not-published`,
-// `build-failed`, or `unknown` (the claim could not be recorded: the answer is "can't tell", never "no").
-function claimPacket({ home, session, jobId, attemptId = null, occupant, reader, now }) {
+// Whether a reader could claim this packet now, without claiming it: the checks claimPacket makes before it takes the lock. It
+// records nothing and takes no lock, so the answer can change before a claim, which checks again. The restore notice uses it to
+// name a packet without holding it.
+function checkPacket({ home, session, jobId }) {
   if (!validIdentity(session, jobId)) return { ok: false, reason: "invalid-identity" };
   try {
     if (!home || !fs.existsSync(home)) return { ok: false, reason: "unknown" };
     if (isUnavailable(home, session, jobId)) return { ok: false, reason: "unavailable" };
     const first = readUsable(home, session, jobId, { requirePublished: false });
-    if (!first.usable) return { ok: false, reason: first.reason };
+    return first.usable ? { ok: true } : { ok: false, reason: first.reason };
+  } catch {
+    return { ok: false, reason: "unknown" };
+  }
+}
+
+// A reader asks for a claim on the exact packet before its path goes into a restore request. The same attempt, occupant and
+// reader asking again (a retry) gets its claim back; any other gets its own. A refusal says why, and the reader goes on without
+// the packet (the current one, or the transcript rebuild): `unavailable` (cleanup took it), `no-packet`, `not-published`,
+// `build-failed`, or `unknown` (the claim could not be recorded: the answer is "can't tell", never "no").
+function claimPacket({ home, session, jobId, attemptId = null, occupant, reader, now }) {
+  const first = checkPacket({ home, session, jobId });
+  if (!first.ok) return first;
+  try {
     return withLock(lockPathOf(home, session, jobId), () => {
       if (isUnavailable(home, session, jobId)) return { ok: false, reason: "unavailable" };
       const again = readUsable(home, session, jobId, { requirePublished: false });
@@ -349,6 +361,14 @@ function rebuildSource(home, session, jobId) {
 }
 
 function shellWord(value) { return `'${String(value).split("'").join("'\\''")}'`; }
+
+// What a reader runs to hold a packet it was only told about (the restore notice): the claim prints its folder and release command.
+function claimCommand(packet) {
+  const parts = ["rig compaction-packets claim", "--session", shellWord(packet.session), "--job", shellWord(packet.jobId),
+    "--occupant", shellWord(packet.occupant)];
+  if (packet.attemptId) parts.push("--attempt", shellWord(packet.attemptId));
+  return parts.join(" ");
+}
 
 // What a reader runs after its last read of the packet and its post-restore audit.
 function releaseCommand(claim) {
@@ -704,6 +724,7 @@ function apply({ home, limit } = {}) {
 
 // `_lockForTests` is for the owner-aware lock's own tests only.
 module.exports = {
-  claimPacket, claimForMarker, claimLatest, lookupPacket, validIdentity, releaseCommand, releaseClaim, recordKeep, preview, apply, UNCLEAR_SESSION,
+  checkPacket, claimPacket, claimForMarker, claimLatest, lookupPacket, validIdentity, claimCommand, releaseCommand, releaseClaim, recordKeep,
+  preview, apply, UNCLEAR_SESSION,
   _lockForTests: { withLock }, _removeForTests: { removeOne, scan, realRootsOf },
 };

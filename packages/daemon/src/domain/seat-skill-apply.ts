@@ -16,6 +16,7 @@ import type { SettingsStore } from "./user-settings/settings-store.js";
 import { followSeatSkills, readStoredSeatSelection, removeSeatSkillCopies, scanSeatSkills, seatCatalogSkillFiles, seatSkillLocation, seatSkillPaths, seatSkillStates, writeSeatSkillCatalog, type SeatSkillPaths, type SeatSkillSelection, type SeatSkillStateRow, type SeatSkillStates, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
 import { seatLaunchAdditionsReport, type SeatLaunchAdditionsReport } from "./seat-launch-additions.js";
 import { appOfOwner, appSkillOwner } from "./studio-app-skills.js";
+import { claudeSideloadEnabled, sideloadOffExtraSkillsRoots } from "./claude-core-plugin-env.js";
 
 /** An app's skills as they are now, by its id: its loadout entries, [] when it ships none, null when the app isn't installed here (so its
  *  skills go). Without one, a seat's app owners are kept as recorded. */
@@ -72,8 +73,9 @@ export interface SeatSkillInspection {
   /** OPR.0.7.0.13 (router): the seat's one generated router skill, or null when the seat has no storage. `written` says
    *  only that the router file matches what OpenRig last wrote there, not that it covers today's selection: `--apply`
    *  rewrites it best-effort and swallows a write error, so a failed rewrite leaves the earlier router reported. The
-   *  bootstrap line is reported apart from it. */
-  router: SeatSkillRouter | null;
+   *  bootstrap line is reported apart from it. `readAsFile` (#3245): a Claude seat with launch.claude_sideload off loads
+   *  no plugin, so the router is a file it reads, not an installed skill. */
+  router: (SeatSkillRouter & { readAsFile?: true }) | null;
   /** OPR.0.7.0.13 (router): the person's saved answer on the one-line bootstrap (slice 20's `readFootprintAnswer`), or
    *  `unknown` when the setting couldn't be read. Whether a launch could write the line is that launch's own result;
    *  this read writes nothing and infers nothing. Null when the caller didn't read the setting. */
@@ -184,7 +186,9 @@ export function recoverSeatSkillAttempts(db: Database.Database): number {
  *  deliveries are recorded against; `running` (`seatRunning`) says whether its agent runs, for the comparison's loaded. */
 export function inspectSeatSkills(seat: SeatRef, occupant: string | null, db?: Database.Database,
   bootstrapLine: SeatSkillInspection["bootstrapLine"] = null, today?: SeatSkillSelection | { unavailable: string },
-  running: SeatRunning = "unknown"): SeatSkillInspection {
+  running: SeatRunning = "unknown",
+  /** #3245: launch.claude_sideload as the caller read it (an apply); an inspection on its own reads it. */
+  sideload: boolean = claudeSideloadEnabled()): SeatSkillInspection {
   const paths = pathsOf(seat);
   const exists = fs.existsSync(paths.root);
   const catalogText = (() => { try { return fs.readFileSync(paths.catalogPath); } catch { return null; } })();
@@ -202,9 +206,10 @@ export function inspectSeatSkills(seat: SeatRef, occupant: string | null, db?: D
     storage: exists ? paths.root : null,
     skills: scan.skills.map((skill) => ({ id: skill.id, trigger: skill.description, path: skill.file })),
     rejected: scan.rejected,
-    router: exists ? resolveSeatSkillRouter(paths) : null,
+    router: exists ? { ...resolveSeatSkillRouter(paths),
+      ...(seat.runtime === "claude-code" && !sideload ? { readAsFile: true as const } : {}) } : null,
     bootstrapLine,
-    launchAdditions: seat.runtime === "claude-code" ? seatLaunchAdditionsReport(paths) : null,
+    launchAdditions: seat.runtime === "claude-code" ? seatLaunchAdditionsReport(paths, sideload) : null,
     catalogDigest: digest,
     occupant,
     delivery: attempts.at(-1) ?? null,
@@ -234,8 +239,9 @@ export interface SeatSkillSender {
 }
 
 /**
- * Reconcile the seat's stored selection into its own storage, then, for a Codex seat whose catalog the current occupant
- * hasn't been sent, send it once through the existing transport and record exactly what the transport reported.
+ * Reconcile the seat's stored selection into its own storage, then, for a Codex seat (or a Claude seat launched with
+ * launch.claude_sideload off) whose catalog the current occupant hasn't been sent, send it once through the existing
+ * transport and record exactly what the transport reported.
  */
 export async function applySeatSkills(input: {
   db: Database.Database;
@@ -265,17 +271,25 @@ export async function applySeatSkills(input: {
   const disk = input.today ? reconcileDeclaredSelection(seat, paths, input.today) : reconcileStoredSelection(seat, paths, input.catalogRoot, input.appSkills);
   // The seat's generated router follows what is now in its storage, for either runtime. A router that isn't written
   // is reported (kept or refused) in the inspection; it never stops the apply.
+  // #3245: a Claude seat launched with launch.claude_sideload off loads no plugin, so it reads its router and list as files,
+  // both listing openrig-core's skills where the vendored plugin keeps them, and it's sent its list as a Codex seat is.
+  const sideload = claudeSideloadEnabled();
+  const claudeWithoutPlugin = seat.runtime === "claude-code" && !sideload;
+  const extraSkillsRoots = claudeWithoutPlugin ? sideloadOffExtraSkillsRoots({ id: seat.nodeId, runtime: seat.runtime }, db, sideload) : [];
+  const sideloadOff = claudeWithoutPlugin ? { claudeWithoutPlugin: true, extraSkillsRoots, coreNotLoaded: extraSkillsRoots.length > 0 } : undefined;
   if (disk.ok && fs.existsSync(paths.root)) {
-    try { writeSeatSkillRouter(paths); } catch { /* reported by the inspection: the router isn't there as written */ }
+    try { writeSeatSkillRouter(paths, sideloadOff); } catch { /* reported by the inspection: the router isn't there as written */ }
   }
   const compareWith = input.today ?? (input.todayUnavailable !== undefined ? { unavailable: input.todayUnavailable } : undefined);
-  const result = (delivery: SeatSkillApplyResult["delivery"]): SeatSkillApplyResult => ({ inspection: inspectSeatSkills(seat, input.occupant, db, input.bootstrapLine ?? null, compareWith, input.running), disk, delivery });
-  if (seat.runtime !== "codex") return result({ state: "not-sent", reason: seat.runtime === "omp-tui" ? "native skills are read at launch; reload or relaunch OMP to discover newly installed skills" : "a Claude seat reads its skills from its own plugin; nothing is sent to the running session" });
+  const result = (delivery: SeatSkillApplyResult["delivery"]): SeatSkillApplyResult => ({ inspection: inspectSeatSkills(seat, input.occupant, db, input.bootstrapLine ?? null, compareWith, input.running, sideload), disk, delivery });
+  if (seat.runtime !== "codex" && !claudeWithoutPlugin) return result({ state: "not-sent", reason: seat.runtime === "omp-tui" ? "native skills are read at launch; reload or relaunch OMP to discover newly installed skills" : "a Claude seat reads its skills from its own plugin; nothing is sent to the running session" });
   // An unreadable selection never reaches the catalog or the seat.
   if (!disk.ok) return result({ state: "not-sent", reason: disk.selection === "unreadable"
     ? "the seat's stored selection couldn't be read, so nothing was reconciled or sent" : "the seat's selection was not reconciled, so its list was not sent" });
   let catalog: ReturnType<typeof writeSeatSkillCatalog>;
-  try { catalog = writeSeatSkillCatalog(paths); } catch (error) {
+  try {
+    catalog = writeSeatSkillCatalog(paths, sideloadOff);
+  } catch (error) {
     return result({ state: "not-sent", reason: `the seat's catalog couldn't be written (${(error as Error).message}), so nothing was sent` });
   }
   if (catalog.kept) return result({ state: "not-sent", reason: catalog.reason === "linked"
@@ -285,7 +299,9 @@ export async function applySeatSkills(input: {
   if (!occupant) return result({ state: "not-sent", reason: "the seat has no running occupant to send to" });
   if (!input.sender) return result({ state: "not-sent", reason: "no transport is available on this daemon" });
 
-  const listed = fs.readFileSync(catalog.path, "utf8");
+  // #3245: a Claude seat without its plugin that keeps no skills has no list file; the empty list replaces one the occupant
+  // may have been sent at its start (not recorded here), once per occupant like any other list.
+  const listed = catalog.text ?? fs.readFileSync(catalog.path, "utf8");
   const outbox = new OutboxHandler(db);
   // A list sent in place of an earlier one says first what changed: a model told the whole list again (an app's skill given, taken,
   // given back) can miss a one-line difference in it. Only the sent words gain the line; the seat's catalog file stays the list.

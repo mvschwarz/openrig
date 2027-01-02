@@ -139,13 +139,15 @@ export class RigExpansionService {
           id: pod.id,
           label: pod.label,
           ...(pod.summary ? { summary: pod.summary } : {}),
+          // A new pod's on_demand reaches its seats' launch recipes, as `rig up` saves it.
+          ...(pod.onDemand !== undefined ? { on_demand: pod.onDemand } : {}),
           members: pod.members.map((member) => {
             // Carry every canonical field, including invalid values, to the one
             // RigSpec validator. Only the existing API aliases need translation;
             // this is not a list of accepted member fields.
             if (!member || typeof member !== "object" || Array.isArray(member)) return member;
             const raw: Record<string, unknown> = { ...member };
-            for (const alias of ["agentRef", "codexConfigProfile", "claudePermissions", "claudeAutoMode", "claudeToken", "claudeMcp", "codexPermissions",
+            for (const alias of ["agentRef", "codexConfigProfile", "claudePermissions", "claudeAutoMode", "claudeDenyInsteadOfPrompting", "claudeDeniedMcpServers", "claudeToken", "claudeMcp", "codexPermissions",
               "permissionPolicy", "restorePolicy", "sessionSource", "starterRef"]) {
               // These aliases historically select a string, otherwise the raw
               // canonical value wins. Permission/session-source aliases use presence.

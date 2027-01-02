@@ -753,9 +753,14 @@ describe("seat-pool held comeback: deliberately late s2 after down (#4095)", () 
     expect(w.slotOf(m, 1)).toMatchObject({ phase: "drained", reuseHold: hold });
     const up = await w.restorer.restore(down.snapshotId!, { adapters: w.adapters, fsOps: { exists: p => fs.existsSync(p) } });
     if (dropSessionCallback) {
-      expect(up).toMatchObject({ ok: false, code: "rig_not_stopped" });
+      // The late s2 that kept running is left as it is and named; the drained s1 stays down with its hold.
+      expect(up.ok, JSON.stringify(up)).toBe(true);
+      expect(up.ok ? up.result.leftInPlace : undefined).toEqual([expect.objectContaining({ nodeId: s2.nodeId, sessionName: s2.session })]);
       expect(w.latestOf(s2.nodeId).status).toBe("running");
+      expect(w.panes.has(s2.session)).toBe(true);
       expect(w.slotOf(m, 1)).toMatchObject({ phase: "drained", reuseHold: hold });
+      expect(w.sessionsOf(s1.nodeId).filter(s => s.status === "running" || s.status === "idle")).toEqual([]);
+      expect(w.launchesOf("dev.impl-s1")).toBe(1);
       return;
     }
     expect(up.ok, JSON.stringify(up)).toBe(true);

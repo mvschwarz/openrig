@@ -1,10 +1,11 @@
+import { hostname as osHostname } from "node:os";
 import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore, seatGone, type NetworkBinding } from "../domain/network/network-bindings.js";
 import { carryHeldBinding, networkClosedElsewhere, retiredSeatNote } from "../domain/network/network-connector.js";
 import { directAddressProblem, goneSeatWords, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
-import { listNetworkPeers, listNetworkReports, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
+import { listNetworkPeers, listNetworkReports, noteEndedBindingRequests, originateNetworkRequest, answeredElsewhereNetworkRequest } from "../domain/network/network-requests.js";
 import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
 import { connectMcpHub, hubFirstContact, type HubConnect } from "../domain/network/hub-client.js";
 import type { AllowlistRoot } from "../domain/files/path-safety.js";
@@ -240,17 +241,22 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       // A request's file is read only inside the daemon's shared roots (files.allowlist), as an answer's is.
       filesAllowlist: () => (c.get("filesAllowlist" as never) as AllowlistRoot[] | undefined) ?? [] };
   };
+  // A read's answers can carry direct messages the hub then counts as shown: with the queue at hand they're delivered at once.
+  const carriedDeps = (c: Context) => {
+    const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    return queueRepo ? { db: db(c), queueRepo } : {};
+  };
   router.get("/bindings/:id/peers", async (c) => {
     try {
       const target = bound(c);
-      return c.json(await listNetworkPeers({ home, connect: opts?.hubConnect }, target));
+      return c.json(await listNetworkPeers({ home, connect: opts?.hubConnect, ...carriedDeps(c) }, target));
     } catch (error) { return refused(c, error); }
   });
   // Who has filed a report on the network, in one hub read (Studio's first-pass line pairs it with its own roster's chats). Read-only.
   router.get("/bindings/:id/reports", async (c) => {
     try {
       const target = bound(c);
-      return c.json(await listNetworkReports({ home, connect: opts?.hubConnect }, target));
+      return c.json(await listNetworkReports({ home, connect: opts?.hubConnect, ...carriedDeps(c) }, target));
     } catch (error) { return refused(c, error); }
   });
   router.post("/bindings/:id/requests", async (c) => {
@@ -271,8 +277,9 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
         // A request to this seat's own person, with its questions and the tags it carries to the hub (a Studio's Approve).
         // askPerson and questions always reach the request, so a bad value or questions without askPerson are refused there, never
         // dropped. Tags go to the hub only with askPerson: on any other request, body.tags are the caller's conversation tags (above).
-        // mirrorOf (a local ask copied to the network) isn't read here yet: a request that names one goes as a plain askPerson.
+        // mirrorOf: a local card copied to the network (network-mirror.ts); its words come from the card, and its answer is recorded there.
         ...(body.askPerson !== undefined ? { askPerson: body.askPerson } : {}),
+        ...(body.mirrorOf !== undefined ? { mirrorOf: body.mirrorOf } : {}),
         ...(body.humanQuestions !== undefined ? { humanQuestions: body.humanQuestions } : {}),
         ...(body.askPerson === true ? { tags: body.tags } : {}),
         // A scoped caller's file comes only from the roots its grant names, as its close's evidence does.
@@ -285,6 +292,18 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const local = deps.queueRepo.getById(result.localQitemId);
       return c.json({ ...result, sourceSession: local?.sourceSession ?? null,
         returnRoute: local?.returnRoute ?? null, returnRouteBasis: local?.returnRouteBasis ?? null }, 201);
+    } catch (error) { return refused(c, error); }
+  });
+
+  // A mirrored card answered or withdrawn here: its network copy closes from the card's own record. The body is empty; nothing
+  // the caller sends is read (no words or answerer from outside the card).
+  // The operator's bearer on the route itself: router.use("/bindings/:id/requests") matches only that path, never this one under it
+  // (CodeRabbit on #5601: a caller without Authorization reached it and could close a mirrored card's network copy).
+  router.post("/bindings/:id/requests/:requestId/answered-elsewhere", requireAuth, async (c) => {
+    try {
+      const target = bound(c);
+      const machineName = (() => { try { return opts?.hostname?.() ?? osHostname(); } catch { return ""; } })();
+      return c.json(await answeredElsewhereNetworkRequest(requestDeps(c), target, c.req.param("requestId"), { machineName }));
     } catch (error) { return refused(c, error); }
   });
 

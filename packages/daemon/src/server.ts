@@ -511,6 +511,9 @@ export interface AppDeps {
   hostResources?: import("./domain/host-resources.js").HostResources;
   /** Bound HTTP is not startup-ready until native lifecycle control is published. */
   startupReady?: () => boolean;
+  /** The host hold (domain/host-hold.ts), when OPENRIG_HOST_HOLD_FILE is set: health says whether it holds now, so whatever
+   *  manages the machine learns it from this daemon rather than from its environment. Absent when the setting isn't. */
+  hostHoldState?: () => "held" | "clear";
   /**
    * OPR.0.4.3.21 — request-duration recorder for the expensive topology
    * routes. Optional (same rationale). When present, one timing middleware is
@@ -761,6 +764,8 @@ export function createApp(deps: AppDeps): Hono {
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("inboxHandler" as never, deps.inboxHandler);
     c.set("outboxHandler" as never, deps.outboxHandler);
+    // The seat reaper (when one runs here): rig seat status reads why an awake on_demand seat isn't sleeping now.
+    c.set("seatReaper" as never, deps.seatReaper);
     c.set("standbySends" as never, deps.standbySends);
     c.set("shadowCapture" as never, deps.shadowCapture);
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
@@ -976,10 +981,12 @@ export function createApp(deps: AppDeps): Hono {
     })();
     const serveConfig = deps.studioServeConfig?.();
     const served = deps.studioEntry?.state === "ready" ? deps.studioServed?.() : undefined;
+    // The host hold, only where it's configured (ADDITIVE; absent = not configured, or a daemon without it).
+    const hostHold = deps.hostHoldState ? { hostHold: deps.hostHoldState() } : {};
     const studio = deps.studioEntry ? { studio: { ...deps.studioEntry, ...(serveConfig ? { serveConfig } : {}),
       ...(served ? { served: { origins: served.origins, publicOrigins: served.publicOrigins } } : {}) } } : {};
     if (!monitor) {
-      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder, ...terminals, ...backgroundWork, ...studio });
+      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder, ...terminals, ...backgroundWork, ...studio, ...hostHold });
     }
     const eventLoop = monitor.snapshot();
     return c.json({
@@ -996,6 +1003,7 @@ export function createApp(deps: AppDeps): Hono {
       ...backgroundWork,
       ...terminals,
       ...studio,
+      ...hostHold,
     });
   });
 

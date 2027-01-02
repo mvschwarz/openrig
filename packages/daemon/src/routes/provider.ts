@@ -12,7 +12,7 @@ import { carriesDownSeatResumeSources, type SnapshotRepository } from "../domain
 import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { periodicCarryIsCurrent, snapshotLaunchOutcome } from "../domain/restore-orchestrator.js";
-import type { SessionRegistry } from "../domain/session-registry.js";
+import { hasOtherSeatHistory, type SessionRegistry } from "../domain/session-registry.js";
 import { freshSeatLaunchCommand, resolveActiveSnapshotSession } from "../domain/active-occupant.js";
 import { followCurrentSeatSession } from "../domain/rehydrate-eligibility.js";
 import { readClaudeSeatTokenRef } from "../domain/claude-seat-token.js";
@@ -84,20 +84,34 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
   return {
     seat: (seat) => {
       if (!rigRepo) return null;
-      // The seat a name reaches: the one whose session has that exact name, or else the seat status reads it as (active
-      // rigs only; a name more than one seat has resolves to none), such as a seat's address when its own tmux session keeps
-      // another name (requestedSeat shortens a name at this machine's location to it).
+      // The seat a name reaches: the one whose session in an active rig has that exact name; else the seat status reads it as
+      // (active rigs only; a name more than one seat has resolves to none), such as a seat's address when its own tmux session
+      // keeps another name (requestedSeat shortens a name at this machine's location to it), unless another seat's saved session
+      // still holds that name (hasOtherSeatHistory, as SessionRegistry reads it); else, when no active rig has the seat, or the
+      // name is still that other seat's, the one whose session in an archived rig has it. An archived rig's session never
+      // shadows an active rig's seat.
       type Node = { id: string; rig_id: string; logical_id: string; runtime: string | null; name: string };
       const nodeBy = (where: string, ...args: string[]) => rigRepo.db.prepare(`SELECT n.id, n.rig_id, n.logical_id, n.runtime, r.name FROM nodes n
         JOIN rigs r ON r.id = n.rig_id WHERE ${where}`).get(...args) as Node | undefined;
-      const named = rigRepo.db.prepare(`SELECT s.node_id FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
-        WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`).get(seat) as { node_id: string } | undefined;
-      let node: Node | undefined;
-      if (named) node = nodeBy("n.id = ?", named.node_id);
-      else {
+      const namedNode = (archivedFilter: string) => {
+        const named = rigRepo.db.prepare(`SELECT s.node_id FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id
+          WHERE s.session_name = ? AND ${archivedFilter} ORDER BY s.id DESC LIMIT 1`).get(seat) as { node_id: string } | undefined;
+        return named ? nodeBy("n.id = ?", named.node_id) : undefined;
+      };
+      let node = namedNode("r.archived_at IS NULL");
+      if (!node) {
         const resolved = new SeatStatusService({ rigRepo }).getStatus(seat);
-        if (!resolved.ok || resolved.status.runtime !== "claude-code") return null;
-        node = nodeBy("n.rig_id = ? AND n.logical_id = ?", resolved.status.rig_id, resolved.status.logical_id);
+        if (resolved.ok) {
+          const found = nodeBy("n.rig_id = ? AND n.logical_id = ?", resolved.status.rig_id, resolved.status.logical_id);
+          if (!found) return null;
+          if (!hasOtherSeatHistory(rigRepo.db, seat, found.id)) {
+            if (resolved.status.runtime !== "claude-code") return null;
+            node = found;
+          }
+        } else if (resolved.code !== "seat_not_found") {
+          return null;
+        }
+        if (!node) node = namedNode("r.archived_at IS NOT NULL");
       }
       if (!node || node.runtime !== "claude-code") return null;
       // Whether it runs, and its pane, are its latest session's: an earlier session under that name may have ended since.

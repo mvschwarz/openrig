@@ -35,6 +35,7 @@ import {
   STATE_FILE,
   resolveBindIntent,
   statusGuardMessage,
+  ownerUnreadWords,
   bearerChecksPhrase,
   statusBearerChecks,
   buildDaemonEnv,
@@ -675,6 +676,8 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
           }
+          // No record here, and whose daemon this is couldn't be checked: used as this home's, and said.
+          if (status.ownerUnread) console.log(`  Warning: ${ownerUnreadWords(status)}`);
           // This machine's interfaces count only when the daemon read runs here (its state file, or a local OPENRIG_URL).
           const interfaces = interfacesWhenLocal(status.host ?? "127.0.0.1", networkInterfaces());
           const read = registration && !("unread" in registration) ? registration : undefined;
@@ -709,8 +712,8 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.log(`  resolved: ${status.siblingHint.resolvedHome}`);
             console.log(`  sibling:  ${status.siblingHint.siblingHome}`);
             console.log("  Fix: point OPENRIG_HOME at the right home (or check your shell env) — this CLI is likely resolving the wrong home.");
-          } else if (status.pidUnseen) {
-            // #2860: the same words as the command guard.
+          } else if (status.otherHome || status.pidUnseen) {
+            // #2860, and another home's daemon at this home's address: the same words as the command guard.
             const unseen = statusGuardMessage(status);
             console.log(unseen.fact);
             console.log(`  ${unseen.consequence}`);

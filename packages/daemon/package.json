@@ -5,6 +5,7 @@
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
+    "./markdown-address": { "types": "./dist/markdown-address-surface.d.ts", "import": "./dist/markdown-address-surface.js" },
     "./mcp-grants": { "types": "./dist/mcp-grants-surface.d.ts", "import": "./dist/mcp-grants-surface.js" },
     "./seat-scope-stop": { "types": "./dist/seat-scope-stop.d.ts", "import": "./dist/seat-scope-stop.js" },
     "./topology-trace": { "types": "./dist/topology-trace-surface.d.ts", "import": "./dist/topology-trace-surface.js" },
@@ -18,6 +19,7 @@
     "./windows-owned-files": { "types": "./dist/windows-owned-files-surface.d.ts", "import": "./dist/windows-owned-files-surface.js" },
     "./windows-process-facts": { "types": "./dist/windows-process-facts-surface.d.ts", "import": "./dist/windows-process-facts-surface.js" },
     "./windows-launch": { "types": "./dist/windows-launch-surface.d.ts", "import": "./dist/windows-launch-surface.js" },
+    "./openrig-home": { "types": "./dist/openrig-home-surface.d.ts", "import": "./dist/openrig-home-surface.js" },
     "./bundle-behaviour": { "types": "./dist/bundle-behaviour-surface.d.ts", "import": "./dist/bundle-behaviour-surface.js" },
     "./router-line": { "types": "./dist/router-line-surface.d.ts", "import": "./dist/router-line-surface.js" },
     "./text-cut": { "types": "./dist/text-cut-surface.d.ts", "import": "./dist/text-cut-surface.js" },

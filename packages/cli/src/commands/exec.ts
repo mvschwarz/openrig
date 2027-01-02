@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { printCommandError } from "../cli-error.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, closeSync, constants, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../client.js";
@@ -16,7 +16,7 @@ import { CONNECTOR_MARKER, findRunProcesses, RUN_MARKER } from "../acp/run-proce
 import { requestCancel, watchCancelRequest } from "../acp/cancel-request.js";
 import { resolveAcpAgentCommand } from "../acp/agent-command.js";
 import { readPlatformEnv } from "@openrig/daemon/windows-launch";
-import { daemonAcpQueue, newId, processStart, runsDir } from "./acp.js";
+import { daemonAcpQueue, newId, processStart, replaceRunFile, runsDir, type ReplaceIo } from "./acp.js";
 import { canonicalRunId } from "./run-id.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
@@ -254,14 +254,14 @@ function printedRun(run: ExecRun): ExecRun {
   return printed;
 }
 
-function writeRun(run: ExecRun): void {
+function writeRun(run: ExecRun, io?: Partial<ReplaceIo>): void {
   const { connectorId, ...rest } = run;
   // Keep the connector id on the record so the next lookup's liveness check still matches the marker it registered.
   const persisted: ExecRun = connectorId ? { ...rest, runId: connectorId } : rest;
   const target = runPath(run.runId);
   const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${randomUUID()}.tmp`);
   writeFileSync(tmp, `${JSON.stringify(persisted)}\n`, { flag: "wx", mode: 0o600 });
-  renameSync(tmp, target);
+  replaceRunFile(tmp, target, io);
 }
 
 function topClaim(qitemId: string): { generation: number; runId?: string } | undefined {
@@ -351,8 +351,8 @@ export function describeRun(run: ExecRun): string {
 const outcomeEvent = (ended: Partial<ExecRun>, turn: Pick<AcpOutcome, "stopReason" | "error"> = {}) =>
   runOutcome({ kind: ended.outcome ?? "unknown", summary: ended.summary, usage: ended.usage, ...turn });
 
-/** Tests only: points where a test acts as a concurrent reconciler would. */
-export interface ConnectorHooks { afterGuard?: () => Promise<void>; afterStart?: () => Promise<void>; beforeEnd?: () => Promise<void> }
+/** Tests only: points where a test acts as a concurrent reconciler would, and what the run file's replace uses. */
+export interface ConnectorHooks { afterGuard?: () => Promise<void>; afterStart?: () => Promise<void>; beforeEnd?: () => Promise<void>; replace?: Partial<ReplaceIo> }
 
 /** The detached connector: claims the run's start, runs the turn as `rig acp run` does, then claims its end. */
 export async function runExecConnector(runId: string, queue: AcpQueue | undefined, hooks: ConnectorHooks = {}): Promise<number> {
@@ -380,7 +380,18 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
     return 1;
   }
   const started = readRun(runId)!;
-  writeRun(started);
+  // The run file is a copy of what the slots hold, for its readers, and may lag. A copy that can't be written is told in
+  // the connector log; it doesn't stop the run. The start and end are already recorded, so the turn still goes, and a
+  // run ends once: a failed copy of the end must not reach the catch below and end the run again as failed.
+  const copy = (done: string, after: string, current = readRun(runId)) => {
+    try {
+      if (!current) throw new Error("its record couldn't be read back");
+      writeRun(current, hooks.replace);
+    } catch (error) {
+      console.error(`${runId} ${done}, but its run file couldn't be updated (${(error as Error).message}). ${after}`);
+    }
+  };
+  copy("started", "The turn goes ahead; rig exec status still shows the run's state.", started);
   // #4903: the run's events, from its start slot to its end slot.
   const events = queue?.runEvents?.(runId, run.qitemId);
   // The run record's states, as the issue has them: requested when rig exec run recorded it, then started.
@@ -391,7 +402,7 @@ export async function runExecConnector(runId: string, queue: AcpQueue | undefine
   const end = async (ended: Partial<ExecRun>, turn: Pick<AcpOutcome, "stopReason" | "error"> = {}): Promise<void> => {
     await hooks.beforeEnd?.();
     if (publishOnce(slotPath(runId, "end"), { by: "connector", ended } satisfies EndSlot)) {
-      writeRun(readRun(runId)!);
+      copy(`ended with outcome ${ended.outcome}`, "rig exec status still shows the outcome.");
       events?.emit("run.state", { state: ended.state ?? "finished" });
       events?.emit("run.outcome", outcomeEvent(ended, turn));
       await events?.close();

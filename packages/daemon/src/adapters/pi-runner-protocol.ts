@@ -7,7 +7,7 @@
 // tests can assert command construction hermetically.
 //
 // Contract summary (PRD FR-2/FR-3/FR-5/FR-7):
-// - The adapter launches `node <runnerEntry> …` inside the seat's tmux pane.
+// - The adapter launches `<daemon's node> <runnerEntry> …` inside the seat's tmux pane.
 // - The runner spawns `pi --mode rpc` with seat-scoped PI_CODING_AGENT_DIR /
 //   PI_CODING_AGENT_SESSION_DIR and a deny-by-default env allowlist (BR-3).
 // - Every managed launch carries an EXPLICIT trust flag (BR-5) — ambient
@@ -16,8 +16,9 @@
 //   `get_state`, and prints the READY marker to the pane; the daemon reads
 //   ONLY runner-authored surfaces — never Pi TUI heuristics (BR-1).
 
+import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import nodePath from "node:path";
-import { shellQuote } from "./shell-quote.js";
+import { shellQuote, shellWord } from "./shell-quote.js";
 import { renderWindowsLaunchArgv } from "./windows-launch.js";
 import { SEAT_ENV_KEYS_VAR, SEAT_PROXY_CA_ENV_VARS, parseSeatEnvKeys } from "../domain/seat-env.js";
 /** Run-local managed channel input, shared wire only; native execution remains in each runner. */
@@ -367,13 +368,22 @@ export function piThinkingValue(thinking: string | null | undefined): string | u
   return value && EFFORT_SHAPE.test(value) ? value : undefined;
 }
 
+/** The interpreter the runner starts with: the one the daemon runs on, by its absolute path, so the runner doesn't depend
+ *  on `node` being on the pane's PATH (#5222). A Homebrew keg is named by its formula's opt link (durableNodeExecutable), as
+ *  the daemon's other long-lived commands are: an upgrade replaces the keg while the daemon runs. Native Windows names
+ *  `process.execPath` the same way. */
+export function piRunnerInterpreter(): string {
+  return durableNodeExecutable();
+}
+
 /** The command typed into the seat's tmux pane. The runner owns everything
  *  past this boundary (pi spawn, env allowlist, RPC, mirror, sidecar). */
 export function buildPiRunnerCommand(opts: PiRunnerLaunchOpts): string {
   return [
-    // env execs node, so the runner's process line still starts with "node <entry>" (the identity checks read it).
+    // env execs the interpreter, so the runner's process line still starts with "<interpreter> <entry>" (the identity
+    // checks read it).
     ...(opts.launchPath ? ["env", shellQuote(`${PI_RUNNER_LAUNCH_PATH_ENV}=${opts.launchPath}`)] : []),
-    "node",
+    shellWord(piRunnerInterpreter()),
     ...piRunnerWords(opts, shellQuote),
   ].join(" ");
 }

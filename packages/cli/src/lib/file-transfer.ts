@@ -40,14 +40,13 @@
 // broad: /srv/backup/.ssh/x is still a credentials dir; false positives are
 // loud + revisitable, false negatives are the corruption class).
 
-import os from "node:os";
 import { isIPv6 } from "node:net";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { spawn as nodeSpawn } from "node:child_process";
 import { loadHostRegistry, resolveHost, type SshHostEntry } from "./../host-registry.js";
 import { looksLikePermissionGate } from "./../cross-host-executor.js";
-import { getDefaultOpenRigPath, getOpenRigHome } from "./../openrig-compat.js";
+import { getDefaultOpenRigPath, getOpenRigHome, userHome } from "./../openrig-compat.js";
 import { runNativeLocalCopy } from "./native-local-copy.js";
 import { runNativeSftpCopy } from "./native-sftp-copy.js";
 
@@ -108,9 +107,10 @@ export function parseFilePathArg(raw: string, isRegisteredHost: (id: string) => 
 
 // ── the deny wall + normalization ──────────────────────────────────────────
 
+/** "~" is the account home by the shared rule, the same home the deny wall below checks against. */
 function expandLocalTilde(p: string): string {
-  if (p === "~") return os.homedir();
-  if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return path.join(os.homedir(), p.slice(2));
+  if (p === "~") return userHome();
+  if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return path.join(userHome(), p.slice(2));
   return p;
 }
 
@@ -120,7 +120,7 @@ export type PathCheck = { ok: true; normalizedPath: string } | { ok: false; erro
  *  the RESOLVED form. The resolved form is what rsync receives. */
 export function checkLocalPath(raw: string): PathCheck {
   const resolved = path.resolve(expandLocalTilde(raw));
-  const home = os.homedir();
+  const home = userHome();
   const activeOpenRigHome = path.resolve(getOpenRigHome());
   const activeHostsRegistry = path.resolve(getDefaultOpenRigPath("hosts.yaml"));
   // Windows paths are case-insensitive; spelling changes must not bypass the wall.

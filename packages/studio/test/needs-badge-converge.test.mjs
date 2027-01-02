@@ -35,8 +35,8 @@ async function studio(t, { coreDelayMs = 0 } = {}) {
   const cfg = { ...CFG, agentRigs: "all", lead: "lead@team" };
   const lead = { key: "k-lead", seat: "lead@team", runtime: "codex", logicalId: "x.lead", available: true, conversation: "c", state: "running", activity: { state: "idle", at: "2026-12-08T15:00:10.000Z" } };
   // s.rigUnread: box-chat lists the lead's rig as one it couldn't read this time (all rigs: { rig, why } and no agents).
-  // s.stopped: the lead has stopped; s.workFails: Core's queue read of its open work fails (the stopped-agent card can't be built).
-  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [s.rigUnread ? { rig: "team", why: "That rig couldn't be read just now.", agents: [] } : { rig: "team", agents: [{ ...lead, state: s.stopped ? "stopped" : lead.state }] }] }] : [404, {}] };
+  // s.stopped: the lead has stopped unexpectedly (a deliberate stop makes no card, so its work is never read); s.workFails: Core's queue read of its open work fails (the stopped-agent card can't be built).
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [s.rigUnread ? { rig: "team", why: "That rig couldn't be read just now.", agents: [] } : { rig: "team", agents: [{ ...lead, state: s.stopped ? "detached" : lead.state }] }] }] : [404, {}] };
   const fetchImpl = async (url) => {
     const u = new URL(String(url)), p = u.pathname;
     // s.paired: one paired machine, box2, that the queue's aggregate asked and that answered ok with nothing waiting. Its own reads:
@@ -153,6 +153,9 @@ test("a paired machine read that isn't whole: kept, then a slow refresh, the bad
     s.clock = T0 + 20_000;   // past its 15 s window, inside the 10 min it's kept: the refresh runs past the grace, the kept read answers
     const b = await s.badge();
     assert.deepEqual([b.count, b.partial === true], [0, partial], `box2 ${paired}: ${JSON.stringify(b)}`);
+    // This host's slow refresh (coreDelayMs) ends before the next host starts: the machines place is one per process, so a read still out
+    // would otherwise answer the next host's list (a Studio has one host; only this test makes several).
+    await new Promise((r) => setTimeout(r, 1500));
   }
 });
 
