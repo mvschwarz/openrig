@@ -2016,36 +2016,37 @@ async function deliverNetworkNote(deps: NetworkRequestDeps, binding: NetworkBind
   return true;
 }
 
-/** How long a read of a request, made for a message the hub handed over, may take before the message is delivered as it is. */
-const CARRIED_READ_MS = 15_000;
-
 /** The direct messages the hub handed over with this binding's results. One about a request this binding asked is that request's note,
  *  and it's delivered by the note's own transition: the hub writes a person's note on a request and its message in one transaction,
- *  and the request's read lists every transition, so a message always has its note there. So the message only starts one read of its
- *  request (once per request here), which delivers every person's note on it not yet here, each by its transition id, whatever the
- *  request's state now; a note reaches the seat once, however many share its words, time and writer, and across a restart. The message
- *  is delivered as it is, by its own id, only when that can't settle it: no hub session, a read that fails or takes too long, a note
- *  that couldn't be delivered, or a read with no note in the message's words by its writer. That's a second copy (the note may come again by its
- *  transition), never a lost one. Any other message goes to the binding's seat by its message id. What the reads hand over in turn
- *  is delivered the same way. */
+ *  and the request's read lists every transition, so a read made after a message was handed over has its note. So the message starts a
+ *  read of its request, which delivers every person's note on it not yet here, each by its transition id, whatever the request's state
+ *  now; a note reaches the seat once, however many share its words, time and writer, and across a restart. A read is shared only by the
+ *  messages already handed over when it began: one that comes later (with a later result, a read's own included) gets a read of its own,
+ *  so an earlier snapshot never speaks for it. Each read is awaited, with the hub client's own bound on a call, so what it hands over is
+ *  here before this returns and is delivered the same way. The message is delivered as it is, by its own id, only when the read can't
+ *  settle it: no hub session, a read that fails, a note that couldn't be delivered, or a read with no note in the message's words by
+ *  its writer. That's a second copy (the note may come again by its transition), never a lost one. Any other message goes to the
+ *  binding's seat by its message id. */
 export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: NetworkBinding, messages: readonly HubCarriedMessage[], hub?: HubSession | null): Promise<void> {
   let total = 0, onRequest = 0, read = 0, copies = 0, other = 0;
-  const queue = [...messages], reads = new Map<string, Promise<HubItem | null>>();
+  // Each message with the number of the batch it came in; a read remembers the batch it began in.
+  let batch = 0;
+  const queue = messages.map((message) => ({ message, batch })), reads = new Map<string, { batch: number; item: HubItem | null }>();
   let teamRead = false;
-  const readOnce = (hubId: string): Promise<HubItem | null> => {
-    if (!hub) return Promise.resolve(null);
-    let once = reads.get(hubId);
-    if (!once) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      once = Promise.race([hub.show(hubId), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("the read took too long")), CARRIED_READ_MS); })])
-        .catch((error) => { console.warn(`[network] Hub item ${hubId} couldn't be read for the message it came with (${error instanceof Error ? error.message : String(error)}); the message is delivered as it is.`); return null; })
-        .finally(() => clearTimeout(timer));
-      reads.set(hubId, once);
-    }
-    return once;
+  const readFor = async (hubId: string, since: number): Promise<HubItem | null> => {
+    if (!hub) return null;
+    const had = reads.get(hubId);
+    if (had && had.batch >= since) return had.item;
+    const began = batch;
+    const item = await hub.show(hubId).catch((error) => {
+      console.warn(`[network] Hub item ${hubId} couldn't be read for the message it came with (${error instanceof Error ? error.message : String(error)}); the message is delivered as it is.`);
+      return null;
+    });
+    reads.set(hubId, { batch: began, item });
+    return item;
   };
   while (queue.length) {
-    const message = queue.shift()!;
+    const { message, batch: came } = queue.shift()!;
     total++;
     try {
       const receipt = message.thread ? deps.db.prepare("SELECT * FROM network_requests WHERE binding_id = ? AND hub_qitem_id = ? ORDER BY created_at DESC LIMIT 1")
@@ -2056,7 +2057,7 @@ export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: 
       onRequest++;
       const words = (NOTE_MESSAGE.exec(message.text)?.[1] ?? message.text).trim();
       if (!deps.queueRepo.getById(messageItemId(binding.id, message.id))) {
-        const item = await readOnce(target.receipt.hub_qitem_id);
+        const item = await readFor(target.receipt.hub_qitem_id, came);
         const all = item?.notes?.length ? await deliverRequestNotes(deps, binding, hub!, target, item) : false;
         const inWords = all ? item!.notes!.filter((n) => n.text === words) : [];
         // A writer whose team name isn't known here yet (this daemon just started) is looked up once, so its note is recognized.
@@ -2068,7 +2069,7 @@ export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: 
     } catch (error) {
       console.warn(`[network] A message the hub handed ${binding.id} (${message.id}) couldn't be delivered (${error instanceof Error ? error.message : String(error)}).`);
     } finally {
-      if (!queue.length && hub?.carried) queue.push(...hub.carried());
+      if (hub?.carried) { const more = hub.carried(); if (more.length) { batch++; queue.push(...more.map((m) => ({ message: m, batch }))); } }
     }
   }
   if (total) console.warn(`[network] Messages the hub handed ${binding.id}: ${total} (on a request asked here ${onRequest}: brought by reading the request ${read}, delivered as they are ${copies}; other ${other}).`);

@@ -6688,17 +6688,22 @@ describe("network connector", () => {
       const notes = new Map<string, Array<{ id: string; at: string; by: string; byConnection: string | null; text: string }>>();
       let carry: HubCarriedMessage[] = [], teamReads = 0, teamFails = 0;
       const unreadable = new Set<string>();
+      // What a read hands over with its own answer (the hub's carried messages ride every result), and a read held until released.
+      const handsOver = new Map<string, () => HubCarriedMessage[]>(), held = new Map<string, Promise<void>>();
       beforeEach(() => {
-        notes.clear(); carry = []; teamReads = 0; teamFails = 0; unreadable.clear();
+        notes.clear(); carry = []; teamReads = 0; teamFails = 0; unreadable.clear(); handsOver.clear(); held.clear();
         deps.connect = async (url, token, signal) => {
           const session = await hub.connect(url, token, signal);
           const mine = carry; carry = [];
           return { ...session,
             show: async (id: string) => {
               if (unreadable.has(id)) throw new HubError("unavailable", "The hub didn't answer.");
-              const it = await session.show(id); const ns = notes.get(id) ?? [];
+              await held.get(id);
+              // The answer is a snapshot, as a real reply is: notes written after it aren't in it.
+              const it = await session.show(id); const ns = (notes.get(id) ?? []).map((n) => ({ ...n }));
               const people = ns.filter((n) => n.byConnection === DANA || n.byConnection === LEE);
               const last = people.at(-1);
+              mine.push(...(handsOver.get(id)?.() ?? []));
               return { ...it, ...(ns.length ? { notes: ns } : {}), ...(last ? { personNote: { by: last.byConnection === DANA ? "Dana" : "Lee", at: last.at, text: last.text } } : {}) };
             },
             team: async (rig?: string) => {
@@ -6964,6 +6969,61 @@ describe("network connector", () => {
         carry = copies();
         await pass(b.id);
         expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+      });
+
+      // Two requests asked here, both closed here while the hub's stay open: only carried messages bring their notes now.
+      const twoSettled = async (b: ReturnType<typeof bind>, x: string, y: string) => {
+        await send(b.id, x); await send(b.id, y);
+        const X = networkHubRequestId(b, x), Y = networkHubRequestId(b, y);
+        for (const id of [x, y]) repo.update({ qitemId: id, actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+        await pass(b.id);
+        return { X, Y };
+      };
+      const lee = () => delivered().map((i) => i.summary).filter((x) => x.startsWith("Lee"));
+
+      it("a note written after a read, with the same words as one in it, still arrives: its copy gets a read of its own", async () => {
+        const b = bind(), { X, Y } = await twoSettled(b, "req-fresh-x", "req-fresh-y");
+        const t0 = Date.now(), at = (i: number) => new Date(t0 + i * 500).toISOString();
+        const a1 = { text: "Approved.", at: at(0), tr: "tr-fresh-a1", msg: "msg-fresh-a1" };
+        writeNote(X, a1);
+        (notes.get(Y) ?? notes.set(Y, []).get(Y)!).push({ id: "tr-fresh-y", at: at(1), by: "person@n-net", byConnection: LEE, text: "On it." });
+        // Y's read answers after Dana wrote B and then A again on X, and hands over their copies with it.
+        handsOver.set(Y, () => {
+          const later = [{ text: "Wait.", at: at(2), tr: "tr-fresh-b", msg: "msg-fresh-b" }, { text: "Approved.", at: at(3), tr: "tr-fresh-a2", msg: "msg-fresh-a2" }];
+          for (const n of later) writeNote(X, n);
+          return later.map((n) => copyOf(X, "Dana", n.at, n.text, n.msg));
+        });
+        carry = [copyOf(X, "Dana", a1.at, a1.text, a1.msg), { id: "msg-fresh-y", from: "Lee", text: 'A note on your request "Review the release notes": On it.', thread: Y, at: at(1) }];
+        await pass(b.id);
+        vi.resetModules();
+        const fresh = await import("../src/domain/network/network-connector.js");
+        await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Approved.", "Dana noted on your network request: Wait.", "Dana noted on your network request: Approved."]);
+        expect(lee()).toEqual(["Lee noted on your network request: On it."]);
+      });
+
+      it("a read that answers late still has what it handed over delivered, even after 15 seconds", async () => {
+        const b = bind();
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        try {
+          const { X, Y } = await twoSettled(b, "req-late-x", "req-late-y");
+          const at = new Date().toISOString();
+          writeNote(X, { text: "Ship it.", at, tr: "tr-late-x", msg: "msg-late-x" });
+          (notes.get(Y) ?? notes.set(Y, []).get(Y)!).push({ id: "tr-late-y", at, by: "person@n-net", byConnection: LEE, text: "Hold the release." });
+          let release!: () => void;
+          held.set(X, new Promise<void>((r) => { release = r; }));
+          handsOver.set(X, () => [{ id: "msg-late-y", from: "Lee", text: 'A note on your request "Review the release notes": Hold the release.', thread: Y, at }]);
+          carry = [copyOf(X, "Dana", at, "Ship it.", "msg-late-x")];
+          const running = pass(b.id);
+          await vi.advanceTimersByTimeAsync(16_000);
+          release();
+          await vi.advanceTimersByTimeAsync(0);
+          await running;
+        } finally { vi.useRealTimers(); }
+        // A later pass, on a new view of the session.
+        await pass(b.id);
+        expect(danaSaid()).toEqual(["Dana noted on your network request: Ship it."]);
+        expect(lee()).toEqual(["Lee noted on your network request: Hold the release."]);
       });
 
       it("a copy whose request can't be read now is delivered as it is, once, so the note isn't lost", async () => {
