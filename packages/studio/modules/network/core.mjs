@@ -642,7 +642,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (!CARD.test(String(mirrorOf ?? ""))) return { ok: false, why: "That isn't a card on this machine." };
       const b = await binding(); if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
       const r = await post(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/requests`, { askPerson: true, requestId, mirrorOf });
-      if (r?.status === 201 && r.body?.state === "sent") return { ok: true, id: requestId };
+      // The binding that filed it, said back so the copy is closed through it later (the preferred one may change meanwhile).
+      if (r?.status === 201 && r.body?.state === "sent") return { ok: true, id: requestId, binding: b.binding.id };
       if (r?.status === 201 && r.body?.state === "refused") {
         const h = hubReason(r.body?.message);
         return { ok: false, refused: true, why: (h.hub ? h.why : h.core) || "The network didn't accept it.", ...(h.code ? { code: h.code } : {}) };
@@ -664,12 +665,19 @@ export default function createCoreNetwork(cfg, deps = {}) {
     /** A box card a request copies (askOwnPerson's mirrorOf) closed on this machine: Core closes its network copy from its own record
      *  (answered here, by whom, or withdrawn), with an empty body: it takes no words from here. { ok, outcome, already } once done;
      *  { ok: false, code: "mirror_still_open" } while the card is still open; { unsupported } on a Core without the route. */
-    async answeredElsewhere(requestId) {
+    async answeredElsewhere(requestId, filedOn = null) {
       if (!QITEM.test(String(requestId ?? ""))) return { ok: false, why: "That request id isn't one Core takes." };
-      const b = await binding(); if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
+      // Through the binding that filed the copy, when it's known: the preferred binding may have changed since (an older record names
+      // none, and the preferred one is used, as before). An ended one answers binding_not_active, asked again like an unreachable hub.
+      const b = typeof filedOn === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(filedOn) ? { binding: { id: filedOn } } : await binding();
+      if (!b.binding) return { ok: false, why: b.why ?? WHY.none, ...(b.none ? { none: true } : {}), ...(notYet(b) ? { notYet: true } : {}) };
       const r = await post(`/api/network/bindings/${encodeURIComponent(b.binding.id)}/requests/${encodeURIComponent(requestId)}/answered-elsewhere`, {});
       const code = typeof r?.body?.error === "string" && /^[a-z_]{1,60}$/.test(r.body.error) ? r.body.error : "";
       if (r?.status === 200) {
+        // Not finished: the copy is still open on the network, or its close isn't confirmed. Core keeps the card's answer as it is, and
+        // the next pass asks again (network-open: until it closes; unconfirmed: as a hub that didn't answer).
+        if (r.body?.outcome === "network-open") return { ok: false, pending: "network-open", why: "The question is still open on the network." };
+        if (r.body?.outcome === "network-unconfirmed") return { unknown: true, pending: "network-unconfirmed", id: requestId };
         const outcome = ["answered-here", "withdrawn-here", "closed-on-network", "not-on-network"].includes(r.body?.outcome) ? r.body.outcome : "closed";
         return { ok: true, id: requestId, outcome, already: r.body?.already === true };
       }

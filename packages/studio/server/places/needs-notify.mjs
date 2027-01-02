@@ -442,7 +442,9 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
       const r = await get(`/api/queue/${encodeURIComponent(c.sent.req)}`).catch(() => null); checked++; checkedIds.add(id);
       const row = r?.status === 200 && r.body?.qitemId === c.sent.req ? r.body : null;
       if (open.has(id)) {
-        if (!row) { if (r?.status === 404 && t - Date.parse(c.sent.at) >= LOST_MS) cards[id] = again(c); continue; }   // never reached Core: again later
+        // Open again here: a close tried earlier is over, so a later close starts its own window.
+        if (c.closeTries !== undefined || c.closeSince !== undefined) { const { closeTries: _t, closeSince: _s, ...rest } = c; cards[id] = rest; }
+        if (!row) { if (r?.status === 404 && t - Date.parse(c.sent.at) >= LOST_MS) cards[id] = again(cards[id] ?? c); continue; }   // never reached Core: again later
         if (row.state === "failed") { cards[id] = again(c); continue; }   // the network couldn't take it: again later, as a new attempt
         if (row.state !== "done") continue;
         // Core closed the copy while the card looked open here. Core records the network's answer on the card before it closes the copy,
@@ -461,15 +463,17 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
       // record was lost), there's nothing to do.
       if (row?.state === "done") { cards[id] = { ...c, done: { at: iso, network: true, ...closedHow(row) } }; network.push(id); continue; }
       if (typeof net.answeredElsewhere !== "function") { cards[id] = { ...c, done: { at: iso, here: true } }; continue; }
-      const e = await Promise.resolve(net.answeredElsewhere(c.sent.req)).catch(() => ({ unknown: true }));
+      const e = await Promise.resolve(net.answeredElsewhere(c.sent.req, c.sent.binding ?? null)).catch(() => ({ unknown: true }));
       if (e?.ok) { cards[id] = { ...c, done: { at: iso, here: true, closed: e.outcome ?? "closed" } }; closed.push(id); continue; }
       if (e?.unsupported) {
         once("elsewhere-unsupported", `studio-ui: a question answered here stays open in the network's Needs you: this machine's OpenRig can't close it there (${String(e.why ?? "").slice(0, 120)})`);
         cards[id] = { ...c, done: { at: iso, here: true, closed: "unsupported" } }; continue;
       }
-      if (e?.code === "mirror_still_open") {
-        const stillOpen = (c.stillOpen ?? 0) + 1;
-        cards[id] = { ...c, stillOpen, ...(stillOpen >= RELAY_MAX_TRIES ? { closeAfter: new Date(t + MIRROR_RETRY_MS).toISOString() } : {}) }; continue;
+      // Still open here, or its network copy still open there: asked again, never given up on, and a fresh close window once it can close
+      // (an earlier failed try's counters would otherwise end the window at once).
+      if (e?.code === "mirror_still_open" || e?.pending === "network-open") {
+        const stillOpen = (c.stillOpen ?? 0) + 1, { closeTries: _t, closeSince: _s, ...rest } = c;
+        cards[id] = { ...rest, stillOpen, ...(stillOpen >= RELAY_MAX_TRIES ? { closeAfter: new Date(t + MIRROR_RETRY_MS).toISOString() } : {}) }; continue;
       }
       // The hub out of reach, or no answer: again next pass, a few times. Any other refusal is said once.
       const later = e?.unknown || !e?.refused, tries = (c.closeTries ?? 0) + 1, since = c.closeSince ?? iso;
@@ -606,6 +610,8 @@ export async function mirrorPass({ cfg, get, post, net, now = Date.now, store = 
         if (!await record({ req, at: iso, attempt, how: "ask" })) return { skipped: "unwritable" };
         // The card's id and nothing else: Core builds the copy's words from the card.
         r = await Promise.resolve(net.askOwnPerson({ requestId: req, mirrorOf: id })).catch(() => ({ unknown: true }));
+        // Filed: which binding took it, so its close goes there (recorded after, as the record above must come before Core is asked).
+        if (r?.ok && typeof r.binding === "string" && cards[id]?.sent?.req === req) await record({ ...cards[id].sent, binding: r.binding });
         // Another live copy of this card is already on the network (an earlier attempt Core still counts, or one an agent here made; either
         // carries the card's own words): this card follows THAT one, so closing the card here closes it.
         if (r?.code === "mirror_taken" && r.taken) {

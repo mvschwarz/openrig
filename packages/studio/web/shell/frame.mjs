@@ -123,6 +123,14 @@ export function mergeNetworkInfo(old, next) {
   return { info, changed };
 }
 
+/** The key for what this browser keeps per workspace (pins, drafts, open rows): the page's first workspace name, kept in `kept` once a
+ *  read names one. A rename in an open page (mergeNetworkInfo) changes the name shown, never this key, so what's kept stays where it's
+ *  read and written; a new page (a reload) keys on the name it reads. @param {{ key?: string }} kept @param {any} info */
+export function workspaceKeyOf(kept, info) {
+  if (!kept.key && typeof info?.workspace === "string" && info.workspace) kept.key = info.workspace;
+  return kept.key ?? "";
+}
+
 /** What the chooser button says: a network's name, or "Not on a network yet", never the machine's name. This Studio's enrollments
  *  (networks: never blank), else Core's binding, else, once it's known there's none, "Not on a network yet". While it isn't known yet
  *  (not read, or a network this Studio can't name), it says nothing.

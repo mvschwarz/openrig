@@ -71,7 +71,7 @@ test("words: the page's outage why is the host's own (one sentence in two places
 
 // The chooser and its list: the hub out of reach keeps the network's name with a hollow dot, and the list says
 // "<network> · can't be reached · as of <time>"; never "No network" or "Not connected". Fields from the periodic info read move the page.
-import { chooserOf, placesHtml, mergeNetworkInfo } from "../web/shell/frame.mjs";
+import { chooserOf, placesHtml, mergeNetworkInfo, workspaceKeyOf } from "../web/shell/frame.mjs";
 test("chooser: the hub can't be reached: the bound network's name, hollow; back: as before", () => {
   assert.deepEqual(chooserOf({ hasNetwork: true, read: true, bound: "Bench", unreachable: true }), { name: "Bench", none: false, state: "off" });
   assert.deepEqual(chooserOf({ hasNetwork: true, read: true, unreachable: true }), { name: "Your network", none: false, state: "off" }, "never 'Not connected' for can't be reached");
@@ -185,4 +185,16 @@ test("an open page takes this Studio's new name from its periodic read, and a re
   const none = mergeNetworkInfo(joined.info, { network: true });
   assert.deepEqual([none.changed, none.info.workspace], [false, "Computer 1"], "no name in the read: the name stays");
   assert.equal(mergeNetworkInfo(joined.info, { workspace: "  ", network: true }).info.workspace, "Computer 1", "a blank one isn't a name");
+});
+
+// What this browser keeps per workspace (drafts, pins, open rows) is keyed by the workspace's name: a rename in an open page changes
+// only the name shown, never the key, so nothing already kept seems to vanish and a composer open since keeps writing where it's read.
+test("the key for what this browser keeps stays the page's first workspace name through a rename; a reload takes the new one", () => {
+  const kept = {};
+  assert.equal(workspaceKeyOf(kept, { workspace: "" }), "", "no name yet: no key");
+  assert.equal(workspaceKeyOf(kept, { workspace: "linux-box-7" }), "linux-box-7");
+  const joined = mergeNetworkInfo({ workspace: "linux-box-7", network: true }, { workspace: "Computer 1", network: true });
+  assert.equal(joined.info.workspace, "Computer 1", "the name shown changes");
+  assert.equal(workspaceKeyOf(kept, joined.info), "linux-box-7", "the key doesn't");
+  assert.equal(workspaceKeyOf({}, joined.info), "Computer 1", "a new page (after a reload) keys on the name it reads");
 });

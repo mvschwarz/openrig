@@ -674,8 +674,8 @@ function askCore(t, { old = false, items = [A] } = {}) {
     const u = new URL(p, "http://d");
     if (u.pathname === "/api/attention" && !u.searchParams.get("view")) return { status: 200, body: { items: [], perspective: { actingAs: { person: "owner@external" } } } };
     if (u.pathname === "/api/attention") return { status: 200, body: { items: s.items.map((id) => ({ kind: "action", id: `queue:${id}`, asker: "advisor-lead@kernel", summary: s.rows[id].summary })) } };
-    if (u.pathname === "/api/network/bindings") return { status: 200, body: { bindings: s.join === "none" ? [] : s.join === "waiting" ? [{ id: BINDING, nodeId: "n1", localSession: BOUND, hubSeat: HUB, state: "active", ...(s.lastError ? { lastError: s.lastError } : {}) }]
-      : [{ id: BINDING, nodeId: "n1", localSession: BOUND, hubSeat: HUB, connectionId: "con_lead", networkId: NET, state: s.join === "ended" ? "revoked" : "active" }] } };
+    if (u.pathname === "/api/network/bindings") return { status: 200, body: { bindings: s.join === "none" ? [] : s.join === "waiting" ? [{ id: s.listed ?? BINDING, nodeId: "n1", localSession: BOUND, hubSeat: HUB, state: "active", ...(s.lastError ? { lastError: s.lastError } : {}) }]
+      : [{ id: s.listed ?? BINDING, nodeId: "n1", localSession: BOUND, hubSeat: HUB, connectionId: "con_lead", networkId: NET, state: s.join === "ended" ? "revoked" : "active" }] } };
     if (/\/peers$/.test(u.pathname)) return { status: 200, body: { bindingId: BINDING, hubSeat: HUB, team } };
     const m = /^\/api\/queue\/([^/]+)$/.exec(u.pathname), id = m ? decodeURIComponent(m[1]) : "";
     if (m && s.unread === id) return { status: 500, body: null };
@@ -707,7 +707,8 @@ function askCore(t, { old = false, items = [A] } = {}) {
       const req = decodeURIComponent(ae[1]); s.elsewhere.push(req);
       if (old) return { status: 404, body: null };
       if (s.elsewhereStatus.length) return s.elsewhereStatus.shift();
-      if (s.items.includes(s.mirrorOf[req])) return { status: 409, body: { error: "mirror_still_open" } };
+      // As Core decides it: by the card's own row, never by whether Needs you lists it.
+      if (["pending", "in-progress", "blocked"].includes(s.rows[s.mirrorOf[req]]?.state)) return { status: 409, body: { error: "mirror_still_open" } };
       Object.assign(s.rows[req], { state: "done", closureReason: "canceled" });
       return { status: 200, body: { outcome: "answered-here", already: s.elsewhere.filter((x) => x === req).length > 1 } };
     }
@@ -810,7 +811,7 @@ test("askPerson: a network answer Core couldn't record on the card leaves it ope
   await w.pass();
   assert.deepEqual(w.relays(), []); assert.equal(rec(w, A).done.unplaced, true); assert.equal(rec(w, A).done.network, true);
   assert.equal(w.lines.filter((l) => /couldn't record that answer on it/.test(l)).length, 1);
-  w.later(); await w.pass(); w.s.items = []; w.later(); await w.pass();
+  w.later(); await w.pass(); w.s.items = []; w.s.rows[A].state = "done"; w.later(); await w.pass();
   assert.equal(w.lines.filter((l) => /couldn't record that answer on it/.test(l)).length, 1, "said once");
   assert.deepEqual(w.s.elsewhere, [], "a copy Core already closed isn't closed again");
   // The pass's list read from before Core recorded the answer: the card itself, read again, is closed: settled, not "couldn't".
@@ -825,9 +826,40 @@ test("askPerson: a network answer Core couldn't record on the card leaves it ope
   assert.deepEqual([rec(x, A).done.closed, rec(x, A).done.unplaced], ["canceled", undefined]); assert.equal(x.lines.some((l) => /couldn't record/.test(l)), false);
 });
 
+test("a copy is closed through the binding that filed it, though the preferred binding changed since", async (t) => {
+  const w = askCore(t); await w.settle();
+  assert.equal(rec(w, A).sent.binding, "netb-0000example0000000c", "the filing binding is recorded");
+  w.s.listed = "netb-0000example0000000d";   // another binding is preferred now
+  w.s.items = []; w.s.rows[A].state = "done"; w.later(); await w.pass();
+  assert.equal(w.s.writes.at(-1).p, `/api/network/bindings/netb-0000example0000000c/requests/${mirrorIdOf(A, 1)}/answered-elsewhere`);
+  assert.equal(rec(w, A).done?.closed, "answered-here");
+});
+
+test("a card gone from Needs you's list but still open in Core isn't closed on the network: Core says it's still open, and it's asked again", async (t) => {
+  const w = askCore(t); await w.settle();
+  w.s.items = []; w.later(); await w.pass();   // off the list, its row still pending
+  assert.equal(rec(w, A).done, undefined, "not done: the card is still open");
+  assert.equal(rec(w, A).stillOpen, 1);
+  w.s.rows[A].state = "done"; w.later(); await w.pass();
+  assert.equal(rec(w, A).done?.closed, "answered-here", "closed once the card is");
+});
+
+test("the network copy still open there, or its close unconfirmed: nothing is marked done, and it's asked again", async (t) => {
+  const w = askCore(t); await w.settle(); w.s.items = []; w.s.rows[A].state = "done";
+  w.s.elsewhereStatus = [{ status: 200, body: { outcome: "network-open" } }, { status: 200, body: { outcome: "network-unconfirmed" } }];
+  w.later(); await w.pass();
+  assert.equal(rec(w, A).done, undefined, "network-open isn't closed");
+  assert.equal(rec(w, A).closeTries, undefined, "and it's no close failure: no give-up window");
+  w.later(); await w.pass();
+  assert.equal(rec(w, A).done, undefined, "unconfirmed isn't closed either");
+  assert.equal(rec(w, A).closeTries, 1, "it counts as a try the hub didn't answer");
+  w.later(); await w.pass();
+  assert.equal(rec(w, A).done?.closed, "answered-here");
+});
+
 test("answered here: the network copy is closed once, from Core's record, with an empty body; the hub out of reach is tried a few times", async (t) => {
   const w = askCore(t); await w.settle();
-  w.s.items = []; w.later();
+  w.s.items = []; w.s.rows[A].state = "done"; w.later();
   assert.deepEqual((await w.pass()).closed, [A]);
   assert.deepEqual(w.s.elsewhere, [mirrorIdOf(A, 1)]);
   assert.deepEqual(w.s.writes.at(-1), { p: `/api/network/bindings/netb-0000example0000000c/requests/${mirrorIdOf(A, 1)}/answered-elsewhere`, b: {} }, "an empty body");
@@ -836,7 +868,7 @@ test("answered here: the network copy is closed once, from Core's record, with a
   assert.equal(w.s.elsewhere.length, 1, "never again");
   // The hub out of reach: RELAY_MAX_TRIES passes in a row, then every MIRROR_RETRY_MS (not given up after a few minutes, or a copy
   // stays open on the network for good); when the hub answers again, the copy closes.
-  const u = askCore(t); await u.settle(); u.s.items = [];
+  const u = askCore(t); await u.settle(); u.s.items = []; u.s.rows[A].state = "done";
   u.s.elsewhereStatus = Array.from({ length: RELAY_MAX_TRIES + 1 }, () => ({ status: 503, body: { error: "hub_unavailable" } }));
   for (let i = 0; i < 6; i++) { u.later(); await u.pass(); }
   assert.equal(u.s.elsewhere.length, RELAY_MAX_TRIES, "three quick tries, then it waits");
@@ -846,20 +878,20 @@ test("answered here: the network copy is closed once, from Core's record, with a
   u.at(Date.parse(rec(u, A).closeAfter) + 1); await u.pass();
   assert.deepEqual([u.s.elsewhere.length, rec(u, A).done?.closed], [RELAY_MAX_TRIES + 2, "answered-here"], "the hub back: closed");
   // Out of reach for a whole CLOSE_GIVE_UP_MS: then given up, and said.
-  const g = askCore(t); await g.settle(); g.s.items = [];
+  const g = askCore(t); await g.settle(); g.s.items = []; g.s.rows[A].state = "done";
   g.s.elsewhereStatus = Array.from({ length: 200 }, () => ({ status: 503, body: { error: "hub_unavailable" } }));
   const start = g.now(); g.later(); await g.pass();
   while (!rec(g, A).done && g.now() - start < CLOSE_GIVE_UP_MS + 2 * MIRROR_RETRY_MS) { g.at(Math.max(g.now() + 120_000, Date.parse(rec(g, A).closeAfter ?? 0) + 1)); await g.pass(); }
   assert.equal(rec(g, A).done?.closed, "gave up"); assert.ok(g.now() - start >= CLOSE_GIVE_UP_MS, "only after a day");
   assert.ok(g.lines.some((l) => /couldn't be closed in the network's Needs you .*given up/.test(l)));
   // Any other refusal: recorded, never asked again.
-  const x = askCore(t); await x.settle(); x.s.items = []; x.s.elsewhereStatus = [{ status: 409, body: { error: "not_a_mirrored_ask" } }];
+  const x = askCore(t); await x.settle(); x.s.items = []; x.s.rows[A].state = "done"; x.s.elsewhereStatus = [{ status: 409, body: { error: "not_a_mirrored_ask" } }];
   x.later(); await x.pass(); x.later(); await x.pass();
   assert.equal(x.s.elsewhere.length, 1); assert.deepEqual([rec(x, A).done.closed, rec(x, A).done.code], ["refused", "not_a_mirrored_ask"]);
 });
 
 test("still open in Core (mirror_still_open) isn't a failure: never given up, asked every pass a few times, then every MIRROR_RETRY_MS", async (t) => {
-  const w = askCore(t); await w.settle(); w.s.items = [];
+  const w = askCore(t); await w.settle(); w.s.items = []; w.s.rows[A].state = "done";
   w.s.elsewhereStatus = Array.from({ length: 20 }, () => ({ status: 409, body: { error: "mirror_still_open" } }));
   for (let i = 0; i < 8; i++) { w.later(); await w.pass(); }
   assert.equal(w.s.elsewhere.length, RELAY_MAX_TRIES, "a few passes in a row, then it waits");
@@ -879,7 +911,7 @@ test("mirror_taken: the card follows the live copy Core names, and closing the c
   assert.deepEqual([rec(w, A).sent.req, rec(w, A).sent.adopted], [EARLIER, true]);
   assert.ok(rec(w, A).reqs.includes(EARLIER));
   assert.equal(workBookkeeping({ qitemId: EARLIER, sourceSession: BOUND, destinationSession: BOUND, tags: ["network-direction:outbound", "network-peer:your person"] }), "relay", "on Work it's the mirror's");
-  w.s.items = []; w.later(); assert.deepEqual((await w.pass()).closed, [A]);
+  w.s.items = []; w.s.rows[A].state = "done"; w.later(); assert.deepEqual((await w.pass()).closed, [A]);
   assert.deepEqual(w.s.elsewhere, [EARLIER], "the copy on the network is the one closed");
   // An earlier copy that failed doesn't block (Core): the new one goes under its own id.
   const v = askCore(t); v.s.mirrorOf[EARLIER] = A; v.s.rows[EARLIER] = { qitemId: EARLIER, state: "failed" }; await v.settle();
@@ -957,7 +989,7 @@ test("the network module: askOwnPerson and answeredElsewhere through Core's bind
     post: async (p, b) => { posts.push({ p, b }); return replies.shift(); }, lead: BOUND, ownSeats: () => [], secret: Buffer.alloc(32, 7), log: () => {} });
   const req = "qitem-20261223040400-0123456789abcdef", args = { requestId: req, mirrorOf: A };
   const taken = (message) => [{ status: 409, body: { error: "mirror_taken", message } }];
-  const cases = [[{ status: 201, body: { state: "sent" } }, { ok: true, id: req }],
+  const cases = [[{ status: 201, body: { state: "sent" } }, { ok: true, id: req, binding: "netb-1" }],
     [{ status: 409, body: { error: "ask_person_unsupported", message: "This network's hub doesn't take a question to your person" } }, "unsupported"],
     [{ status: 400, body: { error: "invalid_peer", message: "Name the peer as rig network peers lists it." } }, "unsupported"],
     [{ status: 400, body: { error: "unknown_field", message: "askPerson isn't a field this route takes" } }, "unsupported"],

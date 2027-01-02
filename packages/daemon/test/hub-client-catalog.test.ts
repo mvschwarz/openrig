@@ -113,3 +113,20 @@ it("a result's answer is its first text part: a part the hub adds after it (carr
   expect(parseHubToolResult({ content: [{ type: "text", text: "{\"ok\":" }, { type: "text", text: "true}" }] })).toEqual({ ok: true });
   expect(() => parseHubToolResult({ content: [{ type: "text", text: "not json" }, carried] })).toThrow(/isn't JSON/);
 });
+
+it("sends a question's options on a question to a requester as on one to the asker's person; tags go only with askPerson", async () => {
+  const created = { content: [{ type: "text", text: JSON.stringify({ qitemId: "hub-q", sourceSession: "lead@n-team", destinationSession: "asker@n-team", state: "pending" }) }] };
+  const callTool = vi.fn().mockResolvedValue(created);
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  (Client.prototype as unknown as { callTool: unknown }).callTool = callTool;
+  const hub = await connectMcpHub("https://hub.example/mcp", "fixture");
+  const humanQuestions = [{ id: "audience", question: "Which audience?", options: [{ id: "team", label: "The team" }, { id: "all", label: "Everyone" }] }];
+  try {
+    await hub.create({ qitemId: "q-req", requesterOf: "hub-work", body: "Which audience?", humanQuestions, tags: ["kept-out"] } as never);
+    const sent = (callTool.mock.calls.at(-1)![0] as { arguments: Record<string, unknown> }).arguments;
+    expect(sent).toMatchObject({ qitemId: "q-req", requesterOf: "hub-work", humanQuestions });
+    expect(sent).not.toHaveProperty("tags");
+    await hub.create({ qitemId: "q-me", askPerson: true, body: "Which audience?", humanQuestions, tags: ["kept"] } as never);
+    expect((callTool.mock.calls.at(-1)![0] as { arguments: Record<string, unknown> }).arguments).toMatchObject({ humanQuestions, tags: ["kept"] });
+  } finally { await hub.end(); }
+});

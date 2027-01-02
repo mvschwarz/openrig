@@ -17,7 +17,7 @@ import { wipBand, installWip } from "./wip.mjs";   // the work-in-progress line 
 import "../kit/drawer.mjs";     // <or-drawer>: the one drawer (beside for reading)
 import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
-import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, workspaceKeyOf, productLabel } from "./frame.mjs";
 import { titleSync } from "./title.mjs";   // the Needs-you count in the tab title and the opt-in app-icon badge
 import { needsWatch } from "./needs-watch.mjs";
 import { needsAlerts } from "./needs-alerts.mjs";
@@ -25,7 +25,7 @@ import { needsPollMs } from "../places/needs/index.mjs";
 
 const app = document.getElementById("studio");
 // info comes from the host (server-side identity); me is null until and unless the host says who is signed in.
-const S = { col: false, sideless: false, held: null, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity, iconBadgeWhy: "", needsAlertsWhy: "" };
+const S = { col: false, sideless: false, held: null, routeKey: "", info: { workspace: "", lead: null, me: null }, keptWorkspace: /** @type {{ key?: string }} */ ({}), badges: {}, ctrl: null, read: null, badgesAt: -Infinity, iconBadgeWhy: "", needsAlertsWhy: "" };
 // Taps feel instant: every place reads through one shared stale-while-revalidate cache (./cache.mjs), so a
 // place it has seen draws at once from its last good answer, and a changed answer redraws the view, unless the person is typing there.
 let redrawSoon = null;
@@ -121,7 +121,7 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     get workspace() { return workspaceName(); },
     // The workspace as configured (a name or a folder path): the stable key for what this browser keeps per workspace (pins, drafts, open
     // rows). Never shown; the shown name above can change its wording without moving what's kept.
-    get workspaceKey() { return String(S.info.workspace || ""); },
+    get workspaceKey() { return workspaceKeyOf(S.keptWorkspace, S.info); },
     // What this Studio has set up, from the host's info (network): a place skips a read the Studio can't answer, so nothing 404s.
     has: (k) => S.info?.[k] === true,
     store: placeStore(place.id),
