@@ -31,10 +31,13 @@ it("keeps a visibly running Codex turn working when the window timestamp is quie
   app.use("*", async (c, next) => {
     c.set("seatActivityService" as never, oracle as never);
     c.set("queueRepo" as never, { listOpenObligations: () => [{ qitemId: "work", state: "in-progress", summary: "Work" }] } as never);
-    c.set("rigRepo" as never, { db: { prepare: (sql: string) => ({
-      get: () => ({ id: "rig-1", name: "fixture" }),
-      all: () => sql.includes("SELECT name FROM rigs") ? [] : [{ node_id: node, session_name: session }],
-    }) } } as never);
+    c.set("rigRepo" as never, {
+      findUnarchivedRigsByName: () => [{ id: "rig-1", name: "fixture", createdAt: "", updatedAt: "" }],
+      db: { prepare: (sql: string) => ({
+        get: () => (sql.includes("FROM rigs WHERE name") ? { id: "rig-1", name: "fixture" } : undefined),
+        all: () => sql.includes("SELECT DISTINCT name FROM rigs") ? [] : [{ node_id: node, session_name: session }],
+      }) },
+    } as never);
     await next();
   });
   app.route("/api/activity", activityRoutes);
