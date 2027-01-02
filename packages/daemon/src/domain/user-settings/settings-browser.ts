@@ -102,10 +102,12 @@ function sourceFile(file: string): { state: State; bytes: string | null } {
 const DAEMON_RESTART_KEYS = new Set([
   "terminal.tmux_server", "retention.enabled",
   "daemon.allowed_hosts", "daemon.allowed_origins", "files.studio_socket", "press.enabled",
+  "daemon.slow_operations_max_bytes", "daemon.slow_operations_backups",
 ]);
 function application(key: string): string {
   if (key === "daemon.seat_poll_interval_ms" || key === "daemon.identity_poll_interval_ms") return "Applied by the running daemon within about a second of a saved change, unless the daemon's environment sets it; rig ps --resources shows the cadence in use.";
   if (key === "daemon.allowed_hosts" || key === "daemon.allowed_origins") return "Read once at daemon startup; restart the daemon to apply. OPENRIG_ALLOWED_HOSTS / OPENRIG_ALLOWED_ORIGINS win whenever set, even empty.";
+  if (key === "daemon.slow_operations_max_bytes" || key === "daemon.slow_operations_backups") return "Read once at daemon startup; restart the daemon to apply. /healthz slowOperations shows the size and backups the running recorder uses.";
   if (key === "press.enabled") return "Read at every Studio start; a daemon restart applies a saved change.";
   if (key === "files.studio_socket") return "Read once at daemon startup; restart the daemon to apply. Empty: no Studio Files service, so every root is saved by Core.";
   if (key === "daemon.start_readiness_wait_seconds") return "Read by each later daemon start (rig daemon start, rig start, rig up, the TUI); the running daemon doesn't use it.";

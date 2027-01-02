@@ -174,6 +174,7 @@ import { ChatRepository } from "./domain/chat-repository.js";
 import { StreamStore } from "./domain/stream-store.js";
 import { StreamIntakeCoordinator } from "./domain/stream-intake.js";
 import { SlowOpRecorder, type SlowOperationInstrumentation } from "./domain/slow-op-recorder.js";
+import { readSlowOpRetention } from "./domain/slow-op-retention-settings.js";
 import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
 import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory, type QueueDestinationAdvisoryContext } from "./domain/queue-repository.js";
@@ -507,6 +508,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     ? undefined
     : new SlowOpRecorder({
         logPath: nodePath.join(OPENRIG_HOME, "logs", "slow-operations.jsonl"),
+        // daemon.slow_operations_max_bytes / _backups, read once here; a saved change applies at the next daemon start.
+        ...readSlowOpRetention(new ContextPackSettingsStore()),
       }));
   // The migration interval ends before recorder setup; submit it only once the
   // normal nonblocking sink exists. A failed pre-recorder boot has no record.

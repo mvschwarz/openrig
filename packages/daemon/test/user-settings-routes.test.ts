@@ -172,7 +172,10 @@ describe("config routes (User Settings v0)", () => {
     // + 1 runtime.codex.prereview_window_seconds (opt-in pre-review window for Codex PermissionRequest hooks; default 0, off).
     // + 1 policies.claude_compaction.post_restore_audit_mode (separate by default).
     // + 1 policies.seat_scale.on_demand_quiet_seconds and 1 launch.claude_sideload.
-    expect(Object.keys(body.settings).length).toBe(135);
+    // + 2 daemon.slow_operations_max_bytes / daemon.slow_operations_backups (the slow-operation log's size; 1048576 and 3).
+    expect(Object.keys(body.settings).length).toBe(137);
+    expect(body.settings["daemon.slow_operations_max_bytes"]).toMatchObject({ value: 1048576, source: "default", defaultValue: 1048576 });
+    expect(body.settings["daemon.slow_operations_backups"]).toMatchObject({ value: 3, source: "default", defaultValue: 3 });
     expect(body.settings["policies.claude_compaction.post_restore_audit_mode"]).toMatchObject({ value: "separate", source: "default", defaultValue: "separate" });
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });

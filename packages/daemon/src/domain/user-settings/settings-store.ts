@@ -82,6 +82,10 @@ export const SETTINGS_VALID_KEYS = [
   // to "" (server.ts). Twins of the CLI keys.
   "daemon.allowed_hosts",
   "daemon.allowed_origins",
+  // The slow-operation log's size before it rotates and how many rotated files it keeps (logs/slow-operations.jsonl, .1,
+  // .2, ...). Read once when the recorder starts at daemon start; defaults 1048576 bytes and 3 (at most 1000). Twins of the CLI keys.
+  "daemon.slow_operations_max_bytes",
+  "daemon.slow_operations_backups",
   // OPR.0.4.6.MH1 FR-1 — the persisted host-selection pointer, ONE
   // static key, lockstep with cli/src/config-store.ts VALID_KEYS (the
   // twins parity test pins both). Default "local" (unset ≡ local host).
@@ -339,6 +343,8 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   [QUEUE_WAIT_MAX_SECONDS_KEY]: { primary: "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS" },
   "daemon.allowed_hosts": { primary: "OPENRIG_ALLOWED_HOSTS" },
   "daemon.allowed_origins": { primary: "OPENRIG_ALLOWED_ORIGINS" },
+  "daemon.slow_operations_max_bytes": { primary: "OPENRIG_SLOW_OPERATIONS_MAX_BYTES" },
+  "daemon.slow_operations_backups": { primary: "OPENRIG_SLOW_OPERATIONS_BACKUPS" },
   "db.path": { primary: "OPENRIG_DB", legacy: "RIGGED_DB" },
   "transcripts.enabled": { primary: "OPENRIG_TRANSCRIPTS_ENABLED", legacy: "RIGGED_TRANSCRIPTS_ENABLED" },
   "transcripts.path": { primary: "OPENRIG_TRANSCRIPTS_PATH", legacy: "RIGGED_TRANSCRIPTS_PATH" },
@@ -486,6 +492,8 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   [QUEUE_WAIT_MAX_SECONDS_KEY]: ["daemon", "queueWaitMaxSeconds"],
   "daemon.allowed_hosts": ["daemon", "allowedHosts"],
   "daemon.allowed_origins": ["daemon", "allowedOrigins"],
+  "daemon.slow_operations_max_bytes": ["daemon", "slowOperationsMaxBytes"],
+  "daemon.slow_operations_backups": ["daemon", "slowOperationsBackups"],
   "db.path": ["db", "path"],
   "transcripts.enabled": ["transcripts", "enabled"],
   "transcripts.path": ["transcripts", "path"],
@@ -888,6 +896,9 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case QUEUE_WAIT_MAX_SECONDS_KEY: return DEFAULT_QUEUE_WAIT_MAX_SECONDS;
     case "daemon.allowed_hosts": return "";
     case "daemon.allowed_origins": return "";
+    // The recorder's own defaults (SLOW_OPERATION_ROTATION_BYTES / _COUNT); slow-op-retention-settings.test.ts pins them equal.
+    case "daemon.slow_operations_max_bytes": return 1048576;
+    case "daemon.slow_operations_backups": return 3;
     case "db.path": return path.join(path.dirname(DEFAULT_CONFIG_PATH), "openrig.sqlite");
     case "transcripts.enabled": return true;
     case "transcripts.path": return path.join(path.dirname(DEFAULT_CONFIG_PATH), "transcripts");
@@ -1092,6 +1103,15 @@ function positiveIntegerConstraint(key: string) {
   };
 }
 
+/** A whole number from 1 to max (Number.MAX_SAFE_INTEGER unless given); the message names the unit, range and default, so a refused set says what to write. */
+function positiveSafeIntegerConstraint(key: string, unit: string, defaultValue: number, max = Number.MAX_SAFE_INTEGER) {
+  return (raw: string, coerced: string | number | boolean): void => {
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isSafeInteger(coerced) || coerced < 1 || coerced > max) {
+      throw new Error(`Invalid value for ${key}: must be a whole number of ${unit} from 1 to ${max} (default ${defaultValue}), got "${raw}"`);
+    }
+  };
+}
+
 function nonNegativeIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
     if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
@@ -1214,6 +1234,9 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   [QUEUE_WAIT_MAX_SECONDS_KEY]: validateQueueWaitCeiling,
   "daemon.allowed_hosts": (raw) => { const p = allowedListProblem("daemon.allowed_hosts", raw); if (p) throw new Error(p); },
   "daemon.allowed_origins": (raw) => { const p = allowedListProblem("daemon.allowed_origins", raw); if (p) throw new Error(p); },
+  "daemon.slow_operations_max_bytes": positiveSafeIntegerConstraint("daemon.slow_operations_max_bytes", "bytes", 1048576),
+  // At most 1000: each rotation walks every kept file's number, so the count bounds that work (the recorder's own cap too).
+  "daemon.slow_operations_backups": positiveSafeIntegerConstraint("daemon.slow_operations_backups", "rotated files", 3, 1000),
   "transport.draft_delivery": choiceConstraint(["refuse", "deliver"],
     (raw) => `Invalid value for transport.draft_delivery: must be "refuse" or "deliver", got "${raw}"`),
   "transcripts.lines": (raw, value) => {
@@ -1678,6 +1701,12 @@ export class SettingsStore {
         return { value: coerceAndValidate(key, envVal, wr), source: "env", defaultValue };
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
+        // The slow-operation log's two settings: a value that isn't valid at start takes that value's default, not the
+        // saved one (the recorder's contract: a bad value falls back to its default with a notice, never clamped).
+        if (key === "daemon.slow_operations_max_bytes" || key === "daemon.slow_operations_backups") {
+          process.stderr.write(`[openrig-settings] env override for ${key} rejected: ${reason}; using the default ${defaultValue}\n`);
+          return { value: defaultValue, source: "default", defaultValue };
+        }
         process.stderr.write(
           `[openrig-settings] env override for ${key} rejected: ${reason}; falling back to file/default\n`,
         );
