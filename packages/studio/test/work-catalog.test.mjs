@@ -222,6 +222,26 @@ test("after a failed refresh, a project the last good list doesn't place (not li
   }
 });
 
+// After a failed read the last good list may be out of date: a project it places inside a Files root, where no folder of it is found,
+// may have moved out since. That isn't known either, with the root given as it is or through a link (Core names the real path).
+test("after a failed refresh, a project the last good list places inside a Files root, where it isn't found, isn't known: never 'no project folder'", async () => {
+  const real = tmp(), linked = path.join(tmp(), "work-link"), inside = path.join(real, "deep", "er", "acme");
+  fs.mkdirSync(inside, { recursive: true });   // registered inside the root, with no project.yaml there
+  fs.symlinkSync(real, linked);
+  let up = true;
+  const { daemon } = core(() => (up ? { status: 200, body: { projects: [{ id: "acme", root: inside }] } } : { status: 503, body: { error: "down" } }));
+  for (const [label, work] of [["the root as given", real], ["the root through a link", linked]]) {
+    forgetCatalog(); up = true;
+    const cfg = { ...cfgOf(work), daemonId: `catalog-inside-${path.basename(work)}` };
+    assert.equal((await missions(cfg, daemon, "acme")).notFound, true, `${label}: read well, inside and not there: today's answer`);
+    up = false;
+    await readCatalog(daemon, Date.now() + CATALOG_MS + 1);
+    const plan = await missions({ ...cfg, daemonId: `catalog-inside-stale-${path.basename(work)}` }, daemon, "acme");
+    assert.equal(plan.catalogUnread, true, `${label}: a stale list isn't proof`); assert.equal(plan.notFound, undefined, label); assert.equal(plan.outside, undefined, label);
+    assert.match(plan.why, /couldn't read OpenRig's list of projects/, label);
+  }
+});
+
 test("names that more than one entry claims stay apart: an id beats another project's alias; two aliases alike decide nothing", async () => {
   const work = tmp(), one = path.join(tmp(), "one-folder"), two = path.join(tmp(), "two-folder");
   const { daemon } = core([{ id: "dup", root: one }, { id: "other", aliases: ["dup", "shared"], root: two }, { id: "third", aliases: ["shared"], root: two }]);
