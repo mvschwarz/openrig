@@ -2053,13 +2053,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const keepHere = (/** @type {any} */ button) => { if (signal.aborted) return;
       const doc = globalThis.document, now = /** @type {any} */ (doc?.activeElement), at = now && now !== doc.body ? (el.contains(now) ? now : null) : button;
       const keyed = (/** @type {any} */ x) => JSON.stringify({ ...x?.dataset, ...(x?.type === "radio" ? { value: x.value } : {}) });   // a group's radios share their data
-      const key = keyed(at);
       const was = placeOf(); if (was) stillAt = { was, at: Date.now() };
       root = mount(el); draw();
-      if (key === "{}" || doc?.activeElement !== doc?.body) return;
-      const same = /** @type {any} */ ([...(el.querySelectorAll?.(at.localName) ?? [])].find((x) => keyed(x) === key));
-      same?.focus({ preventScroll: true });
-      if (typeof at.selectionStart === "number") same?.setSelectionRange(at.selectionStart, at.selectionEnd);
+      if (doc?.activeElement !== doc?.body) return;
+      const again = (/** @type {any} */ x) => { const key = keyed(x); return key === "{}" ? null : /** @type {any} */ ([...(el.querySelectorAll?.(x.localName) ?? [])].find((y) => keyed(y) === key)); };
+      const same = again(at);
+      (same ?? again(button))?.focus({ preventScroll: true });   // a held answer's Undo is gone once it's sent: back to what was pressed
+      if (same && typeof at.selectionStart === "number") same.setSelectionRange(at.selectionStart, at.selectionEnd);
     };
     // After an answer, the card changes in place (no blank list and no wait on a fresh read from Core before it shows): a fresh
     // root, so the pressed button comes back as drawn, the card drawn from what the answer recorded, then a quiet re-read behind it (reread

@@ -126,6 +126,13 @@ window.harness.run = async () => {
   const pick = () => host().querySelector(`[data-pick="${ID5}"][data-o="b"]`);
   pick().focus(); pick().click(); await wait(200);
   check("a refused answer says why, and focus is on the same choice", /Not yours to answer\./.test(host().textContent) && !!pick() && on() === pick(), where());
+  // Already done is held first, with focus on its Undo, which is gone once it sends.
+  const hold = answerTiming.undoMs, sent0 = answers; answerTiming.undoMs = 100;
+  leave(); CTX = { ...ctx }; await go(ID5);
+  const already = () => host().querySelector(`[data-already="${ID5}"]`);
+  already().focus(); already().click(); await wait(20);
+  const held = on()?.matches(`[data-undo="${ID5}"]`); await wait(400); answerTiming.undoMs = hold;
+  check("Already done, refused after its hold: focus goes from its Undo back to it", held && answers === sent0 + 1 && !!already() && on() === already(), `${held} ${answers - sent0} sent, ${where()}`);
   // The open card's choices and Decide below: a one-question card answers in one press, so both cards get a second question.
   for (const id of ["qitem-harness-other", ID5]) byId(id).ask.questions.push({ id: "q2", question: "Which size?", options: [{ id: "s", label: "Small" }, { id: "l", label: "Large" }] });
   leave(); CTX = { ...ctx };
