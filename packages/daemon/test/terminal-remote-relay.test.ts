@@ -86,8 +86,10 @@ beforeAll(async () => {
   spacedTarget = await targetMachine(SPACED_TOKEN);
   basePathTarget = await targetMachine(null, "/rig-a");
   openTarget = await targetMachine(null);
-  closedPort = await new Promise<number>((resolve) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as net.AddressInfo).port; s.close(() => resolve(p)); }); });
   primaryPort = await primaryDaemon();
+  // A port nothing listens on, taken last: released before the daemon above took its own, it could be handed to that daemon
+  // (the kernel reuses a freed port), and "a machine that doesn't answer" would then reach the daemon itself.
+  closedPort = await new Promise<number>((resolve) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as net.AddressInfo).port; s.close(() => resolve(p)); }); });
 });
 afterAll(() => { for (const s of servers) s.close(); });
 afterEach(() => { vi.unstubAllEnvs(); seen.length = 0; registryFile = null; });
