@@ -72,6 +72,7 @@ import { TmuxAdapter } from "./adapters/tmux.js";
 import { PsmuxAdapter } from "./adapters/psmux.js";
 import { setDaemonTmuxAttachCommand, setDaemonTmuxControl, setDaemonTmuxServer, tmuxServerArgs } from "./adapters/tmux-server.js";
 import { wireTerminalReachability } from "./domain/terminal-server-seats.js";
+import { hostHoldFromEnv } from "./domain/host-hold.js";
 import { selectTmuxServer, type TmuxServerMode } from "./domain/tmux-server-selection.js";
 import { CmuxAdapter } from "./adapters/cmux.js";
 import { execArgvCommand, execCommand, execShellCommand, execTmuxCommand } from "./adapters/tmux-exec.js";
@@ -689,6 +690,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       return decider?.session ? { session: decider.session, describe: describeDefaultReceiver(decider) } : null;
     },
   });
+  // A machine out of room holds new automatic delivery to its agents outside the kernel (host-hold.ts).
+  const hostHold = hostHoldFromEnv();
+  // Read once before anything launches or delivers, so a machine that starts held is held from its first launch.
+  if (hostHold.path) { await hostHold.refresh(); hostHold.start(); }
+  if (hostHold.path) {
+    const drains = queueRepoInstance.deliveryDrains;
+    drains.attachHostHold(session => hostHold.holdsSession(session, s => drains.rigNameForSession(s)), () => hostHold.current() !== null);
+    // Owed work is offered again once the hold lifts, as at a drain's END: the wake notices that waited go out now.
+    hostHold.onClear(() => {
+      void queueRepoInstance.offerPendingWakes(entry => entry.deliveryState === "pending")
+        .catch(error => console.warn(`Host hold lifted: wake pass failed: ${error instanceof Error ? error.name : typeof error}`));
+    });
+  }
   // W1 (transactional closure): ONE OutboxHandler shared between the deps slot
   // (sender-side audit surface) and the queue repo's durable wake-intent
   // staging. Same `db`, so a stageWakeIntent() call inside a terminal
@@ -1058,6 +1072,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     runtimeSessionEnv,
     tmuxOptionDefaults,
     createFolder: (dir: string) => { fs.mkdirSync(dir, { recursive: true }); },
+    hostHold: () => hostHold.current(),
   });
 
   rigRepo.recoverSeatRename = nodeId => nodeLauncher.finishPendingSeatRename(nodeId);
@@ -2230,6 +2245,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
 
   const deps: AppDeps = {
+    ...(hostHold.path ? { hostHoldState: () => (hostHold.current() ? "held" as const : "clear" as const) } : {}),
     environmentDriver,
     environmentArtifactRoot: nodePath.join(runtimeSettings.workspaceRoot, "artifacts", "environments"),
     environmentStateRoot: nodePath.join(OPENRIG_HOME, "state", "environment-checkpoints"),

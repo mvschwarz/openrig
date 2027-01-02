@@ -372,6 +372,140 @@ describe("StreamIntakeCoordinator", () => {
     }
   });
 
+  it("prefers active kernel rig session over an archived kernel rig with a higher session id", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+
+    db.prepare("INSERT INTO rigs (id, name, archived_at) VALUES ('rig-arch', 'kernel', '2026-01-01 00:00:00')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-arch', 'rig-arch', 'queue.worker')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name) VALUES ('ses-zzz-arch', 'node-arch', 'archived-worker@kernel')").run();
+
+    db.prepare("INSERT INTO rigs (id, name, archived_at) VALUES ('rig-live', 'kernel', NULL)").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-live', 'rig-live', 'queue.worker')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name) VALUES ('ses-aaa-live', 'node-live', 'live-worker@kernel')").run();
+
+    const coordinator = new StreamIntakeCoordinator({
+      db,
+      eventBus: bus,
+      streamStore,
+      queueRepo,
+      destination: "queue.worker",
+    });
+    coordinator.start();
+
+    try {
+      streamStore.emit({
+        sourceSession: "dev-build@starter",
+        body: "Active kernel rig should win over archived",
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(queueRepo.list({ destinationSession: "live-worker@kernel" })).toHaveLength(1);
+      expect(queueRepo.list({ destinationSession: "archived-worker@kernel" })).toHaveLength(0);
+    } finally {
+      coordinator.stop();
+    }
+  });
+
+  it("falls back to an archived kernel rig session when no active kernel rig has a queue.worker session", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+
+    db.prepare("INSERT INTO rigs (id, name, archived_at) VALUES ('rig-arch', 'kernel', '2026-01-01 00:00:00')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-arch', 'rig-arch', 'queue.worker')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name) VALUES ('ses-arch', 'node-arch', 'archived-worker@kernel')").run();
+
+    const coordinator = new StreamIntakeCoordinator({
+      db,
+      eventBus: bus,
+      streamStore,
+      queueRepo,
+      destination: "queue.worker",
+    });
+    coordinator.start();
+
+    try {
+      streamStore.emit({
+        sourceSession: "dev-build@starter",
+        body: "Archived-only fallback still routes",
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(queueRepo.list({ destinationSession: "archived-worker@kernel" })).toHaveLength(1);
+    } finally {
+      coordinator.stop();
+    }
+  });
+
+  it("skips an inadmissible active session and falls through to the next admissible candidate", async () => {
+    const { db, bus, streamStore } = setup();
+    const queueRepo = new QueueRepository(db, bus, {
+      validateRig: (sessionRef) => sessionRef.endsWith("@kernel"),
+    });
+
+    db.prepare("INSERT INTO rigs (id, name, archived_at) VALUES ('rig-arch', 'kernel', '2026-01-01 00:00:00')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-arch', 'rig-arch', 'queue.worker')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name) VALUES ('ses-zzz-arch', 'node-arch', 'queue-worker@kernel')").run();
+
+    db.prepare("INSERT INTO rigs (id, name, archived_at) VALUES ('rig-live', 'kernel', NULL)").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-live', 'rig-live', 'queue.worker')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name) VALUES ('ses-aaa-live', 'node-live', 'queue-worker@missing-rig')").run();
+
+    const coordinator = new StreamIntakeCoordinator({
+      db,
+      eventBus: bus,
+      streamStore,
+      queueRepo,
+      destination: "queue.worker",
+    });
+    coordinator.start();
+
+    try {
+      streamStore.emit({
+        sourceSession: "dev-build@starter",
+        body: "Inadmissible active session should not hide admissible fallback",
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(queueRepo.list({ destinationSession: "queue-worker@kernel" })).toHaveLength(1);
+      expect(queueRepo.list({ destinationSession: "queue-worker@missing-rig" })).toHaveLength(0);
+    } finally {
+      coordinator.stop();
+    }
+  });
+
+  it("preserves s.id DESC tie-breaking when two active kernel rigs share a name", async () => {
+    const { db, bus, streamStore, queueRepo } = setup();
+
+    db.prepare("INSERT INTO rigs (id, name, archived_at) VALUES ('rig-a', 'kernel', NULL)").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-a', 'rig-a', 'queue.worker')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, created_at) VALUES ('ses-001', 'node-a', 'worker-a@kernel', '2026-01-05 00:00:00')").run();
+
+    db.prepare("INSERT INTO rigs (id, name, archived_at) VALUES ('rig-b', 'kernel', NULL)").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-b', 'rig-b', 'queue.worker')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, created_at) VALUES ('ses-002', 'node-b', 'worker-b@kernel', '2026-01-01 00:00:00')").run();
+
+    const coordinator = new StreamIntakeCoordinator({
+      db,
+      eventBus: bus,
+      streamStore,
+      queueRepo,
+      destination: "queue.worker",
+    });
+    coordinator.start();
+
+    try {
+      streamStore.emit({
+        sourceSession: "dev-build@starter",
+        body: "Two active rigs preserve s.id DESC",
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(queueRepo.list({ destinationSession: "worker-b@kernel" })).toHaveLength(1);
+      expect(queueRepo.list({ destinationSession: "worker-a@kernel" })).toHaveLength(0);
+    } finally {
+      coordinator.stop();
+    }
+  });
+
   it("does not crash or unhandled reject when destination callback throws", async () => {
     const { db, bus, streamStore, queueRepo } = setup();
     const coordinator = new StreamIntakeCoordinator({

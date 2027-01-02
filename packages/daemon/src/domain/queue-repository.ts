@@ -2802,6 +2802,18 @@ export class QueueRepository {
     this.wakeWindowsStopping = true;
   }
 
+  /** Offers the pending wakes `eligible` picks (after a hold lifts, say) in a pass the daemon's stop ends: none starts once
+   *  stopping began, none is sent after it begins, and the stop waits for a send already under way, as it does a window's.
+   *  What's left stays `pending` for the next start's recovery. */
+  offerPendingWakes(eligible: (entry: OutboxEntry) => boolean): Promise<void> {
+    if (this.wakeWindowsStopping) return Promise.resolve();
+    const pass: Promise<void> = this.drainPendingWakeIntents({ eligible, stopRequested: () => this.wakeWindowsStopping })
+      .then(() => undefined)
+      .finally(() => this.activeWakeWindowSends.delete(pass));
+    this.activeWakeWindowSends.add(pass);
+    return pass;
+  }
+
   /** The daemon is stopping: the open windows' timers are cancelled before the transport goes, so no window sends into a
    *  closing daemon, and no new window opens. Their members, and the wakes that would have opened one, stay `pending`,
    *  a recovery pass during the stop leaves them, and the next start's recovery wakes them like any pending wake. A

@@ -357,7 +357,9 @@ seatRoutes.get("/status/node/:nodeId", (c) => {
 /** The handover's dependencies, which a runtime switch's successor launch shares. */
 function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverService>[0] {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
+  const launcher = c.get("nodeLauncher" as never) as import("../domain/node-launcher.js").NodeLauncher | undefined;
   return {
+    hostHoldRefusal: rigName => launcher?.hostHoldRefusal(rigName) ?? null,
     codexPermissions: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     db: rigRepo.db,
     rigRepo,
@@ -589,7 +591,7 @@ const handoverHandler = (checked: boolean) => async (c: Context) => {
   if (result.code === "tmux_probe_failed") {
     return c.json(result, 502);
   }
-  if (result.code === "rename_committed_moves_pending" || result.code === "address_conflict" || result.code === "current_occupant_required" ||
+  if (result.code === "host_hold" || result.code === "rename_committed_moves_pending" || result.code === "address_conflict" || result.code === "current_occupant_required" ||
     result.code === "discovered_not_active" ||
     result.code === "successor_tmux_absent" ||
     result.code === "successor_already_managed" ||

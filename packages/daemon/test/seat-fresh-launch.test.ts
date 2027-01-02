@@ -225,6 +225,17 @@ describe("SeatLifecycleService.launchFresh", () => {
     return { ownerRoot, absolutePath };
   }
 
+  it("a machine hold that turns on after the first ask doesn't stop the replacement of a stopped seat: it fails open", async () => {
+    const seat = seedSeat();
+    let asked = 0;
+    const hold = vi.spyOn(NodeLauncher.prototype, "hostHoldRefusal").mockImplementation(() =>
+      (++asked === 1 ? null : { ok: false, code: "host_hold", message: "Full.", retryable: true }));
+    try {
+      const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace occupant" });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+    } finally { hold.mockRestore(); }
+  });
+
   it("reports saved startup text when an override overlaps saved fresh-launch actions", async () => {
     const seat = seedSeat();
     const before = { type: "send_text", value: "A", phase: "after_ready", appliesOn: ["fresh_start"], idempotent: true };

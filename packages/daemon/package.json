@@ -5,6 +5,7 @@
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
+    "./markdown-address": { "types": "./dist/markdown-address-surface.d.ts", "import": "./dist/markdown-address-surface.js" },
     "./mcp-grants": { "types": "./dist/mcp-grants-surface.d.ts", "import": "./dist/mcp-grants-surface.js" },
     "./seat-scope-stop": { "types": "./dist/seat-scope-stop.d.ts", "import": "./dist/seat-scope-stop.js" },
     "./topology-trace": { "types": "./dist/topology-trace-surface.d.ts", "import": "./dist/topology-trace-surface.js" },
