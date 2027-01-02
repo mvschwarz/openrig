@@ -1822,13 +1822,13 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     return typeof name === "string" ? null : name;
   };
 
-  // 1. rig_up — launch from a spec, bundle or topology, or restore an existing rig by name
+  // 1. rig_up — launch from a spec, bundle or topology, launch a library spec by name, or restore an existing rig by name
   if (offered("rig_up")) server.registerTool(
     "rig_up",
     {
-      description: "Launch a rig from a rig spec (.yaml), a .rigbundle or a .rigtopology, or restore an existing rig by its name from its latest snapshot",
+      description: "Launch a rig from a rig spec (.yaml), a .rigbundle or a .rigtopology; launch a spec from the spec library by its name, as rig up <name> does; or restore an existing rig by its name from its latest snapshot",
       inputSchema: z.object({
-        sourceRef: z.string().describe("An absolute path to a rig spec (.yaml), .rigbundle or .rigtopology, or the name of an existing rig to restore. The daemon reads the path, so a relative one resolves against the daemon's directory."),
+        sourceRef: z.string().describe("An absolute path to a rig spec (.yaml), .rigbundle or .rigtopology, or a name. The daemon reads the path, so a relative one resolves against the daemon's directory. A name that names a spec in the library launches that spec fresh when no active rig has that name or the spec's own name (a built-in spec also needs cwd: without it the answer is library_cwd_required). Any other name restores the existing rig of that name: for a library alias such as first-project with an active starter, that is rig_not_found when no rig is named first-project."),
         plan: z.boolean().optional().describe("Plan mode — preview without executing"),
         autoApprove: z.boolean().optional().describe("Auto-approve trusted actions"),
         targetRoot: z.string().optional().describe("Target root directory for package installation"),

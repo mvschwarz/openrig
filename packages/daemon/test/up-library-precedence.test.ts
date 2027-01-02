@@ -44,7 +44,7 @@ describe("/api/up: a library name launches the library, and names an archived na
     expect(res.body.unarchived).toBeUndefined();
     expect(res.body.rigId).not.toBe(archived.id);
     expect(isArchived(archived.id)).toBe(true);
-    expect(JSON.stringify(res.body.warnings)).toContain(`an archived rig named \\"starter\\" exists (${archived.id}); this launches the library's starter fresh. To bring the archived one back instead: rig unarchive ${archived.id}, then rig up starter.`);
+    expect(JSON.stringify(res.body.warnings)).toContain(`an archived rig named \\"starter\\" exists (${archived.id}); this launches the library's starter fresh. To bring the archived one back too: rig unarchive ${archived.id}, then restore it by its id (rig snapshot list ${archived.id}, then rig restore <snapshotId> --rig ${archived.id}); rig up starter --existing would now find two.`);
   });
 
   it("first-project, the starter's alias, takes the same answer and names the archived starter", async () => {

@@ -1046,7 +1046,10 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
   // snapshot it would use, and --snapshot-id brings it back on its conversation.
   it("names the stop, the launch plan and the snapshot launch for a seat whose agent exited to its shell", async () => {
     const at = "2026-11-27T12:15:30.000Z";
-    const codex = { ...makeFatNode("rig-a", "openrig-build", "ops.codex"), runtime: "codex", storedSessionStatus: "running",
+    // As the daemon serves it: the identity mismatch ranks it attention_required and sets its attention flag (node-inventory).
+    const codex = { ...makeFatNode("rig-a", "openrig-build", "ops.codex", { needsAttention: true, lifecycleState: "attention_required" }),
+      runtime: "codex", storedSessionStatus: "running",
+      identityVerdict: { verdict: "mismatch", reason: "agent_exited_to_shell", observedAt: at, evidence: { observedCommand: "zsh" } },
       agentLiveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: at } };
     RIG_A_NODES.push(codex as unknown as (typeof RIG_A_NODES)[number]);
     try {
@@ -1059,7 +1062,30 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
           + "To bring it back on its conversation: run rig snapshot openrig-build now, while this seat is still recorded running, and use the id it prints: that snapshot records the seat's current conversation (one taken after the stop records the seat absent, and an earlier one can hold an older conversation). Just before the stop, check that rig seat status ops-codex@openrig-build still says its agent exited; if an agent is running there again, don't stop it. Then rig seat stop ops-codex@openrig-build --reason \"<why>\", and rig launch openrig-build ops.codex --snapshot-id <that id> resumes the conversation it records where the seat's restore policy allows, or says what it would do instead (a seat set to relaunch_fresh starts a new one).");
         expect(out).not.toContain("rig seat restart");
         expect(out).not.toContain("An adopted seat");
+        // Its REASON names the proven state, as its Liveness line does: "agent exited", not "agent not verified".
+        const row = out.split("\n").find((line) => line.includes("ops-codex@openrig-build") && !line.startsWith("Liveness"));
+        expect(row, out).toContain("agent exited");
+        expect(out).not.toContain("agent not verified");
       }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 1);
+    }
+  });
+
+  // A launch that failed into its shell reads as exited too, but its REASON keeps the launch's own error: the agent never ran.
+  it("a launch that failed into its shell keeps its error as the REASON, not 'agent exited'", async () => {
+    const at = "2026-11-27T12:15:30.000Z";
+    const node = { ...makeFatNode("rig-a", "openrig-build", "ops.fail", { needsAttention: true, lifecycleState: "attention_required",
+      startupStatus: "failed", latestError: "Harness launch failed: ENOENT" }), storedSessionStatus: "running",
+      identityVerdict: { verdict: "mismatch", reason: "agent_exited_to_shell", observedAt: at, evidence: { observedCommand: "zsh" } },
+      agentLiveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: at } };
+    RIG_A_NODES.push(node as unknown as (typeof RIG_A_NODES)[number]);
+    try {
+      const out = (await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build"]);
+      })).logs.join("\n");
+      const row = out.split("\n").find((line) => line.includes("ops-fail@openrig-build") && !line.startsWith("Liveness"));
+      expect(row, out).toContain("Harness launch failed");
     } finally {
       RIG_A_NODES.splice(RIG_A_NODES.length - 1);
     }

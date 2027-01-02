@@ -22,7 +22,10 @@ truth is `packages/daemon/src/domain/activity-taxonomy.ts`.
 Only the activity axis is served today. The session and resumability values are declared in
 `activity-taxonomy.ts` but no surface reads them: `rig ps --nodes --full` shows the raw session
 STATUS, both node views show a LIFECYCLE of `running`, `detached`, `recoverable` or `attention_required` (`run`, `det`, `rec`,
-`att`), and node inventory serves `occupantLifecycle` (`active`, `retiring`, `retired`,
+`att`), or `asleep` for a seat the daemon put to sleep (the idle reaper, or an `on_demand` seat after its work) that isn't
+running: queued work, a `rig send` to that seat, a watchdog reminder or `rig launch` wakes it into the same conversation
+(see seat-scaling.md). `asleep` is read from the seat's standby record, not a
+`lifecycleState` value; JSON shows it as `standbyStopped: true`. Node inventory serves `occupantLifecycle` (`active`, `retiring`, `retired`,
 `context_walled`, `compacted`, `crashed`, `unknown`). Node inventory's `sessionStatus` is the
 recorded session status, with two observed corrections: a running session whose pane is verified
 to have exited (identity reason `pane_exited`) reads `exited`, with `startupStatus:
@@ -46,10 +49,13 @@ in the daemon's memory only, so after a daemon restart the next send doesn't kno
 the box after a restart too. Otherwise (any other send, a send with its own input rule,
 or a box that wasn't clear, where the text may be a person's draft and, with `transport.draft_delivery` set to deliver,
 a later send can join it), check the input box (`rig capture`) before sending again. Queued work
-waits until the server answers, with one exception: a plain message the hook bridge queued and then handed to a typed
-attempt, which meets the freeze while its paste is being prepared, ends failed with nothing typed and isn't sent again.
-Send it again once the server answers. A slow server whose calls keep getting answers within about 10 s doesn't read as not
-answering.
+waits until the server answers. So does a plain message the hook bridge queued and then handed to a typed attempt, which
+meets the freeze while its paste is being prepared: nothing is typed, and it's kept, not failed. On a seat in
+`draft-aware` mode it's held and typed once, when the server answers and the input is clear; otherwise it goes back to
+the bridge's queue and is delivered once, at the seat's next turn boundary or by the bridge's next typed sweep. Don't
+send it again: that would deliver it twice. A queue wake or a watchdog reminder handed back that way isn't kept: the wake
+is sent again by the queue's own retry, and the reminder by its own schedule. A slow server whose calls keep getting
+answers within about 10 s doesn't read as not answering.
 Beside the LIFECYCLE, a recorded-running agent seat whose current identity check saw a shell as the pane's foreground
 command, without verifying the seat's agent there, serves `agentLiveness` (`agent_liveness` in `rig seat status`):
 `{ state: "not_verified", reason: "shell_foreground", command, observedAt }`, once its startup is no longer pending. It
@@ -59,13 +65,38 @@ harness's seat can read it with its LIFECYCLE still `running`, because OpenRig c
 Otherwise the field is absent, which claims nothing. It's read from the identity check's stored verdict, so showing it
 reads nothing new.
 
-Beside a `ready` startup, a running Codex seat whose current session asked to resume a conversation that wasn't proven
-serves `conversationUnverified` (`conversation_unverified` in `rig seat status`): `{ since, detail }`. A managed Codex
-resume that can't be proven within its window records startup attention with that text and keeps the session running.
-Once the pane looks ready, the startup reads `ready`, which describes the runtime and its pane, not the conversation. The
-field keeps the startup's text (`detail`) and its UTC time (`since`) until proof recorded after that failure arrives
-through the existing paths: the periodic snapshot refresh finding the requested conversation in Codex's own records for
-the session's current process, or a strict reconcile of the seat's restore. An operator's `rig seat set-resume-token`
+When that shell also passed the two-sample idle-shell check a launch uses (nothing running in it), the agent exited into
+its shell, after a crash for example, and the field reads `{ state: "exited", reason: "agent_exited_to_shell", command,
+observedAt }`, with `adopted: true` for a seat adopted from a session OpenRig didn't launch (`origin=claimed`). The
+identity check records that as a mismatch, so the LIFECYCLE reads `attention_required`. `rig ps --nodes` shows
+`agent exited` as the REASON; its `Liveness` line and the `Agent:` line of `rig seat status` say `exited` and print
+the recovery steps with the seat's own names:
+
+1. Run `rig snapshot <rig>` now, while the seat is still recorded running, and keep the id it prints. That snapshot
+   records the seat's current conversation; one taken after the stop records the seat absent, and an earlier one can hold
+   an older conversation.
+2. Just before the stop, check that `rig seat status <seat>` still says its agent exited. If an agent is running there
+   again, don't stop it.
+3. `rig seat stop <seat> --reason "<why>"`.
+4. `rig launch <rig> <logical-id> --snapshot-id <that id>` resumes the conversation the snapshot records where the seat's
+   restore policy allows, or says what it does instead (a seat set to `relaunch_fresh` starts a new one).
+
+On a seat read from another machine, run these on that machine: `rig seat stop` and `rig snapshot` act on the daemon
+they run on. An adopted seat can't be stopped with `rig seat stop`: run `rig unclaim <seat>`, which releases the session
+from OpenRig and leaves its process running, then end that process and its tmux session.
+
+A running Claude Code, Codex or community harness seat whose current session asked to resume a conversation that wasn't
+proven serves `conversationUnverified` (`conversation_unverified` in `rig seat status`): `{ since, detail }`. A managed
+resume that can't be proven within its window, with no gate waiting on a person (such as workspace trust) and no other
+conversation seen in the pane, records startup attention with that text, marks the start as an unproven resume, and keeps
+the session running. The field is served from that mark, whether the startup still reads `attention_required` or has
+since read `ready` (a `ready` startup describes the runtime and its pane, not the conversation). A start recorded by an
+older daemon, before that mark existed, keeps the earlier rule: only a Codex seat, and only once its startup reads
+`ready`. The field keeps the startup's text (`detail`) and its UTC time (`since`) until proof recorded after that failure
+arrives: a strict reconcile of the seat's restore, or a later proof of that resume recorded for the seat's current
+restore attempt, while the seat still holds the requested conversation. For an older start, the periodic snapshot
+refresh finding the requested conversation in Codex's own records for the session's current process counts too. An
+operator's `rig seat set-resume-token`
 records a token without observing the process, so it doesn't count as that proof, and neither does a continuity outcome
 recorded before the failure. `rig ps --nodes` shows `conversation unverified` as the
 REASON and a `Conversation` line, `rig seat status` shows a `Conversation:` line, and the TUI's agent page shows a

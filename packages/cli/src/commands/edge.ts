@@ -128,7 +128,7 @@ export function edgeCommand(depsOverride?: StatusDeps): Command {
     .description("Ensure one typed edge; an existing edge is unchanged")
     .argument("<rig>", "Target rig name or ID")
     .argument("[from]", "Existing source seat logical ID, such as orch.lead")
-    .argument("[to]", "Target logical ID, or a same-daemon address for escalates_to")
+    .argument("[to]", "Target logical ID, or for escalates_to a seat address (pod-member@rig, or pod-member@rig@host for a seat on another host)")
     .option("--kind <kind>", "delegates_to, spawned_by, can_observe, collaborates_with or escalates_to")
     .option("--plan", "Validate the request and show the change without writing")
     .option("--json", "JSON output for agents")

@@ -26,7 +26,9 @@ below `rig` (including groups and the hidden `restore apply` and `exec connector
 **1,797 explicitly registered option objects**, including the root version
 option. Aliases do not add command objects; short and long spellings of one option do not add option
 objects. Commander-generated help is additional. These counts were taken from `createProgram()` at
-`99c84f13`, not from a deployed release. The snapshot covers the `exec`, `environment`
+`99c84f13`, not from a deployed release. Rows added since, checked against main at `72e6d45a`
+(`seat rename`, `network invite`, the `studio` group, `watchdog fulfill`, `workspace register`, the `gateway text-bridge`
+and `human notes`/`signals` rows, and `queue tag`'s flags), aren't in these counts; the counts weren't taken again. The snapshot covers the `exec`, `environment`
 and `network` families, the `roster` and `telemetry` rows, `host edit`, `host remove`,
 `terminal attach`, the `terminal open --all` and `terminal close --all` flags, the herdr-app
 provider's `terminal close` row and `--app-home` options, and `scope slice close --in-place`;
@@ -268,6 +270,11 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
 | `rig gateway human mode room <entityId>` | — | `--json` |
 | `rig gateway human mode decide <qitemId>` | — | `--application <id>` **required**<br>`--choose <question=option...>`<br>`--reason <why>` **required**<br>`--reversible`<br>`--irreversible`<br>`--actor <actor>`<br>`--json` |
 | `rig gateway human mode decisions <entityId> <applicationId>` | — | `--json` |
+| `rig gateway human notes` | — | — |
+| `rig gateway human notes show <entityId>` | — | `--json` |
+| `rig gateway human notes set <entityId>` | — | `--file <path>` **required**<br>`--distill`<br>`--reason <words>`<br>`--expect <revision>`<br>`--archive-file <path>`<br>`--observed <time>` (with `--distill`)<br>`--observed-after <card>` (with `--observed`)<br>`--actor <actor>`<br>`--json` |
+| `rig gateway human notes undo <entityId>` | — | `--of <revision>` **required**<br>`--actor <actor>`<br>`--json` |
+| `rig gateway human signals <entityId>` | — | `--since <time>`<br>`--after <card>` (with `--since`)<br>`--json` |
 | `rig gateway human show <entityId>` | — | `--json` |
 | `rig gateway human set <entityId> <field> <value>` | — | `--reason <reason>`<br>`--actor <actor>` |
 | `rig gateway human remove <entityId>` | — | `--force` |
@@ -280,6 +287,9 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
 | `rig gateway group set <id>` | — | `--organization <id>`<br>`--name <name>`<br>`--policy <text>`<br>`--policy-file <path>` |
 | `rig gateway participants` | — | `--organization <id>`<br>`--json` |
 | `rig gateway default [entityId]` | — | `--clear` |
+| `rig gateway text-bridge` | — | — |
+| `rig gateway text-bridge run` | — | `--config <path>` **required** |
+| `rig gateway text-bridge join-phrase` | — | `--digits <n>` (4, 5 or 6; default 4)<br>`--config <path>`<br>`--alias <alias>` (with `--config`; the two go together)<br>`--json` |
 
 - Several people may be registered. Organizations, groups, readable policy, shared channels and the default person are
   kept in `$OPENRIG_HOME/gateway/participants.yaml`, never in a person's fragment, so an older daemon still loads every
@@ -291,12 +301,34 @@ one (see [Run the daemon under a supervisor](../reference/getting-started.md#run
 - `human set <entityId> slack-subscription <value>` — sets the person's Slack subscription: `every-ask` (the default) posts every ask to them to Slack; `urgent-only` posts only asks created with `--alert`, and other asks wait on Steering and the TUI; `unset` removes the authored subscription so the default applies. `human show` prints the value with its origin, `authored` or `default` (`slack-subscription: every-ask (default)`); `--json` carries it as `record.slackSubscription` `{ value, source }`.
 - `human set <entityId> permission-alert-delay <minutes|unset>` — when a seat stops at a permission prompt, adds a minimum wait of that many minutes (a whole number, 1 or more) before OpenRig's alert posts to this person, and posts nothing if the prompt is answered first. The longer of this setting and any existing delivery deferral applies: an away escalation with the built-in 30-minute deferral still waits 30 minutes with a setting of 10. The alert still reaches agents at once. `unset` (the default) removes only this extra minimum; existing deferrals still apply. `human show` prints `permission-alert-delay: 10 minute(s) (authored)` or `none, posts at once (default)`; `--json` carries it as `record.prefs.permissionAlertDelayMinutes` `{ value, source }` (`value` is null when unset). See `docs/reference/slack-app-setup.md`.
 - `human set <entityId> binding.<n> <spec|unset>` — replaces `binding.<n>` with a full `kind:connectorRef:secretsRef:role[:handle=<id>]` spec, or removes that slot when `<value>` is `unset`. Removing a binding keeps the person, their preferences, their other bindings and their open questions, and prints `remainingBindings` (with their shifted `binding.<n>` slot indexes; the primary's slot shifts down too when a lower-index secondary is removed) plus `note`. No replacement `primary` is chosen silently: unsetting a `primary` while secondary bindings remain is refused, teaching how to replace the primary slot in place, promote an existing secondary binding (first save that binding's full spec from `rig gateway human show <entityId> --json`, then unset that secondary slot, then find the primary's current slot in `remainingBindings` or `rig gateway human show <entityId> --json` and set it to the saved spec with role `primary` — promotion replaces the former primary binding, and its connector reference and inbound handle are not retained as a secondary), or unset the secondary slots first using their current slot indexes from `remainingBindings` or `rig gateway human show <entityId>` and finish at `binding.0` when removing every binding. Removing the last binding makes the current delivery episode inactive so new missing-post findings stop (an already-open recovery item for an undelivered notice may remain, and the current delivery-outcome display may disappear while historical receipt notes remain); it does not answer, close or cancel open questions, cancel or reroute already-prepared deliveries, or retract anything a bridge has already accepted.
+- `human set <entityId> binding.<n> <spec>` with `<n>` equal to the number of bindings the person has now (the next free slot) adds a binding beside the others, such as a secondary relay for an urgent text route, and leaves their other settings as they are. A person with no binding yet gets their first through `rig gateway human add <entityId> --replace`.
+- `human set <entityId> text-route <connectorRef|none>` — gives the person an urgent text route: the `connectorRef` of their relay binding with role `secondary` and a handle, which texts their phone through a text bridge; `none` removes the route. `text-route.filter` is `urgent-only` (the default: asks created with `--alert`, and escalations) or `every-interrupt`; `text-route.content` is `summary` (the default: the asker, one line and the reply code) or `full`; `text-route.paused` is `true` or `false`. Those three need a route set first. Text routes are kept in their own file, `$OPENRIG_HOME/gateway/text-routes.yaml`, which older daemons don't read. `human show` prints `text-route:` and `text-route-history:` lines (`text-route: none state=not-configured` when there is none); `--json` carries it as `record.textRoute`.
+- `rig gateway text-bridge run --config <path>` runs the reference text bridge until stopped (Ctrl-C): it listens on loopback for the daemon's texts (point `OPENRIG_RELAY_URL` at it) and polls the phone hardware for replies. The config is a private JSON file (mode 0600; the bridge warns when others can read it) with `daemonUrl`, `listen {host, port}`, `relayEnvFile`, `people {alias: number}`, `join {alias, phrase}` or null, `backend {kind: "glinet", url, username, passwordFile, bus, pollSeconds}` and `stateDir`. A text the bridge accepted was handed to the phone hardware, which is not proof it arrived. `text-bridge join-phrase` prints a fresh one-time phrase such as `openrig join 4821` for the person to text from their own phone to the bridge's number; with `--config` and `--alias` it is also saved in that config, and a running bridge picks it up at its next poll.
+- `human notes show|set|undo <entityId>` — a person's Needs you notes: what to bring them, how, and what not to, learned from what they did with past cards; agents read them before raising a card. `notes set --file <path>` replaces them: the person's own edit is theirs; anyone else's is recorded as their edit (or, with `--distill`, a distill), kept within the budget, and tells the person once. `--expect <revision>` refuses the write if the notes changed since that read. `notes undo --of <revision>` puts back the version before that change, which must still be the current one. `human signals <entityId>` lists what the person did with their cards (answers, closes, and signals such as more or fewer like this, Later, Declined, Already done), titles and their own words only, never a card's body; without `--since` it reads from the last notes change, else the last 30 days.
 
 ### parked
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig parked [seat]` | — | `--rig <rig>`<br>`--json` |
+
+### studio
+
+| Invocation | Aliases | Declared options |
+|---|---|---|
+| `rig studio` | — | — |
+| `rig studio drive <app> [body]` | — | `--since <gen>` (with no body) |
+| `rig studio focus <app> [body]` | — | `--since <gen>` (with no body) |
+| `rig studio context <app>` | — | — |
+| `rig studio annotate <app> [body]` | — | `--scope <scope>` (with no body)<br>`--context <context>` (with no body; not with `--scope`) |
+
+`rig studio` works with an app in this machine's Studio as the calling agent: the daemon carries the request to Studio as
+this seat, and Studio records the seat as `by`. A `[body]` is the app contract's JSON object, inline or as `@file`; with
+no body, `drive`, `focus` and `annotate` read instead of write (a `drive` read counts as the app polling, so its
+listening reads true for a while). `context` reads what the app is showing and what the person has selected (its focus
+record) without that side effect, and prints `{ app, focus }`. `annotate` with a body replaces this agent's own marks in
+the body's scope and leaves everyone else's; with no body it reads every mark on a board: the app's own board, the one
+`--scope` names, or, with `--context`, the board for a context the app declared.
 
 ### export
 
@@ -663,7 +695,7 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 | `rig queue unclaim <qitemId>` | — | `--destination <session>`<br>`--reason <text>`<br>`--reason-file <path>`<br>`--full`<br>`--json` |
 | `rig queue update <qitemId>` | — | `--actor <session>`<br>`--state <state>`<br>`--expect-state <state>`<br>`--reopen`<br>`--closure-reason <reason>`<br>`--closure-target <target>`<br>`--closure-required-at <iso>`<br>`--resolution <text>`<br>`--resolution-file <path>`<br>`--blocked-on <blocker>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--note-file <path>`<br>`--source <name@external>`<br>`--host <id>`<br>`--full`<br>`--json` |
 | `rig queue relay-answer <qitemId>` | — | `--attributed-to <person>` **required**<br>`--channel <channel>` **required**<br>`--text <text>`<br>`--text-file <path>`<br>`--question-id <id>`<br>`--option-id <id>`<br>`--answered-at <iso>`<br>`--json` |
-| `rig queue tag <qitemId>` | — | `--add <tag>` **required** (repeatable)<br>`--json` |
+| `rig queue tag <qitemId>` | — | `--add <tag>` (repeatable)<br>`--remove <tag>` (repeatable; a `project:`, `mission:` or `slice:` tag only)<br>`--expect-filing <id>` (with `--remove`; a `filingTransitionId` or `none`)<br>`--json`<br>(at least one `--add` or `--remove`) |
 | `rig queue block <qitemId>` | — | `--on <blocker>` **required**<br>`--actor <session>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--note-file <path>`<br>`--continuation <text>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--host <id>`<br>`--full`<br>`--json` |
 | `rig queue clear-timer <qitemId>` | — | `--json` |
 | `rig queue resolve <qitemId>` | — | `--decision <text>` **required**<br>`--actor <session>`<br>`--bearer <token>`<br>`--no-notify`<br>`--json` |
@@ -784,6 +816,7 @@ herdr-app views (`--provider herdr-app`, plain `rig terminal open <view>` inside
 | `rig watchdog resume [jobId]` | — | `--rig <rig>`<br>`--session <seat>`<br>`--json` |
 | `rig watchdog show <jobId>` | — | `--json` |
 | `rig watchdog status <jobId>` | — | `--json` |
+| `rig watchdog fulfill <jobId>` | — | `--occurrence <id>` **required**<br>`--evidence <text>` **required**<br>`--reason <text>` **required**<br>`--completed-at <time>` (default: now)<br>`--actor <seat>`<br>`--json` |
 | `rig watchdog stop <jobId>` | — | `--reason <text>`<br>`--json` |
 | `rig watchdog update <jobId>` | — | `--interval-seconds <n>`<br>`--message <text>`<br>`--spec <path>`<br>`--json` |
 
@@ -1004,6 +1037,7 @@ It drives the maintained OpenShell reference; see the [OpenShell example](../ref
 | `rig workspace` | — | — |
 | `rig workspace validate [root]` | — | `--kind <kind>`<br>`--no-recursive`<br>`--require-frontmatter`<br>`--max-files <n>`<br>`--json` |
 | `rig workspace doctor` | — | `--workspace <path>`<br>`--json`<br>`--strict` |
+| `rig workspace register <dir>` | — | `--rig <name>`<br>`--plan`<br>`--json` |
 
 ### mode
 
@@ -1374,6 +1408,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 | `rig seat switch-client <seat>` | — | `--to-window <n>`<br>`--client <id>`<br>`--json` |
 | `rig seat clear-attention <session>` | — | `--reason <text>`<br>`--json` |
 | `rig seat set-terminal-policy <seat>` | — | `--preset <preset>` **required**<br>`--helper <addresses...>`<br>`--rig-default`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json`<br>`--peer-compaction <decision>`<br>`--peer-model <decision>`<br>`--self-compaction <decision>`<br>`--self-model <decision>`<br>`--openrig-compaction <decision>`<br>`--openrig-model <decision>` |
+| `rig seat rename <seat>` | — | `--to <pod.member>` **required**<br>`--dry-run`<br>`--rename-id <id>`<br>`--reason <text>` (needed unless `--dry-run`)<br>`--operator <address>`<br>`--json` |
 | `rig seat move-work <source>` | — | `--to <destination>` **required**<br>`--dry-run`<br>`--plan <file>`<br>`--strict`<br>`--move-id <id>`<br>`--reason <text>`<br>`--operator <address>`<br>`--json` |
 | `rig seat set-permissions <seat>` | — | `--mode <mode>`<br>`--rules <file>`<br>`--auto-mode <file>`<br>`--deny-instead-of-prompting <true\|false\|inherit>`<br>`--clear-auto-mode`<br>`--denied-mcp-servers <names...>`<br>`--clear-denied-mcp-servers`<br>`--codex-permissions <file>`<br>`--codex-profile <name>`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
 | `rig seat set-effort <seat>` | — | `--effort <level>`<br>`--clear`<br>`--reason <text>` **required**<br>`--operator <address>`<br>`--json` |
@@ -1503,13 +1538,14 @@ reports launch intent, not the model actually used by the successor. Older daemo
 |---|---|---|
 | `rig network` | — | — |
 | `rig network enroll [code]` | — | `--site <url>` **required**<br>`--code-file <path>`<br>`--code-stdin`<br>`--allow-http`<br>`--replace`<br>`--network <network>`<br>`--share-inventory`<br>`--json` |
-| `rig network connect <seat>` | — | `--as <address>` (with `--hub` only)<br>`--hub <url>`<br>`--token-file <path>`<br>`--allow-http`<br>`--network <network>`<br>`--json` |
+| `rig network connect <seat>` | — | `--as <address>` (with `--hub` only)<br>`--hub <url>`<br>`--token-file <path>`<br>`--allow-http`<br>`--network <network>`<br>`--binding <binding id>`<br>`--json` |
 | `rig network unenroll <network>` | — | `--json` |
 | `rig network status` | — | `--json` |
 | `rig network sharing <network> [choice]` | — | `--json` |
 | `rig network disconnect <binding-or-seat>` | — | `--reason <text>`<br>`--json` |
 | `rig network peers [binding-or-seat]` | — | `--json` |
 | `rig network request [binding-or-seat] [peer]` | — | `--id <request-id>` **required**<br>`--body-file <path>` **required**<br>`--summary <text>`<br>`--requester-of <qitemId>` (excludes a peer; without it, a peer is required)<br>`--file <path>`<br>`--json` |
+| `rig network invite <name>` | — | `--agent <kind>` (`claude`, `chatgpt`, `gemini`, `grok`, `mistral`, `claude-code`, `codex`)<br>`--network <network>` (needed when this daemon has more than one enrollment)<br>`--id <invitation-id>` (the same id gives the same link again)<br>`--json` |
 
 ### startup-proof
 

@@ -2453,9 +2453,11 @@ This is human-authored (you choose the pod/member IDs) and system-validated (the
 | `spawned_by` | Source was spawned by target; the target launches first. Constrains launch order. | Child → parent in hierarchical topologies |
 | `can_observe` | Source can observe target's output. Does NOT constrain launch order. | Reviewer → implementer, monitor → worker |
 | `collaborates_with` | Peer collaboration relationship. Does NOT constrain launch order. | Co-equal peers working together |
-| `escalates_to` | Fallback queue escalation for a seat without a single declared delegation parent (none, or several). Does NOT constrain launch order. | Local member or same-daemon `pod-member@rig` address |
+| `escalates_to` | Fallback queue escalation for a seat without a single declared delegation parent (none, or several). Does NOT constrain launch order. | Local member, a same-daemon `pod-member@rig` address, or a `pod-member@rig@host` seat on another host |
 
-A named `escalates_to` target may be in another rig on the same daemon and need not exist at import time.
+A named `escalates_to` target may be in another rig on the same daemon, or a seat on another host (`pod-member@rig@host`),
+and need not exist at import time. A seat on another host is used only by the idle lead notice; other escalations treat
+it as unavailable.
 See [fallback escalation across rigs](edge-types.md#fallback-escalation-across-rigs) for precedence, single-hop delivery,
 cycle detection and visible fallback outcomes.
 

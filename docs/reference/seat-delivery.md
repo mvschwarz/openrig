@@ -324,7 +324,8 @@ result or JSON outcome to see what happened.
 A held send immediately returns `outcome: "retained"`, `sent: false`, its exact
 reason and the saved attempt's `outboxIds`. No automatic
 retry is scheduled, except for a message held only for a draft (see "Messages held
-for a draft" below) and a message kept for a seat's wake: kept while its seat wakes, or,
+for a draft" below), a plain handed-back message held for `tmux_unavailable` or `target_needs_input` on a
+draft-aware seat, which is typed once when that clears (below), and a message kept for a seat's wake: kept while its seat wakes, or,
 once the seat is awake, kept behind messages kept earlier (`kept_in_order`). OpenRig tries
 to deliver those in order once the seat runs: check `rig seat held-messages <seat>` before resending. A held message isn't delivered, so `rig send` exits 1 for it,
 as `rig walk` stops on it (earlier versions exited 0). The exit status is all that
@@ -386,7 +387,7 @@ refusal nor retries an attempt; missing metadata cannot establish which check
 caused a historical refusal.
 
 Clearing a draft, changing modes or restarting does not flush saved messages or
-callbacks, except a message held only for a draft (below) and a message kept for a seat's wake (kept while it wakes, or behind messages kept earlier once it's awake), which OpenRig tries to deliver in order once the seat runs (check `rig seat held-messages <seat>` before resending). To try again, send a current request: it rechecks the recipient and input.
+callbacks, except a message held only for a draft or a plain message its hook bridge handed back (both below), and a message kept for a seat's wake (kept while it wakes, or behind messages kept earlier once it's awake), which OpenRig tries to deliver in order once the seat runs (check `rig seat held-messages <seat>` before resending). To try again, send a current request: it rechecks the recipient and input.
 A caller abort before paste cancels input; after a write may have started, the
 result preserves that uncertainty rather than claiming nothing was sent.
 
@@ -406,7 +407,8 @@ ones at that seat into itself (`retired_by: outbox@system`, reason `coalesced in
 draft, which keeps its own outcome (below). The newest names them: `rig seat
 held-messages` shows `coalesced: { count, outboxIds }` on it, and each coalesced
 record stays readable with `--id`. Held messages are never replayed, except a message
-held only for a draft (below) and a message kept for a seat's wake (above), and a `draft-aware` queue wake's bounded retry, below,
+held only for a draft and a plain message its hook bridge handed back (both below), which are typed once, and a message
+kept for a seat's wake (above), and a `draft-aware` queue wake's bounded retry, below,
 delivers only an entry still held, so this changes
 no delivery. A `draft-aware` attempt takes its sender's place only once it settles
 as held; one that is then delivered leaves the held messages as they are. A queue
@@ -426,6 +428,15 @@ seat, or at once with `rig seat retire-held-message`.
 or a person that is held only because the input showed a draft (`draft_input_busy`,
 `draft_input_unknown` or `draft_input_changed`) is marked when it's first held, and
 its result says it goes once the input is clear.
+
+The same goes for a plain message the seat's [hook bridge](#claude-hook-bridge-opt-in) queued and then handed back for
+typing, when that typed attempt typed nothing because the seat's tmux server didn't answer (`tmux_unavailable`) or the
+seat was at a prompt or dialog, such as a permission question (`target_needs_input`). It's marked, and its result says
+it's typed once tmux answers, or the prompt is gone, and the input is clear. Nothing is typed while the prompt is open.
+Its sender already has the bridge's receipt, so don't send it again: that would deliver it twice. A queue wake (the
+queue sends it again) and a watchdog reminder (its own schedule retries it) handed back that way aren't marked, and
+nothing else held for those two reasons is replayed: a direct send refused for them is held as any other, for you to
+send again.
 
 - When the seat is idle with `draft-aware` still on, marked messages are sent oldest
   first, each through the same guarded delivery. That delivery reads the input again
@@ -523,6 +534,7 @@ The bridge is used only for an occupant launched with it, once its waiter has ar
 - A waiter is live while it has polled within 20 s and its seat is idle or within 15 minutes of its turn's start; with no waiter polling, while the seat is in a turn the bridge waits on, for at most 15 minutes.
 - A new message goes behind messages already queued for the seat, even after the seat opts out, so they're typed in order. A send cancelled while it waits for the seat's lease isn't queued.
 - Messages already queued are typed in order, by one sweep at a time (every 5 s) once they've waited 20 s without a live waiter. A send that goes behind them also runs the sweep for that seat at once: if none of them has waited 20 s yet, it types them all then, the new one last. The sweep takes back each message under the seat's delivery lease, just before typing it; one the bridge took first isn't typed, and nothing behind it overtakes it. A waiter's poll takes the same lease, so it can't take the next message while an earlier one is being typed.
+- A plain message whose typed attempt typed nothing because the seat's tmux server didn't answer or the seat was at a prompt or dialog isn't failed, and it's delivered once. In `draft-aware` mode it's held and typed by the held-message pass (see "Messages held for a draft" above). Otherwise it stays queued with the bridge, or goes back there, for the next turn boundary or sweep, with every check. The seat's loop stops at it, so nothing queued behind it overtakes it. Don't send it again. A queue wake or a watchdog reminder ends as before: its own retry sends it again.
 - A daemon restart leaves messages that were only queued for the bridge queued; they aren't marked indeterminate, and the bridge delivers each once, by the rules above: to a waiter at the seat's next turn boundary, or typed after the bound. Restart recovery runs before the bridge's sweep can take one. A batch a waiter had taken before the restart reads uncertain after it, and a message the bridge had handed back for typing isn't sent again.
 - A waiter exits by itself shortly before its hook timeout and reports that it expired. The next turn re-arms it.
 - **A waiter that expires during a person's turn** (one Claude reported with UserPromptSubmit while that waiter was armed) doesn't hand the turn to typing. Its messages, and new ones, wait for the turn's Stop (or StopFailure, when an API error ends it), which arms a new waiter that delivers them at the boundary. If the turn ends without either (the person interrupts it; Claude Code runs no hook for that), they wait until 15 minutes from the turn's start, then they're typed at the next sweep, in order. The person's next prompt ends the wait sooner: it starts a new turn, and from then they're typed like any message queued without a live waiter, as above. The cost: after an interrupt, a message can be typed up to the rest of those 15 minutes later than it would have been. A waiter that expires while the seat is idle, or before a turn began, leaves messages typed after the 20 s bound, as above.

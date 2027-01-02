@@ -133,6 +133,19 @@ seat, it records the unconfirmed wake on the parked row and ends. Deliberately h
 input keeps its existing retained-message custody. Condition watches and parked-owner policy
 behavior are unchanged. This does not replay failed occurrences recorded by older versions.
 
+If the duty an occurrence asked for was done another way (the reminder couldn't reach its seat and another agent
+covered it), record that instead of letting it retry:
+
+```bash
+rig watchdog fulfill <jobId> --occurrence <occurrenceId> \
+  --evidence "report written at /path/to/report.md" --reason "the seat was unreachable; its lead covered it"
+```
+
+`rig watchdog status <jobId>` shows the recent occurrences and their ids. That occurrence's retries stop and it is
+counted once; the job keeps its owner, target, interval and next due time, and a stopped or paused job stays so. It
+records the work as done, never as a delivered reminder: the occurrence's earlier tries keep their own results. Only a
+`periodic-reminder` job's occurrence can be recorded this way.
+
 ## "What are you watching for me?"
 
 List **every active state**, not just set-aside ones. A watch being checked can be in progress, and a new one can be
@@ -447,3 +460,47 @@ jobs and jobs already paused. Pause one of those by its id if you mean to; the a
 plain reminder paused by its id included) and lists any other paused job that wakes those seats, such as a recovery
 job paused by its id, as still paused, to resume by its id. OpenRig never pauses a job on
 its own.
+
+## Telling a lead when a seat sits idle
+
+The `idle-lead-notice` watchdog tells a seat's lead, once per idle spell, that the seat has been sitting at its prompt
+with no open or held queue work for longer than a threshold. It's off until you register it, and it never starts, stops
+or assigns anything: it creates one ordinary queue row at the lead, who gives the seat a task or closes the row.
+
+The lead is the seat's one `delegates_to` parent. A seat with no single parent uses its one `escalates_to` seat
+instead, which may be on another host (`member@rig@host`); see
+[fallback escalation across rigs](edge-types.md#fallback-escalation-across-rigs). An idle seat with no lead is noted once
+in the job's history and gets no notice.
+
+Save a spec, for example `idle-lead-notice.yaml`:
+
+```yaml
+policy: idle-lead-notice
+target:
+  session: idle-lead-notice@my-team
+context:
+  thresholdMinutes: 30
+```
+
+and register it:
+
+```bash
+rig watchdog register --spec idle-lead-notice.yaml --policy idle-lead-notice \
+  --target-session idle-lead-notice@my-team --interval-seconds 300 \
+  --registered-by coordinator@my-team
+```
+
+- **Target.** `idle-lead-notice@<rig>` covers every running seat of that rig. Any other target, such as
+  `dev-impl@my-team`, covers that one seat. As with every spec, YAML `target.session` takes precedence over
+  `--target-session`, so keep them aligned.
+- **Threshold.** `context.thresholdMinutes` is how long a seat must be idle before its lead hears. Leave it out (or give
+  anything but a positive number) and it is 60 minutes.
+- **What counts as idle.** A seat that is working, standby, stopped or at its usage limit isn't idle, nor is one
+  waiting for its person to sign in again or mid-compaction. An unknown or stale reading is never idle. The idle spell
+  starts at the later of the seat going idle and its last queue work change.
+- **Once per spell.** After a notice, the seat's lead hears about it again only after the seat's work or recorded
+  activity changes and it sits idle again; a daemon restart or the lead closing the row doesn't start a new spell.
+
+A rig spec's `watchdogs:` list can't declare this policy yet; register it with `rig watchdog register`. Register a
+one-seat watch from another seat, such as the lead: a job the watched seat registered for itself is stopped at that
+seat's handover (see [Across a restart or handover](#across-a-restart-or-handover)).

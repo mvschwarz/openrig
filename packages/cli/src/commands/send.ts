@@ -337,7 +337,7 @@ export function sendCommand(depsOverride?: SendDeps): Command {
     .option("--pod <name>", "Send to every seat in a pod (fan-out, per-recipient results)")
     .option("--rig <name>", "Send to every seat in a rig (fan-out, per-recipient results)")
     .option("--verify", "Verify pane only delivery by checking content after send. Exit 1 can mean unconfirmed, not failed: the message may have arrived, so inspect with rig capture before any resend")
-    .option("--force", "Back-compat no-op: a mid-task/busy pane already sends-with-advisory by default; --force never bypasses the interactive-prompt/permission guard")
+    .option("--force", "Kept for older scripts: a busy seat already gets the message by default. --force never bypasses the approval/question-prompt guard, and a --force send stopped at such a prompt is refused (exit 1), not kept as a queue row")
     .option("--wait-for-idle <seconds>", "Wait until the target is explicitly idle before sending. If it's still busy, or its activity is unknown, when the wait ends, nothing is sent (exit 1) and nothing is kept to send later; put separate work in a queue row (rig queue create)")
     .option("--raw", "Send exact text/keystrokes without the From/To messaging envelope (still guarded against interactive prompts)")
     .option("--dangerously-interact", "DANGEROUS: type an answer as keystrokes into an interactive prompt (implies --raw; requires --reason). Letters can select menu shortcuts; CR/ESC act as keys. Enter is added for the complete visibly staged answer, or away from a recognized prompt when the input box can't be found or read.")
@@ -356,7 +356,6 @@ Examples:
   rig send --pod dev "message to the whole dev pod"
   rig send --rig my-rig "message to the whole rig"
   rig send dev-impl@my-rig "safe proof prompt" --wait-for-idle 30 --verify
-  rig send dev-impl@my-rig "Stop and read the spec." --force
   rig send dev-impl@my-rig "message" --json
   rig send --host remote-dev dev-impl@my-rig "remote message" --verify
   rig send dev-impl@my-rig@vps-b "host-qualified target sugar (suffix must be a registered host id)"
@@ -391,9 +390,16 @@ presses Enter again, at most twice, and --verify's check can send one more
 guarded Enter (not when the seat reported taking it). When OpenRig can't confirm, a send reads "Typed
 into <seat>, unconfirmed: …" instead of "Sent to <seat>"; a plain send still
 exits 0. Look with rig capture before any resend. By default a send is
-REFUSED only on POSITIVE evidence the target
+stopped only on POSITIVE evidence the target
 is at an interactive prompt or permission block (so a message can never
-select/approve another agent's prompt). When the target's activity CANNOT be
+select/approve another agent's prompt). Nothing is typed then. At an
+approval or question prompt, a plain single-seat send from a seat OpenRig can
+name (this shell belongs to a seat) is kept as one queue row for that seat,
+delivered at its next turn; nothing answers the prompt. It
+prints "Kept as queue row <id>" and exits 0. Kept is not read. The send is
+refused instead (exit 1) from a plain shell with no seat, for each
+recipient of --to / --pod / --rig, and with --force, --raw or
+--wait-for-idle. When the target's activity CANNOT be
 determined (unknown / missing / stale telemetry) the send PROCEEDS with an
 advisory note — telemetry is advisory, not authority over whether agents can
 communicate. Use --wait-for-idle to send only after explicit idle evidence. Use
@@ -424,9 +430,11 @@ prompt answer (--dangerously-interact) is not checked and reads unconfirmed.
 The extra reads add up to about 500 ms before Enter and 500 ms before the reply
 (budgets, not guarantees).
 
-A mid-task/busy target now sends-with-advisory by default (busy is not a block);
---force is a back-compat no-op and never bypasses the interactive-prompt/permission
-guard. Use --raw to send exact text/keystrokes
+A mid-task/busy target now sends-with-advisory by default (busy is not a block).
+--force is kept for older scripts and changes nothing at a busy seat, but it is
+not a no-op: it never bypasses the interactive-prompt/permission guard, a --force
+send at such a prompt is refused (exit 1) rather than kept as a queue row, and it
+can't be combined with --wait-for-idle. Use --raw to send exact text/keystrokes
 without the From/To envelope (e.g. a slash command); it is still guarded. A
 terminal seat (runtime: terminal) always gets the exact text, because its shell
 would run the envelope lines; the output says so. Use

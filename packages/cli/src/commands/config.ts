@@ -145,7 +145,9 @@ Keys:
   files.studio_socket    absolute path of this machine's Studio Files socket: the roots Studio serves are saved and
                          versioned through it (default empty: Core saves every root; restart the daemon)
   progress.scan_roots    name:/abs/path,name:/abs/path
-  ui.timezone            IANA timezone for the TUI's times, the Feed's included (default America/Los_Angeles; reopen TUI after changing)
+  ui.timezone            IANA timezone for the TUI's times, the Feed's included (default America/Los_Angeles; reopen TUI after
+                         changing), and for Studio's Press and Home days when set. Left unset, Studio uses the zone a browser
+                         reported to it, else the machine's clock
   ui.enabled             serve the web UI: the Studio when this install ships it (default on; restart the daemon)
   press.enabled          Studio's daily Press reminders (default on; restart the daemon). Off stops the ones Studio
                          registered and keeps their history; anyone else's are left alone
@@ -160,6 +162,10 @@ Keys:
   agents.*               advisor_session, operator_session
   feed.subscriptions.*   action_required, approvals, shipped, progress, audit_log
   runtime.codex.*        hooks_enabled
+  runtime.codex.prereview_window_seconds
+                         how long a Codex seat's permission request waits in Needs you for a person's answer before Codex
+                         carries on as usual (its own review or the terminal prompt). 0-120 seconds, larger values are
+                         capped; default 0, off. Read at the seat's next launch
   runtime.readiness_timeout_seconds
                          harness readiness window for new seats and handover successors (1–600; default 30)
   workflow.*             exception_routing (orchestrator | human_only — the maturity-dial host default)
@@ -186,6 +192,8 @@ Keys:
                            an unreadable registry does not suppress eligibility; delivery still needs a ready route)
   retention.*            enabled, transitions_days, watchdog_days, usage_samples_days,
                          watchdog_keep_per_job, batch_size
+  retention.exec_run_events_days  delete a rig exec run's recorded events N days after the run's outcome
+                         (default 30); 0 keeps them
   retention.recaps_keep  keep this many superseded recaps per seat after each successful recap-write.
                          0 keeps all (default). The current RECAP.md is separate. Removed recaps can't be recovered.
   retention.events_days  delete the history-only event types (views, snapshots, watchdog firings, queue events) older

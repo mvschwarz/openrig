@@ -175,6 +175,12 @@ unseen — which makes messages the one delivery channel that never gets skipped
   `target_needs_input` instead of landing in the approval. Since 0.7.29 a send is also refused with
   `target_needs_input` and `sent: false` when OpenRig's own earlier message is still in the seat's
   input box and Enter doesn't submit it.
+  A plain single-seat `rig send` from a seat OpenRig can name that stops at an approval or question
+  prompt before anything is typed isn't refused, though: it's kept as one queue row for that seat,
+  which the queue delivers at the seat's next turn. It prints `Kept as queue row <id>` and exits 0;
+  nothing answers the prompt, and kept is not read. A send from a plain shell with no seat, each
+  recipient of `--to`, `--pod` or `--rig`, and a send with `--force`, `--raw` or `--wait-for-idle` is
+  still refused there (exit 1), so `--force` is not a no-op: it takes that keep-as-row path away.
   Claude's `AskUserQuestion` dialog is the exception: a `rig send` while it's open can become its
   answer, so capture the seat first.
   **Since 0.7.28 a plain `rig send` to a team seat says it created no task and no return route**,
@@ -1203,9 +1209,10 @@ not have to tear one down to change it, and you rarely have to start from nothin
   (not yet run with Hermes itself, and a very large packet isn't measured, so check the successor's
   pane); Hermes takes its first startup turn through a query file; and a community seat's fresh
   launch finds its harness past a newer session that lost it. A community seat whose agent exited to
-  its shell still reads `run` as its lifecycle, and a send to it is refused. Since 0.7.26
-  `rig ps --nodes` and `rig seat status` add `agent not verified` once its startup is over and
-  OpenRig's identity check has seen the shell; `rig capture` shows the pane.
+  its shell refuses a send. Once its startup is over and OpenRig's identity check has seen the shell, `rig ps --nodes`
+  and `rig seat status` say `agent not verified` (a community seat never reads `exited`: that proof is for the built-in
+  runtimes). While the check can't yet prove the runner gone, its lifecycle still reads `run`; once it proves the runner's
+  bare shell, it reads `attention_required`. `rig capture` shows the pane.
   `passes_model: true` sends the declared model as `OPENRIG_MODEL`; it does not establish the
   effective model. Cursor and Hermes examples leave model passing off pending native qualification.
   `docs/reference/community-harness-presets.md` is the contract: what a community harness gets from
@@ -2911,10 +2918,15 @@ your circumstances is configuration, and the ones that are not, another agent ca
   schedules once the first team starts) and anything waiting on the person; Needs you holds the team's
   questions and seats' permission prompts; Work shows each mission with who is on it; each agent has
   a page with its own terminal; and Sign-ins signs this computer's agents in. Claude and Codex
-  sign-ins need Python 3, and a shell in Studio's Terminal app needs `ttyd`. Herdr in the browser:
-  when Studio is opened from another computer, the Agents page's **Open all terminals** and an agent
-  page's Herdr button open the team's Herdr session in a browser tab; it needs `ttyd` and Herdr on
-  the computer that runs OpenRig, and a Herdr session someone has already started there. Since
+  sign-ins need Python 3, and a shell in Studio's Terminal app needs `ttyd`. Herdr buttons show only
+  while Herdr runs on the computer that runs OpenRig. On that computer, this computer's and a rig's
+  pages on the Agents page have **Open in Herdr** and **Open the rig in Herdr**, and an agent's page
+  has an **Open in ▾** menu with **Herdr on <computer>**; they open the Herdr app there. From another
+  computer, only this computer's page has **Open in Herdr**, a link that opens the team's Herdr
+  session in a browser tab at `/team/`; it needs `ttyd` and Herdr on the computer that runs OpenRig,
+  and a Herdr session someone has already started there. Through an SSH-forwarded port, the page is
+  asked for at `localhost` with nothing proxying it, so Studio treats it as the computer that runs
+  OpenRig: its buttons open the Herdr app on that computer, not a `/team/` tab in your browser. Since
   0.8.1 Home's Ask goes to the kernel's Advisor when it's listed and isn't offline, else to the team's
   lead; Home becomes ready on the page already open; an agent stopped by a provider's usage limit says
   when it resumes; and the session viewer opens Codex sessions too. Studio listens only on this

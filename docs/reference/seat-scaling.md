@@ -2,9 +2,12 @@
 
 The daemon can reclaim the memory of a seat that has been provably idle for hours.
 Part 1 of [mvschwarz/openrig#2829](https://github.com/mvschwarz/openrig/issues/2829)
-stops the runner while keeping its tmux pane and conversation. New queued work
-can resume that exact conversation in the same pane. A person's `rig seat stop`
-or `rig down` keeps the seat off; queued work does not undo either command.
+stops the runner while keeping its tmux pane and conversation. The seat is then on
+standby, and any of these resumes that exact conversation in the same pane: new queued
+work for it, a `rig send` to that one seat (the message is kept and typed once the seat
+runs; a fan-out send, keys and a submit-only send keep their usual handling), a watchdog
+reminder for it, or `rig launch` of that seat. A person's `rig seat stop` or `rig down`
+keeps the seat off; queued work, a send or a reminder doesn't undo either command.
 Reaping remains disabled by default. Part 2's idle-stop policy changes are not
 shipped here; the eligibility and configuration below still apply.
 
@@ -30,6 +33,17 @@ resets that seat's idle clock.
 | Running agent seat | node kind `agent`, runtime not `terminal`, lifecycle state `running`, not a seat-pool agent | skip permanently |
 | Rig opted in, not protected | `opt_in_rigs` includes the rig; `protected_rigs` does not; `coordination` is always protected | skip permanently |
 | Clean workspace | for the rig's declared repositories or knowledge path and each seat's own working directory: `git status --porcelain` empty **and** no commits ahead of the upstream | a dirty or unreadable declared path defers the rig; a seat's own path defers that seat |
+
+Two more checks run on each pass, not across the threshold:
+
+- **Empty input box.** On a runtime whose input box OpenRig can read (Claude Code and Codex), the box must read
+  positively empty before the resume capture, again just before the stop, and again before each stop effect. Text (a
+  person's draft) or a box that can't be read keeps the seat up, whatever its typing protection, with decision
+  `input-not-empty`; it's read again on the next pass. Other runtimes have no input-box check yet.
+- **The seat's guard allows it.** Each pass runs under the seat's lifecycle lease. If the seat's typing protection or
+  draft-aware lifecycle refuses it, or the guard's target changed or can't be read, the seat stays up with decision
+  `guard-holds`, and its idle time starts over. That is a refusal, not a failed pass, so it never counts toward the
+  breaker.
 
 The rig's declared repositories and knowledge path are shared guards: one dirty
 or unreadable declared path holds back every seat in that rig. A seat's own working directory
@@ -63,7 +77,8 @@ For each eligible seat, after the threshold elapses:
 The session record, conversation, pane and scrollback, state directory and
 workspace survive. `rig seat status` and `rig ps --nodes` distinguish standby from
 an explicit stop. Standby does not degrade an otherwise running rig. A rig with
-only standby seats reports zero running seats, but queued work can still resume one.
+only standby seats reports zero running seats, but queued work, a send to the seat, a reminder or `rig launch` can
+still resume one.
 
 ## Configuration
 
@@ -98,8 +113,12 @@ Every pass writes to the append-only `events` table as `seat.reaped`:
 | `terminal` | the reaper self-terminated | `decision`: `failed-passes` or `stop_uncertain`; older ledgers may also hold `reap-cap` |
 
 Decision values are `would-reap-observe`, `pending-work`, `dirty-workspace`,
-`defer-probe-failed`, `ineligible`, `post-compact-stage-owed`, and `reap-cap` when
-the rolling limit first pauses reaping. The same `events` ledger that records `session.stopped` carries
+`defer-probe-failed`, `ineligible`, `post-compact-stage-owed`, `input-not-empty` (the input box has text or
+couldn't be read), `guard-holds` (the seat's typing protection or guard refused the stop), `activity-moved` (the seat
+started working again as the stop began, so it was refused before any signal), `pane-option-unrestored` (the stop was
+refused before any signal, but the pane's `remain-on-exit` option couldn't be confirmed as put back), and `reap-cap`
+when the rolling limit first pauses reaping. For an awake `on_demand` seat, `rig seat status` shows the latest of
+these as "Not asleep now" in plain words. The same `events` ledger that records `session.stopped` carries
 the receipts; no separate notification is sent per seat in this slice.
 
 ## Circuit breaker and escalation
