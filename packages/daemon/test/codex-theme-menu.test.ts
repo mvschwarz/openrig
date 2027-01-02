@@ -21,7 +21,30 @@ const filtered = theme.replace("Type to filter themes...", "Ordinary synthetic p
 // 94-140 where the preview narrows the list) or the themes path doesn't start with ~, the line under the header is this instead.
 const narrow = theme.replace("Custom .tmTheme files can be added to the ~/.codex/themes directory.", "Move up/down to live preview themes");
 
+// Its side-by-side layout (theme_picker.rs at 0.171.0, about 94 columns or wider): once a filter leaves a handful of themes, the preview
+// beside the list can share the title and subtitle rows, drawn after them on the same line.
+const preview = ["  12  fn greet(name: &str) -> String {", "  13 -    format!(\"Hello, {}!\", name)"];
+const wide = theme
+  .replace("  Select Syntax Theme", "  Select Syntax Theme" + " ".repeat(40) + preview[0])
+  .replace("  Custom .tmTheme files can be added to the ~/.codex/themes directory.", "  Custom .tmTheme files can be added to the ~/.codex/themes directory." + "   " + preview[1]);
+const wideNarrow = narrow
+  .replace("  Select Syntax Theme", "  Select Syntax Theme" + " ".repeat(40) + preview[0])
+  .replace("  Move up/down to live preview themes", "  Move up/down to live preview themes" + " ".repeat(30) + preview[1]);
+// A filter holding exactly the title: the real header is the one with a subtitle under it.
+const titleInFilter = theme.replace("Type to filter themes...", "Select Syntax Theme");
+
 describe("Codex's theme picker", () => {
+  it.each([
+    ["the wide layout, the preview on the title and subtitle rows", wide],
+    ["the wide layout in its narrow form", wideNarrow],
+    ["a filter holding exactly the title", titleInFilter],
+  ])("recognizes %s", (_name, pane) => {
+    expect(currentCodexThemePicker(pane)).toBe("Select Syntax Theme");
+    expect(classifyPaneActivity(pane, { runtime: "codex" }).reason).toBe("selection_prompt");
+  });
+  it("a title with other words after it, with no gap, isn't the header", () => {
+    expect(currentCodexThemePicker(theme.replace("  Select Syntax Theme", "  Select Syntax Themes"))).toBeNull();
+  });
   it("recognizes its narrow form too, with the other line under the header", () => {
     expect(currentCodexThemePicker(narrow)).toBe("Select Syntax Theme");
     expect(classifyPaneActivity(narrow, { runtime: "codex" }).reason).toBe("selection_prompt");
