@@ -1272,6 +1272,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   let persistedFreshPodLaunch: RestoreOrchestratorDeps["freshLaunch"];
   let persistedFreshPodLaunchAvailable: ((rigId: string, nodeId: string) => boolean) | undefined;
   let persistedSeatSkillSelection: RestoreOrchestratorDeps["seatSkillSelection"];
+  let persistedStartupSelection: import("./domain/startup-selection.js").ResolveStartupSelection | undefined;
   let persistedClaudeFragmentSelection: RestoreOrchestratorDeps["resolveClaudeFragments"];
   let persistedArmSeatContinuity: RestoreOrchestratorDeps["armContinuity"];
   let waitForPoolAfterDown: RestoreOrchestratorDeps["awaitSeatPoolSettlements"];
@@ -1295,6 +1296,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     seatSkillSelection: async (rigId, nodeId) => persistedSeatSkillSelection
       ? persistedSeatSkillSelection(rigId, nodeId)
       : { ok: false, reason: "the pod instantiator is not ready" },
+    resolveStartupSelection: (rigId, nodeId) => persistedStartupSelection?.(rigId, nodeId) ?? Promise.resolve({ ok: false, reason: "the pod instantiator is not ready" }),
     resolveClaudeFragments,
     armContinuity: async (rigId, nodeId) => persistedArmSeatContinuity ? persistedArmSeatContinuity(rigId, nodeId) : null,
     harnessNotStartedNotice: (input) => noticeHarnessNotStarted(db, queueRepoInstance, input),
@@ -1849,6 +1851,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   persistedFreshPodLaunchAvailable = (rigId, nodeId) => podInstantiator.canLaunchPersistedFresh(rigId, nodeId);
   persistedSeatSkillSelection = (rigId, nodeId) => podInstantiator.seatSkillSelection(rigId, nodeId);
   persistedClaudeFragmentSelection = podInstantiator.seatClaudeFragments;
+  persistedStartupSelection = podInstantiator.seatStartupSelection;
   // A start that is not the first (a restore, a fresh launch) arms the seat's continuity notice the way the first start does:
   // the strategy as the spec says today, reconciled by the seat's stable session name (one job, never a duplicate).
   persistedArmSeatContinuity = async (rigId, nodeId) => {

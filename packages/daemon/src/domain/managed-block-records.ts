@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import type Database from "better-sqlite3";
-import { damagedManagedBlockNote, frameManagedBlockBody, managedBlockBodyMatches, managedBlockStanding, mergeManagedBlock, pruneManagedBlockCopies,
+import { findManagedBlocks, damagedManagedBlockNote, frameManagedBlockBody, managedBlockBodyMatches, managedBlockStanding, mergeManagedBlock, pruneManagedBlockCopies,
   withCanonicalMarkers, type ManagedBlockMergeFsOps, type ManagedBlockStanding } from "./managed-blocks.js";
 
 /** #2456: OpenRig's record of what it last wrote in each managed guidance block, so a later start, exact resume, handover
@@ -159,4 +159,31 @@ export function writeManagedGuidanceBlock(files: ManagedBlockMergeFsOps, targetP
   if (!merge()) return false;
   recordManagedBlockWrite(opts.records, targetPath, blockId, content, opts.warnings);
   return true;
+}
+
+/** Remove only deselected blocks whose body still matches our recorded write. Other bytes stay verbatim. */
+export function removeDeselectedGuidance(files: ManagedBlockMergeFsOps, targetPath: string, blockIds: readonly string[],
+  records: ManagedBlockRecords, warnings: string[]): void {
+  try {
+    if (!files.exists(targetPath)) return;
+    const original = files.readFile(targetPath);
+    const edits: Array<{ start: number; end: number }> = [];
+    for (const id of new Set(blockIds)) {
+      const found = findManagedBlocks(original, id);
+      if (!found.blocks.length && !found.unpaired) continue;
+      let recorded: string | undefined;
+      try { recorded = records.get(targetPath, id); } catch { /* unconfirmed: keep */ }
+      let kept = found.unpaired > 0;
+      for (const block of found.blocks) {
+        if (recorded !== undefined && managedBlockBodyHash(block.body) === recorded) edits.push(block);
+        else kept = true;
+      }
+      if (kept) warnings.push(`guidance_block_deselected_kept: ${targetPath}: ${id} is no longer selected, but its block was edited or its write cannot be confirmed; left in place`);
+    }
+    let result = original;
+    for (const edit of edits.sort((a, b) => b.start - a.start)) result = result.slice(0, edit.start) + result.slice(edit.end);
+    if (result !== original) files.writeFile(targetPath, result);
+  } catch {
+    warnings.push(`guidance_blocks_deselected_not_removed: ${targetPath}: couldn't inspect or remove deselected guidance; left in place`);
+  }
 }

@@ -1,3 +1,4 @@
+import { inspectStartupSelection, type ResolveStartupSelection } from "./startup-selection.js";
 import { claudeSideloadEnabled, selectedCorePluginDir, pluginPathsOf } from "./claude-core-plugin-env.js";
 import { conversationRecordLine, type PiRestoreForecast } from "./pi-conversation-record.js";
 import type { DesiredClaudeActivityHooks } from "./desired-claude-activity-hooks.js";
@@ -228,6 +229,7 @@ function restoreStopsWithoutResumeToken(node: NodeInventoryEntry): boolean {
 }
 
 export interface RestoreCheckDeps {
+  startupSelections?: ReadonlyMap<string, Awaited<ReturnType<typeof inspectStartupSelection>>>;
   /** Get all rigs as summaries */
   listRigs: () => Array<{ rigId: string; name: string; hasServices?: boolean }>;
   /** Get node inventory for a rig (ADR-0002: NodeInventory projection) */
@@ -322,6 +324,23 @@ export class RestoreCheckService {
    * Compute scoped restore checks and recovery guidance from daemon, rig and
    * seat evidence without launching occupants.
    */
+  /** Keep the saved replay diagnosis, and name startup files today's explicit fresh launch would deselect. */
+  async checkWithStartupSelection(opts: RestoreCheckOpts, resolve: ResolveStartupSelection) {
+    const selections = new Map<string, Awaited<ReturnType<typeof inspectStartupSelection>>>();
+    for (const rig of this.deps.listRigs().filter(rig => !opts.rig || rig.name === opts.rig || rig.rigId === opts.rig)) {
+      for (const node of this.deps.getNodeInventory(rig.rigId)) {
+        if (!node.nodeId) continue;
+        const saved = this.deps.getStartupContext(node.nodeId);
+        if (saved.status !== "ok") continue;
+        const selection = await inspectStartupSelection(resolve, rig.rigId, node.nodeId,
+          saved.resolvedStartupFiles as import("./runtime-adapter.js").ResolvedStartupFile[],
+          saved.projectionEntries as import("./projection-planner.js").ProjectionEntry[]);
+        selections.set(node.nodeId, selection);
+      }
+    }
+    return new RestoreCheckService({ ...this.deps, startupSelections: selections }).check(opts);
+  }
+
   check(opts: RestoreCheckOpts): RestoreCheckResult {
     const checks: CheckEntry[] = [];
     // rev1-r2 no-false-ready: ready-seat caveat signals that default compact
@@ -1204,6 +1223,9 @@ export class RestoreCheckService {
           : entry
       )),
     };
+    const selection = this.deps.startupSelections?.get(node.nodeId);
+    const selectionNote = selection?.removed.length ? `; no longer selected for explicit fresh launch: ${selection.removed.join(", ")}` : "";
+    const selectionWarnings = selection?.warnings.length ? `; ${selection.warnings.join("; ")}` : "";
     const missingRequired = startupContext.resolvedStartupFiles.filter((file) => file.required && !this.deps.exists(file.absolutePath));
     const missingOptional = startupContext.resolvedStartupFiles.filter((file) => !file.required && !this.deps.exists(file.absolutePath));
     const missingProjectionEntries = startupContext.projectionEntries.filter((entry) => !this.deps.exists(entry.absolutePath));
@@ -1226,8 +1248,8 @@ export class RestoreCheckService {
       return {
         check: {
           check,
-          status: "green",
-          evidence: `Startup context present for node ${node.nodeId}; ${detailParts.join("; ")}`,
+          status: selectionNote ? "yellow" : "green",
+          evidence: `Startup context present for node ${node.nodeId}; ${detailParts.join("; ")}${selectionNote}${selectionWarnings}`,
           remediation: "",
         },
       };
@@ -1249,7 +1271,7 @@ export class RestoreCheckService {
       check: {
         check,
         status,
-        evidence: `Startup context present for node ${node.nodeId}, but replay inputs are incomplete: ${evidenceParts.join("; ")}`,
+        evidence: `Startup context present for node ${node.nodeId}, but replay inputs are incomplete: ${evidenceParts.join("; ")}${selectionNote}${selectionWarnings}`,
         remediation: `Restore or recreate the missing startup inputs from the rig or agent spec before trusting replay: ${[
           ...missingRequired.map((file) => file.absolutePath),
           ...missingOptional.map((file) => file.absolutePath),

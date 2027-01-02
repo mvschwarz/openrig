@@ -14,3 +14,10 @@ export function seatSkillsPointerStartupFile(): ResolvedStartupFile {
     appliesOn: ["fresh_start", "restore"],
   };
 }
+
+/** The native per-seat startup entries shared by initial and explicit fresh launches. */
+export function seatSkillsStartupFiles(runtime: string, paths?: { root: string; catalogPath: string }): ResolvedStartupFile[] {
+  if (!paths || (runtime !== "codex" && runtime !== "claude-code")) return [];
+  const pointer = seatSkillsPointerStartupFile();
+  return runtime === "codex" ? [pointer, { ...pointer, absolutePath: paths.catalogPath, ownerRoot: paths.root, deliveryHint: "send_text" }] : [pointer];
+}

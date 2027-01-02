@@ -1,3 +1,4 @@
+import { withFreshStartupSelection } from "../domain/restore-plan-preview.js";
 import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-capture.js";
 import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
@@ -286,11 +287,10 @@ rigsRoutes.post("/:id/launch-plan", async (c) => {
 
   const snapshotRepo = c.get("snapshotRepo" as never) as SnapshotRepository;
   const snapshot = snapshotRepo.findLatestRestoreUsable(rig.rig.id) ?? null;
-  return c.json(
-    buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
-    piRestoreForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined)),
-    200,
-  );
+  const preview = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo.db, rig, snapshot), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
+    piRestoreForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined));
+  const resolver = c.get("podInstantiator" as never) as import("../domain/rigspec-instantiator.js").PodRigInstantiator | undefined;
+  return c.json(freshLogicalIds?.length && resolver ? await withFreshStartupSelection(preview, rig, snapshot, resolver.seatStartupSelection, repo.db, freshLogicalIds) : preview, 200);
 });
 
 rigsRoutes.post("/", async (c) => {
@@ -698,8 +698,10 @@ rigsRoutes.post("/:id/up", async (c) => {
   // OPR.0.3.4.4 — read-only plan gate BEFORE the auto-rehydrate capture
   // (the capture is itself a mutation) and before restoreOrch.restore().
   if (plan) {
-    return c.json(buildRestorePlanPreview(rig, snapshot ?? null, collectPreviewSessionRows(repo.db, rig, snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
-    piRestoreForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined)), 200);
+    const preview = buildRestorePlanPreview(rig, snapshot ?? null, collectPreviewSessionRows(repo.db, rig, snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(repo.db, rig.rig.id), undefined, undefined, readRestorePoolState(repo.db, rig.nodes), seatsStoppedBeforeStart(repo.db, rig.nodes.map((node) => node.id)),
+      piRestoreForecast(repo.db, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined));
+    const resolver = c.get("podInstantiator" as never) as import("../domain/rigspec-instantiator.js").PodRigInstantiator | undefined;
+    return c.json(freshLogicalIds?.length && resolver ? await withFreshStartupSelection(preview, rig, snapshot ?? null, resolver.seatStartupSelection, repo.db, freshLogicalIds) : preview, 200);
   }
 
   if (!snapshot) {

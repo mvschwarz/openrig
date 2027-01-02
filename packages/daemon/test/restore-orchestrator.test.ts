@@ -150,6 +150,7 @@ describe("RestoreOrchestrator", () => {
   function createOrchestrator(opts?: {
     seatSkillSelection?: RestoreOrchestratorDeps["seatSkillSelection"];
     resolveClaudeFragments?: RestoreOrchestratorDeps["resolveClaudeFragments"];
+    resolveStartupSelection?: RestoreOrchestratorDeps["resolveStartupSelection"];
     tmux?: TmuxAdapter;
     claude?: ClaudeResumeAdapter;
     codex?: CodexResumeAdapter;
@@ -176,6 +177,7 @@ describe("RestoreOrchestrator", () => {
       freshLaunchAvailable: opts?.freshLaunchAvailable,
       seatSkillSelection: opts?.seatSkillSelection,
       resolveClaudeFragments: opts?.resolveClaudeFragments,
+      resolveStartupSelection: opts?.resolveStartupSelection,
       harnessNotStartedNotice: opts?.harnessNotStartedNotice,
       armContinuity: opts?.armContinuity,
       transcriptStore: opts?.transcriptStore,
@@ -231,6 +233,65 @@ describe("RestoreOrchestrator", () => {
         });
       }
     } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true])("refreshes startup selection only for explicit fresh, not exact resume: fresh=%s", async fresh => {
+    const snapshot = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code", cwd: "/tmp" }],
+      edges: [], resumeType: "claude_id", resumeToken: "saved-conversation", withCheckpoint: "worker" });
+    const worker = snapshot.data.nodes[0];
+    const oldFile = { path: "old.md", absolutePath: "/old.md", ownerRoot: "/", deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] };
+    const newFile = { ...oldFile, path: "new.md", absolutePath: "/new.md" };
+    updateSnapshotData(snapshot, data => { data.nodeStartupContext = { [worker.id]: {
+      runtime: "claude-code", projectionEntries: [], resolvedStartupFiles: [oldFile], startupActions: [],
+    } }; });
+    const action = { type: "send_text", value: "source text", phase: "after_ready", appliesOn: ["fresh_start"], idempotent: true } as const;
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "fixture", pods: [{ id: "dev", label: "Dev",
+      members: [{ id: "worker", agentRef: "local:.", profile: "default", runtime: "claude-code", cwd: "." }] }] },
+      startupTextOverrides: [{ before: action, value: "seat override" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json=? WHERE id=?").run(JSON.stringify(recipe), worker.id);
+    const resolve = vi.fn(async () => ({ ok: true as const, files: [newFile], guidance: [], actions: [{ ...action, appliesOn: [...action.appliesOn] }] }));
+    const tmux = mockTmux();
+    const adapters = mockFreshAdapters();
+    const result = await createOrchestrator({ tmux, resolveStartupSelection: resolve }).restore(snapshot.id, {
+      adapters, freshLogicalIds: fresh ? ["worker"] : [], fsOps: { exists: p => p !== "/old.md" },
+    });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(resolve).toHaveBeenCalledTimes(fresh ? 1 : 0);
+    if (fresh) {
+      expect(vi.mocked(adapters["claude-code"].deliverStartup).mock.calls.some(call => (call[0] as any[]).some(file => file.absolutePath === newFile.absolutePath))).toBe(true);
+      const saved = db.prepare("SELECT resolved_files_json FROM node_startup_context WHERE node_id=?").get(worker.id) as { resolved_files_json: string };
+      expect(JSON.parse(saved.resolved_files_json)).toEqual([newFile]);
+      expect(vi.mocked(tmux.sendText).mock.calls.some(call => call[1] === "seat override")).toBe(true);
+    }
+  });
+
+  it("explicit fresh fallback applies a later saved text override to an older snapshot", async () => {
+    const snapshot = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code", cwd: "/tmp" }],
+      edges: [], resumeType: "claude_id", resumeToken: "old", withCheckpoint: "worker" });
+    const worker = snapshot.data.nodes[0];
+    const action = { type: "send_text", value: "original", phase: "after_ready", appliesOn: ["fresh_start"], idempotent: true };
+    updateSnapshotData(snapshot, data => { data.nodeStartupContext = { [worker.id]: { runtime: "claude-code", projectionEntries: [], resolvedStartupFiles: [], startupActions: [action as any] } }; });
+    db.prepare("UPDATE nodes SET launch_recipe_json=? WHERE id=?").run(JSON.stringify({ version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "fixture", pods: [{ id: "dev", label: "Dev", members: [{ id: "worker", agentRef: "local:.", profile: "default", runtime: "claude-code", cwd: "." }] }] },
+      startupTextOverrides: [{ before: action, value: "later override" }] }), worker.id);
+    const tmux = mockTmux();
+    const result = await createOrchestrator({ tmux, resolveStartupSelection: async () => ({ ok: false, reason: "unavailable" }) }).restore(snapshot.id, { adapters: mockFreshAdapters(), freshLogicalIds: ["worker"] });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(vi.mocked(tmux.sendText).mock.calls.some(call => call[1] === "later override")).toBe(true);
+  });
+
+  it.each([false, true])("fresh prevalidation uses current guidance projections: missing current=%s", async missing => {
+    const snapshot = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code", cwd: "/tmp" }],
+      edges: [], resumeType: "claude_id", resumeToken: "old", withCheckpoint: "worker" });
+    const worker = snapshot.data.nodes[0];
+    const entry = { category: "guidance" as const, effectiveId: "role", sourceSpec: "fixture", sourcePath: "/", resourcePath: "role.md", absolutePath: "/old-guidance", mergeStrategy: "managed_block" as const, classification: "safe_projection" as const };
+    updateSnapshotData(snapshot, data => { data.nodeStartupContext = { [worker.id]: { runtime: "claude-code", projectionEntries: [entry], resolvedStartupFiles: [], startupActions: [] } }; });
+    const result = await createOrchestrator({ resolveStartupSelection: async () => ({ ok: true, files: [], guidance: [{ ...entry, absolutePath: "/new-guidance" }], actions: [] }) }).restore(snapshot.id, {
+      adapters: mockFreshAdapters(), freshLogicalIds: ["worker"], fsOps: { exists: p => p !== "/old-guidance" && (!missing || p !== "/new-guidance") },
+    });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    const warnings = result.ok ? result.result.warnings : [];
+    expect(warnings).not.toContainEqual(expect.stringContaining("projection_drift: entry missing for worker: /old-guidance"));
+    expect(warnings.some(w => w.includes("projection_drift: entry missing for worker: /new-guidance"))).toBe(missing);
   });
 
   it("uses today's Claude fragments when an explicitly fresh seat also restores a checkpoint", async () => {
@@ -7075,7 +7136,7 @@ describe("RestoreOrchestrator", () => {
     });
   });
 
-  it("fresh-primed restore replays snapshot text without a later live override", async () => {
+  it("explicit fresh restore applies later text overrides to saved snapshot inputs", async () => {
     const rig = rigRepo.createRig("test-rig");
     db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-snapshot", rig.id, "Dev");
     const node = rigRepo.addNode(rig.id, "dev.design", { runtime: "claude-code", podId: "pod-snapshot" });
@@ -7088,7 +7149,7 @@ describe("RestoreOrchestrator", () => {
       { id: "design", agentRef: "local:agents/design", profile: "default", runtime: "claude-code", cwd: "." }], edges: [] }] },
       startupTextOverrides: [{ before: action, value: "later replacement" }] };
     db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), node.id);
-    expect(rigRepo.getNodeLaunchRecipe(node.id)).toEqual(recipe); // the later override is really there to be ignored
+    expect(rigRepo.getNodeLaunchRecipe(node.id)).toEqual(recipe); // explicit fresh keeps this later seat-owned override
     sessionRegistry.updateStatus(session.id, "exited");
     db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
     const tmux = mockTmux();
@@ -7099,8 +7160,8 @@ describe("RestoreOrchestrator", () => {
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.result.nodes[0]?.status).toBe("fresh-primed");
     const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
-    expect(sent).toContain("captured text");
-    expect(sent).not.toContain("later replacement");
+    expect(sent).not.toContain("captured text");
+    expect(sent).toContain("later replacement");
   });
 
   it("reports attention_required when a fresh pod-aware launch has no startup context", async () => {

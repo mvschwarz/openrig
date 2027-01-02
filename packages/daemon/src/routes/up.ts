@@ -1,3 +1,4 @@
+import { withFreshStartupSelection } from "../domain/restore-plan-preview.js";
 import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import nodePath from "node:path";
 import { readSeatEnvOverride } from "../domain/seat-env.js";
@@ -101,6 +102,7 @@ function getDeps(c: { get: (key: string) => unknown }) {
     bootstrapOrchestrator: c.get("bootstrapOrchestrator" as never) as BootstrapOrchestrator,
     bootstrapRepo: c.get("bootstrapRepo" as never) as BootstrapRepository,
     eventBus: c.get("eventBus" as never) as EventBus,
+    podInstantiator: c.get("podInstantiator" as never) as import("../domain/rigspec-instantiator.js").PodRigInstantiator | undefined,
     upRouter: c.get("upRouter" as never) as UpCommandRouter,
     rigRepo: c.get("rigRepo" as never) as RigRepository,
     snapshotRepo: c.get("snapshotRepo" as never) as SnapshotRepository,
@@ -153,7 +155,9 @@ async function restoreByRigId(rigId: string, rigName: string | null, deps: Retur
       planRestorePermission(snapshotRepo.db, { ...seat, restorePosture: () => restorer.resolveRestorePosture(seat.nodeId, rig.rig.id) }) : undefined;
     // #5224: a tokenless Pi occupant whose own launch named a session file Pi has written, which restore resumes.
     const writtenConversation = piRestoreForecast(snapshotRepo.db, deps.runtimeAdapters);
-    return c.json(buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf, readRestorePoolState(snapshotRepo.db, rig.nodes), seatsStoppedBeforeStart(snapshotRepo.db, rig.nodes.map((node) => node.id)), writtenConversation), 200);
+    const preview = buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf, readRestorePoolState(snapshotRepo.db, rig.nodes), seatsStoppedBeforeStart(snapshotRepo.db, rig.nodes.map((node) => node.id)), writtenConversation);
+    const resolver = deps.podInstantiator;
+    return c.json(freshLogicalIds?.length && resolver ? await withFreshStartupSelection(preview, rig, choice.snapshot ?? null, resolver.seatStartupSelection, snapshotRepo.db, freshLogicalIds) : preview, 200);
   }
 
   const fs = await import("node:fs");

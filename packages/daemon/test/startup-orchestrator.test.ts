@@ -1,3 +1,4 @@
+import { managedBlockText } from "../src/domain/managed-blocks.js";
 import { nativeSessionsForNode } from "../src/domain/native-session-history.js";
 import * as codexConfig from "../src/domain/codex-network-default.js";
 import { codexGuidanceSettings } from "../src/domain/codex-guidance-budget.js";
@@ -644,6 +645,24 @@ describe("StartupOrchestrator", () => {
       expect(await createOrchestrator().startNode(input)).toMatchObject({ ok: true, startupStatus: "ready" });
       expect(adapter.project).toHaveBeenCalledTimes(preserveStartupContext ? 0 : 1);
     });
+  });
+
+  it.each(["linked-workspace", "terminal", "community"])("deselected cleanup respects actual runtime target: %s", async mode => {
+    const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "deselected-target-"));
+    try {
+      const real = nodePath.join(root, "real"), linked = nodePath.join(root, "linked");
+      nodeFs.mkdirSync(real); nodeFs.symlinkSync(real, linked);
+      const cwd = mode === "linked-workspace" ? linked : real;
+      const runtime = mode === "linked-workspace" ? "claude-code" : mode === "terminal" ? "terminal" : "synth";
+      const target = nodePath.join(cwd, runtime === "claude-code" ? "CLAUDE.md" : "AGENTS.md");
+      const text = `owner\n${managedBlockText("old.md", "old body")}\nafter`;
+      nodeFs.writeFileSync(target, text); managedBlockRecords(db).set(target, "old.md", "old body");
+      const seed = seedSession();
+      const result = await createOrchestrator().startNode(makeInput(seed, { adapter: mockAdapter({ runtime }),
+        binding: { ...makeBinding(), cwd }, deselectedGuidance: ["old.md"] }));
+      expect(nodeFs.readFileSync(target, "utf8")).toBe(mode === "linked-workspace" ? "owner\n\nafter" : text);
+      expect(result.warnings ?? []).not.toContainEqual(expect.stringContaining("shared by a link"));
+    } finally { nodeFs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it("community contract: launch surfaces undelivered startup files without placing or pasting them", async () => {

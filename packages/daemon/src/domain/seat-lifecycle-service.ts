@@ -1,3 +1,4 @@
+import { refreshStartupSelection, type ResolveStartupSelection } from "./startup-selection.js";
 import { isStandbyStopReason } from "./seat-standby.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { claudePostureFlag } from "../adapters/yolo-mode.js";
@@ -152,6 +153,7 @@ export interface SeatLifecycleDeps {
   startupOrchestrator?: StartupOrchestrator;
   /** Existing pane-only idle and composer reads; automatic continuation never types over a draft. */
   startupTransport?: Pick<import("./session-transport.js").SessionTransport, "waitUntilIdle" | "claudeComposerEmpty">;
+  resolveStartupSelection?: ResolveStartupSelection;
   inspectStartupActions?: (rigId: string, nodeId: string) => Promise<import("./types.js").StartupAction[] | null>;
   /** Arms the seat's continuity notice (its `managed-compaction` or `apprentice-handover` jobs) for the occupant a fresh launch just
    *  started, reconciled by the seat's stable address. Resolves to a warning to report, or null. A failure never fails the launch. */
@@ -490,6 +492,7 @@ type FreshStartupFileCheck = { path: string; status: "readable" | "missing" | "u
 export class SeatLifecycleService {
   private readonly db: Database.Database;
   private readonly startupTransport: SeatLifecycleDeps["startupTransport"];
+  private readonly resolveStartupSelection: ResolveStartupSelection | undefined;
   private readonly inspectStartupActions: SeatLifecycleDeps["inspectStartupActions"];
   private readonly rigRepo: RigRepository;
   private readonly sessionRegistry: SessionRegistry;
@@ -520,6 +523,7 @@ export class SeatLifecycleService {
     this.db = deps.db;
     this.startupTransport = deps.startupTransport;
     this.inspectStartupActions = deps.inspectStartupActions;
+    this.resolveStartupSelection = deps.resolveStartupSelection;
     this.rigRepo = deps.rigRepo;
     this.sessionRegistry = deps.sessionRegistry;
     this.eventBus = deps.eventBus;
@@ -2162,7 +2166,7 @@ export class SeatLifecycleService {
    * Reads only: callers receive no reservation or launch guarantee. Execution repeats
    * this resolution under its lifecycle lock rather than trusting an earlier plan.
    */
-  private resolveFreshLaunch(resolved: ResolvedSeat, seatRef: string) {
+  private async resolveFreshLaunch(resolved: ResolvedSeat, seatRef: string) {
     const seat = this.describe(resolved);
     const rig = this.rigRepo.getRig(seat.rigId);
     const node = rig?.nodes.find((candidate) => candidate.id === seat.nodeId);
@@ -2195,7 +2199,11 @@ export class SeatLifecycleService {
 
     const canonicalSessionName = deriveCanonicalFromEntry(resolved.entry)
       ?? deriveSessionName(seat.rigName, seat.logicalId);
-    return { ok: true as const, resolved, seat, rig, node, adapter, startup: startup.context, canonicalSessionName, nodeLauncher: this.nodeLauncher, startupOrchestrator: this.startupOrchestrator };
+    const selectionWarnings: string[] = [];
+    const refreshed = await refreshStartupSelection(startup.context, this.resolveStartupSelection, seat.rigId, node.id, selectionWarnings);
+    return { ok: true as const, resolved, seat, rig, node, adapter, startup: { ...startup.context, ...refreshed, hash: refreshed.selection.source === "current"
+      ? createHash("sha256").update(JSON.stringify([JSON.stringify(refreshed.plan.entries), JSON.stringify(refreshed.resolvedStartupFiles), JSON.stringify(refreshed.startupActions), startup.context.runtime])).digest("hex") : startup.context.hash }, selectionWarnings,
+      canonicalSessionName, nodeLauncher: this.nodeLauncher, startupOrchestrator: this.startupOrchestrator };
   }
 
   /**
@@ -2396,11 +2404,11 @@ export class SeatLifecycleService {
     if (!input.fresh) return refusal({ ok: false, code: "fresh_required", message: "--plan requires --fresh." });
     const resolved = this.resolveSeat(input.seatRef);
     if ("code" in resolved) return refusal(resolved);
-    const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
+    const prepared = await this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return refusal(prepared);
     const { seat, rig, node, adapter, startup, canonicalSessionName } = prepared;
     const blockers: Array<{ code: string; message: string; guidance?: string }> = [];
-    const warnings = ["Snapshot only; execution resolves and validates again. Native readiness is not checked."];
+    const warnings = ["Snapshot only; execution resolves and validates again. Native readiness is not checked.", ...prepared.selectionWarnings];
     let complete = true;
     let unknownTmux = false;
     const fileChecks = this.freshStartupFileChecks(startup, adapter);
@@ -2454,7 +2462,7 @@ export class SeatLifecycleService {
       // OPR.0.7.0.9: what this seat's launch passes of its own additions (null when none).
       launchAdditions: node.runtime === "claude-code"
         ? seatLaunchAdditionsReport(seatSkillPaths({ rigId: seat.rigId, logicalId: node.logicalId, storageKey: node.seatStorageKey, runtime: "claude-code" })) : null,
-      startup: { fileChecks, projectionCount: startup.plan.entries.length,
+      startup: { selection: startup.selection, fileChecks, projectionCount: startup.plan.entries.length,
         fileCount: startup.resolvedStartupFiles.filter(f => f.appliesOn.includes("fresh_start")).length,
         actionCount: startup.startupActions.filter(a => a.appliesOn.includes("fresh_start")).length },
       // What `recap: true` would give this launch: the earlier session's recap, read from its record. Its presence says
@@ -2495,12 +2503,12 @@ export class SeatLifecycleService {
     if (guard && !guard.ownsLifecycle(resolved.nodeId)) {
       return guard.lifecycle([resolved.nodeId], () => this.launchFresh(input));
     }
-    const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
+    const prepared = await this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
     try { nodeLauncher.finishPendingSeatRename(node.id); }
     catch (error) { return { ok: false, code: "launch_failed", message: `Seat path move is unfinished; nothing launched: ${String(error)}` }; }
-    const viewWarnings: string[] = [];
+    const viewWarnings: string[] = [...prepared.selectionWarnings];
     const checkStartupFiles = () => {
       const checks = this.freshStartupFileChecks(startup, adapter);
       for (const file of checks) {
@@ -2790,7 +2798,8 @@ export class SeatLifecycleService {
       plan: startup.plan,
       resolvedStartupFiles: startup.resolvedStartupFiles,
       startupActions: startup.startupActions,
-      startupActionsSource: "saved",
+      startupActionsSource: startup.selection.source === "current" ? "resolved" : "saved",
+      deselectedGuidance: startup.deselectedGuidance,
       isRestore: false,
       refreshClaudeFragments: true,
       includeDurableObligations: true,

@@ -259,7 +259,7 @@ export function createRestoreCheckService(
 }
 
 // GET /api/restore-check?rig=<name>&noQueue=true&noHooks=true&compact=1
-restoreCheckRoutes.get("/", (c) => {
+restoreCheckRoutes.get("/", async (c) => {
   const deps = getDeps(c);
   const rigFilter = c.req.query("rig") ?? undefined;
   const noQueue = c.req.query("noQueue") === "true";
@@ -270,7 +270,9 @@ restoreCheckRoutes.get("/", (c) => {
 
   try {
     const service = createRestoreCheckService(deps.rigRepo, deps.snapshotRepo, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined);
-    const result = service.check({ rig: rigFilter, noQueue, noHooks, compact, includeReady });
+    const resolver = c.get("podInstantiator" as never) as import("../domain/rigspec-instantiator.js").PodRigInstantiator | undefined;
+    const opts = { rig: rigFilter, noQueue, noHooks, compact, includeReady };
+    const result = resolver ? await service.checkWithStartupSelection(opts, resolver.seatStartupSelection) : service.check(opts);
 
     if (compact) {
       const compactResult = {

@@ -1,6 +1,7 @@
+import { managedBlockRecords, removeDeselectedGuidance } from "./managed-block-records.js";
 import { TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, IDENTITY_ONLY_STARTUP_ASK } from "./startup-first-input.js";
 import fs from "node:fs";
-import { currentSessionIdentityAction } from "./session-identity-action.js";
+import { currentSessionIdentityAction, isSessionIdentityAction } from "./session-identity-action.js";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
 import { codexGuidanceWarning, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
@@ -50,7 +51,7 @@ import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkill
 import { claudeSideloadOffNotes, persistedActivityHooksSelected, pluginPathsOf, seatCorePluginSelection } from "./claude-core-plugin-env.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
 import { launchHeldMessagesNotice } from "./outbox-handler.js";
-import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
+import { guidanceFileSharedByLink, lstatLinkInfo, claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
 import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
@@ -244,6 +245,7 @@ export interface StartupInput {
   isRestore: boolean;
   /** Existing-seat fresh launch: resolve these Claude fragment types through today's agent spec. */
   refreshClaudeFragments?: boolean;
+  deselectedGuidance?: string[];
   /**
    * OPR.0.7.0.13: a fresh relaunch's decisions about the seat's own skills (seatSkillReplay): saved skill entries and
    * startup skill files that this start must not project or install again. They stay in the saved startup context.
@@ -730,6 +732,18 @@ export class StartupOrchestrator {
     // RestoreOrchestrator already reconciled Claude's saved activity selection before
     // native resume. OMP keeps its selected plugin manifest. Fresh launches still
     // project empty plans to support removal.
+    if (input.deselectedGuidance?.length && !input.adapter.environment) {
+      const repositoryGuidance = seatGuidanceFile(input.adapter.runtime, input.binding.cwd ?? input.plan.cwd, input.binding.claudeManagedBlockFile);
+      const recorded = input.adapter.runtime !== "claude-code" ? input.binding.guidanceFile : undefined;
+      const target = repositoryGuidance ? (recorded ?? repositoryGuidance) : null;
+      if (target) {
+        const info = lstatLinkInfo(target);
+        const shared = recorded ? guidanceFileSharedByLink(target, lstatLinkInfo) : info?.link || (info?.nlink ?? 1) > 1;
+        if (shared) warnings.push(`guidance_blocks_deselected_kept: ${target} is shared by a link; deselected blocks were left in place`);
+        else removeDeselectedGuidance({ exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8"),
+          writeFile: (p, text) => fs.writeFileSync(p, text) }, target, input.deselectedGuidance, managedBlockRecords(this.db), warnings);
+      }
+    }
     let projectionPlan = input.plan;
     if (input.continueFreshStartup && input.adapter.runtime === "claude-code") {
       // The native start already had its chance to refresh these files. A context continuation must not rewrite them.
@@ -2487,11 +2501,6 @@ export class StartupOrchestrator {
   private watchPromptSubmit(nodeId: string, sessionName: string): PromptSubmitWatch {
     return watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, nodeId, sessionName);
   }
-}
-
-function isSessionIdentityAction(action: StartupAction): boolean {
-  if (action.builtin === "session_identity") return true;
-  return action.type === "send_text" && typeof action.value === "string" && action.value.startsWith("OpenRig session identity:");
 }
 
 /** A classic launch's recorded `claude` lookup (seat-launch-environment's `claudeLookupFile`): a file's path, or the kind of

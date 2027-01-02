@@ -297,7 +297,7 @@ import { ProviderAccountAssignmentsRepository } from "./provider/provider-accoun
 import { ProviderAccountRefsRepository, type AccountRef } from "./provider/provider-account-refs.js";
 import type { RigSpec as PodRigSpec, RigSpecPod, RigSpecPodMember, SkillResource, StartupAction, StartupFile } from "./types.js";
 import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile } from "./runtime-adapter.js";
-import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
+import { seatSkillsPointerStartupFile, seatSkillsStartupFiles } from "./seat-skills-pointer.js";
 import { resolveConcreteHint } from "./runtime-adapter.js";
 import type { ProcessLimitsMode, SeatProcessLimitsNotice, SeatProcessLimitsProblem, TmuxAdapter } from "../adapters/tmux.js";
 /** #3253: a launch's limit outcome: the notice of a recovery that went on, or the problem a refused launch reports. */
@@ -2566,6 +2566,33 @@ export class PodRigInstantiator {
     } };
   }
 
+  private async starterStartupFiles(ref: RigSpecPodMember["starterRef"]): Promise<ResolvedStartupFile[]> {
+    if (!ref) return [];
+    const { AgentStarterResolver } = await import("./agent-starter-resolver.js");
+    return new AgentStarterResolver().resolveStarter(ref.name).files;
+  }
+
+  seatStartupSelection: import("./startup-selection.js").ResolveStartupSelection = async (rigId, nodeId) => {
+    const node = this.deps.rigRepo.getRig(rigId)?.nodes.find(candidate => candidate.id === nodeId);
+    const recipe = this.deps.rigRepo.getNodeLaunchRecipe(nodeId);
+    const context = node && recipe ? this.findMemberContext(recipe.rigSpec, node.logicalId) : null;
+    if (node && recipe && context && context.member.agentRef === "builtin:terminal") {
+      const member = this.persistedMember(node, context.member);
+      const layers = this.rigStartupLayers(recipe.rigSpec, recipe.rigRoot, rigId);
+      return { ok: true, files: this.buildTerminalResolvedStartupFiles(layers, recipe.rigRoot, context.pod, member), guidance: [],
+        actions: resolveStartup({ specStartup: { files: [], actions: [] }, profileStartup: undefined, rigCultureFile: layers.cultureFile,
+          rigStartup: layers.startup, podStartup: context.pod.startup, memberStartup: member.startup, operatorStartup: undefined }).actions };
+    }
+    const resolved = await this.resolvePersistedSeatConfig(rigId, nodeId, "current");
+    if (!resolved.ok) return resolved;
+    const planned = planProjection({ ...resolved, fsOps: this.deps.fsOps });
+    if (!planned.ok) return { ok: false, reason: planned.errors.join("; ") };
+    const files = this.dedupeProjectedManagedStartupFiles(planned.plan, resolved.startupFiles());
+    const nativeFiles = seatSkillsStartupFiles(node?.runtime ?? "", seatSkillPathsForNode(this.deps.db, nodeId));
+    return { ok: true, files: [...await this.starterStartupFiles(context?.member.starterRef), ...files, ...nativeFiles], guidance: planned.plan.entries.filter(entry => entry.category === "guidance"),
+      actions: resolved.config.startup.actions };
+  };
+
   /** Resolve today's recipe source for inspection without starting or changing the seat. */
   async inspectStartupActions(rigId: string, nodeId: string): Promise<StartupAction[] | null> {
     const node = this.deps.rigRepo.getRig(rigId)?.nodes.find(candidate => candidate.id === nodeId);
@@ -3120,13 +3147,8 @@ export class PodRigInstantiator {
     // OPR.0.7.0.13 (router, R1.1): the one-line seat-skills bootstrap is part of a seat's saved startup files whenever it
     // has its own skill storage. Each start decides from the person's saved answer whether to deliver it (startup
     // orchestrator), so a later yes or no applies to restores too; a Codex seat's startup catalog below is unchanged.
-    const bootstrapLine = seatSkills && (codexSeatSkillsRoot || claudeSeatSkillsRoot) ? [seatSkillsPointerStartupFile()] : [];
-    const dedupedResolvedFiles = codexSeatSkillsRoot && seatSkills
-      ? [...protectedFiltered, ...bootstrapLine, {
-        path: "openrig-seat-skills.md", absolutePath: seatSkills.catalogPath, ownerRoot: seatSkills.root,
-        deliveryHint: "send_text" as const, required: false, appliesOn: ["fresh_start", "restore"] as ("fresh_start" | "restore")[],
-      }]
-      : [...protectedFiltered, ...bootstrapLine];
+    const dedupedResolvedFiles = [...protectedFiltered,
+      ...seatSkillsStartupFiles(input.member.runtime, codexSeatSkillsRoot || claudeSeatSkillsRoot ? seatSkills : undefined)];
 
     // An agent image starts through the same native fork (see the session_source dispatch below).
     const startsAsClaudeFork = input.member.runtime === "claude-code"
@@ -3237,11 +3259,8 @@ export class PodRigInstantiator {
     // `deliverStartup` called) — load-bearing credential-safety contract.
     let starterArtifacts: import("./runtime-adapter.js").ResolvedStartupFile[] | undefined;
     if (input.member.starterRef) {
-      const { AgentStarterResolver } = await import("./agent-starter-resolver.js");
-      const resolver = new AgentStarterResolver();
       try {
-        const resolved = resolver.resolveStarter(input.member.starterRef.name);
-        starterArtifacts = resolved.files;
+        starterArtifacts = await this.starterStartupFiles(input.member.starterRef);
       } catch (err) {
         return {
           status: "failed",
