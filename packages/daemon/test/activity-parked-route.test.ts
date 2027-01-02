@@ -31,10 +31,13 @@ function makeApp(opts: { withDeps: boolean; rows?: Array<{ qitemId: string; stat
     if (opts.withDeps) {
       c.set("seatActivityService" as never, svc as never);
       c.set("queueRepo" as never, { listOpenObligations: () => opts.rows ?? [] } as never);
-      c.set("rigRepo" as never, { db: { prepare: (sql: string) => ({
-        get: () => ({ id: "rig-1", name: "v-openrig-build" }),
-        all: () => (sql.includes("SELECT name FROM rigs") ? [] : [{ node_id: SEAT, session_name: SESSION }]),
-      }) } } as never);
+      c.set("rigRepo" as never, {
+        findUnarchivedRigsByName: () => [{ id: "rig-1", name: "v-openrig-build", createdAt: "", updatedAt: "" }],
+        db: { prepare: (sql: string) => ({
+          get: () => (sql.includes("FROM rigs WHERE name") ? { id: "rig-1", name: "v-openrig-build" } : undefined),
+          all: () => (sql.includes("SELECT DISTINCT name FROM rigs") ? [] : [{ node_id: SEAT, session_name: SESSION }]),
+        }) },
+      } as never);
     }
     await next();
   });

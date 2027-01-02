@@ -1568,7 +1568,7 @@ activityRoutes.get("/parked", (c) => {
         parkWakeServedByOwnReminder?: (qitemId: string) => boolean;
       }
     | undefined;
-  const rigRepo = c.get("rigRepo" as never) as { db: import("better-sqlite3").Database } | undefined;
+  const rigRepo = c.get("rigRepo" as never) as (Pick<RigRepository, "db"> & Partial<Pick<RigRepository, "findUnarchivedRigsByName">>) | undefined;
   if (!oracle || !queueRepo || !rigRepo) {
     return c.json({
       ok: false,
@@ -1615,9 +1615,12 @@ activityRoutes.get("/parked", (c) => {
       error: "The parked diagnosis is rig-scoped and no rig coordinate could be resolved — pass ?rig=<name> (CLI: --rig), target a seat by its canonical session name (?seat=name@rig), or call from a seat shell so the session identity carries the rig.",
     }, 400);
   }
-  const rigRow = rigRepo.db.prepare("SELECT id, name FROM rigs WHERE name = ?").get(scope.rig) as { id: string; name: string } | undefined;
-  if (!rigRow) {
-    const known = (rigRepo.db.prepare("SELECT name FROM rigs ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
+  const liveRigs = typeof rigRepo.findUnarchivedRigsByName === "function"
+    ? rigRepo.findUnarchivedRigsByName(scope.rig)
+    : new RigRepository(rigRepo.db).findUnarchivedRigsByName(scope.rig);
+  const hasLiveRig = liveRigs.length > 0;
+  if (!hasLiveRig && !rigRepo.db.prepare("SELECT id FROM rigs WHERE name = ? LIMIT 1").get(scope.rig)) {
+    const known = (rigRepo.db.prepare("SELECT DISTINCT name FROM rigs ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
     return c.json({
       ok: false,
       code: "rig_not_found",
@@ -1625,18 +1628,21 @@ activityRoutes.get("/parked", (c) => {
     }, 404);
   }
 
-  const seats = rigRepo.db.prepare(`
-    SELECT n.id AS node_id, s.session_name AS session_name
-    FROM nodes n
-    JOIN rigs r ON r.id = n.rig_id
-    JOIN sessions s ON s.node_id = n.id
-      AND s.id = (SELECT s2.id FROM sessions s2 WHERE s2.node_id = n.id ORDER BY s2.id DESC LIMIT 1)
-    WHERE s.status = 'running' AND s.session_name IS NOT NULL AND r.name = ?
-  `).all(scope.rig) as Array<{ node_id: string; session_name: string }>;
+  const seats = rigRepo.db.prepare(
+    `${PARKED_SEATS_BASE_SQL} AND r.name = ?${hasLiveRig ? " AND r.archived_at IS NULL" : ""}`,
+  ).all(scope.rig) as Array<{ node_id: string; session_name: string }>;
 
   if (seatParam) {
     const physical = physicalSessionName(rigRepo.db, seatParam);
-    const match = seats.find((s) => s.node_id === seatParam || s.session_name === physical);
+    let match = seats.find((s) => s.node_id === seatParam || s.session_name === physical);
+    if (!match && hasLiveRig) {
+      const fallback = rigRepo.db.prepare(
+        `${PARKED_SEATS_BASE_SQL} AND r.name = ? AND (n.id = ? OR s.session_name = ?) ORDER BY r.created_at DESC, r.rowid DESC, s.id DESC LIMIT 1`,
+      ).get(scope.rig, seatParam, physical) as { node_id?: string; session_name?: string } | undefined;
+      if (fallback && (fallback.node_id === seatParam || fallback.session_name === physical) && typeof fallback.node_id === "string" && typeof fallback.session_name === "string") {
+        match = { node_id: fallback.node_id, session_name: fallback.session_name };
+      }
+    }
     if (!match) {
       return c.json({
         ok: false,
@@ -1659,6 +1665,14 @@ activityRoutes.get("/parked", (c) => {
     },
   });
 });
+
+const PARKED_SEATS_BASE_SQL = `
+  SELECT n.id AS node_id, s.session_name AS session_name
+  FROM nodes n
+  JOIN rigs r ON r.id = n.rig_id
+  JOIN sessions s ON s.node_id = n.id
+    AND s.id = (SELECT s2.id FROM sessions s2 WHERE s2.node_id = n.id ORDER BY s2.id DESC LIMIT 1)
+  WHERE s.status = 'running' AND s.session_name IS NOT NULL`;
 
 /** A prompt hook's own observation, recorded as it was reported: a fingerprint and byte length of the prompt the harness
  *  received, its native session and prompt or turn id, and the generation the hook ran as. It's raw evidence only: neither
