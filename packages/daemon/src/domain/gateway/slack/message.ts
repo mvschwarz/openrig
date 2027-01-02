@@ -262,7 +262,7 @@ export function escapeSlackText(text: string): string {
 }
 
 /** Decode Slack's three text escapes once. A literal "&lt;" arrives as "&amp;lt;". */
-function decodeSlackEscapes(text: string): string {
+export function decodeSlackEscapes(text: string): string {
   return text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
 

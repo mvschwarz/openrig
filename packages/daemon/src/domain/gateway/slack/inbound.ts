@@ -16,7 +16,7 @@ import type { SeenStore, DeadLetterStore, DeadLetterEntry } from "./state-store.
 import type { InboundQueuePort } from "./queue-access.js";
 import { createHash } from "node:crypto";
 import { ADMITTED_EVENT_TYPES } from "./capabilities.js";
-import { escapeSlackText, parseQuestionAction, redactSecrets, unescapeSlackText } from "./message.js";
+import { decodeSlackEscapes, escapeSlackText, parseQuestionAction, redactSecrets, unescapeSlackText } from "./message.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type RecordHumanAnswerResult } from "@openrig/work-rules/human-questions";
 import { BotLimiter, DEFAULT_MAX_PER_HOUR, DEFAULT_COOLDOWN_MINUTES, type BotLookup, type NamedBot } from "./bot-inbox.js";
 import { envelopeChannel, type EnvelopeForwarder } from "./forwarding.js";
@@ -830,7 +830,8 @@ export class InboundRouter {
     // A new post only: edits, deletions and joins are not delivered.
     if (ev.subtype && ev.subtype !== "bot_message") return { status: "ignored", reason: "subtype" };
     const files = Array.isArray(ev.files) ? ev.files : [];
-    const text = unescapeSlackText(String(ev.text ?? ""));
+    // Quoted in a code fence below, so a typed link needs no backslash to stay text.
+    const text = decodeSlackEscapes(String(ev.text ?? ""));
     if (!text.trim() && files.length === 0) return { status: "ignored", reason: "empty-text" };
     const eventId = this.inboundEventId(ev);
     if (!ev.ts || this.deps.seen.load().has(eventId)) return { status: "ignored", reason: "dup" };
