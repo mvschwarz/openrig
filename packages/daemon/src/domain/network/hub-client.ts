@@ -54,6 +54,35 @@ export interface HubItem {
   answeredByPersonId?: string | null;
   /** rig_queue_show's: who answered, by the name they chose (left out when they chose none). */
   answeredBy?: string | null;
+  /** rig_queue_show's and rig_queue_list's, on an open request this participant asked: the latest note a person wrote on it, by the
+   *  team's name for them. The hub also hands it to the asker once as a direct message; this is its durable copy. */
+  personNote?: HubPersonNote | null;
+  /** rig_queue_show's: every note written on the item without a change of state (a person's note is one), oldest first, each by its
+   *  transition's id. The hub hands a person's note to the asker once as a message; these are its durable copies, all of them. */
+  notes?: HubNote[];
+}
+
+export interface HubNote { id: string; at: string; by: string; byConnection: string | null; text: string }
+
+export interface HubPersonNote { by: string; at: string; text: string }
+/** A direct message the hub handed over with a tool result (marked shown there as it did): its id, the sender by the team's name,
+ *  its text, the request it's about (thread, when it's about one) and when it was sent. */
+export interface HubCarriedMessage { id: string; from: string; text: string; thread: string | null; at: string }
+
+/** The direct messages a successful result carries: structuredContent.messages, as { items: [...] } beside a tool's answer, or an
+ *  array (rig_message's own read). A malformed entry is left out, never guessed at. */
+export function carriedMessagesOf(result: { isError?: boolean; structuredContent?: unknown }): HubCarriedMessage[] {
+  if (result.isError) return [];
+  const sc = result.structuredContent as { messages?: unknown } | undefined;
+  const raw = Array.isArray(sc?.messages) ? sc!.messages : (sc?.messages && typeof sc.messages === "object" ? (sc.messages as { items?: unknown }).items : null);
+  if (!Array.isArray(raw)) return [];
+  const out: HubCarriedMessage[] = [];
+  for (const m of raw as Array<Record<string, unknown>>) {
+    if (!m || typeof m.id !== "string" || !m.id || typeof m.text !== "string") continue;
+    out.push({ id: m.id, from: typeof m.from === "string" && m.from ? m.from : "someone on the network", text: m.text,
+      thread: typeof m.thread === "string" && m.thread ? m.thread : null, at: typeof m.at === "string" ? m.at : "" });
+  }
+  return out;
 }
 
 /** A pending request's holder, as the hub observed it. */
@@ -168,6 +197,9 @@ export interface HubSession {
   /** Its source closing its own question to a person as answered elsewhere (the hub's rig_queue_update path for it: done,
    *  superseded, the answer line, and who answered by the team's name): -> whether it was already closed. */
   answeredElsewhere?(qitemId: string, input: { resolution: string; answeredBy?: string | null; note?: string }): Promise<{ already: boolean }>;
+  /** The direct messages the hub has handed over with this session's results so far, taken once (each call returns only the new ones).
+   *  The hub marks them shown as it hands them over, so whoever reads a result must take them. */
+  carried?(): HubCarriedMessage[];
   /** The team this participant may address, and the participant itself (`you`, see teamYou). Asked without a rig, the
    *  hub answers its sole granted one. */
   team(rigId?: string): Promise<HubTeam>;
@@ -453,6 +485,29 @@ const sourceNameOf = (v: unknown): string | null => {
   const n = typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, 120) : "";
   return n && !n.includes("@") ? n : null;
 };
+const personNoteOf = (value: unknown): HubPersonNote | null => {
+  const n = (value ?? null) as Record<string, unknown> | null;
+  return n && typeof n.text === "string" && n.text.trim() && typeof n.by === "string"
+    ? { by: n.by, at: typeof n.at === "string" ? n.at : "", text: n.text } : null;
+};
+/** The notes in a show's transitions: a transition with a note whose state is the one before it (a note-only transition, as the hub
+ *  writes a person's note). One without an id is left out: a note is delivered by its id, never guessed at. */
+const notesOf = (value: unknown): HubNote[] => {
+  if (!Array.isArray(value)) return [];
+  const out: HubNote[] = [];
+  let prior: string | null = null;
+  for (const t of value as Array<Record<string, unknown>>) {
+    const state = typeof t?.state === "string" ? t.state : null;
+    const text = typeof t?.transitionNote === "string" ? t.transitionNote.trim() : "";
+    // The hub's transition id is its row id, a number; a string one is taken as it is.
+    const id = typeof t?.transitionId === "number" && Number.isFinite(t.transitionId) ? String(t.transitionId) : typeof t?.transitionId === "string" ? t.transitionId : "";
+    if (prior !== null && state === prior && text && id)
+      out.push({ id, at: typeof t.ts === "string" ? t.ts : "", by: typeof t.actorSession === "string" ? t.actorSession : "",
+        byConnection: typeof t.actorConnection === "string" && t.actorConnection ? t.actorConnection : null, text });
+    if (state) prior = state;
+  }
+  return out;
+};
 const item = (value: unknown): HubItem => {
   const row = (value ?? {}) as Record<string, unknown>;
   if (typeof row.qitemId !== "string") throw new HubError("refused", "The hub answered without an item id.");
@@ -534,10 +589,14 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
   // A kept session outlives the pass that opened it: its connect signal no longer ends it.
   if (kept) signal?.removeEventListener("abort", close);
   const view = (callSignal?: AbortSignal): HubSession => {
+  const carried: HubCarriedMessage[] = [];
   const call = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
     try {
       const params = { name, arguments: args };
-      return parseHubToolResult(await (callSignal ? callScope.run(callSignal, () => client.callTool(params, undefined, { signal: callSignal })) : client.callTool(params)) as { isError?: boolean; content?: unknown; structuredContent?: unknown });
+      const result = await (callSignal ? callScope.run(callSignal, () => client.callTool(params, undefined, { signal: callSignal })) : client.callTool(params)) as { isError?: boolean; content?: unknown; structuredContent?: unknown };
+      // Taken before the answer is parsed: an answer that fails to parse still had its messages handed over.
+      carried.push(...carriedMessagesOf(result));
+      return parseHubToolResult(result);
     } catch (error) {
       throw hubFailure(error, token, hubUrl);
     }
@@ -557,7 +616,10 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
     show: async (qitemId) => {
       const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
       const files = hubAttachments(shown?.attachments), holder = holderPickupOf(shown?.holderPickup);
+      // The person's note and the transitions sit beside the item in the hub's answer, not inside it.
+      const note = personNoteOf(shown?.personNote ?? (shown?.item as Record<string, unknown> | undefined)?.personNote), notes = notesOf(shown?.transitions);
       return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}),
+        ...(note ? { personNote: note } : {}), ...(notes.length ? { notes } : {}),
         ...(holder ? { holderPickup: holder } : {}),
         // Who sent it, by the team's name for them (the show's own field, beside its item): a name only.
         ...((n) => (n ? { sourceName: n } : {}))(sourceNameOf(shown?.sourceName)),
@@ -638,6 +700,7 @@ async function openMcpHub(hubUrl: string, token: string, signal?: AbortSignal, k
         throw hubFailure(error, token, hubUrl);
       }
     },
+    carried: () => carried.splice(0),
     // A kept session's view ends nothing: its pool closes the session.
     end: async () => { if (kept) return; signal?.removeEventListener("abort", close); await client.close().catch(() => {}); },
   };
@@ -750,11 +813,15 @@ export function keptHubConnect(opts: { maxAgeMs?: number; now?: () => number; op
         release(current);
         current = got.entry; current.users++; reused = false;
         view = got.session.lease(signal);
+        used.push(view);
         try { return await run(); } catch (again) { keeps(again); throw again; }
       }
     };
     const guarded = Object.fromEntries(Object.entries(view).map(([name, fn]) =>
-      [name, typeof fn === "function" && name !== "end" ? guard(name) : fn])) as unknown as HubSession;
+      [name, typeof fn === "function" && name !== "end" && name !== "carried" ? guard(name) : fn])) as unknown as HubSession;
+    // The messages every view this connect used has been handed (a retry moves to a new view; the first one's are kept).
+    const used = [view];
+    guarded.carried = () => used.flatMap((v) => v.carried?.() ?? []);
     guarded.end = async () => {
       if (ended) return;
       ended = true;

@@ -120,6 +120,11 @@ const lexists = (file: string): boolean => { try { fs.lstatSync(file); return tr
 /** `<home>/state/seats` for a seat root `<home>/state/seats/<rig>/<seat>/<runtime>`. */
 const seatsAnchor = (root: string): string => nodePath.dirname(nodePath.dirname(nodePath.dirname(nodePath.resolve(root))));
 
+/** Whether a `path.relative` result escapes its base directory (parent traversal or different root). */
+function isOutsideRelative(relative: string, path: Pick<typeof nodePath, "isAbsolute" | "sep"> = nodePath): boolean {
+  return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
 /**
  * Whether `target` is the anchor or below it with no link anywhere from the anchor down, the anchor included. A missing
  * component ends the walk as contained (nothing below it exists to follow). `kind` is what the target must be if present.
@@ -128,7 +133,7 @@ function anchored(anchor: string, target: string, kind: "file" | "folder"): bool
   const base = nodePath.resolve(anchor);
   const resolved = nodePath.resolve(target);
   const relative = nodePath.relative(base, resolved);
-  if (relative === ".." || relative.startsWith(`..${nodePath.sep}`) || nodePath.isAbsolute(relative)) return false;
+  if (isOutsideRelative(relative)) return false;
   const parts = relative === "" ? [] : relative.split(nodePath.sep);
   const chain = [base, ...parts.map((_, i) => nodePath.join(base, ...parts.slice(0, i + 1)))];
   for (let i = 0; i < chain.length; i++) {
@@ -144,7 +149,7 @@ function anchored(anchor: string, target: string, kind: "file" | "folder"): bool
 /** Native strict containment; the root itself is not a seat-owned child entry. */
 function seatDescendant(root: string, target: string): boolean {
   const relative = nodePath.relative(nodePath.resolve(root), nodePath.resolve(target));
-  return relative !== "" && relative !== ".." && !relative.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(relative);
+  return relative !== "" && !isOutsideRelative(relative);
 }
 
 /** Whether folder `dir` is inside seat storage, with no link on the way, the folder included. */
@@ -520,7 +525,7 @@ export function seatSkillReplay(input: {
     // do not replay today's source into a newly encoded canonical directory.
     const recordedIdentityBlocked = notPutBack.some(file => {
       const relative = nodePath.relative(paths.skillsRoot, file);
-      if (relative === ".." || relative.startsWith(".." + nodePath.sep) || nodePath.isAbsolute(relative)) return false;
+      if (isOutsideRelative(relative)) return false;
       const parts = relative.split(nodePath.sep);
       return parts.length > 1 && resourceIdFromDirectoryName(parts[0]!) === entry.effectiveId;
     });
@@ -621,7 +626,7 @@ export function recordSeatSkillWrite(skillsRoot: string, dest: string, source: s
   // folder copy that didn't finish. A complete folder copy marks the folder again afterwards (recordSeatSkillFolderCopied).
   // The mark is kept as `partial` too, so a launch manifest that lists the folder doesn't count it whole again.
   const relative = nodePath.relative(nodePath.resolve(skillsRoot), nodePath.resolve(dest));
-  if (!relative.startsWith("..") && !nodePath.isAbsolute(relative) && relative.includes(nodePath.sep)) {
+  if (!isOutsideRelative(relative) && relative.includes(nodePath.sep)) {
     const folder = nodePath.resolve(skillsRoot, relative.split(nodePath.sep)[0]!);
     if (record.whole) delete record.whole[folder];
     record.partial = { ...(record.partial ?? {}), [folder]: true };
@@ -1245,7 +1250,7 @@ export function seatSkillsBehindSource(paths: SeatSkillPaths): string[] {
 export function seatSkillFileParts(skillsRoot: string, file: string,
   path: Pick<typeof nodePath, "relative" | "isAbsolute" | "sep"> = nodePath): { folder: string; rel: string } | null {
   const relative = path.relative(skillsRoot, file);
-  if (relative.startsWith("..") || path.isAbsolute(relative) || !relative.includes(path.sep)) return null;
+  if (isOutsideRelative(relative, path) || !relative.includes(path.sep)) return null;
   const [folder, ...rest] = relative.split(path.sep);
   return { folder: folder!, rel: rest.join("/") };
 }
@@ -1283,7 +1288,7 @@ export function seatSkillsHeldDigest(paths: SeatSkillPaths, folders: readonly st
   const wanted = new Set(folders);
   const held = [...recordedSeatSkillFiles(paths)].flatMap(([file, entry]) => {
     const relative = nodePath.relative(paths.skillsRoot, file);
-    return !relative.startsWith("..") && !nodePath.isAbsolute(relative) && wanted.has(relative.split(nodePath.sep)[0]!)
+    return !isOutsideRelative(relative) && wanted.has(relative.split(nodePath.sep)[0]!)
       ? [`${relative}\0${entry.sha256}\0${entry.mode ?? ""}`] : [];
   });
   return sha256(Buffer.from(held.sort().join("\n")));

@@ -4529,8 +4529,10 @@ export class RestoreOrchestrator {
     // Newest first: each full attempt with the subset launches after it, up to the attempt after it (`before`).
     let before = Number.MAX_SAFE_INTEGER;
     for (const started of [...starts, null]) {
+      // In this read and the one below, the type list is idx_events_restore_rig_seq's own condition. It lets each read use
+      // that index instead of every later event of the rig; the `type =` after it keeps the one type read.
       const subsets = this.db.prepare(
-        "SELECT seq, payload FROM events WHERE rig_id = ? AND type = 'restore.subset_completed' AND seq > ? AND seq < ? ORDER BY seq DESC",
+        "SELECT seq, payload FROM events WHERE rig_id = ? AND type IN ('restore.completed', 'restore.subset_completed', 'restore.outcome_reconciled') AND type = 'restore.subset_completed' AND seq > ? AND seq < ? ORDER BY seq DESC",
       ).all(rigId, started?.seq ?? 0, before) as Array<{ seq: number; payload: string }>;
       for (const subset of subsets) {
         const status = nodeStatusIn(subset.payload);
@@ -4538,7 +4540,7 @@ export class RestoreOrchestrator {
       }
       if (!started) return null;
       const completed = this.db.prepare(
-        "SELECT payload FROM events WHERE rig_id = ? AND type = 'restore.completed' AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT 1",
+        "SELECT payload FROM events WHERE rig_id = ? AND type IN ('restore.completed', 'restore.subset_completed', 'restore.outcome_reconciled') AND type = 'restore.completed' AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT 1",
       ).get(rigId, started.seq, before) as { payload: string } | undefined;
       if (completed && onlyLeftInPlace(completed.payload)) { before = started.seq; continue; }
       unproven = false;

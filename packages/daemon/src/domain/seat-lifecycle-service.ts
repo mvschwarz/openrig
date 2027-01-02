@@ -254,6 +254,8 @@ export interface SeatRefusal {
     | "env_expectation_conflict"
     /** #3253: an explicit fresh launch whose process limit can't be applied, refused before anything is stopped. */
     | ProcessLimitsCode
+    /** The machine's own hold (host-hold.ts): a fresh launch refused before anything is stopped; retryable. */
+    | "host_hold"
     | "runtime_home_unsupported"
     | "permissions_to_not_a_person"
     | "permissions_to_unavailable";
@@ -262,7 +264,7 @@ export interface SeatRefusal {
   /** #5036: keys whose current stored value failed a compare-and-set expectation; names only, never values. */
   conflictingKeys?: string[];
   matches?: Array<{ rig_name: string; logical_id: string; current_occupant: string | null }>;
-  /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. */
+  /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. `host_hold` is always retryable. */
   retryable?: boolean;
   processLimits?: SeatProcessLimitsProblem;
 }
@@ -2412,6 +2414,8 @@ export class SeatLifecycleService {
       }
     }
     if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) blockers.push({ code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat." });
+    const held = prepared.nodeLauncher.hostHoldRefusal(rig.rig.name);
+    if (held) blockers.push({ code: held.code, message: held.message });
     const record = (error: SeatRefusal) => {
       if (error.code === "tmux_probe_failed") {
         complete = false;
@@ -2520,6 +2524,10 @@ export class SeatLifecycleService {
     // #3253: an explicit fresh launch that can't get the seat's limit says so before anything is probed, stopped,
     // cleaned or superseded, for a running seat and a stopped one alike (a stop or clean followed by a refused launch
     // would leave the seat with no process, or its history retired for nothing).
+    // The machine's own hold (host-hold.ts), before anything is probed, stopped, cleaned or superseded: a held machine
+    // keeps the seat it has rather than losing it to a replacement that can't start.
+    const held = nodeLauncher.hostHoldRefusal(prepared.rig.rig.name);
+    if (held) return { ...held, message: `Nothing was stopped or cleaned: ${held.message}` };
     const limits = await this.tmuxAdapter.seatProcessLimitsRecoveryPlan?.(resolved.nodeId);
     if (limits) {
       return { ok: false, code: `process_limits_${limits.kind}`,
@@ -2732,6 +2740,7 @@ export class SeatLifecycleService {
       sessionName: canonicalSessionName,
       cwd: node.cwd ?? undefined,
       occupantKind: "fresh",
+      hostHoldAsked: true,   // asked before the stop above: once the old session is gone, its replacement goes ahead
     });
     if (!launch.ok) {
       // #3253: a launch refused for the seat's limit (its check failed after the plan passed) keeps its code.

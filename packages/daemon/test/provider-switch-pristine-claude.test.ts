@@ -72,3 +72,48 @@ it.skipIf(process.platform === "win32")("a never-launched seat's saved reference
   const ran = await exec("/bin/sh", ["-c", command], { env: { PATH: "/usr/bin:/bin" }, timeout: 5000 });
   expect(JSON.parse(ran.stdout)).toEqual({ TOKEN: SYNTHETIC });
 });
+
+it.skipIf(process.platform === "win32")("saves a pristine active Claude seat's first-launch reference even when an archived rig of the same name had launched that session", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "pristine-claude-archived-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const work = path.join(root, "work");
+  mkdirSync(work);
+  const tokenFile = path.join(root, "work.token");
+  writeFileSync(tokenFile, `${SYNTHETIC}\n`, { mode: 0o600 });
+
+  const db = createFullTestDb(); cleanup.push(() => db.close());
+  const repo = new RigRepository(db), eventBus = new EventBus(db);
+  const archived = repo.createRig("fixture-rig");
+  const archivedNode = repo.addNode(archived.id, "dev.a", { runtime: "claude-code", cwd: work });
+  db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('sess-old', ?, 'dev-a@fixture-rig', 'exited')").run(archivedNode.id);
+  repo.archiveRig(archived.id);
+
+  const active = repo.createRig("fixture-rig");
+  const activeNode = repo.addNode(active.id, "dev.a", { runtime: "claude-code", cwd: work });
+  const service = new ProviderServiceImpl({
+    db,
+    listRigs: () => repo.listRigs(),
+    claudePrecedence: async () => ({ conflicts: [], checked: ["the launch environment"], notChecked: [] }),
+  });
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    for (const [key, value] of Object.entries({ rigRepo: repo, eventBus, providerService: service })) c.set(key as never, value as never);
+    await next();
+  });
+  app.route("/api/provider", providerRoutes());
+
+  const response = await app.request("/api/provider/switch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ seat: "dev-a@fixture-rig", toAccount: "work", tokenFile }),
+  });
+  const body = await response.json() as { outcome: string; message: string };
+  expect({ status: response.status, body }, JSON.stringify(body)).toMatchObject({
+    status: 200,
+    body: {
+      outcome: "succeeded",
+      message: `dev-a@fixture-rig has never launched, so nothing was relaunched. Its first launch uses its token reference "work": rig launch fixture-rig dev.a.`,
+    },
+  });
+  expect(readClaudeSeatTokenRef(db, activeNode.id)).toEqual({ label: "work", tokenFile });
+  expect(readClaudeSeatTokenRef(db, archivedNode.id)).toBeNull();
+});

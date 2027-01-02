@@ -246,6 +246,16 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     expect(launchHarness).not.toHaveBeenCalled();
   });
 
+  it.each(["fresh", "fork:dev-impl@seat-rig"])("a held machine refuses a %s handover before anything is captured or replaced", async (source) => {
+    seedSeat({ resumeToken: "thread-held" });
+    const held = newService({ hostHoldRefusal: () => ({ ok: false, code: "host_hold", message: "The disk is nearly full.", retryable: true }) });
+    const result = await held.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source });
+    expect(result).toEqual({ ok: false, code: "host_hold", retryable: true, message: "Nothing was handed over: The disk is nearly full." });
+    expect(respawnPane).not.toHaveBeenCalled();
+    expect(createSession).not.toHaveBeenCalled();
+    expect(launchHarness).not.toHaveBeenCalled();
+  });
+
   // ── Mini-req 2: REBUILD EXECUTES ─────────────────────────────────────────
 
   it("rebuild: executes a fresh launch primed from the durable chain, records the exact priming artifacts and continuity_outcome=rebuilt", async () => {
