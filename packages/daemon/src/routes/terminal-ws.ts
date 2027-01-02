@@ -20,7 +20,8 @@ import {
   type TerminalSubscriber,
   type TerminalInputMessage,
 } from "../terminal/TerminalSessionBroker.js";
-import { OutputClock, TalkGate, TALK_WORDS, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { OutputClock, TalkGate, TALK_WORDS, brokerCleanupSend, clearLine, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { randomUUID } from "node:crypto";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { thisMachineName } from "../domain/hosts/machine-name.js";
 import { readTerminalMode } from "../domain/terminal/terminal-mode.js";
@@ -268,6 +269,11 @@ export function registerTerminalWs(
       if (body?.type === false) return c.json({ ok: true, saved: true, path: file, where, type: img.type, bytes: img.bytes.length });
       // The path at the prompt, with a space after it so the person's next words don't run into it; no Enter.
       let inputIssued: boolean | undefined = false;
+      // With a viewer open, the path is typed in the pane's input order (writeInOrder), so it can't land between a Talk cleanup's check
+      // and its key. It's recorded as its own writer first as well, so that cleanup never takes it for the viewer's line (noted before
+      // the write, since a failed write may still reach the pane). With no viewer there's no queue, and it's typed directly.
+      const broker = getRegistry(tmux as unknown as BrokerTmux).get(sessionName);
+      broker?.noteWrite("image-paste");
       const type = async () => {
         // Spaces escaped as a terminal's own drag-and-drop does, so a state folder with a space still reads as one path.
         inputIssued = undefined;
@@ -276,7 +282,8 @@ export function registerTerminalWs(
         if (!r.ok) throw Object.assign(new Error(r.message ?? "not typed"), { code: r.code });
       };
       try {
-        if (typeof (tmux as any).humanInput === "function") await (tmux as any).humanInput(sessionName, type); else await type();
+        const deliver = () => typeof (tmux as any).humanInput === "function" ? (tmux as any).humanInput(sessionName, type) as Promise<void> : type();
+        if (broker) await broker.writeInOrder("image-paste", deliver); else await deliver();
       } catch (error) {
         const failure = error as { code?: unknown; inputIssued?: boolean };
         const issued = failure?.inputIssued ?? inputIssued;
@@ -375,6 +382,14 @@ export function registerTerminalWs(
       let earlyFrameBytes = 0;
       // This viewer's Talk gate (talk-gate.ts), made when the socket opens with the daemon's tmux adapter; its lines name this machine.
       let talk: TalkGate | null = null;
+      // This viewer, as the pane's input queue records its writes: Talk's cleanup stops when another viewer writes to the pane.
+      const viewerId = randomUUID();
+      // The pane's write count when this viewer's current line began, before its first keystroke: cleanup's authority is that draft being this
+      // viewer's alone since then. null: not known (Full terminal typed past Talk), so any other viewer's write ever ends a cleanup.
+      let lineMark: number | null = null;
+      // The seat's delivery lease (SeatDeliveryGuard.exclusive, the one typed deliveries take), when its adapter has a guard for this seat:
+      // Talk clears a refused line under it. Set when the socket opens.
+      let seatLease: (<T>(fn: () => Promise<T>) => Promise<T>) | null = null;
       // When the pane last wrote to this viewer on its own: Talk's sign that the agent is writing (a Codex answer streaming draws no
       // "working" row). The echo of this viewer's own frames isn't counted, or a Ctrl-C after typing would pass as if Codex were writing.
       const outClock = new OutputClock();
@@ -403,22 +418,40 @@ export function registerTerminalWs(
           const input: TerminalInputMessage | null = msg.type === "keys" && Array.isArray(msg.keys) ? { type: "keys", keys: (msg.keys as unknown[]).map(String) }
             : msg.type === "text" && typeof msg.text === "string" ? { type: "text", text: msg.text } : null;
           if (input && talk && modeNow() === "talk") {
+            const startsLine = talk.lineIsEmpty();
             const d = await talk.admit(input);
+            // This frame passes and its line was empty: the line begins here, so its mark is the pane's write count before this write.
+            if (d.ok && startsLine) lineMark = target.writeMark();
             outClock.input();
             if (!d.ok) {
-              if (sendTalk) sendTalk({ type: "talk", why: d.why, line: talkLine(d, machineLabel), ...(d.quiet ? { quiet: true } : {}) });
-              else if (!d.quiet) { try { subscriber?.send(`\r\n${talkLine(d, machineLabel)}\r\n`); } catch { /* disconnected */ } }
+              // Refused at Enter: what this viewer typed on that line is in the agent's input, and the next message delivered to the agent
+              // would be typed onto it and submitted with it (a "!" line run as shell commands). Talk empties it, past itself, and says so.
+              let line = talkLine(d, machineLabel);
+              if (d.clear) {
+                // Under the seat's delivery lease (SeatDeliveryGuard.exclusive, the one typed deliveries take): a delivery arriving meanwhile
+                // waits until the input is clear, never typed into it while it's cleared (its words wiped, its Enter submitting the rest).
+                const gate = talk;
+                // From the refusal on, another viewer's write to the pane ends the cleanup (drawn yet or not); each key's own check (the input
+                // still holds the refused line) runs in that key's slot of the pane's input queue.
+                const send = brokerCleanupSend(target, viewerId, lineMark ?? 0, generation);
+                const clearNow = () => gate.clear(send);
+                const done = await (seatLease ? seatLease(clearNow) : clearNow()).catch(() => ({ cleared: false as const, left: "unread" as const, text: null }));
+                line = `${line} ${clearLine(done)}`;
+              }
+              if (sendTalk) sendTalk({ type: "talk", why: d.why, line, ...(d.quiet ? { quiet: true } : {}) });
+              else if (!d.quiet) { try { subscriber?.send(`\r\n${line}\r\n`); } catch { /* disconnected */ } }
               return;
             }
           } else if (input && talk) {
             // Full terminal: the input goes to the pane without Talk, so Talk's own record of this viewer's line is stale from here; it reads
             // the screen when Talk resumes (CodeRabbit on #5770).
             talk.bypassed();
+            lineMark = null;
           }
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
-            await target.input({ type: "keys", keys: msg.keys as string[] }, generation);
+            await target.input({ type: "keys", keys: msg.keys as string[] }, generation, viewerId);
           } else if (msg.type === "text" && typeof msg.text === "string") {
-            await target.input({ type: "text", text: msg.text }, generation);
+            await target.input({ type: "text", text: msg.text }, generation, viewerId);
           } else if (msg.type === "scroll" && typeof msg.offset === "number") {
             // OPR.0.4.0.39: per-subscriber scroll-back (tmux capture-pane window).
             // offset = lines above the live bottom; 0 = live. Per-connection so each
@@ -443,6 +476,9 @@ export function registerTerminalWs(
         async onOpen(_evt: unknown, ws: { send(data: string | Uint8Array): void; close(code: number, reason: string): void }) {
           if (shuttingDown) { closed = true; ws.close(1001, "daemon shutting down"); return; }
           const tmux = c.get("tmuxAdapter") as TmuxAdapter | undefined;
+          const guard = (tmux as { deliveryGuard?: { maybeTarget(name: string): { nodeId: string } | null; exclusive<T>(nodeId: string, fn: () => T | Promise<T>): Promise<T> } } | undefined)?.deliveryGuard;
+          const seatNode = guard?.maybeTarget(sessionName)?.nodeId ?? null;
+          seatLease = guard && seatNode ? (fn) => guard.exclusive(seatNode, fn) : null;
           if (!tmux) { ws.close(1011, "tmux adapter unavailable"); return; }
           // Adapt the WebSocket to a broker subscriber. The broker owns the pipe,
           // the seed, the fanout, honest session-death close, and cleanup.

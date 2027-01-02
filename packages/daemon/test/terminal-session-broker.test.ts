@@ -9,6 +9,7 @@ import {
   type BrokerTmux,
   type TerminalSubscriber,
 } from "../src/terminal/TerminalSessionBroker.js";
+import { brokerCleanupSend } from "../src/terminal/talk-gate.js";
 
 // ---- test doubles -----------------------------------------------------------
 
@@ -149,6 +150,165 @@ describe("TerminalSessionBroker", () => {
 
     expect(sendText).toHaveBeenCalledWith("dev@rig", "echo hi");
     expect(sendKeys).toHaveBeenCalledWith("dev@rig", ["Enter"]);
+  });
+
+  // Talk's cleanup binds each key to the input still holding the refused line: inputIf runs its check and the write in one slot of the
+  // pane's input queue. Another viewer's input queued while the check runs is written after the key, never between the check and the key;
+  // a check that says no writes nothing.
+  it("inputIf checks and writes in one input slot: input queued during the check lands after the key; a no writes nothing", async () => {
+    const writes: string[] = [];
+    const sendKeys = vi.fn(async (_s: string, keys: string[]) => { writes.push(keys.join(" ")); return { ok: true as const }; });
+    const sendText = vi.fn(async (_s: string, text: string) => { writes.push(text); return { ok: true as const }; });
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys, sendText }), { pollMs: 10 }));
+    let other: Promise<void> | undefined;
+    const written = await broker.inputIf({ type: "keys", keys: ["C-e", "C-u"] }, async () => {
+      other = broker.input({ type: "text", text: "/e" });
+      await new Promise((r) => setTimeout(r, 5));
+      return true;
+    });
+    await other;
+    expect(written).toBe(true);
+    expect(writes).toEqual(["C-e C-u", "/e"]);
+    expect(await broker.inputIf({ type: "keys", keys: ["BSpace"] }, async () => false)).toBe(false);
+    expect(writes).toEqual(["C-e C-u", "/e"]);
+  });
+
+  // Each write is recorded with the viewer it came from, so Talk's cleanup can tell that another viewer wrote to the pane after its mark,
+  // whether or not that edit is on the screen yet.
+  it("records who wrote: another viewer's write after a mark", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));
+    const mark = broker.writeMark();
+    await broker.input({ type: "text", text: "a" }, undefined, "viewer-a");
+    expect(broker.foreignWriteSince("viewer-a", mark)).toBe(false);
+    await broker.input({ type: "text", text: "b" }, undefined, "viewer-b");
+    expect(broker.foreignWriteSince("viewer-a", mark)).toBe(true);
+    expect(broker.foreignWriteSince("viewer-b", broker.writeMark())).toBe(false);
+  });
+
+  // A viewer that left while the key's check was reading: the broker is torn down by the time the check answers, so the key isn't written.
+  it("inputIf writes nothing when the broker was torn down while its check was reading", async () => {
+    const sent: string[][] = [];
+    const broker = new TerminalSessionBroker("dev@rig", makeTmux({ sendKeys: async (_n, keys) => { sent.push(keys); return { ok: true }; } }), { pollMs: 10 });
+    let answer!: (v: boolean) => void;
+    const pending = broker.inputIf({ type: "keys", keys: ["C-u"] }, () => new Promise<boolean>((r) => { answer = r; }));
+    await vi.waitFor(() => expect(answer).toBeTypeOf("function"));
+    broker.dispose();
+    answer(true);
+    expect(await pending).toBe(false);
+    expect(sent).toEqual([]);
+  });
+
+  // A write that failed after it may have reached the pane (inputIssued) is recorded as that writer's: cleanup can't read it as absent.
+  it("records a write that failed after it may have reached the pane as that writer's", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({ sendText: async () => ({ ok: false, code: "tmux_deadline", inputIssued: true, message: "completion unknown" }) }), { pollMs: 10 }));
+    const mark = broker.writeMark();
+    await broker.input({ type: "text", text: "x" }, undefined, "viewer-b").catch(() => {});
+    expect(broker.foreignWriteSince("viewer-a", mark)).toBe(true);
+  });
+
+  // The records stay small over a broker's life (writers that come and go), and dropping one never reads as "nobody else wrote".
+  it("keeps a bounded set of writers' records; a mark from before a dropped writer's last write still says another viewer wrote", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10 }));
+    await broker.input({ type: "text", text: "a" }, undefined, "viewer-a");
+    const mark = broker.writeMark();
+    await broker.input({ type: "text", text: "b" }, undefined, "viewer-b");
+    for (let i = 0; i < 40; i++) await broker.input({ type: "text", text: "." }, undefined, `passer-${i}`);
+    expect((broker as unknown as { lane: { lastWrite: Map<string, number> } }).lane.lastWrite.size).toBeLessThanOrEqual(32);
+    expect(broker.foreignWriteSince("viewer-a", mark)).toBe(true);
+    // A writer that keeps writing keeps its record; a mark after every write says nobody else wrote.
+    await broker.input({ type: "text", text: "c" }, undefined, "viewer-a");
+    expect(broker.foreignWriteSince("viewer-a", broker.writeMark())).toBe(false);
+  });
+
+  // The session's input lane is kept only while a broker holds it or a write on it is still queued.
+  it("drops a session's input lane once its last viewer left and nothing is queued on it", async () => {
+    const registry = new TerminalBrokerRegistry(makeTmux(), { pollMs: 10 });
+    const lanes = () => (registry as unknown as { lanes: Map<string, unknown> }).lanes;
+    try {
+      const a = makeSub();
+      const broker = await registry.attach("dev@rig", a);
+      expect(lanes().has("dev@rig")).toBe(true);
+      broker.detach(a);
+      await vi.waitFor(() => expect(lanes().has("dev@rig")).toBe(false));
+    } finally { await registry.dispose().catch(() => {}); }
+  });
+
+  // Two replacements in a row: A leaves with slow input queued; B takes the lane, queues an image behind it and leaves too. When A's
+  // input finishes, the lane still holds B's image, so it isn't dropped: C, the next viewer, gets the same lane, and its cleanup sees
+  // the image and keeps it.
+  it("keeps a lane while a later broker's write is still queued on it, across two replacements", async () => {
+    let pane = "", inputInFlight = false, imageInFlight = false, releaseInput!: () => void, releaseImage!: () => void;
+    const input = new Promise<void>((r) => { releaseInput = r; });
+    const imageGate = new Promise<void>((r) => { releaseImage = r; });
+    const tmux = makeTmux({
+      sendText: async (_n, text) => { if (text === "slow") { inputInFlight = true; await input; } pane += text; return { ok: true }; },
+      sendKeys: async (_n, keys) => { if (keys.includes("C-u")) pane = ""; return { ok: true }; },
+    });
+    const registry = new TerminalBrokerRegistry(tmux, { pollMs: 10 });
+    const lane = (b: TerminalSessionBroker) => (b as unknown as { lane: unknown }).lane;
+    try {
+      const a = makeSub();
+      const first = await registry.attach("dev@rig", a);
+      const slowInput = first.input({ type: "text", text: "slow" }, undefined, "viewer-a");
+      await vi.waitFor(() => expect(inputInFlight).toBe(true));
+      first.detach(a);
+      await vi.waitFor(() => expect(first.isTorndown).toBe(true));
+      const b = makeSub();
+      const second = await registry.attach("dev@rig", b);
+      expect(lane(second)).toBe(lane(first));
+      const image = second.writeInOrder("image-paste", async () => { imageInFlight = true; await imageGate; pane += "image.png "; });
+      second.detach(b);
+      await vi.waitFor(() => expect(second.isTorndown).toBe(true));
+      // A's input finishes; B's image is still queued (and then in flight) on the lane.
+      releaseInput();
+      await slowInput;
+      await vi.waitFor(() => expect(imageInFlight).toBe(true));
+      const c = makeSub();
+      const third = await registry.attach("dev@rig", c);
+      expect(lane(third)).toBe(lane(first));
+      const cleanup = brokerCleanupSend(third, "viewer-c", third.writeMark());
+      releaseImage();
+      await image;
+      const answer = await cleanup(["C-e", "C-u"], async () => true);
+      expect(pane).toContain("image.png");
+      expect(answer).toBe("interrupted");
+    } finally { releaseInput(); releaseImage(); await registry.dispose().catch(() => {}); }
+  });
+
+  // An image path queued behind slow input can outlive its broker: the last viewer leaves, and the next viewer gets a new broker. That
+  // write is still the session's, in the session's input order: the next viewer's cleanup sees it and doesn't erase the path, whether
+  // the path lands before the cleanup key is asked for or after.
+  it.each(["before", "after"])("an image write queued when the last viewer left is kept by the next viewer's cleanup (it lands %s the key is asked for)", async (when) => {
+    let pane = "", slowInFlight = false, release!: () => void;
+    const slow = new Promise<void>((r) => { release = r; });
+    const tmux = makeTmux({
+      sendText: async (_n, text) => { if (text === "slow") { slowInFlight = true; await slow; } pane += text; return { ok: true }; },
+      sendKeys: async (_n, keys) => { if (keys.includes("C-u")) pane = ""; return { ok: true }; },
+    });
+    const registry = new TerminalBrokerRegistry(tmux, { pollMs: 10 });
+    try {
+      const a = makeSub();
+      const first = await registry.attach("dev@rig", a);
+      const slowInput = first.input({ type: "text", text: "slow" }, undefined, "viewer-a");
+      // The image is queued behind that slow write, which is in flight.
+      await vi.waitFor(() => expect(slowInFlight).toBe(true));
+      const image = first.writeInOrder("image-paste", async () => { pane += "image.png "; });
+      first.detach(a);
+      await vi.waitFor(() => expect(first.isTorndown).toBe(true));
+      const b = makeSub();
+      const next = await registry.attach("dev@rig", b);
+      expect(next).not.toBe(first);
+      // The next viewer's line begins (its mark) while the image is still queued.
+      const cleanup = brokerCleanupSend(next, "viewer-b", next.writeMark());
+      let sent: Promise<boolean | "interrupted"> | undefined;
+      if (when === "after") sent = cleanup(["C-e", "C-u"], async () => true);
+      release();
+      await Promise.allSettled([slowInput, image]);
+      sent ??= cleanup(["C-e", "C-u"], async () => true);
+      const answer = await sent;
+      expect(pane).toContain("image.png");
+      expect(answer).toBe("interrupted");
+    } finally { await registry.dispose().catch(() => {}); }
   });
 
   it("test 3b: serializes rapid input before calling tmux (ordering preserved)", async () => {
