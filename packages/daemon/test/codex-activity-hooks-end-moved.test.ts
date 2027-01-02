@@ -206,6 +206,64 @@ describe("hooks off after Codex moved OpenRig's END marker", () => {
     expect(codex.errors()).toEqual([]);
   });
 
+  // OpenRig writes no comments but its markers, so any other comment is the person's, wherever it sits. After OpenRig's
+  // last group it's inside that group's table, which runs to the end of the file.
+  const NOTE = "# the relay stays off on this laptop";
+
+  it.each(MOVED)("$name: hooks off keeps a person's comment after OpenRig's last group, at the end of the file", ({ config, removed }) => {
+    const noted = `${config}\n${NOTE}\n`;
+    const codex = home(noted);
+    const off = codex.off();
+    expect(off.split("\n").slice(-3)).toEqual(["", NOTE, ""]);
+    expect(off).toBe(withoutLines(noted, ...removed));
+    expect(relayEvents(off)).toEqual([]);
+    expect(markers(off)).toEqual([]);
+    expect(codex.errors()).toEqual([]);
+  });
+
+  it.each(MOVED)("$name: hooks on puts END back above a person's comment at the end of the file, and a later off keeps it", ({ config }) => {
+    const codex = home(`${config}\n${NOTE}\n`);
+    const on = codex.on();
+    expect(on.split("\n").slice(-4)).toEqual([END, "", NOTE, ""]);
+    const stray = config.split("\n").indexOf(END) + 1;
+    expect(on).toBe(`${stray > 0 ? withoutLines(config, stray) : config}${END}\n\n${NOTE}\n`);
+    expect(codex.on()).toBe(on);
+    const off = codex.off();
+    expect(off.split("\n").slice(-3)).toEqual(["", NOTE, ""]);
+    expect(relayEvents(off)).toEqual([]);
+    expect(markers(off)).toEqual([]);
+    expect(codex.errors()).toEqual([]);
+  });
+
+  // Hooks on writes OpenRig's block again from its own groups, so it leaves the markers as they are rather than take the
+  // comment into the block.
+  it("keeps a person's comment inside one of OpenRig's groups: hooks on leaves the file as it is, and off removes only OpenRig's lines", () => {
+    const config = AFTER_DISABLE.replace("[[hooks.Stop.hooks]]\n", `[[hooks.Stop.hooks]]\n${NOTE}\n`);
+    expect(config).not.toBe(AFTER_DISABLE);
+    const plain = home(AFTER_DISABLE).off();
+    const off = home(config).off();
+    expect(off.split("\n").filter((line) => line === NOTE)).toEqual([NOTE]);
+    expect(off.replace(`${NOTE}\n`, "")).toBe(plain);
+    const codex = home(config);
+    expect(codex.on()).toBe(config);
+    const later = codex.off();
+    expect(later.split("\n").filter((line) => line === NOTE)).toEqual([NOTE]);
+    expect(relayEvents(later)).toEqual([]);
+    expect(markers(later)).toEqual([]);
+    expect(codex.errors()).toEqual([]);
+  });
+
+  it("END missing: a person's comment and table after OpenRig's last group stay through off and on", () => {
+    const { config, removed } = MOVED[2]!;
+    const theirs = `${NOTE}\n[profiles.laptop]\nmodel = "o3"\n`;
+    const noted = `${config}\n${theirs}`;
+    expect(home(noted).off()).toBe(withoutLines(noted, ...removed));
+    const codex = home(noted);
+    expect(codex.on()).toBe(`${config}${END}\n\n${theirs}`);
+    expect(codex.off().endsWith(`\n\n${theirs}`)).toBe(true);
+    expect(codex.errors()).toEqual([]);
+  });
+
   // A home that keeps its hooks in hooks.json gets OpenRig's there too; a block whose END moved is still OpenRig's block.
   it.each([["END moved", AFTER_DISABLE], ["in order", IN_ORDER]])("with a hooks.json (%s), the next launch moves OpenRig's four hooks there", (_name, config) => {
     const codex = home(config);
