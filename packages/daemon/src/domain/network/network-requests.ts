@@ -520,13 +520,13 @@ function keepFileOutcome(deps: NetworkRequestDeps, requestId: string, sha: strin
 }
 /** A sent request's file for its reply: the outcome its record keeps; else, read back by the same id, went when the hub lists this file
  *  (its sha256) with the request; else unknown. Never a refusal the hub didn't give, and nothing for a request without a file. */
-function sentFile(deps: NetworkRequestDeps, receipt: RequestRow, outcome: CreateOutcome): NetworkRequestFile | undefined {
+function sentFile(deps: NetworkRequestDeps, receipt: RequestRow, outcome?: CreateOutcome): NetworkRequestFile | undefined {
   const local = deps.queueRepo.getById(receipt.local_qitem_id), tag = requestFileTag(local);
   if (!tag || !local?.evidenceRef) return undefined;
   const sha = tag.slice(REQUEST_FILE_TAG.length), said = fileSaid(local.evidenceRef);
   const kept = keptFileOutcome(deps, receipt.local_qitem_id, sha);
   if (kept && kept.outcome !== "unknown") return kept;
-  if (outcome.kind === "found") {
+  if (outcome?.kind === "found") {
     const listed = outcome.item.attachments?.find((f) => f.sha256 === sha && f.side !== "answer");
     if (listed) {
       const went: NetworkRequestFile = { name: said, outcome: "went", message: `${said} went with the request (${listed.mimeType}, ${listed.size} bytes, ${listed.id}).` };
@@ -1158,9 +1158,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     if (existing.hub_created_at) {
       // Report the actual local disposition and the separately recorded continuation.
       const closed = LOCAL_CLOSED.has(deps.queueRepo.getById(requestId)?.state ?? "");
-      return reply(existing, "sent", `${requestId} was already sent to ${peer} as hub item ${hubId}. ${closed
+      // Its file, as its record keeps what the hub said of it (the hub isn't asked again here); none kept: not known.
+      const file = sentFile(deps, existing);
+      return reply(existing, "sent", `${requestId} was already sent to ${peer} as hub item ${hubId}. ${file ? `${file.message} ` : ""}${closed
         ? `It has closed; read its actual disposition with rig queue show ${requestId}.`
-        : `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`}`);
+        : `Its answer comes back to ${requestId}: read it with rig queue show ${requestId}.`}`, file ? { file } : {});
     }
     if (existing.settled_at) {
       return reply(existing, "unknown", `${requestId} was settled (${existing.outcome}) before the hub confirmed hub item ${hubId}, so nothing more is read for it. ${existing.last_error ?? ""}`.trim());

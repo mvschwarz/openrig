@@ -2025,7 +2025,7 @@ describe("network connector", () => {
       hub.refuseCreateFile = null;
       const again = await originateNetworkRequest(deps, b, input);
       expect(again.state).toBe("sent");
-      expect(again.message).toContain("is already on the hub");
+      expect(again.message).toContain("was already sent to");
       expect(again.file).toMatchObject({ name: "plan.pdf", outcome: "not_sent", code: "file_too_large" });
       expect(hub.creates).toBe(1);
       // Went, then the hub's listing no longer shows it: a later absence never erases the recorded outcome.
@@ -2039,27 +2039,33 @@ describe("network connector", () => {
       const b = bind();
       const plan = join(root, "plan.pdf");
       writeFileSync(plan, PDF);
+      // Lost, and the hub lists no file of this request's: another file's sha256, and this one on the answer's side, aren't it.
       const input = { peer: PEER, requestId: "qitem-file-lost", body: "Read the plan.", file: plan };
       const hubId = networkHubRequestId(b, input.requestId);
       hub.loseCreateAnswer.add(hubId);
       const lost = await originateNetworkRequest(deps, b, input);
       expect(lost.state).toBe("unknown");
       expect(lost.file).toBeUndefined();
-      // The hub kept the request, and lists no file with it: unknown, said as unknown; nothing recorded as refused.
+      hub.attach(hubId, "plan.pdf", "other bytes", "application/pdf", "request");
+      hub.attach(hubId, "plan.pdf", PDF, "application/pdf", "answer");
       const unknown = await originateNetworkRequest(deps, b, input);
       expect(unknown.state).toBe("sent");
       expect(unknown.file).toEqual({ name: "plan.pdf", outcome: "unknown", message: "Whether plan.pdf went with the request isn't known." });
+      // Confirmed since: a retry reads its record, never the hub again, and nothing kept says it went: still not known, never not sent.
+      const again = await originateNetworkRequest(deps, b, input);
+      expect(again.message).toContain("was already sent to");
+      expect(again.file?.outcome).toBe("unknown");
       expect(hub.creates).toBe(1);
-      // A file by another sha256, or on the answer's side, isn't this request's file.
-      hub.attach(hubId, "plan.pdf", "other bytes", "application/pdf", "request");
-      hub.attach(hubId, "plan.pdf", PDF, "application/pdf", "answer");
-      expect((await originateNetworkRequest(deps, b, input)).file?.outcome).toBe("unknown");
-      // The hub lists this file with the request: went, and kept.
-      hub.attach(hubId, "plan.pdf", PDF, "application/pdf", "request");
-      expect((await originateNetworkRequest(deps, b, input)).file).toMatchObject({ name: "plan.pdf", outcome: "went" });
-      hub.files.delete(hubId);
-      expect((await originateNetworkRequest(deps, b, input)).file?.outcome).toBe("went");
-      expect(hub.creates).toBe(1);
+      // Lost, and the hub lists this very file with the request: the retry that reads the hub says went, and it's kept.
+      const keptInput = { peer: PEER, requestId: "qitem-file-lost-kept", body: "Read the plan.", file: plan };
+      const keptHubId = networkHubRequestId(b, keptInput.requestId);
+      hub.loseCreateAnswer.add(keptHubId);
+      expect((await originateNetworkRequest(deps, b, keptInput)).state).toBe("unknown");
+      hub.attach(keptHubId, "plan.pdf", PDF, "application/pdf", "request");
+      expect((await originateNetworkRequest(deps, b, keptInput)).file).toMatchObject({ name: "plan.pdf", outcome: "went" });
+      hub.files.delete(keptHubId);
+      expect((await originateNetworkRequest(deps, b, keptInput)).file?.outcome).toBe("went");
+      expect(hub.creates).toBe(2);
     });
 
     it("rig network request --file sends the file with the request, and the answer's files come back saved and named in the resolution", async () => {
