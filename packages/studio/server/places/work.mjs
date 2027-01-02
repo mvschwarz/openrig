@@ -268,9 +268,9 @@ export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog
  *  - { outside: <its folder's name> } when the catalog registers it (by id, else by alias) with a root outside every Files root, and
  *    with asOf when that comes from the last good list after a failed read;
  *  - { unread: true } when the catalog hasn't been read well yet, or its latest read failed and the last good list doesn't place the
- *    project (not listed, or listed more than once), so it isn't known;
- *  - null when it isn't registered, more than one entry claims the name, or its root is inside a Files root where the scan didn't find
- *    it (today's answer).
+ *    project outside (not listed, listed more than once, or inside a Files root where the scan didn't find it), so it isn't known;
+ *  - null after a good read when it isn't registered, more than one entry claims the name, or its root is inside a Files root where the
+ *    scan didn't find it (today's answer).
  *  Only paths are compared, and only the Files roots themselves are resolved: the project's own folder is never read.
  *  @param {Record<string, string>} roots @param {string} project */
 async function catalogPlace(roots, project) {
@@ -281,11 +281,13 @@ async function catalogPlace(roots, project) {
   const hits = placesNamed(places, project);
   if (hits.length !== 1) return failed ? { unread: true } : null;
   const root = hits[0].root, under = (/** @type {string} */ base) => root === base || root.startsWith(base.endsWith(nodePath.sep) ? base : base + nodePath.sep);
+  // Inside a Files root, where the scan didn't find it: after a failed read the project may have moved since the last good list.
+  const inside = failed ? { unread: true } : null;
   for (const base of Object.values(roots ?? {})) {
     const b = nodePath.resolve(base);
-    if (under(b)) return null;
+    if (under(b)) return inside;
     const real = await fs.realpath(b).catch(() => null);   // a root set through a link: Core reports real paths
-    if (real && under(real)) return null;
+    if (real && under(real)) return inside;
   }
   return { outside: nodePath.basename(root) || root, ...(failed ? { asOf: new Date(okAt).toISOString() } : {}) };
 }
