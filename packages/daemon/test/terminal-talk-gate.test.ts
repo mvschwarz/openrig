@@ -302,6 +302,20 @@ describe("TalkGate", () => {
     expect(await g.clear(async () => {}, { settleMs: 0 })).toEqual({ cleared: false, left: "unread", text: "/exit" });
   });
 
+  // A cleanup key can reach the pane and still report failure (the write's answer was lost). The gate mustn't go on tracking the
+  // refused line then: the next "!" starts a line in an input that may be empty, and it opens shell mode there.
+  it.each([["succeeds", false], ["reaches the pane but reports failure", true]])("after a cleanup whose Ctrl-U %s, a line-start ! is refused", async (_label, fails) => {
+    let box = "";
+    const g = new TalkGate({ foreground: async () => "claude", screen: async () => composer(`❯ ${box}`), composer: async () => ({ text: box, at: box.length }) });
+    for (const ch of "/exit") { await g.admit({ type: "text", text: ch }); box += ch; }
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toMatchObject({ ok: false, why: "leave", clear: true });
+    const cleanup = g.clear(async (keys) => {
+      if (keys.includes("C-u")) { box = ""; if (fails) throw Object.assign(new Error("not confirmed"), { inputIssued: undefined }); }
+    }, { settleMs: 0 });
+    if (fails) await expect(cleanup).rejects.toThrow("not confirmed"); else expect(await cleanup).toMatchObject({ cleared: true });
+    expect(await g.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });
+  });
+
   it("clear() removes only the refused line: another viewer's newer draft stays, and nothing is sent (changed)", async () => {
     let box = "";
     const g = new TalkGate({ foreground: async () => "claude", screen: async () => composer(`❯ ${box}`), composer: async () => ({ text: box, at: box.length }) });

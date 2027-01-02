@@ -316,9 +316,14 @@ export class TalkGate {
    * screen shows no shell mode. "What's left" is exact: the refused line with whole lines taken from its end, never a prefix of it.
    * send: the keys to the pane, past Talk, with `stillOurs`, the check that the input still holds exactly what's being removed; its caller
    * runs that check in the key's own slot of the pane's input queue and returns false when it said no (nothing written). settleMs: the
-   * pane's redraw after each send.
+   * pane's redraw after each send. A send that throws may still have reached the pane (a write whose answer was lost): the line it was
+   * clearing is forgotten first (unknown, as after any unconfirmed cleanup), so the next line is read from the input, not taken to
+   * continue the refused one.
    */
-  async clear(send: (keys: string[], stillOurs?: () => Promise<boolean>) => Promise<boolean | "interrupted" | void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<TalkClear> {
+  async clear(keysOut: (keys: string[], stillOurs?: () => Promise<boolean>) => Promise<boolean | "interrupted" | void>, { settleMs = 120 }: { settleMs?: number } = {}): Promise<TalkClear> {
+    const send = async (keys: string[], stillOurs?: () => Promise<boolean>) => {
+      try { return await keysOut(keys, stillOurs); } catch (error) { this.line = null; throw error; }
+    };
     const refused = this.refused?.trim() ?? null, typedHere = !this.refusedFromInput;
     this.refused = null; this.refusedFromInput = false; this.held = false;
     const settle = () => (settleMs > 0 ? new Promise<void>((r) => setTimeout(r, settleMs)) : Promise.resolve());
