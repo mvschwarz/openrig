@@ -2,6 +2,7 @@
 // are Studio's own (server/places/lib/press.mjs, imported, never copied); this file only gathers drafts, renders a post, and files a
 // piece as its next version. Journals and front pages are pages the lead writes (HTML); the skill checks and files them, it doesn't
 // write them. Link shapes come from press.mjs's header comment.
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -381,7 +382,7 @@ export function filePage(pressDir, text, want, press) {
  * `until` (ms): only versions written by then count, so a window's reader gets the newest version inside it. A correction filed just after
  * the window would otherwise stand in for the version it corrects and then fall outside, and the piece would be missing altogether.
  */
-export function readDay(pressDir, date, sub, press, { until = undefined } = {}) {
+export function readDay(pressDir, date, sub, press, { until = undefined, all = false } = {}) {
   const dir = path.join(pressDir, date, sub), best = new Map(), broken = [];
   for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
     if (name.startsWith(".")) continue;
@@ -391,7 +392,7 @@ export function readDay(pressDir, date, sub, press, { until = undefined } = {}) 
     const got = press.parsePiece(path.join(date, sub, name), fs.readFileSync(file, "utf8"), { size: st.size, mtimeMs: st.mtimeMs });
     if (!got.ok) { broken.push({ file: path.join(date, sub, name), reasons: got.reasons }); continue; }
     if (until !== undefined) { const t = Date.parse(got.piece.at ?? ""); if (Number.isFinite(t) && t > until) continue; }
-    const key = got.piece.slug ?? got.piece.kind;
+    const key = all ? name : got.piece.slug ?? got.piece.kind;
     if (!best.has(key) || best.get(key).rev < got.piece.rev) best.set(key, got.piece);
   }
   return { pieces: [...best.values()].sort((a, b) => String(a.slug).localeCompare(String(b.slug))), broken };
@@ -401,10 +402,10 @@ export function readDay(pressDir, date, sub, press, { until = undefined } = {}) 
  * Posts written in (since, until] (ms), across the owner days that window touches, each the newest version of its slug: the 05:00 post's
  * window (its own day's posts, linked from the team's post).
  */
-export function postsInWindow(pressDir, { since, until, timeZone }, press) {
+export function postsInWindow(pressDir, { since, until, timeZone, all = false }, press) {
   const pieces = [], broken = [];
   for (const d of daysOf(since, until, timeZone)) {
-    const r = readDay(pressDir, d, "posts", press, { until });   // the newest version inside the window, never one written after it
+    const r = readDay(pressDir, d, "posts", press, { until, all });   // the newest version inside the window, never one written after it
     broken.push(...r.broken);
     for (const x of r.pieces) { const t = Date.parse(x.at ?? ""); if (Number.isFinite(t) && t > since && t <= until) pieces.push(x); }
   }
@@ -453,6 +454,64 @@ export function recordDaily(records, rel, { team, since, until }) {
   return file;
 }
 
+// What `draft post` last gathered for each team and writer (<data folder>/press-daily-drafts/, one file per save, never rewritten by another's), so a daily post still records its window when the writer
+// rewrote the draft file and lost its `daily` block.
+const draftsOf = (records) => `${records}-drafts`;
+function draftsKept(records) {
+  let names = []; try { names = fs.readdirSync(draftsOf(records)).filter((n) => n.endsWith(".json")); } catch { return []; }
+  const saved = names.map((n) => { try { return JSON.parse(fs.readFileSync(path.join(draftsOf(records), n), "utf8")); } catch { return null; } })
+    .filter((d) => d && typeof d.team === "string" && TEAM.test(d.team) && Number.isFinite(Date.parse(d.since ?? "")) && Number.isFinite(Date.parse(d.until ?? "")))
+    .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
+  // A team's drafts by one writer on one day are one window: the earliest start and end saved, so whichever is posted, nothing is skipped.
+  const days = new Map();
+  for (const d of saved) {
+    const key = JSON.stringify([d.team, d.author, d.date]), had = days.get(key);
+    days.set(key, had ? { ...d, since: Date.parse(had.since) < Date.parse(d.since) ? had.since : d.since, until: had.until } : d);
+  }
+  return [...days.values()];
+}
+
+/** Keep a daily draft's window (draftsKept answers a day's earliest).
+ *  Another day's draft never replaces it (the earlier one may still be unposted); this writer's month-old ones are cleared. */
+export function keepDraft(records, { team, pod, rig, date, author, since, until }) {
+  // A digest of the exact address: seats may differ only in "_", "-" or case, and each keeps its own.
+  const who = author ? createHash("sha256").update(String(author)).digest("hex").slice(0, 16) : "";
+  if (!records || !who || !/^\d{4}-\d{2}-\d{2}$/.test(date ?? "") || typeof team !== "string" || !TEAM.test(team)) return;
+  // Each window saved has its own file, so drafts saved at once can't undo each other: nothing is read before writing.
+  const dir = draftsOf(records), file = path.join(dir, `${team}.${who}.${date}.${Date.parse(since)}-${Date.parse(until)}.json`);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ team, pod, ...(rig ? { rig } : {}), date, author, since, until }) + "\n");
+  fs.renameSync(tmp, file);
+  for (const n of fs.readdirSync(dir)) {
+    const day = n.startsWith(`${team}.${who}.`) ? Date.parse(n.slice(team.length + who.length + 2, team.length + who.length + 2 + "YYYY-MM-DD".length)) : NaN;
+    if (day < Date.parse(date) - KEEP_MS) fs.rmSync(path.join(dir, n), { force: true });
+  }
+}
+
+/** The window of a post with no `daily` block that is a kept draft's: this writer's, under the team's id (or its bare pod name, when only
+ *  one team fits), gathered in the last 7 days. A post that says its day gets that day's. One that doesn't could be any draft not yet
+ *  posted, so it takes the newest one's day and the earliest one's window: work is told twice rather than never. With none left unposted,
+ *  only a post that says its day is a draft's (a correction). `pod`: the post named only its team's pod (and perhaps its `rig`), which
+ *  fits only when one team does. null: some other post. */
+export function keptDraft(records, { id = null, pod = null, rig = null, date, author, now }) {
+  if (!records || !(id || pod)) return null;
+  const mine = draftsKept(records).filter((d) => d.author === author && (!date || d.date === date) && Date.parse(d.until) > now - 7 * DAY_MS)
+    .sort((a, b) => Date.parse(a.until) - Date.parse(b.until));
+  let fits = id ? mine.filter((d) => d.team === id) : [];
+  if (!fits.length) {
+    // A whole rig's draft names its rig as its team, so that name can mean it or a pod of the same name.
+    const name = id ?? pod;
+    fits = mine.filter((d) => (d.pod === name || (d.pod === "@rig" && slugOf(d.rig) === name)) && (!rig || d.rig === rig));
+    if (new Set(fits.map((d) => d.team)).size > 1) return null;
+  }
+  if (!fits.length) return null;
+  const posted = Math.max(0, ...teamRecords(path.join(records, `${fits[0].team}.json`)).map((r) => Date.parse(r.until ?? "") || 0));
+  const open = fits.filter((d) => Date.parse(d.until) > posted);
+  if (!date && !open.length) return null;
+  return { ...(open[0] ?? fits.at(-1)), date: fits.at(-1).date };
+}
+
 /** The daily posts' records in a window (since, until] of their own `until`, each whose post is still in the Press: [{ team, post, since,
  *  until }], oldest first. No records folder, or none readable: []. */
 export function dailyPosts(pressDir, { since, until, records = null }) {
@@ -467,25 +526,50 @@ export function dailyPosts(pressDir, { since, until, records = null }) {
   return out.sort((a, b) => a.until - b.until);
 }
 
+/** The writer of the very post version `rel` names in the Press (its header's author), or null when it can't be read. */
+export function postAuthor(pressDir, rel, press) {
+  try { const text = fs.readFileSync(path.join(pressDir, rel), "utf8"); const got = press.parsePiece(rel, text, { size: Buffer.byteLength(text) }); return got?.ok ? got.piece?.author ?? got.header?.author ?? null : null; } catch { return null; }
+}
+
+/** The rig of a seat's address (member@rig, or member@rig@host for a seat on another machine). */
+export const rigOf = (seat) => String(seat ?? "").split("@")[1] ?? null;
+
 /**
  * Where a team's unposted work starts (ms): the end of the window its last daily post covered, within 7 days of `now`, from the records
  * folder (`records`). Another post the team or anyone writes later (a story about one finished piece) doesn't move it. No record (none
  * kept, or no records folder): the team's last post by when it was written; none at all: the last 24 hours. Returns { since, post (its
- * Press path, or null), from: "daily" | "post" | "day" }.
+ * Press path, or null), from: "daily" | "post" | "day" }. `legacy` ([{ id, rig }]): the ids this team's posts had before every id named
+ * its rig; one filed under such an id is this team's when its author is of that rig (or the id was another rig's own), and every version
+ * of such an id is read, so one hidden behind another rig's newer version still counts.
  */
-export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null }, press) {
+export function unpostedSince(pressDir, { team, now, timeZone, records = null, date = null, legacy = [] }, press) {
   const week = now - 7 * DAY_MS;
+  // legacy: the ids this team's posts had before (digests.mjs legacyIdsOf), each with the rig its writer must be in (null: any; an id
+  // that already names the rig). Its window and its versions carry on under the new id, never from another rig's same-named pod.
+  const old = (Array.isArray(legacy) ? legacy : []).filter((x) => x && typeof x.id === "string" && x.id !== team);
+  // A post's writer, from the very version named (a record names the one it wrote; two rigs' posts under one old id are versions of
+  // one name, so the newest says nothing about an older one).
+  const authors = new Map();
+  const authorOf = (/** @type {string} */ rel) => {
+    if (!authors.has(rel)) authors.set(rel, postAuthor(pressDir, rel, press));
+    return authors.get(rel);
+  };
+  const ours = (/** @type {string} */ id, /** @type {string} */ rel) => id === team || old.some((x) => x.id === id && (x.rig == null || rigOf(authorOf(rel)) === x.rig));
   // `date`: the owner day the new post files under. The team's post already in that day's slot is the post this one corrects (a .r2), so
   // the window never starts at its end (a correction would narrow to "since this morning" and replace the day's post with less): it starts
   // where the team's last post from an EARLIER day ended, or, with none, where this day's own post started.
   const sameDay = (/** @type {string} */ rel) => !!date && String(rel ?? "").startsWith(`${date}/`);
-  const all = dailyPosts(pressDir, { since: week, until: now, records }).filter((r) => r.team === team);
+  const all = dailyPosts(pressDir, { since: week, until: now, records }).filter((r) => ours(r.team, r.post));
   const daily = all.filter((r) => !sameDay(r.post)).at(-1);
   if (daily) return { since: daily.until, post: daily.post, from: "daily" };
   const today = all.find((r) => sameDay(r.post) && Number.isFinite(Date.parse(r.since ?? "")));
   if (today) return { since: Date.parse(today.since), post: today.post, from: "daily" };
-  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone }, press).pieces.filter((x) => x.slug === team && !sameDay(x.rel)).at(-1);
-  return prev ? { since: Date.parse(prev.at), post: prev.rel, from: "post" } : { since: now - DAY_MS, post: null, from: "day" };
+  const prev = postsInWindow(pressDir, { since: week, until: now, timeZone, all: old.length > 0 }, press).pieces.filter((x) => ours(x.slug, x.rel) && !sameDay(x.rel)).at(-1);
+  // A last post under an old id with no record of its window (filed before records were kept, or its record lost): it may have waited
+  // hours after its draft, and a same-named team in another rig may have filed over it, so the window starts a day before it was
+  // written: work is told twice rather than never.
+  const early = prev && records && prev.slug !== team ? DAY_MS : 0;
+  return prev ? { since: Date.parse(prev.at) - early, post: prev.rel, from: "post" } : { since: now - DAY_MS, post: null, from: "day" };
 }
 
 /** The addresses a post's words link to (its Markdown links and bare https addresses). */
