@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSetting, type ValidKey } from "../config-store.js";
 import { initWorkspaceCommand } from "./config-init-workspace.js";
-import { readOpenRigUrl } from "../openrig-compat.js";
+import { readOpenRigEnv, readOpenRigUrl } from "../openrig-compat.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 import { markNeedsNoDaemon } from "../selected-home.js";
 
@@ -58,6 +58,15 @@ const BOOT_ONLY_KEYS = ["daemon.port", "daemon.host", "daemon.db_conflict", "db.
 // The running daemon checks config.json about once a second and moves its pollers to a changed value.
 const LIVE_POLL_KEYS = ["daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms"];
 const BOOT_ONLY_PREFIXES = ["transcripts.enabled", "transcripts.path"];
+
+/** The slow-operation log's two settings take their default, not the saved value, while this shell's environment gives
+ *  one that isn't valid (config-store.ts): names that variable and value, or null when it doesn't apply. */
+function rejectedSlowOpEnv(key: string, resolved: ResolvedSetting): string | null {
+  if (resolved.source !== "default") return null;
+  if (key !== "daemon.slow_operations_max_bytes" && key !== "daemon.slow_operations_backups") return null;
+  const raw = readOpenRigEnv(ENV_MAP[key].primary, ENV_MAP[key].legacy);
+  return raw !== undefined && raw !== "" ? `${ENV_MAP[key].primary}=${raw}` : null;
+}
 
 function isBootOnlyKey(key: string): boolean {
   return BOOT_ONLY_KEYS.includes(key) || BOOT_ONLY_PREFIXES.some((p) => key.startsWith(p));
@@ -313,8 +322,11 @@ Precedence: CLI flag > environment variable > config file > default`)
         store.set(key, value);
         const resolved = store.resolveWithSource(key);
         const fallbackInfo = getContextPressureFallbackInfo(store, key);
+        const rejectedEnv = rejectedSlowOpEnv(key, resolved);
         if (fallbackInfo) {
           console.log(`${key} file override saved; effective value ${fallbackInfo.effectiveValue} (source: default${fallbackInfo.explanation})`);
+        } else if (rejectedEnv) {
+          console.log(`${key} file override saved; effective value ${resolved.value} (source: default; ${rejectedEnv} isn't a valid value, and while it is set the default is used, not the saved value)`);
         } else {
           console.log(resolved.source === "env"
             ? `${key} = ${resolved.value} (source: env; file override saved but masked)`
@@ -332,6 +344,8 @@ Precedence: CLI flag > environment variable > config file > default`)
             ? `note: this saved '${key}' in ${store.configPath}; '${key}' is read at daemon boot, so the daemon at ${target} (OPENRIG_URL) uses it after its next restart only if that is the config.json it reads and its own environment doesn't set it; for a daemon on another machine, set it there and restart it there.`
             : resolved.source === "env"
               ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; the saved value remains masked after restart while the environment override is set.`
+              : rejectedEnv
+              ? `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; while ${rejectedEnv} is set, a restarted daemon uses the default ${resolved.value}, not the saved value, so unset ${ENV_MAP[key as ValidKey].primary} or give it a valid value before restarting (${DAEMON_RESTART_HINT}).`
               : `note: '${key}' is read at daemon BOOT — the running daemon keeps its current value; this takes effect on the next daemon restart (${DAEMON_RESTART_HINT}).`
                 + (STARTUP_RECORDED_KEYS.has(key) ? ` If OpenRig starts at login (rig daemon startup on), run rig daemon startup on instead: its unit or agent records '${key}', and a restart through it keeps the recorded value.` : ""));
           if (key === "terminal.tmux_server") console.error("note: surviving sessions keep their previous server until deliberately stopped; rig terminal status shows the effective selection and any pending migration.");

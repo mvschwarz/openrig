@@ -79,6 +79,32 @@ describe("rig config: slow-operation log retention", () => {
     expect(new ConfigStore(file).resolveWithSource(MAX)).toMatchObject({ value: 2097152, source: "file" });
   });
 
+  it("says a bad environment value keeps masking a value set while the daemon runs, instead of promising a restart applies it", async () => {
+    vi.stubEnv("OPENRIG_URL", "");
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_MAX_BYTES", "");
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_BACKUPS", "1001");
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const file = configPath();
+    process.exitCode = undefined;
+    await configCommand(file, { probeDaemonRunning: async () => true }).parseAsync(["node", "rig", "set", BACKUPS, "6"]);
+    expect(process.exitCode).toBeUndefined();
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).daemon).toMatchObject({ slowOperationsBackups: 6 });
+    const out = logs.mock.calls.map((call) => call.join(" ")).join("\n");
+    const note = errors.mock.calls.map((call) => call.join(" ")).join("\n");
+    expect(out).toContain(`${BACKUPS} file override saved; effective value 3 (source: default`);
+    expect(out).toContain("OPENRIG_SLOW_OPERATIONS_BACKUPS=1001 isn't a valid value");
+    expect(note).not.toContain("this takes effect on the next daemon restart");
+    expect(note).toContain(`note: '${BACKUPS}' is read at daemon BOOT — the running daemon keeps its current value;`);
+    expect(note).toContain("while OPENRIG_SLOW_OPERATIONS_BACKUPS=1001 is set, a restarted daemon uses the default 3, not the saved value");
+    // With no environment value, the restart note stays as it was.
+    vi.stubEnv("OPENRIG_SLOW_OPERATIONS_BACKUPS", "");
+    errors.mockClear();
+    await configCommand(file, { probeDaemonRunning: async () => true }).parseAsync(["node", "rig", "set", BACKUPS, "7"]);
+    expect(errors.mock.calls.map((call) => call.join(" ")).join("\n")).toContain("this takes effect on the next daemon restart");
+  });
+
   it("lists both keys in the help, with their defaults, the restart and the disk use", () => {
     const cmd = configCommand(configPath());
     let text = "";
