@@ -282,8 +282,8 @@ it("the hub's real show answer: the person's note and every note-only transition
   await connect.closeAll();
 });
 
-// The hub's own answers, captured from the hub in-process (an agent's request, then two notes from the network's owner): its
-// rig_queue_show result, with the latest note's carried copy, and its rig_team result.
+// The hub's own answers, captured from the hub in-process (an agent's request, then two notes from the network's owner) and kept to the
+// fields the connector reads: its rig_queue_show result, with the latest note's carried copy, and its rig_team result's seats.
 const REAL = JSON.parse(readFileSync(new URL("./fixtures/hub-show-person-notes.json", import.meta.url), "utf8")) as { shown: unknown; team: unknown };
 
 it("the hub's captured show answer: both person's notes by their numeric transition ids, the latest person's note, and its carried copy", async () => {

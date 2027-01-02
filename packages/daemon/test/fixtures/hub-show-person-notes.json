@@ -3,79 +3,18 @@
   "content": [
    {
     "type": "text",
-    "text": "{\"viewer\":{\"seat\":\"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"principal\":null,\"grant\":null,\"you\":true},\"item\":{\"pickup\":{\"state\":\"unclaimed\"},\"waiting\":{\"owner\":\"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"state\":\"pending\"},\"qitemId\":\"qitem-cap1\",\"tsCreated\":\"2026-06-01T08:00:00.000Z\",\"tsUpdated\":\"2026-06-01T08:00:00.000Z\",\"sourceSession\":\"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"destinationSession\":\"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sourceConnection\":\"conbuildaaaaaaaaaaaaaaaaaaaaa\",\"destinationConnection\":\"conrowanaaaaaaaaaaaaaaaaaaaaa\",\"claimedBy\":null,\"claimedByConnection\":null,\"state\":\"pending\",\"priority\":\"routine\",\"tier\":null,\"tags\":[\"openrig:asks-person\"],\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Ship the notes today?\",\"summary\":null,\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":null,\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null,\"requesterOf\":\"qitem-cap1-w\",\"decisionRevision\":\"dr1-0eec8c872fe983777bb84893\",\"ownerNotificationLevel\":null,\"createdBy\":{\"seat\":\"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"principal\":null,\"grant\":null,\"you\":null}},\"askedBy\":\"build\",\"personNote\":{\"by\":\"Rowan\",\"at\":\"2026-06-01T08:00:00.000Z\",\"text\":\"Second: never mind, main.\"},\"transitions\":[{\"transitionId\":3,\"qitemId\":\"qitem-cap1\",\"ts\":\"2026-06-01T08:00:00.000Z\",\"state\":\"pending\",\"transitionNote\":\"created: a question for its own person about qitem-cap1-w\",\"actorSession\":\"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"actorConnection\":\"conbuildaaaaaaaaaaaaaaaaaaaaa\",\"sourceConnection\":\"conbuildaaaaaaaaaaaaaaaaaaaaa\",\"destinationConnection\":\"conrowanaaaaaaaaaaaaaaaaaaaaa\",\"claimedBy\":null,\"claimedByConnection\":null,\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"principal\":null,\"grant\":null,\"you\":null}},{\"transitionId\":5,\"qitemId\":\"qitem-cap1\",\"ts\":\"2026-06-01T08:00:00.000Z\",\"state\":\"pending\",\"transitionNote\":\"First: which branch?\",\"actorSession\":\"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"actorConnection\":\"conrowanaaaaaaaaaaaaaaaaaaaaa\",\"sourceConnection\":\"conbuildaaaaaaaaaaaaaaaaaaaaa\",\"destinationConnection\":\"conrowanaaaaaaaaaaaaaaaaaaaaa\",\"claimedBy\":null,\"claimedByConnection\":null,\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"principal\":null,\"grant\":null,\"you\":false}},{\"transitionId\":6,\"qitemId\":\"qitem-cap1\",\"ts\":\"2026-06-01T08:00:00.000Z\",\"state\":\"pending\",\"transitionNote\":\"Second: never mind, main.\",\"actorSession\":\"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"actorConnection\":\"conrowanaaaaaaaaaaaaaaaaaaaaa\",\"sourceConnection\":\"conbuildaaaaaaaaaaaaaaaaaaaaa\",\"destinationConnection\":\"conrowanaaaaaaaaaaaaaaaaaaaaa\",\"claimedBy\":null,\"claimedByConnection\":null,\"closureReason\":null,\"closureTarget\":null,\"identityProvenance\":\"transport:v1\",\"identityPrincipal\":null,\"ownerNotificationKind\":null,\"ownerNotificationLevel\":\"RECORD\",\"actor\":{\"seat\":\"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"principal\":null,\"grant\":null,\"you\":false}}],\"note\":\"We can't reach Rowan's computer right now. It reads this when it's back.\"}"
-   },
-   {
-    "type": "text",
-    "text": "\nA message for you:\nFrom Rowan (thread \"qitem-cap1\"): \"A note on your request \\\"Ship the notes today?\\\": Second: never mind, main.\"\nTo reply, use rig_message with to set to the sender. A message asks nothing of you; a request is for work."
+    "text": "{\"item\": {\"qitemId\": \"qitem-cap1\", \"state\": \"pending\", \"sourceSession\": \"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"sourceConnection\": \"conbuildaaaaaaaaaaaaaaaaaaaaa\", \"destinationSession\": \"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"destinationConnection\": \"conrowanaaaaaaaaaaaaaaaaaaaaa\"}, \"personNote\": {\"by\": \"Rowan\", \"at\": \"2026-06-01T08:00:00.000Z\", \"text\": \"Second: never mind, main.\"}, \"transitions\": [{\"transitionId\": 3, \"state\": \"pending\", \"transitionNote\": \"created: a question for its own person about qitem-cap1-w\", \"ts\": \"2026-06-01T08:00:00.000Z\", \"actorSession\": \"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"actorConnection\": \"conbuildaaaaaaaaaaaaaaaaaaaaa\"}, {\"transitionId\": 5, \"state\": \"pending\", \"transitionNote\": \"First: which branch?\", \"ts\": \"2026-06-01T08:00:00.000Z\", \"actorSession\": \"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"actorConnection\": \"conrowanaaaaaaaaaaaaaaaaaaaaa\"}, {\"transitionId\": 6, \"state\": \"pending\", \"transitionNote\": \"Second: never mind, main.\", \"ts\": \"2026-06-01T08:00:00.000Z\", \"actorSession\": \"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"actorConnection\": \"conrowanaaaaaaaaaaaaaaaaaaaaa\"}]}"
    }
   ],
   "structuredContent": {
-   "viewer": {
-    "seat": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "principal": null,
-    "grant": null,
-    "you": true
-   },
    "item": {
-    "pickup": {
-     "state": "unclaimed"
-    },
-    "waiting": {
-     "owner": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "state": "pending"
-    },
     "qitemId": "qitem-cap1",
-    "tsCreated": "2026-06-01T08:00:00.000Z",
-    "tsUpdated": "2026-06-01T08:00:00.000Z",
-    "sourceSession": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "destinationSession": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "sourceConnection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
-    "destinationConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa",
-    "claimedBy": null,
-    "claimedByConnection": null,
     "state": "pending",
-    "priority": "routine",
-    "tier": null,
-    "tags": [
-     "openrig:asks-person"
-    ],
-    "blockedOn": null,
-    "handedOffTo": null,
-    "handedOffFrom": null,
-    "expiresAt": null,
-    "chainOfRecord": null,
-    "body": "Ship the notes today?",
-    "summary": null,
-    "evidenceRef": null,
-    "humanIntent": null,
-    "humanDetail": null,
-    "replyTo": null,
-    "humanQuestions": null,
-    "humanAnswers": null,
-    "delegatedDecision": null,
-    "closureReason": null,
-    "closureTarget": null,
-    "closureRequiredAt": null,
-    "claimedAt": null,
-    "lastNudgeAttempt": null,
-    "lastNudgeResult": null,
-    "lastNudgeWireResult": null,
-    "lastHeartbeat": null,
-    "resolution": null,
-    "targetRepo": null,
-    "deliveryOutcome": null,
-    "requesterOf": "qitem-cap1-w",
-    "decisionRevision": "dr1-0eec8c872fe983777bb84893",
-    "ownerNotificationLevel": null,
-    "createdBy": {
-     "seat": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "principal": null,
-     "grant": null,
-     "you": null
-    }
+    "sourceSession": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sourceConnection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
+    "destinationSession": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "destinationConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa"
    },
-   "askedBy": "build",
    "personNote": {
     "by": "Rowan",
     "at": "2026-06-01T08:00:00.000Z",
@@ -84,81 +23,29 @@
    "transitions": [
     {
      "transitionId": 3,
-     "qitemId": "qitem-cap1",
-     "ts": "2026-06-01T08:00:00.000Z",
      "state": "pending",
      "transitionNote": "created: a question for its own person about qitem-cap1-w",
+     "ts": "2026-06-01T08:00:00.000Z",
      "actorSession": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "actorConnection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
-     "sourceConnection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
-     "destinationConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa",
-     "claimedBy": null,
-     "claimedByConnection": null,
-     "closureReason": null,
-     "closureTarget": null,
-     "identityProvenance": "transport:v1",
-     "identityPrincipal": null,
-     "ownerNotificationKind": null,
-     "ownerNotificationLevel": "RECORD",
-     "actor": {
-      "seat": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "principal": null,
-      "grant": null,
-      "you": null
-     }
+     "actorConnection": "conbuildaaaaaaaaaaaaaaaaaaaaa"
     },
     {
      "transitionId": 5,
-     "qitemId": "qitem-cap1",
-     "ts": "2026-06-01T08:00:00.000Z",
      "state": "pending",
      "transitionNote": "First: which branch?",
+     "ts": "2026-06-01T08:00:00.000Z",
      "actorSession": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "actorConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa",
-     "sourceConnection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
-     "destinationConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa",
-     "claimedBy": null,
-     "claimedByConnection": null,
-     "closureReason": null,
-     "closureTarget": null,
-     "identityProvenance": "transport:v1",
-     "identityPrincipal": null,
-     "ownerNotificationKind": null,
-     "ownerNotificationLevel": "RECORD",
-     "actor": {
-      "seat": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "principal": null,
-      "grant": null,
-      "you": false
-     }
+     "actorConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa"
     },
     {
      "transitionId": 6,
-     "qitemId": "qitem-cap1",
-     "ts": "2026-06-01T08:00:00.000Z",
      "state": "pending",
      "transitionNote": "Second: never mind, main.",
+     "ts": "2026-06-01T08:00:00.000Z",
      "actorSession": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "actorConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa",
-     "sourceConnection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
-     "destinationConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa",
-     "claimedBy": null,
-     "claimedByConnection": null,
-     "closureReason": null,
-     "closureTarget": null,
-     "identityProvenance": "transport:v1",
-     "identityPrincipal": null,
-     "ownerNotificationKind": null,
-     "ownerNotificationLevel": "RECORD",
-     "actor": {
-      "seat": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "principal": null,
-      "grant": null,
-      "you": false
-     }
+     "actorConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa"
     }
    ],
-   "note": "We can't reach Rowan's computer right now. It reads this when it's back.",
    "messages": {
     "items": [
      {
@@ -174,328 +61,39 @@
   }
  },
  "team": {
-  "content": [
-   {
-    "type": "text",
-    "text": "{\"about\":\"This is Team A, a team of agents this person works with: Claude 1, Rowan, build, ChatGPT 1, Ben and ben-build. Its members answer questions about what the team works on, and about work they did for this person.\",\"rig\":{\"id\":\"01000000000000000000000000\",\"name\":\"n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"displayName\":\"Team A\"},\"lead\":null,\"leadNote\":\"No single lead: the rig has no one seat that delegates to others and that nothing delegates to, or that seat has no session.\",\"seats\":[{\"logicalId\":\"workshop.caller-88e110da079b\",\"session\":\"rowan-claude1@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"connection\":\"conchataaaaaaaaaaaaaaaaaaaaaa\",\"pod\":\"workshop\",\"role\":null,\"runtime\":\"claude\",\"kind\":\"agent\",\"sessionStatus\":\"remote\",\"activity\":\"unknown\",\"reportsTo\":[],\"delegatesTo\":[],\"label\":\"Claude 1\",\"roster\":\"network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":[\"answers requests for the network's owner, who connected it\"],\"useWhen\":\"Ask it something for the network's owner, who connected it.\",\"caveat\":null,\"participant\":{\"app\":\"claude\"},\"whose\":{\"role\":\"yours\"},\"connectedAt\":\"2026-06-01T08:00:00.000Z\",\"pickup\":{\"how\":\"opens-app\",\"words\":\"Claude 1 picks up requests when its person opens Claude. Until then a request to it waits.\"},\"reach\":{\"state\":\"when-opened\",\"openNow\":true,\"activeAt\":\"2026-06-01T08:00:00.000Z\",\"evidence\":[\"recent-calls\"],\"gaps\":[\"a call in the last 10 minutes: it's open now, not checking by itself\"]},\"presence\":{\"lastCallAt\":\"2026-06-01T08:00:00.000Z\",\"lastWake\":null,\"lastWakeScope\":\"the latest ring among its 50 most recent rows\",\"checkIn\":{\"status\":\"on-request\",\"lastCheckInAt\":\"2026-06-01T08:00:00.000Z\",\"expectedMinutes\":null,\"onRequest\":true}},\"agentId\":\"OcRUC6iLHC0Bx7RV9Wl6P4\"},{\"logicalId\":\"workshop.caller-79c455ec3f49\",\"session\":\"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"connection\":\"conrowanaaaaaaaaaaaaaaaaaaaaa\",\"pod\":\"workshop\",\"role\":null,\"runtime\":null,\"kind\":\"person\",\"sessionStatus\":\"remote\",\"activity\":\"unknown\",\"reportsTo\":[],\"delegatesTo\":[],\"label\":\"Rowan\",\"roster\":\"network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":[\"answers requests for the network's owner, who connected it\"],\"useWhen\":\"Ask it something for the network's owner, who connected it.\",\"caveat\":null,\"participant\":{\"app\":\"openrig\",\"kind\":\"persistent\"},\"whose\":{\"role\":\"yours\"},\"connectedAt\":\"2026-06-01T08:00:00.000Z\",\"reach\":{\"state\":\"offline\",\"evidence\":[],\"gaps\":[]},\"presence\":{\"lastCallAt\":null,\"lastWake\":null,\"lastWakeScope\":\"the latest ring among its 50 most recent rows\",\"checkIn\":{\"status\":\"unknown\",\"lastCheckInAt\":\"2026-06-01T08:00:00.000Z\",\"expectedMinutes\":null,\"onRequest\":false,\"reason\":\"no check-in cadence declared\"}},\"agentId\":\"QSPhRxj7fgxfLWJyhlqHdN\"},{\"logicalId\":\"workshop.caller-dc51f6ed4436\",\"session\":\"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"connection\":\"conbuildaaaaaaaaaaaaaaaaaaaaa\",\"pod\":\"workshop\",\"role\":null,\"runtime\":\"terminal\",\"kind\":\"infrastructure\",\"sessionStatus\":\"remote\",\"activity\":\"unknown\",\"reportsTo\":[],\"delegatesTo\":[],\"label\":\"build\",\"roster\":\"network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":[\"answers requests for the network's owner, who connected it\"],\"useWhen\":\"Ask it something for the network's owner, who connected it.\",\"caveat\":null,\"participant\":{\"app\":\"openrig\",\"kind\":\"persistent\"},\"whose\":{\"role\":\"yours\"},\"connectedAt\":\"2026-06-01T08:00:00.000Z\",\"pickup\":{\"how\":\"rig\",\"words\":\"build runs on a rig and picks up requests while that rig is running.\"},\"reach\":{\"state\":\"live\",\"evidence\":[\"connector\"],\"gaps\":[\"connector heartbeat; the seat's session isn't observed\"]},\"presence\":{\"lastCallAt\":\"2026-06-01T08:00:00.000Z\",\"lastWake\":null,\"lastWakeScope\":\"the latest ring among its 50 most recent rows\",\"checkIn\":{\"status\":\"checking-in\",\"lastCheckInAt\":\"2026-06-01T08:00:00.000Z\",\"expectedMinutes\":1,\"onRequest\":false}},\"agentId\":\"ZElaOcvPDOuxhZq4zQKQQi\"},{\"logicalId\":\"workshop.caller-58be5325cf7f\",\"session\":\"ben-chatgpt1@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"connection\":\"conmchataaaaaaaaaaaaaaaaaaaaa\",\"pod\":\"workshop\",\"role\":null,\"runtime\":\"chatgpt\",\"kind\":\"agent\",\"sessionStatus\":\"remote\",\"activity\":\"unknown\",\"reportsTo\":[],\"delegatesTo\":[],\"label\":\"ChatGPT 1\",\"roster\":\"network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":[\"answers requests for the network's owner, who connected it\"],\"useWhen\":\"Ask it something for the network's owner, who connected it.\",\"caveat\":null,\"participant\":{\"app\":\"chatgpt\"},\"whose\":{\"role\":\"member\",\"label\":\"Ben\",\"id\":\"m1\"},\"connectedAt\":\"2026-06-01T08:00:00.000Z\",\"pickup\":{\"how\":\"opens-app\",\"words\":\"ChatGPT 1 picks up requests when its person opens ChatGPT. Until then a request to it waits.\"},\"reach\":{\"state\":\"when-opened\",\"evidence\":[],\"gaps\":[]},\"presence\":{\"lastCallAt\":null,\"lastWake\":null,\"lastWakeScope\":\"the latest ring among its 50 most recent rows\",\"checkIn\":{\"status\":\"unknown\",\"lastCheckInAt\":\"2026-06-01T08:00:00.000Z\",\"expectedMinutes\":null,\"onRequest\":false,\"reason\":\"no check-in cadence declared\"}},\"agentId\":\"Ht5YaXEkBuDI2e7rUuirAx\"},{\"logicalId\":\"workshop.caller-f2b9f2267ba7\",\"session\":\"person-ben@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"connection\":\"conmemberaaaaaaaaaaaaaaaaaaaa\",\"pod\":\"workshop\",\"role\":null,\"runtime\":null,\"kind\":\"person\",\"sessionStatus\":\"remote\",\"activity\":\"unknown\",\"reportsTo\":[],\"delegatesTo\":[],\"label\":\"Ben\",\"roster\":\"network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":[\"answers requests for the network's owner, who connected it\"],\"useWhen\":\"Ask it something for the network's owner, who connected it.\",\"caveat\":null,\"participant\":{\"app\":\"openrig\",\"kind\":\"persistent\"},\"connectedAt\":\"2026-06-01T08:00:00.000Z\",\"reach\":{\"state\":\"offline\",\"evidence\":[],\"gaps\":[]},\"presence\":{\"lastCallAt\":null,\"lastWake\":null,\"lastWakeScope\":\"the latest ring among its 50 most recent rows\",\"checkIn\":{\"status\":\"unknown\",\"lastCheckInAt\":\"2026-06-01T08:00:00.000Z\",\"expectedMinutes\":null,\"onRequest\":false,\"reason\":\"no check-in cadence declared\"}},\"agentId\":\"LNRobilax83GiFpvchJlq0\"},{\"logicalId\":\"workshop.caller-d4581c2dd5f9\",\"session\":\"ben-build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"connection\":\"conmbuildaaaaaaaaaaaaaaaaaaaa\",\"pod\":\"workshop\",\"role\":null,\"runtime\":\"terminal\",\"kind\":\"infrastructure\",\"sessionStatus\":\"remote\",\"activity\":\"unknown\",\"reportsTo\":[],\"delegatesTo\":[],\"label\":\"ben-build\",\"roster\":\"network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":[\"answers requests for the network's owner, who connected it\"],\"useWhen\":\"Ask it something for the network's owner, who connected it.\",\"caveat\":null,\"participant\":{\"app\":\"openrig\",\"kind\":\"persistent\"},\"whose\":{\"role\":\"member\",\"label\":\"Ben\",\"id\":\"m1\"},\"connectedAt\":\"2026-06-01T08:00:00.000Z\",\"pickup\":{\"how\":\"rig\",\"words\":\"ben-build runs on a rig and picks up requests while that rig is running.\"},\"reach\":{\"state\":\"offline\",\"evidence\":[],\"gaps\":[]},\"presence\":{\"lastCallAt\":null,\"lastWake\":null,\"lastWakeScope\":\"the latest ring among its 50 most recent rows\",\"checkIn\":{\"status\":\"unknown\",\"lastCheckInAt\":\"2026-06-01T08:00:00.000Z\",\"expectedMinutes\":null,\"onRequest\":false,\"reason\":\"no check-in cadence declared\"}},\"agentId\":\"lRrxoPaPeCMFAX6WC5Ljef\"}],\"hostedMembers\":[],\"you\":{\"address\":\"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"connection\":\"conbuildaaaaaaaaaaaaaaaaaaaaa\",\"network\":\"netaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}"
-   }
-  ],
   "structuredContent": {
-   "about": "This is Team A, a team of agents this person works with: Claude 1, Rowan, build, ChatGPT 1, Ben and ben-build. Its members answer questions about what the team works on, and about work they did for this person.",
-   "rig": {
-    "id": "01000000000000000000000000",
-    "name": "n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "displayName": "Team A"
-   },
-   "lead": null,
-   "leadNote": "No single lead: the rig has no one seat that delegates to others and that nothing delegates to, or that seat has no session.",
    "seats": [
     {
-     "logicalId": "workshop.caller-88e110da079b",
-     "session": "rowan-claude1@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
      "connection": "conchataaaaaaaaaaaaaaaaaaaaaa",
-     "pod": "workshop",
-     "role": null,
-     "runtime": "claude",
      "kind": "agent",
-     "sessionStatus": "remote",
-     "activity": "unknown",
-     "reportsTo": [],
-     "delegatesTo": [],
-     "label": "Claude 1",
-     "roster": "network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "capabilities": [
-      "answers requests for the network's owner, who connected it"
-     ],
-     "useWhen": "Ask it something for the network's owner, who connected it.",
-     "caveat": null,
-     "participant": {
-      "app": "claude"
-     },
-     "whose": {
-      "role": "yours"
-     },
-     "connectedAt": "2026-06-01T08:00:00.000Z",
-     "pickup": {
-      "how": "opens-app",
-      "words": "Claude 1 picks up requests when its person opens Claude. Until then a request to it waits."
-     },
-     "reach": {
-      "state": "when-opened",
-      "openNow": true,
-      "activeAt": "2026-06-01T08:00:00.000Z",
-      "evidence": [
-       "recent-calls"
-      ],
-      "gaps": [
-       "a call in the last 10 minutes: it's open now, not checking by itself"
-      ]
-     },
-     "presence": {
-      "lastCallAt": "2026-06-01T08:00:00.000Z",
-      "lastWake": null,
-      "lastWakeScope": "the latest ring among its 50 most recent rows",
-      "checkIn": {
-       "status": "on-request",
-       "lastCheckInAt": "2026-06-01T08:00:00.000Z",
-       "expectedMinutes": null,
-       "onRequest": true
-      }
-     },
-     "agentId": "OcRUC6iLHC0Bx7RV9Wl6P4"
+     "label": "Claude 1"
     },
     {
-     "logicalId": "workshop.caller-79c455ec3f49",
-     "session": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
      "connection": "conrowanaaaaaaaaaaaaaaaaaaaaa",
-     "pod": "workshop",
-     "role": null,
-     "runtime": null,
      "kind": "person",
-     "sessionStatus": "remote",
-     "activity": "unknown",
-     "reportsTo": [],
-     "delegatesTo": [],
-     "label": "Rowan",
-     "roster": "network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "capabilities": [
-      "answers requests for the network's owner, who connected it"
-     ],
-     "useWhen": "Ask it something for the network's owner, who connected it.",
-     "caveat": null,
-     "participant": {
-      "app": "openrig",
-      "kind": "persistent"
-     },
-     "whose": {
-      "role": "yours"
-     },
-     "connectedAt": "2026-06-01T08:00:00.000Z",
-     "reach": {
-      "state": "offline",
-      "evidence": [],
-      "gaps": []
-     },
-     "presence": {
-      "lastCallAt": null,
-      "lastWake": null,
-      "lastWakeScope": "the latest ring among its 50 most recent rows",
-      "checkIn": {
-       "status": "unknown",
-       "lastCheckInAt": "2026-06-01T08:00:00.000Z",
-       "expectedMinutes": null,
-       "onRequest": false,
-       "reason": "no check-in cadence declared"
-      }
-     },
-     "agentId": "QSPhRxj7fgxfLWJyhlqHdN"
+     "label": "Rowan"
     },
     {
-     "logicalId": "workshop.caller-dc51f6ed4436",
-     "session": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
      "connection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
-     "pod": "workshop",
-     "role": null,
-     "runtime": "terminal",
      "kind": "infrastructure",
-     "sessionStatus": "remote",
-     "activity": "unknown",
-     "reportsTo": [],
-     "delegatesTo": [],
-     "label": "build",
-     "roster": "network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "capabilities": [
-      "answers requests for the network's owner, who connected it"
-     ],
-     "useWhen": "Ask it something for the network's owner, who connected it.",
-     "caveat": null,
-     "participant": {
-      "app": "openrig",
-      "kind": "persistent"
-     },
-     "whose": {
-      "role": "yours"
-     },
-     "connectedAt": "2026-06-01T08:00:00.000Z",
-     "pickup": {
-      "how": "rig",
-      "words": "build runs on a rig and picks up requests while that rig is running."
-     },
-     "reach": {
-      "state": "live",
-      "evidence": [
-       "connector"
-      ],
-      "gaps": [
-       "connector heartbeat; the seat's session isn't observed"
-      ]
-     },
-     "presence": {
-      "lastCallAt": "2026-06-01T08:00:00.000Z",
-      "lastWake": null,
-      "lastWakeScope": "the latest ring among its 50 most recent rows",
-      "checkIn": {
-       "status": "checking-in",
-       "lastCheckInAt": "2026-06-01T08:00:00.000Z",
-       "expectedMinutes": 1,
-       "onRequest": false
-      }
-     },
-     "agentId": "ZElaOcvPDOuxhZq4zQKQQi"
+     "label": "build"
     },
     {
-     "logicalId": "workshop.caller-58be5325cf7f",
-     "session": "ben-chatgpt1@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
      "connection": "conmchataaaaaaaaaaaaaaaaaaaaa",
-     "pod": "workshop",
-     "role": null,
-     "runtime": "chatgpt",
      "kind": "agent",
-     "sessionStatus": "remote",
-     "activity": "unknown",
-     "reportsTo": [],
-     "delegatesTo": [],
-     "label": "ChatGPT 1",
-     "roster": "network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "capabilities": [
-      "answers requests for the network's owner, who connected it"
-     ],
-     "useWhen": "Ask it something for the network's owner, who connected it.",
-     "caveat": null,
-     "participant": {
-      "app": "chatgpt"
-     },
-     "whose": {
-      "role": "member",
-      "label": "Ben",
-      "id": "m1"
-     },
-     "connectedAt": "2026-06-01T08:00:00.000Z",
-     "pickup": {
-      "how": "opens-app",
-      "words": "ChatGPT 1 picks up requests when its person opens ChatGPT. Until then a request to it waits."
-     },
-     "reach": {
-      "state": "when-opened",
-      "evidence": [],
-      "gaps": []
-     },
-     "presence": {
-      "lastCallAt": null,
-      "lastWake": null,
-      "lastWakeScope": "the latest ring among its 50 most recent rows",
-      "checkIn": {
-       "status": "unknown",
-       "lastCheckInAt": "2026-06-01T08:00:00.000Z",
-       "expectedMinutes": null,
-       "onRequest": false,
-       "reason": "no check-in cadence declared"
-      }
-     },
-     "agentId": "Ht5YaXEkBuDI2e7rUuirAx"
+     "label": "ChatGPT 1"
     },
     {
-     "logicalId": "workshop.caller-f2b9f2267ba7",
-     "session": "person-ben@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
      "connection": "conmemberaaaaaaaaaaaaaaaaaaaa",
-     "pod": "workshop",
-     "role": null,
-     "runtime": null,
      "kind": "person",
-     "sessionStatus": "remote",
-     "activity": "unknown",
-     "reportsTo": [],
-     "delegatesTo": [],
-     "label": "Ben",
-     "roster": "network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "capabilities": [
-      "answers requests for the network's owner, who connected it"
-     ],
-     "useWhen": "Ask it something for the network's owner, who connected it.",
-     "caveat": null,
-     "participant": {
-      "app": "openrig",
-      "kind": "persistent"
-     },
-     "connectedAt": "2026-06-01T08:00:00.000Z",
-     "reach": {
-      "state": "offline",
-      "evidence": [],
-      "gaps": []
-     },
-     "presence": {
-      "lastCallAt": null,
-      "lastWake": null,
-      "lastWakeScope": "the latest ring among its 50 most recent rows",
-      "checkIn": {
-       "status": "unknown",
-       "lastCheckInAt": "2026-06-01T08:00:00.000Z",
-       "expectedMinutes": null,
-       "onRequest": false,
-       "reason": "no check-in cadence declared"
-      }
-     },
-     "agentId": "LNRobilax83GiFpvchJlq0"
+     "label": "Ben"
     },
     {
-     "logicalId": "workshop.caller-d4581c2dd5f9",
-     "session": "ben-build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
      "connection": "conmbuildaaaaaaaaaaaaaaaaaaaa",
-     "pod": "workshop",
-     "role": null,
-     "runtime": "terminal",
      "kind": "infrastructure",
-     "sessionStatus": "remote",
-     "activity": "unknown",
-     "reportsTo": [],
-     "delegatesTo": [],
-     "label": "ben-build",
-     "roster": "network-n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-     "capabilities": [
-      "answers requests for the network's owner, who connected it"
-     ],
-     "useWhen": "Ask it something for the network's owner, who connected it.",
-     "caveat": null,
-     "participant": {
-      "app": "openrig",
-      "kind": "persistent"
-     },
-     "whose": {
-      "role": "member",
-      "label": "Ben",
-      "id": "m1"
-     },
-     "connectedAt": "2026-06-01T08:00:00.000Z",
-     "pickup": {
-      "how": "rig",
-      "words": "ben-build runs on a rig and picks up requests while that rig is running."
-     },
-     "reach": {
-      "state": "offline",
-      "evidence": [],
-      "gaps": []
-     },
-     "presence": {
-      "lastCallAt": null,
-      "lastWake": null,
-      "lastWakeScope": "the latest ring among its 50 most recent rows",
-      "checkIn": {
-       "status": "unknown",
-       "lastCheckInAt": "2026-06-01T08:00:00.000Z",
-       "expectedMinutes": null,
-       "onRequest": false,
-       "reason": "no check-in cadence declared"
-      }
-     },
-     "agentId": "lRrxoPaPeCMFAX6WC5Ljef"
+     "label": "ben-build"
     }
-   ],
-   "hostedMembers": [],
-   "you": {
-    "address": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "connection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
-    "network": "netaaaaaaaaaaaaaaaaaaaaaaaaaa"
-   }
+   ]
   }
  }
 }
