@@ -6712,12 +6712,14 @@ describe("network connector", () => {
       let n = 0;
       const note = (hubId: string, byConnection: string, text: string) => {
         const list = notes.get(hubId) ?? []; n++;
-        list.push({ id: `tr-${n}`, at: `2026-06-01T10:00:${String(n).padStart(2, "0")}.000Z`, by: `${byConnection === AGENT ? "reviewer" : "person"}@n-net`, byConnection, text });
+        // A minute apart: two notes on the hub are separate writes; a note's carried copy has its note's time.
+        list.push({ id: `tr-${n}`, at: new Date(Date.parse("2026-06-01T10:00:00.000Z") + n * 60_000).toISOString(), by: `${byConnection === AGENT ? "reviewer" : "person"}@n-net`, byConnection, text });
         notes.set(hubId, list);
       };
       const delivered = () => db.prepare("SELECT qitem_id FROM queue_items WHERE qitem_id LIKE 'qitem-netnote-%' OR qitem_id LIKE 'qitem-netmsg-%' ORDER BY rowid").all()
         .map((row: any) => repo.getById(row.qitem_id)!);
       const noteLines = (id: string) => repo.listTransitions(id).map((t) => t.transitionNote).filter((x) => x?.includes("on the network:"));
+      const lastAt = (hubId: string) => notes.get(hubId)!.at(-1)!.at;
 
       it("a note on an open request reaches the seat that asked once: a nudged item from its author and a note on the request", async () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-note");
@@ -6792,7 +6794,7 @@ describe("network connector", () => {
         await send(b.id, "req-final");
         note(hubId, DANA, "Approved.");
         answer(hubId, { state: "done", closureReason: "no-follow-on", resolution: "Fine." });
-        const copy = { id: "msg-final", from: "Dana", text: 'A note on your request "Review the release notes": Approved.', thread: hubId, at: "2026-06-01T10:00:00.000Z" };
+        const copy = { id: "msg-final", from: "Dana", text: 'A note on your request "Review the release notes": Approved.', thread: hubId, at: lastAt(hubId) };
         carry = [copy];
         await pass(b.id);
         expect(repo.getById("req-final")!.state).toBe("done");
@@ -6863,7 +6865,7 @@ describe("network connector", () => {
         // The hub still names Dana's as the latest person's note; an agent, not yet read as one here, writes the same words.
         const AGENT2 = "conagentsecondaaaaaaaaaaaaaaa";
         const list = notes.get(hubId)!;
-        list.push({ id: "tr-agent2", at: "2026-06-01T10:10:00.000Z", by: "reviewer@n-net", byConnection: AGENT2, text: "Looks good." });
+        list.push({ id: "tr-agent2", at: new Date(Date.parse(list.at(-1)!.at) + 30_000).toISOString(), by: "reviewer@n-net", byConnection: AGENT2, text: "Looks good." });
         deps.connect = ((inner) => async (u: string, t: string, sg?: AbortSignal) => { const x = await inner(u, t, sg); return { ...x,
           team: async (rig?: string) => { const tm = await x.team(rig) as Record<string, unknown>; return { ...tm, seats: [...((tm.seats as unknown[]) ?? []), { connection: AGENT2, kind: "agent", label: "Reviewer" }] }; } }; })(deps.connect!);
         await pass(b.id);
@@ -6873,11 +6875,55 @@ describe("network connector", () => {
         expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Looks good.", "Lee noted on your network request: Looks good."]);
       });
 
+      it("a note delivered from the request, the request settled, the daemon restarted, then its copy: one delivery overall", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-restart");
+        await send(b.id, "req-restart");
+        note(hubId, DANA, "Approved.");
+        const at = notes.get(hubId)!.at(-1)!.at;
+        answer(hubId, { state: "done", closureReason: "no-follow-on", resolution: "Fine." });
+        await pass(b.id);
+        expect(repo.getById("req-restart")!.state).toBe("done");
+        // A new process over the same database: the modules' memory starts empty.
+        vi.resetModules();
+        const fresh = await import("../src/domain/network/network-connector.js");
+        carry = [{ id: "msg-restart", from: "Dana", text: 'A note on your request "Review the release notes": Approved.', thread: hubId, at }];
+        await fresh.runNetworkBindingPass(deps, bindings.get(b.id)!);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Approved."]);
+        expect(noteLines("req-restart")).toEqual(["Dana, on the network: Approved."]);
+      });
+
+      it("the same words from another person later, after the request was closed here, are a second note, not the first one's copy", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-later");
+        await send(b.id, "req-later");
+        note(hubId, DANA, "Approved.");
+        await pass(b.id);
+        // Closed here; the hub's request stays open, so a later note comes only as a carried message.
+        repo.update({ qitemId: "req-later", actorSession: b.localSession, state: "done", closureReason: "no-follow-on", resolution: "Done here." });
+        await pass(b.id);
+        carry = [{ id: "msg-lee", from: "Lee", text: 'A note on your request "Review the release notes": Approved.', thread: hubId, at: new Date(Date.parse(lastAt(hubId)) + 20 * 60_000).toISOString() }];
+        await pass(b.id);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Approved.", "Lee noted on your network request: Approved."]);
+      });
+
+      it("an agent's progress and a person's note in the same words: only the person's one delivery, before or after the answer", async () => {
+        const b = bind(), hubId = networkHubRequestId(b, "req-mixed");
+        await send(b.id, "req-mixed");
+        note(hubId, AGENT, "Approved.");
+        note(hubId, DANA, "Approved.");
+        const danaAt = notes.get(hubId)!.at(-1)!.at;
+        await pass(b.id);
+        answer(hubId, { state: "done", closureReason: "no-follow-on", resolution: "Fine." });
+        await pass(b.id);
+        carry = [{ id: "msg-mixed", from: "Dana", text: 'A note on your request "Review the release notes": Approved.', thread: hubId, at: danaAt }];
+        await pass(b.id);
+        expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Approved."]);
+      });
+
       it("the carried copy of a note on a request this seat follows is that note's one delivery, by its transition", async () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-carried");
         await send(b.id, "req-carried");
         note(hubId, DANA, "Looks good.");
-        carry = [{ id: "msg-1", from: "Dana", text: 'A note on your request "Review the release notes": Looks good.', thread: hubId, at: "2026-06-01T10:00:00.000Z" }];
+        carry = [{ id: "msg-1", from: "Dana", text: 'A note on your request "Review the release notes": Looks good.', thread: hubId, at: lastAt(hubId) }];
         await pass(b.id);
         await pass(b.id);
         expect(delivered().map((i) => i.summary)).toEqual(["Dana noted on your network request: Looks good."]);

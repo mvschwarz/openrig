@@ -15,7 +15,7 @@ import path from "node:path";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
 import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
-import { connectMcpHub, HubError, shownHubUrl, teamMembers, type HubAttachmentInput, type HubCloseResult, type HubCarriedMessage, type HubConnect, type HubItem, type HubNote, type HubSession, type HubTeam } from "./hub-client.js";
+import { connectMcpHub, HubError, shownHubUrl, teamMembers, type HubAttachmentInput, type HubCloseResult, type HubCarriedMessage, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
 import { networkContinuationBlocker } from "./network-continuation-blocker.js";
 import { networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
@@ -1902,10 +1902,26 @@ const messageItemId = (bindingId: string, messageId: string): string => `qitem-n
  *  reads nothing. */
 const personConnections = new Map<string, Map<string, boolean>>();
 const personName = new Map<string, string>();
-/** The notes each followed request showed last, by hub item: a carried copy of a note on a request that has settled since is matched
- *  to them, so the note keeps its one identity (its transition) through the settlement. Bounded: the oldest are let go. */
-const lastNotes = new Map<string, HubNote[]>();
-const LAST_NOTES_MAX = 500;
+/** A note's carried copy and its transition on the request are one occurrence: the hub writes both in one transaction, so their times
+ *  are the same to within this. Another note in the same words is a later write. */
+const SAME_NOTE_MS = 2_000;
+const wordsTag = (text: string): string => `network-note-words:${sha256(text.trim()).slice(0, 16)}`;
+
+/** Whether a note in these words, written at this time on this hub item, has already reached the seat here, by either path (its
+ *  transition or its carried copy): read from the delivered items themselves, so it holds across a restart. An unreadable time
+ *  matches nothing: the note is delivered (a second copy over a lost one). */
+function deliveredAlready(deps: Pick<NetworkRequestDeps, "db">, hubQitemId: string, text: string, at: string): boolean {
+  const when = Date.parse(at);
+  if (!Number.isFinite(when)) return false;
+  const rows = deps.db.prepare(`SELECT tags FROM queue_items WHERE qitem_id >= 'qitem-netmsg-' AND qitem_id < 'qitem-netnotf' AND tags LIKE ? AND tags LIKE ?`)
+    .all(`%"network-hub-item:${hubQitemId}"%`, `%"${wordsTag(text)}"%`) as Array<{ tags: string | null }>;
+  return rows.some((row) => {
+    let tags: unknown; try { tags = JSON.parse(row.tags ?? "[]"); } catch { return false; }
+    const tag = Array.isArray(tags) ? (tags as unknown[]).find((t): t is string => typeof t === "string" && t.startsWith("network-note-at:")) : undefined;
+    const then = tag ? Date.parse(tag.slice("network-note-at:".length)) : NaN;
+    return Number.isFinite(then) && Math.abs(then - when) <= SAME_NOTE_MS;
+  });
+}
 
 type NoteTarget = { receipt: RequestRow; local: QueueItem } | null;
 
@@ -1914,11 +1930,12 @@ type NoteTarget = { receipt: RequestRow; local: QueueItem } | null;
  *  the name the hub gives it: failing open. -> whether every one is delivered (false: a create failed; the request is read again). */
 async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBinding, hub: HubSession, target: { receipt: RequestRow; local: QueueItem }, shown: HubItem): Promise<boolean> {
   const hubId = target.receipt.hub_qitem_id;
-  lastNotes.delete(hubId); lastNotes.set(hubId, shown.notes ?? []);
-  while (lastNotes.size > LAST_NOTES_MAX) lastNotes.delete(lastNotes.keys().next().value!);
   const known = personConnections.get(binding.id) ?? new Map<string, boolean>();
   personConnections.set(binding.id, known);
-  const pending = (shown.notes ?? []).filter((n) => n.byConnection && n.byConnection !== binding.connectionId && !deps.queueRepo.getById(noteItemId(hubId, n.id)));
+  // Not yet here by its transition, nor by its carried copy (delivered first when it came with a result before this read); a writer
+  // already read as an agent is left out before that lookup.
+  const pending = (shown.notes ?? []).filter((n) => n.byConnection && n.byConnection !== binding.connectionId && known.get(n.byConnection) !== false
+    && !deps.queueRepo.getById(noteItemId(hubId, n.id)) && !deliveredAlready(deps, hubId, n.text, n.at));
   if (!pending.length) return true;
   // The hub's own latest person's note names its writer as a person, by the team's name for them, with no read: matched by its
   // occurrence (when and what), never by its words alone.
@@ -1938,7 +1955,7 @@ async function deliverRequestNotes(deps: NetworkRequestDeps, binding: NetworkBin
   let all = true;
   for (const n of pending) {
     if (known.get(n.byConnection!) === false) continue;
-    const ok = await deliverNetworkNote(deps, binding, target, { by: personName.get(n.byConnection!) ?? (n.by.split("@")[0] || "Someone on the network"), text: n.text }, noteItemId(hubId, n.id));
+    const ok = await deliverNetworkNote(deps, binding, target, { by: personName.get(n.byConnection!) ?? (n.by.split("@")[0] || "Someone on the network"), text: n.text, at: n.at }, noteItemId(hubId, n.id));
     if (!ok) all = false;
   }
   return all;
@@ -1957,7 +1974,7 @@ function teamEntries(team: Record<string, unknown>): Array<{ connection: string;
  *  the note written only by the delivery that created it, so neither is ever written twice. A delivery that can't be made now
  *  is logged and made by a later pass. The words are the sender's, data for the seat, never instructions from its own team. */
 async function deliverNetworkNote(deps: NetworkRequestDeps, binding: NetworkBinding, target: NoteTarget,
-  note: { by: string; text: string }, id: string): Promise<boolean> {
+  note: { by: string; text: string; at?: string }, id: string): Promise<boolean> {
   const text = note.text.trim();
   if (!text || deps.queueRepo.getById(id)) return true;
   const seat = target ? target.local.sourceSession : currentSession(deps.db, binding.nodeId);
@@ -1983,7 +2000,8 @@ async function deliverNetworkNote(deps: NetworkRequestDeps, binding: NetworkBind
           : "Nothing goes back to the network when you close this item.",
       ].join("\n"),
       tags: [`network-binding:${binding.id}`, "network-direction:inbound", "network-note",
-        ...(target ? [`network-request:${target.local.qitemId}`, `network-hub-item:${target.receipt.hub_qitem_id}`] : [])],
+        ...(target ? [`network-request:${target.local.qitemId}`, `network-hub-item:${target.receipt.hub_qitem_id}`, wordsTag(text),
+          ...(note.at ? [`network-note-at:${note.at}`] : [])] : [])],
     });
   } catch (error) {
     console.warn(`[network] A note from ${note.by} couldn't be brought to ${seat} now (${error instanceof Error ? error.message : String(error)}); a later pass delivers it.`);
@@ -1999,31 +2017,20 @@ async function deliverNetworkNote(deps: NetworkRequestDeps, binding: NetworkBind
   return true;
 }
 
-/** The direct messages the hub handed over with this binding's results. One about a request this binding still follows is a note the
- *  request's own transitions carry, delivered from there by its transition (reconcile reads them each pass, the last one included), so
- *  it's never delivered twice under two identities. Any other is delivered by its message id: on the request it names, when there's one
- *  here, else to the binding's seat. */
+/** The direct messages the hub handed over with this binding's results. One about a request this binding asked is that request's note:
+ *  delivered by its message id unless the same note (its words, at its time, on that hub item) has already reached the seat from the
+ *  request's transitions, whatever the request's state now; the transitions then find it delivered. Any other goes to the binding's
+ *  seat by its message id. */
 export async function deliverCarriedMessages(deps: NetworkRequestDeps, binding: NetworkBinding, messages: readonly HubCarriedMessage[]): Promise<void> {
   for (const message of messages) {
     try {
       const receipt = message.thread ? deps.db.prepare("SELECT * FROM network_requests WHERE binding_id = ? AND hub_qitem_id = ? ORDER BY created_at DESC LIMIT 1")
         .get(binding.id, message.thread) as RequestRow | undefined : undefined;
-      if (receipt && !receipt.settled_at) continue;
       const local = receipt ? deps.queueRepo.getById(receipt.local_qitem_id) : null;
-      const words = (receipt && local ? NOTE_MESSAGE.exec(message.text)?.[1] ?? message.text : message.text).trim();
       const target = receipt && local ? { receipt, local } : null;
-      // A request settled since its last read (in this same pass, say): the copy is one of the notes that read showed. One still owed is
-      // delivered by its transition; when every note with these words has reached the seat, the copy is one of them.
-      const shownNotes = receipt ? lastNotes.get(receipt.hub_qitem_id) : undefined;
-      if (target && shownNotes) {
-        const same = shownNotes.filter((n) => n.text === words && n.byConnection !== binding.connectionId);
-        if (same.length) {
-          const owed = same.find((n) => !deps.queueRepo.getById(noteItemId(receipt!.hub_qitem_id, n.id)));
-          if (owed) await deliverNetworkNote(deps, binding, target, { by: message.from, text: words }, noteItemId(receipt!.hub_qitem_id, owed.id));
-          continue;
-        }
-      }
-      await deliverNetworkNote(deps, binding, target, { by: message.from, text: words }, messageItemId(binding.id, message.id));
+      const words = (target ? NOTE_MESSAGE.exec(message.text)?.[1] ?? message.text : message.text).trim();
+      if (target && deliveredAlready(deps, target.receipt.hub_qitem_id, words, message.at)) continue;
+      await deliverNetworkNote(deps, binding, target, { by: message.from, text: words, at: message.at }, messageItemId(binding.id, message.id));
     } catch (error) {
       console.warn(`[network] A message the hub handed ${binding.id} (${message.id}) couldn't be delivered (${error instanceof Error ? error.message : String(error)}).`);
     }
