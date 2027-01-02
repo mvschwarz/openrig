@@ -37,7 +37,7 @@ test("the send clears the box with the bubble, keeps the box usable, and keeps a
 
 test("a conversation that can't be read still shows a message sent meanwhile, then Not sent with Retry (its words were lost)", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /const unreadView = \(\) => render\(html`<p class="muted small" data-conv-unread>The conversation isn't available just now\.<\/p>\$\{echoTpl\(\(\) => false\)\}`, cv\);/, "the unread line, with the bubbles under it");
+  assert.match(src, /const unreadView = \(\) => render\(html`\$\{asleepNow\(\) \? html`<p class="muted small" data-conv-asleep>\$\{SLEEP_W\.historyLater\}<\/p>` : html`<p class="muted small" data-conv-unread>The conversation isn't available just now\.<\/p>`\}\$\{echoTpl\(\(\) => false\)\}`, cv\);/, "the unread line, with the bubbles under it");
   assert.match(src, /if \(local && previous === null\) \{ if \(unread\) unreadView\(\); else loadingView\(\); return; \}/, "the bubble shows at once even before any read, under the loading line");
   assert.match(src, /const thisDraw = local \? drawId : \+\+drawId;/, "a local repaint never makes the read on its way stale (CodeRabbit J228S)");
   assert.match(src, /if \(r\.ok === false\) \{ if \(previous === null && !opts\.seedHtml\) \{ unread = true; unreadView\(\); \} return; \}\n\s+unread = false;/, "after the refusal, the failed bubble with Retry");
@@ -46,8 +46,13 @@ test("a conversation that can't be read still shows a message sent meanwhile, th
 
 test("a refused message is kept across a reload, Not sent with its reason; never while its Retry is on its way", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /echoes\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed"\)/, "kept: unconfirmed and refused");
-  assert.match(src, /phase === "failed" \? \{ text, at, before, phase, why: why \?\? "", about: ab \?\? null, \.\.\.\(heldId \? \{ heldId, line: line \?\? "" \} : \{\}\), \.\.\.\(noNativeCopy \? \{ noNativeCopy: true \} : \{\}\) \}\s+: phase === "held" \? \{ text, at, before, phase, heldId: heldId \?\? null, line: line \?\? "", code: code \?\? null, heldLine: heldLine \?\? null, about: ab \?\? null, \.\.\.\(noNativeCopy \? \{ noNativeCopy: true \} : \{\}\) \} : phase === "queueUnknown" \? \{ text, at, before, phase, queueUnknownAt: Number\.isFinite\(queueUnknownAt\) \? queueUnknownAt : at, noNativeCopy: true \} : \{ text, at, before \}\)/, "a refused one keeps its phase, reason, what it was about and the held message its Retry files again; a held one its phase, held id, line, reason code, machine line and what it was about; a maybe-filed request its phase");
+  assert.match(src, /\)\)\.filter\(\(e\) => \(e\.durable && e\.phase !== "sent"\) \|\| e\.phase === "failed"\)/, "kept: unconfirmed and refused");
+  // A refused one keeps its phase and reason; a held one its id, code and line; a queue request its kind, id and line in every phase.
+  const keep = src.slice(src.indexOf("const keepEchoes = "), src.indexOf('drafts.set("unconfirmed:" + key'));
+  assert.ok(keep.includes("phase === \"failed\" ? { text, at, before, phase, why: why ?? \"\", about: ab ?? null, ...(heldId ? { heldId, line: line ?? \"\" } : {}), ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(noWake ? { noWake: true, wid, line: line ?? \"\" } : {}), ...q }"), "a refused one: its reason, a held id, and a sleeping agent's queue request");
+  assert.ok(keep.includes("phase === \"queued\" ? { text, at, before, phase, wid, ...q }"), "a queued request keeps its id");
+  assert.ok(keep.includes("phase === \"held\" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? \"\", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null, ...(noNativeCopy ? { noNativeCopy: true } : {}) }"), "a held one keeps its id, code and line");
+  assert.ok(keep.includes(": { text, at, before, ...q }; });"), "an unconfirmed one keeps a queue request's kind, id and line");
   assert.match(src, /e\.phase === "failed" \? \{ id: \+\+echoIds, text: e\.text, at: e\.at, before: e\.before, phase: "failed", why:/, "restored as Not sent, with Retry");
   assert.match(src, /const wasFailed = again\?\.phase === "failed";\n\s+Object\.assign\(echo, \{ at: Date\.now\(\), phase: "sending" \}\);[^\n]*\n[^\n]*\n\s+if \(wasFailed\) keepUnconfirmed\(\);/, "while its Retry is on its way it isn't kept");
 });

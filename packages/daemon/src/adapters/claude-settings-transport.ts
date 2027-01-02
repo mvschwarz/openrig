@@ -3,9 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { replaceWindowsPrivateTextFile } from "../domain/private-text-file.js";
 import { getOpenRigHome } from "../openrig-compat.js";
+import { claudeDeniedMcpServersDigest, type ClaudeDeniedMcpNotApplied } from "../domain/claude-denied-mcp-servers.js";
 import { projectRootForLocalSettings } from "../domain/claude-credential-precedence.js";
 
 export interface ClaudeSettingsSeat { openrigHome?: string | null; session: string }
+export interface ClaudeDeniedMcpSizeChoice {
+  saved: readonly string[];
+  /** The captured deniedMcpServers value that may stand in the list's place, sent as it is. */
+  previous?: { value: unknown; handwritten: boolean } | null;
+  onNotApplied?: (result: ClaudeDeniedMcpNotApplied) => void;
+}
 export type ClaudeSeatFolder = string | (() => string | undefined);
 type Settings = Record<string, unknown>;
 export type ClaudeSettingsLayer = { file: string; name: "user" | "project" | "local"; settings: Settings };
@@ -165,7 +172,8 @@ export function claudeSettingsLayers(args: string[], cwd: string, configDir: str
 /** Claude uses the last --settings argument. Compose that one and keep file-backed values out of argv. */
 export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
   compose: (settings: Record<string, unknown>, requirePrivateFile: () => void) => Record<string, unknown>, onComposed?: () => void,
-  onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void, notes?: SeatFolderComposition): string[] {
+  onFallback?: (reason: "settings_unreadable" | "private_staging_failed") => void,
+  denied?: ClaudeDeniedMcpSizeChoice, notes?: SeatFolderComposition): string[] {
   const selected = lastClaudeSettingsEntry(args);
   const fileBacked = selected !== undefined && !selected.value.trimStart().startsWith("{");
   let raw = selected?.value ?? "{}";
@@ -204,14 +212,47 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
     return fallback;
   }
 
-  const original = JSON.stringify(settings);
+  let original = JSON.stringify(settings);
   let privateOverlay = false;
   let addedFolder: string | null = null;
   const requirePrivateFile = () => { privateOverlay = true; };
   const withFolder = notes ? claudeSeatFolderSettings(settings, notes.folder, warnings, {
     layers: notes.layers, requirePrivateFile, onAdded: folder => { addedFolder = folder; },
   }) : settings;
-  const composed = JSON.stringify(compose(withFolder, requirePrivateFile));
+  let composedSettings = compose(withFolder, requirePrivateFile);
+  let composed = JSON.stringify(composedSettings);
+  // A list read from a person's own settings file is theirs, even when it equals the saved one. Settings too large with
+  // it can't be staged, and their file is then sent as it is.
+  const personsFile = source !== undefined && path.isAbsolute(source);
+  if (denied && !personsFile && Buffer.byteLength(composed, "utf8") > MAX_SETTINGS_FILE_BYTES) {
+    const saved = denied.saved.map(serverName => ({ serverName }));
+    if (JSON.stringify(composedSettings.deniedMcpServers) === JSON.stringify(saved)) {
+      const bytes = Buffer.byteLength(composed, "utf8");
+      const substitute = (value: Record<string, unknown>, list: unknown) => {
+        const result = { ...value };
+        if (list === undefined) delete result.deniedMcpServers;
+        else result.deniedMcpServers = list;
+        return result;
+      };
+      const earlier = denied.previous?.value;
+      const useEarlier = earlier !== undefined && (denied.previous?.handwritten
+        || Buffer.byteLength(JSON.stringify(substitute(composedSettings, earlier)), "utf8") <= MAX_SETTINGS_FILE_BYTES);
+      const sent = useEarlier ? earlier : undefined;
+      settings = substitute(settings, sent);
+      composedSettings = substitute(composedSettings, sent);
+      original = JSON.stringify(settings);
+      composed = JSON.stringify(composedSettings);
+      // An inline original that a private stage keeps must hold the list sent, for a later relaunch to read back.
+      if (source) source = original;
+      if (!fileBacked || source) {
+        raw = original;
+        fallback = replaceSelected(raw);
+      }
+      const instead = useEarlier ? denied.previous?.handwritten ? "the handwritten captured list" : "the earlier OpenRig list" : "no denied MCP server list";
+      warnings.push(`The saved denied MCP server list was not applied: Claude Code's settings would have been ${bytes} UTF-8 bytes, over its 2 MiB limit. The launch sent ${instead} instead. Save a shorter list or clear it to apply it at the next launch.`);
+      denied.onNotApplied?.({ bytes, digest: claudeDeniedMcpServersDigest(denied.saved) });
+    }
+  }
   const committed = () => {
     notes?.onSeatFolderAdded?.(addedFolder);
     if (addedFolder) warnings.push(`OpenRig added its notes folder for file access: ${addedFolder}.`);
@@ -267,9 +308,9 @@ export function claudeSeatFolderSettings(settings: Settings, prepare: ClaudeSeat
 
 /** The same launch-settings composition when no telemetry composer is installed. */
 export function withClaudeSeatFolder(args: string[], folder: ClaudeSeatFolder | undefined, seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
-  opts: { configDir?: string; onSeatFolderAdded?: (folder: string | null) => void } = {}): string[] {
+  opts: { configDir?: string; denied?: ClaudeDeniedMcpSizeChoice; onSeatFolderAdded?: (folder: string | null) => void } = {}): string[] {
   const layers = opts.configDir ? claudeSettingsLayers(args, cwd, opts.configDir, warnings).map(layer => layer?.settings) : [];
-  return composeClaudeLaunchSettings(args, seat, cwd, warnings, settings => settings, undefined, undefined,
+  return composeClaudeLaunchSettings(args, seat, cwd, warnings, settings => settings, undefined, undefined, opts.denied,
     { folder, layers, onSeatFolderAdded: opts.onSeatFolderAdded });
 }
 

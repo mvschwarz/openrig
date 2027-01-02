@@ -2422,7 +2422,11 @@ export class RestoreOrchestrator {
       const current = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
         ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
       if (!current || current.process.pid !== native.process.pid || current.process.startedAt !== native.process.startedAt) return undefined;
-      return { executable: selected, launch, ...(launcher ? { launcher } : {}) };
+      // Read before the old Claude is stopped: its occupant's record says which deny list OpenRig sent it.
+      // An unknown generation has no record of its own: the newest one is the previous occupant's.
+      const applied = nodeId && !this.sessionRegistry.isOccupantGenerationUnknown(nodeId) ? this.appliedLaunchStore.readCurrent(nodeId)?.claudeDeniedMcpServers : undefined;
+      return { executable: selected, launch: applied === undefined ? launch : { ...launch, appliedDeniedMcpServers: applied },
+        ...(launcher ? { launcher } : {}) };
     } catch { return undefined; }
   }
 
@@ -3935,6 +3939,7 @@ export class RestoreOrchestrator {
     let claudeNativeDefault = false;
     let claudePermissions: import("./claude-permission-rules.js").ClaudePermissionRules | undefined;
     let claudeAutoMode: import("./claude-auto-mode.js").ClaudeAutoModeChoice | undefined;
+    let claudeDeniedMcpServers: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServersChoice | undefined;
     let claudeMcp: ClaudeMcp | undefined;
     let launchWrapper: string[] | undefined;
     let codexPermissions: import("./codex-member-permissions.js").CodexMemberPermissions | undefined;
@@ -3951,6 +3956,7 @@ export class RestoreOrchestrator {
       claudeNativeDefault = override.claudeNativeDefault === true;
       claudePermissions = override.claudePermissions;
       claudeAutoMode = override.claudeAutoMode;
+      claudeDeniedMcpServers = override.claudeDeniedMcpServers;
       claudeMcp = runtime === "claude-code" ? readSeatClaudeMcp(this.db, nodeId) : undefined;
       launchWrapper = isLaunchWrapperRuntime(runtime) ? readSeatLaunchWrapper(this.db, nodeId) : undefined;
       codexPermissions = override.codexPermissions;
@@ -3996,8 +4002,11 @@ export class RestoreOrchestrator {
       // follows the native default (16) and the fallback (17): 18.
       const resumeTail = claudeSideload === false
         ? [...nativeTail, ...Array(Math.max(0, 18 - nativeTail.length)).fill(undefined), false] : nativeTail;
+      // The denied MCP servers follow launch.claude_sideload (18): 19.
+      const deniedTail = claudeDeniedMcpServers === undefined ? resumeTail
+        : [...resumeTail, ...Array(Math.max(0, 19 - resumeTail.length)).fill(undefined), claudeDeniedMcpServers];
       const result = await this.claudeResume.resume(sessionName, resumeType, resumeToken, cwd, resolvedPosture, model, permissionMode, nodeId,
-        ...(resumeTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string, observeClaudeReopen?: boolean, script?: string, claudeNativeDefault?: boolean, automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback, claudeSideload?: boolean]));
+        ...(deniedTail as [...typeof launchTail, advisor?: string, launchAdditions?: SeatLaunchAdditions, claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules, beforeNativeDispatch?: () => boolean, executable?: string, claudeMcp?: ClaudeMcp, launchWrapper?: readonly string[], continuation?: ClaudeContinuationLaunch, claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice, occupantGeneration?: string, observeClaudeReopen?: boolean, script?: string, claudeNativeDefault?: boolean, automaticPermissionFallback?: import("./native-permission-selection.js").AutomaticPermissionFallback, claudeSideload?: boolean, claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServersChoice]));
       if (result.ok) {
         // OPR.0.7.0.9: the resumed conversation's own start, as on the pod-aware path.
         const promptNote = launch.additions?.appendSystemPromptFile && nodeId && resumeToken ? systemPromptPendingNoteForNode(this.db, nodeId, resumeToken) : undefined;
