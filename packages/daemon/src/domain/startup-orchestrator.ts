@@ -798,7 +798,7 @@ export class StartupOrchestrator {
     const applicableFiles = sourceFiles.filter((f) => f.appliesOn.includes(context) && !input.replaySkip?.files.has(f.absolutePath)
       && !isSeatSkillsBootstrapLine(f));
     // The rig's declared culture joins a community harness's fresh launch-time input at its existing position.
-    // Read the saved layer selection rather than guessing a filename, including for seats saved before this change.
+    // Match the saved layer selection and builder provenance; older unmarked entries are not inferred from their paths.
     // Other startup routes retain their existing file delivery, including restore and rebuild inputs.
     const cultureLayers = !input.isRestore && !input.skipHarnessLaunch && continuityOutcome === "fresh"
       && !input.adapter.environment && input.adapter instanceof CommunityHarnessRuntimeAdapter && input.adapter.firstInput()

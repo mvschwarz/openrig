@@ -22,6 +22,7 @@ import type { StartupAction, StartupFile } from "../src/domain/types.js";
 import { PodRigInstantiator } from "../src/domain/rigspec-instantiator.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { deriveOriented, issueStartupChallenge, verifyStartupProof, STARTUP_PROOF_INSTRUCTION_LINE } from "../src/domain/startup-proof.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
@@ -2650,7 +2651,7 @@ describe("StartupOrchestrator", () => {
   });
 
   describe("#5975 rig culture in a community first input", () => {
-    async function launchCulture(opts: { names?: string[]; contents?: Record<string, string | undefined>; firstInput?: boolean; resume?: boolean; restore?: boolean; rebuild?: boolean; realBuilder?: boolean; unmarked?: boolean } = {}) {
+    async function launchCulture(opts: { names?: string[]; contents?: Record<string, string | undefined>; firstInput?: boolean; resume?: boolean; restore?: boolean; rebuild?: boolean; realBuilder?: boolean; unmarked?: boolean; reload?: boolean } = {}) {
       const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "culture-first-input-"));
       try {
         nodeFs.writeFileSync(nodePath.join(dir, "synth.yaml"), `format: 1\nname: synth\ncommand: synth\nmaintainer: Example\nnames_conversation: true\nresume: true\n${opts.firstInput === false ? "" : "first_input: true\n"}startup_assisted: false\n`);
@@ -2703,6 +2704,16 @@ describe("StartupOrchestrator", () => {
             { id: "impl", agentRef: "local:agent", profile: "default", runtime: "synth", cwd: memberRoot!,
               startup: { files: [file(nodePath.relative(memberRoot!, culture)), file("member.md"), file(nodePath.relative(memberRoot!, culture))], actions: [] } });
         }
+        if (opts.reload) {
+          db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'synth')")
+            .run(seed.nodeId, JSON.stringify(files));
+          const lifecycle = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
+          const loaded = lifecycle.readStartupContext(seed.nodeId, dir);
+          expect(loaded.ok).toBe(true);
+          if (!loaded.ok) throw new Error(loaded.refusal.message);
+          files = loaded.context.resolvedStartupFiles;
+          expect(files.filter(file => file.origin).map(file => file.origin)).toEqual(["rig_culture", "member", "member", "member"]);
+        }
         const result = await orchestrator.startNode(makeInput(seed, { adapter, includeDurableObligations: true, resolvedStartupFiles: files,
           startupActions: [makeAction({ type: "startup_proof", value: "authenticated" }), makeIdentityAction()],
           ...(opts.resume ? { resumeToken: "native-one", resumeType: "community:synth" } : {}),
@@ -2736,12 +2747,23 @@ describe("StartupOrchestrator", () => {
       expect(r.remaining).not.toContain("culture.md");
     });
 
-    it("keeps authored culture order and repeats through the real builder, replacing only one member copy", async () => {
-      const r = await launchCulture({ realBuilder: true });
+    it.each([false, true])("keeps authored culture order and repeats through the real builder, replacing only one member copy (reload: %s)", async reload => {
+      const r = await launchCulture({ realBuilder: true, reload });
       expect(r.content?.match(/[A-Z]+_SENTINEL/g)).toEqual([
         "CULTURE_SENTINEL", "ROLE_SENTINEL", "CULTURE_SENTINEL", "PROFILE_SENTINEL", "CULTURE_SENTINEL",
         "CULTURE_SENTINEL", "RIG_SENTINEL", "CULTURE_SENTINEL", "MEMBER_SENTINEL", "CULTURE_SENTINEL",
       ]);
+    });
+
+    it.each(["agent", "", null, 42])("rejects malformed persisted startup origin without rewriting it (%j)", origin => {
+      const seed = seedSession();
+      const files = JSON.stringify([{ path: "culture.md", absolutePath: "/culture.md", ownerRoot: "/", origin,
+        deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] }]);
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'synth')")
+        .run(seed.nodeId, files);
+      const lifecycle = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
+      expect(lifecycle.readStartupContext(seed.nodeId, "/")).toMatchObject({ ok: false, refusal: { code: "startup_context_malformed" } });
+      expect(db.prepare("SELECT resolved_files_json FROM node_startup_context WHERE node_id=?").get(seed.nodeId)).toEqual({ resolved_files_json: files });
     });
 
     it("does not infer implicit culture provenance from unmarked authored paths", async () => {
