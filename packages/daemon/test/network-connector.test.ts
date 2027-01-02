@@ -2035,6 +2035,35 @@ describe("network connector", () => {
       expect((await originateNetworkRequest(deps, b, keptInput)).file?.outcome).toBe("went");
     });
 
+    it("the connector's own read-back after a lost create keeps the file's outcome too, so a later retry says it went", async () => {
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      const input = { peer: PEER, requestId: "qitem-file-pass", body: "Read the plan.", file: plan };
+      const hubId = networkHubRequestId(b, input.requestId);
+      hub.loseCreateAnswer.add(hubId);
+      expect((await originateNetworkRequest(deps, b, input)).state).toBe("unknown");
+      hub.attach(hubId, "plan.pdf", PDF, "application/pdf", "request");
+      await runNetworkBindingPass(deps, b);   // the connector finds it on the hub and confirms it
+      hub.files.delete(hubId);
+      const again = await originateNetworkRequest(deps, b, input);
+      expect(again.message).toContain("was already sent to");
+      expect(again.file).toMatchObject({ name: "plan.pdf", outcome: "went" });
+      expect(hub.creates).toBe(1);
+    });
+
+    it("a read-back counts only a file the hub says is the request's: one it lists with no side stays not known", async () => {
+      const b = bind();
+      const plan = join(root, "plan.pdf");
+      writeFileSync(plan, PDF);
+      const input = { peer: PEER, requestId: "qitem-file-sideless", body: "Read the plan.", file: plan };
+      const hubId = networkHubRequestId(b, input.requestId);
+      hub.loseCreateAnswer.add(hubId);
+      expect((await originateNetworkRequest(deps, b, input)).state).toBe("unknown");
+      hub.attach(hubId, "plan.pdf", PDF, "application/pdf");   // the same bytes, with no side said
+      expect((await originateNetworkRequest(deps, b, input)).file?.outcome).toBe("unknown");
+    });
+
     it("a create whose answer was lost: its retry says went only when the hub lists this file on the request, else unknown, never not sent", async () => {
       const b = bind();
       const plan = join(root, "plan.pdf");

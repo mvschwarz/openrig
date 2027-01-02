@@ -519,7 +519,7 @@ function keepFileOutcome(deps: NetworkRequestDeps, requestId: string, sha: strin
   deps.db.prepare("UPDATE network_requests SET file_outcome = ? WHERE local_qitem_id = ?").run(JSON.stringify({ sha256: sha, ...file }), requestId);
 }
 /** A sent request's file for its reply: the outcome its record keeps; else, read back by the same id, went when the hub lists this file
- *  (its sha256) with the request; else unknown. Never a refusal the hub didn't give, and nothing for a request without a file. */
+ *  (its sha256) on the request's side; else unknown. Never a refusal the hub didn't give, and nothing for a request without a file. */
 function sentFile(deps: NetworkRequestDeps, receipt: RequestRow, outcome?: CreateOutcome): NetworkRequestFile | undefined {
   const local = deps.queueRepo.getById(receipt.local_qitem_id), tag = requestFileTag(local);
   if (!tag || !local?.evidenceRef) return undefined;
@@ -527,7 +527,8 @@ function sentFile(deps: NetworkRequestDeps, receipt: RequestRow, outcome?: Creat
   const kept = keptFileOutcome(deps, receipt.local_qitem_id, sha);
   if (kept && kept.outcome !== "unknown") return kept;
   if (outcome?.kind === "found") {
-    const listed = outcome.item.attachments?.find((f) => f.sha256 === sha && f.side !== "answer");
+    // Only a file the hub says is the request's: one listed with no side could be the answer's, so it proves nothing.
+    const listed = outcome.item.attachments?.find((f) => f.sha256 === sha && f.side === "request");
     if (listed) {
       const went: NetworkRequestFile = { name: said, outcome: "went", message: `${said} went with the request (${listed.mimeType}, ${listed.size} bytes, ${listed.id}).` };
       keepFileOutcome(deps, receipt.local_qitem_id, sha, went);
@@ -1711,6 +1712,9 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       continue;
     }
     const shown = reached.item;
+    // Its file's outcome, as the hub's read-back shows it, kept as the command's own retry keeps it (sentFile), so a later retry that
+    // answers from the record says it went.
+    sentFile(deps, receipt, reached);
     // Confirmed before this pass, or now: either way, a wait for its outside contact that's still recorded is over.
     if (!receipt.hub_created_at) confirmOnHub(deps, receipt, now);
     else endOutsideWait(deps, receipt, now);
