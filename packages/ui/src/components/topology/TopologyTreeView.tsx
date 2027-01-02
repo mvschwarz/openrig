@@ -17,7 +17,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useRouterState } from "@tanstack/react-router";
 import { Archive, ChevronDown, ChevronRight, Globe } from "lucide-react";
-import { cn } from "../../lib/utils.js";
+import { cn, safeDecodeURIComponent } from "../../lib/utils.js";
 import { useRigSummary } from "../../hooks/useRigSummary.js";
 import { useArchivedRigs } from "../../hooks/useArchivedRigs.js";
 import { useNodeInventory } from "../../hooks/useNodeInventory.js";
@@ -26,6 +26,36 @@ import { useHosts, useSelectHost } from "../../hooks/useHosts.js";
 import { LOCAL_HOST_ID } from "../../lib/host-param.js";
 import { displayPodName, inferPodName } from "../../lib/display-name.js";
 import { RuntimeMark } from "../graphics/RuntimeMark.js";
+
+export function parseActiveTopologyContext(pathname: string): {
+  rigId: string | null;
+  podName: string | null;
+  logicalId: string | null;
+} {
+  // /topology/seat/$rigId/$logicalId
+  const seatMatch = pathname.match(/^\/topology\/seat\/([^/]+)\/(.+)$/);
+  if (seatMatch) {
+    const rigId = safeDecodeURIComponent(seatMatch[1]!);
+    const logicalId = safeDecodeURIComponent(seatMatch[2]!);
+    const podName = inferPodName(logicalId) ?? "default";
+    return { rigId, podName, logicalId };
+  }
+  // /topology/pod/$rigId/$podName
+  const podMatch = pathname.match(/^\/topology\/pod\/([^/]+)\/([^/]+)$/);
+  if (podMatch) {
+    return {
+      rigId: safeDecodeURIComponent(podMatch[1]!),
+      podName: safeDecodeURIComponent(podMatch[2]!),
+      logicalId: null,
+    };
+  }
+  // /topology/rig/$rigId
+  const rigMatch = pathname.match(/^\/topology\/rig\/([^/]+)$/);
+  if (rigMatch) {
+    return { rigId: safeDecodeURIComponent(rigMatch[1]!), podName: null, logicalId: null };
+  }
+  return { rigId: null, podName: null, logicalId: null };
+}
 
 /** Parse the active topology pathname for the seat-scope rigId+logicalId
  *  and (when on a rig/pod URL) the active rigId / podName. Used for
@@ -36,29 +66,7 @@ function useActiveTopologyContext(): {
   logicalId: string | null;
 } {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  // /topology/seat/$rigId/$logicalId
-  const seatMatch = pathname.match(/^\/topology\/seat\/([^/]+)\/(.+)$/);
-  if (seatMatch) {
-    const rigId = decodeURIComponent(seatMatch[1]!);
-    const logicalId = decodeURIComponent(seatMatch[2]!);
-    const podName = inferPodName(logicalId) ?? "default";
-    return { rigId, podName, logicalId };
-  }
-  // /topology/pod/$rigId/$podName
-  const podMatch = pathname.match(/^\/topology\/pod\/([^/]+)\/([^/]+)$/);
-  if (podMatch) {
-    return {
-      rigId: decodeURIComponent(podMatch[1]!),
-      podName: decodeURIComponent(podMatch[2]!),
-      logicalId: null,
-    };
-  }
-  // /topology/rig/$rigId
-  const rigMatch = pathname.match(/^\/topology\/rig\/([^/]+)$/);
-  if (rigMatch) {
-    return { rigId: decodeURIComponent(rigMatch[1]!), podName: null, logicalId: null };
-  }
-  return { rigId: null, podName: null, logicalId: null };
+  return parseActiveTopologyContext(pathname);
 }
 
 function SeatLeaf({ rigId, logicalId, label, runtime, isActive }: {
