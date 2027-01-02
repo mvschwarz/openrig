@@ -253,6 +253,19 @@ describe("reading the environment file", () => {
       for (const secret of ["pass", "pa@ss", "s3cret", "user:", "ada:"]) expect(said, bad).not.toContain(secret);
       expect(said, bad).toContain("***@");
     }
+    // A user name or password with a character a link can't hold (a space, a slash, "?", "#", a quote): nothing before the last "@"
+    // is shown, whatever it holds.
+    for (const bad of ["https://user:pa ss@studio.example.test/out", "https://user:p/ss@studio.example.test/out", "https://user:pa?ss@studio.example.test/out",
+      "https://user:pa#ss@studio.example.test/out", 'https://user:pa"ss@studio.example.test/out', "https://us er:pass@studio.example.test/out"]) {
+      const lines: string[] = [];
+      await readStudioEnvironment(write({ door: doorFile, signOut: bad }), { log: (line: string) => lines.push(line) });
+      const said = lines.find((l) => l.includes("warning: the signOut")) ?? "";
+      expect(said, bad).toContain("dropped");
+      expect(said, bad).toContain("***@studio.example.test/out");
+      // The value as shown (the file's own path, in the same line, isn't the link).
+      const shown = / the signOut (.*) isn't a path /.exec(said)?.[1] ?? "";
+      expect(shown, bad).toBe('"***@studio.example.test/out"');
+    }
     // A query or fragment can carry a secret too (a token, a key, a signature): it isn't shown.
     // (Dropped ones: a valid https link with a query is kept, and nothing is logged for it.)
     for (const bad of ["http://studio.example.test/out?token=abc123", "relative/out#sig=abc123"]) {
