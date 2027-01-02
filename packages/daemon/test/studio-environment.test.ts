@@ -190,10 +190,19 @@ describe("reading the environment file", () => {
     expect(plain.signOut).toBeUndefined(); expect(plain.invite).toBeUndefined();
     const base = localStudioComposition({ ...options(), environmentFile: plain }).uiConfig as Record<string, unknown>;
     expect(base).not.toHaveProperty("signOut"); expect(base).not.toHaveProperty("invite");
+  });
+
+  it("a signOut or invite the page can't use is dropped with a warning naming the field and the rule, and Studio still starts", async () => {
+    // The page and the host leave a bad door link out, so an optional link is never a reason to keep a whole Studio off behind its door.
+    const { doorFile, write } = setup();
     for (const key of ["signOut", "invite"]) {
       for (const bad of ["", "//elsewhere.example.test/out", "http://studio.example.test/out", "javascript:alert(1)", "relative/out", "/a b",
-        "/a\\b", "https://user:pass@studio.example.test/out", "/x\u0000", 42, null, { url: "/out" }, `/${"x".repeat(2048)}`])
-        await refused(write({ door: doorFile, [key]: bad }), `a ${key} that isn't a path`);
+        "/a\\b", "https://user:pass@studio.example.test/out", "/x\u0000", 42, null, { url: "/out" }, `/${"x".repeat(2048)}`]) {
+        const lines: string[] = [];
+        const env = await readStudioEnvironment(write({ door: doorFile, [key]: bad }), { log: (line: string) => lines.push(line) });
+        expect(env, JSON.stringify(bad)).not.toHaveProperty(key);
+        expect(lines.some((l) => l.includes(`warning: the ${key}`) && l.includes("https://") && l.includes("dropped")), JSON.stringify(bad)).toBe(true);
+      }
     }
   });
 
