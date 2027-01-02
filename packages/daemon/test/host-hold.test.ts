@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type Database from "better-sqlite3";
-import { HostHoldFile, hostHoldFromEnv, childProbe, childWatch, liveProbeCount, MAX_CONTENT_BYTES, MAX_LIVE_PROBES, MAX_PROBE_DELAY_MS, type HostHold } from "../src/domain/host-hold.js";
+import { HostHoldFile, hostHoldFromEnv, childProbe, childWatch, liveProbeCount, MAX_CHANGE_LOOKS, type ProbeSlot, type HoldProbe, type HoldWatch, MAX_CONTENT_BYTES, MAX_LIVE_PROBES, MAX_PROBE_DELAY_MS, type HostHold } from "../src/domain/host-hold.js";
 import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -164,8 +164,8 @@ describe("the machine's own hold file", () => {
     let inDaemon = 0, maxTimer = 0, maxChange = 0;
     const hung = () => { inDaemon++; return new Promise<HostHold | null>(() => {}); };
     const retained = [process.execPath, "-e", "setTimeout(() => {}, 12000)"];   // as children held in the kernel: their exits don't arrive here
-    const probe = async (p: string, t: number, slot?: "timer" | "change") => {
-      const r = slot === "change" ? await childProbe(p, t, "change") : await childProbe(p, t, "timer", retained, "SIGCONT");
+    const probe = async (p: string, t: number, slot?: ProbeSlot) => {
+      const r = slot && slot !== "timer" ? await childProbe(p, t, slot) : await childProbe(p, t, "timer", retained, "SIGCONT");
       maxTimer = Math.max(maxTimer, liveProbeCount("timer")); maxChange = Math.max(maxChange, liveProbeCount("change"));
       return r;
     };
@@ -187,21 +187,126 @@ describe("the machine's own hold file", () => {
     await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 15_000 });
   }, 40_000);
 
-  it("a change child counts against its own slot until it exits: a second change waits for it, then is looked at", async () => {
-    await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 10_000 });
+  it("a change look counts against its own change until it exits: the same change waits for it, a later change doesn't; a backstop across changes", async () => {
+    await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 15_000 });
     fs.writeFileSync(file, "");
-    expect(await childProbe(file, 100, "change", [process.execPath, "-e", "setTimeout(() => {}, 1500)"], "SIGCONT")).toMatchObject({ timedOut: true });
+    const linger = [process.execPath, "-e", "setTimeout(() => {}, 2500)"];
+    expect(await childProbe(file, 100, "change:1", linger, "SIGCONT")).toMatchObject({ timedOut: true });
     expect(liveProbeCount("change")).toBe(1);
-    expect(await childProbe(file, 5_000, "change")).toMatchObject({ refused: true, timedOut: true });
-    expect(await childProbe(file, 5_000, "timer")).toMatchObject({ timedOut: false, hold: { reason: "host" } });   // the timer's slots are its own
-    await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 5_000 });
-    expect(await childProbe(file, 5_000, "change")).toMatchObject({ timedOut: false, hold: { reason: "host" } });
-  }, 20_000);
+    expect(await childProbe(file, 5_000, "change:1")).toMatchObject({ refused: true, timedOut: true });   // the same change: waits
+    expect(await childProbe(file, 5_000, "change:2")).toMatchObject({ timedOut: false, hold: { reason: "host" } });   // a later one: looked at
+    for (let g = 3; liveProbeCount("change") < MAX_CHANGE_LOOKS; g++) await childProbe(file, 100, `change:${g}`, linger, "SIGCONT");
+    expect(await childProbe(file, 5_000, "change:99")).toMatchObject({ refused: true });   // the backstop
+    expect(liveProbeCount("change")).toBe(MAX_CHANGE_LOOKS);
+    await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 10_000 });
+  }, 30_000);
+
+  // A fake watcher and fake looks, so the passes are exact: the daemon's call never settles.
+  const fakes = (opts: { timer?: "refused" | "answer" } = {}) => {
+    const state = { now: 0, file: true as boolean, spawned: 0, watchers: [] as { alive: boolean; watching: boolean; change: () => void }[], looks: [] as string[] };
+    const hung = () => new Promise<HostHold | null>(() => {});
+    const probe: HoldProbe = async (p, _t, slot = "timer") => {
+      state.looks.push(slot);
+      if (slot === "timer" && opts.timer !== "answer") return { hold: cannotTellFor(p), timedOut: true, refused: true };
+      return { hold: state.file ? { reason: "disk", message: "Full.", since: null } : null, timedOut: false };
+    };
+    const watch: HoldWatch = (_p, onChange) => {
+      state.spawned++;
+      const w = { alive: true, watching: false, change: () => onChange() };
+      state.watchers.push(w);
+      return { alive: () => w.alive, watching: () => w.alive && w.watching, stop: () => { w.alive = false; } };
+    };
+    const ready = (w: { watching: boolean; change: () => void }) => { w.watching = true; w.change(); };
+    return { state, hung, probe, watch, ready };
+  };
+  const cannotTellFor = (p: string): HostHold => ({ reason: "unknown", message: `${p}: timeout`, since: null });
+
+  it("the first change look is held in the kernel too; a later real removal still gets its own look, and clears, with no restart", async () => {
+    fs.writeFileSync(file, JSON.stringify({ reason: "disk", message: "Full." }));
+    let inDaemon = 0;
+    const hung = () => { inDaemon++; return new Promise<HostHold | null>(() => {}); };
+    const retained = [process.execPath, "-e", "setTimeout(() => {}, 12000)"];
+    const probe = async (p: string, t: number, slot?: ProbeSlot) =>
+      slot === "change:1" || !slot || slot === "timer" ? childProbe(p, t, slot ?? "timer", retained, "SIGCONT") : childProbe(p, t, slot);
+    const hold = new HostHoldFile(file, () => Date.now(), 40, 1_500, hung, probe);   // the real watcher child
+    expect(await hold.refresh()).toMatchObject({ reason: "unknown" });
+    hold.start();
+    try {
+      // The watch's start (change 1) gets a look that never ends; the timed children fill their slots and stay.
+      await vi.waitFor(async () => { await hold.refresh(); expect(liveProbeCount("timer")).toBe(MAX_LIVE_PROBES); expect(liveProbeCount("change:1")).toBe(1); },
+        { timeout: 15_000, interval: 50 });
+      fs.rmSync(file);   // a real removal, reported: a fresh look of this path would answer
+      await vi.waitFor(async () => expect(await hold.refresh()).toBeNull(), { timeout: 10_000, interval: 50 });
+      expect(hold.current()).toBeNull();
+      expect(liveProbeCount("timer")).toBe(MAX_LIVE_PROBES);
+      expect(liveProbeCount("change:1")).toBe(1);   // the stuck first look never ended
+      expect(inDaemon).toBe(1);
+    } finally { hold.stop(); }
+    await vi.waitFor(() => expect(liveProbeCount()).toBe(0), { timeout: 20_000 });
+  }, 60_000);
+
+  it("the watch dies, the file appears meanwhile, and its replacement never sets its watch: the old clear answer isn't revived", async () => {
+    const f = fakes();
+    const hold = new HostHoldFile(file, () => f.state.now, 10_000, 5, f.hung, f.probe, f.watch);
+    await hold.refresh();   // the daemon's call is stuck from here
+    hold.start();
+    f.state.file = false;
+    f.ready(f.state.watchers[0]!);
+    expect(await hold.refresh()).toBeNull();   // a change look: clear
+    expect(await hold.refresh()).toBeNull();   // a pass with no look: the clear answer stands while the watch is set
+    f.state.watchers[0]!.alive = false;   // the watch dies...
+    f.state.file = true;                  // ...and the file appears while nothing watches
+    f.state.now += 10_000;
+    expect(await hold.refresh()).toMatchObject({ reason: "unknown" });   // its replacement is alive but has no watch yet: can't tell
+    expect(f.state.spawned).toBe(2);
+    f.state.now += 60_000;
+    expect(await hold.refresh()).toMatchObject({ reason: "unknown" });   // still never ready: still can't tell
+    f.ready(f.state.watchers[1]!);   // it sets its watch at last: that's a change, so a fresh look
+    expect(await hold.refresh()).toMatchObject({ reason: "disk" });
+  });
+
+  it("the watcher runs only while the daemon's call is stuck; a watcher that keeps failing is restarted on a doubling spacing, not every pass", async () => {
+    const f = fakes();
+    let healthy = true;
+    const inDaemon = () => (healthy ? Promise.resolve(null) : new Promise<HostHold | null>(() => {}));
+    const hold = new HostHoldFile(file, () => f.state.now, 10_000, 5, inDaemon, f.probe, f.watch);
+    hold.start();
+    for (let i = 0; i < 5; i++) { f.state.now += 10_000; await hold.refresh(); }
+    expect(f.state.spawned).toBe(0);   // a healthy machine: no watcher
+    healthy = false;
+    await hold.refresh();   // stuck now: the watcher starts
+    expect(f.state.spawned).toBe(1);
+    const starts: number[] = [];
+    for (let t = 0; t < 30 * 60_000; t += 1_000) {
+      f.state.now += 1_000;
+      for (const w of f.state.watchers) w.alive = false;   // each one fails at once (a missing folder, say)
+      const before = f.state.spawned; await hold.refresh(); if (f.state.spawned > before) starts.push(f.state.now);
+    }
+    const gaps = starts.slice(1).map((t, i) => t - starts[i]!);
+    expect(gaps.slice(0, 3)).toEqual([20_000, 40_000, 80_000]);
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(MAX_PROBE_DELAY_MS + 1_000);
+    expect(starts.length).toBeLessThan(15);   // not one every read interval (that would be 180)
+    hold.stop();
+  });
+
+  it("a standing answer lasts at most MAX_PROBE_DELAY_MS: then it's can't tell, and a fresh look is tried for it", async () => {
+    const f = fakes();
+    const hold = new HostHoldFile(file, () => f.state.now, 10_000, 5, f.hung, f.probe, f.watch);
+    await hold.refresh(); hold.start();
+    f.state.file = false; f.ready(f.state.watchers[0]!);
+    expect(await hold.refresh()).toBeNull();
+    f.state.now += MAX_PROBE_DELAY_MS - 1;
+    expect(await hold.refresh()).toBeNull();
+    const looks = f.state.looks.filter((l) => l !== "timer").length;
+    f.state.now += 1;
+    expect(await hold.refresh()).toBeNull();   // aged out, and looked at afresh in the same pass: still clear
+    expect(f.state.looks.filter((l) => l !== "timer").length).toBe(looks + 1);
+  });
 
   it("the watcher child says when its watch is set and when the file changes, and ends when stopped", async () => {
     fs.writeFileSync(file, "");
     let changes = 0;
-    const w = childWatch(file, () => { changes++; });
+    const w = childWatch(file, () => { changes++; }, 5_000);
     try {
       await vi.waitFor(() => expect(changes).toBeGreaterThanOrEqual(1), { timeout: 5_000 });   // ready
       const seen = changes;
@@ -209,7 +314,8 @@ describe("the machine's own hold file", () => {
       await vi.waitFor(() => expect(changes).toBeGreaterThan(seen), { timeout: 5_000 });
       expect(w.alive()).toBe(true);
     } finally { w.stop(); }
-    expect(w.alive()).toBe(false);
+    expect(w.watching()).toBe(false);
+    await vi.waitFor(() => expect(w.alive()).toBe(false), { timeout: 5_000 });   // alive until its exit arrives
   });
 
   it("in the background, a read that starts hanging replaces a clear answer with 'can't tell' instead of leaving it stale", async () => {
