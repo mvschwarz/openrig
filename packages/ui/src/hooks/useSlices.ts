@@ -362,9 +362,14 @@ export interface SliceDocResponse {
   content: string;
 }
 
+/** A document path as URL path segments: each segment percent-encoded, so "?", "#" and "%" stay part of the name. */
+function encodeDocPath(relPath: string): string {
+  return relPath.split("/").map(encodeURIComponent).join("/");
+}
+
 async function fetchSliceDoc(name: string, relPath: string, hostId: string): Promise<SliceDocResponse> {
   // OPR.0.4.6.MH2 FR-2 — selected-host envelope; origin shape verbatim.
-  const res = await fetch(withHostParam(`/api/slices/${encodeURIComponent(name)}/doc/${encodeURI(relPath)}`, hostId));
+  const res = await fetch(withHostParam(`/api/slices/${encodeURIComponent(name)}/doc/${encodeDocPath(relPath)}`, hostId));
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()) as SliceDocResponse;
 }
@@ -381,7 +386,7 @@ export function useSliceDoc(name: string | null, relPath: string | null) {
 }
 
 export function proofAssetUrl(sliceName: string, relPath: string): string {
-  return `/api/slices/${encodeURIComponent(sliceName)}/proof-asset/${encodeURI(relPath)}`;
+  return `/api/slices/${encodeURIComponent(sliceName)}/proof-asset/${encodeDocPath(relPath)}`;
 }
 
 export interface QueueItemDetail {
