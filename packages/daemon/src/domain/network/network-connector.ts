@@ -181,7 +181,7 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     deadline.end();
     // What the hub handed over with the look is delivered even when the look's own answer came too late to use.
     const carried = hub?.carried?.() ?? [];
-    if (carried.length) await deliverCarriedMessages(deps, binding, carried, hub).catch(() => {});
+    if (carried.length) await deliverCarriedMessages(deps, binding, carried, token).catch(() => {});
     await hub?.end().catch(() => {});
   }
 }
@@ -640,7 +640,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     deadline.end();
     // The direct messages the hub handed over with this pass's results, whatever the pass came to: the hub marked them shown.
     const carried = hub?.carried?.() ?? [];
-    if (carried.length) await deliverCarriedMessages(deps, binding, carried, hub).catch((error) => console.warn(`[network] Carried messages for ${binding.id} weren't delivered:`, error));
+    if (carried.length) await deliverCarriedMessages(deps, binding, carried, token).catch((error) => console.warn(`[network] Carried messages for ${binding.id} weren't delivered:`, error));
     await hub?.end();
   }
 }

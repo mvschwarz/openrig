@@ -25,7 +25,7 @@ import { NetworkBindingStore, networkCredentialFile, readNetworkCredential, type
 import { goneSeatWords, NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { type HubCarriedMessage, connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
+import { type HubCarriedMessage, connectMcpHub, keptHubConnect, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, closedOnHubWords, forgetHubHolds, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, NOT_WOKEN_NOTE, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
@@ -7025,6 +7025,57 @@ describe("network connector", () => {
         expect(danaSaid()).toEqual(["Dana noted on your network request: Ship it."]);
         expect(lee()).toEqual(["Lee noted on your network request: Hold the release."]);
       });
+
+      it("a read whose session must be opened again, where the hub never finishes the opening, is bounded: the message is delivered as it is and the pass ends", async () => {
+        const b = bind(), { X } = await twoSettled(b, "req-reopen-x", "req-reopen-y");
+        const mx = copyOf(X, "Dana", new Date().toISOString(), "Ship it.", "msg-reopen");
+        // A real MCP endpoint, through the kept session and the SDK: session 1 answers every call (the second pass's first call carries
+        // mx) but lets the request's read go (404); session 2 answers initialize and then never answers its initialized notification.
+        const { createServer } = await import("node:http");
+        const TOOLS = ["rig_whoami", "rig_queue_list", "rig_queue_show", "rig_queue_create", "rig_queue_update", "rig_queue_claim", "rig_team", "rig_policy", "rig_message"];
+        let sessions = 0, carriedOnce = false, calls = 0;
+        const server = createServer((req, res) => {
+          let body = "";
+          req.on("data", (c) => { body += c; });
+          req.on("end", () => {
+            if (req.method !== "POST") { res.writeHead(405).end(); return; }
+            const m = JSON.parse(body) as { id?: number; method: string; params?: { name?: string } };
+            const sid = String(req.headers["mcp-session-id"] ?? "");
+            if (m.method === "initialize") {
+              sessions++;
+              res.writeHead(200, { "content-type": "application/json", "mcp-session-id": `s${sessions}` }).end(JSON.stringify({ jsonrpc: "2.0", id: m.id,
+                result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "hub", version: "1" } } }));
+              return;
+            }
+            if (m.id === undefined) { if (sid === "s2") return; res.writeHead(202).end(); return; }
+            if (m.method === "tools/list") { res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: TOOLS.map((name) => ({ name, inputSchema: { type: "object" } })) } })); return; }
+            if (sid === "s1" && m.params?.name === "rig_queue_show") { res.writeHead(404).end(); return; }
+            calls++;
+            const carry = calls > 1 && !carriedOnce ? (carriedOnce = true, { messages: { items: [mx], more: false } }) : {};
+            res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: m.id,
+              result: { content: [{ type: "text", text: "{}" }], structuredContent: { ...carry } } }));
+          });
+        });
+        await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+        const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+        const kept = keptHubConnect(), was = { connect: deps.connect, hubTimeoutMs: deps.hubTimeoutMs };
+        deps.connect = (_u, token, signal) => kept(url, token, signal);
+        deps.hubTimeoutMs = 1_000;
+        try {
+          await pass(b.id);
+          expect(sessions).toBe(1);
+          const ended = await Promise.race([pass(b.id).then(() => true), new Promise<false>((r) => setTimeout(() => r(false), 5_000))]);
+          expect(carriedOnce).toBe(true);
+          expect(sessions).toBe(2);
+          expect(ended).toBe(true);
+          expect(delivered().map((i) => [i.qitemId.slice(0, 13), i.summary])).toEqual([["qitem-netmsg-", "Dana noted on your network request: Ship it."]]);
+        } finally {
+          deps.connect = was.connect; deps.hubTimeoutMs = was.hubTimeoutMs;
+          await kept.closeAll();
+          server.closeAllConnections();
+          await new Promise<void>((r) => server.close(() => r()));
+        }
+      }, 20_000);
 
       it("a copy whose request can't be read now is delivered as it is, once, so the note isn't lost", async () => {
         const b = bind(), hubId = networkHubRequestId(b, "req-unread");
