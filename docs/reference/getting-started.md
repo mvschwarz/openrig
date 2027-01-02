@@ -1730,7 +1730,7 @@ If the connection drops after you request a workflow start, the daemon may have
 already created the instance and its entry packet. Repeating an ordinary
 `rig workflow instantiate` can create another run.
 
-For an ordinary start, choose and save a key for each intended run and pass it
+For an ordinary start, choose and save a unique key for each intended run and pass it
 with `--operation-key <key>`. If the response is lost, run
 `rig workflow operation <key>` on the same daemon: it shows the committed
 instance and its entry packet, or says nothing was committed for that key. If you
