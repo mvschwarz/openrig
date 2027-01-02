@@ -1,3 +1,4 @@
+import { inspectStartupSelection, type ResolveStartupSelection, type StartupSelectionChange } from "./startup-selection.js";
 import type { readRestorePoolState } from "./seat-pool-slots.js";
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 // OPR.0.3.4.4 — read-only restore plan preview.
@@ -38,6 +39,7 @@ export type ResumeTokenState = "present" | "missing" | "stale" | "unverified";
 
 export interface RestorePlanPreviewNode {
   logicalId: string;
+  startupSelection?: StartupSelectionChange & { warnings: string[] };
   /** Consent version, not a guessed native conversation id. */
   occupantSessionId?: string | null;
   hasHistory?: boolean;
@@ -456,4 +458,27 @@ export function buildRestorePlanPreview(
     ...(poolState?.warnings.length ? { warnings: poolState.warnings } : {}),
     mutated: false,
   };
+}
+
+/** Enrich an explicit-fresh preview without changing recipes, projections or startup context. */
+export async function withFreshStartupSelection(preview: RestorePlanPreview, rig: RigWithRelations, snapshot: Snapshot | null,
+  resolve: ResolveStartupSelection, db: Pick<Database.Database, "prepare">, freshLogicalIds: readonly string[]): Promise<RestorePlanPreview> {
+  for (const planned of preview.nodes) {
+    if (planned.intendedAction !== "fresh-primed" || !freshLogicalIds.includes(planned.logicalId)) continue;
+    const node = rig.nodes.find(node => node.logicalId === planned.logicalId)!;
+    const savedId = snapshot?.data.nodes?.find(saved => saved.logicalId === node.logicalId)?.id ?? node.id;
+    let saved = snapshot?.data.nodeStartupContext?.[savedId];
+    if (!saved) {
+      const row = db.prepare("SELECT resolved_files_json,projection_entries_json FROM node_startup_context WHERE node_id=?").get(node.id) as
+        { resolved_files_json: string; projection_entries_json: string } | undefined;
+      if (row) try {
+        const files = JSON.parse(row.resolved_files_json), entries = JSON.parse(row.projection_entries_json);
+        if (Array.isArray(files) && Array.isArray(entries)) saved = { resolvedStartupFiles: files, projectionEntries: entries } as import("./types.js").NodeStartupSnapshot;
+      } catch { /* existing diagnosis owns malformed saved context */ }
+    }
+    if (!saved) continue;
+    planned.startupSelection = await inspectStartupSelection(resolve, rig.rig.id, node.id, saved.resolvedStartupFiles,
+      saved.projectionEntries as import("./projection-planner.js").ProjectionEntry[]);
+  }
+  return preview;
 }

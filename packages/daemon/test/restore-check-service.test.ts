@@ -1958,6 +1958,15 @@ describe("RestoreCheckService", () => {
 
   // #261: restore-check inspects and REPORTS the paths replay will use. A stale old-install built-in or
   // shipped-spec resource is judged at the running install; red/yellow semantics are unchanged.
+  it("names saved files no longer selected while keeping the exact-replay diagnosis", async () => {
+    const old = { path: "old.md", absolutePath: "/spec/old.md", ownerRoot: "/spec", deliveryHint: "send_text", required: true };
+    const service = new RestoreCheckService(mockDeps({ getStartupContext: () => startupContextProbe({ resolvedStartupFiles: [old] }), exists: p => p !== old.absolutePath }));
+    const result = await service.checkWithStartupSelection({ noQueue: true, noHooks: true, includeReady: true }, async () => ({ ok: true, files: [], guidance: [], actions: [] }));
+    const check = result.checks.find(c => c.check.endsWith(".startup-context"));
+    expect(check?.evidence).toContain("no longer selected for explicit fresh launch: /spec/old.md");
+    expect(check?.evidence).toContain("missing required startup file");
+  });
+
   describe("#261 stale old-install paths are judged at the running install", () => {
     const OLD = "/old-openrig/lib/node_modules/@openrig/cli/daemon";
     const RUN_ASSETS = path.resolve(import.meta.dirname, "../assets");

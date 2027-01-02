@@ -695,7 +695,7 @@ wait expires, check rig ps before deciding what to do next.
         } else if (res.data["wouldCaptureCurrentState"] === true) {
           console.log(`Snapshot: none usable — apply would first capture current DB state as an auto-rehydrate snapshot.`);
         }
-        const planNodes = (res.data["nodes"] as Array<{ logicalId: string; intendedAction: string; reason?: string; tokenState?: string; provenance?: string | null; lastVerified?: string | null; freshRequired?: boolean; runtimePrompt?: string; permission?: { summary?: string } }>) ?? [];
+        const planNodes = (res.data["nodes"] as Array<{ logicalId: string; intendedAction: string; startupSelection?: { added: string[]; removed: string[]; warnings: string[] }; reason?: string; tokenState?: string; provenance?: string | null; lastVerified?: string | null; freshRequired?: boolean; runtimePrompt?: string; permission?: { summary?: string } }>) ?? [];
         for (const n of planNodes) {
           console.log(`  ${n.logicalId}: ${n.intendedAction}${n.reason ? ` — ${n.reason}` : ""}`);
           // OPR.0.4.3.20 FR-6 — per-seat token truth: present/missing/stale/unverified
@@ -708,6 +708,9 @@ wait expires, check rig ps before deciding what to do next.
             const prompt = n.runtimePrompt ? `; ${n.runtimePrompt}` : "";
             console.log(`      token: ${n.tokenState}${reverify}${prov}${verified}${fresh}${prompt}`);
           }
+          for (const file of n.startupSelection?.added ?? []) console.log(`      startup added: ${file}`);
+          for (const file of n.startupSelection?.removed ?? []) console.log(`      startup removed: ${file}`);
+          for (const warning of n.startupSelection?.warnings ?? []) console.error(`      warning: ${warning}`);
           // The permission restore will start the seat with, and where it comes from (--json has the whole account).
           if (n.permission?.summary) console.log(`      permission: ${n.permission.summary}`);
         }

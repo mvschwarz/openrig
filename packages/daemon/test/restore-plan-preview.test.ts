@@ -1,6 +1,6 @@
 import { readRestorePoolState, SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
 import { describe, it, expect, vi } from "vitest";
-import { buildRestorePlanPreview, collectPreviewSessionRows, type PreviewSessionRow, type RestorePermissionSeat } from "../src/domain/restore-plan-preview.js";
+import { buildRestorePlanPreview, withFreshStartupSelection, collectPreviewSessionRows, type PreviewSessionRow, type RestorePermissionSeat } from "../src/domain/restore-plan-preview.js";
 import type { RigWithRelations, Snapshot } from "../src/domain/types.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -127,6 +127,22 @@ describe("FR-6 restore-plan token state", () => {
     } as unknown as RigWithRelations;
     const node = buildRestorePlanPreview(rig, null, [row("n1", { resumeType: null, resumeToken: null })]).nodes[0]!;
     expect(node.intendedAction).not.toBe("leave-attached");
+  });
+
+  it("explicit fresh preview reports added/removed startup paths without changing saved context", async () => {
+    const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "codex" }]);
+    const file = (path: string) => ({ path, absolutePath: `/spec/${path}`, ownerRoot: "/spec", deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] });
+    const snapshot = { id: "s", data: { sessions: [row("n1")], nodes: [{ id: "n1", logicalId: "a" }], nodeStartupContext: { n1: {
+      runtime: "codex", resolvedStartupFiles: [file("old.md")], projectionEntries: [], startupActions: [],
+    } } } } as unknown as Snapshot;
+    const original = structuredClone(snapshot);
+    const preview = buildRestorePlanPreview(rig, snapshot, [row("n1")], ["a"]);
+    const resolve = vi.fn(async () => ({ ok: true as const, files: [file("new.md")], guidance: [], actions: [] }));
+    const db = { prepare: vi.fn(() => { throw Error("must use snapshot"); }) };
+    const out = await withFreshStartupSelection(preview, rig, snapshot, resolve, db as any, ["a"]);
+    expect(out.nodes[0].startupSelection).toEqual({ source: "current", added: ["/spec/new.md"], removed: ["/spec/old.md"], warnings: [] });
+    expect(snapshot).toEqual(original);
+    expect(db.prepare).not.toHaveBeenCalled();
   });
 
   it("presents a never-occupied current seat as new, without a history warning", () => {

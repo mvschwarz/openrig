@@ -2500,8 +2500,10 @@ Examples:
             console.log(`Blocked: ${blocker.message}`);
             if (blocker.guidance) console.log(blocker.guidance);
           }
-          const startup = data["startup"] as { projectionCount: number; fileCount: number; actionCount: number };
+          const startup = data["startup"] as { projectionCount: number; fileCount: number; actionCount: number; selection?: { added: string[]; removed: string[] } };
           console.log(`Startup: ${startup.projectionCount} projections, ${startup.fileCount} files, ${startup.actionCount} actions.`);
+          for (const file of startup.selection?.added ?? []) console.log(`Startup added: ${file}`);
+          for (const file of startup.selection?.removed ?? []) console.log(`Startup removed: ${file}`);
           for (const sibling of data["siblings"] as Array<{ logicalId: string }>) console.log(`Sibling ${sibling.logicalId}: unchanged.`);
           // OPR.0.7.0.9: the seat's own launch additions, as the seat view shows them.
           for (const line of seatLaunchAdditionLines(data["launchAdditions"] as SeatLaunchAdditionsView | null | undefined)) console.log(line);

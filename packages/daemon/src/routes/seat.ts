@@ -654,6 +654,7 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     tmuxAdapter: c.get("tmuxAdapter" as never) as TmuxAdapter,
     nodeLauncher: c.get("nodeLauncher" as never) as import("../domain/node-launcher.js").NodeLauncher,
     startupOrchestrator: (c.get("startupOrchestrator" as never) as import("../domain/startup-orchestrator.js").StartupOrchestrator | undefined) ?? undefined,
+    resolveStartupSelection: (rigId, nodeId) => (c.get("podInstantiator" as never) as import("../domain/rigspec-instantiator.js").PodRigInstantiator | undefined)?.seatStartupSelection(rigId, nodeId) ?? Promise.resolve({ ok: false, reason: "no launch resolver" }),
     inspectStartupActions: (rigId, nodeId) => (c.get("podInstantiator" as never) as import("../domain/rigspec-instantiator.js").PodRigInstantiator).inspectStartupActions(rigId, nodeId),
     armContinuity: (c.get("armSeatContinuity" as never) as import("../domain/seat-lifecycle-service.js").SeatLifecycleDeps["armContinuity"]) ?? undefined,
     runtimeAdapters: (c.get("runtimeAdapters" as never) as Record<string, import("../domain/runtime-adapter.js").RuntimeAdapter> | undefined) ?? undefined,

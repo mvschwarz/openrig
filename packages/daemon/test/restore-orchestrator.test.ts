@@ -149,6 +149,7 @@ describe("RestoreOrchestrator", () => {
   function createOrchestrator(opts?: {
     seatSkillSelection?: RestoreOrchestratorDeps["seatSkillSelection"];
     resolveClaudeFragments?: RestoreOrchestratorDeps["resolveClaudeFragments"];
+    resolveStartupSelection?: RestoreOrchestratorDeps["resolveStartupSelection"];
     tmux?: TmuxAdapter;
     claude?: ClaudeResumeAdapter;
     codex?: CodexResumeAdapter;
@@ -175,6 +176,7 @@ describe("RestoreOrchestrator", () => {
       freshLaunchAvailable: opts?.freshLaunchAvailable,
       seatSkillSelection: opts?.seatSkillSelection,
       resolveClaudeFragments: opts?.resolveClaudeFragments,
+      resolveStartupSelection: opts?.resolveStartupSelection,
       harnessNotStartedNotice: opts?.harnessNotStartedNotice,
       armContinuity: opts?.armContinuity,
       transcriptStore: opts?.transcriptStore,
@@ -230,6 +232,36 @@ describe("RestoreOrchestrator", () => {
         });
       }
     } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true])("refreshes startup selection only for explicit fresh, not exact resume: fresh=%s", async fresh => {
+    const snapshot = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code", cwd: "/tmp" }],
+      edges: [], resumeType: "claude_id", resumeToken: "saved-conversation", withCheckpoint: "worker" });
+    const worker = snapshot.data.nodes[0];
+    const oldFile = { path: "old.md", absolutePath: "/old.md", ownerRoot: "/", deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] };
+    const newFile = { ...oldFile, path: "new.md", absolutePath: "/new.md" };
+    updateSnapshotData(snapshot, data => { data.nodeStartupContext = { [worker.id]: {
+      runtime: "claude-code", projectionEntries: [], resolvedStartupFiles: [oldFile], startupActions: [],
+    } }; });
+    const action = { type: "send_text", value: "source text", phase: "after_ready", appliesOn: ["fresh_start"], idempotent: true } as const;
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "fixture", pods: [{ id: "dev", label: "Dev",
+      members: [{ id: "worker", agentRef: "local:.", profile: "default", runtime: "claude-code", cwd: "." }] }] },
+      startupTextOverrides: [{ before: action, value: "seat override" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json=? WHERE id=?").run(JSON.stringify(recipe), worker.id);
+    const resolve = vi.fn(async () => ({ ok: true as const, files: [newFile], guidance: [], actions: [{ ...action, appliesOn: [...action.appliesOn] }] }));
+    const tmux = mockTmux();
+    const adapters = mockFreshAdapters();
+    const result = await createOrchestrator({ tmux, resolveStartupSelection: resolve }).restore(snapshot.id, {
+      adapters, freshLogicalIds: fresh ? ["worker"] : [], fsOps: { exists: p => p !== "/old.md" },
+    });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(resolve).toHaveBeenCalledTimes(fresh ? 1 : 0);
+    if (fresh) {
+      expect(vi.mocked(adapters["claude-code"].deliverStartup).mock.calls.some(call => (call[0] as any[]).some(file => file.absolutePath === newFile.absolutePath))).toBe(true);
+      const saved = db.prepare("SELECT resolved_files_json FROM node_startup_context WHERE node_id=?").get(worker.id) as { resolved_files_json: string };
+      expect(JSON.parse(saved.resolved_files_json)).toEqual([newFile]);
+      expect(vi.mocked(tmux.sendText).mock.calls.some(call => call[1] === "seat override")).toBe(true);
+    }
   });
 
   it("uses today's Claude fragments when an explicitly fresh seat also restores a checkpoint", async () => {

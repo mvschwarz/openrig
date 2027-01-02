@@ -86,6 +86,10 @@ function shippedSpecsRootOf(p: string): { root: string; layout: InstallLayout | 
  *  names it): its logical name is a built-in, its ownerRoot is a daemon/assets directory, and its absolutePath is
  *  exactly <ownerRoot>/<that built-in's relative path>. Null for anything else, including a custom file with the same
  *  name or path suffix. */
+export function isBuiltinStartupFile(file: { path: string; absolutePath: string; ownerRoot: string }): boolean {
+  return builtinOrigin(file) !== null;
+}
+
 function builtinOrigin(file: { path: string; absolutePath: string; ownerRoot: string }): { layout: InstallLayout | null } | null {
   // Persisted contexts from older versions may lack ownerRoot or path: their identity is unknown, so not a built-in.
   if (typeof file.ownerRoot !== "string" || typeof file.absolutePath !== "string") return null;

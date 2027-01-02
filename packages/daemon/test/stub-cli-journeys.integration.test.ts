@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, realpathSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, realpathSync, cpSync, unlinkSync } from "node:fs";
 import Database from "better-sqlite3";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -174,7 +174,17 @@ describe("stub CLI journeys", () => {
   it("updates one seat's startup text with stale-revision protection and uses it at the next start", async () => {
     const cwd = join(scaffold!.root, "startup-text");
     mkdirSync(cwd);
-    const up = await runRig(["up", join(library, "rig-startup-text-stub.yaml"), "--cwd", cwd, "--json", "--yes"], daemon!.readEnv, rigBin, 120_000);
+    const source = join(scaffold!.root, "startup-source");
+    mkdirSync(source);
+    cpSync(join(library, "agents", "startup-worker"), join(source, "agents", "startup-worker"), { recursive: true });
+    cpSync(join(library, "culture.md"), join(source, "culture.md"));
+    cpSync(join(library, "rig-startup-text-stub.yaml"), join(source, "rig.yaml"));
+    const agentFile = join(source, "agents", "startup-worker", "agent.yaml");
+    const oldFile = join(dirname(agentFile), "old.md"), newFile = join(dirname(agentFile), "new.md");
+    writeFileSync(oldFile, "old file selection");
+    const agentText = readFileSync(agentFile, "utf8").replace("startup:\n", "startup:\n  files:\n    - path: old.md\n      delivery_hint: send_text\n      required: true\n      applies_on: [fresh_start]\n");
+    writeFileSync(agentFile, agentText);
+    const up = await runRig(["up", join(source, "rig.yaml"), "--cwd", cwd, "--json", "--yes"], daemon!.readEnv, rigBin, 120_000);
     expect(up.code, JSON.stringify(up)).toBe(0);
     launchedRigs.push("rig-startup-text");
     const seat = "work-worker@rig-startup-text";
@@ -215,10 +225,16 @@ describe("stub CLI journeys", () => {
     expect(queue()).toEqual(originalQueue);
     expect(sessions()).toEqual(originalSessions);
     expect(JSON.stringify(await cli(["capture", seat, "--json"]))).not.toContain("new startup instruction");
+    writeFileSync(newFile, "new file selection 5771");
+    writeFileSync(agentFile, agentText.replace("path: old.md", "path: new.md"));
+    unlinkSync(oldFile);
+    const selectionPreview = await cli(["seat", "launch", seat, "--fresh", "--stop", "--plan", "--json"]);
+    expect(selectionPreview.startup.selection).toMatchObject({ added: [newFile], removed: [oldFile] });
     await cli(["seat", "launch", seat, "--fresh", "--stop", "--reason", "startup text fixture", "--json"]);
     const captured = await cli(["capture", seat, "--json"]);
     expect(JSON.stringify(captured)).toContain("new startup instruction");
     expect(JSON.stringify(captured)).toContain("seat-specific source instruction");
+    expect(JSON.stringify(captured)).toContain("new file selection 5771");
     expect(queue()).toEqual(originalQueue);
     const afterStart = await cli(["seat", "set-startup-text", seat, "--inspect", "--json"]);
     const override = afterStart.candidates.find((entry: { value: string }) => entry.value === "seat-specific source instruction");

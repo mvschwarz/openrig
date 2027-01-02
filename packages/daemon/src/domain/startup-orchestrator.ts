@@ -1,3 +1,5 @@
+import { DEFAULT_CLAUDE_MANAGED_BLOCK_FILE } from "./managed-blocks.js";
+import { managedBlockRecords, removeDeselectedGuidance } from "./managed-block-records.js";
 import { TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES, IDENTITY_ONLY_STARTUP_ASK } from "./startup-first-input.js";
 import fs from "node:fs";
 import { currentSessionIdentityAction } from "./session-identity-action.js";
@@ -50,7 +52,7 @@ import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkill
 import { claudeSideloadOffNotes, persistedActivityHooksSelected, pluginPathsOf, seatCorePluginSelection } from "./claude-core-plugin-env.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
 import { launchHeldMessagesNotice } from "./outbox-handler.js";
-import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
+import { guidanceFileSharedByLink, lstatLinkInfo, claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
 import { claudeConversationNeverSaved, seatNativeRecord, type SessionRecap } from "./native-session-history.js";
 import { claudeForkForResume, forkReopenResult, forkUnavailableMessage, recordForkReopen } from "./claude-fork-reopen.js";
 import { buildFreshRecapPacket, recapFromRecord } from "./predecessor-recap-resolver.js";
@@ -244,6 +246,7 @@ export interface StartupInput {
   isRestore: boolean;
   /** Existing-seat fresh launch: resolve these Claude fragment types through today's agent spec. */
   refreshClaudeFragments?: boolean;
+  deselectedGuidance?: string[];
   /**
    * OPR.0.7.0.13: a fresh relaunch's decisions about the seat's own skills (seatSkillReplay): saved skill entries and
    * startup skill files that this start must not project or install again. They stay in the saved startup context.
@@ -730,6 +733,14 @@ export class StartupOrchestrator {
     // RestoreOrchestrator already reconciled Claude's saved activity selection before
     // native resume. OMP keeps its selected plugin manifest. Fresh launches still
     // project empty plans to support removal.
+    if (input.deselectedGuidance?.length && !input.adapter.environment) {
+      const target = input.adapter.runtime === "claude-code"
+        ? join(input.binding.cwd, input.binding.claudeManagedBlockFile ?? DEFAULT_CLAUDE_MANAGED_BLOCK_FILE)
+        : input.binding.guidanceFile ?? join(input.binding.cwd, "AGENTS.md");
+      if (guidanceFileSharedByLink(target, lstatLinkInfo)) warnings.push(`guidance_blocks_deselected_kept: ${target} is shared by a link; deselected blocks were left in place`);
+      else removeDeselectedGuidance({ exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8"),
+        writeFile: (p, text) => fs.writeFileSync(p, text) }, target, input.deselectedGuidance, managedBlockRecords(this.db), warnings);
+    }
     let projectionPlan = input.plan;
     if (input.continueFreshStartup && input.adapter.runtime === "claude-code") {
       // The native start already had its chance to refresh these files. A context continuation must not rewrite them.

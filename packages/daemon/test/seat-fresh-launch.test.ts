@@ -1,3 +1,5 @@
+import { managedBlockRecords } from "../src/domain/managed-block-records.js";
+import { managedBlockText } from "../src/domain/managed-blocks.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import path from "node:path";
 import fs from "node:fs";
@@ -86,6 +88,7 @@ describe("SeatLifecycleService.launchFresh", () => {
   let readProcesses: () => Promise<ProcessTableRow[]>;
   let hiddenPids: number[];
   let resolveClaudeFragments: ResolveClaudeFragments | undefined;
+  let currentStartup: any;
 
   beforeEach(() => {
     db = createFullTestDb();
@@ -101,6 +104,7 @@ describe("SeatLifecycleService.launchFresh", () => {
     harnessResult = { ok: true, resumeToken: "fresh-native-uuid", resumeType: "claude_session_id" };
     paneCommand = "claude";
     resolveClaudeFragments = undefined;
+    currentStartup = undefined;
     tmux = {
       createSession: vi.fn(async (name: string) => {
         if (alive.has(name)) return { ok: false as const, code: "duplicate_session", message: "duplicate" };
@@ -224,6 +228,85 @@ describe("SeatLifecycleService.launchFresh", () => {
     fs.writeFileSync(absolutePath, "Custom startup instructions.");
     return { ownerRoot, absolutePath };
   }
+
+  it("explicit fresh preview and launch replace a missing deselected startup file before validation", async () => {
+    const seat = seedSeat();
+    const fresh = customStartupSource("current.md");
+    const file = { path: "current.md", ...fresh, deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] };
+    db.prepare("UPDATE node_startup_context SET resolved_files_json = ? WHERE node_id = ?").run(JSON.stringify([
+      { ...file, path: "removed.md", absolutePath: path.join(fresh.ownerRoot, "removed.md") },
+    ]), seat.node.id);
+    currentStartup = { ok: true, files: [file], guidance: [], actions: [] };
+    Object.assign(service, { resolveStartupSelection: async () => currentStartup });
+    const preview = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+    expect(preview).toMatchObject({ ok: true, launchable: true,
+      startup: { selection: { added: [file.absolutePath], removed: expect.arrayContaining([path.join(fresh.ownerRoot, "removed.md")]) } } });
+    expect(JSON.parse((db.prepare("SELECT resolved_files_json FROM node_startup_context WHERE node_id=?").get(seat.node.id) as any).resolved_files_json)[0].path).toBe("removed.md");
+    const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "current selection" });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(JSON.parse((db.prepare("SELECT resolved_files_json FROM node_startup_context WHERE node_id=?").get(seat.node.id) as any).resolved_files_json)).toEqual(expect.arrayContaining([file]));
+  });
+
+  it.each(["claude-code", "codex"] as const)("fresh %s launch resolves today's real agent/profile files and role without changing seat choices", async runtime => {
+    const root = customStartupSource("base.md").ownerRoot;
+    const seat = seedSeat({ clean: true, cwd: root, runtime });
+    const agent = `name: current-agent
+version: "1.0"
+resources:
+  guidance:
+    - id: current-role
+      path: role.md
+      merge_strategy: managed_block
+startup:
+  files:
+    - path: base.md
+      delivery_hint: send_text
+      required: true
+profiles:
+  default:
+    uses:
+      guidance: [current-role]
+    startup:
+      files:
+        - path: profile.md
+          delivery_hint: send_text
+          required: true
+`;
+    fs.writeFileSync(path.join(root, "agent.yaml"), agent);
+    fs.writeFileSync(path.join(root, "role.md"), "Current role");
+    fs.writeFileSync(path.join(root, "profile.md"), "Current profile");
+    const recipe = { version: 1, rigRoot: root, rigSpec: { version: "0.2", name: seat.rig.name, pods: [{ id: "dev", label: "Dev",
+      members: [{ id: "impl", agentRef: "local:.", profile: "default", runtime, cwd: "." }] }] } };
+    db.prepare("UPDATE nodes SET launch_recipe_json=? WHERE id=?").run(JSON.stringify(recipe), seat.node.id);
+    const { podInstantiator } = createTestApp(db, { podInstantiatorFsOps: { exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8") } });
+    Object.assign(service, { resolveStartupSelection: podInstantiator.seatStartupSelection });
+    const before = rigRepo.getRig(seat.rig.id)?.nodes.find(n => n.id === seat.node.id);
+    const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "current agent" });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    const context = service.readStartupContext(seat.node.id, root);
+    expect(context.ok && context.context.resolvedStartupFiles.map(f => f.path)).toEqual(expect.arrayContaining(["base.md", "profile.md", "openrig-start.md", "openrig-context-entry.md"]));
+    expect(context.ok && context.context.plan.entries).toEqual(expect.arrayContaining([expect.objectContaining({ effectiveId: "current-role", absolutePath: path.join(root, "role.md") })]));
+    const after = rigRepo.getRig(seat.rig.id)?.nodes.find(n => n.id === seat.node.id);
+    expect(after).toMatchObject({ id: before!.id, logicalId: before!.logicalId, model: before!.model, permissionPolicy: before!.permissionPolicy });
+  });
+
+  it.each([false, true])("fresh launch removes only recorded deselected guidance and keeps linked sources: linked=%s", async linked => {
+    const root = customStartupSource("source.md").ownerRoot;
+    const seat = seedSeat({ clean: true, cwd: root });
+    const target = path.join(root, "CLAUDE.md"), body = "old guidance";
+    const original = `owner before\n${managedBlockText("old.md", body)}\nowner after`;
+    const heldSource = path.join(root, "held-source.md");
+    if (linked) { fs.writeFileSync(heldSource, original); fs.symlinkSync(heldSource, target); }
+    else fs.writeFileSync(target, original);
+    managedBlockRecords(db).set(target, "old.md", body);
+    db.prepare("UPDATE node_startup_context SET resolved_files_json=? WHERE node_id=?").run(JSON.stringify([
+      { path: "old.md", absolutePath: path.join(root, "old.md"), ownerRoot: root, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] },
+    ]), seat.node.id);
+    Object.assign(service, { resolveStartupSelection: async () => ({ ok: true, files: [], guidance: [], actions: [] }) });
+    expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "deselect" })).ok).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toBe(linked ? original : "owner before\n\nowner after");
+    expect(fs.readFileSync(path.join(root, "source.md"), "utf8")).toBe("Custom startup instructions.");
+  });
 
   it("reports saved startup text when an override overlaps saved fresh-launch actions", async () => {
     const seat = seedSeat();

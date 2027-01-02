@@ -2566,6 +2566,31 @@ export class PodRigInstantiator {
     } };
   }
 
+  private async starterStartupFiles(ref: RigSpecPodMember["starterRef"]): Promise<ResolvedStartupFile[]> {
+    if (!ref) return [];
+    const { AgentStarterResolver } = await import("./agent-starter-resolver.js");
+    return new AgentStarterResolver().resolveStarter(ref.name).files;
+  }
+
+  seatStartupSelection: import("./startup-selection.js").ResolveStartupSelection = async (rigId, nodeId) => {
+    const node = this.deps.rigRepo.getRig(rigId)?.nodes.find(candidate => candidate.id === nodeId);
+    const recipe = this.deps.rigRepo.getNodeLaunchRecipe(nodeId);
+    const context = node && recipe ? this.findMemberContext(recipe.rigSpec, node.logicalId) : null;
+    if (node && recipe && context && context.member.agentRef === "builtin:terminal") {
+      const member = this.persistedMember(node, context.member);
+      const layers = this.rigStartupLayers(recipe.rigSpec, recipe.rigRoot, rigId);
+      return { ok: true, files: this.buildTerminalResolvedStartupFiles(layers, recipe.rigRoot, context.pod, member), guidance: [],
+        actions: resolveStartup({ specStartup: { files: [], actions: [] }, profileStartup: undefined, rigCultureFile: layers.cultureFile,
+          rigStartup: layers.startup, podStartup: context.pod.startup, memberStartup: member.startup, operatorStartup: undefined }).actions };
+    }
+    const resolved = await this.resolvePersistedSeatConfig(rigId, nodeId, "current");
+    if (!resolved.ok) return resolved;
+    const planned = planProjection({ ...resolved, fsOps: this.deps.fsOps });
+    if (!planned.ok) return { ok: false, reason: planned.errors.join("; ") };
+    return { ok: true, files: [...await this.starterStartupFiles(context?.member.starterRef), ...resolved.startupFiles()], guidance: planned.plan.entries.filter(entry => entry.category === "guidance"),
+      actions: resolved.config.startup.actions };
+  };
+
   /** Resolve today's recipe source for inspection without starting or changing the seat. */
   async inspectStartupActions(rigId: string, nodeId: string): Promise<StartupAction[] | null> {
     const node = this.deps.rigRepo.getRig(rigId)?.nodes.find(candidate => candidate.id === nodeId);
@@ -3237,11 +3262,8 @@ export class PodRigInstantiator {
     // `deliverStartup` called) — load-bearing credential-safety contract.
     let starterArtifacts: import("./runtime-adapter.js").ResolvedStartupFile[] | undefined;
     if (input.member.starterRef) {
-      const { AgentStarterResolver } = await import("./agent-starter-resolver.js");
-      const resolver = new AgentStarterResolver();
       try {
-        const resolved = resolver.resolveStarter(input.member.starterRef.name);
-        starterArtifacts = resolved.files;
+        starterArtifacts = await this.starterStartupFiles(input.member.starterRef);
       } catch (err) {
         return {
           status: "failed",
