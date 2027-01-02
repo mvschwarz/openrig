@@ -4020,7 +4020,9 @@ function activityHookMarkers(content: string) {
  * file position and are printed after the last table before them, which can be above OpenRig's block. The END comment
  * is the comment just above OpenRig's first trust table, so it goes up with them: END then sits above BEGIN, or is
  * gone. Put END back after OpenRig's groups that follow BEGIN, and drop any other marker line, so the block reads as one
- * again and stays where it is. Left as it is when the pair is in order, or no OpenRig group follows BEGIN.
+ * again and stays where it is. Left as it is when the pair is in order, or no OpenRig group follows BEGIN, or those
+ * groups hold two for one event: the block holds one per event, so the next upsert would drop one and move a person's
+ * later group away from the choices Codex keeps by position. Removal still finds them all by their relay.
  */
 function repairActivityHookMarkers(content: string, current?: string): string {
   const { lines, isMarker, begin, close } = activityHookMarkers(content);
@@ -4030,6 +4032,8 @@ function repairActivityHookMarkers(content: string, current?: string): string {
   if (first < 0 || !sections[first]!.openRig || sections[first]!.start > begin) return content;
   let last = first;
   while (last + 1 < sections.length && sections[last + 1]!.openRig) last++;
+  const events = sections.slice(first, last + 1).flatMap(({ path }) => path.length === 2 ? [path[1]] : []);
+  if (new Set(events).size < events.length) return content;
   let end = sections[last]!.end;
   while (end > sections[last]!.header + 1 && !/\S/.test(lines[end - 1]!)) end--;
   const out = lines.map((line, at) => at === begin || !isMarker(at) ? [line] : []);
