@@ -804,48 +804,67 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
 }
 
 // ---- what's waiting on people (Needs you) ---------------------------------------------------------------------------------------
+/** The default local socket paths, in the order they're tried: where a Studio with a sign-in listens when its config names none, then
+ *  <home>/.openrig/studio/run/local.sock, where a Studio started with that environment listens. */
+const DEFAULT_SOCKETS = (home = userHomeOf()) => [path.join(home, ".studio-ui", "local.sock"), path.join(home, ".openrig", "studio", "run", "local.sock")];
 /**
- * The running Studio's open Needs you items: GET /api/places/needs/items?layer=current on the UI's local socket when it has
- * one (~/.studio-ui/local.sock), else 127.0.0.1:<port>. Resolves the parsed JSON or rejects.
+ * How a script reaches the running Studio. A local socket the caller names (Studio's config names one only behind a door, whose TCP port
+ * the door answers) comes first once it's there: { socket, port: false }, and whatever it answers is the answer, never the port after it
+ * (reach: only a read the socket never answered goes to the port). Named but not there: the port, { socket: null, port: true }, never a
+ * default socket. None named: the port, with the default sockets that are there (DEFAULT_SOCKETS) as `fallbacks`, used only when there's
+ * no port, the port can't be reached, or it refuses a Studio that is this user's only one (reach's `alone`): on a machine running several
+ * Studios that path is whichever Studio took it last, so reading it first answered with another Studio's Needs you (empty while the
+ * person's own questions waited).
+ */
+export function studioRouteOf(socket, { exists = fs.existsSync, home = userHomeOf() } = {}) {
+  if (socket) return exists(socket) ? { socket, port: false } : { socket: null, port: true };
+  const fallbacks = DEFAULT_SOCKETS(home).filter((p) => exists(p));
+  return fallbacks.length ? { socket: null, port: true, fallbacks } : { socket: null, port: true };
+}
+
+/** An error that came with Studio's answer (a status, or a body that isn't JSON), not from failing to reach it. */
+const answered = (/** @type {any} */ e) => Object.assign(e, { answered: true });
+/**
+ * The way in studioRouteOf gives, with `once` making one request. On the named socket, an answer of any kind is final; one that never
+ * came goes to the port only for a read (`read`, safe to repeat), or for a write when the socket couldn't be reached at all (one that
+ * timed out or reset may already have been made). After the port refuses (401/403, a port behind a sign-in door) a default socket is read
+ * only when this user runs exactly one Studio (`alone`): then a live socket in this user's home can only be that Studio's. Otherwise the
+ * refusal stands, and the page says it couldn't read.
+ */
+function reach(once, { port, socket, alone = false }, { read = false } = {}) {
+  const route = studioRouteOf(socket), byPort = () => once({ host: "127.0.0.1", port });
+  if (route.socket) {
+    return once({ socketPath: route.socket }).catch((/** @type {any} */ e) => (!e?.answered && port && (read || e?.code === "ENOENT" || e?.code === "ECONNREFUSED") ? byPort() : Promise.reject(e)));
+  }
+  // Each default socket that's there, in order (the next only when the one before couldn't be reached, or for a read); none answers:
+  // the port's own refusal, which says what happened, never a socket's error.
+  const fallback = (/** @type {unknown} */ e) => (route.fallbacks ?? []).reduce((tried, p) => tried.catch((/** @type {any} */ x) => (x === e || read || x?.code === "ENOENT" || x?.code === "ECONNREFUSED" ? once({ socketPath: p }) : Promise.reject(x))),
+    Promise.reject(e)).catch(() => Promise.reject(e));
+  if (!port) return fallback(new Error("Studio's port isn't known"));
+  // A port behind a sign-in door refuses a request with no person's sign-in, yet it's this machine's Studio all the same: read through its
+  // trusted local socket instead, so the front page doesn't say it "couldn't read" Needs you, when that socket can only be this Studio's.
+  return byPort().catch((/** @type {any} */ e) => (e?.code === "ECONNREFUSED" || e?.code === "ENOTFOUND" || ((e?.status === 401 || e?.status === 403) && alone) ? fallback(e) : Promise.reject(e)));
+}
+
+/**
+ * The running Studio's open Needs you items: GET /api/places/needs/items?layer=current the way studioRouteOf gives (the local socket, else
+ * 127.0.0.1:<port>), with the port as Host either way. Resolves the parsed JSON or rejects.
  */
 export function studioGet(pathname, { port, socket = null, timeoutMs = 8000, alone = false } = {}) {
   const once = (opts) => new Promise((resolve, reject) => {
     const req = http.request({ ...opts, path: pathname, method: "GET", headers: { Host: `127.0.0.1:${port}`, Accept: "application/json" }, timeout: timeoutMs }, (res) => {
       let b = ""; res.setEncoding("utf8"); res.on("data", (c) => { b += c; if (b.length > 8 << 20) req.destroy(new Error("too large")); });
-      res.on("end", () => { if (res.statusCode !== 200) return reject(Object.assign(new Error(`Studio answered ${res.statusCode}`), { status: res.statusCode })); try { resolve(JSON.parse(b)); } catch (e) { reject(e); } });
+      res.on("end", () => { if (res.statusCode !== 200) return reject(answered(Object.assign(new Error(`Studio answered ${res.statusCode}`), { status: res.statusCode }))); try { resolve(JSON.parse(b)); } catch (e) { reject(answered(e)); } });
     });
     req.on("timeout", () => req.destroy(new Error("Studio didn't answer in time"))); req.on("error", reject); req.end();
   });
-  return reach(once, { port, socket, alone }, { retryAny: true });
-}
-
-/** The default local socket paths, in the order they're tried: where a Studio with a sign-in listens when its config names none, then
- *  <home>/.openrig/studio/run/local.sock, where a Studio started with that environment listens. */
-const DEFAULT_SOCKETS = () => [path.join(userHomeOf(), ".studio-ui", "local.sock"), path.join(userHomeOf(), ".openrig", "studio", "run", "local.sock")];
-/**
- * Which way to reach THIS Studio: the local socket its config names, else its own port. Only when there's no port, or the port can't be
- * reached at all, the default socket: on a machine running several Studios that path is whichever Studio took it last, so reading it first
- * answered with another Studio's Needs you (empty while the person's own questions waited). After the port refuses (401/403, a port behind
- * a sign-in door) the default socket is read only when this user runs exactly one Studio (`alone`): then a live socket in this user's home
- * can only be that Studio's. Otherwise the refusal stands, and the page says it couldn't read.
- */
-function reach(once, { port, socket, alone = false }, { retryAny = false } = {}) {
-  // A write is sent again only when the socket couldn't be reached: one that timed out or reset may already have been made.
-  const again = (/** @type {any} */ e) => (retryAny || e?.code === "ENOENT" || e?.code === "ECONNREFUSED" ? once({ host: "127.0.0.1", port }) : Promise.reject(e));
-  if (socket) return fs.existsSync(socket) ? once({ socketPath: socket }).catch(again) : once({ host: "127.0.0.1", port });
-  // Each default socket that's there, in order (the next only when the one before couldn't be reached, or for a read); neither answers:
-  // the port's own refusal, which says what happened, never a socket's error.
-  const fallback = (/** @type {unknown} */ e) => DEFAULT_SOCKETS().filter((p) => fs.existsSync(p)).reduce((tried, p) => tried.catch((x) => (x === e || retryAny || x?.code === "ENOENT" || x?.code === "ECONNREFUSED" ? once({ socketPath: p }) : Promise.reject(x))),
-    Promise.reject(e)).catch(() => Promise.reject(e));
-  if (!port) return fallback(new Error("Studio's port isn't known"));
-  // A port behind a sign-in door refuses a request with no person's sign-in, yet it's this machine's Studio all the same: read through its
-  // trusted local socket instead, so the front page doesn't say it "couldn't read" Needs you, when that socket can only be this Studio's.
-  return once({ host: "127.0.0.1", port }).catch((e) => (e?.code === "ECONNREFUSED" || e?.code === "ENOTFOUND" || ((e?.status === 401 || e?.status === 403) && alone) ? fallback(e) : Promise.reject(e)));
+  return reach(once, { port, socket, alone }, { read: true });
 }
 
 /**
- * A write to the running Studio, as this machine's own page makes it (its origin and JSON): POST <pathname> with `body` on the local
- * socket, else 127.0.0.1:<port>. Resolves { status, body } (Studio's answer, its why included); rejects only when Studio can't be reached.
+ * A write to the running Studio, as this machine's own page makes it (its origin and JSON): POST <pathname> with `body` the way
+ * studioRouteOf gives (the local socket, else 127.0.0.1:<port>). Resolves { status, body } (Studio's answer, its why included); rejects
+ * only when Studio can't be reached.
  */
 export function studioPost(pathname, body, { port, socket = null, timeoutMs = 8000 } = {}) {
   const data = JSON.stringify(body ?? {});

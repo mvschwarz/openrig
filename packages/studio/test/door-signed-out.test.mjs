@@ -66,6 +66,26 @@ test("a 401 of the sign-in shape is being signed out only behind a door; with no
   S.setBehindDoor(false);
 });
 
+test("a 403 the door itself marks closed, with the sign-in shape, is being signed out behind a door (signed out elsewhere); renew, another shape or no door isn't", async () => {
+  S.setBehindDoor(true);
+  answer(403, { ok: false, why: "Sign in to this machine first." }, { "x-openrig-front-door": "closed" });
+  const r = await api("/api/places/needs/items");
+  assert.equal(r.signedOut, true); assert.equal(r.status, 403);
+  assert.equal(S.isSignedOut(), true);
+  answer(200, { ok: true }); await api("/api/x");
+  assert.equal(S.isSignedOut(), false);
+  answer(403, { ok: false, error: "Open your Studio to use its controls." }, { "x-openrig-front-door": "closed" });
+  assert.equal((await api("/api/x")).signedOut, undefined, "another site's page refused: not a sign-out");
+  answer(403, { ok: false, why: "Sign in to this machine first." }, { "x-openrig-front-door": "renew" });
+  assert.equal((await api("/api/x")).signedOut, undefined, "renew reloads instead");
+  answer(503, { ok: false, why: "Sign in later.", retry: true }, { "x-openrig-front-door": "unavailable" });
+  assert.equal((await api("/api/x")).signedOut, undefined);
+  S.setBehindDoor(false);
+  answer(403, { ok: false, why: "Sign in to this machine first." }, { "x-openrig-front-door": "closed" });
+  assert.equal((await api("/api/x")).signedOut, undefined, "no door: never");
+  assert.equal(S.isSignedOut(), false);
+});
+
 test("the band: drawn before the page while signed out, gone when signed in again", () => {
   // A stand-in for the shell: what keepSignedOutBand reads and writes.
   const kids = [];

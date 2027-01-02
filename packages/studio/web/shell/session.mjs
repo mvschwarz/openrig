@@ -24,10 +24,17 @@ export const SIGNED_OUT = Object.freeze({
   signOutFailed: "Signing out didn't finish. Try again.",
 });
 
+/** The sign-in shape of a refusal's JSON: { ok: false, why: "Sign in…" }. @param {any} body */
+const signInWords = (body) => !!body && typeof body === "object" && body.ok === false && typeof body.why === "string" && /\bsign in\b/i.test(body.why);
 /** A door's sign-in refusal: a 401 whose JSON is { ok: false, why: "Sign in…" }. Anything else (a 401 of another shape) isn't one.
  *  @param {number} status @param {any} body */
-export const isSignInRefusal = (status, body) => status === 401 && !!body && typeof body === "object" && body.ok === false
-  && typeof body.why === "string" && /\bsign in\b/i.test(body.why);
+export const isSignInRefusal = (status, body) => status === 401 && signInWords(body);
+/** A door's own word that the person's sign-in has ended: a 403 marked x-openrig-front-door: closed (beside renew and unavailable, which
+ *  aren't), with the sign-in shape. A door that checks each sign-in with its issuer answers so once the person signed out elsewhere or was
+ *  removed, while their pass itself is still good. A closed refusal of another shape (another site's page, say) isn't one.
+ *  @param {{ status: number, headers?: { get?: (k: string) => string | null } }} res @param {any} body */
+export const isClosedRefusal = (res, body) => res?.status === 403
+  && String(res.headers?.get?.("x-openrig-front-door") ?? "").trim().toLowerCase() === "closed" && signInWords(body);
 
 /** The host's mark on a request the door refused (x-openrig-refused: door) with 401 or 403: no one is admitted. A 503 with the same mark
  *  is the door not answering just now, which is not being signed out. @param {{ status: number, headers?: { get?: (k: string) => string | null } }} res */
@@ -40,7 +47,7 @@ export const setBehindDoor = (v) => { door = v === true; };
 export const behindDoor = () => door;
 
 /** Signed out by this answer? @param {{ status: number, headers?: any }} res @param {any} body */
-export const signedOutBy = (res, body) => isDoorRefusal(res) || (door && isSignInRefusal(res?.status, body));
+export const signedOutBy = (res, body) => isDoorRefusal(res) || (door && (isSignInRefusal(res?.status, body) || isClosedRefusal(res, body)));
 
 /** The one shared signal: dispatches "change" when the state flips. */
 export const session = new EventTarget();

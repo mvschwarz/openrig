@@ -71,10 +71,10 @@ describe("Studio's helper ports", () => {
   // that slot unable to bind.
   it("never chooses a pair that takes a preview slot's port, and moves a saved UI port whose pair would", async () => {
     const m = machine(new Set());
-    const ports = await helperPorts(undefined, m.open, picks(25000, 25200, 26000, 26500), undefined, [25001, 26000]);
+    const ports = await helperPorts(undefined, m.open, picks(25000, 25200, 26000, 26500), undefined, undefined, [25001, 26000]);
     expect(ports).toEqual({ ui: 25200, sdk: 26500 });
     expect(m.asked).not.toContain(25001); expect(m.asked).not.toContain(26000);
-    const kept = await helperPorts(40825, machine(new Set()).open, picks(25000, 26000), undefined, [40826]);
+    const kept = await helperPorts(40825, machine(new Set()).open, picks(25000, 26000), undefined, undefined, [40826]);
     expect(kept).toEqual({ ui: 25000, sdk: 26000, moved: 40825 });
   });
 

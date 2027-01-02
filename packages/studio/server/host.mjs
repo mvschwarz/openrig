@@ -61,6 +61,8 @@ import { kernelMember, kernelNameOf } from "../web/places/agents/kernel-team.mjs
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 import { previewService } from "./preview-service.mjs";
 import { slotsOf } from "./preview-gateway.mjs";
+import { AGENT_SEAT, prepareLocalSocket } from "./local-socket.mjs";
+export { prepareLocalSocket };
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** Saving or typing a picture has one bounded wait at the host. */
@@ -238,8 +240,9 @@ const arg = (n, d) => { const i = argv.indexOf(n); return i > -1 && argv[i + 1] 
 
 /** The one line a Studio configured for a sign-in stops with. */
 export const NO_SIGNIN = "This Studio has no sign-in, so it won't start with one configured. To run it as the local Studio on this computer, remove frontDoor from its config (or set it to \"desk\"), then start it again";
-/** This Studio has no sign-in, so it has no use for a local socket: it refuses one. */
-export const LOCAL_SOCKET_REFUSED = "a local socket is configured, and this Studio has no sign-in to use one with: remove localSocket from its config. Refusing to start";
+/** A local socket skips the door, so it's only for a Studio behind one: without a door this Studio refuses one (its TCP page is this
+ *  computer's own already, and there's no sign-in to skip). */
+export const LOCAL_SOCKET_REFUSED = "a local socket is configured, and this Studio has no door to use one with: remove localSocket from its config, or name a door. Refusing to start";
 /** The mode: always "desk", the local Studio with no sign-in. frontDoor unset or "desk" is that; any other word refuses to start with
  *  NO_SIGNIN, rather than run without the sign-in it was configured for. */
 export function frontDoorOf(v) {
@@ -315,20 +318,27 @@ export function studioHostArgs({ socket, roots, versioned = [] }) {
 export function loadConfig(file, env = process.env, { log = (line) => console.log(line) } = {}) {
   const c = JSON.parse(fs.readFileSync(file, "utf8"));
   const frontDoor = frontDoorOf(c.frontDoor);
-  if (typeof c.localSocket === "string" && c.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
+  const door = doorOf(c.door);
   const home = userHome(env);
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
+  const localSocket = typeof c.localSocket === "string" && c.localSocket ? c.localSocket : null;
+  if (localSocket && !door) throw new Error(LOCAL_SOCKET_REFUSED);
+  if (localSocket && !localSocket.startsWith("~/") && !path.isAbsolute(localSocket)) throw new Error(`localSocket must be an absolute path, got ${JSON.stringify(localSocket)}`);
   return {
     port: Number(c.port ?? 9440),
     // Always "desk": the TCP port is this computer's own local page, with no sign-in (frontDoorOf).
     frontDoor,
-    // localSocket: a local page on a unix socket. This Studio has no sign-in, so it refuses one (above, and createHost for a host built
+    // localSocket: a local page on a unix socket (made 0600 in a 0700 folder: prepareLocalSocket), for processes on this machine running as
+    // this user. Its requests skip the door; agents reach their routes there. Only behind a door (above, and createHost for a host built
     // without loadConfig).
-    localSocket: null,
+    localSocket: localSocket ? abs(localSocket) : null,
     // The agent listener: a loopback port where an agent seat on this box opens this box's apps, to check what it built through the real
     // routes before it tells the person it's ready. It admits only a single-use link minted over the local socket (loopback isn't a
-    // boundary here: the tunnel runs as another user), so the link is the gate. Never the ingress. Off unless set.
+    // boundary: another user on this machine can reach it), so the link is the gate. Never the ingress. Off unless set.
     agentPort: Number.isInteger(c.agentPort) && c.agentPort >= 1024 && c.agentPort <= 65535 ? c.agentPort : null,
+    // agentAppsSocket: where the apps runtime's hooks (agent-hooks.mjs) take an agent's app requests, beside the local socket, when Core
+    // gave the runtime those hooks. Checked where it's used (agentAppsSocketOf); off unless set.
+    agentAppsSocket: typeof c.agentAppsSocket === "string" && c.agentAppsSocket ? c.agentAppsSocket : null,
     daemon: String(c.daemon ?? env.OPENRIG_URL ?? "http://127.0.0.1:7433").replace(/\/$/, ""),
     bearer: c.bearerEnv ? env[c.bearerEnv] ?? "" : "",
     // The key this machine's OpenRig gives Studio when it starts it, so an agent's app request it carries (rig studio drive|focus|annotate)
@@ -392,7 +402,7 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     network: c.network === false ? false : c.network && typeof c.network.module === "string" && /^modules\/[a-z0-9/_-]+\.mjs$/.test(c.network.module) ? { module: c.network.module, binding: c.network.binding ?? null } : null,
     // The door: a server hooks module (the Studio SDK's contract/server-hooks.md, the same module Core gives the SDK) this host loads
     // and asks about every request and upgrade but /healthz (doorOf, loadDoor). Absent: no door, everything as before.
-    door: doorOf(c.door),
+    door,
     // How long the door may take to decide (doorTimeoutOf): a whole number of milliseconds from 500 to 30000; null, DOOR_TIMEOUT_MS.
     doorTimeoutMs: doorTimeoutOf(c.doorTimeoutMs),
     // Behind a door: where the door signs a person out (POSTed from the account menu's Sign out) and where people are invited (the menu's
@@ -1178,9 +1188,10 @@ export function indexHtml() {
 function serveStatic(req, res, p, pageHeaders = () => SEC) {
   const rel = p === "/" ? "/index.html" : p;
   const f = path.resolve(WEB, "." + rel);
-  // Static files come only from the app's own folders (the shell, the places and the UI kit); every other path is a place (a file path in
-  // Files can end in .md).
-  const isAsset = /^\/(shell|places|kit)\//.test(rel) || rel === "/index.html" || rel === "/live.mjs" || rel === "/live-log.mjs";
+  // Static files come only from the app's own folders (the shell, the places and the UI kit) and the modules at the app's root that they
+  // share (live.mjs, live-log.mjs, who.mjs, …: any .mjs file there, so a new shared module is served without being listed here); every
+  // other path is a place (a file path in Files can end in .md).
+  const isAsset = /^\/(shell|places|kit)\//.test(rel) || rel === "/index.html" || /^\/[A-Za-z0-9_-]+\.mjs$/.test(rel);
   const page = () => { res.writeHead(200, { "content-type": TYPES[".html"], "cache-control": "no-cache", ...pageHeaders() }); res.end(indexHtml()); };
   if (rel === "/index.html") return page();
   // The O mark (kit mark.mjs): the tab's icon, the phone's home-screen icon and the manifest, the same on every OpenRig surface.
@@ -2384,8 +2395,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!ownComputer(req)) return false;
     return (await herdrStatus())?.running === true;
   };
-  // A local socket (and the agent listener beside it) has no use without a sign-in: this Studio refuses both.
-  if (cfg.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
+  // A local socket (and the agent listener beside it) skips the door, so without one this Studio refuses both.
+  if (cfg.localSocket && !cfg.door) throw new Error(LOCAL_SOCKET_REFUSED);
   if (cfg.agentPort && !cfg.localSocket) throw new Error("an agent port is configured without a local socket: refusing to start");
   if (cfg.agentPort && cfg.agentPort === cfg.port) throw new Error("the agent port can't be the ingress port: refusing to start");
   const door = async (req) => {
@@ -3509,13 +3520,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   // The agent actor: an agent seat on this box opens this box's apps, saves and reads back through the real routes, as ITSELF. It is never
   // the owner, never a person, and never the local page's owner seat. It comes from exactly two places:
-  // - the local socket (0600, only the box user reaches it; req.openrigLocalSocket, set only by its own listener, never the TCP
-  //   port), with x-openrig-session naming a seat Core says is live on this box;
-  // - the agent listener (loopback), with a session cookie set by a single-use link that only the local socket mints.
-  // An agent reaches only the apps' own paths (SDK_PATH, forwarded with the agent claim) and, over the local socket, the link mint. The
-  // ingress listener never reads the agent header or the agent cookie.
-  // Core's longest seat name: a 40-character pod, a dash and a 40-character member (81) before the @.
-  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+  // - this machine's OpenRig, with the key it gave Studio at start and the seat it names (agentWrite: rig studio drive|focus|annotate|open),
+  //   a seat Core says is live on this box;
+  // - the agent listener (loopback), with a session cookie set by a single-use link that only rig studio open mints.
+  // An agent reaches only the apps' own paths (SDK_PATH, minus the terminals). Its app requests go
+  // to the apps runtime over the runtime's agent socket (sdkProxy, agent-hooks.mjs), with the checked seat, and the apps see it as that
+  // agent. The ingress listener never reads the agent header or the agent cookie.
   const AGENT_LINK_MS = 60_000, AGENT_SESSION_MS = 30 * 60_000, AGENT_COOKIE = "studio_agent";
   const liveSeats = new Map(), agentLinks = new Map(), agentSessions = new Map();
   const sweep = (m) => { const t = now(); for (const [k, v] of m) if (v.until <= t) m.delete(k); };
@@ -3547,27 +3557,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (p.startsWith("/surfaces/") && !(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.frame === p)) return json(res, 404, { ok: false, why: "That page isn't one of this machine's apps." });
     return sdkProxy(req, res, cfg, url, { agent: seat }, guard);
   };
-  /** A request on the local socket that names a seat: that seat, checked, or a refusal. Never the owner seat in its place. */
-  const agentLocal = async (req, res) => {
-    const seat = req.headers["x-openrig-session"];
-    if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
-    const url = new URL(req.url, "http://x");
-    // What this machine lets an agent do, so a check can tell "not here yet" from "the app failed".
-    if (url.pathname === "/api/studio/agent" && req.method === "GET") return json(res, 200, { ok: true, seat, apps: false, entry: Boolean(cfg.agentPort) });
-    if (url.pathname === "/api/studio/agent-entry" && req.method === "POST") {
-      const bad = requestGuard(req, cfg, { write: true });
-      if (bad) return json(res, 403, { ok: false, why: bad });
-      if (!cfg.agentPort) return json(res, 404, { ok: false, why: "This machine has no agent entry yet." });
-      let app = null; try { const b = JSON.parse(await readBody(req, 1024) || "{}"); app = typeof b?.app === "string" ? b.app : null; } catch { app = null; }
-      const frame = app && /^[a-z0-9][a-z0-9-]{0,63}$/.test(app) ? appFrame(app) : null;
-      if (!frame) return json(res, 404, { ok: false, why: "That isn't one of this machine's apps." });
-      sweep(agentLinks);
-      const t = randomBytes(24).toString("base64url");
-      agentLinks.set(t, { seat, to: frame, until: now() + AGENT_LINK_MS });
-      return json(res, 200, { ok: true, url: `${agentOrigin()}/agent-entry?t=${t}`, app, seat, expiresInSeconds: AGENT_LINK_MS / 1000 });
-    }
-    return toApps(req, res, seat, url, (r, o) => requestGuard(r, cfg, o));
-  };
+  /** A request on the local socket that names a seat. Agents have one way in, the daemon's (rig studio drive|focus|annotate|open: the
+   *  seat OpenRig names, carried here with the daemon's key), so a seat named on this socket is refused, never taken on its word.
+   *  The socket stays for this machine's own processes with no seat (the box's checks read /api/studio/info over it). */
+  const agentLocal = (req, res) => json(res, 403, { ok: false, why: "An agent opens this machine's apps with rig studio open <app>, through this machine's OpenRig." });
   /** An agent's request to one of this machine's apps (the app contract's drive, focus and annotations), carried by this machine's OpenRig
    *  (rig studio drive|focus|annotate, behind the daemon's bearer): the daemon's key, a live seat, a registered app, never a browser. The
    *  contract's own body goes to the apps runtime, with the seat as `by`, so what the agent did is recorded as that agent's. */
@@ -3581,10 +3574,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   /** The marks the runtime holds for one board (its scope), or null when it couldn't say. A page's save reads it with that page's own
    *  forwarded headers (its door credentials, as sdkProxy forwards them), so an apps runtime behind a door admits the read. */
-  const readBoard = async (/** @type {string} */ scope, /** @type {Record<string, string>} */ headers = {}) => {
+  const readBoard = async (/** @type {string} */ scope, /** @type {Record<string, string>} */ headers = {}, /** @type {(u: URL, init?: any) => Promise<any>} */ via = fetch) => {
     const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
     if (scope) read.searchParams.set("scope", scope);
-    try { const g = await fetch(read, { headers, redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; return Array.isArray(j?.records) ? j.records : null; } catch { return null; }
+    try { const g = await via(read, { headers, redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; return Array.isArray(j?.records) ? j.records : null; } catch { return null; }
   };
   /** A page's save of a board (Apps' annotation layer): what that page last read (base) and its list now. It's applied in the board's
    *  turn, the same one agent writes take, to the board as it is then (mergeBoard), so a mark an agent or another page made since that
@@ -3602,18 +3595,28 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!b || typeof b !== "object" || !Array.isArray(b.base) || !Array.isArray(b.records)) return sdkProxy(req, res, cfg, url, viewer, undefined, raw);
     const bad = requestGuard(req, cfg, { write: true });
     if (bad) return json(res, 403, { ok: false, why: bad });
-    if (!viewer?.admitted) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
+    // An agent's page (agentListener) saves too, as the seat this host checked, and only as sdkProxy carries an agent: over the apps
+    // runtime's agent socket with that seat, never the TCP forward.
+    const agent = typeof viewer?.agent === "string" ? viewer.agent : null;
+    if (!viewer?.admitted && !agent) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
+    const agentSock = agent ? agentAppsSocketOf(cfg) : null;
+    if (agent && !agentSock) return json(res, 404, { ok: false, why: AGENT_NO_APPS });
     const scope = typeof b.scope === "string" ? b.scope : "";
     // Both of the merge's requests carry the page's own forwarded headers (its door credentials too, behind a door), as any page request
-    // does through sdkProxy: an apps runtime behind a cookie door admits them as that person.
-    const fwd = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
+    // does through sdkProxy: an apps runtime behind a cookie door admits them as that person. An agent's carry its checked seat instead,
+    // with the Host its page was opened at, as sdkProxy gives them.
+    const fwd = agent
+      ? { ...forwardHeaders(req, SDK_FORWARD), host: req.openrigAgentListener === true ? `127.0.0.1:${cfg.agentPort}` : new URL(cfg.sdkRuntime).host, "x-openrig-session": agent }
+      : forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
+    /** @type {(u: URL, init?: any) => Promise<any>} */
+    const via = agentSock ? socketFetch(agentSock) : fetch;
     return inBoardTurn(scope, async () => {
-      const held = await readBoard(scope, fwd);
+      const held = await readBoard(scope, fwd, via);
       if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds, so nothing was saved." });
       const { base: _base, ...rest } = b;
       // The page's own Origin goes on with it, so the apps runtime still makes its own check of who may write, as for any page request.
       let r; try {
-        r = await fetch(new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime), { method: "POST", headers: { ...fwd, "content-type": "application/json", ...(typeof req.headers.origin === "string" ? { origin: req.headers.origin } : {}) },
+        r = await via(new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime), { method: "POST", headers: { ...fwd, "content-type": "application/json", ...(typeof req.headers.origin === "string" ? { origin: req.headers.origin } : {}) },
           body: JSON.stringify({ ...rest, scope, records: mergeBoard(held, b.base, b.records) }), redirect: "manual", signal: AbortSignal.timeout(15000) });
       } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
       // The runtime answers a board write with the whole board, so its answer is carried up to the size of a board a merge reads.
@@ -3635,12 +3638,31 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (bad) return json(res, 403, { ok: false, why: bad });
     if (req.headers.origin !== undefined) return json(res, 403, { ok: false, why: "Use this machine's own page." });
     const m = AGENT_WRITE.exec(url.pathname);
-    if (!m || !(req.method === "POST" || req.method === "GET")) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
+    if (!m || !(req.method === "POST" || (req.method === "GET" && m[2] !== "open"))) return json(res, 404, { ok: false, why: "An agent drives, focuses, annotates or opens this machine's apps only." });
     const seat = req.headers["x-openrig-session"];
     if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
     const [, app, verb] = m;
     if (!(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.id === app)) return json(res, 404, { ok: false, why: "That isn't one of this machine's apps." });
     if (!cfg.sdkRuntime) return json(res, 404, { ok: false, why: "This machine's apps aren't running." });
+    // Behind a door the runtime's TCP listener admits only through the door, so every request this path makes to the runtime (the
+    // write or read itself, and the board or focus record it reads first) goes over the runtime's agent socket with the checked seat, as
+    // an agent's page does (sdkProxy); with no door, its TCP listener answers this machine as before.
+    const agentSock = cfg.door ? agentAppsSocketOf(cfg) : null;
+    /** @type {(u: URL, init?: any) => Promise<any>} */
+    const toRuntime = (u, init = {}) => (agentSock ? socketFetch(agentSock)(u, { ...init, headers: { ...(init.headers ?? {}), host: u.host, "x-openrig-session": seat } }) : fetch(u, init));
+    // open (rig studio open <app>): a single-use link on the agent port that opens the app's page as this seat. The same way in as drive,
+    // focus and annotate: the daemon names the seat and carries it here with its key; the agent port only redeems it.
+    if (verb === "open") {
+      if (req.method !== "POST") return json(res, 404, { ok: false, why: "Open an app with a POST." });
+      if (!cfg.agentPort || !agentAppsSocketOf(cfg)) return json(res, 404, { ok: false, why: AGENT_NO_APPS });
+      const frame = appFrame(app);
+      if (!frame) return json(res, 404, { ok: false, why: "That app has no page an agent can open." });
+      sweep(agentLinks);
+      const t = randomBytes(24).toString("base64url");
+      agentLinks.set(t, { seat, to: frame, until: now() + AGENT_LINK_MS });
+      return json(res, 200, { ok: true, url: `${agentOrigin()}/agent-entry?t=${t}`, app, seat, expiresInSeconds: AGENT_LINK_MS / 1000 });
+    }
+    if (cfg.door && !agentSock) return json(res, 404, { ok: false, why: AGENT_NO_APPS });
     const target = new URL(AGENT_VERB_PATH[verb], cfg.sdkRuntime);
     // Drive goes to the surface the app's page polls: its own id, except the project app (catalog id local-preview), whose page is its
     // registered surface (surface with its own address, else its frame's /surfaces/<surface>.html).
@@ -3678,7 +3700,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // The board is its scope alone, as the runtime stores it: every writer to one board (any app's route, and the page) shares its turn.
         turn = typeof b.scope === "string" ? b.scope : "";
         merge = async () => {
-          const held = await readBoard(turn);
+          const held = await readBoard(turn, {}, toRuntime);
           if (!held) return { fail: [502, "The apps runtime couldn't say which marks it holds."] };
           const idOf = (/** @type {any} */ x) => (x && typeof x === "object" && typeof x.id === "string" ? x.id : null);
           const mine = (/** @type {any} */ x) => Boolean(x && typeof x === "object" && x.by === seat);
@@ -3706,7 +3728,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // An unreadable record is treated as not this app's: the write says what this app shows, and nothing is carried over from unknown.
       let cleared = {};
       if (focusOwn) {
-        const held = await fetch(new URL(AGENT_VERB_PATH.focus, cfg.sdkRuntime), { signal: AbortSignal.timeout(5000) })
+        const held = await toRuntime(new URL(AGENT_VERB_PATH.focus, cfg.sdkRuntime), { signal: AbortSignal.timeout(5000) })
           .then((r) => (r.ok ? r.json() : null)).catch(() => null);
         const record = held && typeof held === "object" ? held.focus : undefined;
         const another = record && typeof record === "object" && record.surface !== surface;
@@ -3725,7 +3747,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     /** The request to the runtime and its whole answer, or the 502 to give. */
     const forward = async (/** @type {string | undefined} */ sent) => {
       let r; try {
-        r = await fetch(target, { method: req.method, headers: sent ? { "content-type": "application/json" } : {}, body: sent, redirect: "manual", signal: AbortSignal.timeout(15000) });
+        r = await toRuntime(target, { method: req.method, headers: sent ? { "content-type": "application/json" } : {}, body: sent, redirect: "manual", signal: AbortSignal.timeout(15000) });
       } catch { return { fail: [502, "The apps runtime isn't answering."] }; }
       // A board, read or answering a write, is carried up to the size of a board a merge reads (4 MB); any other answer up to 1 MB.
       const max = merge || verb === "annotations" ? AGENT_BOARD_MAX : AGENT_ANSWER_MAX;
@@ -3818,8 +3840,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     { const p0 = new URL(req.url ?? "/", "http://x").pathname;
       if (p0.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade && sameSecret(req.headers["x-openrig-daemon-key"], cfg.daemonKey)) return agentWrite(req, res, new URL(req.url, "http://x")); }
     // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz and the key-carried
-    // agent request above are answered before it.
-    if (theDoor) {
+    // agent request above are answered before it, and the local socket's requests skip it: only processes on this machine running as this
+    // user reach that socket (0600, in a 0700 folder), and they come with no sign-in; such a request is admitted with no person of its own.
+    if (theDoor && !fromLocalSocket(req)) {
       const principal = await admitHttp(theDoor, req, res, doorMs);
       if (!principal) return;
       req.openrigPrincipal = principal;
@@ -5175,8 +5198,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // An agent opens apps over plain requests only: no terminal, no Herdr socket, no shell.
     if (isAgentRequest(req)) { try { socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"); } catch { socket.destroy(); } return; }
     if (!(await door(req))) { try { socket.end(`HTTP/1.1 403 Forbidden\r\n${req.openrigRefusal ? `x-openrig-refused: ${req.openrigRefusal}\r\n` : ""}connection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } return; }
-    // Every live connection goes through the door too, and stays open only while the principal's sign-in lasts (holdSession).
-    if (theDoor) {
+    // Every live connection goes through the door too, and stays open only while the principal's sign-in lasts (holdSession); the local
+    // socket's skip it, as its requests do.
+    if (theDoor && !fromLocalSocket(req)) {
       const principal = await admitUpgrade(theDoor, req, socket, head, doorMs);
       if (!principal) return;
       if (!holdSession(socket, principal)) return refuseSocket(socket, "403 Forbidden");
@@ -5278,7 +5302,7 @@ export function passHeaders(r, keys) {
 }
 
 /** An agent's app request (agentWrite): /api/studio/agent-write/<app>/<drive|focus|annotations>, and where each goes in the apps runtime. */
-export const AGENT_WRITE = /^\/api\/studio\/agent-write\/([a-z0-9][a-z0-9-]{0,63})\/(drive|focus|annotations)$/;
+export const AGENT_WRITE = /^\/api\/studio\/agent-write\/([a-z0-9][a-z0-9-]{0,63})\/(drive|focus|annotations|open)$/;
 /** How long an agent's write may wait for its board's turn and read before it's written: inside the daemon's 15 s forward. */
 export const AGENT_WRITE_BUDGET_MS = 12_000;
 export const AGENT_VERB_PATH = Object.freeze({ drive: "/api/drive", focus: "/api/focus", annotations: "/api/annotations" });
@@ -5288,6 +5312,16 @@ export function sameSecret(given, want) {
   const a = Buffer.from(given), b = Buffer.from(want);
   return a.length === b.length && timingSafeEqual(a, b);
 }
+/** Where this host sends an agent's app requests: the apps runtime's agent socket (agent-hooks.mjs, which Core gives the runtime as its
+ *  server hooks with the door inside), named in the config as agentAppsSocket. Only behind a door, with a local socket, an agent port and
+ *  the apps runtime, in the local socket's own 0700 folder, and never the local socket or Files' socket. Else null: no apps for an agent. */
+export function agentAppsSocketOf(cfg) {
+  const s = cfg?.agentAppsSocket;
+  if (!cfg?.door || !cfg.localSocket || !cfg.agentPort || !cfg.sdkRuntime || typeof s !== "string" || !path.isAbsolute(s)) return null;
+  if (path.dirname(s) !== path.dirname(cfg.localSocket) || s === cfg.localSocket || s === filesTarget(cfg).socket) return null;
+  return s;
+}
+export const AGENT_NO_APPS = "This machine has no apps for an agent to open.";
 
 async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o), /** @type {string | undefined} */ preread = undefined) {
   const bad = guard(req, { write: req.method !== "GET" && req.method !== "HEAD" });
@@ -5295,15 +5329,22 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   const agent = typeof viewer?.agent === "string" ? viewer.agent : null;
   if (!viewer?.admitted && !agent) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
   const target = new URL(url.pathname + url.search, cfg.sdkRuntime);
-  // An agent's claim only ever went over a sign-in's owner-only socket, never on the TCP forward; this Studio has none.
-  if (agent) return json(res, 403, { ok: false, why: "This machine's apps can't be opened by an agent yet." });
+  // An agent (a seat this host checked with Core: agentWrite, agentListener) goes over the apps runtime's agent socket, never the TCP
+  // forward, which admits only through the door. Without that socket there's nothing for an agent to open here.
+  const agentSock = agent ? agentAppsSocketOf(cfg) : null;
+  if (agent && !agentSock) return json(res, 404, { ok: false, why: AGENT_NO_APPS });
   // Sign-ins turned off here (studio.json lists apps without "accounts"): said as that, so the page never reads it as a failed check. After
-  // the request check, admission and the agent refusal above, so a refused request is refused as before. Only a readable list without it
+  // the request check and admission above, so a refused request is refused as before. Only a readable list without it
   // counts; anything unknown goes to the runtime as before.
   if (ACCOUNTS_CALL.test(url.pathname) && appListed(cfg, "accounts") === false) return json(res, 404, { ok: false, why: "Sign-ins is turned off on this machine.", kind: ACCOUNTS_OFF });
   // Built from an allowlist: nothing identity-shaped from the client passes, and no cookie at all. Our loopback owner is never an SDK
-  // sign-in.
-  const headers = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
+  // sign-in. A person behind a door: the door's credentials too, for the runtime's door to decide again. An agent: no credentials at all,
+  // only its checked seat in x-openrig-session (the request's own was dropped by the allowlist and replaced here), which the agent socket
+  // turns into the apps' identity header. Its Host is the address its page was opened at (the agent port's, which the providers' own
+  // same-origin rule compares with the page's Origin), else the runtime's.
+  const headers = agent
+    ? { ...forwardHeaders(req, SDK_FORWARD), host: req.openrigAgentListener === true ? `127.0.0.1:${cfg.agentPort}` : target.host, "x-openrig-session": agent }
+    : forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : preread !== undefined ? preread : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
   // The time limit is for the runtime's answer, not its body: an app's live stream (/api/events) runs as long as the page keeps it, and
@@ -5314,7 +5355,8 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   // The page going ends the runtime's request, while its answer is still being read (a stalled body too, which no time limit covers here).
   res.once("close", () => { if (!res.writableEnded) answer.abort(); });
   let r; try {
-    r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: answer.signal });
+    const init = { method: req.method, headers, body, redirect: "manual", signal: answer.signal };
+    r = agentSock ? await socketFetch(agentSock)(target, init) : await fetch(target, init);
   } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); } finally { clearTimeout(late); }
   // An app page keeps its own policy (the SDK's); ours isn't imposed on it. It may only be framed by this Studio.
   const out = { "x-content-type-options": "nosniff", "referrer-policy": "same-origin", "content-security-policy": "frame-ancestors 'self'" };
@@ -5468,7 +5510,7 @@ export function studioHostTakesSocket(appsRoot, { read = (f) => fs.readFileSync(
 }
 
 /** A response's body as bytes, at most `max` of them (null past that, or on a failed read): from its stream when it has one, so it serves
- *  socketFetch's answer (text, json and body, no arrayBuffer) and a native Response alike, never more than `max` in memory. With `until` (a
+ *  socketFetch's answer (text, json, arrayBuffer and body) and a native Response alike, never more than `max` in memory. With `until` (a
  *  time in ms), a body still coming then is given up (its stream cancelled) and null: a body that stalls after its headers can't hold the
  *  caller past it. With `signal`, the same happens when it aborts (the viewer left). @param {any} res @param {number} max
  *  @param {number} [until] @param {AbortSignal} [signal] @returns {Promise<Uint8Array | null>} */
@@ -5498,14 +5540,16 @@ export async function readBounded(res, max, until = Infinity, signal = undefined
   } catch { return null; } finally { if (timer) clearTimeout(timer); if (onAbort) signal?.removeEventListener("abort", onAbort); }
 }
 const LATE = Symbol("late");
-/** fetch over a unix socket (enough for the Files bridge: status, headers, json(), and body as a web stream). The URL's host is ignored. */
+/** fetch over a unix socket (enough for the Files bridge and an agent's app requests: status, headers, json(), arrayBuffer(), and body as a
+ *  web stream). The URL's host is ignored. */
 export function socketFetch(socketPath) {
   return (u, init = {}) => new Promise((resolve, reject) => {
     const url = new URL(u);
     const req = http.request({ socketPath, path: url.pathname + url.search, method: init.method || "GET", headers: { host: "localhost", ...(init.headers || {}) }, signal: init.signal }, (res) => {
       const headers = new Headers(); for (const [k, v] of Object.entries(res.headers)) if (v != null) headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
       const text = () => new Promise((ok, bad) => { let b = ""; res.setEncoding("utf8"); res.on("data", (d) => { b += d; }); res.on("end", () => ok(b)); res.on("error", bad); });
-      resolve({ status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300, headers, text, json: async () => JSON.parse(await text()), get body() { return Readable.toWeb(res); } });
+      const arrayBuffer = () => new Promise((ok, bad) => { const b = []; res.on("data", (d) => { b.push(d); }); res.on("end", () => { const all = Buffer.concat(b); ok(all.buffer.slice(all.byteOffset, all.byteOffset + all.length)); }); res.on("error", bad); });
+      resolve({ status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300, headers, text, json: async () => JSON.parse(await text()), arrayBuffer, get body() { return Readable.toWeb(res); } });
     });
     req.on("error", reject); if (init.body) req.write(init.body); req.end();
   });
@@ -5906,27 +5950,6 @@ export async function warmAgents(cfg, { fetchImpl = null } = {}) {
   } catch { return 0; }
 }
 
-/** The local socket's folder and path, checked strictly before listening. The folder is under the
- * Studio user's home, owned by this process's uid, mode exactly 0700, and not a link; no folder above it is writable by another user
- * (unless sticky); a stale entry at the socket path is removed only if it is a socket. Anything else refuses to start. */
-export function prepareLocalSocket(sock, { home = homedir(), uid = process.getuid?.(), fsi = fs } = {}) {
-  const dir = path.dirname(sock), rhome = path.resolve(home);
-  if (!path.isAbsolute(sock) || !(path.resolve(dir) + path.sep).startsWith(rhome + path.sep)) throw new Error(`the local socket must be inside the Studio user's home (${rhome})`);
-  let st; try { st = fsi.lstatSync(dir); } catch { fsi.mkdirSync(dir, { mode: 0o700 }); st = fsi.lstatSync(dir); }
-  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`the local socket's folder ${dir} must be a real folder`);
-  if (uid !== undefined && st.uid !== uid) throw new Error(`the local socket's folder ${dir} must be owned by this user`);
-  if ((st.mode & 0o777) !== 0o700) throw new Error(`the local socket's folder ${dir} must have mode 0700`);
-  for (let d = path.dirname(dir); ; d = path.dirname(d)) {
-    const a = fsi.statSync(d);
-    if ((a.mode & 0o022) && !(a.mode & 0o1000)) throw new Error(`a folder above the local socket (${d}) is writable by another user`);
-    if (uid !== undefined && a.uid !== uid && a.uid !== 0) throw new Error(`a folder above the local socket (${d}) belongs to another user`);
-    if (d === path.dirname(d)) break;
-  }
-  let e = null; try { e = fsi.lstatSync(sock); } catch { e = null; }
-  if (e) { if (!e.isSocket()) throw new Error(`${sock} exists and isn't a socket`); fsi.unlinkSync(sock); }
-  return sock;
-}
-
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   // The last guard: a promise some path forgot to catch is logged and the host keeps serving everyone else, instead of exiting (Node's
   // default). Only rejections: after an uncaught exception Node can't promise a sound state, so that still exits and restarts.
@@ -5934,6 +5957,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const configFile = arg("--config", "studio-ui.json");
   // A config this Studio can't run (a sign-in configured, a malformed key) stops it with one plain line, not a stack.
   let cfg; try { cfg = loadConfig(configFile); } catch (e) { console.error(`studio-ui: ${/** @type {any} */ (e)?.message ?? e}`); process.exit(1); }
+  // The local socket's folder, checked (or made) before anything listens; one that can't be used stops it with one plain line too.
+  /** @param {string} sock */
+  const localSocketReady = (sock) => { try { return prepareLocalSocket(sock); } catch (e) { console.error(`studio-ui: ${/** @type {any} */ (e)?.message ?? e}`); process.exit(1); } };
+  if (cfg.localSocket) localSocketReady(cfg.localSocket);
   let files = null;
   /** @type {((roots: Record<string, string>) => void) | null} */ let restartFiles = null;
   // studio-host listens on a unix socket in a private 0700 folder, never a port (filesTarget): loopback isn't a boundary when another
@@ -5943,7 +5970,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   if (cfg.appsRoot && Object.keys(cfg.roots).length) {
     let where; try { where = filesTarget(cfg); } catch (e) { console.error(`studio-ui: ${e.message}`); process.exit(1); }
     if (!studioHostTakesSocket(cfg.appsRoot)) console.error("studio-ui: this Apps' studio-host can't listen on a private socket (Apps 0.2.100 and later can), so Files is off");
-    else if (cfg.localSocket) { prepareLocalSocket(cfg.localSocket); filesSock = where.socket; }
+    else if (cfg.localSocket) { localSocketReady(cfg.localSocket); filesSock = where.socket; }
     else { try { prepareLocalSocket(where.socket); filesSock = where.socket; } catch (e) { console.error(`studio-ui: Files is off: ${e.message}`); } }
   }
   if (filesSock) {
@@ -5977,7 +6004,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const server = attachHost(studioServer(), tcp);
   // A local page on the unix socket only. Every request on it is local, set here and only here.
   if (cfg.localSocket) {
-    prepareLocalSocket(cfg.localSocket);
+    localSocketReady(cfg.localSocket);
     const asLocalSocket = (fn) => asLocal((req, ...rest) => { req.openrigLocalSocket = true; return fn(req, ...rest); });
     const local = attachHost(studioServer(), Object.assign(asLocalSocket(handler), { upgrade: asLocalSocket(handler.upgrade), door: async () => true }));
     local.listen(cfg.localSocket, () => { try { fs.chmodSync(cfg.localSocket, 0o600); } catch { /* the folder is 0700 either way */ } console.log(`studio-ui: local page on ${cfg.localSocket}`); });

@@ -137,6 +137,18 @@ describe("web UI default off (ui.enabled)", () => {
     expect((await app.request("http://127.0.0.1/api/studio/apps/quickstart/delete", { method: "POST", headers: auth, body: "{}" })).status).toBe(400);
     expect((await app.request("http://127.0.0.1/api/studio/apps/..%2Fx/drive", { method: "POST", headers: auth, body: "{}" })).status).toBe(400);
     expect(seen).toHaveLength(2);
+    // open (rig studio open): the same way in, POST only; Studio mints the agent's link.
+    // Only from a client on this machine (a loopback peer, no forwarding header): never for another address, or a relayed request.
+    const local = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+    await app.request("http://127.0.0.1/api/studio/apps/quickstart/open", { method: "POST", headers: auth, body: "{}" }, local);
+    expect(seen.at(-1)).toMatchObject({ method: "POST", url: "/api/studio/agent-write/quickstart/open", key: "k-daemon", seat: "dev-impl@team" });
+    expect((await app.request("http://127.0.0.1/api/studio/apps/quickstart/open", { headers: auth }, local)).status).toBe(400);
+    expect(seen).toHaveLength(3);
+    const remote = { incoming: { socket: { remoteAddress: "203.0.113.9" } } };
+    expect((await app.request("http://127.0.0.1/api/studio/apps/quickstart/open", { method: "POST", headers: auth, body: "{}" }, remote)).status).toBe(403);
+    expect((await app.request("http://127.0.0.1/api/studio/apps/quickstart/open", { method: "POST", headers: { ...auth, "x-forwarded-for": "203.0.113.9" }, body: "{}" }, local)).status).toBe(403);
+    expect(seen).toHaveLength(3);
+    seen.length = 2;
     // A browser page never acts as an agent here, even one at this daemon's own address: an Origin, or the fetch-site header every
     // browser request carries (a same-origin GET included), is refused before anything reaches Studio.
     // The daemon's own address (Host and Origin agree, the web UI on): the browser boundary lets that page through, so the route refuses it.

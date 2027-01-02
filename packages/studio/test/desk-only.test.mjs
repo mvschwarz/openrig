@@ -28,7 +28,7 @@ test("any other mode refuses to start, with the plain line", () => {
   }
 });
 
-test("a local socket refuses to start: this Studio has no sign-in to use one with", async () => {
+test("without a door, a local socket refuses to start: there's no sign-in for it to skip (behind a door: local-socket.test.mjs)", async () => {
   const d = dir();
   assert.throws(() => loadConfig(configAt(d, { localSocket: "~/.studio-ui/local.sock" }), { HOME: d }, quiet), (e) => e.message === LOCAL_SOCKET_REFUSED);
   await assert.rejects(createHost({ port: 0, origins: [], daemon: "http://127.0.0.1:9", localSocket: path.join(d, "s", "local.sock") }), (e) => e.message === LOCAL_SOCKET_REFUSED);

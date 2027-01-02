@@ -4,9 +4,10 @@
 import { describe, expect, it } from "vitest";
 import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { localStudioComposition, localStudioInitialConfig, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
-import { launchedApps, serverHooksRefusal, studioAddress, studioReadyEntry, StudioStaysOff } from "../src/domain/studio-startup.js";
+import { launchedApps, serverHooksRefusal, studioAddress, studioAgentHooks, studioReadyEntry, StudioStaysOff } from "../src/domain/studio-startup.js";
 
 const options = (): LocalStudioCompositionOptions => ({
   uiEntry: "/payload/ui/server/host.mjs", uiConfigFile: "/studio/ui.json", uiPort: 9440, sdkPort: 9450,
@@ -43,6 +44,30 @@ describe("a server hooks module the environment file didn't name keeps Studio of
     expect(refusal.message).toContain("/studio/studio.json");
     expect(refusal.message).toContain("serverHooks: .studio-release/current/studioSdk/hooks.mjs");
     expect(refusal.message).toContain("Studio stays off rather than run an admission Core hasn't checked");
+  });
+});
+
+describe("Core's agent hooks for the SDK: only behind a door with a local socket and an agent port", () => {
+  const door = { file: "/e.json", door: "/opt/door/door.mjs", origins: [], localSocket: "/home/owner/.studio-ui/local.sock", agentPort: 24450 };
+  const ui = "/payload/ui/server/host.mjs", there = async () => true, gone = async () => false;
+  it("given when the file is there and studio.json names no serverHooks", async () => {
+    expect(await studioAgentHooks(door, undefined, ui, there)).toEqual({ module: "/payload/ui/server/agent-hooks.mjs" });
+    expect(await studioAgentHooks(door, "  ", ui, there)).toEqual({ module: "/payload/ui/server/agent-hooks.mjs" });
+  });
+  it("not given, with the reason, when studio.json names serverHooks or the file isn't there", async () => {
+    expect(await studioAgentHooks(door, "/opt/door/door.mjs", ui, there)).toEqual({ why: "studio.json names serverHooks, which the SDK loads in place of Core's agent hooks" });
+    expect(await studioAgentHooks(door, undefined, ui, gone)).toEqual({ why: "Core's agent hooks (/payload/ui/server/agent-hooks.mjs) aren't there" });
+  });
+  it("nothing at all for a Studio with no door, no local socket or no agent port", async () => {
+    let asked = 0; const count = async () => { asked++; return true; };
+    expect(await studioAgentHooks(undefined, undefined, ui, count)).toEqual({ none: true });
+    expect(await studioAgentHooks({ ...door, agentPort: undefined }, undefined, ui, count)).toEqual({ none: true });
+    expect(await studioAgentHooks({ ...door, localSocket: undefined, agentPort: undefined }, undefined, ui, count)).toEqual({ none: true });
+    expect(asked).toBe(0);
+  });
+  it("the real file ships beside the UI's host.mjs", async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    expect(await studioAgentHooks(door, undefined, join(here, "../../studio/server/host.mjs"))).toEqual({ module: join(here, "../../studio/server/agent-hooks.mjs") });
   });
 });
 
