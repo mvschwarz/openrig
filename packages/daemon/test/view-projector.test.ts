@@ -158,6 +158,27 @@ describe("ViewProjector (PL-004 Phase B; L5 read-only projections)", () => {
     expect(result.rowCount).toBe(3); // all 3 product-lab qitems
   });
 
+  it("keeps incoming and outgoing handoffs in all five routine rig views", async () => {
+    const expected = [];
+    for (const [sourceSession, destinationSession] of [
+      ["maker@scope-alpha", "reader@scope-beta"],
+      ["maker@scope-beta", "reader@scope-alpha"],
+      ["maker@scope-beta", "reader@scope-gamma"],
+    ]) {
+      const row = await queueRepo.create({ sourceSession, destinationSession, body: "handoff", nudge: false });
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession });
+      queueRepo.update({ qitemId: row.qitemId, actorSession: destinationSession, state: "blocked", transitionNote: "waiting" });
+      if (sourceSession.endsWith("@scope-alpha") || destinationSession.endsWith("@scope-alpha")) expected.push(row.qitemId);
+    }
+    for (const name of ["recently-active", "activity", "held", "pickup"]) {
+      const result = projector.show(name, { rig: "scope-alpha" });
+      expect([...new Set(result.rows.map((row) => row.qitem_id))].sort()).toEqual([...expected].sort());
+    }
+    const load = projector.show("pod-load", { rig: "scope-alpha" });
+    expect(load.rows.map((row) => row.pod).sort()).toEqual(["reader@scope-alpha", "reader@scope-beta"]);
+    expect(load.rows.reduce((total, row) => total + Number(row.active_count), 0)).toBe(2);
+  });
+
   it.each(["dev_team", "dev%team", "dev\\team"])("HTTP rig filter treats %s as a literal session suffix, in recently-active and activity", async (rig) => {
     const exact = [];
     for (const [sourceSession, destinationSession] of [

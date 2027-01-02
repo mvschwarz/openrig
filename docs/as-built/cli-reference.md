@@ -754,8 +754,14 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 |---|---|---|
 | `rig view` | — | — |
 | `rig view list` | — | `--json` |
-| `rig view show <viewName>` | — | `--rig <rig>`<br>`--limit <n>`<br>`--mission <id>`<br>`--project <name>`<br>`--json` |
+| `rig view show <viewName>` | — | `--rig <rig>`<br>`-A, --all-rigs`<br>`--limit <n>`<br>`--mission <id>`<br>`--project <name>`<br>`--json` |
 | `rig view register` | — | `--name <name>` **required**<br>`--definition <sql>` **required**<br>`--session <session>` **required**<br>`--json` |
+
+In a managed seat, `show activity`, `recently-active`, `pod-load`, `held` and `pickup` default to the rig in the
+session name. Incoming and outgoing handoffs both match. `founder`, `escalations`, execution and custom views
+keep their broad defaults. `--all-rigs` (`-A`) widens the read; an explicit `--rig` takes precedence. Outside a
+managed seat the default is unchanged. Narrowed object JSON includes `scope: { rig, widenWith: "--all-rigs" }`;
+other output names the rig and widening flag on stderr.
 
 ### terminal
 
@@ -779,7 +785,7 @@ herdr-app views (`--provider herdr-app`, plain `rig terminal open <view>` inside
 |---|---|---|
 | `rig watchdog` | — | — |
 | `rig watchdog register` | — | `--spec <path>`<br>`--policy <policy>` **required**<br>`--target-session <session>` **required**<br>`--interval-seconds <n>` **required**<br>`--registered-by <session>` **required**<br>`--threshold-bytes <n>`<br>`--threshold-mb <n>`<br>`--threshold-tokens <n>`<br>`--threshold-percent <n>`<br>`--threshold-compactions <n>`<br>`--threshold-floor-tokens <n>`<br>`--watched-file <path>`<br>`--requires-job <jobId>`<br>`--message <text>`<br>`--active-wake-interval-seconds <n>`<br>`--scan-interval-seconds <n>`<br>`--json` |
-| `rig watchdog list` | — | `-a, --all`<br>`--full`<br>`--limit <n>`<br>`--state <states>`<br>`--target <session>`<br>`--json` |
+| `rig watchdog list` | — | `-a, --all`<br>`--full`<br>`--limit <n>`<br>`--state <states>`<br>`--target <session>`<br>`--rig <name>`<br>`-A, --all-rigs`<br>`--policy <name>`<br>`--json` |
 | `rig watchdog pause [jobId]` | — | `--until <when>`<br>`--rig <rig>`<br>`--session <seat>`<br>`--reason <text>`<br>`--json` |
 | `rig watchdog resume [jobId]` | — | `--rig <rig>`<br>`--session <seat>`<br>`--json` |
 | `rig watchdog show <jobId>` | — | `--json` |
@@ -1257,9 +1263,13 @@ reports what the seat's runner recorded when it last stopped. It changes no verd
 
 | Invocation | Aliases | Declared options |
 |---|---|---|
-| `rig compact-plan` | — | `--json`<br>`--rig <name>`<br>`--refresh`<br>`--threshold-tokens <n>`<br>`--threshold-percent <0-100>` |
+| `rig compact-plan` | — | `--json`<br>`--rig <name>`<br>`-A, --all-rigs`<br>`--refresh`<br>`--threshold-tokens <n>`<br>`--threshold-percent <0-100>` |
 
 - Claude-only, read-only threshold triage. Pi support in `rig compact` does not extend this planner to Pi or OMP.
+- In a managed seat, defaults to the session's rig. `--all-rigs` (`-A`) widens the plan; an explicit `--rig` wins.
+  Outside a seat the default stays all rigs. If an inferred rig no longer exists, the full plan is shown with a note;
+  an unknown explicit `--rig` still fails. Narrowed JSON includes `scope: { rig, widenWith: "--all-rigs" }`; human
+  output names the scope on stderr.
 - `--threshold-tokens` and `--threshold-percent` set the plan's own candidate thresholds (the percentage applies when a seat's context window size is missing). They are not the automatic compaction setting: the output labels them as the plan's own and shows `policies.claude_compaction` (`enabled`, `threshold_percent`) separately, for comparison only, or says it couldn't be read.
 - `thresholdRoom` has one entry per Claude seat, built from the inventory's latest sample:
   - **The basis automatic compaction compares:** Claude's compaction figure on Claude Code 2.1.336+, else the full-window percentage.

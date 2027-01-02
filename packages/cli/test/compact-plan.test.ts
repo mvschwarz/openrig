@@ -174,6 +174,8 @@ describe("rig compact-plan", () => {
   let savedEnv: Record<string, string | undefined>;
 
   beforeEach(async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    vi.stubEnv("RIGGED_SESSION_NAME", "");
     logs = [];
     errors = [];
     savedEnv = {};
@@ -189,10 +191,33 @@ describe("rig compact-plan", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     for (const key of COMPACTION_ENV_KEYS) {
       if (savedEnv[key] === undefined) delete process.env[key];
       else process.env[key] = savedEnv[key];
     }
+  });
+
+  it.each([
+    { flags: [], rigIds: ["rig-0"], scope: "test-rig" },
+    { flags: ["-A"], rigIds: ["rig-0", "rig-1"], scope: undefined },
+    { flags: ["--all-rigs", "--rig", "other"], rigIds: ["rig-1"], scope: "other" },
+  ])("reads only selected inventories for $flags and labels narrowed JSON", async ({ flags, rigIds, scope }) => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "maker@test-rig");
+    const { deps, requestedPaths } = makeDeps({ rigNames: ["test-rig", "other"] });
+    await compactPlanCommand(deps).parseAsync(["node", "rig", "--json", ...flags]);
+    expect(requestedPaths).toEqual(["/api/ps", ...rigIds.map((id) => `/api/rigs/${id}/nodes`)]);
+    expect(JSON.parse(logs.at(-1)!).scope).toEqual(scope ? { rig: scope, widenWith: "--all-rigs" } : undefined);
+  });
+
+  it("falls back to the full plan with a note if the inferred rig no longer exists", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "maker@gone");
+    const { deps, requestedPaths } = makeDeps();
+    await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+    expect(requestedPaths).toEqual(["/api/ps", "/api/rigs/rig-0/nodes"]);
+    expect(JSON.parse(logs.at(-1)!).summary.totalSeats).toBe(3);
+    expect(errors.join("\n")).toMatch(/gone.*not found.*all rigs/);
+    expect(process.exitCode).toBeUndefined();
   });
 
   it("is registered on createProgram and runs with injected deps", async () => {

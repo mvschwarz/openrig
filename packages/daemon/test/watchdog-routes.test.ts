@@ -362,12 +362,12 @@ describe("GET /api/watchdog/list filters and pages in the repository", () => {
   let app: Hono;
   let clock: number;
 
-  const register = (targetSession: string) => jobsRepo.register({
+  const register = (targetSession: string, registeredBySession = "ops@kernel") => jobsRepo.register({
     policy: "periodic-reminder",
     specYaml: `policy: periodic-reminder\ntarget: ${targetSession}\ninterval_seconds: 60\ncontext:\n  target:\n    session: ${targetSession}\n  message: ping\n`,
     targetSession,
     intervalSeconds: 60,
-    registeredBySession: "ops@kernel",
+    registeredBySession,
   });
   const get = async (query: string) => {
     const res = await app.request(`/api/watchdog/list${query}`);
@@ -386,6 +386,26 @@ describe("GET /api/watchdog/list filters and pages in the repository", () => {
   });
 
   afterEach(() => db.close());
+
+  it("scopes by target OR registrant rig before decoration and pagination, with literal names", async () => {
+    const incoming = register("worker@alpha_1", "ops@outside");
+    clock++;
+    const outgoing = register("worker@outside", "ops@alpha_1");
+    register("worker@alphaX1");
+    register("worker@alpha_1-more");
+    register("worker@ALPHA_1");
+    const first = pageOf((await get("?rig=alpha_1&state=active&limit=1")).body);
+    expect(first.jobs.map((j) => j.jobId)).toEqual([incoming.jobId]);
+    expect(first.nextAfter).toBe(incoming.jobId);
+    const second = pageOf((await get(`?rig=alpha_1&state=active&limit=1&after=${first.nextAfter}`)).body);
+    expect(second.jobs.map((j) => j.jobId)).toEqual([outgoing.jobId]);
+    expect(second.nextAfter).toBeNull();
+    expect(invalidSpec).toHaveBeenCalledTimes(2);
+    const combined = pageOf((await get("?rig=alpha_1&target=worker%40outside&policy=periodic-reminder")).body);
+    expect(combined.jobs.map((j) => j.jobId)).toEqual([outgoing.jobId]);
+    const rigOnly = pageOf((await get("?rig=alpha_1")).body);
+    expect(rigOnly.jobs.map((j) => j.jobId)).toEqual([incoming.jobId, outgoing.jobId]);
+  });
 
   /** A long-lived daemon's table: mostly stopped history, some terminal jobs, a few active ones, over several targets.
    *  Every third job shares its registration time with the one before it. */

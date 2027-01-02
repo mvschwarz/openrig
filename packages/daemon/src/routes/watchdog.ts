@@ -263,7 +263,7 @@ export function watchdogRoutes(): Hono {
     }
   });
 
-  // GET /list — a bare array unless state, target, policy, limit or after is given, then { jobs, nextAfter }.
+  // GET /list — a bare array unless state, target, rig, policy, limit or after is given, then { jobs, nextAfter }.
   // An empty state filters no state; a null nextAfter means the page completes the selection.
   // Literal path before /:job_id (per Phase A R1 SSE route-order lesson).
   app.get("/list", (c) => {
@@ -275,10 +275,11 @@ export function watchdogRoutes(): Hono {
     }) : jobs;
     const states = (c.req.queries("state") ?? []).flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
     const target = c.req.query("target");
+    const rig = c.req.query("rig");
     const policy = c.req.query("policy");
     const limitText = c.req.query("limit");
     const after = c.req.query("after");
-    if (c.req.query("state") === undefined && target === undefined && policy === undefined && limitText === undefined && after === undefined) {
+    if (c.req.query("state") === undefined && target === undefined && rig === undefined && policy === undefined && limitText === undefined && after === undefined) {
       return c.json(decorate(getJobsRepo(c).listAll()));
     }
     const unknown = states.filter((s) => !WATCHDOG_JOB_STATES.includes(s as WatchdogJobState));
@@ -290,7 +291,7 @@ export function watchdogRoutes(): Hono {
       return c.json({ error: "limit_invalid", message: `limit must be a whole number from 1 to ${WATCHDOG_LIST_PAGE_MAX}`, limit: limitText }, 400);
     }
     try {
-      const page = getJobsRepo(c).listPage({ states: states as WatchdogJobState[], target, policy, limit, after });
+      const page = getJobsRepo(c).listPage({ states: states as WatchdogJobState[], target, rig, policy, limit, after });
       return c.json({ jobs: decorate(page.jobs), nextAfter: page.nextAfter });
     } catch (err) {
       return errorResponse(c, err);
