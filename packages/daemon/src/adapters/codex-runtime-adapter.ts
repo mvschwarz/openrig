@@ -143,6 +143,7 @@ import { platformPluginFile } from "../domain/windows-claude-plugin-hooks.js";
 import { recordUnchangedSeatSkillFollowing, recordSeatSkillFolderCopied, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
 import { findTomlTable, opensTomlTable, parseTomlRoot, tomlArrayTableHeaderPath, tomlDefines, tomlTableHeaderPath } from "../domain/toml-tables.js";
 import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
+import { userHome } from "../openrig-compat.js";
 import { CODEX_TOOL_HOOKS_RESOURCE, CODEX_TOOL_HOOK_LABEL, OPENRIG_ACTIVITY_HOOK_EVENTS, codexToolHookRecordPath, parseCodexToolHookRecord, parseCodexToolHooks, planCodexToolHooks, withoutDeclaredToolHooks, type CodexToolHook, type ToolHookEventPlan } from "../domain/codex-tool-hooks.js";
 
 // Shared by all probes of ONE launch, never reset by a delayed screen or an
@@ -2506,7 +2507,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   private prepareQueueStateRoots(sessionName: string, create = true): { roots: string[]; failed: boolean } {
     const sharedDocsRoot = process.env.OPENRIG_SHARED_DOCS_ROOT?.trim()
-      || nodePath.join(this.fs.homedir ?? os.homedir(), ".openrig", "shared-docs");
+      || nodePath.join(this.fs.homedir ?? userHome(), ".openrig", "shared-docs");
     const root = codexQueueStateRoot(sessionName, sharedDocsRoot);
     if (!root) return { roots: [], failed: false };
     if (!create) return { roots: [root], failed: false };

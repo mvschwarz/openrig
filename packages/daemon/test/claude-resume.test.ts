@@ -5,22 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import * as windowsFacts from "../src/domain/windows-process-facts.js";
-import { observeClaudePermission } from "../src/domain/permission-drift.js";
+import { CLAUDE_FLOOR_EFFECT } from "./helpers/claude-launch-effects.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import type { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { lastClaudeSettingsEntry, withClaudeSeatFolder } from "../src/adapters/claude-settings-transport.js";
 import { shellWords } from "../src/adapters/shell-quote.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
-
-const CLAUDE_FLOOR_EFFECT = {
-  runtime: "claude-code",
-  axis: "permission",
-  state: "observed",
-  value: "acceptEdits",
-  reason: "emitted_launch_arguments",
-  claudeAutoMode: null,
-} as const;
 
 // A staged launch's script name, and the exact line typed to run it, which the pane shows once its shell reads it.
 const launchName = "openrig-tmux-send-4242-0f0e0d0c-1111-4222-8333-444455556666.txt";
@@ -648,7 +639,7 @@ describe("ClaudeResumeAdapter", () => {
           getPanePid: async () => 4321 }), { pollMs: 0, maxWaitMs: 0, listProcesses });
         const result = await adapter.resume("worker", "claude_id", "retained-history", "/repo");
         expect(result).toEqual({ ok: false, code: "attention_required", message, evidence: "  ⎿  Not logged in · Please run /login",
-          appliedLaunch: { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null } });
+          appliedLaunch: CLAUDE_FLOOR_EFFECT });
         expect(JSON.stringify(result)).not.toContain("hello");
       });
     });

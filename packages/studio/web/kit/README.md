@@ -18,6 +18,7 @@ Design record: kept by the product team. Edit here, then re-pin the consumers.
   labelled axes, round scales, gaps where nothing was measured. Its styles are their own file, so a consumer can pin the chart alone;
   a page that takes the whole kit links `line-chart.css` as well, since `components.css` doesn't carry the chart.
   `sparkline.mjs` stays the tile-sized line.
+- `confirm.mjs`: keyboard focus for a confirmation asked in place (`.or-notice.confirm`): its name, its safe button, Esc, and the way back.
 - `topology.mjs` (1.20.0): the one Agents tree model (`buildTopology`): machines, rigs, pods and seats, the viewer's own agents by where they run, people and Shared,
   with one order, one name per seat, one count and each action's reach from this entrance. Every entrance builds its tree from it.
 - `agent-state.mjs` (1.37.0): an agent's real state: asleep, waking, waiting for room or didn't wake, from Core's own fields only, with the words for
