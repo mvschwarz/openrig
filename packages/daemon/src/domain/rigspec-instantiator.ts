@@ -297,7 +297,7 @@ import { ProviderAccountAssignmentsRepository } from "./provider/provider-accoun
 import { ProviderAccountRefsRepository, type AccountRef } from "./provider/provider-account-refs.js";
 import type { RigSpec as PodRigSpec, RigSpecPod, RigSpecPodMember, SkillResource, StartupAction, StartupFile } from "./types.js";
 import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile } from "./runtime-adapter.js";
-import { seatSkillsPointerStartupFile } from "./seat-skills-pointer.js";
+import { seatSkillsPointerStartupFile, seatSkillsStartupFiles } from "./seat-skills-pointer.js";
 import { resolveConcreteHint } from "./runtime-adapter.js";
 import type { ProcessLimitsMode, SeatProcessLimitsNotice, SeatProcessLimitsProblem, TmuxAdapter } from "../adapters/tmux.js";
 /** #3253: a launch's limit outcome: the notice of a recovery that went on, or the problem a refused launch reports. */
@@ -2587,7 +2587,9 @@ export class PodRigInstantiator {
     if (!resolved.ok) return resolved;
     const planned = planProjection({ ...resolved, fsOps: this.deps.fsOps });
     if (!planned.ok) return { ok: false, reason: planned.errors.join("; ") };
-    return { ok: true, files: [...await this.starterStartupFiles(context?.member.starterRef), ...resolved.startupFiles()], guidance: planned.plan.entries.filter(entry => entry.category === "guidance"),
+    const files = this.dedupeProjectedManagedStartupFiles(planned.plan, resolved.startupFiles());
+    const nativeFiles = seatSkillsStartupFiles(node?.runtime ?? "", seatSkillPathsForNode(this.deps.db, nodeId));
+    return { ok: true, files: [...await this.starterStartupFiles(context?.member.starterRef), ...files, ...nativeFiles], guidance: planned.plan.entries.filter(entry => entry.category === "guidance"),
       actions: resolved.config.startup.actions };
   };
 
@@ -3145,13 +3147,8 @@ export class PodRigInstantiator {
     // OPR.0.7.0.13 (router, R1.1): the one-line seat-skills bootstrap is part of a seat's saved startup files whenever it
     // has its own skill storage. Each start decides from the person's saved answer whether to deliver it (startup
     // orchestrator), so a later yes or no applies to restores too; a Codex seat's startup catalog below is unchanged.
-    const bootstrapLine = seatSkills && (codexSeatSkillsRoot || claudeSeatSkillsRoot) ? [seatSkillsPointerStartupFile()] : [];
-    const dedupedResolvedFiles = codexSeatSkillsRoot && seatSkills
-      ? [...protectedFiltered, ...bootstrapLine, {
-        path: "openrig-seat-skills.md", absolutePath: seatSkills.catalogPath, ownerRoot: seatSkills.root,
-        deliveryHint: "send_text" as const, required: false, appliesOn: ["fresh_start", "restore"] as ("fresh_start" | "restore")[],
-      }]
-      : [...protectedFiltered, ...bootstrapLine];
+    const dedupedResolvedFiles = [...protectedFiltered,
+      ...seatSkillsStartupFiles(input.member.runtime, codexSeatSkillsRoot || claudeSeatSkillsRoot ? seatSkills : undefined)];
 
     // An agent image starts through the same native fork (see the session_source dispatch below).
     const startsAsClaudeFork = input.member.runtime === "claude-code"

@@ -1,3 +1,4 @@
+import { seatSkillsPointerStartupFile, seatSkillsStartupFiles } from "../src/domain/seat-skills-pointer.js";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -1958,6 +1959,17 @@ describe("RestoreCheckService", () => {
 
   // #261: restore-check inspects and REPORTS the paths replay will use. A stale old-install built-in or
   // shipped-spec resource is judged at the running install; red/yellow semantics are unchanged.
+  it("unchanged Codex native pointer and catalog stay green in restore-check", async () => {
+    const paths = { root: "/seat/codex", catalogPath: "/seat/codex/catalog.md" };
+    const files = seatSkillsStartupFiles("codex", paths);
+    const service = new RestoreCheckService(mockDeps({ getStartupContext: () => startupContextProbe({ runtime: "codex", resolvedStartupFiles: files }) }));
+    const result = await service.checkWithStartupSelection({ noQueue: true, noHooks: true, compact: true, includeReady: true }, async () => ({ ok: true, files, guidance: [], actions: [] }));
+    const check = result.checks.find(c => c.check.endsWith(".startup-context"));
+    expect(check?.status).toBe("green");
+    expect(check?.evidence).not.toContain("no longer selected");
+    expect(files).toEqual([seatSkillsPointerStartupFile(), expect.objectContaining({ absolutePath: paths.catalogPath, deliveryHint: "send_text" })]);
+  });
+
   it("names saved files no longer selected while keeping the exact-replay diagnosis", async () => {
     const old = { path: "old.md", absolutePath: "/spec/old.md", ownerRoot: "/spec", deliveryHint: "send_text", required: true };
     const service = new RestoreCheckService(mockDeps({ getStartupContext: () => startupContextProbe({ resolvedStartupFiles: [old] }), exists: p => p !== old.absolutePath }));

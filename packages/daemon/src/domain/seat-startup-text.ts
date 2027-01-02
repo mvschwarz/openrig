@@ -1,3 +1,4 @@
+import { isSessionIdentityAction } from "./session-identity-action.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { RigRepository } from "./rig-repository.js";
@@ -29,7 +30,7 @@ export function recipeStartupAction(recipe: NodeLaunchRecipe, logicalId: string,
 
 /** Generated identity actions, including legacy untagged ones, are never editable here. */
 export function isEditableStartupText(action: StartupAction | undefined): action is StartupAction {
-  return !!action && action.type === "send_text" && !action.builtin && !action.value.startsWith("OpenRig session identity:");
+  return !!action && action.type === "send_text" && !action.builtin && !isSessionIdentityAction(action);
 }
 
 /** The two selected positions must name the same authored action, not merely similar text. */

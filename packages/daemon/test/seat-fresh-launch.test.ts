@@ -1,3 +1,4 @@
+import { seatSkillsPointerStartupFile } from "../src/domain/seat-skills-pointer.js";
 import { managedBlockRecords } from "../src/domain/managed-block-records.js";
 import { managedBlockText } from "../src/domain/managed-blocks.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -262,6 +263,9 @@ startup:
     - path: base.md
       delivery_hint: send_text
       required: true
+    - path: role.md
+      delivery_hint: guidance_merge
+      required: true
 profiles:
   default:
     uses:
@@ -286,6 +290,7 @@ profiles:
     const context = service.readStartupContext(seat.node.id, root);
     expect(context.ok && context.context.resolvedStartupFiles.map(f => f.path)).toEqual(expect.arrayContaining(["base.md", "profile.md", "openrig-start.md", "openrig-context-entry.md"]));
     expect(context.ok && context.context.plan.entries).toEqual(expect.arrayContaining([expect.objectContaining({ effectiveId: "current-role", absolutePath: path.join(root, "role.md") })]));
+    expect(context.ok && context.context.resolvedStartupFiles.map(f => f.path)).not.toContain("role.md");
     const after = rigRepo.getRig(seat.rig.id)?.nodes.find(n => n.id === seat.node.id);
     expect(after).toMatchObject({ id: before!.id, logicalId: before!.logicalId, model: before!.model, permissionPolicy: before!.permissionPolicy });
   });
@@ -306,6 +311,30 @@ profiles:
     expect((await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "deselect" })).ok).toBe(true);
     expect(fs.readFileSync(target, "utf8")).toBe(linked ? original : "owner before\n\nowner after");
     expect(fs.readFileSync(path.join(root, "source.md"), "utf8")).toBe("Custom startup instructions.");
+  });
+
+  it("unchanged Codex fresh selection keeps both native skill pointer and catalog", async () => {
+    const root = customStartupSource("agent.yaml").ownerRoot, beforeHome = process.env.OPENRIG_HOME;
+    process.env.OPENRIG_HOME = root;
+    try {
+      fs.writeFileSync(path.join(root, "agent.yaml"), 'name: fixture\nversion: "1.0"\nprofiles:\n  default:\n    uses: {}\n');
+      const seat = seedSeat({ clean: true, cwd: root, runtime: "codex" });
+      const paths = seatSkillPaths({ rigId: seat.rig.id, logicalId: "dev.impl", runtime: "codex" });
+      fs.mkdirSync(paths.root, { recursive: true }); fs.writeFileSync(paths.catalogPath, "catalog");
+      const pointer = seatSkillsPointerStartupFile();
+      const catalog = { ...pointer, absolutePath: paths.catalogPath, ownerRoot: paths.root, deliveryHint: "send_text" };
+      const recipe = { version: 1, rigRoot: root, rigSpec: { version: "0.2", name: seat.rig.name, pods: [{ id: "dev", label: "Dev", members: [{ id: "impl", agentRef: "local:.", runtime: "codex", profile: "default", cwd: "." }] }] } };
+      db.prepare("UPDATE nodes SET launch_recipe_json=? WHERE id=?").run(JSON.stringify(recipe), seat.node.id);
+      db.prepare("UPDATE node_startup_context SET resolved_files_json=?,projection_entries_json=? WHERE node_id=?").run(JSON.stringify([pointer, catalog]), "[]", seat.node.id);
+      const { podInstantiator } = createTestApp(db, { podInstantiatorFsOps: { exists: fs.existsSync, readFile: p => fs.readFileSync(p, "utf8") } });
+      Object.assign(service, { resolveStartupSelection: podInstantiator.seatStartupSelection });
+      const preview = await service.planFresh({ seatRef: seat.sessionName, fresh: true });
+      expect(preview).toMatchObject({ startup: { selection: { removed: expect.not.arrayContaining([paths.catalogPath]) } } });
+      const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, reason: "native catalog" });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const files = JSON.parse((db.prepare("SELECT resolved_files_json FROM node_startup_context WHERE node_id=?").get(seat.node.id) as any).resolved_files_json);
+      expect(files.filter((f: any) => f.path === "openrig-seat-skills.md")).toEqual(expect.arrayContaining([expect.objectContaining(pointer), expect.objectContaining(catalog)]));
+    } finally { if (beforeHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = beforeHome; }
   });
 
   it("reports saved startup text when an override overlaps saved fresh-launch actions", async () => {

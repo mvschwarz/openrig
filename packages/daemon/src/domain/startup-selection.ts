@@ -1,3 +1,4 @@
+import { isSessionIdentityAction } from "./session-identity-action.js";
 import type { ProjectionEntry, ProjectionPlan } from "./projection-planner.js";
 import type { ResolvedStartupFile } from "./runtime-adapter.js";
 import type { StartupAction } from "./types.js";
@@ -36,10 +37,10 @@ export async function refreshStartupSelection(saved: StartupSelectionInputs, res
   const savedEntries = saved.plan.entries.map(entry => reanchorShippedProjectionEntry(entry));
   const files = withContextEntryFloor([...current.files]);
   for (const file of savedFiles) {
-    if (isBuiltinStartupFile(file) && !files.some(candidate => candidate.path === file.path)) files.push(file);
+    if (isBuiltinStartupFile(file) && !files.some(candidate => candidate.absolutePath === file.absolutePath && candidate.deliveryHint === file.deliveryHint)) files.push(file);
   }
   const entries = [...saved.plan.entries.filter(entry => entry.category !== "guidance"), ...current.guidance];
-  const actions = [...current.actions.filter(action => !action.builtin), ...saved.startupActions.filter(action => action.builtin)];
+  const actions = [...current.actions.filter(action => !action.builtin), ...saved.startupActions.filter(action => action.builtin || isSessionIdentityAction(action))];
   const paths = (fs: ResolvedStartupFile[], es: ProjectionEntry[]) => [...new Set([
     ...fs.map(file => file.absolutePath), ...es.filter(entry => entry.category === "guidance").map(entry => entry.absolutePath),
   ])];

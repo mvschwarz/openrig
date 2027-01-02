@@ -48,6 +48,13 @@ describe("explicit fresh startup selection", () => {
     expect(out.added).toEqual(expect.not.arrayContaining([current.absolutePath]));
   });
 
+  it("keeps a legacy untagged native identity action", async () => {
+    const legacy = { ...identity, builtin: undefined, value: "OpenRig session identity:\nlegacy" };
+    const out = await refreshStartupSelection({ plan: plan([]), resolvedStartupFiles: [], startupActions: [{ ...legacy, appliesOn: [...identity.appliesOn] }] },
+      async () => ({ ok: true, files: [], guidance: [], actions: [] }), "r", "n", []);
+    expect(out.startupActions).toEqual([legacy]);
+  });
+
   it("read-only inspection names deselected files", async () => {
     expect(await inspectStartupSelection(async () => ({ ok: true, files: [file("new.md")], guidance: [], actions: [] }), "r", "n", [file("old.md")], []))
       .toEqual({ source: "current", added: ["/spec/new.md"], removed: ["/spec/old.md"], warnings: [] });

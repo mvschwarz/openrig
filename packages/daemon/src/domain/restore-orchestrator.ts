@@ -665,7 +665,7 @@ export class RestoreOrchestrator {
           resolvedStartupFiles: saved.resolvedStartupFiles, startupActions: saved.startupActions,
         }, this.resolveStartupSelection, rigId, currentId, selectionWarnings);
         freshStartup.set(node.logicalId, selected);
-        validationData.nodeStartupContext[node.id] = { ...saved, resolvedStartupFiles: selected.resolvedStartupFiles };
+        validationData.nodeStartupContext[node.id] = { ...saved, resolvedStartupFiles: selected.resolvedStartupFiles, projectionEntries: selected.plan.entries };
       }
       const checked = validatePreRestore(validationData, {
         fsOps: opts?.fsOps,
@@ -3445,8 +3445,8 @@ export class RestoreOrchestrator {
             const sourceEntries = contained && !restoreEnvironmentContext ? [] : (refreshed?.plan.entries ?? replayCtx.projectionEntries).map((e) => reanchorShippedProjectionEntry(e, undefined, existsFn));
             // #261: recognized built-in startup files follow the running install.
             const sourceFiles = contained && !restoreEnvironmentContext ? launchGuidance ?? [] : withContextEntryFloor((refreshed?.resolvedStartupFiles ?? replayCtx.resolvedStartupFiles).map((f) => reanchorBuiltinStartupFile(f, undefined, undefined, existsFn)));
-            const sourceActions = contained ? [] : refreshed?.selection.source === "current"
-              ? applyStartupTextOverrides(this.db, launchResult.session.nodeId, refreshed.startupActions, warnings, "resolved") : replayCtx.startupActions;
+            const sourceActions = contained ? [] : refreshed
+              ? applyStartupTextOverrides(this.db, launchResult.session.nodeId, refreshed.startupActions, warnings, refreshed.selection.source === "current" ? "resolved" : "saved") : replayCtx.startupActions;
             const filteredEntries = sourceEntries.filter((e) => {
               // A missing tool-hook declaration goes on: the adapter reads "couldn't be read" and keeps the seat's hooks (#5208).
               if (!existsFn(e.absolutePath) && e.resourceType !== "codex_tool_hooks") {
