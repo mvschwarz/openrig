@@ -699,7 +699,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     drains.attachHostHold(session => hostHold.holdsSession(session, s => drains.rigNameForSession(s)), () => hostHold.current() !== null);
     // Owed work is offered again once the hold lifts, as at a drain's END: the wake notices that waited go out now.
     hostHold.onClear(() => {
-      void queueRepoInstance.drainPendingWakeIntents({ eligible: entry => entry.deliveryState === "pending" })
+      void queueRepoInstance.offerPendingWakes(entry => entry.deliveryState === "pending")
         .catch(error => console.warn(`Host hold lifted: wake pass failed: ${error instanceof Error ? error.name : typeof error}`));
     });
   }
