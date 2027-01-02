@@ -244,6 +244,7 @@ const occupantGeneration = z.uuid();
 export type SeatHandoverResult =
   | OccupantCheckFailure
   | { ok: false; code: "rename_committed_moves_pending"; message: string; guidance?: string; warnings?: string[] }
+  | { ok: false; code: "host_hold"; message: string; retryable: true; guidance?: string }
   | { ok: true; plan: SeatHandoverPlan }
   | { ok: true; result: SeatHandoverMutationResult }
   | { ok: false; code: "missing_reason" | "invalid_source" | "successor_creation_not_implemented" | "source_not_supported" | "resume_token_unavailable" | "fork_source_not_found"; message: string; guidance: string }
@@ -319,6 +320,9 @@ interface BindingOwnerRow {
 }
 
 interface SeatHandoverServiceDeps {
+  /** The machine's hold (host-hold.ts, through NodeLauncher.hostHoldRefusal): a handover that starts a successor is
+   *  refused before anything is captured or replaced. Absent: nothing holds. */
+  hostHoldRefusal?: (rigName: string) => { ok: false; code: "host_hold"; message: string; retryable: true } | null;
   db: Database.Database;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
@@ -425,6 +429,7 @@ export class SeatHandoverService {
   private captureDeps: ResumeTokenCaptureDeps;
   private occupantInvalidator: OccupantInvalidator | null;
   private predecessorRecapResolver: PredecessorRecapResolver | null;
+  private hostHoldRefusal: (rigName: string) => { ok: false; code: "host_hold"; message: string; retryable: true } | null;
   private authoredRecapResolver: SeatHandoverServiceDeps["authoredRecapResolver"] | null;
   private activityOracle: SeatHandoverServiceDeps["activityOracle"] | null;
   private rebuildPrimingResolver: SeatHandoverServiceDeps["rebuildPrimingResolver"] | null;
@@ -455,6 +460,7 @@ export class SeatHandoverService {
     this.occupantInvalidator = deps.occupantInvalidator ?? null;
     this.activityOracle = deps.activityOracle ?? null;
     this.predecessorRecapResolver = deps.predecessorRecapResolver ?? null;
+    this.hostHoldRefusal = deps.hostHoldRefusal ?? (() => null);
     this.authoredRecapResolver = deps.authoredRecapResolver ?? null;
     this.rebuildPrimingResolver = deps.rebuildPrimingResolver ?? null;
     this.retireRebuildHistory = deps.retireRebuildHistory;
@@ -698,6 +704,12 @@ export class SeatHandoverService {
     // PROCESS is force-replaced at the in-place respawn (it exits in place; its provider session file is
     // the durable wake target). (fork/rebuild were rejected above; discovered was finalized above.)
 
+    // The machine's hold: every source left here starts a successor (fresh and rebuild in the seat's pane, fork in a staging
+    // session beside the running one). Refused before anything is captured or replaced, as a fresh launch is; the seat keeps
+    // the agent it has. A discovered successor (finalized above) already runs, so it isn't held.
+    const held = this.hostHoldRefusal(statusResult.status.rig_name);
+    if (held) return { ...held, message: `Nothing was handed over: ${held.message}` };
+
     // Resolve identity while the departing registration and telemetry still belong to the predecessor.
     const rebuildPredecessor = parsed.source.mode === "rebuild"
       ? this.rebuildPredecessorIdentity(node.id, latestSession.session_name) : undefined;
@@ -864,7 +876,7 @@ export class SeatHandoverService {
       // spec (else the running topology drifts from the founder-designed one at every handover).
       // A4-profile: likewise carry the codex config profile (adapter emits -p) — the restore path
       // already threads it; handover must too, or a profile-pinned codex seat reverts at handover.
-      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, claudeSideload: sideload, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, ...(permissionOverride.claudeNativeDefault ? { claudeNativeDefault: true } : {}), automaticPermissionFallback: permissionOverride.automaticPermissionFallback, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, permissionPolicy: node.permission_policy ?? undefined, logicalId: statusResult.status.logical_id, seatEnv: seatPluginEnv(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs], node.runtime, sideload), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
+      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, claudeSideload: sideload, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeDeniedMcpServers: permissionOverride.claudeDeniedMcpServers, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, ...(permissionOverride.claudeNativeDefault ? { claudeNativeDefault: true } : {}), automaticPermissionFallback: permissionOverride.automaticPermissionFallback, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, permissionPolicy: node.permission_policy ?? undefined, logicalId: statusResult.status.logical_id, seatEnv: seatPluginEnv(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs], node.runtime, sideload), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
       departingSessionName: latestSession.session_name,
       occupantGeneration,
       // OPR.0.5.5.5: a fork-sourced successor launches as a NATIVE FORK of the

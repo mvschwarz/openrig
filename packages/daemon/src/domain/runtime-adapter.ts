@@ -41,6 +41,7 @@ export interface NodeBinding extends Binding {
   claudeSideload?: boolean;
   /** The seat's Claude `autoMode` block, read live; composed into the launch's one --settings value. */
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
+  claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServersChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   /** A staged runtime switch's target selection; [] means none. Never saved before cutover. */
   roleMcpEntries?: readonly import("./projection-planner.js").ProjectionEntry[];

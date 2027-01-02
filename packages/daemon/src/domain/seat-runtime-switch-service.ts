@@ -92,6 +92,9 @@ export const RUNTIME_SWITCH_CONFIRM_TIMEOUT_MS_DEFAULT = 180_000;
 export const RUNTIME_SWITCH_PERSON_WAIT_MAX_MS = 3_600_000;
 
 export interface SeatRuntimeSwitchDeps {
+  /** The machine's hold (host-hold.ts, through NodeLauncher.hostHoldRefusal): a switch, which stages a second agent beside
+   *  the running one, is refused before anything changes. Absent: nothing holds. */
+  hostHoldRefusal?: (rigName: string) => { ok: false; code: "host_hold"; message: string; retryable: true } | null;
   db: Database.Database;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
@@ -160,6 +163,8 @@ export interface RuntimeSwitchRefusal {
   code: string;
   message: string;
   guidance?: string;
+  /** The machine's hold: nothing changed, and the same switch can be retried once it lifts. */
+  retryable?: true;
   switchId?: string;
   /** Launch and preparation notices still apply if the successor never becomes ready. */
   warnings?: string[];
@@ -467,6 +472,8 @@ export class SeatRuntimeSwitchService {
       const retiringChildProcesses = await this.previewRetiringChildren(node.id, sourceRuntime, sessionName!, binding!.tmuxPane!, predecessorGeneration!);
       return { ok: true, dryRun: true, changed: true, ...plan, retiringChildProcesses, ...(permissionCheck ? { permissionCheck } : {}) };
     }
+    const held = this.deps.hostHoldRefusal?.(status.status.rig_name) ?? null;
+    if (held) return { ...held, message: `Nothing was changed: ${held.message}`, guidance: `${seatRef} stays on ${node.runtime}. Retry once the hold lifts.` };
     return this.execute({ input: { ...input, reason }, node, seatRef, sessionName: sessionName!, predecessorPane: binding!.tmuxPane!,
       predecessorGeneration: predecessorGeneration!, target, materials, selection, plan, accountBinding, changesPiRuntime });
   }
@@ -676,7 +683,7 @@ export class SeatRuntimeSwitchService {
         logicalId: node.logicalId,
         claudeMcp,
         ...(launchWrapper?.length ? { launchWrapper } : {}),
-        claudePermissions: override.claudePermissions, claudeAutoMode: override.claudeAutoMode, kernelAuthority: override.kernelAuthority, teamPermissionDefault: override.teamPermissionDefault,
+        claudePermissions: override.claudePermissions, claudeAutoMode: override.claudeAutoMode, claudeDeniedMcpServers: override.claudeDeniedMcpServers, kernelAuthority: override.kernelAuthority, teamPermissionDefault: override.teamPermissionDefault,
         ...(override.claudeNativeDefault && target === "claude-code" ? { claudeNativeDefault: true } : {}),
         automaticPermissionFallback: override.automaticPermissionFallback,
         ...(override.codexPermissions ? { codexPermissions: override.codexPermissions } : {}),

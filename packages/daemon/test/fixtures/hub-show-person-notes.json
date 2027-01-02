@@ -1,0 +1,99 @@
+{
+ "shown": {
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"item\": {\"qitemId\": \"qitem-cap1\", \"state\": \"pending\", \"sourceSession\": \"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"sourceConnection\": \"conbuildaaaaaaaaaaaaaaaaaaaaa\", \"destinationSession\": \"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"destinationConnection\": \"conrowanaaaaaaaaaaaaaaaaaaaaa\"}, \"personNote\": {\"by\": \"Rowan\", \"at\": \"2026-06-01T08:00:00.000Z\", \"text\": \"Second: never mind, main.\"}, \"transitions\": [{\"transitionId\": 3, \"state\": \"pending\", \"transitionNote\": \"created: a question for its own person about qitem-cap1-w\", \"ts\": \"2026-06-01T08:00:00.000Z\", \"actorSession\": \"build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"actorConnection\": \"conbuildaaaaaaaaaaaaaaaaaaaaa\"}, {\"transitionId\": 5, \"state\": \"pending\", \"transitionNote\": \"First: which branch?\", \"ts\": \"2026-06-01T08:00:00.000Z\", \"actorSession\": \"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"actorConnection\": \"conrowanaaaaaaaaaaaaaaaaaaaaa\"}, {\"transitionId\": 6, \"state\": \"pending\", \"transitionNote\": \"Second: never mind, main.\", \"ts\": \"2026-06-01T08:00:00.000Z\", \"actorSession\": \"person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"actorConnection\": \"conrowanaaaaaaaaaaaaaaaaaaaaa\"}]}"
+   }
+  ],
+  "structuredContent": {
+   "item": {
+    "qitemId": "qitem-cap1",
+    "state": "pending",
+    "sourceSession": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sourceConnection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
+    "destinationSession": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "destinationConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "personNote": {
+    "by": "Rowan",
+    "at": "2026-06-01T08:00:00.000Z",
+    "text": "Second: never mind, main."
+   },
+   "transitions": [
+    {
+     "transitionId": 3,
+     "state": "pending",
+     "transitionNote": "created: a question for its own person about qitem-cap1-w",
+     "ts": "2026-06-01T08:00:00.000Z",
+     "actorSession": "build@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "actorConnection": "conbuildaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+     "transitionId": 5,
+     "state": "pending",
+     "transitionNote": "First: which branch?",
+     "ts": "2026-06-01T08:00:00.000Z",
+     "actorSession": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "actorConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+     "transitionId": 6,
+     "state": "pending",
+     "transitionNote": "Second: never mind, main.",
+     "ts": "2026-06-01T08:00:00.000Z",
+     "actorSession": "person-rowan@n-netaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "actorConnection": "conrowanaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ],
+   "messages": {
+    "items": [
+     {
+      "id": "msg-20260601080000-ed9af6aa1d58c2bb",
+      "from": "Rowan",
+      "text": "A note on your request \"Ship the notes today?\": Second: never mind, main.",
+      "thread": "qitem-cap1",
+      "at": "2026-06-01T08:00:00.000Z"
+     }
+    ],
+    "more": 0
+   }
+  }
+ },
+ "team": {
+  "structuredContent": {
+   "seats": [
+    {
+     "connection": "conchataaaaaaaaaaaaaaaaaaaaaa",
+     "kind": "agent",
+     "label": "Claude 1"
+    },
+    {
+     "connection": "conrowanaaaaaaaaaaaaaaaaaaaaa",
+     "kind": "person",
+     "label": "Rowan"
+    },
+    {
+     "connection": "conbuildaaaaaaaaaaaaaaaaaaaaa",
+     "kind": "infrastructure",
+     "label": "build"
+    },
+    {
+     "connection": "conmchataaaaaaaaaaaaaaaaaaaaa",
+     "kind": "agent",
+     "label": "ChatGPT 1"
+    },
+    {
+     "connection": "conmemberaaaaaaaaaaaaaaaaaaaa",
+     "kind": "person",
+     "label": "Ben"
+    },
+    {
+     "connection": "conmbuildaaaaaaaaaaaaaaaaaaaa",
+     "kind": "infrastructure",
+     "label": "ben-build"
+    }
+   ]
+  }
+ }
+}

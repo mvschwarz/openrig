@@ -458,9 +458,9 @@ with `rig up kernel --existing`. A seat you stopped or unclaimed also stays down
 Other rigs aren't restored at daemon start; only their seats that declare
 `keep_alive` and are gone come back, one seat at a time, once the daemon runs
 ([Keep a seat running](rig-spec.md#keep-a-seat-running-keep_alive)).
-While the kernel's other seats are running, `rig up kernel --existing` refuses
-(it restores only a kernel with no live session), so start one stopped seat with
-`rig launch kernel <logical id>` (`--plan` first). It restores that seat from the
+While the kernel's other seats are running, `rig up kernel --existing` leaves each
+seat with a live session as it is, names it, and restores the rest. To start just
+one stopped seat, use `rig launch kernel <logical id>` (`--plan` first). It restores that seat from the
 kernel snapshot that restore ranks first: the newest usable automatic one (taken
 before `rig down`, on the periodic schedule, at a runtime switch, at a fresh launch
 or at a handover), even when a manual one is newer, and otherwise the newest usable
@@ -997,8 +997,9 @@ If the project has no work tree, start with `rig workspace doctor` and
 the actual intended outcome before creating work. `rig scope` retains what is
 being built. When repeated coordination warrants a workflow, discover with
 `rig workflow specs`, inspect its owners and inputs, and instantiate the
-selected name with `rig workflow instantiate --help`. A workflow is not needed
-merely to make the first local change.
+selected name with `rig workflow instantiate --help`. To write your own, see
+[Workflow specs](workflow-specs.md). A workflow is not needed merely to make the
+first local change.
 
 For a continuing team, [OpenRig Software Factory](../../packages/daemon/specs/agents/shared/skills/core/openrig-software-factory/SKILL.md)
 offers manual/team work, queue-supported orchestration without Workflow, and an
@@ -1192,8 +1193,8 @@ the lifecycle API without booting a new kernel, then stop the remaining rigs.
    restored by hand. `--recap` adds a recap of the seat's earlier session when its record can be read (Claude Code and Codex);
    when it can't, the seat still starts fresh, with a warning that no recap was sent.
 
-None of these starts a second copy of a seat that's still running. `rig up --existing` refuses a rig with live sessions
-("has live sessions"), `rig launch` leaves a running seat as it is, and `rig seat launch --fresh` refuses a live seat
+None of these starts a second copy of a seat that's still running. `rig up --existing` leaves a seat with a live session
+as it is and names it, `rig launch` leaves a running seat as it is, and `rig seat launch --fresh` refuses a live seat
 unless you add `--stop`.
 
 A fresh Claude seat on the same home and folder can still recall things on its own: Claude Code keeps an automatic
@@ -1230,7 +1231,7 @@ A daemon or transport error is not proof that the terminal is absent.
 
 Opening `saved:kernel` places a view of existing sessions; it cannot create a
 missing terminal. Whole-kernel recovery is for the all-seats-lost case in the
-table, and `rig up kernel --existing` refuses a kernel with live sessions.
+table; `rig up kernel --existing` leaves a seat with a live session as it is and names it.
 A retained `excluded_from_subset` reason may come from an earlier subset
 restore; inspect its event before attributing it to the latest reboot.
 
@@ -1259,7 +1260,7 @@ rig up kernel --existing --fresh <failed seats> --yes
 ```
 
 This recovery is for the case the reporter hit: the kernel's seats failed and none of them is still running.
-`rig up kernel --existing` refuses a kernel that still has a live session. Name the failed seats by their logical
+`rig up kernel --existing` leaves a seat that still has a live session as it is, and names it. Name the failed seats by their logical
 IDs, for example `advisor.lead operator.agent operator.human queue.worker` when all four failed. `--fresh` starts a
 new conversation for each seat you name. Seats you don't name follow their normal recovery policy and may remain
 awaiting a decision if their old conversation can't be resumed. A later `rig daemon start` doesn't retry the failed
@@ -1719,6 +1720,7 @@ retain who acts next. Creating or editing a mission does not start work. You can
 instantiate a named workflow with `rig workflow instantiate <name> --root-objective <text> --created-by <session>` (both options are needed), or explicitly
 inspect an authored lifecycle with `rig workflow compile` and create its runtime
 with `rig workflow instantiate-lifecycle`. Compilation alone does not start work.
+[Workflow specs](workflow-specs.md) describes the spec format and how a run moves.
 [OpenRig Software Factory](../../packages/daemon/specs/agents/shared/skills/core/openrig-software-factory/SKILL.md)
 shows a small reviewed example and how to retain custody through a genuine wait.
 
@@ -1728,9 +1730,17 @@ If the connection drops after you request a workflow start, the daemon may have
 already created the instance and its entry packet. Repeating an ordinary
 `rig workflow instantiate` can create another run.
 
-For ordinary starts, choose and save a unique tag for each intended run before
-calling `instantiate`. For example, add `--tags request:review-20261123-01` and
-look for that tag on the same daemon before deciding whether to retry.
+For an ordinary start, choose and save a unique key for each intended run and pass it
+with `--operation-key <key>`. If the response is lost, run
+`rig workflow operation <key>` on the same daemon: it shows the committed
+instance and its entry packet, or says nothing was committed for that key. If you
+retry the original command, reuse the same key: the same request returns the run
+it already created instead of starting another, and a different request with
+that key is refused.
+
+For a start without a key, choose and save a unique tag for each intended run
+before calling `instantiate`. For example, add `--tags request:review-20261123-01`
+and look for that tag on the same daemon before deciding whether to retry.
 
 ```bash
 rig workflow list --name review-flow --tag request:review-20261123-01 --json
@@ -2075,6 +2085,20 @@ start and at later Codex launches, so a Codex home that several daemons use foll
 whichever set it up most recently. The startup "home isolation advisory" names which of
 these apply. For a test that needs its own OpenRig, use another machine, such as a VM
 or VPS.
+
+Two homes on one machine also need two daemon ports. A home with no daemon record
+(no `daemon.json`, and no `OPENRIG_URL`) checks whose daemon answers at its
+`daemon.port`, comparing the host id that daemon reports with the one in this home's
+database. Its commands use whatever daemon answers there. When it's another home's, the
+first command that checks the daemon, as most do, warns whose it is (naming the home
+beside this one whose own database holds that daemon's id, when exactly one does and every
+other home beside it can be checked) and how
+to go on: set `OPENRIG_HOME` to that home to work in it, or give this home its own port
+with `rig config set daemon.port <port>` and run `rig daemon start`. `rig daemon status`
+and `rig status` say the same, and `rig status --json` reports `state: "unverified"`
+with the other home under `daemon.otherHome`. When whose daemon it is can't be told (it
+reports no host id, or this home has no database yet), the first command that checks the
+daemon warns that OpenRig couldn't tell.
 
 ## Daemon start wait
 

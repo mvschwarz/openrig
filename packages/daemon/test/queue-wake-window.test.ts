@@ -456,6 +456,39 @@ describe("a seat's queue wake window", () => {
     expect(repo.getById(a)!.lastNudgeResult).toBe("verified");
   });
 
+  it("a pass offering pending wakes (a hold lifting) starts nothing once the daemon is stopping", async () => {
+    windowSeconds(3);
+    await repo.stopWakeWindows();
+    const a = await row("a");                 // left pending by an earlier daemon's stop
+    const restarted = build();
+    await restarted.stopWakeWindows();        // this daemon is stopping too, with nothing of its own deferred
+    await restarted.offerPendingWakes(entry => entry.deliveryState === "pending");
+    expect(sends).toEqual([]);
+    expect(wakeOf(a).state).toBe("pending");
+  });
+
+  it("a daemon stopping waits for that pass's send in flight, and it sends nothing more", async () => {
+    windowSeconds(3);
+    await repo.stopWakeWindows();
+    const a = await row("a");
+    const b = await row("b");
+    const restarted = build();
+    let finish!: () => void;
+    inFlight = new Promise<void>((resolve) => { finish = resolve; });
+    const pass = restarted.offerPendingWakes(entry => entry.deliveryState === "pending");
+    await settle();
+    expect(sends).toHaveLength(1);
+    let stopped = false;
+    const stopping = restarted.stopWakeWindows().then(() => { stopped = true; });
+    await settle();
+    expect(stopped).toBe(false);
+    finish();
+    await stopping;
+    await pass;
+    expect(sends).toHaveLength(1);
+    expect([wakeOf(a).state, wakeOf(b).state].sort()).toEqual(["delivered", "pending"]);
+  });
+
   it("once the daemon is stopping, a new row opens no window: its wake stays pending for the next start", async () => {
     windowSeconds(3);
     await repo.stopWakeWindows();

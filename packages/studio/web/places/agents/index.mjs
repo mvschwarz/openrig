@@ -19,7 +19,7 @@ import { DRAFT_CODES } from "./machine-seat.mjs";   // the input-busy and input-
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
-import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrOpenBody, quitAgents } from "./agent-page.mjs";
+import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere, herdrOpenBody, quitAgents, nowLine } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
@@ -32,13 +32,14 @@ import { termConnection, frameFor } from "./term-socket.mjs";
 import { pageQuery, searchQuery, forwardQuery } from "./machine-seat.mjs";   // a page back's (a search's, a page forward's) query, the same for this machine's agents and another's
 import { base64Of, sendablePicture, picturesOf, picturePaths, withPictures, pendingTpl, shownTpl, PIC_WORDS, PICTURES_MAX, fitForNetwork, PICTURE_ALONE, recordedWords, imageTokens, PATH_ROOM, bindPictureRecords, insertPastedText } from "./pictures.mjs";   // pictures sent with a message
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
+import { announceOutput, sendInsertedText } from "./screen-reader.mjs";
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 export { HISTORY_CAP, PAGE_MESSAGES, capPages, addGap, trimToWindow, windowOf, windowPage, loadedCount, joinWindows, syncStep, earlierRead, laterRead, forwardPage, jumpHistory } from "./history-pages.mjs";
-import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory, trimToWindow } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
+import { capPages, addGap, windowOf, syncStep, earlierRead, laterRead, joinWindows, jumpHistory, trimToWindow, filedHandoffs } from "./history-pages.mjs";   // the Conversation's loaded history, as pages
 /** @typedef {import("./history-pages.mjs").Page} HistoryPage @typedef {import("./history-pages.mjs").Window} HistoryWindow */
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
@@ -58,6 +59,7 @@ export const ago2 = (iso, now = Date.now()) => {
 // input keeps the caller's words (the Conversation says "To <agent>": in a shared workspace it could be anyone's).
 export { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, instructionsWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
 import { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, instructionsWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
+import { SLEEP_AGENT_WORDS as SLEEP_W } from "../../kit/agent-state.mjs";   // an agent asleep: its conversation words
 /** A socket path asking Core for the pane's size frames (?geometry=1), kept beside any query it already has. @param {string} p */
 const withGeometry = (p) => `${p}${p.includes("?") ? "&" : "?"}geometry=1`;
 /** The conversation read's line under the thread. A read that never reached Studio (status 0, or a gateway answering for it) says nothing:
@@ -450,10 +452,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A stopped agent's fix where the person is, on every tab: the same Restart as About's.
     // A stopped agent that's also signed out shows the sign-in line instead (Restart alone won't help it). Its kept draft is said, and comes
     // back in the composer, unsent, once it runs again (the redraw followReturn makes).
+    // Asleep isn't stopped: Core stopped it while idle and new work wakes it, so its Conversation stays open, with no Restart line (a failed
+    // wake is stopped: Restart is the way forward there).
+    const sleeping = () => !!a.about?.sleep && a.about.sleep.state !== "wake_failed", asleep = sleeping();   // sleeping(): now, as the live read moves it
     // An agent that has dropped to its shell (Core's about.agentGone) is stopped too: Stopped, never a live state, with the same line and
     // Restart in place (where this machine offers no shell, about.shellBlocked, its terminal also takes no typing).
     const stoppedNow = (/** @type {any} */ x) => OFFLINE_STATES.has(x?.state) || x?.about?.shellBlocked === true || x?.about?.agentGone === true;
-    const stopped = !need && canSend && stoppedNow(a);
+    const stopped = !need && canSend && !asleep && stoppedNow(a);
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
     const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-state-slot></div><div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
@@ -516,7 +521,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const busyRecovery = () => recoveryEditing(el, globalThis.document?.activeElement);
     let stopRead = false;
     const refreshStopped = () => {
-      if (stopped || need || !stoppedNow(a) || signal.aborted || busyRecovery() || stopRead) return;
+      if (stopped || need || sleeping() || !stoppedNow(a) || signal.aborted || busyRecovery() || stopRead) return;
       stopRead = true;
       Promise.resolve(ctx.api("/api/studio/agents", { signal, fresh: true })).then((r) => {
         stopRead = false;
@@ -532,7 +537,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         chip(); refreshAsks(); drawLimit();
         // The page may have opened while it ran. A confirmed stop changes its available actions too, not just its state chip. The draft
         // is already kept on input; wait for active editing, then redraw from a fresh roster so Restart and the kept words appear.
-        if (!stopped && !need && stoppedNow(a)) { refreshStopped(); return; }
+        // A wake that fails while it's open (the live read's sleep, CodeRabbit on #5747) is a stop like any: the line and Restart.
+        if (!stopped && !need && !sleeping() && stoppedNow(a)) { refreshStopped(); return; }
         if (a.about?.activity === "working") el.querySelector(".v2a-note[data-signin-hint]")?.remove(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true }));
       },
     });
@@ -661,7 +667,9 @@ export const UNCONFIRMED_KEPT = 5;
 /** A kept unconfirmed message is let go after six hours (by then it has arrived, or the person has written again). */
 export const UNCONFIRMED_MAX_MS = 6 * 60 * 60_000;
 // Conversion uncertainty starts when the held message is retired, independently of its original matching time.
-const unconfirmedAt = (e) => e.phase === "queueUnknown" && Number.isFinite(e.queueUnknownAt) ? e.queueUnknownAt : e.at;
+// A sleeping agent's queue request counts from when it was filed (queuedAt), never the first send's time: one filed from a bubble hours old
+// would be gone at the next draw (CodeRabbit on #5747).
+const unconfirmedAt = (e) => (e.queue === true && Number.isFinite(e.queuedAt) ? e.queuedAt : e.phase === "queueUnknown" && Number.isFinite(e.queueUnknownAt) ? e.queueUnknownAt : e.at);
 // A network message whose delivery isn't known (the network module's unknown answer): said under the box, and kept with it across a reload.
 const NET_UNCONFIRMED = "Delivery isn’t confirmed. Check this conversation before sending again.";
 let echoIds = 0;
@@ -673,20 +681,34 @@ const retainedEchoes = (echoes) => {
   const recent = new Set(echoes.filter((e) => e.phase !== "held").slice(-UNCONFIRMED_KEPT));
   return echoes.filter((e) => e.phase === "held" || recent.has(e));
 };
+// A queue request's echo for a sleeping agent (queue: its words went, or may have gone, as one) keeps what it needs to go the same way
+// again: its id and its whole context line (the host's 4,000-character bound, never a shorter cut that dropped a long proposal's reference).
+const wakeId = (/** @type {any} */ e) => typeof e.wid === "string" && /^[a-f0-9]{16,40}$/.test(e.wid);
+const wakeLine = (/** @type {any} */ e) => (typeof e.line === "string" ? e.line.slice(0, 4000) : "");
+const wakeQ = (/** @type {any} */ e) => ((e.queue === true || e.phase === "queued") && wakeId(e) ? { queue: true, wid: e.wid, line: wakeLine(e),
+  // Never also a chat copy (retired when it was filed), and its own filed time: both kept across a reload.
+  ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}), ...(Number.isFinite(e.queuedAt) ? { queuedAt: e.queuedAt } : {}) } : {});
 const restoredEchoes = (saved) => {
   const echoes = retainedEchoes((Array.isArray(saved) ? saved : []).filter((e) => e && typeof e.text === "string" && e.text && Number.isFinite(e.at) && Number.isFinite(e.before) && ((e.heldId && ["held", "failed"].includes(e.phase)) || Date.now() - unconfirmedAt(e) < UNCONFIRMED_MAX_MS))).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "", about: keptAbout(e.about),
-          ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}), ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}) }
+          ...(typeof e.heldId === "string" ? { heldId: e.heldId, line: typeof e.line === "string" ? e.line : "" } : {}), ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}),
+          ...(e.noWake === true && wakeId(e) ? { noWake: true, wid: e.wid, line: wakeLine(e) } : {}), ...wakeQ(e) }
+        : e.phase === "queued" && wakeId(e) ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queued", durable: true, ...wakeQ(e) }
         : e.phase === "held" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "held", durable: true, heldId: typeof e.heldId === "string" ? e.heldId : null, line: typeof e.line === "string" ? e.line : "",
           code: typeof e.code === "string" ? e.code : null, heldLine: typeof e.heldLine === "string" ? e.heldLine.slice(0, 400) : null, about: keptAbout(e.about), ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}) }
         : e.phase === "queueUnknown" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "queueUnknown", queueUnknownAt: unconfirmedAt(e), durable: true, ...(e.noNativeCopy === true ? { noNativeCopy: true } : {}) }
-        : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true });
+        : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true, ...wakeQ(e) });
   // Older saved conversions lack the marker and may still count toward later identical sends.
   for (const echo of echoes) if (echo.phase === "queueUnknown" || (echo.phase === "failed" && echo.heldId)) retireEcho(echoes, echo);
   return echoes;
 };
-const keepEchoes = (drafts, key, echoes) => { const u = retainedEchoes(echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed"))
-    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, noNativeCopy, about: ab }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}), ...(noNativeCopy ? { noNativeCopy: true } : {}) }
-      : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null, ...(noNativeCopy ? { noNativeCopy: true } : {}) } : phase === "queueUnknown" ? { text, at, before, phase, queueUnknownAt: Number.isFinite(queueUnknownAt) ? queueUnknownAt : at, noNativeCopy: true } : { text, at, before }));
+// A queue request on its way (filing) is kept as one that may be filed (unconfirmed, with its id), so a reload before its answer never offers
+// to file it again; its hand-off retires it, as any filed request's does (CodeRabbit on #5747).
+const keepEchoes = (drafts, key, echoes) => { const u = retainedEchoes(echoes.map((e) => (e.filing === true && e.queue === true ? { ...e, phase: "unconfirmed", durable: true, noWake: false } : e)).filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed"))
+    .map(({ text, at, before, phase, why, heldId, line, code, heldLine, queueUnknownAt, noNativeCopy, about: ab, noWake, wid, queue, queuedAt }) => { const q = queue === true && typeof wid === "string"
+      ? { queue: true, wid, line: line ?? "", ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(Number.isFinite(queuedAt) ? { queuedAt } : {}) } : {};
+      return phase === "failed" ? { text, at, before, phase, why: why ?? "", about: ab ?? null, ...(heldId ? { heldId, line: line ?? "" } : {}), ...(noNativeCopy ? { noNativeCopy: true } : {}), ...(noWake ? { noWake: true, wid, line: line ?? "" } : {}), ...q }
+      : phase === "queued" ? { text, at, before, phase, wid, ...q }
+      : phase === "held" ? { text, at, before, phase, heldId: heldId ?? null, line: line ?? "", code: code ?? null, heldLine: heldLine ?? null, about: ab ?? null, ...(noNativeCopy ? { noNativeCopy: true } : {}) } : phase === "queueUnknown" ? { text, at, before, phase, queueUnknownAt: Number.isFinite(queueUnknownAt) ? queueUnknownAt : at, noNativeCopy: true } : { text, at, before, ...q }; });
   drafts.set("unconfirmed:" + key, u.length ? u : ""); };
 /** A send the agent's typing guard is holding, in the person's words: why, and what happens next. */
 export const HELD_WORDS = {
@@ -762,6 +784,9 @@ export const echoArrived = (messages, echo) => !echo.noNativeCopy && !(echo.phas
 export const echoSlide = (messages, echo) => { if (echo.noNativeCopy) return false; const n = echoCount(messages, echo.text); if (n >= echo.before) return false; echo.before = n; return true; };
 /** A confirmed retirement removes one expected native copy, once, even if its queue outcome stays visible.
  * @param {any[]} echoes @param {any} retired */
+/** Tests: the echo helpers, as the Conversation uses them. */
+export const _echoes = { restoredEchoes: (/** @type {any} */ x) => restoredEchoes(x), keepEchoes: (/** @type {any} */ d, /** @type {string} */ k, /** @type {any[]} */ e) => keepEchoes(d, k, e),
+  unconfirmedAt: (/** @type {any} */ e) => unconfirmedAt(e), retireEcho: (/** @type {any[]} */ es, /** @type {any} */ e) => retireEcho(es, e) };
 function retireEcho(echoes, retired) {
   if (retired.noNativeCopy) return;
   const after = echoes.indexOf(retired) + 1;
@@ -988,6 +1013,8 @@ export function boundaryWords(n, current, t) {
 }
 /** A network message's picture: sent without it (an older Core), too big to make fit, or more than one. */
 const NET_PICTURE_NOT_SENT = "Sent, without the picture: this machine's OpenRig doesn't send pictures to the network yet.";
+const NET_PICTURE_REFUSED = "Sent, without the picture: the network didn't take it.";
+const NET_PICTURE_UNKNOWN = "Sent. Whether the picture went with it isn't known.";
 const NET_PICTURE_TOO_BIG = "That picture can't be made small enough to send (2 MB). Try a smaller one.";
 const NET_ONE_PICTURE = "One picture goes with a network message; the first one is kept.";
 /** A network send Core saved under one id while the hub didn't confirm it (status words, pinned by two tests). */
@@ -1177,6 +1204,8 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // means no cheap change check there, so the page re-reads on its plain clock.
   const encA = encodeURIComponent, base = `/api/studio/agents/${encA(a.id)}`;
   const api = { read: (/** @type {any} */ o) => ctx.api(`${base}/conversation`, o), send: (/** @type {any} */ body) => ctx.api(`${base}/send`, { method: "POST", body }),
+    // A sleeping agent this computer can't wake from a message yet: the same words as one queue request, which does wake it.
+    wakeRequest: /** @type {null | ((text: string, id: string) => Promise<any>)} */ ((text, id) => ctx.api(`${base}/wake-request`, { method: "POST", body: { text, id } })),
     held: /** @type {null | ((heldId: string, text?: string) => Promise<any>)} */ ((heldId, text) => ctx.api(`${base}/held`, { method: "POST", body: text === undefined ? { heldId } : { heldId, as: "request", text } })),
     sessions: (/** @type {any} */ o) => ctx.api(`${base}/sessions`, o),
     earlier: (/** @type {string} */ id, /** @type {any} */ o, /** @type {any} */ page) => ctx.api(`${base}/earlier?session=${encA(id)}${pageQuery(page) ? `&${pageQuery(page)}` : ""}`, o),
@@ -1383,7 +1412,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   if (asks) { asks.onChange = () => { if (!signal.aborted) draw({ local: true }); }; }
   // The person's own words while the record doesn't have them yet: dimmed, as text (never Markdown: it's theirs, unrendered until the
   // record's copy arrives), last in the thread.
-  const echoTpl = (isLate) => state.echoes.map((e) => e.phase === "queueUnknown"
+  const echoTpl = (isLate) => state.echoes.map((e) => e.phase === "queued"
+    // Sent as a queue request to a sleeping agent: its words stay, dimmed, until the agent picks the request up (its hand-off in the record).
+    ? html`<div class="msg me" data-pending data-queued style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${SLEEP_W.queuedLabel(a.name)}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="status">${HELD_WORDS.queued(a.name)}</span></div>`
+    : e.phase === "failed" && e.noWake
+    // Asleep, and this computer can't wake it from a message yet: the way forward first, one queue request (which wakes it). Kept, never lost.
+    ? html`<div class="msg me" data-pending data-failed data-no-wake><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why} ${api.wakeRequest ? html`<button class="or-link" type="button" data-wake-request=${e.id}>${SLEEP_W.toQueue}</button>` : nothing}</span></div>`
+    : e.phase === "queueUnknown"
     // A queue request whose answer didn't come back: it may be in the queue. The words stay, with no button to send them a second time.
     ? html`<div class="msg me" data-pending data-queue-unknown style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${HELD_WORDS.queueUnknown}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="status">${HELD_WORDS.maybeQueued(a.name)}</span></div>`
     : e.phase === "held"
@@ -1753,7 +1788,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   /** Where the reader is, as a page index: older.pages.length when it's the newest window (or nothing is in view). */
   const readerAt = () => { const box = visibleAnchor()?.box; const i = box ? older.pages.findIndex((p) => blocks.get(p.id)?.el === box) : -1; return i < 0 ? older.pages.length : i; };
-  const unreadView = () => render(html`<p class="muted small" data-conv-unread>The conversation isn't available just now.</p>${echoTpl(() => false)}`, cv);
+  // Asleep, its record can't be read until it's awake: said as that, never "isn't available".
+  const asleepNow = () => !!a.about?.sleep && a.about.sleep.state !== "wake_failed";
+  const unreadView = () => render(html`${asleepNow() ? html`<p class="muted small" data-conv-asleep>${SLEEP_W.historyLater}</p>` : html`<p class="muted small" data-conv-unread>The conversation isn't available just now.</p>`}${echoTpl(() => false)}`, cv);
   // Not read yet: still loading, with a message sent meanwhile under it (Sending…), so its words show while the box is cleared.
   const loadingView = () => render(html`${opts.seedHtml ? trusted(opts.seedHtml) : trusted(waiting(api.reading ?? `Reading ${a.name}'s conversation…`))}${echoTpl(() => false)}`, cv);
   // local: repaint from the last read (the pending bubble at Send), with no daemon read (client side only).
@@ -1762,6 +1799,17 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // Read fresh: this view is live (no shell redraw), so a cached answer from an earlier open would stay (a restart since then unshown).
   const earlierEl = /** @type {HTMLElement | null} */ (root.querySelector("#earlier"));
   if (earlierEl) (async function readSessions() {
+    // While the agent is asleep, waking or starting, Core's sessions answer isn't settled yet (mid-wake it can name a new session before the
+    // resume binds): read once it runs (its state moving).
+    if (a.about?.sleep || a.state === "starting") {
+      const once = () => { if (signal.aborted || a.about?.sleep || a.state === "starting") return; document.removeEventListener("agent-state", once); readSessions(); };
+      document.addEventListener("agent-state", once, { signal });
+      // With no agent page around it (the app drawer), nothing else follows the agent: Core's live read is followed here, painting nothing,
+      // so its wake is heard (CodeRabbit on #5747). It stops once the sessions are read.
+      if (opts.followState) { const until = new AbortController(); signal.addEventListener("abort", () => until.abort(), { once: true });
+        nowLine(document.createElement("span"), a, ctx, until.signal, () => { if (a.about?.sleep || a.state === "starting") return; until.abort(); document.dispatchEvent(new CustomEvent("agent-state")); }, { paint: () => {} }); }
+      return;
+    }
     const s = await Promise.resolve(api.sessions({ signal, fresh: true })).catch(() => null);
     if (signal.aborted) return;
     // A sessions read that fails is said, with Try again, never silence; an older Core (supported: false) shows nothing new.
@@ -1874,7 +1922,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // Terminal, where its work shows. The link only where the agent HAS a Terminal tab (tabsFor); otherwise the sentence alone.
     render(r.ok === false && r.terminal === true
       ? html`${r.why}${a.capabilities?.terminal ? html` <a class="lnk" href=${ctx.href({ agent: a.id, tab: "term" })}>Terminal →</a>` : nothing}`
-      : readLine(r, api.machineName, slowSince, Date.now()), readStatus);
+      : r.ok === false && asleepNow() ? "" : readLine(r, api.machineName, slowSince, Date.now()), readStatus);   // asleep: its own line says why (unreadView)
     }
     controls();
     if (r.ok === false) { if (previous === null && !opts.seedHtml) { unread = true; unreadView(); } return; }
@@ -1903,7 +1951,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     shown = messages;
     // The record's copy stands in for a bubble (each waits for its own copy: see before, at send).
     const slid = mayHaveSlid ? state.echoes.filter((e) => echoSlide(messages, e)).length : 0;
-    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !echoArrived(messages, e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queueUnknown") && Date.now() - unconfirmedAt(e) >= UNCONFIRMED_MAX_MS));
+    // A queue request's words go once its request is in the record (the hand-off carries its own id), whatever this page heard.
+    // Its hand-off is looked for in the loaded pages too (by its id), so a pickup that left the newest window still retires the bubble.
+    const handoffs = filedHandoffs(messages, older.pages, older.unsure === true);
+    const filed = (/** @type {any} */ e) => typeof e.wid === "string" && handoffs.has(`qitem-wake-${e.wid}`);
+    // A queue request's echo goes on its own hand-off only (its id); the same words from anyone else aren't its arrival (CodeRabbit on #5747).
+    const arrived = (/** @type {any} */ e) => (e.queue === true ? filed(e) : echoArrived(messages, e) || filed(e));
+    const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !arrived(e) && !(e.durable && (e.phase === "unconfirmed" || e.phase === "queued" || e.phase === "queueUnknown") && Date.now() - unconfirmedAt(e) >= UNCONFIRMED_MAX_MS));
     if (slid || state.echoes.length !== had) keepUnconfirmed();
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
     const isLate = (e) => Date.now() - e.at >= lateMs;
@@ -2056,6 +2110,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       // (a Send again of an unconfirmed one stays unconfirmed: an earlier send may have landed).
       if (again && again.phase !== "failed" && again.durable) echo.phase = "unconfirmed"; else { echo.phase = "failed"; echo.why = `${a.name} is waiting on a choice in its terminal. Answer it there, then retry.`; }
       state.followSent = false; state.status = `Not sent: ${a.name} is waiting on a choice in its terminal. Answer it there, then send again.`; state.statusLink = !!a.capabilities?.terminal;
+    } else if (s.ok === false && s.asleep && s.cantWake) {
+      // Asleep, and this computer's OpenRig only wakes it for queue work yet: Not sent, kept, with one queue request (its id made now, so a
+      // second press files the same request) carrying what it was about, and that updating lets messages wake it too.
+      echo.line = typeof s.about === "string" ? s.about : "";
+      echo.phase = "failed"; echo.noWake = true; echo.wid ??= Array.from(crypto.getRandomValues(new Uint8Array(12)), (x) => x.toString(16).padStart(2, "0")).join("");
+      echo.why = SLEEP_W.cantWake(a.name) + (s.update ? ` ${SLEEP_W.updateToWake(hereName(ctx))}` : "");
+      state.followSent = false; state.status = "";
     } else if (s.ok === false && s.held && s.waits) {
       // Held by the agent's typing guard because it has unsent text in its own input: Core types it by itself once that clears, so the
       // bubble says so and waits (a Retry would send it twice). It can be cancelled while it waits.
@@ -2170,8 +2231,33 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   if (v2) form.text.addEventListener("keydown", (/** @type {KeyboardEvent} */ e) => {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.altKey) return;
     e.preventDefault(); const b = /** @type {HTMLButtonElement | null} */ (form.querySelector("button[type=submit]")); if (b && !b.disabled) form.requestSubmit(); }, { signal });
+  // One queue request for a sleeping agent's words (its id, made when the send was refused, so a second press or a Send again files the same
+  // request). Its result goes on the echo and is kept before the page's own check, so a person who left meanwhile finds it as it is
+  // (CodeRabbit on #5747); only the drawing waits for the page.
+  const fileQueue = (/** @type {any} */ w) => {
+    if (!api.wakeRequest || w.busy || typeof w.wid !== "string") return;
+    // Filed as a queue request, it's never also a chat copy: a later identical message counts only its own (CodeRabbit on #5747).
+    w.busy = true; w.queue = true; w.filing = true; retireEcho(state.echoes, w); keepUnconfirmed();
+    (async () => {
+      const r = await Promise.resolve(api.wakeRequest((w.line ?? "") + w.text, w.wid)).catch(() => null);
+      w.busy = false; delete w.filing;
+      // Filed: the words stay, in its queue, until the agent picks it up. No answer (or a 5xx): maybe filed, kept, still a queue request.
+      if (r?.ok === true) { w.phase = "queued"; delete w.noWake; w.durable = true; w.queuedAt = Date.now(); state.status = HELD_WORDS.queued(a.name); }
+      else if (r?.unknown || r?.ok === false && (r.status === 0 || r.status >= 500)) { w.phase = "unconfirmed"; delete w.noWake; w.durable = true; w.queuedAt = Date.now(); state.status = ""; }
+      else state.status = r?.why || "It couldn't be put in the queue just now. Try again.";
+      keepUnconfirmed();
+      if (signal.aborted) return;
+      controls(); await draw({ local: true });
+    })();
+  };
   cv.addEventListener("click", (e) => {
     if (/** @type {HTMLElement} */ (e.target)?.closest?.("[data-say-hello]")) { send(HELLO.text(a.name), false); return; }
+    const wr = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-wake-request]");
+    if (wr) {
+      const w = state.echoes.find((x) => String(x.id) === wr.getAttribute("data-wake-request") && x.noWake);
+      if (w) fileQueue(w);
+      return;
+    }
     const hc = /** @type {HTMLElement} */ (e.target)?.closest?.("[data-cancel-held],[data-request-held],[data-resend]");
     const asReq = !!hc && !hc.hasAttribute("data-cancel-held");
     const hid = hc?.getAttribute(hc.hasAttribute("data-cancel-held") ? "data-cancel-held" : hc.hasAttribute("data-request-held") ? "data-request-held" : "data-resend");
@@ -2223,7 +2309,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       else { const typed = form.text.value.trimEnd(); form.text.value = typed ? `${typed}\n\n${echo.text}` : echo.text; form.text.dispatchEvent(new Event("input")); leave(); form.text.focus(); }
       return;
     }
-    if (echo?.phase === "unconfirmed" || echo?.phase === "failed") send(echo.text, false, echo);
+    // A queue request's Send again files the same request again (its id and words: Core gives back the one it has), never a chat send that
+    // could deliver the words twice (CodeRabbit on #5747).
+    if (echo?.phase === "unconfirmed" && echo.queue === true && typeof echo.wid === "string") fileQueue(echo);
+    else if (echo?.phase === "unconfirmed" || echo?.phase === "failed") send(echo.text, false, echo);
   });
   controls();   // the composer is usable while the first read is still loading
   await draw();
@@ -2309,6 +2398,9 @@ export { herdrOpenBody };
 export const TWORDS = Object.freeze({
   wide: "Wider than this window: scroll sideways",
   live: "Live", watch: "Watch", type: "Type", mode: "Mode", noType: "Typing isn't available on this machine",
+  more: "Terminal options", screenReaderOn: "Turn on screen reader mode", screenReaderOff: "Turn off screen reader mode",
+  screenReaderNote: "Lets a screen reader read this terminal's output. It can be noisy.",
+  screenReaderIsOn: "Screen reader mode is on.", screenReaderIsOff: "Screen reader mode is off.",
   started: (/** @type {string} */ t) => `started ${t}`,
   typing: (/** @type {string} */ name) => `You're typing into ${name}'s terminal.`,   // keys go straight to its terminal, so not 'typing to' (that reads like Talk)
   // At a prompt, Claude Code keeps its message box active under the choices: a number typed there goes into the box, not the choice
@@ -2465,8 +2557,16 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const typingOff = r.type === false && ((!!paired && (r.typing === "off" || r.typing === "unknown")) || r.typing === "gone" || (!paired && r.typing === "unknown"));
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
   const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
+  // "…": the options few people need, unseen until the keyboard reaches it (studio.css .v2a-tmore) or one of them is on (data-on).
+  // Screen reader mode is kept in this browser for every agent's terminal. Without a socket the output is plain text already.
+  let screenReader = kept(ctx).get("screenReader", false) === true, applyScreenReader = () => {}, screenReaderSaid = "";
+  const drawMore = () => { const at = el.querySelector("#tmore"); if (at) render(html`<or-menu label=${TWORDS.more}><details class="or-menu left"><summary aria-label=${TWORDS.more} title=${TWORDS.more}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu"><button role="menuitem" type="button" data-sr-mode @click=${flipScreenReader}>${screenReader ? TWORDS.screenReaderOff : TWORDS.screenReaderOn}<small>${TWORDS.screenReaderNote}</small></button></div></details></or-menu><span class="vh" role="status">${screenReaderSaid}</span>`, at); at?.toggleAttribute("data-on", screenReader); };
+  const flipScreenReader = () => {
+    screenReader = !screenReader; screenReaderSaid = screenReader ? TWORDS.screenReaderIsOn : TWORDS.screenReaderIsOff; kept(ctx).set("screenReader", screenReader); applyScreenReader(); drawMore();
+    el.querySelector("#tmore summary")?.focus();   // the menu closes on a choice and would drop the focus
+  };
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
-  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span>${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
+  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span>${r.ws ? html`<span class="v2a-tmore" id="tmore"></span>` : nothing}${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
   // The view takes the agent's real pane size (the host reads it from tmux); unknown, Core's canonical 90 columns, said plainly.
   const known = geometryOf(r.geometry), size = known ?? FALLBACK_GEOMETRY;
   const sizeNote = known ? nothing : html`<span class="lab lab2" id="tsz" style="margin-left:auto">${a.name}'s terminal size isn't known, so it's shown ${size.cols} columns wide.</span>`;
@@ -2477,6 +2577,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
   render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span class="v2a-watching"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tleave" hidden> ${TWORDS.leave}</span></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
+  drawMore();
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
   // is the connection's line too (Connecting…): it's redrawn only while the connection is open (linked below). The LIVE line says LIVE only
@@ -2538,6 +2639,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         if (e.type === "keydown") { e.preventDefault(); el.querySelector('[data-wm="type"]').focus(); }
         return false;
       });
+      sendInsertedText(term);
     }
     // xterm draws each row a whole number of pixels tall, so the drawn screen can come out taller than the fit's estimate (on a real
     // box, 1280x720: 15.25 px drew 18 px rows, 432 px in a 401 px box, and Claude Code's prompt row fell out of view). So measure what was
@@ -2570,6 +2672,12 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       fitBox = { w: tv.clientWidth, h: tv.clientHeight, at: Date.now() };
     };
     term.onCursorMove(keepCursor);
+    // xterm takes this while it runs, so switching never reconnects the terminal or loses its scrollback.
+    applyScreenReader = () => {
+      term.options.screenReaderMode = screenReader;
+      if (screenReader) announceOutput(term);
+    };
+    applyScreenReader();
     // xterm's real row height for this font, measured once it has drawn, then the fit again with it.
     const drawn = tv.querySelector(".xterm-rows")?.getBoundingClientRect().height;
     if (drawn > 0) rowRatio = drawn / term.rows / term.options.fontSize;
@@ -3262,7 +3370,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       else if (r.unknown || r.ok === false && (!r.status || r.status >= 500) || r.ok !== false && !(r.ok === true && r.id)) {
         send.echo = null; send.status = NET_UNCONFIRMED; settle("unconfirmed"); }
       else if (r.ok === false) failed(r.unreachable === true ? NWORDS.notSentUnreachable(networkName) : String(r.why ?? ""));
-      else { send.echo = null; send.status = r.pictureNotSent === true ? NET_PICTURE_NOT_SENT : "Waiting"; send.id = r.id; settle(null); }
+      else { send.echo = null; send.status = r.pictureNotSent === true ? (r.pictureWhy === "network" ? NET_PICTURE_REFUSED : NET_PICTURE_NOT_SENT)
+        : r.pictureUnknown === true ? NET_PICTURE_UNKNOWN : "Waiting"; send.id = r.id; settle(null); }
       if (!signal.aborted) await refresh().catch(() => null);
     } catch {
       // Preparation failed before the request: its own words and selected picture are still available.

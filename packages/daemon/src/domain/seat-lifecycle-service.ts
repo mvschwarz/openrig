@@ -9,6 +9,7 @@ import { resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import { readClaudePermissionRules, validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { claudeAutoModeAdvisories, readClaudeAutoMode, validateClaudeAutoMode } from "./claude-auto-mode.js";
+import { readClaudeDeniedMcpServers, validateClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
 import { clearCodexMemberPermissions, codexRigReach, codexRigReachWarning, readCodexMemberPermissions, validateCodexMemberPermissions, type CodexProfileObserver } from "./codex-member-permissions.js";
 import { seatRigReachPaths } from "./seat-launch-environment.js";
 import { parseTerminalPolicy, TerminalPolicyRefusal, TerminalPolicyStore, type TerminalAction } from "./terminal-policy.js";
@@ -253,6 +254,8 @@ export interface SeatRefusal {
     | "env_expectation_conflict"
     /** #3253: an explicit fresh launch whose process limit can't be applied, refused before anything is stopped. */
     | ProcessLimitsCode
+    /** The machine's own hold (host-hold.ts): a fresh launch refused before anything is stopped; retryable. */
+    | "host_hold"
     | "runtime_home_unsupported"
     | "permissions_to_not_a_person"
     | "permissions_to_unavailable";
@@ -261,7 +264,7 @@ export interface SeatRefusal {
   /** #5036: keys whose current stored value failed a compare-and-set expectation; names only, never values. */
   conflictingKeys?: string[];
   matches?: Array<{ rig_name: string; logical_id: string; current_occupant: string | null }>;
-  /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. */
+  /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. `host_hold` is always retryable. */
   retryable?: boolean;
   processLimits?: SeatProcessLimitsProblem;
 }
@@ -1388,7 +1391,7 @@ export class SeatLifecycleService {
     return probe.state === "present" ? { state: "yes" } : { state: "no", detail: "tmux session absent" };
   }
 
-  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; denyInsteadOfPrompting?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
+  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; denyInsteadOfPrompting?: unknown; deniedMcpServers?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
     | { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; replaced?: unknown; observation?: unknown; advisories?: string[] }
     | SeatRefusal
   > {
@@ -1400,9 +1403,10 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    const choices = [input.mode, input.rules, input.autoMode, input.denyInsteadOfPrompting, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
-    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, denyInsteadOfPrompting, codex permissions or codex profile." };
+    const choices = [input.mode, input.rules, input.autoMode, input.denyInsteadOfPrompting, input.deniedMcpServers, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
+    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, denyInsteadOfPrompting, denied MCP servers, codex permissions or codex profile." };
     if (input.autoMode !== undefined) return this.setClaudeAutoMode(seat, runtime, input.autoMode, input.actor.trim(), input.reason.trim());
+    if (input.deniedMcpServers !== undefined) return this.setClaudeDeniedMcpServers(seat, runtime, input.deniedMcpServers, input.actor.trim(), input.reason.trim());
     if (input.codexPermissions !== undefined) return this.setCodexPermissions(seat, runtime, input.codexPermissions, resolved.entry.cwd ?? undefined, input.actor.trim(), input.reason.trim());
     if (input.codexProfile !== undefined) return this.setCodexProfile(seat, runtime, input.codexProfile, resolved.entry.cwd ?? undefined,
       input.actor.trim(), input.reason.trim(), input.nodeId !== undefined);
@@ -1524,6 +1528,34 @@ export class SeatLifecycleService {
         }
         return { ok: true as const, seat, from, to, changed, advisories: to === null ? [] : claudeAutoModeAdvisories(to),
           effect: `${to === null ? "Clearing this seat's block stops OpenRig passing one; your user and managed auto mode settings are unaffected and still apply." : "The block is added to the seat's launch settings beside your user and managed auto mode settings."} It applies at the next separately authorized managed launch or resume. The current process, permission mode and history are unchanged. Older readers may ignore it.` };
+      })();
+      if (persisted) this.eventBus.notifySubscribers(persisted);
+      return result;
+    } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
+  }
+
+  private setClaudeDeniedMcpServers(seat: SeatDescriptor, runtime: string, value: unknown, actor: string, reason: string):
+    { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; advisories: string[] } | SeatRefusal {
+    if (runtime !== "claude-code") return { ok: false, code: "permission_selection_refused", message: "claude_denied_mcp_servers is only supported for claude-code seats." };
+    try {
+      const to = value === null ? null : validateClaudeDeniedMcpServers(value);
+      let persisted: PersistedEvent | null = null;
+      const result = this.db.transaction(() => {
+        const row = this.db.prepare("SELECT claude_denied_mcp_servers_json, claude_mcp FROM nodes WHERE id = ? AND runtime = 'claude-code'").get(seat.nodeId) as { claude_denied_mcp_servers_json: string | null; claude_mcp: string | null } | undefined;
+        if (!row) throw new Error("Seat runtime changed; denied MCP servers were not changed.");
+        let from: unknown = null;
+        try { from = readClaudeDeniedMcpServers(this.db, seat.nodeId) ?? null; }
+        catch { from = { state: "invalid", stored: row.claude_denied_mcp_servers_json }; }
+        const changed = JSON.stringify(from) !== JSON.stringify(to);
+        if (changed) {
+          this.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json = ? WHERE id = ?").run(to === null ? null : JSON.stringify(to), seat.nodeId);
+          persisted = this.eventBus.persistWithinTransaction({ type: "node.claude_denied_mcp_servers_changed", rigId: seat.rigId,
+            nodeId: seat.nodeId, from, to, actor, reason, effect: "future_launches_only" });
+        }
+        // \`rig spec validate\`'s words for the same combination.
+        const advisories = to !== null && row.claude_mcp === "none" ? ["claude_mcp: none starts no MCP servers, so there is nothing to deny"] : [];
+        return { ok: true as const, seat, from, to, changed, advisories,
+          effect: "The saved list applies at the next managed launch or resume. The current process and permission mode are unchanged." };
       })();
       if (persisted) this.eventBus.notifySubscribers(persisted);
       return result;
@@ -2382,6 +2414,8 @@ export class SeatLifecycleService {
       }
     }
     if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) blockers.push({ code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat." });
+    const held = prepared.nodeLauncher.hostHoldRefusal(rig.rig.name);
+    if (held) blockers.push({ code: held.code, message: held.message });
     const record = (error: SeatRefusal) => {
       if (error.code === "tmux_probe_failed") {
         complete = false;
@@ -2490,6 +2524,10 @@ export class SeatLifecycleService {
     // #3253: an explicit fresh launch that can't get the seat's limit says so before anything is probed, stopped,
     // cleaned or superseded, for a running seat and a stopped one alike (a stop or clean followed by a refused launch
     // would leave the seat with no process, or its history retired for nothing).
+    // The machine's own hold (host-hold.ts), before anything is probed, stopped, cleaned or superseded: a held machine
+    // keeps the seat it has rather than losing it to a replacement that can't start.
+    const held = nodeLauncher.hostHoldRefusal(prepared.rig.rig.name);
+    if (held) return { ...held, message: `Nothing was stopped or cleaned: ${held.message}` };
     const limits = await this.tmuxAdapter.seatProcessLimitsRecoveryPlan?.(resolved.nodeId);
     if (limits) {
       return { ok: false, code: `process_limits_${limits.kind}`,
@@ -2702,6 +2740,7 @@ export class SeatLifecycleService {
       sessionName: canonicalSessionName,
       cwd: node.cwd ?? undefined,
       occupantKind: "fresh",
+      hostHoldAsked: true,   // asked before the stop above: once the old session is gone, its replacement goes ahead
     });
     if (!launch.ok) {
       // #3253: a launch refused for the seat's limit (its check failed after the plan passed) keeps its code.
