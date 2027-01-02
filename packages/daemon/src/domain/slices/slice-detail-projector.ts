@@ -26,6 +26,7 @@ import { keptHandoffRecordSqlFor, replyLinkedNoteSqlFor } from "../queue-transit
 import type { SliceIndexer, SliceRecord, SliceProofPacket } from "./slice-indexer.js";
 import type { WorkflowSpecCache } from "../workflow-spec-cache.js";
 import type { WorkflowSpec } from "../workflow-types.js";
+import { listRigsByName } from "../rig-repository.js";
 import { sessionRigOf } from "../session-name.js";
 import {
   findSliceWorkflowBinding,
@@ -853,27 +854,15 @@ export class SliceDetailProjector {
       // rig isn't registered locally (e.g., session names from another host),
       // we keep the parsed key as a placeholder rigId.
       // Prefer active rigs (oldest first) over archived generations (newest
-      // first); fall back cleanly on legacy schemas without `archived_at`.
+      // first); legacy schemas without `archived_at` / `created_at` are handled
+      // by `listRigsByName`.
       const rigNames = new Map<string, string>();
-      for (const sql of [
-        `SELECT id, name FROM rigs
-          ORDER BY
-            archived_at IS NOT NULL ASC,
-            CASE WHEN archived_at IS NULL THEN created_at END ASC,
-            CASE WHEN archived_at IS NULL THEN rowid END ASC,
-            created_at DESC,
-            rowid DESC`,
-        `SELECT id, name FROM rigs ORDER BY created_at ASC, rowid ASC`,
-        `SELECT id, name FROM rigs`,
-      ]) {
+      for (const rigKey of sessionsByRig.keys()) {
         try {
-          const rigRows = this.db.prepare(sql).all() as Array<{ id: string; name: string }>;
-          for (const r of rigRows) {
-            if (!rigNames.has(r.name)) rigNames.set(r.name, r.id);
-          }
-          break;
+          const match = listRigsByName(this.db, rigKey)[0];
+          if (match) rigNames.set(rigKey, match.id);
         } catch {
-          // Try progressively simpler legacy schemas; if rigs is unavailable, keep parsed keys.
+          // rigs table unavailable — fall back to parsed key as both id and name.
         }
       }
 

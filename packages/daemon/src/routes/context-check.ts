@@ -14,7 +14,7 @@ import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { applyRepair, checkRig, checkSeat, daemonCheckDeps, proposeRepair, readRepair, undoRepair, type CheckDeps, type RepairVia } from "../domain/context-check-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { ORIGIN_UNKNOWN_HEADER, fromLocalClient, transportSenderSession } from "./require-sender-identity.js";
-import type { RigRepository } from "../domain/rig-repository.js";
+import { listRigsByName, type RigRepository } from "../domain/rig-repository.js";
 import { readSeatContext } from "../domain/seat-context.js";
 import { deriveCanonicalSessionName } from "../domain/session-name.js";
 import { seatReleasedAddress } from "../domain/session-registry.js";
@@ -27,17 +27,13 @@ function depsOf(c: { get(key: never): unknown }): CheckDeps {
 // A name means the live team: `rig up` on a stopped team archives the old rig row and makes a new one with the same name, so an
 // archived row is reachable only by its id, and of the unarchived ones the newest wins.
 function rigIdOf(db: Database.Database, rig: string): string | null {
-  const row = db.prepare(
-    "SELECT id FROM rigs WHERE id = ? OR (name = ? AND archived_at IS NULL) ORDER BY (id = ?) DESC, created_at DESC, rowid DESC LIMIT 1",
-  ).get(rig, rig, rig) as { id: string } | undefined;
-  return row?.id ?? null;
+  const byId = db.prepare("SELECT id FROM rigs WHERE id = ? LIMIT 1").get(rig) as { id: string } | undefined;
+  if (byId) return byId.id;
+  return liveRigIdByName(db, rig);
 }
 
 function liveRigIdByName(db: Database.Database, name: string): string | null {
-  const row = db.prepare(
-    "SELECT id FROM rigs WHERE name = ? AND archived_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
-  ).get(name) as { id: string } | undefined;
-  return row?.id ?? null;
+  return listRigsByName(db, name, { includeArchived: false }).at(-1)?.id ?? null;
 }
 
 function isMissingSessionsTable(err: unknown): boolean {

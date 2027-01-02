@@ -29,6 +29,7 @@ import {
   deriveCanonicalFromEntry,
   getNodeInventory,
 } from "./node-inventory.js";
+import { listRigsByName } from "./rig-repository.js";
 import { selectRoleSeat, type RoleSeatCandidateFacts } from "./workflow-role-resolver.js";
 
 export interface RoleResolutionContext {
@@ -45,14 +46,7 @@ export interface RoleResolutionContext {
 
 /** Resolve a rig name to its active rig, or to the newest archived generation when no active rig has that name. */
 export function resolveWorkflowRigId(db: Database.Database, rigName: string): string | null {
-  const active = db
-    .prepare(`SELECT id FROM rigs WHERE name = ? AND archived_at IS NULL ORDER BY created_at LIMIT 1`)
-    .get(rigName) as { id: string } | undefined;
-  if (active) return active.id;
-  const archived = db
-    .prepare(`SELECT id FROM rigs WHERE name = ? AND archived_at IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1`)
-    .get(rigName) as { id: string } | undefined;
-  return archived?.id ?? null;
+  return listRigsByName(db, rigName)[0]?.id ?? null;
 }
 
 /**

@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { listRigsByName, type NamedRigRow } from "./rig-repository.js";
 import { resolveGuardTarget } from "./seat-delivery-guard.js";
 import { hasOtherSeatHistory } from "./session-registry.js";
 
@@ -31,18 +32,47 @@ function isUniqueComposedTerminal(rows: readonly ComposedRow[]): boolean {
   return first.runtime === "terminal";
 }
 
+function splitComposedCandidates(sessionName: string): Array<{ lhs: string; rigName: string }> {
+  const out: Array<{ lhs: string; rigName: string }> = [];
+  for (let i = sessionName.indexOf("@"); i !== -1; i = sessionName.indexOf("@", i + 1)) {
+    if (i > 0 && i < sessionName.length - 1) {
+      out.push({ lhs: sessionName.slice(0, i), rigName: sessionName.slice(i + 1) });
+    }
+  }
+  return out;
+}
+
+function composedRowsForRigs(
+  db: Database.Database,
+  rigs: readonly NamedRigRow[],
+  lhs: string,
+): ComposedRow[] {
+  if (rigs.length === 0) return [];
+  const stmt = db.prepare(
+    `SELECT n.id AS nodeId, n.logical_id AS logicalId, n.runtime AS runtime
+      FROM nodes n
+      WHERE n.rig_id = ? AND REPLACE(n.logical_id, '.', '-') = ?
+      ORDER BY n.rowid DESC`,
+  );
+  const rows: ComposedRow[] = [];
+  for (const rig of rigs) {
+    const matched = stmt.all(rig.id, lhs) as Array<{ nodeId: string; logicalId: string; runtime: string | null }>;
+    for (const row of matched) {
+      rows.push({ nodeId: row.nodeId, logicalId: row.logicalId, rigName: rig.name, runtime: row.runtime });
+    }
+  }
+  return rows;
+}
+
 /** A `runtime: terminal` node, by its newest session row or else its composed canonical name
  *  (`<logical id with dashes>@<rig>`). Active (unarchived) rigs win over archived rigs sharing
  *  the same name; archived rigs answer only when no active rig matches. Ambiguous composed
  *  matches naming different seats return `false`. A database that can't answer reads as not terminal. */
 export function isTerminalSeat(db: Database.Database, sessionName: string): boolean {
   try {
-    const rigCols = new Set(
-      (db.prepare("PRAGMA table_info(rigs)").all() as Array<{ name: string }>).map((c) => c.name),
-    );
-    const hasArchivedAt = rigCols.has("archived_at");
-    const rigRecency = rigCols.has("created_at") ? "r.created_at DESC, r.rowid DESC" : "r.rowid DESC";
-    const hasComposed = sessionName.includes("@");
+    const hasArchivedAt = (db.prepare("PRAGMA table_info(rigs)").all() as Array<{ name: string }>)
+      .some((c) => c.name === "archived_at");
+    const splits = splitComposedCandidates(sessionName);
 
     if (!hasArchivedAt) {
       const exact = db.prepare(
@@ -50,13 +80,10 @@ export function isTerminalSeat(db: Database.Database, sessionName: string): bool
           WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`,
       ).get(sessionName) as { runtime: string | null } | undefined;
       if (exact) return exact.runtime === "terminal";
-      if (!hasComposed) return false;
-      const composed = db.prepare(
-        `SELECT n.id AS nodeId, n.logical_id AS logicalId, r.name AS rigName, n.runtime AS runtime
-          FROM nodes n JOIN rigs r ON r.id = n.rig_id
-          WHERE (REPLACE(n.logical_id, '.', '-') || '@' || r.name) = ?
-          ORDER BY ${rigRecency}, n.rowid DESC`,
-      ).all(sessionName) as ComposedRow[];
+      if (splits.length === 0) return false;
+      const composed = splits.flatMap(({ lhs, rigName }) =>
+        composedRowsForRigs(db, [...listRigsByName(db, rigName)].reverse(), lhs),
+      );
       return isUniqueComposedTerminal(composed);
     }
 
@@ -69,13 +96,19 @@ export function isTerminalSeat(db: Database.Database, sessionName: string): bool
     ).get(sessionName) as { runtime: string | null } | undefined;
     if (activeExact) return activeExact.runtime === "terminal";
 
-    if (hasComposed) {
-      const activeComposedRows = db.prepare(
-        `SELECT n.id AS nodeId, n.logical_id AS logicalId, r.name AS rigName, n.runtime AS runtime
-          FROM nodes n JOIN rigs r ON r.id = n.rig_id
-          WHERE (REPLACE(n.logical_id, '.', '-') || '@' || r.name) = ? AND r.archived_at IS NULL
-          ORDER BY ${rigRecency}, n.rowid DESC`,
-      ).all(sessionName) as ComposedRow[];
+    const splitRigs = splits.map(({ lhs, rigName }) => {
+      const rigs = listRigsByName(db, rigName);
+      return {
+        lhs,
+        live: rigs.filter((r) => r.archivedAt === null),
+        archived: rigs.filter((r) => r.archivedAt !== null),
+      };
+    });
+
+    if (splitRigs.length > 0) {
+      const activeComposedRows = splitRigs.flatMap(({ lhs, live }) =>
+        composedRowsForRigs(db, [...live].reverse(), lhs),
+      );
       const eligible = activeComposedRows.filter((row) => !hasOtherSeatHistory(db, sessionName, row.nodeId));
       if (eligible.length > 0) return eligible.length === 1 && eligible[0]!.runtime === "terminal";
     }
@@ -89,14 +122,10 @@ export function isTerminalSeat(db: Database.Database, sessionName: string): bool
     ).get(sessionName) as { runtime: string | null } | undefined;
     if (archivedExact) return archivedExact.runtime === "terminal";
 
-    if (!hasComposed) return false;
-    const archivedComposedRows = db.prepare(
-      `SELECT n.id AS nodeId, n.logical_id AS logicalId, r.name AS rigName, n.runtime AS runtime
-        FROM nodes n JOIN rigs r ON r.id = n.rig_id
-        WHERE (REPLACE(n.logical_id, '.', '-') || '@' || r.name) = ? AND r.archived_at IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM rigs active WHERE active.name = r.name AND active.archived_at IS NULL)
-        ORDER BY ${rigRecency}, n.rowid DESC`,
-    ).all(sessionName) as ComposedRow[];
+    if (splitRigs.length === 0) return false;
+    const archivedComposedRows = splitRigs.flatMap(({ lhs, live, archived }) =>
+      live.length === 0 ? composedRowsForRigs(db, archived, lhs) : [],
+    );
     return isUniqueComposedTerminal(archivedComposedRows);
   } catch {
     return false;
