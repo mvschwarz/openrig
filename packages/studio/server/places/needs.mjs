@@ -4,7 +4,8 @@
 import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
-import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, OPENRIG_SENDER } from "./lib/items.mjs";
+import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, OPENRIG_SENDER, heldPerson, heldReplyOf } from "./lib/items.mjs";
+import { heldWords } from "../../web/kit/agent-state.mjs";
 import { projectDirOf } from "./work.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
 import nodePath from "node:path";
@@ -68,7 +69,7 @@ async function ownDecided(c, daemon, cfg, rows, countOnly) {
         else { recordedUnread++; unread = true; detail = row; }   // known choices kept if a detail read fails
       }
       if (!detail) { decidedKnown.set(keyOf(row), false); continue; }
-      let it = c.item(detail), waiting = false;
+      let it = await viewedItem(c, daemon, detail), waiting = false;
       if (it && !decided(it) && !unread) {
         const req = copies.get(row.qitemId);
         let copy = null; if (req) { try { copy = await daemon(`/api/queue/${encodeURIComponent(req)}`); } catch { copy = null; } }
@@ -610,7 +611,7 @@ export async function waiting(c, daemon, { machine, agg = null } = {}) {
   }));
   const items = [], conversations = new Set();
   let unreadable = 0;
-  const budget = { left: PATH_READS };
+  const budget = { left: PATH_READS }, heldReads = { left: 8, rows: new Map() };
   for (const a of asks) {
     const row = rows.get(a.qid);
     if (row && systemRow(row)) continue;   // OpenRig's own housekeeping row: not shown, not unreadable
@@ -621,13 +622,17 @@ export async function waiting(c, daemon, { machine, agg = null } = {}) {
     if (a.askedIn === "conversation" && typeof row.destinationSession === "string" && row.destinationSession) conversations.add(row.destinationSession);
     const parkedId = it.parked ? null : (Array.isArray(a.about) ? a.about.find((x) => x !== a.qid && ID.test(x)) : null) ?? null;
     it.path = await pathOf({ ...c, who: cx.who }, daemon, row, parkedId, budget, it.parked).catch(() => null);
+    await heldAsker(daemon, it, cx.who, heldReads);
     items.push(it);
   }
   // The person's asks on home's other machines, each with its machine (read since the top of this call).
   const remote = await remoteP;
   // Keyed by (machine, id): the same qitem id on home and a remote, or on two remotes, is two people's questions, never one.
   const k = (i) => itemKey(i.id, i.machine), seen = new Set(items.map(k));
-  for (const it of remote.items) if (!seen.has(k(it))) { seen.add(k(it)); items.push(it); }
+  // A held reply's title is worded for the card's own person, as the local ones are (cx.who), never for the viewer who started this shared
+  // read; with no person for it, no one is "you" (CodeRabbit on #5747: Maya got Sam's "…answer to you?").
+  for (const it of remote.items) if (!seen.has(k(it))) { seen.add(k(it)); const rp = typeof it.for?.address === "string" ? routedTo(it.for.address) : null;
+    await heldAsker(daemon, it, rp ? c.as(rp).who : { ...c.who, person: null }, heldReads); items.push(it); }
   const partial = src?.state === "partial" ? (src.detail ?? "OpenRig showed only part of the list.") : src?.state === "unavailable" ? (src.detail ?? "Part of the list couldn't be read.") : null;
   return {
     known: true, items, readAt: att.body.readAt ?? new Date().toISOString(), unreadable, parkedUnread,
@@ -674,6 +679,40 @@ function teamItem(c, a, row, routedTo) {
   it.revision = typeof a.revision === "string" && a.revision ? a.revision : it.revision;
   it.stream = c.stream(it.workstream);
   return { it, cx };
+}
+/** A held reply to a request row (held-for:<row id>): its asker is that row's sender, read once (a few per list), and the card names them
+ *  ("Approve Ada's answer to Ana?"). A chat one already names its asker (held-for:chat:<address>). A row that can't be read leaves the title
+ *  naming the agent alone. @param {any} daemon @param {any} it @param {any} who @param {{ left: number, rows: Map<string, string | null> }} reads */
+/** An item as a viewer reads it, from one row, with a request row's held reply resolved to its asker before it's hidden from them (one
+ *  read; the fail-open of hideHeld stays for an asker that can't be read). As the list and a write's answer take it (CodeRabbit on #5747:
+ *  History and the find read showed the asker the held words). @param {any} c @param {any} daemon @param {any} row */
+export async function viewedItem(c, daemon, row) {
+  const raw = (c.rawItem ?? c.item)(row);
+  if (!raw?.heldReply || raw.heldReply.asker || !c.rawItem) return c.rawItem ? c.hideHeld(raw) : raw;
+  const copy = { ...raw, heldReply: { ...raw.heldReply } };
+  await heldAsker(daemon, copy, c.who, { left: 1, rows: new Map() }).catch(() => {});
+  return c.hideHeld(copy);
+}
+export async function heldAsker(daemon, it, who, reads) {
+  const h = it?.heldReply;
+  if (!h || h.asker || !h.for) return;
+  // Read where the held reply lives: a paired machine's request row is on that machine.
+  const key = `${it.machine ?? ""}/${h.for}`;
+  if (!reads.rows.has(key)) {
+    if (reads.left-- <= 0) return;
+    reads.rows.set(key, await requestSender(daemon, h.for, it.machine ?? null));
+  }
+  const asker = reads.rows.get(key);
+  if (!asker) return;
+  h.asker = asker;
+  it.title = heldWords.title(h.agent, heldPerson(asker, who)).slice(0, 160);
+}
+/** A request row's sender, read where it lives: home's Core, or a paired machine's through home's (remoteRow, ?host=). null: not read.
+ *  @param {any} daemon @param {string} id @param {string | null} machine */
+async function requestSender(daemon, id, machine) {
+  if (machine) { const r = await remoteRow(daemon, machine, id).catch(() => ({})); return typeof r?.row?.sourceSession === "string" && r.row.sourceSession ? r.row.sourceSession : null; }
+  const r = await daemon(`/api/queue/${encodeURIComponent(id)}`).catch(() => null);
+  return r?.status === 200 && typeof r.body?.sourceSession === "string" && r.body.sourceSession ? r.body.sourceSession : null;
 }
 /** The one ask a write acts on, read for that write alone (never the whole team's list): on home, Core's attention opened at that item
  *  (one read); on another machine, the aggregate it already read. { known, item } where item is null when nothing waits on anyone there.
@@ -761,7 +800,8 @@ const ownItem = (c, i) => !!c.person && (!i?.for || i.for.address === personAddr
 const viewOfTeam = (c, items) => items.map((i) => {
   const { for: whose, ...rest } = i;
   const it = { ...rest, layer: c.layerOf(i.id, i.machine ?? null, i.updatedAt) };
-  return whose && !ownItem(c, i) ? seenBy(c, { ...it, for: whose }) : it;
+  // A held reply its acting asker reads: only the wait (context hideHeld), per viewer here, never in the shared read.
+  return c.hideHeld(whose && !ownItem(c, i) ? seenBy(c, { ...it, for: whose }) : it);
 });
 /** Someone else's card, in the viewer's words. The team's list reads each card as its own person ("you" there is them), so for anyone else
  *  that "you" is the person by name ("Waiting on Maya"), and the viewer's own address is "you". @param {any} c @param {any} it */
@@ -1128,7 +1168,7 @@ export async function handle(req, res, args) {
       const tr = await daemon(`/api/queue/${encodeURIComponent(row.qitemId)}/transitions`).catch(() => null);
       const hist = tr?.status === 200 ? (Array.isArray(tr.body) ? tr.body : Array.isArray(tr.body?.transitions) ? tr.body.transitions : []) : [];
       const resolved = [...hist].reverse().find((t) => t?.ownerNotificationKind === "human-decision-resolved" && typeof t.transitionNote === "string");
-      const it = resolved ? c.item(row) : null;
+      const it = resolved ? await viewedItem(c, daemon, row) : null;
       if (it && resolved) {
         const words = resolved.transitionNote.replace(/; by [^;]*, on [^;]*'s (?:ask|update)$/, "").trim();   // only Core's own tail (asActor)
         const done = !OPEN.has(row.state), result = done && typeof row.resolution === "string" && row.resolution.trim() ? row.resolution.trim().slice(0, 600) : null;
@@ -1143,7 +1183,7 @@ export async function handle(req, res, args) {
       return json(res, 200, { found: false });
     }
     if (OPEN.has(row.state)) return json(res, 200, { found: true, open: true, id: row.qitemId });
-    const it = c.item(row);
+    const it = await viewedItem(c, daemon, row);
     const decided = it && (it.ask?.recorded || it.delegatedDecision || (it.ask?.answers && Object.keys(it.ask.answers).length));
     if (decided) return json(res, 200, { found: true, item: { ...label(it), layer: "decided", readOnly: true, stream: c.stream(it.workstream) } });
     return json(res, 200, { found: true, closed: { at: typeof row.tsUpdated === "string" ? row.tsUpdated : null, state: row.state } });
@@ -1165,7 +1205,13 @@ export async function handle(req, res, args) {
   if ((sub === "answer" || sub === "layer" || sub === "reply" || sub === "feedback") && (body.viewKey ?? null) !== (c.person?.entityId ?? null)) return json(res, 409, { ok: false, outcome: "changed", why: "Who you're viewing as changed since this page loaded, so nothing was done. This is the current view." });
   // An answer or a layer change changes what waits: the served read is dropped, so the next read is Core's.
   // What the write answered decides how the served read follows it (patched when certain, dropped otherwise).
-  const said = { code: 0, obj: null }, told = (r, code, obj) => { said.code = code; said.obj = obj; return json(r, code, obj); };
+  // The item a write answers with is the per-viewer copy, as the list's: a held reply's asker (read first, where it's a request row's) gets
+  // only the wait, in a refusal, a replay or a success alike (CodeRabbit on #5747: a stale answer's 409 carried the held words).
+  const viewed = async (/** @type {any} */ x) => { if (!x?.heldReply) return x;
+    const copy = { ...x, heldReply: { ...x.heldReply } }; await heldAsker(daemon, copy, c.who, { left: 1, rows: new Map() }).catch(() => {}); return c.hideHeld(copy); };
+  const said = { code: 0, obj: null }, told = async (r, code, obj) => {
+    const o = obj && typeof obj === "object" && obj.item ? { ...obj, item: await viewed(obj.item) } : obj;
+    said.code = code; said.obj = o; return json(r, code, o); };
   if (sub === "answer") {
     const r = await answer(c, body, { daemon, json: told, res });
     const o = said.obj, took = said.code === 200 && o?.ok === true;
@@ -1272,11 +1318,12 @@ export async function handle(req, res, args) {
 const sawCurrent = (revision, it, now, machine) => (revision ?? null) === (it.revision ?? null)
   || (!!machine && now.direct === true && studioRevision(revision) && revision === remoteRevision({ ...now.row, decisionRevision: undefined }));
 async function current(c, daemon, id, machine = null) {
+  // A write reads the item whole (never one viewer's hidden copy): what it acts on is Core's ask, and who acts is recorded as themselves.
   if (machine) {
     // Another machine's row, read there through home's Core (its queue read-through, Core 0.7.29+): Core's own decision revision, so the
     // answer goes with expectedRevision and a retry or a second tab replays instead of writing twice; and its state once closed.
     const one = await remoteRow(daemon, machine, id);
-    if (one.row) { const item = c.item(one.row); if (item) return { row: one.row, item: Object.assign(item, { machine, revision: remoteRevision(one.row) }), direct: true }; }
+    if (one.row) { const item = (c.rawItem ?? c.item)(one.row); if (item) return { row: one.row, item: Object.assign(item, { machine, revision: remoteRevision(one.row) }), direct: true }; }
     // An older home Core (no read-through for queue rows): its one read is the aggregate's, which lists open rows only. Not listed
     // while that machine answered: it's closed or gone there. That machine not answering: unknown.
     const agg = await readAggregate(daemon);
@@ -1284,14 +1331,14 @@ async function current(c, daemon, id, machine = null) {
     if (!(agg.body.hosts ?? []).some((h) => h?.hostId === machine && h.status === "ok")) return { unknown: true };
     const row = agg.body.items.find((x) => x?.hostId === machine && x?.qitemId === id);
     if (!row) return { gone: true, agg };
-    const item = c.item(row);
+    const item = (c.rawItem ?? c.item)(row);
     // agg: the same read answers the action's 'is it this person's' check, never a second 5 s fan-out.
     return item ? { row, agg, item: Object.assign(item, { machine, revision: remoteRevision(row) }) } : { unknown: true };
   }
   const one = await daemon(`/api/queue/${encodeURIComponent(id)}`);
   if (one.status === 404) return { gone: true };
   if (one.status !== 200 || one.body?.qitemId !== id) return { unknown: true };
-  return { row: one.body, item: c.item(one.body) };
+  return { row: one.body, item: (c.rawItem ?? c.item)(one.body) };
 }
 
 /** An older home Core refuses a queue path its read-through doesn't carry yet (it never reads its own queue for it). */
@@ -1578,6 +1625,8 @@ async function answer(c, body, { daemon, json, res }) {
   if (convo && it.inTerminal) return json(res, 409, { ok: false, outcome: "refused", why: `Answer this in ${whoName(it.asker)}'s terminal, or in your conversation with it.` });
   if (!mine) return w.known ? json(res, 409, { ok: false, outcome: "changed", why: "This isn't waiting on anyone now, so your answer wasn't sent.", item: it })
     : json(res, 503, { ok: false, outcome: "unread", why: "What's waiting couldn't be read, so nothing was sent. Try again in a moment." });
+  // A held reply's asker answers like anyone: the answer goes to the agent holding the reply, recorded as the verified actor (never the view
+  // pick), and that agent decides under its owner's approval. Their list shows them only the wait (viewOfTeam's hideHeld).
   if (mine.parked) return json(res, 409, { ok: false, outcome: "refused", why: `This is ${whoName(mine.assignee)}'s own work, waiting on an answer. Reply on this card, or in ${whoName(mine.assignee)}'s conversation.` });
   if (!it.open) return json(res, 409, { ok: false, outcome: "changed", why: `This is ${it.stateWords?.toLowerCase() ?? "closed"} now.`, item: it });
   if (it.ask.intent === "update") return json(res, 409, { ok: false, outcome: "refused", why: "This is an update; it doesn't take an answer." });
@@ -1743,7 +1792,7 @@ async function answer(c, body, { daemon, json, res }) {
   const decidedNow = mixed ? !stepTick && afterItem && realQs.every((/** @type {any} */ q) => (afterItem.ask?.answers ?? {})[q.id] != null || afterItem.open === false)
     && (calls.some((x) => realQs.some((/** @type {any} */ q) => q.id === x.questionId)) || calls.some((x) => typeof x.decision === "string"))
     : afterItem?.open === false;
-  const saved = (outcome === "recorded" || (mixed && outcome === "partial")) && decidedNow && !machine && !judging && !alreadyDone && !stepsOnly(it) && !it?.contextRepair
+  const saved = (outcome === "recorded" || (mixed && outcome === "partial")) && decidedNow && !machine && !judging && !alreadyDone && !stepsOnly(it) && !it?.contextRepair && !it?.heldReply   // a held reply's approval is the send, not a decision
     ? await decide(c, daemon, { ...it, ask: { ...it.ask, ...(mixed ? { questions: realQs } : {}), answers: heldAfter } }, { ...body, choices: {} }, actor) : null;
   // Where Core put the answer that closed the ask: back to the asker as a new row (delivered), or kept on the ask itself because this
   // OpenRig doesn't know the asker's rig. A receipt says "told" only when delivered (A2). Kept is Core's own word for it ("Your answer is

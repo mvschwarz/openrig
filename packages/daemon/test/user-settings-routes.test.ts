@@ -24,7 +24,7 @@ function clearEnv(): () => void {
     "OPENRIG_WORKSPACE_ROOT", "OPENRIG_DOGFOOD_EVIDENCE_ROOT",
     "OPENRIG_WORKSPACE_PROJECTS_ROOT", "OPENRIG_WORKSPACE_CATALOG_PATH",
     "OPENRIG_CONTEXT_ROOT", "OPENRIG_CONTEXT_PACKS_ROOT",
-    "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_TMUX_SERVER", "OPENRIG_TERMINAL_MACOS_APP", "OPENRIG_RETENTION_RECAPS_KEEP",
+    "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_LAUNCH_CLAUDE_SIDELOAD", "OPENRIG_TMUX_SERVER", "OPENRIG_TERMINAL_MACOS_APP", "OPENRIG_RETENTION_RECAPS_KEEP",
     "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
     "OPENRIG_RETENTION_EXEC_RUN_EVENTS_DAYS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
@@ -36,6 +36,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_MODE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
   ];
   const saved: Record<string, string | undefined> = {};
@@ -156,6 +157,7 @@ describe("config routes (User Settings v0)", () => {
     // + 1 output.rebuild_recaps (optional rebuild briefing preview; default 3).
     // + 1 daemon.identity_poll_interval_ms (#3146 the identity reconciler's cadence; applied live, default 5000).
     // + 1 daemon.start_readiness_wait_seconds (#3637 how long a start waits for its child's readiness; default 180).
+    // + 1 launch.claude_sideload (#3245 Claude seats load OpenRig's plugin folders; default on).
     // + 1 studio.environment_file (the managed Studio's environment file: its door and settings; default unset).
     // + 2 daemon.allowed_hosts, daemon.allowed_origins (the browser boundary's saved allowlists; default empty).
     // + 1 queue.stuck_sweep_max_rows_per_pass (#3635 max candidates per stuck-sweep pass; default 200, 0 = unlimited).
@@ -168,11 +170,15 @@ describe("config routes (User Settings v0)", () => {
     // + 1 press.enabled (the Press's scheduled reminders; default true).
     // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
     // + 1 runtime.codex.prereview_window_seconds (opt-in pre-review window for Codex PermissionRequest hooks; default 0, off).
-    expect(Object.keys(body.settings).length).toBe(133); // + policies.seat_scale.on_demand_quiet_seconds + press.enabled + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.exec_run_events_days + retention.send_log_text_days + terminal.macos_app + runtime.codex.prereview_window_seconds
+    // + 1 policies.claude_compaction.post_restore_audit_mode (separate by default).
+    // + 1 policies.seat_scale.on_demand_quiet_seconds and 1 launch.claude_sideload.
+    expect(Object.keys(body.settings).length).toBe(135);
+    expect(body.settings["policies.claude_compaction.post_restore_audit_mode"]).toMatchObject({ value: "separate", source: "default", defaultValue: "separate" });
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });
     expect(body.settings["daemon.identity_poll_interval_ms"]).toMatchObject({ value: 5000, source: "default", defaultValue: 5000 });
+    expect(body.settings["launch.claude_sideload"]).toMatchObject({ value: true, source: "default", defaultValue: true });
     expect(body.settings["output.rebuild_recaps"]).toMatchObject({ value: 3, source: "default", defaultValue: 3 });
     expect(body.settings["launch.codex_login_shell"]).toMatchObject({ value: false, source: "default", defaultValue: false });
     expect(body.settings["ui.topology_remote_seats"]).toMatchObject({ value: false, source: "default", defaultValue: false });

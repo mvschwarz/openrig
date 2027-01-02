@@ -16,6 +16,7 @@ export const LATEST_READ = 12;
 /** What a link to one of OpenRig's own checks says. */
 export const OWN_CHECK_WHY = "This is one of OpenRig's own checks on the team's work, so it isn't shown as an item.";
 import { blockerOf, isOwnerHold } from "../../web/places/work/blocker.mjs";
+import { previewToken } from "../../web/places/apps/preview-id.mjs";
 import { proofChanged } from "../../web/places/work/proof-changed.mjs";
 import { HOST_ID } from "./machinefiles.mjs";
 import fs, { machineBase, machinePathOf, setMachineReads, machinesUnread, noteMachineRead, machineDown, KEEP_MS, forgetReads, throttle, listingSig } from "./lib/hostfs.mjs";   // this machine's disk, or a paired machine's shared folder through home's Core (read only)
@@ -726,6 +727,11 @@ function questionAndAnswer(it) {
 export const evidenceTargetForResult = (text) => {
   const app = /^App:\s*([a-z0-9][a-z0-9-]{0,63})\s*$/i.exec(text);
   if (app) return { kind: "app", label: text, ref: app[1] };
+  // A running preview of the team's work (preview-service.mjs): a result that STARTS "Preview: <project>/<branch>" opens it in Apps; the
+  // rest of the result stays its text (agents write the line inline). No registry check: the preview's own page says what's
+  // true when it opens (running, stopped, removed or not known here), so the link is never withheld.
+  const pv = previewToken(text);
+  if (pv) return { kind: "preview", label: `Preview: ${pv.id}`, ref: pv.id, ...(pv.rest.trim() ? { rest: pv.rest.trim() } : {}) };
   if (/^Branch:/i.test(text)) return { kind: "text", label: text, ref: null };
   const e = evidenceTarget(text);
   return e.kind === "path" && !/\.(?:[a-z0-9]{1,12})(?:#.*)?$/i.test(e.ref) && !/^\[/.test(text) ? { kind: "text", label: text, ref: null } : e;
@@ -1732,6 +1738,13 @@ export async function handle(req, res, args) {
     // OpenRig's own checks (the stuck sweep, wake escalations) are never items, so a link to one says what it is
     // instead of 'couldn't be read'.
     if (!it) return systemRow(one.body) ? json(res, 200, { ok: false, own: true, why: OWN_CHECK_WHY }) : json(res, 503, { ok: false, why: "This item couldn't be read." });
+    // A held reply to a request row: its asker is that row's sender, read now on the machine that has it, so its asker sees only the wait here too.
+    if (it.heldReply && !it.heldReply.asker && it.heldReply.for) {
+      const q = await Promise.resolve(at(`/api/queue/${encodeURIComponent(it.heldReply.for)}`)).catch(() => null);
+      const asker = q?.status === 200 && typeof q.body?.sourceSession === "string" ? q.body.sourceSession : null;
+      // Projected again from the raw item with its asker known: c.item gave the wait to anyone but its owner while the asker wasn't known.
+      if (asker) { const raw = (c.rawItem ?? c.item)(one.body); for (const k of Object.keys(it)) delete it[k]; Object.assign(it, c.hideHeld({ ...raw, heldReply: { ...raw.heldReply, asker } })); }
+    }
     it.stream = c.stream(it.workstream);
     // Work's item page: Core's own stuck record and where the item is in its workflow, as the list says them (stuckOf, stepsFor).
     const stuck = stuckOf(one.body); if (stuck) it.stuck = stuck;

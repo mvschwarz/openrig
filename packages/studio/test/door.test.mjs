@@ -184,6 +184,24 @@ test("a held queue conversion uses the admitted actor, not the person selected f
   }
 });
 
+// CodeRabbit on #5747: a sleeping agent's queue request goes as the admitted actor, with who acted beside the terminal's person, as a held
+// message's conversion does (door.md: attribution beside a fallback write).
+test("a sleeping agent's queue request behind a door uses the admitted actor, and records who acted beside the terminal's person", async (t) => {
+  t.after(() => { globalThis.__door = {}; });
+  for (const [person, expected] of [["ada", "ada@external"], ["guest", "human@host"]]) {
+    globalThis.__door = { principal: { person, email: `${person}@example.test` } };
+    const s = await studio(t, { door: doorFile("cookie"), customer: "owner@team" });
+    const r = await fetch(`${s.origin}/api/studio/agents/dev-qa%40team/wake-request`, {
+      method: "POST", headers: { "content-type": "application/json", origin: s.origin, cookie: "s=ada; studio_person=owner" },
+      body: JSON.stringify({ text: "Check the draft", id: "0123456789abcdef01234567" }),
+    });
+    assert.equal(r.status, 200, await r.text());
+    const queued = s.core.writes.find(w => w.p === "/api/queue/create");
+    assert.equal(queued?.body.sourceSession, expected, `${person}: the admitted actor`);
+    assert.deepEqual(queued?.body.tags, person === "guest" ? ["studio-ask", "acted-by:guest@example.test"] : ["studio-ask"], `${person}: who acted, beside the terminal's person`);
+  }
+});
+
 test("held conversion keeps an admitted long guest email in full and retains the no-email fallback", async (t) => {
   t.after(() => { globalThis.__door = {}; });
   const address = `${"p".repeat(64)}@${Array(3).fill("a".repeat(60)).join(".")}.test`;

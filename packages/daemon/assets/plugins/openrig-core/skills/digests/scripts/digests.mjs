@@ -96,19 +96,23 @@ function cwdOf(pid) {
  * shared machine another user's Studio is never picked. Relative paths are resolved against that process's working folder. When this
  * user runs more than one Studio, it doesn't guess: it says so, and --studio/--config (or the env) choose.
  */
-/** A Studio UI host in `ps -o pid=,args=`: its pid, its folder (before server/host.mjs) and its --config. */
-const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+(?:.*\s)?(\S*?)server\/host\.mjs(?:\s.*?)?\s--config\s+(\S+)/;
-/** Any Studio host process, whatever its flags: one started with no --config (npm start's `node server/host.mjs`) reads studio-ui.json. */
-const STUDIO_HOST_ANY = /^\s*\d+\s+(?:\S*\/)?node\S*\s+(?:.*\s)?\S*?server\/host\.mjs(?:\s|$)/;
-/** How many Studio hosts this user runs, every one whatever its flags (findStudio's pattern reads only those naming a config, for their
- *  paths; this counts them all, and is counted even when flags or the environment name the Studio). Exactly one
- *  means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
+/** A Studio UI host in `ps -o pid=,args=`, whatever its flags: its pid, what comes before server/host.mjs (node's options, then its folder)
+ *  and its --config, or none (npm start's `node server/host.mjs` reads studio-ui.json in its working folder). ps joins the arguments with
+ *  spaces, so a space inside a path looks like a separator: the config runs to the next ` --flag` or the line's end (host.mjs reads the one
+ *  argument after --config and ignores the rest, and Core passes --config last); the folder is read in findStudio. */
+const STUDIO_HOST_LINE = /^\s*(\d+)\s+(?:\S*\/)?node\S*\s+((?:.*\s)?\S*?)server\/host\.mjs(?:\s(?:.*?\s)?--config\s+(.*?\S)(?=\s+--[A-Za-z]|\s*$))?(?:\s.*)?$/;
+/** Node options whose value is the next argument, so that argument is never the script's path. */
+const VALUE_OPTION = /(?:^|\s)(?:--import|--require|-r|--loader|--experimental-loader)\s+$/;
+/** How many Studio hosts this user runs, every one whatever its flags (counted even when flags or the environment name the Studio). Exactly
+ *  one means a live default socket in this user's home is that Studio's. Unknown (no process list): 0, so nothing is assumed. */
 export function studioHostsRunning({ uid = process.getuid?.(), ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
   let out = ""; try { out = uid === undefined ? "" : ps(); } catch { return 0; }
-  return out.split("\n").filter((l) => STUDIO_HOST_ANY.test(l)).length;
+  return out.split("\n").filter((l) => STUDIO_HOST_LINE.test(l)).length;
 }
 export function findStudio({ flags = {}, env = process.env, uid = process.getuid?.(), cwdOf: cwd = cwdOf, exists = fs.existsSync,
-  ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8" }) } = {}) {
+  // The list is this user's every process with its whole command line: over 1 MiB on a busy machine, past execFileSync's default buffer,
+  // which then throws ENOBUFS and the Studio reads as not found. Room to spare, and a failure is said.
+  ps = () => execFileSync("ps", ["-U", String(uid), "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }) } = {}) {
   // A setting from the environment that names a folder or file that's gone is stale, not a choice: a seat started before an update keeps
   // the old Studio's path after the update removes it. It's ignored, and the running Studio is found as if nothing were set. A --studio/--config flag is the caller's explicit choice and is kept as given.
   const live = (/** @type {string | undefined} */ p) => (p && exists(p) ? p : null);
@@ -120,36 +124,86 @@ export function findStudio({ flags = {}, env = process.env, uid = process.getuid
   let dir = flags.studio || (!flags.config || !envConfig || same(flags.config, envConfig) ? envDir : null) || null;
   let config = flags.config || (!flags.studio || !envDir || same(flags.studio, envDir) ? envConfig : null) || null;
   if (dir && config) return { dir, config };
-  let out = ""; try { out = uid === undefined ? "" : ps(); } catch { /* no process list: flags or env only */ }
-  const found = [];
+  let out = "", listWhy = "";
+  try { out = uid === undefined ? "" : ps(); } catch (e) { listWhy = `this user's running processes couldn't be read (${(/** @type {any} */ (e))?.code ?? (/** @type {any} */ (e))?.message ?? "unknown"})`; }
+  const found = [], readings = new Map();   // readings: each host's possible folders, which a chosen folder is matched against
   let seen = 0;   // Studio hosts running at all, including one whose folder can't be read
   for (const line of out.split("\n")) {
     const m = STUDIO_HOST_LINE.exec(line);
     if (!m) continue;
     seen++;
-    const rel = !m[2].startsWith("/") || !m[3].startsWith("/"), base = rel ? cwd(m[1]) : "/";
-    if (!base) continue;   // relative paths and no way to read where it runs: not this one
-    const d = path.resolve(base, m[2] || "."), c = path.resolve(base, m[3]);
+    const conf = m[3] ?? "studio-ui.json";   // no --config: host.mjs's own default, in its working folder
+    // The folder is the last word before server/host.mjs, unless that word is relative and an argument starting with "/" comes before it:
+    // then it may be a folder with a space in it (/opt/Team Space/ui), and each reading is kept. The host's own folder is the one reading
+    // that holds server/host.mjs; with none or several it's unknown (null), never a guess. A chosen folder is matched against every reading.
+    const before = m[2], word = before.slice(before.search(/\S*$/));
+    // A longer reading starts only where the script path could: not at the value of a node option that takes one (--import <file>), and
+    // never one that needs "." or ".." to be a folder, which resolving would fold into another real folder.
+    const longer = [...before.matchAll(/(^|\s)(?=\/)/g)].map((x) => x.index + x[1].length).filter((i) => !VALUE_OPTION.test(before.slice(0, i)))
+      .map((i) => before.slice(i)).filter((r) => !r.split("/").some((s) => s === "." || s === ".."));
+    const spaced = word !== "" && !word.startsWith("/") && longer.length > 0;
+    const base = !word.startsWith("/") || !conf.startsWith("/") ? cwd(m[1]) : "/";
+    if (!conf.startsWith("/") && !base) continue;   // a relative config and no way to read where it runs: not this one
+    const all = [...(spaced ? longer : []), ...(base ? [path.resolve(base, word || ".")] : [])].map((r) => path.resolve(r));
+    if (!all.length) continue;   // a relative folder and no way to read where it runs: not this one
+    const held = spaced ? all.filter((r) => exists(path.join(r, "server", "host.mjs"))) : all;
+    const d = held.length === 1 ? held[0] : null, c = path.resolve(base || "/", conf);
     // pid: the host's, so its working folder can be read when its config names a relative folder (hostCwd).
-    if (!found.some((f) => f.dir === d && f.config === c)) found.push({ dir: d, config: c, pid: m[1] });
+    if (!found.some((f) => f.dir === d && f.config === c)) { const f = { dir: d, config: c, pid: m[1] }; found.push(f); readings.set(f, all); }
   }
   // Several Studios and none named: the one OpenRig itself runs (its config is in OpenRig's own Studio folder, the one Core names to its
   // seats) is this machine's Studio; another (a test copy, an older UI) is chosen only by name.
   if (found.length > 1 && !(dir || config)) {
     const mine = found.filter((f) => f.config === coreStudioConfig(env));
     if (mine.length === 1) return mine[0];
-    return { dir: null, config: null, why: `This user runs ${found.length} Studios (${found.map((f) => f.dir).join(", ")}); choose one with --studio and --config.` };
+    return { dir: null, config: null, why: `This user runs ${found.length} Studios (${found.map((f) => f.dir ?? "a folder whose name couldn't be told").join(", ")}); choose one with --studio and --config.` };
   }
-  const pick = found.find((f) => (!dir || f.dir === dir) && (!config || f.config === config)) ?? (found.length === 1 ? found[0] : null);
+  // The one running Studio is taken only when nothing chose one: a chosen config (or folder) takes only the host running THAT one, never
+  // another instance's code with this config.
+  // A host's own folder is matched first; its other readings (a folder with a space that the files couldn't confirm) only after that.
+  const fits = (f, loose) => (!dir || (loose ? readings.get(f) ?? [] : [f.dir]).some((r) => same(dir, r))) && (!config || same(config, f.config));
+  const pick = found.find((f) => fits(f, false)) ?? found.find((f) => fits(f, true)) ?? (found.length === 1 && !dir && !config ? found[0] : null);
+  // A choice that found no running host to complete it says what was looked for, never "the validator is missing".
+  const miss = !pick && (dir ? !config : !!config) ? `no Studio running here uses ${config ?? dir}${listWhy ? ` (${listWhy})` : ""}; pass both --studio <its code folder> and --config <its studio-ui.json>.`
+    : !pick && !dir && !config && listWhy ? `${listWhy}, so the running Studio wasn't found; pass --studio and --config.` : "";
+  // No Studio host running at all (the list was read): it's restarting after an update, said as the wait, even with half a choice set.
+  if (miss && !seen && out && !listWhy) return { dir: dir ?? null, config: config ?? null, notRunning: true };
+  if (miss) return { dir: dir ?? null, config: config ?? null, why: miss };
   // No Studio running and none named: it's most often restarting after an update. That's said as "try again
   // shortly", never as a setup gap to ask the person about.
   return { dir: dir ?? pick?.dir ?? null, config: config ?? pick?.config ?? null, ...(pick ? { pid: pick.pid } : {}), ...(!dir && !config && !seen && out ? { notRunning: true } : {}) };
 }
 
+// openrig-home rule (the one copy every file holds unchanged: openrig-core hooks/scripts/openrig-home.cjs; a test compares them)
+function userHomeOf(env = process.env, platform = process.platform) {
+  const home = typeof env.HOME === "string" && env.HOME.trim() !== "" ? env.HOME
+    : platform === "win32" && typeof env.USERPROFILE === "string" && env.USERPROFILE.trim() !== "" ? env.USERPROFILE : "";
+  if (home) return home;
+  try { return os.userInfo().homedir || ""; } catch { return ""; }
+}
+function openrigHomeOf(env = process.env, platform = process.platform) {
+  for (const key of ["OPENRIG_HOME", "RIGGED_HOME"]) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return path.join(userHomeOf(env, platform), ".openrig");
+}
+// end openrig-home rule
+
+/** Where setup keeps the reminder specs it registers: --spec-dir, else digests in OpenRig's home. */
+export function digestSpecDir(flags = {}, env = process.env) {
+  return flags["spec-dir"] || path.join(openrigHomeOf(env), "digests");
+}
+
 /** The config of the Studio OpenRig itself runs: <OpenRig's Studio folder>/.runtime/core/studio-ui.json, as Core gives its seats
  *  (OPENRIG_STUDIO_DIR, else <OPENRIG_HOME, else ~/.openrig>/studio). */
-export const coreStudioConfig = (env = process.env, home = os.homedir()) =>
+export const coreStudioConfig = (env = process.env, home = userHomeOf(env)) =>
   path.resolve(env.OPENRIG_STUDIO_DIR || path.join(env.OPENRIG_HOME || env.RIGGED_HOME || path.join(home, ".openrig"), "studio"), ".runtime", "core", "studio-ui.json");
+
+/** A lookup that found no Studio code, in what was looked for (never "the validator is missing"). @param {{ dir: string | null }} where */
+export const notFoundWhy = (where) => (where.dir
+  ? `${where.dir} doesn't hold Studio's code (no server/places/lib/briefing.mjs); pass the running Studio's code folder with --studio, and its --config.`
+  : "No Studio was found here; pass --studio <its code folder> and --config <its studio-ui.json>.");
 
 /** What a seat reads when no Studio is running here and none was named: a wait, not a question for the person. */
 export const STUDIO_NOT_RUNNING = "Studio isn't running on this machine right now: it's most likely restarting after an update. Wait two minutes, then run this same command again, up to three times. Only if it still isn't running, say so in one line to whoever sent your reminder. Don't ask the person, and don't write a page by hand instead.";
@@ -218,12 +272,24 @@ export function configOf(configFile, home = os.homedir(), cwd = null) {
 }
 
 /** The editions folder and Studio's data folder, the way Studio reads them from its config. */
+/** Studio's own editions-folder rule (server/places/lib/briefing.mjs editionsDir), for when Studio's code isn't found: the same config
+ *  gives the same folder, so a post is still saved where Studio will read it. A test compares the two. */
+export function editionsDirOf(cfg) {
+  const e = cfg?.home?.editions ?? null;
+  const roots = cfg?.roots ?? {};
+  const root = e?.root || Object.keys(roots)[0];
+  const rel = e?.path ?? "project/briefings";
+  if (!root || !roots[root]) return { why: "This machine has no folder for briefings set up." };
+  if (!String(rel).split("/").filter(Boolean).every((s) => /^[\w. -]+$/.test(s) && s !== "." && s !== "..")) return { why: "The briefings folder setting isn't a plain path." };
+  return { dir: path.join(roots[root], ...String(rel).split("/").filter(Boolean)), root, path: rel };
+}
 export function foldersOf(studio, configFile, flags = {}, home = os.homedir(), cwd = null) {
   let c = {};
   if (configFile) { try { c = JSON.parse(fs.readFileSync(configFile, "utf8")); } catch { c = {}; } }
   const abs = absOf(home, cwd);
   const roots = Object.fromEntries(Object.entries(c.roots ?? {}).map(([k, p]) => [k, abs(p)]));
-  const picked = studio?.editionsDir ? studio.editionsDir({ home: c.home, roots }) : { why: "Studio's folder rule isn't available here." };
+  const picked = studio?.editionsDir ? studio.editionsDir({ home: c.home, roots })
+    : configFile ? editionsDirOf({ home: c.home, roots }) : { why: "Studio's code wasn't found, so its folder rule isn't here: pass --folder, or --studio and --config." };
   const editions = flags.folder ? path.resolve(flags.folder) : picked.dir ?? null;
   const data = dataDirOf(c, home, cwd);
   return { editions, data, why: editions ? null : picked.why ?? "No editions folder: pass --folder or --config." };
@@ -1112,11 +1178,14 @@ async function main(argv) {
     if (!folders.editions) { console.error(`digests: ${folders.why}`); process.exit(1); } };
   if (where.why) console.error(`digests: ${where.why}`);
   else if (where.notRunning) console.error(`digests: ${STUDIO_NOT_RUNNING}`);
-  else if (!studio) console.error("digests: Studio's validator isn't on this machine (no Studio UI folder found; pass --studio). Files are written unchecked, and Studio shows a wrong one as unreadable, with every reason.");
+  else if (!studio) console.error(`digests: ${notFoundWhy(where)}${folders.editions ? " Files are written unchecked, and Studio shows a wrong one as unreadable, with every reason." : ""}`);
 
   // ---- the Press ----
   if (["post", "journal", "front-page"].includes(what) && (verb === "draft" || verb === "write")) {
     const press = await loadPress(where.dir);
+    // No Studio found is a lookup miss, not an old Studio: a post is still saved as today's team digest where its folder is known, and said
+    // as unchecked and not on the Press, with what was looked for and the remedy. Never "from before the Press" for a lookup miss.
+    const missed = !press && !studio ? `${where.why || notFoundWhy(where)}` : "";
     const cfg = cfg0, pf = pressFolderOf(press, cfg, flags);
     // The daily posts' records: in Studio's data folder, never in a Files root. Unknown data folder: none (windows start at the last post).
     const records = dailyRecordsOf(folders.data);
@@ -1195,7 +1264,7 @@ async function main(argv) {
       // never to this machine's own.
       const saved = [flags.tz, cfg?.timeZone].find((z) => typeof z === "string" && z && validZone(z)) ?? null;
       // The reminders (the location's front page, this pod's 05:00 post) are the writer's own team's matter, never another rig's.
-      const frontPage = other ? null : postFrontPage({ press: !!press && cfg.pressDuties !== false, pod: p, run: rigRun, register: (args) => rigRun(args), registerAs: (who, args) => rigRun(args, registrarEnv(who)), update: (id, secs, spec) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--spec", spec, "--json"]), tz, saved, specDir: flags["spec-dir"] || path.join(os.homedir(), ".openrig", "digests"), config: flags.config ?? null });
+      const frontPage = other ? null : postFrontPage({ press: !!press && cfg.pressDuties !== false, pod: p, run: rigRun, register: (args) => rigRun(args), registerAs: (who, args) => rigRun(args, registrarEnv(who)), update: (id, secs, spec) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--spec", spec, "--json"]), tz, saved, specDir: digestSpecDir(flags), config: flags.config ?? null });
       // This pod's post reminder stays at 05:00 in the owner's zone (a reminder registered at another time moves there on its next post).
       // Another rig's team: its reminder (naming it whole) reminds the writer, so the writer's own reminder for it is the one settled.
       try { if (p.me && (other || p.me === leadOf(p))) settlePost({ run: rigRun, update: (id, secs) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--json"]), pod: p.pod, lead: p.me, tz, now: nowMs, ...(other ? { rig, host } : {}) }); } catch { /* next time */ }
@@ -1209,7 +1278,7 @@ async function main(argv) {
         ...(empty && !wl.length ? { quiet: waiting.why ? `Nothing your team finished or moved today. Whether anything waits on a person isn't known (see notes): write the quiet-day post and say "Needs you wasn't checked for this post: open Needs you to see what's waiting on you." in place of the waiting line. ${QUIET_WORDS.howTo}`
           : `Nothing your team finished or moved today. Write the quiet-day post: ${QUIET_WORDS.howTo}`,
           waitingOnYou: (waiting.needs ?? []).map((n) => ({ ...(n.ref ? { ref: n.ref } : {}), title: n.title ?? n.ref ?? n.kind ?? "A question", link: n.link })) } : {}),
-        ...(press ? {} : { notes: [...(draft.notes ?? []), "This Studio is from before the Press: write post will file it as today's team digest."] }) });
+        ...(press ? {} : { notes: [...(draft.notes ?? []), missed ? `Studio wasn't found here (${missed}), so write post will save it as today's team digest, unchecked, and it won't be on the Press.` : "This Studio is from before the Press: write post will file it as today's team digest."] }) });
     }
     if (verb === "write" && !arg) { console.error(`write ${what} <file>`); process.exit(2); }
     if (what === "post") {
@@ -1223,11 +1292,15 @@ async function main(argv) {
       }
       const why = [...postGaps(draft), ...unmarked(draft)]; if (why.length) { console.error(`digests: not written:\n- ${why.join("\n- ")}`); process.exit(1); }
       if (!press) {   // an older Studio version without the Press: the same day, as its team digest
-        need(); console.error("digests: this Studio is from before the Press, so the post is filed as today's team digest.");
-        const team = { schema: SCHEMA, kind: "team", date: draft.date, team: draft.team, author: draft.author, lines: draft.lines, ...(draft.label ? { label: draft.label } : {}) };
-        const got = writeNext(path.join(folders.editions, "teams", draft.team), team, { studio });
+        need(); console.error(missed ? `digests: ${missed} The post is saved as today's team digest instead, unchecked; it isn't on the Press.` : "digests: this Studio is from before the Press, so the post is filed as today's team digest.");
+        // A manual post needn't name a team: it's filed under the id it would have on the Press (from its title; Studio's team ids are at
+        // most 40), else "team", and the line says so.
+        const named = typeof draft.team === "string" && draft.team.trim() !== "";
+        const home = named ? draft.team : slugOf(draft.id)?.slice(0, 40).replace(/-+$/, "") ?? "team";
+        const team = { schema: SCHEMA, kind: "team", date: draft.date, team: home, author: draft.author, lines: draft.lines, ...(draft.label ? { label: draft.label } : {}) };
+        const got = writeNext(path.join(folders.editions, "teams", home), team, { studio });
         if (got.invalid) { console.error(`digests: not written:\n- ${got.invalid.join("\n- ")}`); process.exit(1); }
-        return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}`);
+        return say(`Written: ${got.file}${got.checked ? " (checked with Studio's own rules)" : " (unchecked)"}${missed ? ". It's a team digest, not a Press post: Studio wasn't found, so the Press wasn't reached." : ""}${named ? "" : `${missed ? " " : ". "}The post names no team, so it's filed as team "${home}".`}`);
       }
       if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
       const id = slugOf(draft.id) ?? slugOf(draft.team) ?? "team";
@@ -1238,7 +1311,7 @@ async function main(argv) {
     }
     // No Studio chosen (several run and none was named) isn't an old Studio: that's said above, and nothing is claimed about the Press.
     if (!press && where.why) { console.error("digests: nothing was read or written."); process.exit(1); }
-    if (!press) { console.error("digests: this Studio is from before the Press, so it has no journals or front page. Nothing was written."); process.exit(1); }
+    if (!press) { console.error(missed ? `digests: ${missed} Nothing was written.` : "digests: this Studio is from before the Press, so it has no journals or front page. Nothing was written."); process.exit(1); }
     if (!pf.dir) { console.error(`digests: ${pf.why}`); process.exit(1); }
     if (verb === "write") return say1(filePage(pf.dir, fs.readFileSync(arg, "utf8"), what, press));
     if (what === "journal") {
@@ -1321,7 +1394,7 @@ async function main(argv) {
     // Core records its CLI caller ahead of --registered-by. Only the registration child runs as the explicit registrar;
     // discovery, writer selection, kept-job updates and an ordinary setup keep the calling seat's identity.
     const registrationEnv = flags["registered-by"] ? registrarEnv(registeredBy) : { ...process.env };
-    const specDir = flags["spec-dir"] || path.join(os.homedir(), ".openrig", "digests");
+    const specDir = digestSpecDir(flags);
     let r;
     // Another rig's team (--rig, --host): its reminder names it whole, and its posts are written by the seat named here.
     const host = flags.host == null ? null : String(flags.host), rig = flags.rig == null ? null : String(flags.rig);

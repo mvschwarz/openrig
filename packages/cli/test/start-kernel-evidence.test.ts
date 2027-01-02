@@ -162,21 +162,20 @@ describe("rig start while daemon start restores an existing kernel", () => {
   });
 
   // A boot that started some of its seats keeps the kernel rig, and a daemon start doesn't boot a kernel that already exists.
-  // Whole-rig restore refuses while any of its seats runs, so with some running, each other seat comes back on its own.
+  // Whole-rig restore leaves a seat that already runs as it is and restores the rest, so it's the one command to give.
   it("a failed kernel whose rig is still there points to its seats and rig up kernel --existing; an unreadable rig list keeps the restart", async () => {
     const kept = await run("bootstrap_failed", 200, 200, {}, false, "fixture detail", false, [{ id: "k1", name: "kernel", nodeCount: 4 }]);
-    expect(kept.errors).toContain("Fix: deal with the kernel's reason above, then check its seats with `rig ps --nodes --rig kernel`. If none of "
-      + "them runs, bring them back with `rig up kernel --existing` (its rig is still there, and a kernel that already exists comes back that "
-      + "way, not with a daemon restart). If some run, that restores nothing while they do: bring back each seat that doesn't run with "
-      + "`rig launch kernel <seat>`, one seat per command. Then rerun: rig start");
+    expect(kept.errors).toContain("Fix: deal with the kernel's reason above, then bring its seats back with `rig up kernel --existing` (its rig "
+      + "is still there, and a kernel that already exists comes back that way, not with a daemon restart). A seat that already runs is left "
+      + "as it is and named. Check the seats with `rig ps --nodes --rig kernel`. Then rerun: rig start");
     expect(kept.errors).not.toContain(DAEMON_RESTART_HINT);
     expect(kept.logs).not.toContain("rigs to restore");
     expect(kept.exitCode).toBe(1);
     // A rig list that can't be read doesn't say whether the kernel rig is still there: both ways are given, never a guess.
     const unreadable = await run("bootstrap_failed", 200, 503);
     expect(unreadable.errors).toContain("Fix: deal with the kernel's reason above. Whether the kernel rig is still there couldn't be read: "
-      + "check with `rig ps --nodes --rig kernel`. If it's listed and none of its seats runs, bring them back with `rig up kernel --existing`; "
-      + "if some run, bring back each seat that doesn't run with `rig launch kernel <seat>`, one seat per command. If it isn't listed, "
+      + "check with `rig ps --nodes --rig kernel`. If it's listed, bring its seats back with `rig up kernel --existing` (a seat that already "
+      + "runs is left as it is and named). If it isn't listed, "
       + `restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}). Then rerun: rig start`);
   });
 });

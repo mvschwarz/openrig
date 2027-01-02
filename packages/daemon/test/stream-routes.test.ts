@@ -341,6 +341,24 @@ describe("stream routes", () => {
     }
   });
 
+  it.each(["sse", "watch"])("GET /api/stream/%s replays the latest 50 items in order before live items", async (route) => {
+    for (let i = 0; i < 52; i++) {
+      store.emit({ sourceSession: "alice@rig", body: `history ${i}` });
+    }
+    const res = await app.request(`/api/stream/${route}`);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    try {
+      for (let i = 2; i < 52; i++) {
+        expect(decoder.decode((await reader.read()).value)).toContain(`"body":"history ${i}"`);
+      }
+      store.emit({ sourceSession: "alice@rig", body: "live" });
+      expect(decoder.decode((await reader.read()).value)).toContain('"body":"live"');
+    } finally {
+      await reader.cancel();
+    }
+  });
+
   it.each(["sse", "watch"])("GET /api/stream/%s sends backfill and live items without replay duplicates", async (route) => {
     store.emit({ sourceSession: "alice@rig", body: "history" });
     const list = store.list.bind(store);

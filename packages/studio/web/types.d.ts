@@ -119,6 +119,11 @@ export interface Item {
   title: string | null;
   /** Core's permission ask: "<agent> asks to run:" and its command, drawn as code on the card. */
   permission?: { lead: string; command: string };
+  /** A held reply (tags held-reply + question 'send'): the request it answers (for), its asker (a chat's, or read from that request), and
+   *  the agent holding the words. */
+  heldReply?: { for: string | null; asker: string | null; agent: string };
+  /** A held reply its asker reads: only the wait, nothing to press. */
+  heldWait?: boolean;
   network?: { from: string | null; fromId?: string; to?: string | null; toId?: string };
   /** Whoever asked has left (a network agent removed from its network, say): the server's words for the card's note. A Decline then tells
    *  nobody, and there's no one to ask. */

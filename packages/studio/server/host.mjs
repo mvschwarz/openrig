@@ -15,6 +15,7 @@ import { REMOVE_WORDS, removeRefusal, refusalError, recordRemoval, removedIds, c
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
 import { homedir, userInfo } from "node:os";
+import { openrigHome as resolveOpenRigHome, userHome } from "./openrig-home.mjs";
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -41,6 +42,7 @@ import { readNetworkRequests } from "./places/lib/network-requests.mjs";   // it
 import { actorOf as askActorOf, actedByOf, actedByTag, ASK_TAG } from "./places/machineask.mjs";   // attribution shared with held-message queue conversion
 import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.mjs";
 import { GROUPS } from "../web/kit/topology.mjs";   // the five groups a network agent can sit in
+import { seatSleepOf } from "../web/kit/agent-state.mjs";   // an agent asleep: Core's idle stop and its wake, from Core's own fields only
 import { seatKnowledge, seatFile, filesRefOf } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
@@ -57,6 +59,8 @@ import { closeWithFrame, sessionEnd, EXPIRED } from "./places/lib/ws-close.mjs";
 import { studioServer } from "./http-server.mjs";
 import { kernelMember, kernelNameOf } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
+import { previewService } from "./preview-service.mjs";
+import { slotsOf } from "./preview-gateway.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** Saving or typing a picture has one bounded wait at the host. */
@@ -277,7 +281,7 @@ export function configReloader(cfg, file, { statSync = fs.statSync, readFileSync
 
 /** The config's Files roots, each an absolute folder ("~" is the home folder), as loadConfig reads them and a reload re-reads them. */
 export function rootsOf(c, env = process.env) {
-  const home = env.HOME ?? "";
+  const home = userHome(env);
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
   const r = c?.roots;   // a plain object of names to folders; anything else names none, and a non-text folder is left out
   return r && typeof r === "object" && !Array.isArray(r) ? Object.fromEntries(Object.entries(r).filter(([, p]) => typeof p === "string" && p).map(([id, p]) => [id, abs(p)])) : {};
@@ -302,7 +306,7 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
   const c = JSON.parse(fs.readFileSync(file, "utf8"));
   const frontDoor = frontDoorOf(c.frontDoor);
   if (typeof c.localSocket === "string" && c.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
-  const home = env.HOME ?? "";
+  const home = userHome(env);
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
   return {
     port: Number(c.port ?? 9440),
@@ -361,6 +365,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     studioDir: c.studioDir ? abs(c.studioDir) : null,
     // The place servers: their data folder, the install's stable id, the Briefing editions folder; the person.
     dataDir: c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : null,
+    // A standalone config also has a durable preview journal, even when its other optional UI state is transient.
+    previewDataDir: c.dataDir ? abs(c.dataDir) : c.studioDir ? path.join(abs(c.studioDir), "data", "studio-ui") : path.join(path.dirname(path.resolve(file)), ".runtime", `previews-${path.basename(file)}`),
     daemonId: typeof c.daemonId === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(c.daemonId) ? c.daemonId : null,
     home: { editions: c.home?.editions && typeof c.home.editions.root === "string" ? { root: String(c.home.editions.root), path: String(c.home.editions.path ?? "") } : { root: "", path: "project/briefings/" } },
     person: typeof c.person === "string" && c.person ? c.person : null,
@@ -383,6 +389,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The SDK runtime serving the registered apps' pages and their providers (an SDK studio on loopback), proxied behind this origin.
     sdkRuntime: typeof c.sdkRuntime === "string" && /^http:\/\/127\.0\.0\.1:\d+$/.test(c.sdkRuntime) ? c.sdkRuntime : null,
     apps: Array.isArray(c.apps) ? c.apps.filter((a) => a && /^[a-z0-9][a-z0-9-]{0,63}$/.test(String(a.id ?? "")) && typeof a.name === "string") : [],
+    // Previews (preview-service.mjs): Core's slot list ({ slots: [{ port, origin, origins }] }); a desk Studio without one gets four.
+    previews: c.previews && typeof c.previews === "object" && !Array.isArray(c.previews) ? c.previews : null,
     // Core's report of what Tailscale Funnel puts on the public internet (written only when something is funneled): the daemon's
     // Tailscale version and each funnel's public origin, its local target and its handler (funnelOf).
     funnel: funnelOf(c.funnel),
@@ -491,7 +499,13 @@ export async function loadDoor(file, ctx, { check = checkDoorFile } = {}) {
   const h = await mod.default(ctx);
   if (!h || typeof h !== "object" || typeof h.admission?.http !== "function" || typeof h.admission?.upgrade !== "function") throw new Error(`the door ${file}: install() must return { admission: { http, upgrade } }: refusing to start`);
   if (h.close != null && typeof h.close !== "function") throw new Error(`the door ${file}: close must be a function: refusing to start`);
-  return { file: real, describe: typeof h.describe === "string" && h.describe ? h.describe.slice(0, 200) : real, admission: h.admission, close: h.close ?? (() => {}) };
+  // cookies: the names of the door's own sign-in cookies, so a preview on a host name the door shares never gets, sets or claims them.
+  const COOKIE_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
+  if (h.cookies != null && (!Array.isArray(h.cookies) || h.cookies.length > 32 || !h.cookies.every((n) => typeof n === "string" && COOKIE_NAME.test(n)))) {
+    throw new Error(`the door ${file}: cookies must be a list of up to 32 cookie names: refusing to start`);
+  }
+  return { file: real, describe: typeof h.describe === "string" && h.describe ? h.describe.slice(0, 200) : real, admission: h.admission, close: h.close ?? (() => {}),
+    cookies: h.cookies ? [...h.cookies] : [] };
 }
 /** A principal is any object (the SDK's isPrincipal): next(), next(null) or a non-object admits no one. */
 export const isPrincipal = (p) => p !== null && typeof p === "object";
@@ -957,6 +971,9 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
     lastActivity: iso(node.lastActivity) ?? iso(node.lastActivityAt), hostSelfId: str(node.hostSelfId, 120),
     // Core's own arbitrated activity (activityState.display), rendered as is, never re-arbitrated. null = not given.
     activity: startup ? "needs-input" : ["working", "idle", "needs-input", "unknown"].includes(node.activityState?.display) ? node.activityState.display : null,
+    // Asleep: Core stopped it while idle and new work wakes it (standbyStopped), or its wake is under way, waiting for room, or failed (Core's
+    // lifecycle word). The page says asleep, never Offline. Nothing else is ever read as asleep (kit agent-state.mjs).
+    ...((s) => (s ? { sleep: s } : {}))(seatSleepOf(node)),
     // Core saw a shell in front in the agent's pane, not the agent (agentLiveness not_verified, shell_foreground): its session runs, the
     // agent doesn't, so nothing in it will pick up a message. The cards and the agent page say "Not running", never Idle.
     // Where this machine offers no shell (noShell), that pane is a shell all the same, so the page offers Restart and no typing
@@ -1050,9 +1067,10 @@ const SEC = {
   "x-content-type-options": "nosniff", "referrer-policy": "same-origin",
 };
 /** The app page's headers: SEC, with frame-src also admitting the project app's own origin (one https origin from project.json,
- *  checked by projectAppOrigin) so Apps can frame it. Nothing else widens. */
+ *  checked by projectAppOrigin) so Apps can frame it, and each preview slot's origins. Nothing else widens. */
 export function pageSec(cfg, readFile) {
-  const o = [projectAppOrigin(cfg, readFile)].filter(Boolean);
+  // ...and each preview slot's exact origin (preview-gateway.mjs slotsOf: exact scheme, host and port, never a pattern).
+  const o = [projectAppOrigin(cfg, readFile), ...slotsOf({ previews: cfg.previews }, { port: cfg.port, frontDoor: cfg.frontDoor }).flatMap((s) => s.origins ?? [s.origin])].filter(Boolean);
   return o.length ? { ...SEC, "content-security-policy": SEC["content-security-policy"].replace("frame-src 'self'", `frame-src 'self' ${o.join(" ")}`) } : SEC;
 }
 const rosterReadWhy = (r, seat) => r?.why || r?.unread?.find((g) => g.rig === String(seat).split("@")[1])?.why || null;
@@ -1424,9 +1442,12 @@ const NOTICE_READS = 20, NOTICE_READ_MS = 2000, NOTICE_CACHE = 2000, NOTICE_UNMA
 const LIVE_VIEWER_MS = 2_000;
 /** p, or fallback once ms pass (p goes on; a rejection is the fallback). */
 const soonOr = (p, ms, fallback) => { let timer; return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise((ok) => { timer = setTimeout(ok, ms, fallback); })]).finally(() => clearTimeout(timer)); };
-export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, removeHuman: removeHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null } = {}) {
+export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, removeHuman: removeHumanOpt = null, onRoots = null, fullName: fullNameOpt = null, door: doorOpt = null, previews: previewsOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
+  // The machines place's kept names and each machine's last good agents, from <dataDir> at the start, so after a restart a slow machine's
+  // agents show as last seen before anything reads the place itself (a conversation opened first reads the same module).
+  try { machinesPlace.useDataDir?.(cfg.dataDir); } catch { /* kept for this run only */ }
   // This Studio has no sign-in: "desk" is its only mode. A config that names another one never gets here (loadConfig refuses it);
   // a host built without loadConfig refuses the same way.
   if (cfg.frontDoor !== undefined && cfg.frontDoor !== null && cfg.frontDoor !== "desk") throw new Error(`${NO_SIGNIN} (frontDoor is ${JSON.stringify(cfg.frontDoor)})`);
@@ -1448,6 +1469,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   if (theDoor) console.log(`studio-ui: door: ${theDoor.describe}`);
   const doorMs = Number.isFinite(cfg.doorTimeoutMs) && cfg.doorTimeoutMs > 0 ? cfg.doorTimeoutMs : DOOR_TIMEOUT_MS;
   const archive = createArchive(cfg);
+  const previews = previewsOpt ?? previewService(cfg, { reserved: theDoor?.cookies ?? [] });   // the team's running dev servers, each on its own origin (listening starts with the server)
   // A Work slice's folder for "Ask about": {root id, relative path} -> its absolute path inside that root (null if it isn't one), and back.
   // No "(", ")" or line breaks, so the reference line reads back exactly.
   const roots = cfg.roots ?? {};
@@ -1502,10 +1524,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const bearer = p.startsWith("/api/terminal/") ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     try {
       const r = await fetchImpl(cfg.daemon + p, { headers: { accept: "application/json", ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, signal: AbortSignal.timeout(timeoutMs) });
-      const out = { status: r.status, body: await r.json().catch(() => null) };
+      // A body that stalls until the wait runs out is a timeout too (the status came, the body didn't), never a status with no body; a body
+      // that isn't JSON stays a null body.
+      let body = null;
+      try { body = await r.json(); } catch (e) { if (/** @type {any} */ (e)?.name === "TimeoutError") return { status: 503, body: null, timedOut: true }; }
+      const out = { status: r.status, body };
       if (p === "/api/network/bindings" && out.status === 200) lastBindings = { at: now(), r: out };
       return out;
-    } catch { return { status: 503, body: null }; }
+      // No answer: its own wait ran out (timedOut: a slow machine, never an unreachable one) or the fetch failed (refused, DNS).
+    } catch (e) { return { status: 503, body: null, ...(/** @type {any} */ (e)?.name === "TimeoutError" ? { timedOut: true } : {}) }; }
   };
   // Live's reads beside the stream (live.mjs): what's usual (cached), bounded pages of the log, and where the viewer left off.
   // The seen point's writer makes its own folder (as the apps archive's does): nothing else is sure to have, with a bearer or the network
@@ -1544,6 +1571,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // in exactly that shape: tag studio-ask (and, for someone sending as another person, one acted-by:<who> tag naming who typed it), a
   // non-local hostId, nudge on, and no other field (no park, no route, no repo, no classes).
   const ASK_FIELDS = ["body", "destinationSession", "hostId", "nudge", "sourceSession", "summary", "tags"];
+  // A sleeping agent's queue request (the Conversation's "Send as a queue request"): one row to this computer's own seat, in exactly this
+  // shape: tag studio-ask with the existing optional acted-by metadata (as a held message's conversion), nudge on, no hostId (it stays here), its id from the page's (qitem-wake-<hex>, so a retry files the same).
+  const WAKE_ASK_FIELDS = ["body", "destinationSession", "nudge", "qitemId", "sourceSession", "summary", "tags"];
+  const wakeAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object" && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(WAKE_ASK_FIELDS)
+    && typeof b.qitemId === "string" && /^qitem-wake-[a-f0-9]{16,40}$/.test(b.qitemId) && Array.isArray(b.tags) && b.tags[0] === ASK_TAG
+    && (b.tags.length === 1 || (b.tags.length === 2 && actedByMetadata(b.tags[1]))) && b.nudge === true
+    && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
+    && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)
+    && typeof b.body === "string" && b.body.length >= 1 && b.body.length <= 4000 && typeof b.summary === "string" && b.summary.length <= 120;
   const studioAsk = (p, b) => p === "/api/queue/create" && !!b && typeof b === "object"
     && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(ASK_FIELDS)
     && Array.isArray(b.tags) && b.tags[0] === "studio-ask" && (b.tags.length === 1 || (b.tags.length === 2 && actedByMetadata(b.tags[1]))) && b.nudge === true
@@ -1703,7 +1739,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && typeof b.by === "string" && b.by.length <= 200;
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !retireHeld(p, body) && !heldAsk(p, body) && !appTurnOn(p, body) && !appAgentSet(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body) && !askOwnPersonWrite(p, body) && !answeredElsewhereWrite(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !retireHeld(p, body) && !heldAsk(p, body) && !appTurnOn(p, body) && !appAgentSet(p, body) && !contextCheck(p, body) && !contextPropose(p, body) && !decisionNotice(p, body) && !studioAsk(p, body) && !wakeAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body) && !relayedAnswer(p, body) && !askOwnPersonWrite(p, body) && !answeredElsewhereWrite(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;
@@ -2063,7 +2099,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return { ok: true, relaunched: out, woke };
   };
   // OPENRIG_HOME is Core's: the network key lives under it.
-  const openrigHome = cfg.openrigHome || process.env.OPENRIG_HOME || path.join(homedir(), ".openrig");
+  const openrigHome = cfg.openrigHome || resolveOpenRigHome();
   // Own computer (studio-reach.mjs): where this Studio answers, sent to each openrig.ai installation it's connected through, so
   // the owner's other Studios and openrig.ai can open it; and /.openrig/reach, which says which installations this Studio is. The reporter
   // starts with the listening server (handler.reach.start()), never in a host built for a test.
@@ -2241,6 +2277,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     goneSeats.set(seat, { gone, at: now() }); if (goneSeats.size > 200) goneSeats.delete(goneSeats.keys().next().value);
     return gone;
   };
+  /** Whether this seat is asleep by Core's own read now (its rig's nodes, fresh): true or false, or null when that can't be read. */
+  const seatAsleepNow = async (/** @type {string} */ seat) => {
+    const rig = String(seat).split("@")[1];
+    const nodes = rig ? await localNodes(new Set([rig]), { fresh: true, mark: false }).catch(() => null) : null;
+    const node = Array.isArray(nodes) ? nodes.find((n) => n?.canonicalSessionName === seat || n?.sessionName === seat) : null;
+    return node ? seatSleepOf(node)?.state === "asleep" : null;
+  };
   /** Whether this agent's terminal takes typing now: "on" everywhere a shell is allowed. Where this machine offers no shell (noShell), "gone"
    *  while its pane shows a shell, and "unknown" while that can't be read: a line this machine holds fails closed, so a pane that may be a
    *  shell never takes keys (the screen still streams). */
@@ -2291,7 +2334,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const PICK = "studio_person", pickRe = /(?:^|;\s*)studio_person=([^;]{1,200})/;
   const pickOf = (req) => { const m = pickRe.exec(String(req.headers.cookie ?? "")); try { return m ? decodeURIComponent(m[1]) : null; } catch { return null; } };
   // A Studio with no sign-in: the funnels Core reports reaching its own listeners (this port; port+1, which Core still reserves though
-  // Files no longer listens there) or the Studio SDK's supervisor on Core's SDK port (cfg.sdkRuntime: with no sign-in
+  // Files no longer listens there; each preview slot) or the Studio SDK's supervisor on Core's SDK port (cfg.sdkRuntime: with no sign-in
   // it admits a loopback Host as the owner, so a TCP forward there reaches the same work), where the marker can't guard. The SDK refuses
   // on its own side too; counting it here closes this page with the same band, so the person sees why. Core restarts Studio when its
   // funnels change, so it's worked out once, at the first request (the port is known by then).
@@ -2299,7 +2342,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const sdkPort = (() => { try { const u = new URL(String(cfg.sdkRuntime ?? "")); return u.port ? Number(u.port) : null; } catch { return null; } })();
   const exposed = () => {
     if (exposure) return exposure;
-    exposure = funnelExposure(cfg.funnel, [cfg.port, cfg.port + 1, ...(Number.isInteger(sdkPort) ? [sdkPort] : [])]);
+    exposure = funnelExposure(cfg.funnel, [cfg.port, cfg.port + 1, ...((previews?.slots ?? []).map((x) => Number(x?.port))), ...(Number.isInteger(sdkPort) ? [sdkPort] : [])]);
     if (exposure.length) console.error(`studio-ui: shared on the internet through Tailscale Funnel without a sign-in (${exposure.map((x) => x.origin || "an unreadable funnel").join(", ")}): closed until that's fixed`);
     return exposure;
   };
@@ -2764,6 +2807,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
+          // Asleep (Core stopped it while idle; new work wakes it): its Conversation stays open, so a message can be sent (and a queue request
+          // wakes it). Its history shows once it's awake (its record is read only from a running agent yet). Only a runtime whose
+          // conversation Studio reads (CHAT_RUNTIMES): sleeping never opens a tab it wouldn't offer awake (a Pi seat; CodeRabbit on #5747).
+          const sleepy = about.sleep && about.sleep.state !== "wake_failed" && a.conversationWhy === "not-running" && CHAT_RUNTIMES.has(a.app);
+          const open = sleepy ? (({ conversationWhy, ...rest }) => ({ ...rest, capabilities: { ...a.capabilities, conversation: true } }))(a) : a;
           // A node kept from before a failed read can be about an earlier session. Where the sessions aren't known, only a recent node counts.
           const session = sessions.get(a.id), same = session && node?.sessionStartedAt ? session === node.sessionStartedAt : !!node && now() - (nodeReadAt.get(node) ?? 0) < ENRICH_ALL_MS;
           const state = seatState(a.state, node, same);
@@ -2771,7 +2819,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // paths carry (box-chat's shared discovery hands over Core's raw nodes), so it costs no read of its own. Agents' tree and the
           // agent's page read the team by it; a Core without it leaves every team its rig name.
           const rigLabel = typeof node?.rigLabel === "string" ? str(node.rigLabel.trim(), 80) : null;
-          return { ...a, state, ...(state === "stopped" ? standbyOf(node) : {}), ...(name ? { name, seatName: a.name } : {}), ...(rigLabel ? { rigLabel } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          return { ...open, state, ...(state === "stopped" ? standbyOf(node) : {}), ...(name ? { name, seatName: a.name } : {}), ...(rigLabel ? { rigLabel } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.
@@ -3039,8 +3087,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const got = machineRead(m, reads[at] ?? null);
         if (got.machine) machines.push(got.machine);
         unknown.push(...got.unknown);
-        const lostRigs = reads[at]?.body?.unreadRigs;
-        if (!got.machine || got.machine.stale || (Array.isArray(lostRigs) && lostRigs.length > 0)) { if (excusable(m.id)) excused.push(m.id); else remoteUnread = true; }
+        // A read cut short of agents or rigs (recovery.mjs machineRead's cut, a rig that couldn't be read among them) didn't see every agent:
+        // unread, never a sure 0. A services-only cut is a whole agent count.
+        if (!got.machine || got.machine.stale || got.cut) { if (excusable(m.id)) excused.push(m.id); else remoteUnread = true; }
       });
       const before = unknown.length;
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
@@ -3340,8 +3389,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   const movedChat = (had) => ({ cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: "This agent's conversation changed. Checking again." });
   const latestOne = async (viewer, a, raw, had, deadline, labels = null) => {
-    // Its usage limit rides along (null: none), so an open page's note follows it; a rig that couldn't be read (no about) says nothing.
-    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null } : {}),
+    // Its usage limit and its sleep ride along (null: none), so an open page's note and state follow them (a wake that fails while it's
+    // open: CodeRabbit on #5747); a rig that couldn't be read (no about) says nothing.
+    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null, sleep: a.about.sleep ?? null } : {}),
       // Only for a seat Core's enrichment read (aboutOf's booleans); absent means unknown, and the page keeps what it shows.
       ...(typeof a.about?.agentGone === "boolean" ? { agentGone: a.about.agentGone } : {}), ...(typeof a.about?.shellBlocked === "boolean" ? { shellBlocked: a.about.shellBlocked } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
     if (a.why) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: a.why } };   // its rig couldn't be read
@@ -4150,6 +4200,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return r.ok ? json(res, 200, r) : json(res, r.code === "none" ? 404 : r.code === "too_large" ? 413 : 503, { ok: false, code: r.code,
           why: r.code === "none" ? "This app has no About page here." : r.code === "too_large" ? "This app's About page is too large to show here." : "Its About page couldn't be read just now." });
       }
+      // The team's previews (preview-service.mjs): past the door like every route here, so only an admitted person lists them or gets a
+      // ticket into one (the slot listeners themselves are guarded by that ticket; see handler.previewGuard).
+      if (p.startsWith("/api/studio/previews")) { const r = await previews.route(req, url); if (r) { if (r.html !== undefined) { res.writeHead(r.status, r.headers); return res.end(r.html); } return json(res, r.status, r.body); } }
       // An app's agent (the app skills contract): { seat: <agent's session> | null }. Any admitted person may pick or change it; Core records
       // who did (attribution only) and moves the app's skill from the old agent to the new one. The answer says what moved, for the line.
       const agm = p.match(/^\/api\/studio\/apps\/([a-z0-9][a-z0-9._-]{0,63})\/agent$/i);
@@ -4641,7 +4694,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           ?? (r && r.status === 404 ? PICTURE_WORDS.older(name) : PICTURE_WORDS.didntReach(seat));
         return json(res, r?.status && r.status < 500 ? r.status : 502, { ok: false, why });
       }
-      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|held|terminal|terminal-size|terminal-image|picture|typing|work|knows|told|check|propose|sessions|earlier)$/)
+      const m = p.match(/^\/api\/studio\/agents\/([^/]+)\/(conversation|send|held|terminal|terminal-size|terminal-image|picture|typing|work|knows|told|check|propose|sessions|earlier|wake-request)$/)
         ?? p.match(/^\/api\/studio\/agents\/([^/]+)\/(picture)\/(pasted-\d{8}T\d{6}-[a-z0-9]{1,12}\.(?:png|jpg|gif|webp))$/);
       if (m) {
         const id = decodeURIComponent(m[1]), what = m[2];
@@ -4961,7 +5014,43 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           // Core refuses a send while the seat is at its own prompt (needs-input, e.g. a selection_prompt). The page says
           // where to answer it instead of only "waiting for input".
           const waiting = code === 409 && (s?.needsInput === true || /needs[-_ ]?input|selection[-_ ]prompt|waiting for input/i.test(`${s?.result ?? ""} ${s?.code ?? ""} ${s?.reason ?? ""}`));
+          // Asleep, and this computer's OpenRig refused rather than woke it (it wakes a seat only for queue work yet): said as such, with the
+          // queue request that does wake it, and that updating lets messages wake it too. Only Core's own idle stop reads asleep (the last served
+          // roster's about.sleep); any other refusal is said as before. What it was about goes back too, for that queue request.
+          // The served roster can be older than this refusal (started since, then stopped by a person), so its asleep is confirmed from Core now;
+          // unread now, the refusal says Studio couldn't check, never the upgrade advice (CodeRabbit on #5747).
+          const servedAsleep = code === 409 && !waiting && agentsServed.good?.agents?.find((x) => x.id === id)?.about?.sleep?.state === "asleep";
+          const asleepNow = servedAsleep ? await seatAsleepNow(a.seat) : false;
+          if (asleepNow === true) return json(res, 409, { ok: false, asleep: true, cantWake: true, update: true, ...(line ? { about: line } : {}), why: s?.reason ?? "Not sent." });
+          if (asleepNow === null) return json(res, code, { ok: false, why: `${s?.reason ?? "Not sent."} Studio couldn't check whether it's asleep right now.` });
           return json(res, code, { ok: false, why: s?.reason ?? "Not sent.", ...(waiting ? { waiting: true } : {}) });
+        }
+        // A message to a sleeping agent its computer can't wake from a message yet: one queue request (which does wake it), sent as this
+        // computer's person (actorOf). The page's id makes a retry file the same request, never a second.
+        if (what === "wake-request" && req.method === "POST") {
+          // A write like any message to an agent: none where this Studio makes no changes (CodeRabbit on #5747).
+          if (cfg.writes !== true) return json(res, 403, { ok: false, why: "Sending to agents isn't turned on for this machine." });
+          let b; try { b = JSON.parse(await readBody(req) || "{}"); } catch { return json(res, 400, { ok: false, why: "Not a valid message." }); }
+          const text = String(b?.text ?? "").trim(), rid = String(b?.id ?? "");
+          if (!text || text.length > 4000 || !/^[a-f0-9]{16,40}$/.test(rid)) return json(res, 400, { ok: false, why: "That message can't go in the queue." });
+          // Recorded as the person acting here, as a held message's conversion is: someone admitted with no person of their own goes as the
+          // terminal's person, with who acted beside it (door.md; CodeRabbit on #5747).
+          const acting = await actingAs(req);
+          const who = askActorOf({ ...acting, entityId: acting.viewId, unattributed: acting.unregistered && acting.viewId === UNATTRIBUTED_VIEW });
+          const actedBy = actedByOf(acting, who);
+          const qitemId = `qitem-wake-${rid}`;
+          const q = await daemonPost("/api/queue/create", { body: text, destinationSession: a.seat, sourceSession: who, qitemId,
+            summary: text.split("\n")[0].slice(0, 120), nudge: true, tags: [ASK_TAG, ...(actedBy ? [actedByTag(actedBy)] : [])] }).catch(() => ({ status: 0, body: null }));
+          // A retry with the same id from the same person to the same seat gets Core's stored row back (200/201): filed once. Core's 409 for a
+          // repeated id is another party's, so it's never a delivery (CodeRabbit on #5747).
+          if (q.status === 200 || q.status === 201) return json(res, 200, { ok: true, request: qitemId });
+          // Core's 409 for a repeated id another party holds: its one real route is the seat's address changing between tries, with a row already
+          // filed under the old one, so it may be in a queue: unconfirmed, as a missing answer is (review on #5747).
+          const reused = q.status === 409 && (q.body?.error === "qitem_id_reuse" || q.body?.code === "qitem_id_reuse");
+          if (!q.status || q.status >= 500 || reused) return json(res, 502, { ok: false, unknown: true, why: "We couldn't confirm it went in the queue. Check its queue in Work before you send it again." });
+          // Core's definite refusal is a refusal (409), so the page keeps its words and the way to try again; only no answer or Core's 5xx is
+          // unknown (CodeRabbit on #5747).
+          return json(res, 409, { ok: false, why: "It wasn't put in the queue." });
         }
       }
       // No Files host: the roots read is an ordinary answer, 200 with the plain reason (no 503 in the browser console); the
@@ -5083,7 +5172,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (cfg.needsNotify === false && mirrorOn(cfg)) console.error("studio-ui: needsMirror is on but needsNotify is false, so the box's questions aren't copied to the network's Needs you");
     if (cfg.needsNotify === false || !coreNet || typeof net?.notifyOwner !== "function" || !cfg.dataDir) return;
     stopNotify = startNotify({ cfg, get: (p) => daemon(p), post: (p, b) => daemonPost(p, b), net, prompts: () => promptsOf((p) => daemon(p)), mirror: mirrorOn(cfg) }); }, stop: () => stopNotify() };
-  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.notesReminder = notesReminder; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); if (theDoor) Promise.resolve().then(() => theDoor.close()).catch(() => {}); notesReminder.stop(); };
+  // The preview slots' own listeners. Note: they are NOT behind the door. A door admits requests to Studio's own origins; a slot is a
+  // separate origin that serves the team's own app. What guards a slot instead: it serves nothing without
+  // its own HttpOnly cookie, which it gives only for a 2-minute HMAC ticket bound to that slot and preview, and a ticket comes only from
+  // /api/studio/previews/<id>/open, which IS behind the door. A slot also listens on 127.0.0.1 only. On top of that, the same Funnel
+  // marker refusal as Studio's, and while Studio is shared through Funnel where the marker can't guard (exposed), nothing at all.
+  handler.previewGuard = (req) => (req.headers?.[FUNNEL_MARKER] !== undefined ? PUBLIC_WORDS.api : exposed().length ? EXPOSED_WORDS.api : null);
+  handler.door = door; handler.reach = reach; handler.pressDuties = duties; handler.needsNotify = needsNotify; handler.notesReminder = notesReminder; handler.previews = previews; handler.close = () => { reach.stop(); duties.stop(); needsNotify.stop(); previews.close(); if (theDoor) Promise.resolve().then(() => theDoor.close()).catch(() => {}); notesReminder.stop(); };
   return handler;
 }
 
@@ -5866,6 +5961,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     const agents = attachHost(studioServer(), Object.assign(asAgent(handler), { upgrade: asAgent(handler.upgrade), door: async () => true }));
     agents.listen(cfg.agentPort, "127.0.0.1", () => console.log(`studio-ui: agent listener on http://127.0.0.1:${cfg.agentPort}/`));
   }
+  // Preview slots: each its own loopback listener and origin (preview-gateway.mjs); none unless configured or a desk.
+  if (handler.previews.enabled ?? handler.previews.slots.length) { handler.previews.listen(handler.previewGuard); console.log(`studio-ui: previews on ${handler.previews.origins().join(" ")}`); }
   // Outlive the edge's idle keep-alive (cloudflared keeps origin connections ~90 s), so it never reuses a socket Node just closed
   // (Node's 5 s default): that race gave rare one-off 502s. headersTimeout must exceed keepAliveTimeout.
   server.keepAliveTimeout = 95_000; server.headersTimeout = 96_000;

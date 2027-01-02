@@ -1068,6 +1068,85 @@ install:
     ]);
   });
 
+  it.each([false, true])("delivers selected Markdown spans in JSON=%s without a daemon", async (json) => {
+    process.env["OPENRIG_CONTEXT_SYSTEM_WORLD"] = "disabled";
+    daemon.answering = false;
+    writeFileSync(join(alphaRoot, "project.yaml"), `schema: openrig.project/v0alpha1
+kind: project
+id: alpha
+install:
+  intent: SPEC.md#intent
+  context: [NOTES.md#selected]
+`);
+    writeFileSync(join(alphaRoot, "SPEC.md"), "# Project\n## Intent\nChosen intent\n## Other\nOutside intent\n");
+    writeFileSync(join(alphaRoot, "NOTES.md"), "# Notes\n## Selected\nChosen context\n### Child\nNested context\n## Outside\nOutside context\n");
+    const result = await captureLogs(async () => {
+      await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--project", "alpha", "--deliver", ...(json ? ["--json"] : [])]);
+    });
+    expect(result.exitCode).toBeUndefined();
+    const text = result.logs.join("\n");
+    expect(text).toContain("Chosen intent");
+    expect(text).toContain("Chosen context");
+    expect(text).toContain("Nested context");
+    expect(text).not.toContain("Outside intent");
+    expect(text).not.toContain("Outside context");
+    if (json) expect(JSON.parse(text).pieces[1].content).toBe("## Selected\nChosen context\n### Child\nNested context");
+    expect(daemon.requests).toEqual([]);
+  });
+
+  it("delivers addressed mission and slice specs through the same reader", async () => {
+    const mission = join(alphaRoot, "missions", "alpha-active");
+    const slice = join(mission, "slices", "01-live-work");
+    writeFileSync(join(mission, "mission.yaml"), "schema: openrig.mission/v0alpha1\nkind: mission\ncomposition:\n  mission_markdown:\n    spec: SPEC.md#selected\n");
+    writeFileSync(join(slice, "slice.yaml"), "schema: openrig.slice/v0alpha1\nkind: slice\ncomposition:\n  slice_markdown:\n    spec: SPEC.md#selected\n");
+    for (const root of [mission, slice]) writeFileSync(join(root, "SPEC.md"), "## Selected\nChosen spec\n## Outside\nOutside spec\n");
+    const result = await captureLogs(async () => {
+      await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--project", "alpha", "--mission", "alpha-active", "--slice", "01-live-work", "--deliver", "--json"]);
+    });
+    expect(result.exitCode).toBeUndefined();
+    const specs = JSON.parse(result.logs.join("")).pieces.filter((piece: { address: string }) => piece.address.endsWith("SPEC.md#selected"));
+    expect(specs).toHaveLength(2);
+    expect(specs.map((piece: { content: string }) => piece.content)).toEqual(["## Selected\nChosen spec", "## Selected\nChosen spec"]);
+  });
+
+  it.each([
+    ["missing", "## Selected\nAvailable context\n## Outside\nOutside context\n", "matches no header"],
+    ["selected", "## Selected\nFirst context\n## Selected\nSecond context\n", "AMBIGUOUS"],
+    ["selected/", "## Selected\nAvailable context\n", "empty header segment"],
+  ])("warns and delivers the whole file for #%s in both formats", async (fragment, content, reason) => {
+    writeFileSync(join(alphaRoot, "project.yaml"), `schema: openrig.project/v0alpha1
+kind: project
+id: alpha
+install:
+  intent: SPEC.md
+  context: [NOTES.md#${fragment}]
+`);
+    writeFileSync(join(alphaRoot, "NOTES.md"), content);
+    for (const json of [false, true]) {
+      const result = await captureLogs(async () => {
+        await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--project", "alpha", "--deliver", ...(json ? ["--json"] : [])]);
+      });
+      expect(result.exitCode).toBeUndefined();
+      const warnings = json ? JSON.parse(result.logs.join("")).warnings.join("\n") : result.errLogs.join("\n");
+      expect(warnings).toContain(`NOTES.md#${fragment}`);
+      expect(warnings).toContain(reason);
+      expect(warnings).toContain("Available sections: #selected");
+      expect(warnings).toContain("The whole file was delivered");
+      if (json) {
+        const body = JSON.parse(result.logs.join(""));
+        expect(body.pieces[0].content).toBe("# Alpha project\n");
+        expect(body.pieces[1].content).toBe(content);
+      } else {
+        expect(result.logs).toContain("# Alpha project\n");
+        expect(result.logs).toContain(content);
+      }
+    }
+    const listed = await captureLogs(async () => {
+      await makeCommand().parseAsync(["node", "rig", "context", "work-install", "--project", "alpha", "--json"]);
+    });
+    expect(JSON.parse(listed.logs.join("")).warnings).toEqual([]);
+  });
+
   it("resolves an explicit slice by directory name or unique dotted id and refuses missing or ambiguous matches", async () => {
     const run = (slice: string) => captureLogs(async () => {
       await makeCommand().parseAsync([

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
+import { readClaudeDenyInsteadOfPrompting, readClaudePermissionRules } from "../src/domain/claude-permission-rules.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 
@@ -85,6 +86,25 @@ describe("expansion member fidelity", () => {
     }
     const node = setup.rigRepo.getRig(rig.id)!.nodes.find(n => n.logicalId === "qa.reviewer")!;
     expect(node.claudeTokenRef).toEqual({ label: token.label, tokenFile: token.file });
+    expect(bindings).toHaveLength(1);
+  });
+
+  it.each(["canonical", "camel", "single-add"])("%s preserves false prompt handling without creating a rule policy", async path => {
+    const rig = setup.rigRepo.createRig("prompt-rig");
+    if (path === "single-add") {
+      const seed = await setup.rigExpansionService.expand({ rigId: rig.id, pod: { id: "qa", label: "QA",
+        members: [{ id: "terminal", runtime: "terminal", agentRef: "builtin:terminal", profile: "none", cwd: "/synthetic" }], edges: [] } });
+      expect(seed.ok).toBe(true);
+      const response = await setup.app.request(`/api/rigs/${rig.id}/pods/qa/members`, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rigRoot: "/project/rig", member: { ...member(), claude_deny_instead_of_prompting: false } }) });
+      expect(response.status).toBe(201);
+    } else {
+      const response = await routeExpand(rig.id, { ...member(), [path === "camel" ? "claudeDenyInsteadOfPrompting" : "claude_deny_instead_of_prompting"]: false });
+      expect(response.status).toBe(201);
+    }
+    const node = setup.rigRepo.getRig(rig.id)!.nodes.find(n => n.logicalId === "qa.reviewer")!;
+    expect(readClaudeDenyInsteadOfPrompting(db, node.id)).toBe(false);
+    expect(readClaudePermissionRules(db, node.id)).toBeUndefined();
     expect(bindings).toHaveLength(1);
   });
 

@@ -115,9 +115,12 @@ describe("manual up while daemon start restores the kernel", () => {
             ? { rigResult: "fully_restored", keptDown: [{ logicalId, reason: "unclaimed, not started" }] }
             : { rigResult: "partially_restored", nodes: expect.arrayContaining([expect.objectContaining({ logicalId, status: "left_attached" })]) });
         } else {
-          // Which refusal it gets depends on the seat; the automatic restore's outcome is not one.
-          expect([404, 409], JSON.stringify(body)).toContain(response.status);
-          expect(body.warnings).toBeUndefined();
+          // The automatic restore's outcome no longer describes the rig, so the request is its own restore of the rig as it is
+          // now: the seat the automatic restore launched is live, so it's left as it is and named, nothing is launched again,
+          // and the automatic outcome isn't reported as this one.
+          expect(response.status, JSON.stringify(body)).toBe(200);
+          expect(JSON.stringify(body)).not.toContain("no second restore was started");
+          expect(body.leftInPlace, JSON.stringify(body)).toContainEqual(expect.objectContaining({ logicalId: "operator.agent" }));
         }
         expect(h.tmux.createSession).toHaveBeenCalledTimes(1);
         expect(h.tmux.killSession).not.toHaveBeenCalled();
@@ -132,8 +135,9 @@ describe("manual up while daemon start restores the kernel", () => {
       h.db.prepare("DELETE FROM nodes WHERE id = ?").run(h.node.id);
       const response = await h.up();
       const body = await response.json();
-      // With nothing left running an ordinary restore goes ahead; beside a running sibling it is refused.
-      expect(response.status, JSON.stringify(body)).toBe(beside === "sibling" ? 409 : 200);
+      // An ordinary restore goes ahead; beside a running sibling, that sibling's live session is left as it is and named.
+      expect(response.status, JSON.stringify(body)).toBe(200);
+      if (beside === "sibling") expect(body.leftInPlace?.length, JSON.stringify(body)).toBe(1);
       // Either way the removed seat isn't reported as resumed.
       expect(JSON.stringify(body)).not.toContain("no second restore was started");
       expect(body.nodes ?? []).not.toContainEqual(expect.objectContaining({ logicalId: "operator.agent", status: "resumed" }));

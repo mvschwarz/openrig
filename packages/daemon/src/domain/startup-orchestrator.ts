@@ -47,6 +47,7 @@ import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../ada
 import { join } from "node:path";
 import { guidanceFileIsLink, readFootprintAnswer, readGuidanceFile, routerLineSkipReason, type FootprintAnswer, type RouterLineWriteResult } from "./footprint-choice.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, describeSkillRouterFootprint, seatSkillsLineEdited, refusedSeatSkillsRootForNode, seatCatalogKeptNote, seatRouterKeptNote, seatSkillRejectionNotes, seatSkillPathsForNode, seatSkillPluginDirForNode, writeSeatSkillCatalog, writeSeatSkillRouter } from "./seat-skill-storage.js";
+import { claudeSideloadOffNotes, persistedActivityHooksSelected, pluginPathsOf, seatCorePluginSelection } from "./claude-core-plugin-env.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode } from "./seat-launch-additions.js";
 import { launchHeldMessagesNotice } from "./outbox-handler.js";
 import { claudeContextGuidanceFile, keptGuidanceSeatLine, seatGuidanceFile } from "./restore-guidance.js";
@@ -96,7 +97,8 @@ export type SigninContinuation = {
   /** The original failure's boundary, retained when a retry writes a newer failure. */
   cancellationAfterSeq?: number;
 };
-export type PendingStartupContext = { eventSeq: number; signinContinuation?: SigninContinuation } & (
+/** `claudeSideload`: launch.claude_sideload as the launch read it (#3245); absent in an event from before it was recorded. */
+export type PendingStartupContext = { eventSeq: number; claudeSideload?: boolean; signinContinuation?: SigninContinuation } & (
   | { mode: "fresh"; guidanceLaunchInstructions?: true; predecessorRecap?: HeldPredecessorRecap }
   | ({ mode: "fork" } & PendingForkContext)
 );
@@ -107,6 +109,7 @@ export function readPendingStartupContext(db: Database.Database, nodeId: string,
   if (!row) return null;
   const event = JSON.parse(row.payload);
   if (event.type !== "node.startup_failed" || event.sessionId !== sessionId) return null;
+  const sideload = typeof event.claudeSideload === "boolean" ? { claudeSideload: event.claudeSideload as boolean } : {};
   if (event.freshContextPending === true) {
     // The recap a refused start held, so the continuation types it once (it was never typed); see sendPredecessorRecap.
     const held = event.heldRecap as Partial<HeldPredecessorRecap> | undefined;
@@ -114,12 +117,12 @@ export function readPendingStartupContext(db: Database.Database, nodeId: string,
       && (held.why === "fallback" || held.why === "requested") ? { nativeId: held.nativeId, runtime: held.runtime, why: held.why } : undefined;
     const signinContinuation = event.signinContinuation
       ? { ...event.signinContinuation, cancellationAfterSeq: event.signinContinuation.cancellationAfterSeq ?? row.seq } : undefined;
-    return { eventSeq: row.seq, mode: "fresh", ...(signinContinuation ? { signinContinuation } : {}), ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}),
+    return { eventSeq: row.seq, mode: "fresh", ...sideload, ...(signinContinuation ? { signinContinuation } : {}), ...(event.guidanceLaunchInstructions === true ? { guidanceLaunchInstructions: true as const } : {}),
       ...(recap ? { predecessorRecap: recap } : {}) };
   }
   const fork = event.forkContextPending;
   if (typeof fork?.parentToken === "string" && fork.parentToken.trim() && typeof fork.isRestore === "boolean") {
-    return { eventSeq: row.seq, mode: "fork", parentToken: fork.parentToken, isRestore: fork.isRestore };
+    return { eventSeq: row.seq, mode: "fork", ...sideload, parentToken: fork.parentToken, isRestore: fork.isRestore };
   }
   return null;
 }
@@ -229,6 +232,9 @@ export interface StartupInput {
   nodeId: string;
   sessionId: string;
   binding: NodeBinding;
+  /** #3245: `launch.claude_sideload` as this launch applied it (the node launcher's result), so its startup and harness
+   *  launch apply the same. */
+  claudeSideload: boolean;
   adapter: RuntimeAdapter;
   plan: ProjectionPlan;
   resolvedStartupFiles: ResolvedStartupFile[];
@@ -335,6 +341,9 @@ export type StartupResult = {
   /** #4475 r2: startup's own final seat-catalog scan ran, so its rejection notes are in `warnings`. An early failure, or a
    *  catalog write that throws, leaves it unset. */
   seatCatalogScanned?: true;
+  /** The deny list a Claude harness launch was given (null: none), absent when nothing launched. `notApplied` says why the
+   *  saved list was left out. */
+  claudeDeniedMcpServersLaunched?: NonNullable<NodeBinding["claudeDeniedMcpServers"]> | { notApplied: string } | null;
 } & (
   | { ok: true; startupStatus: "ready"; continuityOutcome: "resumed" | "fresh" | "forked" | "rebuilt"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] };
     /** OPR.0.7.0.13 (router): what happened to the one-line bootstrap at this start, when the seat has one. */
@@ -354,6 +363,9 @@ export type StartupResult = {
      *  conversation. Not a failed resume: the conversation is unverified. */
     resumeUnproven?: true;
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence });
+
+/** What one start gathers on the way, whichever way it returns. */
+interface StartupScan { ran: boolean; deniedLaunched?: StartupResult["claudeDeniedMcpServersLaunched"] }
 
 interface StartupOrchestratorDeps {
   db: Database.Database;
@@ -559,16 +571,17 @@ export class StartupOrchestrator {
         isSessionIdentityAction(action) ? { ...action, value: current.value } : action) };
     }
     const warnings: string[] = [];
-    const scan = { ran: false };
+    const scan: StartupScan = { ran: false };
     const guidance: CodexGuidanceObservation | undefined = input.adapter.runtime === "codex" && !input.binding.codexGuidance ? {} : undefined;
     if (guidance) input = { ...input, binding: { ...input.binding, codexGuidance: guidance } };
-    const result = await this.startNodeWithWarnings(input, warnings, scan);
+    const result = await this.startNodeWithWarnings({ ...input, binding: { ...input.binding, claudeSideload: input.claudeSideload } }, warnings, scan);
     const guidanceWarning = guidance && codexGuidanceWarning(guidance);
     if (guidanceWarning) warnings.push(`${input.nodeId}: ${guidanceWarning}`);
-    return { ...result, ...(warnings.length ? { warnings: [...new Set(warnings)] } : {}), ...(scan.ran ? { seatCatalogScanned: true as const } : {}) };
+    return { ...result, ...(warnings.length ? { warnings: [...new Set(warnings)] } : {}), ...(scan.ran ? { seatCatalogScanned: true as const } : {}),
+      ...(scan.deniedLaunched !== undefined ? { claudeDeniedMcpServersLaunched: scan.deniedLaunched } : {}) };
   }
 
-  private async startNodeWithWarnings(input: StartupInput, warnings: string[], scan: { ran: boolean } = { ran: false }): Promise<StartupResult> {
+  private async startNodeWithWarnings(input: StartupInput, warnings: string[], scan: StartupScan = { ran: false }): Promise<StartupResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.startNodeWithWarnings(input, warnings, scan));
@@ -653,7 +666,7 @@ export class StartupOrchestrator {
     }
     // OPR.0.7.0.9: a Claude seat's own launch additions, the copies present in its seat storage; a missing copy is named.
     if (input.adapter.runtime === "claude-code" && !input.binding.launchAdditions) {
-      const { additions, missing, refused } = seatLaunchAdditionsForLaunch(this.db, input.nodeId);
+      const { additions, missing, refused } = seatLaunchAdditionsForLaunch(this.db, input.nodeId, input.claudeSideload !== false);
       if (additions) input = { ...input, binding: { ...input.binding, launchAdditions: additions } };
       for (const file of missing) warnings.push(`${input.sessionName ?? input.nodeId}: seat_launch_addition_missing: ${file} is not in this seat's storage; launched without it`);
       for (const reason of refused) warnings.push(`${input.sessionName ?? input.nodeId}: seat_launch_addition_refused: ${reason}; launched without it`);
@@ -867,9 +880,19 @@ export class StartupOrchestrator {
     // OPR.0.7.0.13 (router): the seat's one generated router skill, after every pre-launch skill writer, so it lists
     // every skill the seat starts with. A router that can't be written is this seat's named result; the launch goes on.
     const routerSeatSkills = input.adapter.runtime === "claude-code" ? seatSkillPathsForNode(this.db, input.nodeId) : codexSeatSkills;
+    // #3245: a Claude seat launched with launch.claude_sideload off reads its router and catalog as files, and both list
+    // openrig-core's skills where the vendored plugin keeps them. A fresh launch hasn't saved its startup context yet, so
+    // its own plan says what it selected, even an empty one. A launch that projects nothing and keeps its saved context reads
+    // the saved one: a restore, or a native resume (a pod-aware one passes isRestore false, with its token).
+    const sideloadOff = input.adapter.runtime === "claude-code" && input.claudeSideload === false;
+    const keepsSavedContext = input.isRestore || input.preserveStartupContext === true || Boolean(input.resumeToken);
+    const ownSelection = input.plan.entries.length > 0 || !keepsSavedContext;
+    const coreDir = sideloadOff ? seatCorePluginSelection({ id: input.nodeId, runtime: "claude-code" }, this.db,
+      ownSelection ? pluginPathsOf(input.plan.entries) : undefined) : undefined;
+    const extraSkillsRoots = coreDir ? [join(coreDir, "skills")] : [];
     if (routerSeatSkills) {
       try {
-        const router = writeSeatSkillRouter(routerSeatSkills);
+        const router = writeSeatSkillRouter(routerSeatSkills, sideloadOff ? { claudeWithoutPlugin: true, extraSkillsRoots } : undefined);
         if (router.kept) warnings.push(seatRouterKeptNote(router));
       } catch (err) { warnings.push(`seat_router_not_written: ${(err as Error).message}`); }
     }
@@ -884,6 +907,45 @@ export class StartupOrchestrator {
         if (catalog.kept) warnings.push(`${seatCatalogKeptNote(catalog)}${catalog.reason === "edited" ? ", and that file is what the seat's startup text sends" : ""}`);
         warnings.push(...seatSkillRejectionNotes(catalog));
       } catch (err) { warnings.push(`seat skill catalog not written: ${(err as Error).message}`); }
+    }
+
+    // #3245: a Claude seat launched with launch.claude_sideload off loads no plugin folder, so it gets its skills the way a
+    // Codex seat does: the catalog of what's in its storage, sent once it's ready, on a fresh start or a fresh-primed
+    // restore. It isn't saved with the startup context, so each start follows the setting its launch read; with no skills,
+    // nothing is sent. What the seat asked for and doesn't get is named.
+    if (sideloadOff) {
+      warnings.push(...claudeSideloadOffNotes({
+        runtime: "claude-code",
+        sideload: false,
+        coreSelected: coreDir !== undefined,
+        seatEnv: rigRepo.getEffectiveSeatEnv(input.nodeId),
+        // A launch that projects decides it (projection strips the relay when the plan drops it); a restore or resume that
+        // projects nothing keeps the selection it was last launched with.
+        activityHooksSelected: ownSelection
+          ? input.plan.entries.some((e) => e.category === "runtime_resource" && e.resourceType === "claude_activity_hooks")
+          : persistedActivityHooksSelected(this.db, input.nodeId),
+      }));
+      const claudeSeatSkills = seatSkillPathsForNode(this.db, input.nodeId);
+      if (claudeSeatSkills) {
+        try {
+          const catalog = writeSeatSkillCatalog(claudeSeatSkills, { claudeWithoutPlugin: true, extraSkillsRoots, coreNotLoaded: !!coreDir });
+          scan.ran = true;
+          if (catalog.kept) warnings.push(`${seatCatalogKeptNote(catalog)}${catalog.reason === "edited" ? ", and that file is what the seat's startup text sends" : ""}`);
+          // #4475: each SKILL.md the list couldn't index is named, as for a Codex seat (no earlier write lists this seat's).
+          warnings.push(...seatSkillRejectionNotes(catalog));
+          // A linked catalog isn't read through its link (as `rig skill loadout --apply` refuses it), so it isn't sent.
+          const sends = catalog.reason !== "linked" && (catalog.count > 0 || catalog.reason === "edited");
+          // A resume types nothing into the resumed conversation, which may predate the setting: it's named instead. A
+          // legacy restore resumes before this runs (no token, no launch here); only a fresh continuation or a fork's is sent.
+          const resumed = Boolean(input.resumeToken) || (input.skipHarnessLaunch === true && !input.continueFreshStartup && !input.forkSource);
+          if (sends && resumed) {
+            warnings.push(`claude_sideload_off: the resumed conversation isn't sent this seat's skill list; it's in ${catalog.path}`);
+          } else if (sends) {
+            postLaunchFiles.push({ path: "openrig-seat-skills.md", absolutePath: catalog.path, ownerRoot: claudeSeatSkills.root,
+              deliveryHint: "send_text", required: false, appliesOn: [context] });
+          }
+        } catch (err) { warnings.push(`seat skill catalog not written: ${(err as Error).message}`); }
+      }
     }
 
     // 7. Persist startup context for restore replay
@@ -986,6 +1048,13 @@ export class StartupOrchestrator {
             ...(fork ? { observeClaudeReopen: true } : {}),
             ...(input.forkSource && !launchResumeToken ? { forkSource: input.forkSource } : {}),
           });
+          // Kept from here, so a failure after a launch that left the harness running still reports what it was given.
+          if (input.adapter.runtime === "claude-code" && (launchResult.ok || launchResult.recovery === "attention_required")) {
+            const notApplied = launchResult.ok ? launchResult.appliedLaunch?.claudeDeniedMcpNotApplied : undefined;
+            scan.deniedLaunched = notApplied
+              ? { notApplied: `The saved denied MCP server list was not applied: Claude Code's settings would have been ${notApplied.bytes} UTF-8 bytes, over its 2 MiB limit.` }
+              : input.binding.claudeDeniedMcpServers ?? null;
+          }
           if (fork) {
             const rejected = !launchResult.ok && launchResult.claudeReopenRejected === true;
             recordForkReopen(this.db, fork, input.sessionId, forkGeneration, rejected ? "unavailable" : "unknown");
@@ -1082,8 +1151,9 @@ export class StartupOrchestrator {
             ? input.freshOnMissingConversation?.() : undefined;
           if (freshStart) {
             // A fresh start, never a restore: its actions run in the fresh-start context, non-idempotent ones included.
-            const fresh = await this.startNodeWithWarnings({ ...input, ...freshStart, resumeToken: undefined, resumeType: undefined,
-              isRestore: false, preserveStartupContext: false, freshOnMissingConversation: undefined }, warnings, scan);
+            // #3245: its binding is the seat's fresh-start one, so it gets launch.claude_sideload as startNode put it on this one.
+            const fresh = await this.startNodeWithWarnings({ ...input, ...freshStart, binding: { ...freshStart.binding, claudeSideload: input.claudeSideload },
+              resumeToken: undefined, resumeType: undefined, isRestore: false, preserveStartupContext: false, freshOnMissingConversation: undefined }, warnings, scan);
             if (fresh.ok) return { ...fresh, freshAfterMissingConversation: true as const };
             // The fresh start can fail at its launch or after it, so this says what was tried and what a running seat holds.
             warnings.push(`${input.sessionName ?? input.nodeId}: its runtime found no conversation to resume, so a fresh start was made instead, and it failed. If the seat is running, it's in a new conversation, not the old one.`);
@@ -1740,6 +1810,8 @@ export class StartupOrchestrator {
       ...(pendingContext === true ? { freshContextPending: true, ...(input.binding.guidanceLaunchInstructions ? { guidanceLaunchInstructions: true } : {}),
           ...(heldRecap ? { heldRecap } : {}) }
         : pendingContext ? { forkContextPending: pendingContext } : {}),
+      // #3245: the continuation delivers to this launch's Claude, so it keeps the setting this launch read.
+      ...(pendingContext ? { claudeSideload: input.claudeSideload } : {}),
       ...(input.submissionDiagnostics?.length ? { submissionDiagnostics: input.submissionDiagnostics } : {}),
       ...(stage ? { stage } : {}),
       ...(hasPendingWork !== undefined ? { hasPendingWork } : {}),

@@ -1,6 +1,7 @@
 import { buildSessionIdentityAction } from "./session-identity-action.js";
 import { seatStorageKey } from "./seat-storage-key.js";
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
+import { readClaudeDeniedMcpServersForLaunch } from "./claude-denied-mcp-servers.js";
 import { reconcileAppOwnersAtLaunch } from "./seat-skill-apply.js";
 import { appAssignedTo } from "./studio-app-skills.js";
 import { resourceDirectoryPath } from "./resource-directory-name.js";
@@ -147,6 +148,8 @@ export class RigInstantiator {
             advisor: specNode.advisor,
             claudePermissions: specNode.claudePermissions,
             claudeAutoMode: specNode.claudeAutoMode,
+            claudeDenyInsteadOfPrompting: specNode.claudeDenyInsteadOfPrompting,
+            claudeDeniedMcpServers: specNode.claudeDeniedMcpServers,
             claudeTokenRef: specNode.claudeTokenRef,
             claudeMcp: specNode.claudeMcp,
             codexPermissions: specNode.codexPermissions,
@@ -287,7 +290,7 @@ import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { planProjection, projectionRejections, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
   type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
-import { StartupOrchestrator } from "./startup-orchestrator.js";
+import { StartupOrchestrator, type StartupResult } from "./startup-orchestrator.js";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { PodRepository } from "./pod-repository.js";
 import { ProviderAccountAssignmentsRepository } from "./provider/provider-account-assignments.js";
@@ -1467,7 +1470,7 @@ export class PodRigInstantiator {
     const initialRefusal = eligible();
     if (initialRefusal) return refuse(initialRefusal);
 
-    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
+    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_deny_instead_of_prompting", "claude_denied_mcp_servers", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
     if (Object.keys(memberFragment).some(key => !retainedFields.has(key))) return refuse("Retry accepts only retained member fields; topology and startup overrides require a separate change.");
     const rawSpec = { version: "0.2", name: rig.rig.name, pods: [{ id: podRow.namespace, label: podRow.label, members: [memberFragment], edges: [] }], edges: [] };
     const validation = PodRigSpecSchema.validate(rawSpec);
@@ -1521,8 +1524,20 @@ export class PodRigInstantiator {
     const launchMember = limitsReadable ? member : { ...member, processLimits: undefined };
     const result = await this.launchExistingAgentMember({ rigId, nodeId, qualifiedId: node.logicalId, rigSpec, rigRoot, pod, member: launchMember,
       resolveResult: resolved, configResult: launchConfig, keepRecordedAdditions: true, createCwd: true });
+    // The launch takes the saved deny list, not the member's, so a difference is said, from what the launch was given: the
+    // saved list can change at any point here. An unreadable one has the launch's own warning.
+    const launched = result.claudeDeniedMcpServersLaunched;
+    const deniedNotice = launched === undefined || (launched !== null && !Array.isArray(launched))
+      || JSON.stringify(member.claudeDeniedMcpServers) === JSON.stringify(launched ?? undefined) ? undefined
+      : launched ? `The retry kept this seat's saved claude_denied_mcp_servers, which differs from the member's. To change it on purpose, run \`rig seat set-permissions ${result.sessionName} --denied-mcp-servers <names...> --reason "<why>"\` or \`rig seat set-permissions ${result.sessionName} --clear-denied-mcp-servers --reason "<why>"\`.`
+        : `This seat has no saved claude_denied_mcp_servers, so the retry launched without the member's list and did not save it. To set it on purpose, run \`rig seat set-permissions ${result.sessionName} --denied-mcp-servers <names...> --reason "<why>"\`.`;
     if (result.status !== "launched") {
-      return { ok: false, code: result.code ?? result.status, message: result.error ?? "First-start retry did not reach readiness.",
+      // The CLI prints only the message of a refusal, so a harness that did launch is reported there.
+      const message = result.error ?? "First-start retry did not reach readiness.";
+      // An unreadable list is a launch warning, which a refusal doesn't carry, so the message says it.
+      const said = deniedNotice ?? (!launched || Array.isArray(launched) ? undefined
+        : "notApplied" in launched ? launched.notApplied : launched.unreadable);
+      return { ok: false, code: result.code ?? result.status, message: said ? `${message} ${said}` : message,
         ...(result.retryable !== undefined ? { retryable: result.retryable } : {}),
         ...(result.processLimits ? { processLimits: result.processLimits } : {}) };
     }
@@ -1530,7 +1545,8 @@ export class PodRigInstantiator {
     // #3395: the retry launches from the seat's stored settings (the fragment can't carry `pool`), so a stored pool
     // block that can't be used is reported from the node, as the first start does.
     const warnings = [...agentSpecAdvisoryWarnings(node.logicalId, resolved),
-      ...storedPoolAdvisories(node.logicalId, this.deps.rigRepo.getNodePool(nodeId)), ...(result.warnings ?? [])];
+      ...storedPoolAdvisories(node.logicalId, this.deps.rigRepo.getNodePool(nodeId)), ...(result.warnings ?? []),
+      ...(deniedNotice ? [deniedNotice] : [])];
     return { ok: true, rigId, nodeId, logicalId: node.logicalId, status: "launched", sessionName: result.sessionName, warnings: warnings.length ? warnings : result.warnings };
   }
 
@@ -1873,6 +1889,8 @@ export class PodRigInstantiator {
             permissionPolicy: member.permissionPolicy,
             claudePermissions: member.claudePermissions,
             claudeAutoMode: member.claudeAutoMode,
+            claudeDenyInsteadOfPrompting: member.claudeDenyInsteadOfPrompting,
+            claudeDeniedMcpServers: member.claudeDeniedMcpServers,
             claudeTokenRef: member.claudeTokenRef,
             claudeMcp: member.claudeMcp,
             codexPermissions: member.codexPermissions,
@@ -2264,6 +2282,8 @@ export class PodRigInstantiator {
       permissionPolicy: input.member.permissionPolicy,
       claudePermissions: input.member.claudePermissions,
       claudeAutoMode: input.member.claudeAutoMode,
+      claudeDenyInsteadOfPrompting: input.member.claudeDenyInsteadOfPrompting,
+      claudeDeniedMcpServers: input.member.claudeDeniedMcpServers,
       claudeTokenRef: input.member.claudeTokenRef,
       claudeMcp: input.member.claudeMcp,
       codexPermissions: input.member.codexPermissions,
@@ -2792,7 +2812,8 @@ export class PodRigInstantiator {
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
-    retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true }> {
+    retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true;
+    claudeDeniedMcpServersLaunched?: StartupResult["claudeDeniedMcpServersLaunched"] }> {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
@@ -3092,7 +3113,8 @@ export class PodRigInstantiator {
     // replay nothing. The startup orchestrator rebuilds the file after this launch's projection.
     // OPR.0.7.0.13: the compatibility limit, named rather than silent, whichever writer puts a skill in a Claude seat's
     // storage (its loadout, a profile skill, a startup skill file). Nothing falls back to the project.
-    const versionNote = claudeSeatSkillsRoot
+    // #3245: with launch.claude_sideload off the skills don't go through that variable (the start sends their catalog).
+    const versionNote = claudeSeatSkillsRoot && launchResult.claudeSideload
       ? claudeSeatSkillsNote({ loadoutReceipts, planEntries: planResult.plan.entries, startupFiles: protectedFiltered }) : undefined;
     if (versionNote) (launchResult.warnings ??= []).push(`${canonicalSessionName}: ${versionNote}`);
     // OPR.0.7.0.13 (router, R1.1): the one-line seat-skills bootstrap is part of a seat's saved startup files whenever it
@@ -3258,6 +3280,7 @@ export class PodRigInstantiator {
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
       binding: claudeManagedBlockFile ? { ...binding, claudeManagedBlockFile } : binding,
+      claudeSideload: launchResult.claudeSideload,
       adapter,
       plan: planResult.plan,
       resolvedStartupFiles: finalResolvedStartupFiles,
@@ -3285,6 +3308,8 @@ export class PodRigInstantiator {
     }
     // #4475: said to the caller too, so a restore's delegated fresh launch drops its own early notes on the same rule.
     const scanned = startupResult.seatCatalogScanned ? { seatCatalogScanned: true as const } : {};
+    const denied = startupResult.claudeDeniedMcpServersLaunched !== undefined
+      ? { claudeDeniedMcpServersLaunched: startupResult.claudeDeniedMcpServersLaunched } : {};
 
     // Bump fork_count only on launch success. lastUsedAt already
     // updated optimistically in the agent_image dispatch branch above.
@@ -3326,7 +3351,7 @@ export class PodRigInstantiator {
     if (startupResult.ok) {
       return {
         status: "launched",
-        sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
+        sessionName: canonicalSessionName, ...limitsNotice, ...scanned, ...denied,
         warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
       };
     }
@@ -3334,7 +3359,7 @@ export class PodRigInstantiator {
       status: startupResult.startupStatus === "attention_required" ? "attention_required" : "failed",
       error: startupResult.errors.join("; "),
       evidence: startupResult.evidence,
-      sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
+      sessionName: canonicalSessionName, ...limitsNotice, ...scanned, ...denied,
       warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
     };
   }
@@ -3458,6 +3483,7 @@ export class PodRigInstantiator {
       nodeId: input.nodeId,
       sessionId: launchResult.session.id,
       binding,
+      claudeSideload: launchResult.claudeSideload,
       adapter,
       plan: emptyPlan as any,
       resolvedStartupFiles: resolvedFiles,

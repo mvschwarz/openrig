@@ -695,7 +695,7 @@ seatRoutes.post("/set-terminal-policy/:seatRef", async c => {
   const actor = transportSenderSession(c) ?? (typeof body.operator === "string" ? body.operator : "");
   if (body.rigDefault !== undefined && typeof body.rigDefault !== "boolean") return c.json({ error: "rigDefault must be boolean" }, 400);
   const result = seatLifecycleService(c).setTerminalPolicy({ seatRef: c.req.param("seatRef"),
-    preset: body.preset, helpers: body.helpers, exceptions: body.exceptions,
+    preset: body.preset, helpers: body.helpers, exceptions: body.exceptions, ownTeamOnly: body.ownTeamOnly,
     reason: typeof body.reason === "string" ? body.reason : "", actor, rigDefault: body.rigDefault === true });
   return c.json(result, result.ok ? 200 : result.code === "invalid_terminal_policy" || result.code === "actor_required" ? 400 : seatLifecycleStatus(result.code));
 });
@@ -711,14 +711,17 @@ const setPermissionsHandler = async (c: Context) => {
   if (!actor) return c.json({ error: "Sender identity is required; pass --operator <address> when running outside a managed seat." }, 400);
   if (!body || Array.isArray(body)) return c.json({ error: "mode is required" }, 400);
   // autoMode: null clears the seat's block.
-  const given = [body.mode, body.rules, body.autoMode, body.codexPermissions, body.codexProfile].filter(value => value !== undefined).length;
+  const given = [body.mode, body.rules, body.autoMode, body.denyInsteadOfPrompting, body.deniedMcpServers, body.codexPermissions, body.codexProfile].filter(value => value !== undefined).length;
   if (given === 0) return c.json({ error: "mode is required" }, 400);
-  if (given > 1) return c.json({ error: "Choose exactly one of mode, rules, autoMode, codexPermissions or codexProfile" }, 400);
+  if (given > 1) return c.json({ error: "Choose exactly one of mode, rules, autoMode, denyInsteadOfPrompting, deniedMcpServers, codexPermissions or codexProfile" }, 400);
   if (body.mode !== undefined && typeof body.mode !== "string") return c.json({ error: "mode must be a string" }, 400);
+  if (body.denyInsteadOfPrompting !== undefined && body.denyInsteadOfPrompting !== null && typeof body.denyInsteadOfPrompting !== "boolean") return c.json({ error: "denyInsteadOfPrompting must be true, false or null (inherit)" }, 400);
   if (body.codexProfile !== undefined && typeof body.codexProfile !== "string") return c.json({ error: "codexProfile must be a string" }, 400);
   if (typeof body.reason !== "string") return c.json({ error: "reason is required" }, 400);
   const choice = typeof body.mode === "string" ? { mode: body.mode } : body.rules !== undefined ? { rules: body.rules }
     : body.autoMode !== undefined ? { autoMode: body.autoMode }
+    : body.denyInsteadOfPrompting !== undefined ? { denyInsteadOfPrompting: body.denyInsteadOfPrompting }
+    : body.deniedMcpServers !== undefined ? { deniedMcpServers: body.deniedMcpServers }
     : body.codexPermissions !== undefined ? { codexPermissions: body.codexPermissions } : { codexProfile: body.codexProfile as string };
   const result = await seatLifecycleService(c).setPermissions({
     ...settingTarget(c), ...choice, reason: body.reason, actor,

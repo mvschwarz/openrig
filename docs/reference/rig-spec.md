@@ -254,7 +254,7 @@ claude_permissions:
   deny: ["Read(./private/**)"]
 ```
 
-This field accepts only `allow`, `ask` and `deny` lists of native Claude rule strings. It is
+This field accepts `allow`, `ask` and `deny` lists of native Claude rule strings. It is
 also supported on legacy flat Claude nodes. `ask` goes into Claude's native `permissions.ask`:
 Claude checks deny rules, then ask rules, then allow rules, so a matching ask rule prompts even
 when an allow rule also matches. Which modes prompt for an ask rule, and which deny it, is
@@ -324,6 +324,13 @@ managed-launch path. Other version pairs and native enforcement need their own c
 The launch still uses inline JSON, subject to the operating system's argument-size
 limits.
 
+### Refuse unanswered Claude permission prompts
+
+On [Claude Code 2.1.319+](https://code.claude.com/docs/en/settings-reference#permissions-denyinsteadofprompting), `rig seat set-permissions <seat> --deny-instead-of-prompting true|false|inherit --reason "<why>"` saves the choice for its next launch without restarting it: `true` refuses calls that would prompt, and `inherit` clears only this seat's choice.
+`false` and `inherit` cannot cancel `true` in user, managed or authored `--settings`; the rig-file key is `claude_deny_instead_of_prompting`.
+`rig seat status` shows saved versus last-passed values, not proof of native enforcement; unreadable launch settings stay unchanged with a warning, and OpenRig adds no hook or refusal journal.
+An in-place restart plan shows this choice and includes it in its fingerprint, but does not compare the composed settings to decide a restart is needed. To apply it now while keeping the conversation, use `rig seat restart <seat> --keep-conversation --restart-anyway --reason "<why>"`; Claude's native true precedence still applies. A running Claude's `--bare` or `--safe-mode` is retained on restart: the saved choice is not passed and a warning explains why. An unobserved last-passed value is listed under unknown only when a true or false choice is saved, not for inherit or an unavailable saved value.
+
 ### Per-member Claude auto mode settings
 
 A Claude member can carry its own [`autoMode` block](https://code.claude.com/docs/en/auto-mode-config),
@@ -384,6 +391,79 @@ run it, so your user and managed settings are included.
 If the saved block can't be read, the seat still launches, resumes, forks and exports without it.
 The launch result, `rig seat status`, the fork result and the exported file say the block wasn't
 sent or carried. Set it again with `--auto-mode`, or clear it with `--clear-auto-mode`.
+
+### Per-member Claude denied MCP servers
+
+A Claude member can name MCP servers. OpenRig passes these names to Claude Code as
+`deniedMcpServers`, in the seat's `--settings`, so the list applies to this seat only. A server that
+comes from a role is denied only under its full name, `openrig_<hash>_<server>`, which the launch
+prints. The list stops no other server:
+
+```yaml
+claude_denied_mcp_servers: ["claude.ai Slack", "github"]
+```
+
+The list holds at least one server name. Empty names, leading or trailing whitespace, and C0 control
+characters or DEL are refused. The list has no size limit. It is also supported on legacy flat
+Claude nodes, and refused on other runtimes. A member with `claude_mcp: none` loads no MCP servers,
+so a list there has nothing to deny and `rig spec validate` says so.
+
+Claude Code doesn't start with settings over 2 MiB (2,097,152 bytes, measured on Claude Code 2.1.358),
+so OpenRig checks the settings it is about to send, with everything else in them. When the list would take
+them over that, the seat launches without it, and every other setting is sent as usual. A person's own
+settings file that is too large once OpenRig's additions are in is sent as it is, without those
+additions. A relaunch that reuses the running Claude's arguments keeps the list already in them: a
+handwritten one always, and OpenRig's own when it fits. The launch warns, and `rig seat status` shows
+what was sent and why the saved list wasn't applied. A shorter list, or clearing it, is the way out.
+
+For an existing seat, give the complete replacement list, quoting a name that has spaces:
+
+```sh
+rig seat set-permissions dev-build@team --denied-mcp-servers "claude.ai Slack" github --reason "This seat needs neither"
+rig seat set-permissions dev-build@team --clear-denied-mcp-servers --reason "Back to user settings only"
+```
+
+Each change is audited. It applies at the next managed launch or resume, and it leaves the
+permission mode, running process and history unchanged. Restore and same-seat handover read the
+same record. A fork copies the source's current list. Export writes the current record for Claude
+members only. On another runtime, the list stays dormant and applies again if the seat switches
+back to Claude.
+
+- **Claude Code matches the names, not OpenRig.** Its documentation says a `serverName` entry
+  [matches exactly](https://code.claude.com/docs/en/managed-mcp#how-servername-entries-match), and
+  that a server denied in managed settings, user settings or `--settings`
+  [is blocked](https://code.claude.com/docs/en/managed-mcp#how-a-server-is-evaluated). In our tests
+  on Claude Code 2.1.354 and 2.1.357, matching was case-sensitive and an unknown name was ignored
+  without an error, so check the spelling against the names Claude's `/mcp` shows.
+- **Claude doesn't call it a security control.** Its documentation calls a `serverName` entry "not a
+  security control".
+- **A claude.ai connector is named by its display name,** which can change. Claude's documentation
+  isn't consistent on whether a `--settings` entry blocks connectors. Denying one connector by name
+  worked in our terminal checks on 2.1.331 and 2.1.357; other session types weren't checked.
+- **Clearing only stops the list.** `--clear-denied-mcp-servers` only stops OpenRig passing a list.
+- **The saved record decides.** A relaunch that keeps the conversation reuses the running Claude's
+  arguments. OpenRig sets or removes `deniedMcpServers` in the last `--settings` value only, which is
+  the only one Claude reads. A saved list replaces the whole key there, including entries added by
+  hand with `serverUrl` or `serverCommand`. With no saved list, OpenRig removes only the list it sent
+  itself: a `deniedMcpServers` written by hand is kept with a warning, so clearing a list that was
+  never saved doesn't remove it. There is one exception. When that last `--settings` is a file that
+  isn't OpenRig's own, or that changed since OpenRig wrote it, OpenRig can't replace or remove the
+  file's `deniedMcpServers`. It warns, and `rig seat status` shows the sent list as unknown until the
+  next ordinary launch.
+- **A first-start retry keeps the saved list.** It launches with the seat's saved list, doesn't save
+  the member's, and warns when the two differ.
+- **`claude_mcp: none` leaves nothing to deny.** `rig spec validate` says so, and so does
+  `rig seat set-permissions` when it saves a list on such a seat.
+- **An in-place restart doesn't apply a new list.** `rig seat restart --keep-conversation` reuses
+  the launch-time arguments. `rig seat status` shows the saved list and the list the current
+  occupant's launch sent, so the two differ until the next managed launch or restore.
+
+If the saved list can't be read, the seat still launches, resumes, forks and exports without it.
+The launch result, `rig seat status`, the fork result and the export say the list wasn't sent or
+carried. A YAML export says it in a comment at the top of the file. A JSON file has no comments and a
+template drops them, so `rig spec show --json` and `--as-template` print it as a warning on stderr and
+the file itself doesn't show it. Set the list again with `--denied-mcp-servers`, or clear it with
+`--clear-denied-mcp-servers`.
 
 ### Per-member Codex permissions
 
@@ -1507,7 +1587,7 @@ watchdogs:
 | `env` | map | no | — | Launch environment for this seat, laid over the rig's `env`. Same rules as the rig-level field. Valid on terminal members too. See "Launch environment" below. |
 | `agent_file` | string | no | — | Claude members only. A Claude agent definition (a `.md` file with `name` in its frontmatter) for this seat. It's copied into the seat's own storage and launched as `--agent openrig:<name>`. A path beside the spec: no `..`, not absolute. |
 | `append_system_prompt_file` | string | no | — | Claude members only. A prompt file appended to Claude's system prompt for this seat. It's copied into the seat's own storage and passed as `--append-system-prompt-file`. A path beside the spec. |
-| `plugin_dirs` | list | no | — | Claude members only. Claude plugin folders for this seat, each copied into the seat's own storage and loaded through `CLAUDE_CODE_PLUGIN_DIRS`. Paths beside the spec. Each is copied under its folder name, so two folders with the same name are refused; an empty list is none. A missing file or folder fails that seat's launch by name. `rig bundle create` carries all three; `rig export` names a seat whose additions it doesn't carry. |
+| `plugin_dirs` | list | no | — | Claude members only. Claude plugin folders for this seat, each copied into the seat's own storage and loaded through `CLAUDE_CODE_PLUGIN_DIRS`. Paths beside the spec. Each is copied under its folder name, so two folders with the same name are refused; an empty list is none. A missing file or folder fails that seat's launch by name. `rig bundle create` carries all three; `rig export` names a seat whose additions it doesn't carry. With `launch.claude_sideload` off, these folders and an `agent_file` aren't loaded, and each launch names them ([refocus-channel.md](refocus-channel.md)). |
 | `plugin_channels` | list | no | — | Claude members only. Plugin channels this agent registers for, as `plugin:<name>@<marketplace>` entries, passed as one `--channels` on every launch; see [Claude plugin channels](#claude-plugin-channels-runtime-claude-code). |
 | `role` | string | no | — | The seat's role, letters, digits, `_`, `.` and `-`. Not valid on terminal members. |
 | `restore_policy` | string | no | the AgentSpec's | Restore behavior. One of: `resume_if_possible`, `relaunch_fresh`, `checkpoint_only`. The default comes from the AgentSpec's `defaults.lifecycle` (else `resume_if_possible`) as narrowed by its profile; a member value may only narrow it further, in that order. |

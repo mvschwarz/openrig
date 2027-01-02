@@ -76,6 +76,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
         ...(status.siblingHint
           ? { siblingHint: { resolvedHome: status.siblingHint.resolvedHome, siblingHome: status.siblingHint.siblingHome } }
           : {}),
+        ...(status.otherHome ? { otherHome: status.otherHome } : {}),
         ...(life ? { lifecycle: life } : {}),
         // #4181: a daemon may be running that this read couldn't confirm, so its bearer checks are unknown, not absent.
         ...(unverified ? { bearerChecks: statusBearerChecks(status) } : {}),
@@ -99,6 +100,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
 
     if (status.state === "unverified") {
       console.log(statusGuardMessage(status).fact);
+      if (status.otherHome) console.log(`  ${statusGuardMessage(status).action}`);
       if (status.siblingHint) {
         console.log(`  note: OPENRIG_HOME may be wrong — resolved ${status.siblingHint.resolvedHome}, live sibling ${status.siblingHint.siblingHome}`);
       }

@@ -21,7 +21,7 @@ import path from "node:path";
 import { detectTable, QueueRepositoryError, type KeptWake, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import type { PersistedEvent } from "../types.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
-import { connectMcpHub, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
+import { connectMcpHub, keptHubConnect, HubError, HUB_HELD, teamYou, type HubCloseResult, type HubConnect, type HubHoldKind, type HubItem, type HubSession } from "./hub-client.js";
 import { filesWait, networkFileLines, networkInboundRoot, readNetworkSendFile, receiveNetworkFiles, NETWORK_FILE_KINDS_WORDS } from "./network-files.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { askingPerson, carriedRequesterWaitNote, carriedRequesterWaitVersion, FINAL_ITEM_HOPS, finalItem, handoffChain, networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
@@ -170,7 +170,7 @@ export async function checkNetworkInbound(deps: NetworkConnectorDeps, binding: N
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
     const items = await hub.listOwned("pending", INBOUND_CHECK_LIMIT);
     if (opts.signal?.aborted || !current()) return { error: "ended" };
-    // The deadline closes the connection under a call still waiting; an answer that came back anyway is too late to use.
+    // The deadline ends a call still waiting; an answer that came back anyway is too late to use.
     // The elapsed time decides too: a busy process can finish reading the answer before the deadline's timer has run.
     if (deadline.expired()) return { error: "unavailable" };
     return { pending: binding.connectionId ? items.filter((item) => item.destinationConnection === binding.connectionId).map((item) => item.qitemId) : [] };
@@ -431,8 +431,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   // A pass its deadline ended, by its timer or by the wall clock before its timer has noticed: said once, the same way either way.
   const endedByDeadline = (): NetworkPassResult => {
     deps.bindings.recordError(binding.id, opts.signal?.aborted
-      ? "The connector stopped during this pass and closed its connection to the hub."
-      : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its connection to the hub was closed. The next pass tries again.`);
+      ? "The connector stopped during this pass and ended its calls to the hub."
+      : `This pass took longer than ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`}, so its calls to the hub were ended. The next pass tries again.`);
     return { ...result, error: "unavailable" };
   };
 
@@ -1662,8 +1662,13 @@ export class NetworkConnectorService {
     this.inboundCheckMs = opts.inboundCheckMs ?? INBOUND_CHECK_MS;
     this.maxBackoffMs = Math.max(this.intervalMs, opts.maxBackoffMs ?? 300_000);
     this.random = opts.random ?? Math.random;
+    // One kept MCP session per binding's hub and credential, for every pass and look (hub-client.ts keptHubConnect), instead of a new
+    // session each time: a cycle was initialize, initialized, a stream GET and then its calls. A connect that was given (tests, a probe) is kept as given.
+    if (!deps.connect) { this.kept = keptHubConnect(); this.deps = { ...deps, connect: this.kept }; }
   }
   private readonly random: () => number;
+  /** The kept sessions this service opened (none when its connect was given), closed at stop. */
+  private readonly kept: ReturnType<typeof keptHubConnect> | null = null;
 
   start(): void {
     this.stopped = false;
@@ -1722,6 +1727,7 @@ export class NetworkConnectorService {
     const settled = await Promise.allSettled([this.inFlight, this.removalInFlight, this.startResync, ...checks]);
     if (grace) clearTimeout(grace);
     cutoff?.abort();
+    await this.kept?.closeAll().catch(() => {});
     const failed = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
     if (failed) throw failed.reason;
   }

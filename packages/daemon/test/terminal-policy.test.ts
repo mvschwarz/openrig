@@ -1,15 +1,54 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import Database from "better-sqlite3";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { TerminalPolicyStore } from "../src/domain/terminal-policy.js";
+import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 
 describe("terminal interaction choices", () => {
   let db: ReturnType<typeof createFullTestDb>;
   beforeEach(() => { db = createFullTestDb(); });
-  afterEach(() => db.close());
+  afterEach(() => { vi.restoreAllMocks(); db.close(); });
+
+  it("rejects a malformed own-team choice instead of silently discarding it", async () => {
+    const { app, rigRepo, sessionRegistry } = createTestApp(db);
+    const rig = rigRepo.createRig("policy-team");
+    const seat = rigRepo.addNode(rig.id, "builder", { runtime: "codex" });
+    sessionRegistry.registerSession(seat.id, "builder@policy-team");
+    const response = await app.request("/api/seat/set-terminal-policy/builder@policy-team", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preset: "full-control", ownTeamOnly: "true", operator: "person", reason: "Choose the boundary" }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "invalid_terminal_policy" });
+  });
+
+  it("checks the caller's opt-in choice before stopping another team", async () => {
+    const { app, rigRepo, sessionRegistry } = createTestApp(db);
+    const own = rigRepo.createRig("own-team");
+    const other = rigRepo.createRig("other-team");
+    const caller = rigRepo.addNode(own.id, "builder", { runtime: "codex" });
+    const callerSession = sessionRegistry.registerSession(caller.id, "builder@own-team");
+    sessionRegistry.updateStatus(callerSession.id, "running");
+    sessionRegistry.updateBinding(caller.id, { tmuxSession: callerSession.sessionName });
+    const selected = await app.request("/api/seat/set-terminal-policy/builder@own-team", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preset: "full-control", ownTeamOnly: true, operator: "person", reason: "Keep starts and stops in this team" }),
+    });
+    expect(selected.status).toBe(200);
+    const stop = vi.spyOn(RigTeardownOrchestrator.prototype, "teardown").mockResolvedValue({} as never);
+    const response = await app.request("/api/down", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "builder@own-team" },
+      body: JSON.stringify({ rigId: other.id, force: true, delete: true, snapshot: true, operator: "person" }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: "terminal_policy_refused", action: "stop", ownRigId: own.id, targetRigId: other.id });
+    expect(stop).not.toHaveBeenCalled();
+    const account = await app.request("/api/seat/status/builder@own-team");
+    expect(await account.json()).toMatchObject({ terminalPolicy: { ownTeamOnly: true } });
+  });
 
   it("preserves old seats at upgrade and copies a rig default only into newly added seats", () => {
     const old = new Database(":memory:");

@@ -406,7 +406,7 @@ test("connected chat agents read as the network side words them: Active (All onl
   assert.equal(by("ana-gemini").words, "Disconnected"); assert.equal(by("new-bot").words, "Connected");
   for (const f of ["working", "idle", "offline"]) assert.equal(inFilter(by("ana-chatgpt"), f), false, `Active isn't under ${f}`);
   assert.equal(inFilter(by("theo-claude"), "idle"), true); assert.equal(inFilter(by("ana-gemini"), "offline"), true); assert.equal(inFilter(by("new-bot"), "idle"), false);
-  assert.deepEqual(stateCounts(m.rows), { working: 0, needs: 0, stuck: 0, offline: 1, stopped: 0, lost: 0, idle: 1, other: 2 }, "Active and Connected are Other, so the chips add up to All");
+  assert.deepEqual(stateCounts(m.rows), { working: 0, needs: 0, stuck: 0, offline: 1, stopped: 0, lost: 0, idle: 1, asleep: 0, other: 2 }, "Active and Connected are Other, so the chips add up to All");
   assert.equal(inFilter(by("ana-chatgpt"), "other"), true); assert.equal(inFilter(by("new-bot"), "other"), true); assert.equal(inFilter(by("theo-claude"), "other"), false);
   const h = toHtml(cardsTpl(m, m.rows, parseScope(""), ctxOf(), "default"));
   assert.match(h, /data-agent="net:n1">[\s\S]*?<div class="or-agent-card-state working"><span class="or-dot working"[^>]*><\/span>Active · 2 minutes ago<\/div>/);
@@ -660,7 +660,7 @@ test("Stopped, Stopped unexpectedly and Status unknown read the same on the card
     for (const name of ["hidden", "freed"]) assert.doesNotMatch(part(v, name), /Restart/, `${v} ${name}`);
   }
   assert.doesNotMatch(toHtml(cardsTpl(buildModel({ hereName: "h", agents: seats, roster: { canSend: false } }), m.rows.slice(0, 0).concat(buildModel({ hereName: "h", agents: seats, roster: { canSend: false } }).rows), parseScope(""), c, "default")), /Restart/, "a viewer who can't restart isn't offered it");
-  assert.deepEqual(stateCounts(m.rows), { working: 0, needs: 0, stuck: 0, offline: 0, stopped: 1, lost: 2, idle: 0, other: 2 });
+  assert.deepEqual(stateCounts(m.rows), { working: 0, needs: 0, stuck: 0, offline: 0, stopped: 1, lost: 2, idle: 0, asleep: 0, other: 2 });
   assert.deepEqual(m.rows.filter((r) => inFilter(r, "stopped")).map((r) => r.name).sort(), ["crashed", "far", "rests"]);
 });
 test("an open ask keeps a seat under Needs you whatever its state; a prompt does while tmux can't be read", () => {
@@ -771,6 +771,30 @@ test("everyone admitted gets Restart and Remove on an agent's About", async () =
     /** @type {any} */ (el)._$litPart$ = { _$AI: (/** @type {any} */ v) => { el.innerHTML = toHtml(v); } };   // lit draws straight into it
     aboutWrites(/** @type {any} */ (el), { id: "w@team", name: "w", rig: "team" }, { ...ctxOf(), access, api: async () => null }, ac.signal, { canSend: true });
     assert.match(el.innerHTML, /data-restart/, access); assert.match(el.innerHTML, /data-remove/, access);
+    ac.abort();
+  }
+});
+
+test("a slow machine in the tree reads 'Slow right now', never 'Not reachable', with its agents as last seen; one Core can't reach still reads not reachable", () => {
+  const seat = { id: "m:busy-box:a@kernel", seat: "a@kernel", name: "a", rig: "kernel", pod: "advisor", state: "running" };
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const slow = buildModel({ hereName: "h", agents: [], others: [{ machine: { id: "busy-box", name: "busy-box" }, agents: [seat], lastSeen: at, slow: true, why: "busy-box is slow right now. These are its agents as last seen." }] });
+  const l = slow.locations.find((x) => x.key === "m:busy-box");
+  assert.equal(l.sub, LWORDS.slow); assert.notEqual(l.sub, LWORDS.notReachable);
+  assert.equal(l.readAt, at, "its agents as last seen, dated");
+  assert.equal(l.rows.length, 1);
+  const gone = buildModel({ hereName: "h", agents: [], others: [{ machine: { id: "busy-box", name: "busy-box" }, agents: [seat], lastSeen: at, why: "busy-box couldn't be reached just now." }] });
+  assert.equal(gone.locations.find((x) => x.key === "m:busy-box").sub, LWORDS.notReachable);
+});
+
+test("About offers no Restart for a seat let go with rig unclaim, and keeps its folder and Remove", async () => {
+  const { aboutWrites } = await import("../web/places/agents/agent-page.mjs");
+  for (const [state, restarts] of /** @type {[string, boolean][]} */ ([["released", false], ["detached", true], ["stopped", true]])) {
+    const el = { innerHTML: "", closest: () => null }, ac = new AbortController();
+    /** @type {any} */ (el)._$litPart$ = { _$AI: (/** @type {any} */ v) => { el.innerHTML = toHtml(v); } };
+    aboutWrites(/** @type {any} */ (el), { id: "w@team", name: "w", rig: "team", state }, { ...ctxOf(), api: async () => null }, ac.signal, { canSend: true, folder: "its folder" });
+    assert.equal(/data-restart/.test(el.innerHTML), restarts, state);
+    assert.match(el.innerHTML, /data-remove/, state); assert.match(el.innerHTML, /its folder/, state);
     ac.abort();
   }
 });
