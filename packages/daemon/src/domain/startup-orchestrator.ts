@@ -806,7 +806,9 @@ export class StartupOrchestrator {
       ? rigRepo.getRigStartupLayers(input.rigId) : null;
     const culturePath = typeof cultureLayers?.cultureFile === "string" && cultureLayers.cultureFile
       ? resolve(cultureLayers.root, cultureLayers.cultureFile) : null;
-    let cultureQueued = false;
+    const rigCulture = culturePath === null ? undefined
+      : applicableFiles.find(f => f.origin === "rig_culture" && resolve(f.absolutePath) === culturePath);
+    let memberCultureReplaced = false;
     if (input.adapter.environment) {
       try {
         if (!input.adapter.prepareEnvironmentStartup) throw new Error("Selected environment does not support required startup projection");
@@ -817,11 +819,12 @@ export class StartupOrchestrator {
     const preLaunchFiles: ResolvedStartupFile[] = [];
     let postLaunchFiles: ResolvedStartupFile[] = [];
     for (const f of applicableFiles) {
-      const rigCulture = culturePath !== null && resolve(f.absolutePath) === culturePath;
-      // Only the same declared culture is deduplicated (the old member-level send_text workaround).
-      if (rigCulture && cultureQueued) continue;
-      if (rigCulture) cultureQueued = true;
-      const hint = rigCulture ? "send_text" : f.deliveryHint === "auto"
+      // Replace one member workaround only. Agent/profile/rig entries and further deliberate repeats keep their order.
+      if (rigCulture && !memberCultureReplaced && f.origin === "member" && resolve(f.absolutePath) === culturePath) {
+        memberCultureReplaced = true;
+        continue;
+      }
+      const hint = f === rigCulture ? "send_text" : f.deliveryHint === "auto"
         ? resolveConcreteHint(f.path, this.safeReadFile(f.absolutePath), f.orientation)
         : f.deliveryHint;
       if (hint === "send_text") {

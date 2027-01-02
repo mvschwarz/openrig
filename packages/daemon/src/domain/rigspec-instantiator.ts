@@ -3559,6 +3559,7 @@ export class PodRigInstantiator {
     files.push(defaultCultureStartupFile());
     if (rigLayers.cultureFile) {
       files.push({
+        origin: "rig_culture",
         path: rigLayers.cultureFile,
         absolutePath: nodePath.resolve(rigLayers.root, rigLayers.cultureFile),
         ownerRoot: rigLayers.root,
@@ -3578,7 +3579,7 @@ export class PodRigInstantiator {
     // Layer 6: Member startup
     if (member.startup) {
       for (const f of member.startup.files) {
-        files.push({ ...f, absolutePath: nodePath.resolve(rigRoot, f.path), ownerRoot: rigRoot });
+        files.push({ ...f, absolutePath: nodePath.resolve(rigRoot, f.path), ownerRoot: rigRoot, origin: "member" });
       }
     }
 
@@ -3612,6 +3613,7 @@ export class PodRigInstantiator {
     files.push(defaultCultureStartupFile());
     if (rigLayers.cultureFile) {
       files.push({
+        origin: "rig_culture",
         path: rigLayers.cultureFile,
         absolutePath: nodePath.resolve(rigLayers.root, rigLayers.cultureFile),
         ownerRoot: rigLayers.root,
@@ -3631,7 +3633,7 @@ export class PodRigInstantiator {
     // 6. Member startup
     if (member.startup) {
       for (const f of member.startup.files) {
-        files.push({ ...f, absolutePath: nodePath.resolve(rigRoot, f.path), ownerRoot: rigRoot });
+        files.push({ ...f, absolutePath: nodePath.resolve(rigRoot, f.path), ownerRoot: rigRoot, origin: "member" });
       }
     }
 

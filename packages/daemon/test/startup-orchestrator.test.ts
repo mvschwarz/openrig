@@ -18,7 +18,10 @@ import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile, ProjectionResult
 import { resolveConcreteHint } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan } from "../src/domain/projection-planner.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
-import type { StartupAction } from "../src/domain/types.js";
+import type { StartupAction, StartupFile } from "../src/domain/types.js";
+import { PodRigInstantiator } from "../src/domain/rigspec-instantiator.js";
+import { PodRepository } from "../src/domain/pod-repository.js";
+import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { deriveOriented, issueStartupChallenge, verifyStartupProof, STARTUP_PROOF_INSTRUCTION_LINE } from "../src/domain/startup-proof.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
@@ -2647,7 +2650,7 @@ describe("StartupOrchestrator", () => {
   });
 
   describe("#5975 rig culture in a community first input", () => {
-    async function launchCulture(opts: { names?: string[]; contents?: Record<string, string | undefined>; firstInput?: boolean; resume?: boolean; restore?: boolean; rebuild?: boolean } = {}) {
+    async function launchCulture(opts: { names?: string[]; contents?: Record<string, string | undefined>; firstInput?: boolean; resume?: boolean; restore?: boolean; rebuild?: boolean; realBuilder?: boolean; unmarked?: boolean } = {}) {
       const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "culture-first-input-"));
       try {
         nodeFs.writeFileSync(nodePath.join(dir, "synth.yaml"), `format: 1\nname: synth\ncommand: synth\nmaintainer: Example\nnames_conversation: true\nresume: true\n${opts.firstInput === false ? "" : "first_input: true\n"}startup_assisted: false\n`);
@@ -2664,16 +2667,42 @@ describe("StartupOrchestrator", () => {
             return { ok: true as const };
           } } });
         const delivery = vi.spyOn(adapter, "deliverStartup");
-        const texts = { "/culture.md": "CULTURE_SENTINEL", "/agent.md": "AGENT_SENTINEL", "/profile.md": "PROFILE_SENTINEL",
+        const texts: Record<string, string | undefined> = { "/culture.md": "CULTURE_SENTINEL", "/agent.md": "AGENT_SENTINEL", "/profile.md": "PROFILE_SENTINEL",
           "/rig.md": "RIG_SENTINEL", "/pod.md": "POD_SENTINEL", "/member.md": "MEMBER_SENTINEL", "/repeat.md": "REPEAT_SENTINEL", ...opts.contents };
         const names = opts.names ?? ["culture.md"];
-        const files: ResolvedStartupFile[] = names.map((name, index) => ({ path: name, absolutePath: `/${name}`, ownerRoot: "/",
-          deliveryHint: name === "culture.md" && index === names.indexOf("culture.md") ? "guidance_merge" : "send_text", required: true, appliesOn: ["fresh_start", "restore"] }));
+        let files: ResolvedStartupFile[] = names.map((name, index) => ({ path: name, absolutePath: `/${name}`, ownerRoot: "/",
+          ...(!opts.unmarked && name === "culture.md" ? { origin: index === names.indexOf("culture.md") ? "rig_culture" as const : "member" as const } : {}),
+          deliveryHint: !opts.unmarked && name === "culture.md" && index === names.indexOf("culture.md") ? "guidance_merge" : "send_text", required: true, appliesOn: ["fresh_start", "restore"] }));
         const orchestrator = createOrchestrator({ readFile: path => {
           const text = texts[path as keyof typeof texts];
           if (text === undefined) throw new Error("fixture unreadable");
           return text;
         } });
+        if (opts.realBuilder) {
+          const [agentRoot, profileRoot, rigRoot, memberRoot] = ["agent", "profile", "rig", "member"].map(name => nodePath.join(dir, name));
+          const culture = nodePath.join(rigRoot!, "culture.md");
+          Object.assign(texts, { [culture]: "CULTURE_SENTINEL", [nodePath.join(agentRoot!, "role.md")]: "ROLE_SENTINEL",
+            [nodePath.join(profileRoot!, "profile.md")]: "PROFILE_SENTINEL", [nodePath.join(rigRoot!, "rig.md")]: "RIG_SENTINEL",
+            [nodePath.join(memberRoot!, "member.md")]: "MEMBER_SENTINEL" });
+          const readFile = (path: string) => {
+            const text = texts[path];
+            if (text === undefined) throw new Error(`fixture unreadable: ${path}`);
+            return text;
+          };
+          const builder = new PodRigInstantiator({ db, rigRepo, podRepo: new PodRepository(db), sessionRegistry, eventBus,
+            nodeLauncher: new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux }),
+            startupOrchestrator: orchestrator, fsOps: { readFile, exists: path => texts[path] !== undefined }, adapters: { synth: adapter } });
+          const file = (path: string): StartupFile => ({ path, deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] });
+          rigRepo.setRigStartupLayers(seed.rigId, { root: rigRoot!, cultureFile: "culture.md" });
+          // Use the production builder, including its auto-hint resolution, rather than hand-building resolved entries.
+          files = builder["buildResolvedStartupFiles"](
+            { startup: { files: [file(nodePath.relative(agentRoot!, culture)), file("role.md"), file(nodePath.relative(agentRoot!, culture))] } },
+            agentRoot!, { startup: { files: [file(nodePath.relative(agentRoot!, nodePath.join(profileRoot!, "profile.md"))), file(nodePath.relative(agentRoot!, culture))] } },
+            { root: rigRoot!, cultureFile: "culture.md", defaultOnboardingPack: false, startup: { files: [file("rig.md"), file("culture.md")], actions: [] } },
+            memberRoot!, { id: "dev", label: "Development", members: [], edges: [] },
+            { id: "impl", agentRef: "local:agent", profile: "default", runtime: "synth", cwd: memberRoot!,
+              startup: { files: [file(nodePath.relative(memberRoot!, culture)), file("member.md"), file(nodePath.relative(memberRoot!, culture))], actions: [] } });
+        }
         const result = await orchestrator.startNode(makeInput(seed, { adapter, includeDurableObligations: true, resolvedStartupFiles: files,
           startupActions: [makeAction({ type: "startup_proof", value: "authenticated" }), makeIdentityAction()],
           ...(opts.resume ? { resumeToken: "native-one", resumeType: "community:synth" } : {}),
@@ -2705,6 +2734,19 @@ describe("StartupOrchestrator", () => {
       expect(r.content?.split("CULTURE_SENTINEL")).toHaveLength(2);
       expect(r.content?.split("REPEAT_SENTINEL")).toHaveLength(3);
       expect(r.remaining).not.toContain("culture.md");
+    });
+
+    it("keeps authored culture order and repeats through the real builder, replacing only one member copy", async () => {
+      const r = await launchCulture({ realBuilder: true });
+      expect(r.content?.match(/[A-Z]+_SENTINEL/g)).toEqual([
+        "CULTURE_SENTINEL", "ROLE_SENTINEL", "CULTURE_SENTINEL", "PROFILE_SENTINEL", "CULTURE_SENTINEL",
+        "CULTURE_SENTINEL", "RIG_SENTINEL", "CULTURE_SENTINEL", "MEMBER_SENTINEL", "CULTURE_SENTINEL",
+      ]);
+    });
+
+    it("does not infer implicit culture provenance from unmarked authored paths", async () => {
+      const r = await launchCulture({ names: ["culture.md", "culture.md"], unmarked: true });
+      expect(r.content?.match(/CULTURE_SENTINEL/g)).toHaveLength(2);
     });
 
     it("omits an over-budget culture whole together with later files without refusing launch", async () => {
