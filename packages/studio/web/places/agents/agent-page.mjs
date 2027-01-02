@@ -19,6 +19,9 @@ import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";
 import { recoveryOf, checkingLine } from "./recovery.mjs";
 import { notesTpl } from "./setup-notes.mjs";   // an agent that started without its setup notes: the line and its action
 import { stateChipTpl, aboutState } from "./state-chip.mjs";   // a header's state: the boards' mono chip   // a lead that needs a sign-in: the page's one orange is Sign in
+import { heldWords } from "../../kit/agent-state.mjs";   // a held reply: "Waiting for <owner> to approve <name>'s answer"
+/** A held reply's owner Core doesn't name: said plainly. */
+const HELD_OWNER = "its owner";
 
 /** An agent's one "Open in" menu: where this agent's terminal opens. "Herdr" names only the real Herdr app. */
 export const OWORDS = Object.freeze({
@@ -173,7 +176,7 @@ export function promptRef(d, a) {
 export function headState(a, asks = null, now = Date.now()) {
   const at = new Map([...(asks ?? new Map())].map(([k, v]) => [k, v?.at ?? ""]));
   const r = rowOf(a, { machine: "", machineId: null, asks: at });
-  return stateOf({ kind: r.kind, last: r.last, askAt: r.ask, gone: r.gone }, now);
+  return stateOf({ kind: r.kind, last: r.last, askAt: r.ask, sleep: r.sleep, page: true, gone: r.gone }, now);
 }
 /** Is the agent waiting for its coding agent to be signed in (Core's signinNeeded)? Then it can't work, whatever else it reports. @param {any} a */
 export const needsSignIn = (a) => { const r = recoveryOf(a); return r?.reason === "signin" && !r.checking; };
@@ -248,6 +251,11 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
     // And its usage limit (null: none now), so the page's note follows a limit reached or over while it's open.
     if (x.usageLimit !== undefined && a.about && JSON.stringify(a.about.usageLimit ?? null) !== JSON.stringify(x.usageLimit)) {
       if (x.usageLimit) a.about.usageLimit = x.usageLimit; else delete a.about.usageLimit;
+      moved = true;
+    }
+    // And its sleep (null: not asleep now), so a wake that starts, fails or ends while the page is open shows in its state (CodeRabbit on #5747).
+    if (x.sleep !== undefined && a.about && JSON.stringify(a.about.sleep ?? null) !== JSON.stringify(x.sleep)) {
+      if (x.sleep) a.about.sleep = x.sleep; else delete a.about.sleep;
       moved = true;
     }
     if (moved) onState?.();
@@ -774,7 +782,7 @@ export const ASKS_MAX = 3;
 const newOp = () => { const b = new Uint8Array(12); crypto.getRandomValues(b); return "op-" + [...b].map((x) => x.toString(16).padStart(2, "0")).join(""); };
 /** This agent's open asks to the person, from a Needs you read: its own, open, current, not parked, with a question. @param {any} d @param {any} a */
 export const asksFor = (d, a) => (Array.isArray(d?.items) ? d.items : []).filter((/** @type {any} */ i) => !i.machine && !i.parked && i.from?.address === a.id && i.open !== false
-  && i.layer !== "later" && i.layer !== "withdrawn" && Array.isArray(i.ask?.questions) && i.ask.questions.length);
+  && i.layer !== "later" && i.layer !== "withdrawn" && ((Array.isArray(i.ask?.questions) && i.ask.questions.length) || i.heldWait === true));   // heldWait: a held reply its asker sees as the wait
 const firstLine = (/** @type {unknown} */ t) => { const l = String(t ?? "").split("\n").map((x) => x.trim()).find(Boolean) ?? ""; return l.length > 240 ? `${l.slice(0, 239)}…` : l; };
 /** "came up through a → b": the names Needs you's path walk recorded, or "" when it isn't known (never made up). @param {any} i */
 export const throughOf = (i) => { const t = Array.isArray(i?.path?.through) ? i.path.through : [];
@@ -791,12 +799,17 @@ const ASK_CMD_CLAMP = 160;
  *  with Show all (on a phone a long command was seven lines of bold); any other ask, its question. @param {any} i @param {any} q */
 function askTitle(i, q) {
   const p = i.permission && typeof i.permission.command === "string" && i.permission.command ? i.permission : null;
-  if (!p) return html`<b class="v2a-asktitle">${q?.question ?? i.title ?? ""}</b>`;
+  // A held reply's title is the approval itself ("Approve Ada's answer to Ana?"), its question only "send".
+  if (!p) return html`<b class="v2a-asktitle">${i.heldReply ? i.title ?? q?.question ?? "" : q?.question ?? i.title ?? ""}</b>`;
   const long = p.command.length > ASK_CMD_CLAMP;
   return html`<b class="v2a-asktitle">${p.lead}</b><code class=${`v2a-askcmd${long ? " v2a-clamp" : ""}`} data-ask-cmd>${p.command}</code>${long ? html`<button class="or-link v2a-askall" type="button" data-ask-all
     @click=${(/** @type {any} */ e) => { e.currentTarget.previousElementSibling?.classList.remove("v2a-clamp"); e.currentTarget.remove(); }}>${IWORDS.showAll}</button>` : nothing}`;
 }
 export function askCardTpl(i, a, ctx, st = {}) {
+  // A held reply its asker reads (the server's heldWait: its words aren't delivered yet): the conversation says it waits, quietly, with no
+  // buttons. Anyone else gets the card itself, words and buttons.
+  if (i.heldReply && i.heldWait === true)
+    return html`<p class="v2a-asksaid" role="status" data-inline-ask=${i.id} data-held-wait>${heldWords.wait(i.assignee?.name || HELD_OWNER, a?.name ?? i.heldReply.agent ?? "")}</p>`;
   const q = i.ask.questions.find((/** @type {any} */ x) => (i.ask.answers ?? {})[x.id] === undefined) ?? null, ref = String(i.reference?.ref ?? "");
   const body = firstLine(i.ask?.detail || i.body), through = throughOf(i), toTerm = atPermission(a) && !!a?.capabilities?.terminal;
   const opts = q && Array.isArray(q.options) ? q.options : [];
